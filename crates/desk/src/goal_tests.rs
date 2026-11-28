@@ -1174,6 +1174,7 @@ fn a_plan_is_ended_on_the_persons_words_asking_for_it_or_their_reply_to_the_boss
     let two = of("Fix the Mantis bugs", &["Ship Eden v1 to staff"], false);
     let eden = of("Ship Eden v1 to staff", &["Fix the Mantis bugs"], false);
     let docs = of("docs", &[], true);
+    let round_alone = of("Mantis bugs round 2", &[], true);
 
     // What names the plan and its ending.
     assert!(asks_to_end("end the Mantis bugs plan", alone));
@@ -1274,10 +1275,37 @@ fn a_plan_is_ended_on_the_persons_words_asking_for_it_or_their_reply_to_the_boss
         alone
     ));
     assert!(asks_to_end(
-        "Fix the Mantis bugs is done: please end it",
+        "Fix the Mantis bugs is done so please end it",
         alone
     ));
     assert!(asks_to_end("close out the whole plan", alone));
+
+    // "it" is the plan only after the clause names it.
+    assert!(!asks_to_end(
+        "Mantis bugs round 2: the PR is stale, close it",
+        round_alone
+    ));
+    assert!(!asks_to_end(
+        "Fix the Mantis bugs is done: please end it",
+        alone
+    ));
+    assert!(asks_to_end(
+        "the Mantis bugs round 2 plan is done so close it",
+        round_alone
+    ));
+
+    // An ending said as a noun asks for none.
+    for quote in [
+        "At the end of the Mantis bugs round 2 plan, cut a release",
+        "Cut a release at the end of the Mantis bugs round 2 plan",
+        "the end of the Mantis bugs round 2 plan is near",
+    ] {
+        assert!(!asks_to_end(quote, round_alone), "{quote}");
+    }
+    assert!(asks_to_end(
+        "please end the Mantis bugs round 2 plan",
+        round_alone
+    ));
 
     // Another plan's goal within this one's is this one's.
     let round = of("Mantis bugs round 2", &["Mantis bugs"], false);

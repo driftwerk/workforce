@@ -487,6 +487,7 @@ async fn the_bosss_ending_question_is_desks_and_only_the_persons_answer_there_en
 ) {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
+        let raw = pool.clone();
         let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
         let id = proposed(&d, dir.path(), 1).await.summary.plan.id;
         d.approve_plan(id, 1, &By::you()).await.unwrap();
@@ -522,6 +523,21 @@ async fn the_bosss_ending_question_is_desks_and_only_the_persons_answer_there_en
         assert_eq!(crew.answer_item(item.id, "Keep").await.unwrap(), "Kept the plan as it is.");
         assert_eq!(state_of().await, PlanState::Running);
 
+        // Kept, it isn't asked again for hours.
+        let r = run(&overseer, "crew.ask_person", ask("end")).await;
+        assert!(!r.success, "asked again straight after Keep");
+        let why = r.error.unwrap();
+        assert!(why.contains("answered Keep") && why.contains("no sooner than"), "{why}");
+        raw.get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE boss_open_items SET closed_at = now() - interval '7 hours' WHERE id = $1",
+                &[&item.id],
+            )
+            .await
+            .unwrap();
+
         let item = asked("end").await;
         crew.answer_item(item.id, "End").await.unwrap();
         assert_eq!(state_of().await, PlanState::Dropped);
@@ -549,6 +565,71 @@ async fn the_bosss_ending_question_is_desks_and_only_the_persons_answer_there_en
         assert_eq!(open().await, 1);
         d.end_plan(other, &By::you()).await.unwrap();
         assert_eq!(open().await, 0, "closed with its plan");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_answered_as_the_plan_finishes_lapses_its_question_rather_than_asking_again() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+        let id = proposed(&d, dir.path(), 1).await.summary.plan.id;
+        let p = d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        eventually("the plan tools", async || {
+            overseer.tools.has("crew.ask_person").then_some(())
+        })
+        .await;
+        let r = run(
+            &overseer,
+            "crew.ask_person",
+            json!({ "text": "End it?", "plan_id": id.to_string(), "proposal": { "ending": "end" } }),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+        let key = workforce_desk::plan::ending_key(id, workforce_desk::plan::Ending::End);
+        let item = d.store().items_keyed_from(&key).await.unwrap().remove(0);
+
+        // End is clicked: its question closes, and the plan finishes before
+        // the answer is acted on.
+        let closed = d
+            .store()
+            .item_close(
+                item.id,
+                workforce_desk::open_item::ClosedBy::Person,
+                &format!("{}End", workforce_desk::goal::YOU_ANSWERED),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mv = workforce_desk::Move {
+            state: TicketState::Done,
+            before: None,
+            after: None,
+        };
+        d.move_ticket(p.tickets[0].ticket.ticket.id, mv, &By::you())
+            .await
+            .unwrap();
+        d.finish_plan(id, &By::you()).await.unwrap();
+        done(&d, id).await;
+
+        let said = crew.ending_answer(&closed, "End").await.unwrap();
+        assert_eq!(
+            said.unwrap(),
+            "Its plan has finished or ended, so there's nothing left to end."
+        );
+        assert!(d.store().items_keyed_from(&key).await.unwrap().is_empty(), "not asked again");
+        let lapsed = d
+            .store()
+            .items_closed_since(&item.boss, item.opened_at, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == item.id)
+            .expect("its question");
+        assert_eq!(lapsed.closed_by, Some(workforce_desk::open_item::ClosedBy::Lapsed));
+        assert_eq!(lapsed.closed_why.as_deref(), Some("Its plan has finished or ended"));
     })
     .await;
 }

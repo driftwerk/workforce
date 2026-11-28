@@ -682,6 +682,20 @@ impl DeskStore {
             .transpose()
     }
 
+    /// Says closed item `id` closed as `by` says, for `why`, instead: false
+    /// when it isn't closed.
+    pub async fn item_closed_as(&self, id: Uuid, by: ClosedBy, why: &str) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let n = client
+            .execute(
+                "UPDATE boss_open_items SET closed_by = $2, closed_why = $3, changed_at = now() \
+                 WHERE id = $1 AND state = 'closed'",
+                &[&id, &by.as_str(), &why],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
     /// Closes the item of the session question `message`, if one is open:
     /// the item as closed.
     pub async fn item_close_of_line(

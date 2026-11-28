@@ -1190,21 +1190,13 @@ impl EndingOf<'_> {
     /// the boss having no other open plan (`alone`), by the word plan
     /// alone. Never when it names another of the boss's plans, outside
     /// this one's goal ("Mantis bugs" within "Mantis bugs round 2" is
-    /// this one's). Where it is named: the start of its goal, the word
-    /// plan and "it", each a word an ending may govern.
+    /// this one's). Where it is named: the start of its goal and the word
+    /// plan, each a word an ending may govern.
     fn named(&self, words: &[String], bare: bool) -> Option<Vec<usize>> {
         let read = self.read(words);
         let named = goal_names(self.goal, &read.own, &read.plans)
             || (bare && self.alone && !read.plans.is_empty());
-        (named && !read.other).then(|| {
-            let its = (0..words.len()).filter(|&i| words[i] == "it");
-            read.own
-                .iter()
-                .map(|&(s, _)| s)
-                .chain(read.plans)
-                .chain(its)
-                .collect()
-        })
+        (named && !read.other).then(|| read.own.iter().map(|&(s, _)| s).chain(read.plans).collect())
     }
 
     /// Whether `text` names another of the boss's plans ([`Self::named`]).
@@ -1265,23 +1257,36 @@ const GOVERNS: usize = 4;
 
 /// Whether `text` asks for the plan `of` to be ended or removed: it names
 /// that plan ([`EndingOf::named`]), and an ending (end, stop, drop,
-/// remove, finish, close, cancel, delete, scrap, wrap) governs it: in the
-/// same clause, within 3 words before where it is named. "Close the PR",
-/// "finish the tests first", "The Mantis bugs plan looks good, close the
-/// PR" or another plan's goal ask no ending of it.
+/// remove, finish, close, cancel, delete, scrap, wrap) said as a verb
+/// governs it: in the same clause, within 3 words before where it is
+/// named, or before an "it" that clause named it ahead of. "Close the
+/// PR", "finish the tests first", "The Mantis bugs plan looks good, close
+/// the PR", "Mantis bugs round 2: the PR is stale, close it", "At the end
+/// of the plan, cut a release" or another plan's goal ask no ending of it.
 pub fn asks_to_end(text: &str, of: EndingOf) -> bool {
     let words = compared_words(text);
     let Some(named) = of.named(&words, true) else {
         return false;
     };
     let clause = clauses(text, words.len());
+    let its = (0..words.len())
+        .filter(|&i| words[i] == "it" && named.iter().any(|&n| n < i && clause[n] == clause[i]));
+    let governed: Vec<usize> = named.iter().copied().chain(its).collect();
     (0..words.len())
-        .filter(|&i| ENDING.contains(&words[i].as_str()))
+        .filter(|&i| ENDING.contains(&words[i].as_str()) && !said_as_noun(&words, i))
         .any(|e| {
-            named
+            governed
                 .iter()
                 .any(|&n| n > e && n - e <= GOVERNS && clause[n] == clause[e])
         })
+}
+
+/// Whether the ending word at `i` of `words` is said as a noun: after
+/// "the" or "an", or before "of" ("at the end of the plan").
+fn said_as_noun(words: &[String], i: usize) -> bool {
+    i.checked_sub(1)
+        .is_some_and(|b| matches!(words[b].as_str(), "the" | "an"))
+        || words.get(i + 1).is_some_and(|w| w == "of")
 }
 
 /// The clause of each of `text`'s `count` words ([`compared_words`]),

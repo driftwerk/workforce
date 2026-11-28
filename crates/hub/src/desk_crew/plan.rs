@@ -34,7 +34,7 @@ use workforce_desk::crew::{
     self, By, Crew as _, Extras, Kind, MachineSession, MentionedPlan, Party, PartyKind,
 };
 use workforce_desk::model::{DeskEvent, Engine, Exited, SessionState};
-use workforce_desk::open_item::{NewItem, OpenItem, OpenKind};
+use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::{self, Closing, Draft, DraftTicket, Plan, PlanState, PlanTicket};
 use workforce_desk::{plan_group, Changed, NewPlan, PlanDetail, PlanEdit, UNGROUPED_NAME};
@@ -3517,8 +3517,16 @@ impl CrewHub {
             }
             _ => {}
         }
+        let key = plan::ending_key(p.id, ending);
+        if let Some(again) = self.kept_until(&p.boss, &key).await? {
+            return Err(format!(
+                "The person answered Keep to this at {}: ask again no sooner than {}, unless they bring it up themselves.",
+                (again - KEPT_FOR).format("%Y-%m-%d %H:%M UTC"),
+                again.format("%Y-%m-%d %H:%M UTC")
+            ));
+        }
         let mut new = NewItem::ask(&p.boss, OpenKind::Ask, None, &ending.question(&p.goal));
-        new.dedupe_key = plan::ending_key(p.id, ending);
+        new.dedupe_key = key;
         new.options = vec![ending.label().to_string(), ENDING_KEEP.to_string()];
         new.cant_decide = Some("Only the person ends or removes a plan.".into());
         let opened = self
@@ -3542,9 +3550,33 @@ impl CrewHub {
         }))
     }
 
+    /// Until when `boss` doesn't ask its question keyed `key` again: for
+    /// [`KEPT_FOR`] after the person last answered Keep to it.
+    async fn kept_until(
+        &self,
+        boss: &str,
+        key: &str,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+        let last = self
+            .desk
+            .store()
+            .item_last_by_person(boss, key)
+            .await
+            .map_err(|e| format!("Desk couldn't read the person's last answer just now: {e}"))?;
+        Ok(last
+            .filter(|(_, why)| {
+                why.strip_prefix(workforce_desk::goal::YOU_ANSWERED)
+                    .is_some_and(|a| a.trim().eq_ignore_ascii_case(ENDING_KEEP))
+            })
+            .map(|(at, _)| at + KEPT_FOR)
+            .filter(|&again| again > chrono::Utc::now()))
+    }
+
     /// What the person's `answer` to `closed`, Desk's question whether to
     /// end or remove a plan, does: none when it isn't one, or the answer
-    /// isn't one of its buttons. One that couldn't be done is asked again.
+    /// isn't one of its buttons. One that couldn't be done is asked again
+    /// while its plan is still there to end or remove; one whose plan has
+    /// finished, ended or gone meanwhile lapses.
     pub(super) async fn ending_answer(
         &self,
         closed: &OpenItem,
@@ -3562,15 +3594,35 @@ impl CrewHub {
             }
             Err(e) => Err(plain(e)),
         };
-        Some(match done {
-            Ok(done) => Ok(done.to_string()),
-            Err(e) => {
-                tracing::info!(plan = %id, error = %e, "the person's answer didn't end the plan");
-                if let Err(e) = self.desk.store().item_reopen(closed.id).await {
-                    tracing::warn!(error = %format!("{e:#}"), "an ending ask whose answer didn't take wasn't opened again");
-                }
-                Err(e)
+        let Err(e) = done else {
+            return Some(done.map(str::to_string));
+        };
+        tracing::info!(plan = %id, error = %e, "the person's answer didn't end the plan");
+        let store = self.desk.store();
+        let gone = match self.desk.plan(id).await {
+            Ok(d) => {
+                ending == plan::Ending::End
+                    && !matches!(d.summary.plan.state, PlanState::Running | PlanState::Paused)
             }
+            Err(workforce_desk::DeskError::NotFound) => true,
+            Err(_) => false,
+        };
+        let kept = match gone {
+            true => store
+                .item_closed_as(closed.id, ClosedBy::Lapsed, ENDING_LAPSED)
+                .await
+                .map(|_| ()),
+            false => store.item_reopen(closed.id).await.map(|_| ()),
+        };
+        if let Err(e) = kept {
+            tracing::warn!(error = %format!("{e:#}"), gone, "an ending ask whose answer didn't take wasn't lapsed or opened again");
+        }
+        Some(match gone {
+            true => Ok(format!(
+                "{ENDING_LAPSED}, so there's nothing left to {}.",
+                ending.as_str()
+            )),
+            false => Err(e),
         })
     }
 
@@ -3637,6 +3689,11 @@ impl CrewHub {
 /// The button that leaves a plan as it is, on Desk's question whether to
 /// end or remove it.
 const ENDING_KEEP: &str = "Keep";
+/// How long after the person's Keep its boss doesn't ask the same again.
+const KEPT_FOR: chrono::Duration = chrono::Duration::hours(6);
+/// Why Desk's question to end or remove a plan lapsed, answered as its
+/// plan finished, ended or went.
+const ENDING_LAPSED: &str = "Its plan has finished or ended";
 
 /// The plan Desk's question `item` asks about ending or removing, and
 /// whether the person's `answer` there does it (its End or Remove) or not
