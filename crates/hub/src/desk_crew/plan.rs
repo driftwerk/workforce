@@ -1482,10 +1482,28 @@ impl CrewHub {
             false,
         );
         fill_model(&mut tickets, &o.work, false);
+        let budget = budget_of(input)?.flatten();
+        // The request of the person's that agrees it, claimed for it alone:
+        // agreed when it was delivered.
+        let claimed = match &handed {
+            Some(a) => self.claim_handed(a).await?,
+            None => None,
+        };
+        let said = match &claimed {
+            Some((_, at)) => said.map(|(w, _)| (w, *at)),
+            None => said,
+        };
+        let claimed = claimed.map(|(k, _)| k);
         // Read once before it is saved: a part that names what GitHub
         // hasn't got refuses it.
         let since = said.as_ref().map_or_else(crew::now, |(_, at)| *at);
-        let readings = self.first_readings(&b.service, &result, since).await?;
+        let readings = match self.first_readings(&b.service, &result, since).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.unclaim_handed(claimed.as_ref()).await;
+                return Err(e);
+            }
+        };
         let new = NewPlan {
             draft: Draft {
                 goal: goal.to_string(),
@@ -1495,16 +1513,12 @@ impl CrewHub {
             parallel,
             engine,
             group,
-            budget: budget_of(input)?.flatten(),
+            budget,
             result: Some(result.clone()),
             goal_ticket,
         };
         let boss = Party::manager(b.service.agent_id.as_str(), &name_of(&b.service));
         let by = self.by_boss(&b.service, "It proposed a plan.");
-        let claimed = match &handed {
-            Some(a) => self.claim_handed(a).await?,
-            None => None,
-        };
         let p = match self.desk.propose_plan(new, &boss, &by).await {
             Ok(p) => p,
             Err(e) => {

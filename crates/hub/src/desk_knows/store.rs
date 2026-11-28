@@ -134,8 +134,7 @@ pub struct Daily {
 /// The digest modes Desk may set.
 pub const DIGESTS: [&str; 3] = ["off", "live", "daily"];
 
-/// How long a handed request waits for the person's Desk.
-pub const HANDED_LIFE: chrono::Duration = chrono::Duration::hours(24);
+pub use workforce_desk::handed::HANDED_LIFE;
 /// How long a request taken but never heard of waits to be taken again.
 pub const RETAKE: chrono::Duration = chrono::Duration::minutes(10);
 /// How long a request is kept for Desk's words back on it, at least.

@@ -112,6 +112,29 @@ impl DeskStore {
             .collect()
     }
 
+    /// The requests held for the person's word that it still waits on:
+    /// asked since `since`, of agents they haven't said of yet, oldest
+    /// first.
+    pub async fn handed_asking(&self, since: DateTime<Utc>) -> Result<Vec<Handed>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM handed h WHERE held_at IS NOT NULL \
+                     AND delivered_at IS NULL AND asked_at > $1 \
+                     AND NOT EXISTS (SELECT 1 FROM knows_rules k \
+                       WHERE k.agent = h.agent AND k.may_hand IS NOT NULL) \
+                     ORDER BY asked_at"
+                ),
+                &[&since],
+            )
+            .await
+            .context("reading the handed requests asked of the person")?
+            .iter()
+            .map(handed_of)
+            .collect()
+    }
+
     /// `h` held no longer: delivered or dropped.
     pub async fn handed_unhold(&self, h: &Handed) -> Result<()> {
         let client = self.pool().get().await?;
@@ -344,6 +367,17 @@ mod tests {
                 "a request delivered is never held"
             );
             assert_eq!(store.handed_held("driftwerk/allan").await.unwrap()[0].boss.as_deref(), Some("desk"));
+            async fn asking(store: &DeskStore, since: DateTime<Utc>) -> Vec<Uuid> {
+                store.handed_asking(since).await.unwrap().iter().map(|x| x.id).collect()
+            }
+            let day = chrono::Utc::now() - crate::handed::HANDED_LIFE;
+            assert_eq!(asking(&store, day).await, [held.id], "asked of the person while unset");
+            assert!(asking(&store, held.asked_at).await.is_empty(), "only those asked since");
+            let rule = crate::knows::Rule::new(&[], false, crate::knows::Digest::Off).unwrap();
+            store.knows_rule_put("driftwerk/allan", &rule, chrono::Utc::now()).await.unwrap();
+            assert_eq!(asking(&store, day).await, [held.id], "a rule says nothing of it");
+            store.knows_hand_put("driftwerk/allan", true, chrono::Utc::now()).await.unwrap();
+            assert!(asking(&store, day).await.is_empty(), "said of: asked no more");
             store.handed_unhold(&held).await.unwrap();
             assert!(store.handed_held("driftwerk/allan").await.unwrap().is_empty());
 

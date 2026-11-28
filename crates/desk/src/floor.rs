@@ -164,6 +164,10 @@ pub enum DecideRef {
     /// Approve and run, Deny keeps it as it is for the person to open.
     /// Only the person answers it.
     Plan { plan: Uuid, revision: i32 },
+    /// Whether an agent elsewhere (`<hub>/<agent>`) may hand the person's
+    /// boss requests, asked when it first did: Allow lets it, Deny keeps
+    /// it off. Only the person answers it.
+    Hand { agent: String },
 }
 
 /// A stretch of a turn that waited on the person: one per ask.

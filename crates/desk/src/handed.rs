@@ -12,6 +12,10 @@ use crate::plan::{Plan, PlanState};
 /// The longest request Desk takes, in characters.
 pub const WORDS_MAX: usize = 1_000;
 
+/// How long a handed request waits for the person's Desk: its agent's hub
+/// drops one not taken by then, and Desk one held for the person's word.
+pub const HANDED_LIFE: chrono::Duration = chrono::Duration::hours(24);
+
 /// One handed request, as this Desk keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handed {

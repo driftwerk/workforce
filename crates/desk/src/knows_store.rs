@@ -117,12 +117,12 @@ impl DeskStore {
 
     /// Keeps `rule` for `agent`, the revision after the one it had, and logs
     /// the change with the places it names, in one transaction. Whether it
-    /// may hand the person's boss requests is `may_hand`, else as it was.
+    /// may hand the person's boss requests stays as it was
+    /// ([`Self::knows_hand_put`]).
     pub async fn knows_rule_put(
         &self,
         agent: &str,
         rule: &Rule,
-        may_hand: Option<bool>,
         now: DateTime<Utc>,
     ) -> Result<KeptRule> {
         let mut client = self.pool().get().await?;
@@ -130,12 +130,11 @@ impl DeskStore {
         let row = tx
             .query_one(
                 &format!(
-                    "INSERT INTO knows_rules (agent, places, transcripts, digest, revision, changed_at, may_hand) \
-                     VALUES ($1, $2, $3, $4, 1, $5, $6) \
+                    "INSERT INTO knows_rules (agent, places, transcripts, digest, revision, changed_at) \
+                     VALUES ($1, $2, $3, $4, 1, $5) \
                      ON CONFLICT (agent) DO UPDATE SET places = EXCLUDED.places, \
                        transcripts = EXCLUDED.transcripts, digest = EXCLUDED.digest, \
-                       revision = knows_rules.revision + 1, changed_at = EXCLUDED.changed_at, \
-                       may_hand = coalesce(EXCLUDED.may_hand, knows_rules.may_hand) \
+                       revision = knows_rules.revision + 1, changed_at = EXCLUDED.changed_at \
                      RETURNING {RULE_COLUMNS}"
                 ),
                 &[
@@ -144,7 +143,6 @@ impl DeskStore {
                     &rule.transcripts,
                     &rule.digest.as_str(),
                     &now,
-                    &may_hand,
                 ],
             )
             .await?;
@@ -152,7 +150,6 @@ impl DeskStore {
             "places": rule.texts(),
             "transcripts": rule.transcripts,
             "digest": rule.digest.as_str(),
-            "mayHand": may_hand,
         });
         tx.execute(
             "INSERT INTO knows_log (id, at, agent, what, detail, done_at) VALUES ($1, $2, $3, 'rule', $4, $2)",
@@ -661,7 +658,7 @@ mod tests {
             assert_eq!(store.knows_rule("driftwerk/allan").await.unwrap(), None);
             let r = Rule::new(&["all".into()], true, Digest::Live).unwrap();
             let k = store
-                .knows_rule_put("driftwerk/allan", &r, None, now)
+                .knows_rule_put("driftwerk/allan", &r, now)
                 .await
                 .unwrap();
             assert_eq!((k.revision, k.rule.clone()), (1, r));
@@ -679,16 +676,21 @@ mod tests {
                 .unwrap());
             let r2 = Rule::new(&["group:patchwork".into()], false, Digest::Off).unwrap();
             let k = store
-                .knows_rule_put("driftwerk/allan", &r2, None, now)
+                .knows_rule_put("driftwerk/allan", &r2, now)
                 .await
                 .unwrap();
             assert_eq!(k.revision, 2);
-            assert_eq!(k.may_hand, Some(true), "a rule left without it keeps it");
-            let k = store
-                .knows_rule_put("driftwerk/allan", &r2, Some(false), now)
+            assert_eq!(k.may_hand, Some(true), "a rule changed keeps it");
+            assert!(store
+                .knows_hand_put("driftwerk/allan", false, now)
                 .await
-                .unwrap();
-            assert_eq!(k.may_hand, Some(false));
+                .unwrap());
+            let k = store.knows_rule("driftwerk/allan").await.unwrap().unwrap();
+            assert_eq!(
+                (k.revision, k.may_hand),
+                (2, Some(false)),
+                "turned off alone"
+            );
             assert_eq!(store.knows_rules().await.unwrap().len(), 1);
             let s = Uuid::from_u128(1);
             store
@@ -787,8 +789,8 @@ mod tests {
                 .into_iter()
                 .map(|e| e.what)
                 .collect();
-            assert_eq!(whats.iter().filter(|w| *w == "rule").count(), 3);
-            assert_eq!(whats.iter().filter(|w| *w == "hand").count(), 1);
+            assert_eq!(whats.iter().filter(|w| *w == "rule").count(), 2);
+            assert_eq!(whats.iter().filter(|w| *w == "hand").count(), 2);
             assert!(whats.contains(&"delete".to_string()) && whats.contains(&"keep".to_string()));
             let shared = store
                 .knows_shared_since("driftwerk/allan", now - chrono::Duration::hours(1))

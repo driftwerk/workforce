@@ -10,10 +10,13 @@
 //! - `GET /api/desk/knows/{hub}/{agent}`: one agent's rule (its own work
 //!   alone until one is set), what it holds outside it, and what was shared
 //!   with it today, by kind.
-//! - `PUT /api/desk/knows/{hub}/{agent}` `{places, transcripts, digest,
-//!   mayHand}`: keeps the rule, and whether the agent may hand the person's
-//!   boss requests, and answers what the agent holds that it no longer
+//! - `PUT /api/desk/knows/{hub}/{agent}` `{places, transcripts, digest}`:
+//!   keeps the rule, and answers what the agent holds that it no longer
 //!   covers. Nothing more of that is shared meanwhile.
+//! - `PUT /api/desk/knows/{hub}/{agent}/hand` `{on}`: whether the agent may
+//!   hand the person's boss requests, logged; the rule as it is then.
+//! - `GET /api/desk/knows/{hub}/{agent}/requests`: what it holds for their
+//!   word on that, in their own words.
 //! - `POST /api/desk/knows/{hub}/{agent}/held` `{choice: "delete"|"keep"}`:
 //!   the person's choice for it, logged.
 //! - `GET /api/desk/knows/{hub}/{agent}/log`: the rule's changes and the
@@ -24,7 +27,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use serde::Deserialize;
@@ -131,10 +134,6 @@ struct RuleBody {
     /// Left out: as it was.
     #[serde(default)]
     digest: Option<String>,
-    /// Whether the agent may hand the person's boss requests. Left out: as
-    /// it was.
-    #[serde(default, rename = "mayHand")]
-    may_hand: Option<bool>,
 }
 
 async fn put_rule(
@@ -166,7 +165,7 @@ async fn put_rule(
         Ok(r) => r,
         Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
-    match s.desk.knows_rule_set(&agent, &rule, body.may_hand).await {
+    match s.desk.knows_rule_set(&agent, &rule).await {
         Ok(changed) => Json(changed).into_response(),
         Err(e) => failed(e),
     }
@@ -197,6 +196,49 @@ async fn held(
     };
     match s.desk.knows_choose(&agent, delete).await {
         Ok(count) => Json(json!({ "choice": body.choice, "covered": count })).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct HandBody {
+    on: bool,
+}
+
+async fn hand(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path((hub, agent)): Path<(String, String)>,
+    Json(body): Json<HandBody>,
+) -> Response {
+    if let Err(status) = s.auth.authorize_holder(&h, q.token.as_deref()).await {
+        return error(status, "Only you can let an agent hand your boss requests.");
+    }
+    let Some(agent) = agent_of(&hub, &agent) else {
+        return not_an_agent();
+    };
+    match s.desk.knows_hand_set(&agent, body.on).await {
+        Ok(rule) => Json(json!({ "rule": rule })).into_response(),
+        Err(DeskError::NotFound) => error(StatusCode::NOT_FOUND, "That agent isn't linked."),
+        Err(e) => failed(e),
+    }
+}
+
+async fn requests(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path((hub, agent)): Path<(String, String)>,
+) -> Response {
+    if let Err(status) = s.auth.authorize_holder(&h, q.token.as_deref()).await {
+        return error(status, "Only you can read what an agent asked to hand on.");
+    }
+    let Some(agent) = agent_of(&hub, &agent) else {
+        return not_an_agent();
+    };
+    match s.desk.knows_requests(&agent).await {
+        Ok(requests) => Json(json!({ "requests": requests })).into_response(),
         Err(e) => failed(e),
     }
 }
@@ -264,6 +306,8 @@ pub fn knows_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
         .route("/api/desk/knows", get(rules))
         .route("/api/desk/knows/{hub}/{agent}", get(rule).put(put_rule))
         .route("/api/desk/knows/{hub}/{agent}/held", post(held))
+        .route("/api/desk/knows/{hub}/{agent}/hand", put(hand))
+        .route("/api/desk/knows/{hub}/{agent}/requests", get(requests))
         .route("/api/desk/knows/{hub}/{agent}/log", get(log))
         .route("/api/desk/knows/{hub}/{agent}/machines", get(machines))
         .with_state(Arc::new(KnowsApi { desk, auth }))
@@ -371,35 +415,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handing_the_boss_requests_is_off_until_turned_on_and_kept_when_left_out() {
+    async fn handing_the_boss_requests_is_unset_until_switched_logged_and_its_words_the_persons() {
         with_test_pool(build_pool, |pool| async move {
             let dir = tempfile::tempdir().unwrap();
             let d = desk(pool, dir.path()).await;
             let app = knows_router(d.clone(), Arc::new(Bearer));
             let uri = "/api/desk/knows/driftwerk/allan";
+            let hand = "/api/desk/knows/driftwerk/allan/hand";
             let (_, body) = send(&app, "GET", uri, None).await;
-            assert_eq!(body["rule"]["mayHand"], false);
+            assert_eq!(body["rule"]["mayHand"], Value::Null);
+            let (status, _) = send(&app, "PUT", hand, Some(json!({ "on": true }))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "never linked");
             let (_, body) = send(&app, "PUT", uri, Some(json!({ "places": [] }))).await;
-            assert_eq!(body["rule"]["mayHand"], false, "a link made is off");
-            let (status, body) = send(
-                &app,
-                "PUT",
-                uri,
-                Some(json!({ "places": [], "mayHand": true })),
-            )
-            .await;
+            assert_eq!(body["rule"]["mayHand"], Value::Null, "a link made is unset");
+            let (status, body) = send(&app, "PUT", hand, Some(json!({ "on": true }))).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["rule"]["mayHand"], true);
+            assert_eq!(body["rule"]["revision"], 1, "the rule itself unchanged");
             let (_, body) = send(&app, "PUT", uri, Some(json!({ "places": ["all"] }))).await;
-            assert_eq!(body["rule"]["mayHand"], true, "left out, as it was");
-            let (_, body) = send(
-                &app,
-                "PUT",
-                uri,
-                Some(json!({ "places": ["all"], "mayHand": false })),
-            )
-            .await;
+            assert_eq!(body["rule"]["mayHand"], true, "a rule changed keeps it");
+            let (_, body) = send(&app, "PUT", hand, Some(json!({ "on": false }))).await;
             assert_eq!(body["rule"]["mayHand"], false);
+            let (_, body) = send(&app, "GET", &format!("{uri}/log"), None).await;
+            let whats: Vec<&str> = body["log"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["what"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                whats,
+                ["hand", "rule", "hand", "rule"],
+                "each switch a hand entry of its own"
+            );
+
+            let (_, body) = send(&app, "GET", &format!("{uri}/requests"), None).await;
+            assert_eq!(body["requests"], json!([]));
+            let held = crate::handed::Handed {
+                id: uuid::Uuid::new_v4(),
+                agent: "driftwerk/allan".into(),
+                agent_name: "Allan".into(),
+                place: "Slack".into(),
+                words: "keep the launch video on track".into(),
+                session: None,
+                asked_at: Utc::now(),
+                boss: None,
+                delivered_at: None,
+            };
+            d.store().handed_keep(&held).await.unwrap();
+            d.store().handed_hold(&held, "desk").await.unwrap();
+            let (_, body) = send(&app, "GET", &format!("{uri}/requests"), None).await;
+            assert_eq!(
+                body["requests"][0]["words"],
+                "keep the launch video on track"
+            );
+            assert_eq!(body["requests"][0]["place"], "Slack");
         })
         .await;
     }

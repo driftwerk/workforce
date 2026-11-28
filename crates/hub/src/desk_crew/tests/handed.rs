@@ -69,10 +69,18 @@ fn sync_of(crew: &CrewHub, d: &Desk, knows: &Arc<MemoryKnows>, person: &str) -> 
 /// whether it may hand their boss requests: `None` as it is until they say.
 async fn link(d: &Desk, may_hand: Option<bool>) {
     let rule = workforce_desk::knows::Rule::new(&[], false, Default::default()).unwrap();
+    let now = chrono::Utc::now();
     d.store()
-        .knows_rule_put("local/desk", &rule, may_hand, chrono::Utc::now())
+        .knows_rule_put("local/desk", &rule, now)
         .await
         .unwrap();
+    if let Some(on) = may_hand {
+        assert!(d
+            .store()
+            .knows_hand_put("local/desk", on, now)
+            .await
+            .unwrap());
+    }
 }
 
 /// `boss`'s Desk DM with the person, theirs, the newest: the crew reads
@@ -446,103 +454,225 @@ async fn a_request_with_no_boss_over_it_is_told_what_turns_one_on() {
     .await;
 }
 
-/// The open asks of the boss `desk` whether the agent `desk` may hand the
-/// person's boss requests.
-async fn hand_asks(d: &Desk) -> Vec<workforce_desk::open_item::OpenItem> {
-    d.store()
-        .items_not_closed(Some("desk"))
+/// What Desk said back on request `h`, oldest first.
+async fn said_on(pool: &workforce_postgres::PostgresPool, h: &Asked) -> Vec<String> {
+    pool.get()
         .await
         .unwrap()
-        .into_iter()
-        .filter(|i| i.dedupe_key == "handed-link:local/desk")
+        .query(
+            "SELECT text FROM handed_says WHERE handed = $1 ORDER BY id",
+            &[&h.id],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
         .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_from_a_link_not_let_hand_is_held_and_asked_once_then_passed_on_or_dropped() {
+async fn a_request_from_a_link_not_let_hand_is_held_and_asked_once_on_the_floor_then_passed_on_or_dropped(
+) {
+    use crate::desk_floor::{answer, open_needs, Choice, FloorCaller, Sources, Unanswered};
+    use crate::floor::postgres::PgFloorStore;
+    use workforce_desk::floor::{Answer, DecideRef};
+
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
-        const ON: &str = "Desk in Slack to pass this on";
-        let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
-        let gh = mantis(chrono::Utc::now(), 22, "diverged").await;
-        let (boss, crew, d, llm) = boss_on(&base, pool.clone(), &checking(5), &gh).await;
-        let slack = SentToSlack::on(&boss).await;
-        boss.surface_registry.write().await.register(
-            SurfaceKey::workspace("slack", "T1"),
-            Arc::clone(&slack) as _,
-        );
-        their_dm(&boss, &owner());
-        let knows = MemoryKnows::new();
+        with_test_pool(PgFloorStore::build_pool, |floor_pool| async move {
+            const ON: &str = "Desk in Slack to pass this on";
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let gh = mantis(chrono::Utc::now(), 22, "diverged").await;
+            let (boss, crew, d, llm) = boss_on(&base, pool.clone(), &checking(5), &gh).await;
+            let slack = SentToSlack::on(&boss).await;
+            boss.surface_registry.write().await.register(
+                SurfaceKey::workspace("slack", "T1"),
+                Arc::clone(&slack) as _,
+            );
+            their_dm(&boss, &owner());
+            let knows = MemoryKnows::new();
+            let installed =
+                crate::floor::Installed::open(PgFloorStore::with_pool(floor_pool).await.unwrap());
+            let sources = Sources::new(installed, {
+                let d = d.clone();
+                Arc::new(move || Some(d.clone()))
+            });
+            let caller = |personal| FloorCaller {
+                id: owner(),
+                personal,
+            };
+            let hand_needs = async || {
+                open_needs(&crew.state, &sources, &caller(true))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|n| n.id == "hand:local/desk")
+                    .collect::<Vec<_>>()
+            };
 
-        // A link made before: off, and never said.
-        link(&d, None).await;
-        let first = asked("desk", WORDS, None);
-        handed_through(&crew, &d, &knows, &owner(), &first).await;
-        let second = asked("desk", "keep the docs green on track please", None);
-        handed_through(&crew, &d, &knows, &owner(), &second).await;
-        assert_eq!(saying(&slack, "Your Desk asks you first").len(), 2);
-        let asks = hand_asks(&d).await;
-        assert_eq!(asks.len(), 1, "asked once");
-        assert!(
-            asks[0]
-                .text
-                .contains("asked to pass on your request from Slack"),
-            "{}",
-            asks[0].text
-        );
-        assert_eq!(asks[0].options, ["Yes", "No"]);
-        crew.take_handed(
-            &owner(),
-            crate::desk_knows::sync::local_handed("local/desk", "Desk", &first),
-        )
-        .await
-        .unwrap();
-        sync_of(&crew, &d, &knows, &owner())
-            .take("local/desk")
-            .await
-            .unwrap();
-        assert_eq!(asked_with(&llm, &[ON]).await, 0, "held, never delivered");
-
-        // Yes: on, and both passed on.
-        let said = crew.answer_item(asks[0].id, "Yes").await.unwrap();
-        assert!(said.starts_with("Turned on"), "{said}");
-        eventually("both passed on", async || {
-            (asked_with(&llm, &[WORDS, ON]).await == 1
-                && asked_with(&llm, &["keep the docs green", ON]).await == 1)
-                .then_some(())
-        })
-        .await;
-        let rule = d.store().knows_rule("local/desk").await.unwrap().unwrap();
-        assert_eq!(rule.may_hand, Some(true));
-
-        // Never said again, then No: dropped, and told so.
-        pool.get()
-            .await
-            .unwrap()
-            .execute(
-                "UPDATE knows_rules SET may_hand = NULL WHERE agent = 'local/desk'",
-                &[],
+            // A link made before: unset, so off, and never said.
+            link(&d, None).await;
+            let first = asked("desk", WORDS, None);
+            handed_through(&crew, &d, &knows, &owner(), &first).await;
+            let second = asked("desk", "keep the docs green on track please", None);
+            handed_through(&crew, &d, &knows, &owner(), &second).await;
+            assert_eq!(saying(&slack, "Your Desk asks you first, on its Floor").len(), 2);
+            let needs = hand_needs().await;
+            assert_eq!(needs.len(), 1, "asked once");
+            assert_eq!(
+                needs[0].ask,
+                "Desk on this computer's hub asked to pass on 2 requests. May it hand your boss requests?"
+            );
+            let at = DecideRef::Hand {
+                agent: "local/desk".into(),
+            };
+            assert_eq!(needs[0].answer, Answer::Decide { at: at.clone() });
+            assert!(open_needs(&crew.state, &sources, &caller(false))
+                .await
+                .unwrap()
+                .iter()
+                .all(|n| n.id != "hand:local/desk"));
+            let theirs: Vec<String> = d
+                .knows_requests("local/desk")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.words)
+                .collect();
+            assert_eq!(theirs, [WORDS, "keep the docs green on track please"], "theirs to read");
+            crew.take_handed(
+                &owner(),
+                crate::desk_knows::sync::local_handed("local/desk", "Desk", &first),
             )
             .await
             .unwrap();
-        let third = asked("desk", "keep the guide fresh on track please", None);
-        handed_through(&crew, &d, &knows, &owner(), &third).await;
-        let asks = hand_asks(&d).await;
-        assert_eq!(asks.len(), 1);
-        let said = crew.answer_item(asks[0].id, "No").await.unwrap();
-        assert!(said.starts_with("Kept off"), "{said}");
-        sync_of(&crew, &d, &knows, &owner()).says().await;
-        let off = "Your Desk doesn't let me hand your boss requests";
-        assert_eq!(saying(&slack, off).len(), 1);
+            sync_of(&crew, &d, &knows, &owner())
+                .take("local/desk")
+                .await
+                .unwrap();
 
-        // Off: the next is told so at once, never asked.
-        let fourth = asked("desk", "keep the site up on track please", None);
-        handed_through(&crew, &d, &knows, &owner(), &fourth).await;
-        assert_eq!(saying(&slack, off).len(), 2);
-        assert!(hand_asks(&d).await.is_empty());
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert_eq!(asked_with(&llm, &["keep the guide fresh", ON]).await, 0);
-        assert_eq!(asked_with(&llm, &["keep the site up", ON]).await, 0);
+            // The boss sees none of it: not in its DM, its items or its
+            // context, nor in what its next turn is given.
+            crew.run_turn_with(
+                &boss,
+                &owner(),
+                DESK_CHANNEL,
+                "How is the crew doing?",
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(asked_with(&llm, &["How is the crew doing?"]).await > 0, "a turn ran");
+            assert_eq!(asked_with(&llm, &[WORDS]).await, 0);
+            assert_eq!(asked_with(&llm, &["keep the docs green"]).await, 0);
+            for words in [WORDS, "keep the docs green", "asked to pass on"] {
+                let block = super::super::context::block(&boss, DESK_CHANNEL, &owner())
+                    .await
+                    .unwrap_or_default();
+                assert!(!block.contains(words), "{block}");
+                assert!(d
+                    .store()
+                    .items_not_closed(None)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|i| !i.text.contains(words)));
+                let dm = boss.sessions.find(DESK_CHANNEL, &owner()).unwrap().unwrap();
+                assert!(dm.messages.iter().all(|m| !m.content.contains(words)), "{words}");
+            }
+
+            // Only the person says; Yes turns it on, and both are passed on.
+            assert_eq!(
+                answer(&crew.state, &sources, &caller(false), &at, Choice::Allow, None)
+                    .await
+                    .unwrap(),
+                Err(Unanswered::NotYours)
+            );
+            answer(&crew.state, &sources, &caller(true), &at, Choice::Allow, None)
+                .await
+                .unwrap()
+                .unwrap();
+            eventually("both passed on", async || {
+                (asked_with(&llm, &[WORDS, ON]).await == 1
+                    && asked_with(&llm, &["keep the docs green", ON]).await == 1)
+                    .then_some(())
+            })
+            .await;
+            let rule = d.store().knows_rule("local/desk").await.unwrap().unwrap();
+            assert_eq!(rule.may_hand, Some(true));
+            assert!(hand_needs().await.is_empty());
+            let held = async || {
+                pool.get()
+                    .await
+                    .unwrap()
+                    .query_one(
+                        "SELECT count(*) FROM handed WHERE held_at IS NOT NULL",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, i64>(0)
+            };
+            eventually("let go once in the DM", async || (held().await == 0).then_some(())).await;
+            assert_eq!(
+                answer(&crew.state, &sources, &caller(true), &at, Choice::Deny, None)
+                    .await
+                    .unwrap(),
+                Err(Unanswered::AlreadyAnswered),
+                "said already"
+            );
+
+            // Never said again: one held a day is dropped, the person told.
+            pool.get()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE knows_rules SET may_hand = NULL WHERE agent = 'local/desk'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let mut stale = asked("desk", "keep the old thing on track please", None);
+            stale.asked_at -= workforce_desk::handed::HANDED_LIFE + chrono::Duration::minutes(1);
+            knows.hand(&stale).await.unwrap();
+            let kept = crate::desk_knows::sync::local_handed("local/desk", "Desk", &stale);
+            d.store().handed_keep(&kept).await.unwrap();
+            d.store().handed_hold(&kept, "desk").await.unwrap();
+            assert!(hand_needs().await.is_empty(), "never asked of the person");
+            crew.release_handed("local/desk").await.unwrap();
+            assert_eq!(said_on(&pool, &stale).await.len(), 1);
+            assert_eq!(held().await, 0);
+            sync_of(&crew, &d, &knows, &owner()).says().await;
+            assert_eq!(saying(&slack, "held your request a day").len(), 1, "told");
+
+            // No: dropped, and told so.
+            let third = asked("desk", "keep the guide fresh on track please", None);
+            handed_through(&crew, &d, &knows, &owner(), &third).await;
+            assert_eq!(hand_needs().await.len(), 1);
+            answer(&crew.state, &sources, &caller(true), &at, Choice::Deny, None)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_of(&crew, &d, &knows, &owner()).says().await;
+            let off = "Your Desk doesn't let me hand your boss requests";
+            assert_eq!(saying(&slack, off).len(), 1);
+            let log = d.store().knows_log("local/desk").await.unwrap();
+            assert_eq!(log.iter().filter(|e| e.what == "hand").count(), 2, "each said, logged");
+
+            // Off: the next is told so at once, never asked.
+            let fourth = asked("desk", "keep the site up on track please", None);
+            handed_through(&crew, &d, &knows, &owner(), &fourth).await;
+            assert_eq!(saying(&slack, off).len(), 2);
+            assert!(hand_needs().await.is_empty());
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(asked_with(&llm, &["keep the guide fresh", ON]).await, 0);
+            assert_eq!(asked_with(&llm, &["keep the site up", ON]).await, 0);
+        })
+        .await;
     })
     .await;
 }

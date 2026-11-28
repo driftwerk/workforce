@@ -32,9 +32,7 @@ use eyre::Result;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Scope;
 use workforce_desk::crew::one_line;
-use workforce_desk::handed::{agrees, covers, Handed, Kept, WORDS_MAX};
-use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
-use workforce_desk::open_item_store::Opened;
+use workforce_desk::handed::{agrees, covers, Handed, Kept, HANDED_LIFE, WORDS_MAX};
 use workforce_desk::plan::PlanState;
 use workforce_desk::Speaker;
 
@@ -89,54 +87,11 @@ pub(crate) fn delivering(agent: &str) -> Vec<Uuid> {
         .collect()
 }
 
-/// What the person's ask, whether an agent may hand their boss requests,
-/// is kept by, before the agent: one open at a time for each.
-const HAND_ASK: &str = "handed-link:";
-const YES: &str = "Yes";
-const NO: &str = "No";
-const ONLY_YOU: &str = "Only you can let an agent elsewhere hand your boss requests.";
-
 /// What the person is told where they asked while `h` waits for their
-/// word in Desk, its boss `boss`.
-fn held_word(boss: &str) -> String {
-    format!("Your Desk asks you first, in {boss}'s DM there, whether I may hand your boss requests. Say yes there and it's passed on; no, and it's dropped.")
-}
-
-/// The person's ask in their boss's DM: may `h`'s agent hand their boss
-/// requests, as it just asked to.
-fn hand_ask(h: &Handed) -> String {
-    let (hub, _) = h.agent.split_once('/').unwrap_or((h.agent.as_str(), ""));
-    let at = if hub == workforce_desk::rooms::LOCAL_HUB {
-        "on this computer's hub".to_string()
-    } else {
-        format!("on {}", one_line(hub, 64))
-    };
-    format!(
-        "{name} {at} asked to pass on your request from {place}: “{words}”. May {name} hand your boss requests from you? Desk holds this one until you say.",
-        name = h.agent_name,
-        place = h.place,
-        words = one_line(&h.words, 200),
-    )
-}
-
-/// The agent the person's ask `key` is about.
-fn hand_ask_agent(key: &str) -> Option<&str> {
-    key.strip_prefix(HAND_ASK)
-}
-
-/// Whether `answer` to `item` is the person's word on an agent handing
-/// their boss requests: Desk keeps it, never the boss.
-pub(super) fn hand_answers(item: &OpenItem, answer: &str) -> Option<bool> {
-    hand_ask_agent(&item.dedupe_key)?;
-    let answer = answer.trim();
-    if answer.eq_ignore_ascii_case(YES) {
-        Some(true)
-    } else if answer.eq_ignore_ascii_case(NO) {
-        Some(false)
-    } else {
-        None
-    }
-}
+/// word in Desk.
+const HELD: &str = "Your Desk asks you first, on its Floor, whether I may hand your boss requests: say yes there within a day and it's passed on; no, and it's dropped.";
+/// What they are told of a request held a day without their word.
+const HELD_TOO_LONG: &str = "Your Desk held your request a day without your word on whether I may hand your boss requests, so it was dropped. In Desk, open my settings, and under What they see turn on Hand your boss requests. Then ask me again.";
 
 /// What the person is told of a request boss `boss` holds whose answer
 /// was lost: Desk stopped while its turn ran.
@@ -197,7 +152,9 @@ fn place_of(session: &str) -> Option<Place> {
 /// theirs it came in, when it didn't come in the DM itself.
 pub(super) struct Agreed {
     pub at: DateTime<Utc>,
-    pub handed: Vec<(String, Uuid)>,
+    /// Each request, by agent and id, with when it was delivered: oldest
+    /// first.
+    pub handed: Vec<(String, Uuid, DateTime<Utc>)>,
 }
 
 impl CrewHub {
@@ -233,7 +190,10 @@ impl CrewHub {
         };
         let may_hand = store.knows_rule(&h.agent).await?.and_then(|k| k.may_hand);
         match may_hand {
-            Some(true) => self.hand_on(person, h, boss.0, name),
+            Some(true) => {
+                self.hand_on(person, h, boss.0, name);
+                Ok(())
+            }
             Some(false) => store.handed_say(&h, NOT_ON).await,
             None => self.hold_handed(&boss.0, &h).await,
         }
@@ -247,14 +207,14 @@ impl CrewHub {
         h: Handed,
         service: Arc<AgentService>,
         name: Option<String>,
-    ) -> Result<()> {
+    ) {
         let h = Handed {
             boss: Some(service.agent_id.to_string()),
             delivered_at: Some(Utc::now().trunc_subsecs(6)),
             ..h
         };
         let Some(delivering) = Delivering::begin(&h) else {
-            return Ok(());
+            return;
         };
         let crew = Arc::clone(self);
         let owner = person.to_string();
@@ -265,96 +225,80 @@ impl CrewHub {
             crew.deliver_handed(&service, &owner, &h, name.as_deref())
                 .await;
         });
-        Ok(())
     }
 
     /// `h` held for the person's word on its agent handing their boss
-    /// requests: asked once in boss `service`'s DM, and the person told
-    /// where they asked.
+    /// requests, for boss `service`: asked on their Floor alone
+    /// ([`workforce_desk::Desk::hand_needs`]), never in a boss's DM or
+    /// its items, and the person told where they asked.
     async fn hold_handed(&self, service: &AgentService, h: &Handed) -> Result<()> {
         let store = self.desk.store();
-        let boss = service.agent_id.as_str();
-        store.handed_hold(h, boss).await?;
-        let mut new = NewItem::ask(boss, OpenKind::Ask, None, &hand_ask(h));
-        new.dedupe_key = format!("{HAND_ASK}{}", h.agent);
-        new.options = vec![YES.into(), NO.into()];
-        new.cant_decide = Some(ONLY_YOU.into());
-        if let Opened::New(i) = store.item_open(&new).await? {
-            self.post_item(boss, &i, super::items::needs_you(&i), Vec::new())
-                .await;
-        }
-        store.handed_say(h, &held_word(&name_of(service))).await
+        store.handed_hold(h, service.agent_id.as_str()).await?;
+        store.handed_say(h, HELD).await
     }
 
-    /// The requests of agent `agent` held for the person's word, once they
-    /// said it (on its ask or in What they see): delivered when it may hand
-    /// their boss requests, else dropped, the person told. Its ask is
-    /// closed then.
+    /// The requests of agent `agent` held for the person's word: one held
+    /// longer than [`HANDED_LIFE`] dropped, the person told; the rest, once
+    /// they said it (on the Floor or in What they see), delivered when it
+    /// may hand their boss requests, else dropped, the person told. One
+    /// delivered is held until its words are in the boss's DM.
     pub(crate) async fn release_handed(self: &Arc<Self>, agent: &str) -> Result<()> {
         let store = self.desk.store();
+        let held = store.handed_held(agent).await?;
+        if held.is_empty() {
+            return Ok(());
+        }
+        let since = Utc::now() - HANDED_LIFE;
+        let (old, held): (Vec<Handed>, Vec<Handed>) =
+            held.into_iter().partition(|h| h.asked_at <= since);
+        for h in old {
+            store.handed_say(&h, HELD_TOO_LONG).await?;
+            store.handed_unhold(&h).await?;
+        }
         let Some(on) = store.knows_rule(agent).await?.and_then(|k| k.may_hand) else {
             return Ok(());
         };
-        let held = store.handed_held(agent).await?;
         let person = self.person(None);
         for h in held {
-            let handed = match (on, &person) {
+            let refused = match (on, &person) {
                 (true, Some(p)) => match self.handed_boss(h.session.as_deref()) {
-                    Ok((boss, name)) => self.hand_on(p, h.clone(), boss.0, name),
-                    Err(why) => store.handed_say(&h, &why).await,
+                    Ok((boss, name)) => {
+                        self.hand_on(p, h, boss.0, name);
+                        continue;
+                    }
+                    Err(why) => why,
                 },
-                (true, None) => store.handed_say(&h, OWNER_UNKNOWN).await,
-                (false, _) => store.handed_say(&h, NOT_ON).await,
+                (true, None) => OWNER_UNKNOWN.to_string(),
+                (false, _) => NOT_ON.to_string(),
             };
-            match handed {
-                Ok(()) => store.handed_unhold(&h).await?,
-                Err(e) => {
-                    tracing::warn!(handed = %h.id, error = %format!("{e:#}"), "a held request wasn't let go; it is tried again")
-                }
-            }
+            store.handed_say(&h, &refused).await?;
+            store.handed_unhold(&h).await?;
         }
-        let why = if on {
-            "You let it hand your boss requests."
-        } else {
-            "You didn't let it hand your boss requests."
-        };
-        store
-            .item_close_of_key(&format!("{HAND_ASK}{agent}"), ClosedBy::Lapsed, why)
-            .await?;
         Ok(())
     }
 
-    /// The person's `answer` to `closed`, when it asks whether an agent may
-    /// hand their boss requests: kept, and what it held let go.
-    pub(super) async fn hand_answer(
+    /// The person's word on the Floor (`on`) on whether agent `agent` may
+    /// hand their boss requests, asked when it first did: kept, and what it
+    /// held let go.
+    pub(crate) async fn hand_decide(
         self: &Arc<Self>,
-        closed: &OpenItem,
-        answer: &str,
-    ) -> Option<String> {
-        let on = hand_answers(closed, answer)?;
-        let agent = hand_ask_agent(&closed.dedupe_key)?;
+        agent: &str,
+        on: bool,
+    ) -> Result<Result<(), crate::desk_floor::Unanswered>> {
+        use crate::desk_floor::Unanswered;
         let store = self.desk.store();
-        let kept = match store.knows_hand_put(agent, on, Utc::now()).await {
-            Ok(kept) => kept,
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "the person's word on an agent handing requests wasn't kept");
-                if let Err(e) = store.item_reopen(closed.id).await {
-                    tracing::warn!(error = %format!("{e:#}"), "an ask whose answer wasn't kept wasn't opened again");
-                }
-                return Some("Desk couldn't keep that just now. Try again.".into());
-            }
-        };
-        if !kept {
-            return Some("That agent isn't linked any more, so nothing changed.".into());
+        match store.knows_rule(agent).await? {
+            None => return Ok(Err(Unanswered::Unknown)),
+            Some(k) if k.may_hand.is_some() => return Ok(Err(Unanswered::AlreadyAnswered)),
+            Some(_) => {}
+        }
+        if !store.knows_hand_put(agent, on, Utc::now()).await? {
+            return Ok(Err(Unanswered::Unknown));
         }
         if let Err(e) = self.release_handed(agent).await {
             tracing::warn!(error = %format!("{e:#}"), "what an agent handed wasn't let go; Desk's next pass does it");
         }
-        Some(if on {
-            "Turned on: it may hand your boss requests, and what it asked is passed on now. You can turn it off in its settings, under What they see.".into()
-        } else {
-            "Kept off: what it asked was dropped, and it was told. You can turn it on in its settings, under What they see.".into()
-        })
+        Ok(Ok(()))
     }
 
     /// The boss a request about `session` goes to, with the session's
@@ -409,6 +353,14 @@ impl CrewHub {
         let boss = service.agent_id.as_str();
         let store = self.desk.store();
         let at = h.delivered_at.unwrap_or_else(Utc::now);
+        let unhold = |h: &Handed| {
+            let h = h.clone();
+            async move {
+                if let Err(e) = store.handed_unhold(&h).await {
+                    tracing::warn!(handed = %h.id, error = %format!("{e:#}"), "a handed request held wasn't let go");
+                }
+            }
+        };
         let (kept, in_dm) = tokio::sync::oneshot::channel();
         let ran = self.run_dm_turn_queued(service, owner, || {
             let (author, told) = (author.clone(), told.as_str());
@@ -434,6 +386,7 @@ impl CrewHub {
                 if let Err(e) = store.handed_delivered(h, boss, at).await {
                     tracing::warn!(handed = %h.id, error = %format!("{e:#}"), "where a handed request went wasn't kept");
                 }
+                unhold(h).await;
             }
             saved
         };
@@ -455,6 +408,10 @@ impl CrewHub {
         };
         if let Err(e) = store.handed_say(h, &said).await {
             tracing::warn!(handed = %h.id, error = %format!("{e:#}"), "a handed request's word back wasn't kept");
+        }
+        // Never in the DM, it was said so: held no more, never handed again.
+        if !saved {
+            unhold(h).await;
         }
     }
 
@@ -519,35 +476,42 @@ impl CrewHub {
             .handed_of_boss(boss)
             .await
             .unwrap_or_default();
-        let mut fit: Vec<(DateTime<Utc>, (String, Uuid))> = running
+        let mut fit: Vec<(DateTime<Utc>, String, Uuid)> = running
             .into_iter()
             .chain(kept)
             .filter(|h| workforce_desk::goal::says_goal(&h.words, quote) && agrees(h, goal))
             .filter_map(|h| {
                 let at = h.delivered_at.filter(|at| *at > since)?;
-                Some((at, (h.agent, h.id)))
+                Some((at, h.agent, h.id))
             })
             .collect();
         fit.sort();
-        fit.dedup_by(|a, b| a.1 == b.1);
+        fit.dedup_by(|a, b| (&a.1, a.2) == (&b.1, b.2));
         let at = fit.first()?.0;
         Some(Agreed {
             at,
-            handed: fit.into_iter().map(|(_, k)| k).collect(),
+            handed: fit
+                .into_iter()
+                .map(|(at, agent, id)| (agent, id, at))
+                .collect(),
         })
     }
 
     /// The first of the requests `a` agreed on that no plan claimed yet,
-    /// claimed now for the plan about to be saved: none when the person
+    /// claimed now for the plan about to be saved, with when it was
+    /// delivered, which is when the person agreed it: none when they
     /// agreed it in the DM itself.
-    pub(super) async fn claim_handed(&self, a: &Agreed) -> Result<Option<(String, Uuid)>, String> {
+    pub(super) async fn claim_handed(
+        &self,
+        a: &Agreed,
+    ) -> Result<Option<((String, Uuid), DateTime<Utc>)>, String> {
         if a.handed.is_empty() {
             return Ok(None);
         }
         let store = self.desk.store();
-        for (agent, id) in &a.handed {
+        for (agent, id, at) in &a.handed {
             match store.handed_use(agent, *id).await {
-                Ok(true) => return Ok(Some((agent.clone(), *id))),
+                Ok(true) => return Ok(Some(((agent.clone(), *id), *at))),
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "a handed request couldn't be claimed");

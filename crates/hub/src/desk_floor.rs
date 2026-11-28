@@ -495,6 +495,15 @@ fn memory_needs(sources: &Sources, caller: &FloorCaller) -> Vec<Need> {
     }
 }
 
+/// Whether an agent elsewhere may hand the person who holds the Desk's
+/// boss requests, asked when one first did: only they say.
+async fn hand_needs(sources: &Sources, caller: &FloorCaller) -> Vec<Need> {
+    match (sources.desk)() {
+        Some(desk) if caller.personal => desk.hand_needs().await,
+        _ => Vec::new(),
+    }
+}
+
 /// The questions sessions asked on the Desk's lines that wait on the
 /// person who holds it.
 fn line_needs(sources: &Sources, caller: &FloorCaller) -> Vec<Need> {
@@ -550,6 +559,7 @@ fn needs_of(
     sources: &Sources,
     caller: &FloorCaller,
     turns: &[Turn],
+    hand: Vec<Need>,
     now: DateTime<Utc>,
 ) -> eyre::Result<Vec<Need>> {
     // What a session its boss has waits on goes to that boss first, never
@@ -572,6 +582,7 @@ fn needs_of(
             .chain(plan_needs(sources, caller))
             .chain(line_needs(sources, caller))
             .chain(memory_needs(sources, caller))
+            .chain(hand)
             .collect(),
     ))
 }
@@ -591,6 +602,7 @@ pub(crate) async fn open_needs(
         sources,
         caller,
         &turns(state, sources, caller, now - RECENT).await?,
+        hand_needs(sources, caller).await,
         now,
     )
 }
@@ -673,7 +685,8 @@ async fn floor_view(State(r): S, headers: HeaderMap, Query(q): Query<FloorQuery>
     };
     let read = async {
         let turns = turns(&r.state, &sources, &caller, day.min(now - RECENT)).await?;
-        let needs = needs_of(&r.state, &sources, &caller, &turns, now)?;
+        let hand = hand_needs(&sources, &caller).await;
+        let needs = needs_of(&r.state, &sources, &caller, &turns, hand, now)?;
         let scope = caller.scope();
         let gists = sources.floor.store.gists(&scope).await.unwrap_or_else(|e| {
             tracing::warn!(target: "floor", error = %format!("{e:#}"), "reading the gists failed");
@@ -911,6 +924,22 @@ pub(crate) async fn answer(
                 Err(DeskError::Invalid(_)) => Ok(Err(Unanswered::NotOffered)),
                 Err(e) => Err(e.into()),
             }
+        }
+        DecideRef::Hand { agent } => {
+            // The person's alone: what an agent elsewhere may hand their
+            // boss is never a boss's to say.
+            if !caller.personal {
+                return Ok(Err(Unanswered::NotYours));
+            }
+            let Some(crew) = crate::desk_crew::for_state_ref(state) else {
+                return Ok(Err(Unanswered::Unknown));
+            };
+            let allow = match choice {
+                Choice::Allow => true,
+                Choice::Deny => false,
+                Choice::AllowForSession | Choice::Cancel => return Ok(Err(Unanswered::NotOffered)),
+            };
+            Ok(crew.hand_decide(agent, allow).await?)
         }
         DecideRef::Config { agent_id, hash } => {
             use crate::agent_config_write::{keep_saved, use_changed, Refused};
