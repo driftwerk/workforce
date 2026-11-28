@@ -69,6 +69,11 @@ pub struct HeldRequest {
     pub asked_at: DateTime<Utc>,
 }
 
+/// What the Floor's need, and its Needs you event, whether an agent
+/// elsewhere may hand the person's boss requests is kept by, before the
+/// agent.
+pub const HAND_NEED: &str = "hand:";
+
 /// The Floor's ask whether the agent of `first`, the oldest of the `n`
 /// requests it holds, may hand the person's boss requests.
 fn hand_need(first: &crate::handed::Handed, n: usize) -> Need {
@@ -84,11 +89,11 @@ fn hand_need(first: &crate::handed::Handed, n: usize) -> Need {
         n => format!("{n} requests"),
     };
     Need {
-        id: format!("hand:{}", first.agent),
+        id: format!("{HAND_NEED}{}", first.agent),
         kind: NeedKind::Approval,
         who: Who {
             kind: crew::PartyKind::Desk,
-            id: format!("hand:{}", first.agent),
+            id: format!("{HAND_NEED}{}", first.agent),
             name: name.clone(),
             engine: None,
         },
@@ -245,6 +250,26 @@ impl Desk {
                 asked_at: h.asked_at,
             })
             .collect())
+    }
+
+    /// Notes in Needs you that agent `h.agent` asked, with `h`, to hand the
+    /// person's boss requests before they said whether it may: Desk's
+    /// words alone, by the Floor need's id, so it lists while that is open.
+    pub fn hand_asked(&self, h: &crate::handed::Handed) {
+        let it = crew::Party {
+            kind: crew::PartyKind::Desk,
+            id: format!("{HAND_NEED}{}", h.agent),
+            name: crew::one_line(&h.agent_name, 64),
+            engine: None,
+            origin: None,
+        };
+        let text = format!(
+            "{} asked to pass on a request from {}: may it hand your boss requests?",
+            it.name,
+            crew::one_line(&h.place, 32)
+        );
+        let id = it.id.clone();
+        self.note(crew::Event::new(crew::Kind::NeedsYou, it.clone(), Some(it), text).approval(id));
     }
 
     /// The Floor's need for each agent elsewhere that asked to hand the

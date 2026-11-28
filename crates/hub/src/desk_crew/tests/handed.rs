@@ -523,6 +523,24 @@ async fn a_request_from_a_link_not_let_hand_is_held_and_asked_once_on_the_floor_
                 needs[0].ask,
                 "Desk on this computer's hub asked to pass on 2 requests. May it hand your boss requests?"
             );
+            // Needs you lists it once, in Desk's words alone.
+            let hand_events = async || {
+                d.activity(workforce_desk::crew::Filter::NeedsYou, None, 50)
+                    .await
+                    .unwrap()
+                    .events
+                    .into_iter()
+                    .filter(|e| e.subject.as_ref().is_some_and(|s| s.id == "hand:local/desk"))
+                    .collect::<Vec<_>>()
+            };
+            eventually("noted in Needs you", async || {
+                (!hand_events().await.is_empty()).then_some(())
+            })
+            .await;
+            let noted = hand_events().await;
+            assert_eq!(noted.len(), 1, "noted once");
+            assert_eq!(noted[0].approval_id.as_deref(), Some("hand:local/desk"));
+            assert!(!noted[0].text.contains("Mantis"), "{}", noted[0].text);
             let at = DecideRef::Hand {
                 agent: "local/desk".into(),
             };
