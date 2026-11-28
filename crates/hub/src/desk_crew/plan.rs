@@ -34,7 +34,7 @@ use workforce_desk::crew::{
     self, By, Crew as _, Extras, Kind, MachineSession, MentionedPlan, Party, PartyKind,
 };
 use workforce_desk::model::{DeskEvent, Engine, Exited, SessionState};
-use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
+use workforce_desk::open_item::{NewItem, OpenItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::{self, Closing, Draft, DraftTicket, Plan, PlanState, PlanTicket};
 use workforce_desk::{plan_group, Changed, NewPlan, PlanDetail, PlanEdit, UNGROUPED_NAME};
@@ -3576,7 +3576,8 @@ impl CrewHub {
     /// end or remove a plan, does: none when it isn't one, or the answer
     /// isn't one of its buttons. One that couldn't be done is asked again
     /// while its plan is still there to end or remove; one whose plan has
-    /// finished, ended or gone meanwhile lapses.
+    /// finished, ended or gone meanwhile stays the person's answer, said
+    /// to have come too late.
     pub(super) async fn ending_answer(
         &self,
         closed: &OpenItem,
@@ -3607,19 +3608,20 @@ impl CrewHub {
             Err(workforce_desk::DeskError::NotFound) => true,
             Err(_) => false,
         };
-        let kept = match gone {
-            true => store
-                .item_closed_as(closed.id, ClosedBy::Lapsed, ENDING_LAPSED)
+        let kept = match (gone, closed.closed_why.as_deref()) {
+            (true, Some(was)) => store
+                .item_answer_reworded(closed.id, was, &format!("{was}. {ENDING_LAPSED}"))
                 .await
                 .map(|_| ()),
-            false => store.item_reopen(closed.id).await.map(|_| ()),
+            (true, None) => Ok(()),
+            (false, _) => store.item_reopen(closed.id).await.map(|_| ()),
         };
         if let Err(e) = kept {
-            tracing::warn!(error = %format!("{e:#}"), gone, "an ending ask whose answer didn't take wasn't lapsed or opened again");
+            tracing::warn!(error = %format!("{e:#}"), gone, "an ending ask whose answer didn't take wasn't said to be too late or opened again");
         }
         Some(match gone {
             true => Ok(format!(
-                "{ENDING_LAPSED}, so there's nothing left to {}.",
+                "{ENDING_LAPSED}, so there was nothing left to {}.",
                 ending.as_str()
             )),
             false => Err(e),
@@ -3691,9 +3693,9 @@ impl CrewHub {
 const ENDING_KEEP: &str = "Keep";
 /// How long after the person's Keep its boss doesn't ask the same again.
 const KEPT_FOR: chrono::Duration = chrono::Duration::hours(6);
-/// Why Desk's question to end or remove a plan lapsed, answered as its
-/// plan finished, ended or went.
-const ENDING_LAPSED: &str = "Its plan has finished or ended";
+/// What came of the person's End or Remove on Desk's question, answered
+/// as its plan finished, ended or went.
+const ENDING_LAPSED: &str = "Its plan had already finished or ended";
 
 /// The plan Desk's question `item` asks about ending or removing, and
 /// whether the person's `answer` there does it (its End or Remove) or not

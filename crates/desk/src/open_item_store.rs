@@ -682,15 +682,16 @@ impl DeskStore {
             .transpose()
     }
 
-    /// Says closed item `id` closed as `by` says, for `why`, instead: false
-    /// when it isn't closed.
-    pub async fn item_closed_as(&self, id: Uuid, by: ClosedBy, why: &str) -> Result<bool> {
+    /// Says what came of the person's answer to closed item `id`, closed
+    /// with it for `was`: its why is `why` from now. False when it isn't
+    /// closed by the person for `was`.
+    pub async fn item_answer_reworded(&self, id: Uuid, was: &str, why: &str) -> Result<bool> {
         let client = self.pool().get().await?;
         let n = client
             .execute(
-                "UPDATE boss_open_items SET closed_by = $2, closed_why = $3, changed_at = now() \
-                 WHERE id = $1 AND state = 'closed'",
-                &[&id, &by.as_str(), &why],
+                "UPDATE boss_open_items SET closed_why = $3, changed_at = now() \
+                 WHERE id = $1 AND state = 'closed' AND closed_by = 'person' AND closed_why = $2",
+                &[&id, &was, &why],
             )
             .await?;
         Ok(n == 1)

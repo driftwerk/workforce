@@ -570,7 +570,7 @@ async fn the_bosss_ending_question_is_desks_and_only_the_persons_answer_there_en
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_end_answered_as_the_plan_finishes_lapses_its_question_rather_than_asking_again() {
+async fn an_end_answered_as_the_plan_finishes_stays_the_persons_answer_and_isnt_asked_again() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
@@ -617,10 +617,10 @@ async fn an_end_answered_as_the_plan_finishes_lapses_its_question_rather_than_as
         let said = crew.ending_answer(&closed, "End").await.unwrap();
         assert_eq!(
             said.unwrap(),
-            "Its plan has finished or ended, so there's nothing left to end."
+            "Its plan had already finished or ended, so there was nothing left to end."
         );
         assert!(d.store().items_keyed_from(&key).await.unwrap().is_empty(), "not asked again");
-        let lapsed = d
+        let theirs = d
             .store()
             .items_closed_since(&item.boss, item.opened_at, 10)
             .await
@@ -628,8 +628,16 @@ async fn an_end_answered_as_the_plan_finishes_lapses_its_question_rather_than_as
             .into_iter()
             .find(|i| i.id == item.id)
             .expect("its question");
-        assert_eq!(lapsed.closed_by, Some(workforce_desk::open_item::ClosedBy::Lapsed));
-        assert_eq!(lapsed.closed_why.as_deref(), Some("Its plan has finished or ended"));
+        let why = "You answered: End. Its plan had already finished or ended";
+        assert_eq!(theirs.closed_by, Some(workforce_desk::open_item::ClosedBy::Person));
+        assert_eq!(theirs.closed_why.as_deref(), Some(why));
+        let (_, last) = d
+            .store()
+            .item_last_by_person(&item.boss, &key)
+            .await
+            .unwrap()
+            .expect("the person's answer");
+        assert_eq!(last, why);
     })
     .await;
 }
