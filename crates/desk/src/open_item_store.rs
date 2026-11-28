@@ -682,6 +682,21 @@ impl DeskStore {
             .transpose()
     }
 
+    /// Says what came of the person's answer to closed item `id`, closed
+    /// with it for `was`: its why is `why` from now. False when it isn't
+    /// closed by the person for `was`.
+    pub async fn item_answer_reworded(&self, id: Uuid, was: &str, why: &str) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let n = client
+            .execute(
+                "UPDATE boss_open_items SET closed_why = $3, changed_at = now() \
+                 WHERE id = $1 AND state = 'closed' AND closed_by = 'person' AND closed_why = $2",
+                &[&id, &was, &why],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
     /// Closes the item of the session question `message`, if one is open:
     /// the item as closed.
     pub async fn item_close_of_line(
@@ -745,6 +760,32 @@ impl DeskStore {
                  closed_by = $2, closed_why = $3 \
                  WHERE left(dedupe_key, length($1)) = $1 AND state <> 'closed'",
                 &[&prefix, &by.as_str(), &why],
+            )
+            .await?)
+    }
+
+    /// Whether a boss's item about plan `plan` is still open: a question of
+    /// its boss's the person hasn't answered.
+    pub async fn plan_asks_open(&self, plan: Uuid) -> Result<bool> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM boss_open_items WHERE plan = $1 AND state <> 'closed')",
+                &[&plan],
+            )
+            .await?
+            .get(0))
+    }
+
+    /// Closes every boss's item not closed about plan `plan`, as lapsed for
+    /// `why`: how many.
+    pub async fn items_close_of_plan(&self, plan: Uuid, why: &str) -> Result<u64> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .execute(
+                "UPDATE boss_open_items SET state = 'closed', closed_at = now(), changed_at = now(), \
+                 closed_by = $2, closed_why = $3 WHERE plan = $1 AND state <> 'closed'",
+                &[&plan, &ClosedBy::Lapsed.as_str(), &why],
             )
             .await?)
     }
