@@ -483,10 +483,10 @@ async fn history_comes_beside_the_comments_and_comments_past_a_page_are_read() {
         assert_eq!(
             got["history"],
             json!([
-                { "at": "2026-11-01T09:00:00Z", "actor": "Dana Kim", "by": "remote", "kind": "created" },
-                { "at": "2026-11-02T09:00:00Z", "actor": "Dana Kim", "by": "remote", "kind": "state",
+                { "at": "2026-11-01T09:00:00Z", "actor": "Dana Kim", "actorId": "acc-dana", "by": "remote", "kind": "created" },
+                { "at": "2026-11-02T09:00:00Z", "actor": "Dana Kim", "actorId": "acc-dana", "by": "remote", "kind": "state",
                   "from": "To Do", "to": "In Progress" },
-                { "at": "2026-11-03T09:00:00Z", "actor": "Sam", "by": "remote", "kind": "assignee", "to": "Sam" },
+                { "at": "2026-11-03T09:00:00Z", "actor": "Sam", "actorId": crate::desk_board_sync::tests::SAM_ACCOUNT, "by": "remote", "kind": "assignee", "to": "Sam" },
             ]),
             "on the person's own key, their account's changes are theirs"
         );

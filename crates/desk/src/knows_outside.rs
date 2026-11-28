@@ -205,7 +205,9 @@ pub fn ticket_outside(t: &Ticket, b: &Board, w: Writers<'_>) -> Option<String> {
         });
     // What a boss's turn rewrote of it here, through Desk.
     let rewritten = || match w.stamps.get(&t.id) {
-        Some(Some(read)) => Some(format!("{key}, written by a boss's turn that had read {read}")),
+        Some(Some(read)) => Some(format!(
+            "{key}, written by a boss's turn that had read {read}"
+        )),
         _ => None,
     };
     match theirs {

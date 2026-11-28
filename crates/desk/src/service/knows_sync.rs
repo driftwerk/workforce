@@ -802,7 +802,16 @@ mod tests {
 
             // A backlog going once more never holds new work behind it.
             for n in 0..3 {
-                turn(&store, s, &format!("old-{n}"), 30 - n, "person", "fix it", serde_json::json!([])).await;
+                turn(
+                    &store,
+                    s,
+                    &format!("old-{n}"),
+                    30 - n,
+                    "person",
+                    "fix it",
+                    serde_json::json!([]),
+                )
+                .await;
             }
             let backlog = pending().await;
             assert_eq!(backlog.len(), 3);
@@ -815,7 +824,16 @@ mod tests {
                 .execute("UPDATE knows_sent SET outside_said = false", &[])
                 .await
                 .unwrap();
-            turn(&store, s, "new", 1, "person", "ship it", serde_json::json!([])).await;
+            turn(
+                &store,
+                s,
+                "new",
+                1,
+                "person",
+                "ship it",
+                serde_json::json!([]),
+            )
+            .await;
             let small = Gather { items: 2, ..CAP };
             let first: Vec<String> = d
                 .knows_pending("patchwork/lattice", &rule, &small, &Hide, None, Utc::now())

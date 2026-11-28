@@ -158,12 +158,7 @@ pub fn writer_of(system: System, answer: &Value) -> Option<String> {
 
 /// Who made a change: Desk, when it was the account Desk writes with;
 /// GitHub's app; or whoever there.
-fn who(
-    id: Option<&str>,
-    name: Option<String>,
-    app: bool,
-    writer: Option<&str>,
-) -> Who {
+fn who(id: Option<&str>, name: Option<String>, app: bool, writer: Option<&str>) -> Who {
     let id = id.map(str::trim).filter(|i| !i.is_empty());
     let kept = id.map(str::to_string);
     if id.is_some() && id == writer {
@@ -204,11 +199,7 @@ fn linked_key(words: &str) -> String {
 }
 
 /// One changelog item as an event, or none for noise.
-fn jira_item(
-    at: DateTime<Utc>,
-    who: &Who,
-    item: &Value,
-) -> Option<HistoryEvent> {
+fn jira_item(at: DateTime<Utc>, who: &Who, item: &Value) -> Option<HistoryEvent> {
     let field = text(&item["field"])?;
     let lower = field.to_lowercase();
     if JIRA_NOISE.contains(&lower.as_str()) {
