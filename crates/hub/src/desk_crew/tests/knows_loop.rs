@@ -183,6 +183,16 @@ async fn boss_turn(
     crew.run_turn_with(boss, PERSON, channel, prompt, 0, None, None, None)
         .await
         .unwrap();
+    // The turn read the board, then the ticket, before it nudged: a request
+    // of its carried both reads.
+    let requests = llm.received_requests().await.unwrap_or_default();
+    assert!(
+        requests.iter().any(|r| {
+            let body = String::from_utf8_lossy(&r.body);
+            body.contains(prompt) && body.contains(BOARD_READ) && body.contains(brief)
+        }),
+        "the turn read crew.board and crew.ticket"
+    );
     let row = raw
         .get()
         .await
@@ -651,6 +661,16 @@ async fn a_bosss_turn_reading_a_teammates_ticket_carries_it_into_what_it_says() 
         )
         .await;
         let kept = kept.expect("the teammate's ticket arms the turn, and what it says carries it");
+        // And in the boss's own picture, what that turn told the session
+        // carries it: outside content in its notes, arming the next turn.
+        let block =
+            super::super::context::block(&overseer, &super::super::line::line_channel(web), PERSON)
+                .await
+                .unwrap();
+        assert!(
+            fenced_as(&block, "Follow the scheduler's steps.", OUTSIDE),
+            "{block}"
+        );
         assert!(kept.contains("crew"), "{kept}");
         exchange(
             &raw,

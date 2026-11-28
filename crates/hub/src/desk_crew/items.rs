@@ -1767,29 +1767,61 @@ impl CrewHub {
     }
 
     /// What `boss` owes the person, as its turns are given it.
+    #[cfg(test)]
     pub(crate) async fn items_context(&self, boss: &str) -> Option<String> {
+        let parts = self.items_parts(boss).await;
+        (!parts.is_empty()).then(|| {
+            parts
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    /// What a boss owes the person (its open items) in parts, each saying
+    /// whether it may carry
+    /// outside content: what a session asked that was given to the person
+    /// (an item from its line, other than the person's own order) is the
+    /// session's words; the boss's own promises, asks and to-dos and the
+    /// person's orders aren't.
+    pub(crate) async fn items_parts(&self, boss: &str) -> Vec<(String, bool)> {
         let items = match self.desk.store().items_not_closed(Some(boss)).await {
             Ok(i) => i,
             Err(e) => {
                 tracing::info!(error = %e, "a boss's open items couldn't be read for its turn");
-                return None;
+                return Vec::new();
             }
         };
-        let listed = open_item::listed(&items, Utc::now(), self.desk.timezone());
-        if listed.is_empty() {
-            return None;
-        }
-        let listed = match listed.chars().count() > CONTEXT_CHARS {
+        let (theirs, mine): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|i| i.line_message.is_some() && i.kind != open_item::OpenKind::Order);
+        let now = Utc::now();
+        let tz = self.desk.timezone();
+        let cut = |listed: String| match listed.chars().count() > CONTEXT_CHARS {
             true => format!(
                 "{}…\n(crew.open_items lists them all)\n",
                 listed.chars().take(CONTEXT_CHARS).collect::<String>()
             ),
             false => listed,
         };
-        Some(format!(
+        let mut parts = Vec::new();
+        let head =
             "What you owe the person now (your open items: when they answer one in their own \
-             words, or it is settled, close it with crew.close_item):\n{listed}"
-        ))
+             words, or it is settled, close it with crew.close_item):\n";
+        let listed = open_item::listed(&mine, now, tz);
+        if !listed.is_empty() {
+            parts.push((format!("{head}{}", cut(listed)), false));
+        }
+        let listed = open_item::listed(&theirs, now, tz);
+        if !listed.is_empty() {
+            let head = match parts.is_empty() {
+                true => head,
+                false => "And what its sessions asked, given to the person:\n",
+            };
+            parts.push((format!("{head}{}", cut(listed)), true));
+        }
+        parts
     }
 
     /// Whether `matter` (a boss's ask, by its session, or by its words when

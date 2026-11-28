@@ -4037,6 +4037,10 @@ async fn every_turn_of_the_boss_is_given_the_same_block_and_its_posts_survive_a_
         let mut account = workforce_desk::account::Account::new(s.id, "", chrono::Utc::now());
         account.purpose = PURPOSE.into();
         account.now = "Waiting for CI on the fix.".into();
+        // Desk's model wrote it: Desk's own summary (one written plainly
+        // from the session's words is the session's,
+        // `a_plain_account_is_the_sessions_words_and_a_models_is_desks`).
+        account.by_model = true;
         d.store().session_account_put(&account).await.unwrap();
         // The boss told the person something, then its DM rolled over.
         let mut dm = overseer

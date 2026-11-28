@@ -87,6 +87,10 @@ pub(crate) fn stale(refused: &str) -> bool {
     refused.starts_with(STALE)
 }
 
+/// The most boss turns whose instructions are kept as having read outside
+/// content: past it, they are forgotten all at once.
+const ARMED_KEPT: usize = 1024;
+
 impl CrewHub {
     /// The person's own words to `boss` in its DM, as they reach it:
     /// before its turn on them starts, so every turn of the boss's already
@@ -115,6 +119,15 @@ impl CrewHub {
         text: &str,
         turn: Option<String>,
     ) {
+        // What the turn giving it had read stays with it.
+        let read = workforce_agent::runner::caller_content_guard().and_then(|g| g.armed());
+        if let (Some(t), Some(read)) = (&turn, read) {
+            let mut armed = self.armed_instructions.lock();
+            if armed.len() >= ARMED_KEPT {
+                armed.clear();
+            }
+            armed.insert(t.clone(), read);
+        }
         self.desk.picture_note(
             Note::new(What::Instruction, text)
                 .boss(boss)
@@ -448,6 +461,12 @@ impl CrewHub {
         others: &[(Uuid, String)],
     ) -> Vec<(String, bool)> {
         let tz = self.desk.timezone();
+        let armed = self.armed_instructions.lock().clone();
+        // A boss's instruction from a turn that had read outside content
+        // carries it; one Desk doesn't know the turn of, with none.
+        let carried = |r: &Happened| {
+            r.what == What::Instruction && r.turn.as_ref().is_some_and(|t| armed.contains_key(t))
+        };
         let mut parts: Vec<(String, bool)> = Vec::new();
         let mut push = |text: String, outside: bool| match parts.last_mut() {
             Some((last, o)) if *o == outside => last.push_str(&text),
@@ -462,7 +481,7 @@ impl CrewHub {
                 let outside = matches!(
                     r.what,
                     What::SessionReported | What::SessionAsked | What::Fact
-                );
+                ) || carried(r);
                 if let Some(line) = workforce_desk::picture::render(std::slice::from_ref(r), tz) {
                     push(format!("{line}\n"), outside);
                 }
@@ -487,28 +506,29 @@ impl CrewHub {
                 &mut push,
             );
         }
-        let last: Vec<String> = others
+        let last: Vec<(String, bool)> = others
             .iter()
             .filter(|(id, _)| Some(*id) != about)
             .filter_map(|(id, name)| {
                 let i = self.desk.picture_last_instruction(boss, *id)?;
                 (Utc::now() - i.at < chrono::TimeDelta::hours(2)).then(|| {
-                    format!(
-                        "- {name}: {} “{}”",
+                    let line = format!(
+                        "- {name}: {} “{}”\n",
                         i.at.with_timezone(&tz).format("%H:%M"),
                         workforce_desk::crew::one_line(&i.text, 160)
-                    )
+                    );
+                    (line, carried(&i))
                 })
             })
             .collect();
         if !last.is_empty() {
             push(
-                format!(
-                    "Your last instruction to each session, from any turn of yours:\n{}\n",
-                    last.join("\n")
-                ),
+                "Your last instruction to each session, from any turn of yours:\n".into(),
                 false,
             );
+            for (line, outside) in last {
+                push(line, outside);
+            }
         }
         parts
     }
