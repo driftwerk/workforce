@@ -1001,6 +1001,8 @@ impl Desk {
         for (t, _) in &rows {
             self.stamp_written(t.id, by, true).await.map_err(internal)?;
         }
+        // Its goal and the briefs it holds are its boss's words.
+        self.stamp_written(p.id, by, true).await.map_err(internal)?;
         if let Err(e) = self.0.store.add_plan(&p, &mut rows, &adopt, &r).await {
             return Err(self.adopt_failed(e, None).await);
         }
@@ -1955,10 +1957,10 @@ impl Desk {
                 row.title.clone_from(&t.title);
                 changed = true;
             }
-            if was.is_some_and(|w| w.body != t.body) {
+            if let Some(w) = was.filter(|w| w.body != t.body) {
+                replaced = super::board::rewrites(by, &w.body, &t.body);
                 row.body.clone_from(&t.body);
                 changed = true;
-                replaced = true;
             }
             if changed {
                 row.updated_at = crew::now();
@@ -2253,6 +2255,13 @@ impl Desk {
         if let Some(goal) = &edit.goal {
             next.goal = goal.trim().to_string();
         }
+        // What the boss's turn changing it had read stays with it; a goal
+        // said again whole by one that had read none vouches for it.
+        let whole = edit
+            .goal
+            .as_ref()
+            .is_some_and(|g| super::board::rewrites(by, &newest.goal, g));
+        self.stamp_written(id, by, whole).await.map_err(internal)?;
         if let Some(par) = edit.parallel {
             next.parallel = par;
         }

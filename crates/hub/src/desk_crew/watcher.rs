@@ -291,6 +291,23 @@ pub(crate) fn reported(report: &str, from: &str) -> String {
     workforce_agent::security::external_content::wrap_external_content(report, from).wrapped_content
 }
 
+/// `text`, the person's, their bosses' (whose turns had read nothing) or
+/// Desk's own words, fenced as data from `from`: read as data, they don't
+/// make the turn reading them one steered by outside content.
+pub(crate) fn own(text: &str, from: &str) -> String {
+    workforce_agent::security::external_content::wrap_own_content(text, from).wrapped_content
+}
+
+/// `text` from `from`, fenced by where its words came from: as
+/// [`reported`] when Desk says why they may carry outside content
+/// (`carries`), and as [`own`] when it says they don't.
+pub(crate) fn as_carried(text: &str, from: &str, carries: Option<&str>) -> String {
+    match carries {
+        Some(why) => reported(text, &format!("{from}, {why}")),
+        None => own(text, from),
+    }
+}
+
 fn who(p: &Party) -> String {
     match (p.kind, p.engine) {
         (PartyKind::Session, Some(engine)) => format!(

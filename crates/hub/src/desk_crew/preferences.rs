@@ -292,7 +292,7 @@ impl CrewHub {
             if kept.is_empty() {
                 return Ok(json!("The person has no preferences for you yet."));
             }
-            return Ok(json!(super::watcher::reported(
+            return Ok(json!(super::watcher::own(
                 &preference::listed(&kept, tz, usize::MAX),
                 "the person's preferences"
             )));

@@ -91,9 +91,17 @@ pub struct RelayCall {
     pub left_ms: u64,
     /// What the boss's turn making it had read of outside content, when it
     /// had: what it says to a session there carries that in. Said only
-    /// then, so a call of a turn that read none is as a machine older than
-    /// this takes it, and one that had read some is refused there rather
-    /// than taken as carrying nothing.
+    /// then, so a call of a turn that read none is exactly what a machine
+    /// older than this takes. Where it doesn't get there:
+    /// - Desk's native side older than this hub builds the machine's body
+    ///   again from the fields it knows, so it drops it, and the machine
+    ///   keeps what the boss says as carrying nothing. Such a Desk says
+    ///   nothing of what its sessions' exchanges carry either, so the
+    ///   person's agents read them with the "Desk didn't say" caveat
+    ///   (`desk_knows::tools::UNJUDGED`), weighed as though they may.
+    /// - A machine older than this, sent it by a native side that forwards
+    ///   it, refuses the call (its `served` route takes no field it
+    ///   doesn't know): the boss is told it wasn't done.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outside: Option<String>,
 }

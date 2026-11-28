@@ -478,6 +478,27 @@ impl CrewHub {
         d.action = plan.map(|p| p.value()).unwrap_or(Value::Null);
         d.important = important_of(action, before, by);
         self.record(&mut d).await;
+        // Its words are the boss's own when its turn had read no outside
+        // content and they quote no session's: Desk keeps that with it, so
+        // its log reads them as its own ([`Self::decision_log`]).
+        let quotes = before.question.is_some()
+            || before.plan.is_some()
+            || matches!(
+                action,
+                Action::Nudge {
+                    reply_to: Some(_),
+                    ..
+                }
+            );
+        let clean = workforce_agent::runner::caller_content_guard()
+            .is_some_and(|g| g.armed().is_none())
+            && by.outside.is_none()
+            && !quotes;
+        if clean {
+            if let Err(e) = self.desk.store().put_written_outside(d.id, None).await {
+                tracing::warn!(decision = %d.id, error = %e, "what a boss's decision had read wasn't kept");
+            }
+        }
         if let Some(p) = d.preference {
             self.preference_used(p).await;
         }
@@ -886,8 +907,41 @@ impl CrewHub {
                 "escalated": h.escalated,
                 "person_first": h.person_first,
             },
-            "decisions": reported(&grouped(&list, tz, |s| self.name_of_session(s)), "your decision log"),
+            "decisions": self.decision_log(&list, tz).await,
         }))
+    }
+}
+
+impl CrewHub {
+    /// `list` as its boss reads it, fenced by where each one's words came
+    /// from: those Desk kept as written by a turn of its that had read no
+    /// outside content and quoting no session as its own, the rest (from
+    /// before Desk kept that too) as outside content.
+    async fn decision_log(&self, list: &[BossDecision], tz: chrono_tz::Tz) -> String {
+        let ids: Vec<Uuid> = list.iter().map(|d| d.id).collect();
+        let stamps = self
+            .desk
+            .store()
+            .written_outside(&ids)
+            .await
+            .unwrap_or_default();
+        let (mine, rest): (Vec<BossDecision>, Vec<BossDecision>) = list
+            .iter()
+            .cloned()
+            .partition(|d| matches!(stamps.get(&d.id), Some(None)));
+        let name = |s| self.name_of_session(s);
+        match (mine.is_empty(), rest.is_empty()) {
+            (_, true) => super::watcher::own(&grouped(&mine, tz, name), "your decision log"),
+            (true, false) => reported(&grouped(&rest, tz, name), "your decision log"),
+            (false, false) => format!(
+                "{}\n{}",
+                super::watcher::own(&grouped(&mine, tz, name), "your decision log, in your own words"),
+                reported(
+                    &grouped(&rest, tz, name),
+                    "your decision log, where it quotes a session or your turn had read outside content"
+                )
+            ),
+        }
     }
 }
 

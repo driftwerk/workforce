@@ -219,6 +219,23 @@ pub fn ticket_outside(t: &Ticket, b: &Board, w: Writers<'_>) -> Option<String> {
     }
 }
 
+/// Why comment `c` on a ticket of `b`, as a reader is given it, may carry
+/// outside content: one posted here by a session or another agent, a
+/// boss's whose turn had read some or that is from before Desk said, or
+/// one there that isn't the person's own; none for the person's, Desk's or
+/// a boss's whose turn had read nothing.
+pub fn comment_outside(b: &Board, w: Writers<'_>, c: &Comment) -> Option<String> {
+    match &c.posted_by {
+        Some(by) => w.here(c.id, &by.kind),
+        None => {
+            let me = b.sync.as_ref().and_then(|s| s.me.as_deref());
+            let mine =
+                c.author.kind == AuthorKind::Person && me.is_some() && c.author.id.as_deref() == me;
+            (!mine).then(|| "not the person's words".into())
+        }
+    }
+}
+
 /// Whether history event `e` was the person's own change: by their id
 /// there (`me`) when it says one; without one (a change kept before Desk
 /// kept ids), by their name there (`me_name`) matching its, which can't

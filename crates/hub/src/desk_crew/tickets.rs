@@ -28,7 +28,7 @@ use workforce_desk::{CommentPost, NewTicket, TicketPatch, TicketView};
 
 use super::actions::Action;
 use super::tools::{cell, Bound};
-use super::watcher::reported;
+use super::watcher::as_carried;
 use super::CrewHub;
 
 pub const READ: &str = "crew.ticket";
@@ -477,7 +477,9 @@ impl CrewHub {
     }
 
     /// `crew.ticket`: one ticket in full, of the boards `b`'s scope sees.
-    /// Its words, and its comments', are someone's own: given as reported.
+    /// Its words, its comments' and its plan's are fenced by where they came
+    /// from, part by part, as Desk judges them: the person's, their bosses'
+    /// or Desk's as its own, the rest as outside content.
     pub(super) async fn ticket_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
         let key = super::actions::ticket_key(input["ticket"].as_str().map(str::to_string))?;
         let t = self.ticket_named(&key, None, Some(&b.seen)).await?;
@@ -514,12 +516,14 @@ impl CrewHub {
             })
             .collect();
         let brief = &t.ticket.body;
+        let (carries, each) = self.desk.ticket_carries_each(&t.ticket).await;
+        let carries = carries.as_deref();
         let mut out = json!({
             "ticket": key,
             "board": board.as_ref().map(|b| b.name.clone()),
             "synced": t.ticket.from_remote().map(|s| s.title()),
-            "title": reported(&t.ticket.title, &format!("{key}'s title")),
-            "brief": reported(brief, &format!("{key}'s brief")),
+            "title": as_carried(&t.ticket.title, &format!("{key}'s title"), carries),
+            "brief": as_carried(brief, &format!("{key}'s brief"), carries),
             "column": column(t.ticket.state),
             "ready": t.ready,
             "has_it": holder(&t),
@@ -551,10 +555,12 @@ impl CrewHub {
                         .filter(|b| *b != t.ticket.body),
                     Err(_) => None,
                 };
+                let plan_carries = self.desk.plan_carries(&p).await;
+                let plan_carries = plan_carries.as_deref();
                 out["plan"] = json!({
-                    "brief_waiting": pending.map(|b| reported(&b, &format!("{key}'s brief, as its plan's newest revision says it"))),
+                    "brief_waiting": pending.map(|b| as_carried(&b, &format!("{key}'s brief, as its plan's newest revision says it"), plan_carries)),
                     "plan_id": p.id.to_string(),
-                    "goal": reported(&p.goal, "a plan's goal"),
+                    "goal": as_carried(&p.goal, "a plan's goal", plan_carries),
                     "state": p.state.as_str(),
                     "yours": p.boss == b.service.agent_id.as_str(),
                     "taken_on": runs.as_ref().is_some_and(|r| r.adopted),
@@ -576,7 +582,15 @@ impl CrewHub {
                         json!({
                             "by": format!("{} ({})", c.author.name, c.author.on),
                             "at": c.at.to_rfc3339(),
-                            "says": reported(&body, &format!("a comment on {key}")),
+                            "says": as_carried(
+                                &body,
+                                &format!("a comment on {key}"),
+                                each
+                                    .get(&c.id)
+                                    .cloned()
+                                    .unwrap_or_else(|| Some("a comment whose writer couldn't be read".into()))
+                                    .as_deref(),
+                            ),
                         })
                     })
                     .collect();
@@ -605,7 +619,11 @@ impl CrewHub {
                         )
                     })
                     .collect();
-                out["history"] = json!(reported(&lines.join("\n"), &format!("{key}'s history")));
+                out["history"] = json!(as_carried(
+                    &lines.join("\n"),
+                    &format!("{key}'s history"),
+                    carries
+                ));
             }
             Err(e) => {
                 tracing::warn!(ticket = %id, error = %e, "a ticket's history couldn't be read for crew.ticket");

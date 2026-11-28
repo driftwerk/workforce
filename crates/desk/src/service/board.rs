@@ -821,8 +821,8 @@ impl Desk {
                 let body = body.trim().to_string();
                 if body != t.body {
                     said.push("edited its description".to_string());
+                    replaced = rewrites(by, &t.body, &body);
                     t.body = body;
-                    replaced = true;
                 }
             }
             (None, Some(more)) => {
@@ -2133,7 +2133,18 @@ impl Desk {
     /// Why ticket `t`'s words, as a session is given them, may carry
     /// outside content ([`crate::knows_outside::ticket_outside`]); taken
     /// as carrying some when they can't be read.
-    pub(super) async fn ticket_carries(&self, t: &Ticket) -> Option<String> {
+    pub async fn ticket_carries(&self, t: &Ticket) -> Option<String> {
+        self.ticket_carries_each(t).await.0
+    }
+
+    /// [`Self::ticket_carries`], and why each of its comments may carry
+    /// outside content as a reader is given it, by its id
+    /// ([`crate::knows_outside::comment_outside`]): a comment whose writers
+    /// can't be read is taken as carrying some.
+    pub async fn ticket_carries_each(
+        &self,
+        t: &Ticket,
+    ) -> (Option<String>, HashMap<Uuid, Option<String>>) {
         let read = async {
             let b = self.board_of(t.board).await?;
             let comments = self.ticket_comments(t.id).await?;
@@ -2150,11 +2161,47 @@ impl Desk {
                 history: history.as_ref().map(|(events, _)| events.as_slice()),
                 stamps: &stamps,
             };
-            Ok::<_, DeskError>(crate::knows_outside::ticket_outside(t, &b, writers))
+            let each = comments
+                .iter()
+                .map(|c| (c.id, crate::knows_outside::comment_outside(&b, writers, c)))
+                .collect();
+            Ok::<_, DeskError>((crate::knows_outside::ticket_outside(t, &b, writers), each))
         };
-        read.await
-            .unwrap_or_else(|_| Some("a ticket whose writers couldn't be read".into()))
+        read.await.unwrap_or_else(|_| {
+            (
+                Some("a ticket whose writers couldn't be read".into()),
+                HashMap::new(),
+            )
+        })
     }
+
+    /// Why plan `p`'s own words (its goal, the briefs it holds), as its boss
+    /// reads them, may carry outside content: what the boss's turn writing
+    /// them had read, kept with the plan; one from before Desk kept that is
+    /// the boss's own once the person approved it, and carries some until
+    /// then. Taken as carrying some when it can't be read.
+    pub async fn plan_carries(&self, p: &crate::plan::Plan) -> Option<String> {
+        match self.0.store.written_outside(&[p.id]).await {
+            Ok(stamps) => match stamps.get(&p.id) {
+                Some(Some(read)) => Some(format!("a plan whose boss's turn had read {read}")),
+                Some(None) => None,
+                None if p.approved_revision.is_some() => None,
+                None => Some(
+                    "a plan from before Desk said what its boss had read, not yet approved".into(),
+                ),
+            },
+            Err(_) => Some("a plan whose writer couldn't be read".into()),
+        }
+    }
+}
+
+/// Whether `by` replacing `old` with `new` writes it whole, so it vouches
+/// for its words ([`Desk::stamp_written`]): the person always; a boss only
+/// when `new` doesn't keep `old` (copied in with an addition, the old words
+/// stay).
+pub(super) fn rewrites(by: &By, old: &str, new: &str) -> bool {
+    let old = old.trim();
+    by.party.kind == PartyKind::You || old.is_empty() || !new.contains(old)
 }
 
 /// Who sends a ticket's message on a line, for `by`.

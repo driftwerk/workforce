@@ -92,7 +92,8 @@ impl CrewHub {
                     true => "They said to stop asking about unanswered ones.",
                     false => "Desk asks about unanswered ones at most once a day.",
                 };
-                return Ok(json!(super::watcher::reported(
+                // Desk's questions and the person's answers and own words.
+                return Ok(json!(super::watcher::own(
                     &format!("{}\n{asking}", lines.join("\n")),
                     "the person's directives"
                 )));

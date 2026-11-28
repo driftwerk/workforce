@@ -27,6 +27,22 @@ use crate::store::DeskStore;
 pub const HISTORY_MAX: usize = 100;
 /// How long an issue's history read is taken as current.
 pub const FRESH: chrono::Duration = chrono::Duration::minutes(5);
+
+/// The most issue histories a board's sync pass reads again for who made
+/// their changes by id ([`crate::Desk::reread_unnamed_histories`]).
+pub const REREAD_PER_PASS: usize = 10;
+
+/// The setting, by board id after it, that says from when and whether a
+/// board's issue histories were read again for who made their changes.
+pub const REREAD_KEY: &str = "ticket_history.reread.";
+
+/// Whether `events` name someone there who made a change without their
+/// id: kept before Desk kept ids.
+pub fn unnamed(events: &[HistoryEvent]) -> bool {
+    events
+        .iter()
+        .any(|e| e.by == HistoryBy::Remote && e.actor.is_some() && e.actor_id.is_none())
+}
 /// Forgets the history of board `$1`'s tickets: read as one person,
 /// through one hub, it is never served for another.
 pub const FORGET_HISTORY: &str =

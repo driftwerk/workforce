@@ -426,15 +426,15 @@ async fn every_turn_is_given_the_preferences_that_cover_it() {
             block.contains("apply a close match and say so, never ask"),
             "{block}"
         );
-        // The rules are the person's, kept as data; how to apply them is
-        // the boss's own instruction, outside the fence.
-        let fence_end = block
-            .find("<<</EXTERNAL_UNTRUSTED_CONTENT_")
-            .expect("fenced");
+        // The rules are the person's, kept as data (Desk's own, so reading
+        // them arms nothing); how to apply them is the boss's own
+        // instruction, outside the fence.
         assert!(
-            block.find(&staging.id.to_string()).unwrap() < fence_end,
+            super::knows_loop::fenced_as(&block, &staging.id.to_string(), "OWN_DATA")
+                && super::knows_loop::fenced_as(&block, &any.id.to_string(), "OWN_DATA"),
             "{block}"
         );
+        let fence_end = block.rfind("<<</OWN_DATA_").expect("fenced");
         assert!(
             block.find("apply a close match and say so").unwrap() > fence_end,
             "{block}"

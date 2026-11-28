@@ -4061,14 +4061,15 @@ async fn every_turn_of_the_boss_is_given_the_same_block_and_its_posts_survive_a_
                 block.contains(POST),
                 "{turn}: the post survives the rollover: {block}"
             );
+            // Desk's own notes: fenced as data that arms nothing.
             assert!(
-                block.contains("<<<EXTERNAL_UNTRUSTED_CONTENT_"),
-                "{turn}: fenced as data"
+                block.contains("<<<OWN_DATA_") && !block.contains("EXTERNAL_UNTRUSTED_CONTENT"),
+                "{turn}: fenced as data: {block}"
             );
             // Told to check a STALE summary first, outside the fence.
             let check = block.find(super::context::CHECK_FIRST);
             assert!(
-                check.is_some_and(|at| at < block.find("<<<EXTERNAL_UNTRUSTED_CONTENT_").unwrap()),
+                check.is_some_and(|at| at < block.find("<<<OWN_DATA_").unwrap()),
                 "{turn}: {block}"
             );
         }

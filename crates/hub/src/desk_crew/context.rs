@@ -308,7 +308,12 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
         })
         .collect();
     let posts = recent_posts(&boss, owner);
-    let open = crew.items_context(boss.agent_id.as_str()).await;
+    // What it owes the person and what holds, part by part: each fenced by
+    // where its words came from ([`Owed`]).
+    let mut owed = Owed::default();
+    if let Some(items) = crew.items_context(boss.agent_id.as_str()).await {
+        owed.said(&items);
+    }
     // The person's preferences that cover what the turn is about: like
     // what it owes them, never dropped for room.
     let prefs = crew
@@ -322,28 +327,16 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
         Some(p) => (Some(p.listed), Some(p.how)),
         None => (None, None),
     };
-    let open = match (open, listed) {
-        (Some(open), Some(listed)) => Some(format!("{}\n\n{listed}", open.trim_end())),
-        (open, listed) => open.or(listed),
-    };
+    // The person's own rules.
+    if let Some(listed) = listed {
+        owed.part(&listed, false);
+    }
     // The live picture: what every turn of the boss's stands on, never
     // dropped for room (`super::picture`).
     let named: Vec<(Uuid, String)> = entries.iter().map(|e| (e.id, e.name.clone())).collect();
-    let open = match (
-        open,
-        crew.picture_block(boss.agent_id.as_str(), about, &named),
-    ) {
-        (Some(open), Some(p)) => Some(format!("{}\n\n{}", open.trim_end(), p.trim_end())),
-        (open, p) => open.or(p),
-    };
+    owed.parts(crew.picture_parts(boss.agent_id.as_str(), about, &named));
     // Who holds which job it gave out: never dropped for room either.
-    let open = match (
-        open,
-        Box::pin(crew.assignments_block(boss.agent_id.as_str())).await,
-    ) {
-        (Some(open), Some(a)) => Some(format!("{}\n\n{a}", open.trim_end())),
-        (open, a) => open.or(a),
-    };
+    owed.parts(Box::pin(crew.assignments_parts(boss.agent_id.as_str())).await);
     // Its goals and the work it sent with none saved: given whole, outside
     // the notes, on every turn.
     let goals: Vec<String> = Box::pin(crew.goals_block(boss.agent_id.as_str()))
@@ -358,15 +351,16 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
         .chain(crew.plan_limit_line(&boss))
         .collect();
     let goals = goals.join("\n\n");
-    let Some(body) = body(
-        &entries,
-        about,
-        &posts,
-        open.as_deref(),
-        crew.desk.timezone(),
-    ) else {
+    let notes = body(&entries, about, &posts, None, crew.desk.timezone()).map(|b| noted(&b));
+    let fenced = owed
+        .fenced()
+        .into_iter()
+        .chain(notes)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if fenced.is_empty() {
         return (!goals.is_empty()).then_some(goals);
-    };
+    }
     let goals = match goals.is_empty() {
         true => goals,
         false => format!("\n\n{goals}"),
@@ -379,9 +373,64 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
     };
     Some(format!(
         "What Desk keeps of your crew now, the same in every turn of yours (read crew.account \
-         before you say anything specific of one session). {CHECK_FIRST}{spent}\n{}{how}{goals}",
-        reported(&body, "Desk's notes on your crew")
+         before you say anything specific of one session). {CHECK_FIRST}{spent}\n{fenced}{how}{goals}"
     ))
+}
+
+/// What a boss owes the person and what holds for it, part by part, each
+/// saying whether it may carry outside content: fenced each as reported
+/// when it may, and as Desk's own when it doesn't, so a session's words in
+/// it arm the turn and the person's own never do.
+#[derive(Debug, Default)]
+struct Owed(Vec<(String, bool)>);
+
+impl Owed {
+    /// `text`, outside content when it reads like an injection or carries
+    /// a fence of some.
+    fn said(&mut self, text: &str) {
+        self.part(text, shows_outside(text));
+    }
+
+    fn part(&mut self, text: &str, outside: bool) {
+        let text = text.trim_end();
+        if !text.is_empty() {
+            self.0
+                .push((text.to_string(), outside || shows_outside(text)));
+        }
+    }
+
+    fn parts(&mut self, parts: Vec<(String, bool)>) {
+        for (text, outside) in parts {
+            self.part(&text, outside);
+        }
+    }
+
+    fn fenced(&self) -> Vec<String> {
+        const FROM: &str = "what you owe the person and what holds";
+        self.0
+            .iter()
+            .map(|(text, outside)| match outside {
+                true => reported(text, &format!("{FROM}, with words of the crew's")),
+                false => super::watcher::own(text, FROM),
+            })
+            .collect()
+    }
+}
+
+fn shows_outside(text: &str) -> bool {
+    workforce_agent::security::monitor::carries_fence(text)
+        || workforce_agent::security::external_content::scan_for_injection(text).suspicious
+}
+
+/// Desk's notes on the crew, fenced as Desk's own summaries, as the
+/// person's Desk tools give them (`desk_work`): as reported when they read
+/// like an injection or carry a fence of outside content.
+fn noted(body: &str) -> String {
+    const FROM: &str = "Desk's notes on your crew";
+    match shows_outside(body) {
+        true => reported(body, FROM),
+        false => super::watcher::own(body, FROM),
+    }
 }
 
 /// The boss's own last [`POSTS`] posts in its DM with `owner` (the person

@@ -428,14 +428,52 @@ impl CrewHub {
         about: Option<Uuid>,
         others: &[(Uuid, String)],
     ) -> Option<String> {
+        let out: String = self
+            .picture_parts(boss, about, others)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// [`Self::picture_block`] part by part, each saying whether it may
+    /// carry outside content: a session's own words (what it wrote or
+    /// asked) and the facts its bosses kept (from what sessions said) may;
+    /// the person's words, a boss's instructions and standing orders are
+    /// the person's own work.
+    pub(super) fn picture_parts(
+        &self,
+        boss: &str,
+        about: Option<Uuid>,
+        others: &[(Uuid, String)],
+    ) -> Vec<(String, bool)> {
         let tz = self.desk.timezone();
-        let mut out = String::new();
+        let mut parts: Vec<(String, bool)> = Vec::new();
+        let mut push = |text: String, outside: bool| match parts.last_mut() {
+            Some((last, o)) if *o == outside => last.push_str(&text),
+            _ => parts.push((text, outside)),
+        };
+        let rows_of = |head: &str, rows: &[Happened], push: &mut dyn FnMut(String, bool)| {
+            if rows.is_empty() {
+                return;
+            }
+            push(format!("{head}\n"), false);
+            for r in rows {
+                let outside = matches!(
+                    r.what,
+                    What::SessionReported | What::SessionAsked | What::Fact
+                );
+                if let Some(line) = workforce_desk::picture::render(std::slice::from_ref(r), tz) {
+                    push(format!("{line}\n"), outside);
+                }
+            }
+        };
         let mine = self.desk.picture_recent_for(boss, SAID_ROWS);
-        if let Some(r) = workforce_desk::picture::render(&mine, tz) {
-            out.push_str("What the person told you lately, your messages that never reached the crew, and the facts and standing orders that hold, oldest first:\n");
-            out.push_str(&r);
-            out.push('\n');
-        }
+        rows_of(
+            "What the person told you lately, your messages that never reached the crew, and the facts and standing orders that hold, oldest first:",
+            &mine,
+            &mut push,
+        );
         if let Some(s) = about {
             let rows: Vec<Happened> = self
                 .desk
@@ -443,11 +481,11 @@ impl CrewHub {
                 .into_iter()
                 .filter(|r| r.session.is_some())
                 .collect();
-            if let Some(r) = workforce_desk::picture::render(&rows, tz) {
-                out.push_str("What happened for the session this turn is about, oldest first (the person's words in it, your instructions from every turn, what it said):\n");
-                out.push_str(&r);
-                out.push('\n');
-            }
+            rows_of(
+                "What happened for the session this turn is about, oldest first (the person's words in it, your instructions from every turn, what it said):",
+                &rows,
+                &mut push,
+            );
         }
         let last: Vec<String> = others
             .iter()
@@ -464,10 +502,14 @@ impl CrewHub {
             })
             .collect();
         if !last.is_empty() {
-            out.push_str("Your last instruction to each session, from any turn of yours:\n");
-            out.push_str(&last.join("\n"));
-            out.push('\n');
+            push(
+                format!(
+                    "Your last instruction to each session, from any turn of yours:\n{}\n",
+                    last.join("\n")
+                ),
+                false,
+            );
         }
-        (!out.is_empty()).then_some(out)
+        parts
     }
 }

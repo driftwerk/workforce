@@ -16,7 +16,7 @@ use workforce_desk::scope::Seen;
 use workforce_desk::{TicketQuery, TicketView};
 
 use super::tools::{cell, Bound};
-use super::watcher::{reported, Trigger};
+use super::watcher::{as_carried, reported, Trigger};
 use super::CrewHub;
 
 pub const NAME: &str = "crew.board";
@@ -167,7 +167,19 @@ impl CrewHub {
             .map_err(|_| "That isn't a plan_id from crew.board's plans.".to_string())?;
         match self.desk.plan(id).await {
             Ok(p) if b.seen.sees(p.summary.plan.group.as_deref()) => {
-                Ok(json!({ "plan": super::plan::plan_out_with(&p, &briefs) }))
+                // Each brief is fenced by who wrote it: the board's by its
+                // ticket's writers, one the plan holds by its boss's turn.
+                let mut carries = super::plan::Carries {
+                    plan: self.desk.plan_carries(&p.summary.plan).await,
+                    tickets: HashMap::new(),
+                };
+                if briefs != super::plan::Briefs::None {
+                    for t in &p.tickets {
+                        let why = self.desk.ticket_carries(&t.ticket.ticket).await;
+                        carries.tickets.insert(t.ticket.ticket.id, why);
+                    }
+                }
+                Ok(json!({ "plan": super::plan::plan_out_with(&p, &briefs, &carries) }))
             }
             _ => Err(self.not_ours(&b.oversight.scope)),
         }
@@ -241,14 +253,39 @@ impl CrewHub {
                 Some(p) => format!("{} ({p})", b.name),
                 None => b.name.clone(),
             };
-            out.push_str(&format!(
-                "Board “{}”:\n{}\n",
-                cell(&name),
-                table(&on, &waits, &|id| self.session_runs(id), &|id| {
+            // Its tickets fenced by where their words came from: the
+            // person's own apart from those that may carry outside content.
+            let mut clean = Vec::new();
+            let mut carrying = Vec::new();
+            for v in on {
+                match self.desk.ticket_carries(&v.ticket).await {
+                    None => clean.push(v),
+                    Some(why) => carrying.push((v, why)),
+                }
+            }
+            let rows = |views: &[&TicketView]| {
+                table(views, &waits, &|id| self.session_runs(id), &|id| {
                     let id = id.parse::<Uuid>().ok()?;
                     self.desk.view(id).ok()?.account.map(|a| a.name)
                 })
-            ));
+            };
+            out.push_str(&format!("Board “{}”:\n", cell(&name)));
+            if !clean.is_empty() {
+                out.push_str(&as_carried(&rows(&clean), "the board's tickets", None));
+                out.push('\n');
+            }
+            if !carrying.is_empty() {
+                let views: Vec<&TicketView> = carrying.iter().map(|(v, _)| *v).collect();
+                let why: Vec<&str> = carrying.iter().map(|(_, w)| w.as_str()).collect();
+                out.push_str(&reported(
+                    &rows(&views),
+                    &format!(
+                        "the board's tickets that may carry outside content ({})",
+                        why.join("; ")
+                    ),
+                ));
+                out.push('\n');
+            }
         }
         if out.is_empty() {
             out.push_str("No ticket is ready, being done or blocked.");
@@ -260,7 +297,7 @@ impl CrewHub {
                 "doing": count(Column::Doing),
                 "blocked": count(Column::Blocked),
             },
-            "table": reported(&out, "the board's tickets"),
+            "table": out,
             "plans": self.plans_seen(seen).await,
         }))
     }
@@ -274,28 +311,28 @@ impl CrewHub {
                 return json!([]);
             }
         };
-        let shown: Vec<Value> = plans
+        let mut shown = Vec::new();
+        for s in plans
             .into_iter()
             .filter(|s| seen.sees(s.plan.group.as_deref()))
-            .filter(|s| {
-                !matches!(
-                    s.plan.state,
-                    workforce_desk::plan::PlanState::Done
-                        | workforce_desk::plan::PlanState::Dropped
-                )
-            })
-            .map(|s| {
-                json!({
-                    "plan_id": s.plan.id.to_string(),
-                    "goal": reported(&s.plan.goal, "a plan's goal"),
-                    "state": s.plan.state.as_str(),
-                    "paused": s.plan.paused.map(|p| p.as_str()),
-                    "revision": s.plan.revision,
-                    "approved_revision": s.plan.approved_revision,
-                    "progress": s.progress,
-                })
-            })
-            .collect();
+        {
+            if matches!(
+                s.plan.state,
+                workforce_desk::plan::PlanState::Done | workforce_desk::plan::PlanState::Dropped
+            ) {
+                continue;
+            }
+            let carries = self.desk.plan_carries(&s.plan).await;
+            shown.push(json!({
+                "plan_id": s.plan.id.to_string(),
+                "goal": as_carried(&s.plan.goal, "a plan's goal", carries.as_deref()),
+                "state": s.plan.state.as_str(),
+                "paused": s.plan.paused.map(|p| p.as_str()),
+                "revision": s.plan.revision,
+                "approved_revision": s.plan.approved_revision,
+                "progress": s.progress,
+            }));
+        }
         json!(shown)
     }
 
