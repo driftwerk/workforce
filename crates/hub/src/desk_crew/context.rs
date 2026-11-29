@@ -346,24 +346,23 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
     // What it owes the person and what holds, part by part: each fenced by
     // where its words came from ([`Owed`]).
     let mut owed = Owed::default();
-    owed.parts(crew.items_parts(boss.agent_id.as_str()).await);
+    owed.parts(Box::pin(crew.items_parts(boss.agent_id.as_str())).await);
     // The person's preferences that cover what the turn is about: like
     // what it owes them, never dropped for room.
-    let prefs = crew
-        .preferences_context(
+    let prefs = Box::pin(crew.preferences_context(
             &workforce_desk::preference::boss_scope_of(o.scope.group()),
             about,
             crew.unbound_given(boss.agent_id.as_str(), &o),
         )
-        .await;
-    let (listed, how) = match prefs {
-        Some(p) => (Some(p.listed), Some(p.how)),
-        None => (None, None),
+    )
+    .await;
+    let (parts, how) = match prefs {
+        Some(p) => (p.parts, Some(p.how)),
+        None => (Vec::new(), None),
     };
-    // The person's own rules.
-    if let Some(listed) = listed {
-        owed.part(&listed, false);
-    }
+    // The person's own rules; those a turn of the boss's kept after
+    // reading outside content, as its words.
+    owed.parts(parts);
     // The live picture: what every turn of the boss's stands on, never
     // dropped for room (`super::picture`).
     let named: Vec<(Uuid, String)> = entries.iter().map(|e| (e.id, e.name.clone())).collect();
@@ -416,7 +415,10 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
 /// What a boss owes the person and what holds for it, part by part, each
 /// saying whether it may carry outside content: fenced each as reported
 /// when it may, and as Desk's own when it doesn't, so a session's words in
-/// it arm the turn and the person's own never do.
+/// it arm the turn and the person's own never do. The block rides in the
+/// turn's task message, not its system prompt (`TurnPrompt::task_block`,
+/// on both the reply and the streamed path), and the runner arms the turn
+/// on any fence of outside content in its messages (`arm_if_fenced`).
 #[derive(Debug, Default)]
 struct Owed(Vec<(String, bool)>);
 

@@ -29,11 +29,13 @@ fn epoch() -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::UNIX_EPOCH
 }
 
-/// One of the person's preferences, made `days_ago`.
+/// One of the person's preferences, made `days_ago`: kept as theirs, as
+/// Desk keeps one the person keeps themselves (`person_prefers`).
 async fn kept(d: &Desk, when: &str, then: &str, scope: PrefScope, days_ago: i64) -> Preference {
     let mut p = Preference::new(MAIN, when, then, scope, PrefSource::Said);
     p.created_at -= chrono::Duration::days(days_ago);
     d.store().preference_put(&p).await.unwrap();
+    d.store().put_written_outside(p.id, None).await.unwrap();
     p
 }
 
@@ -556,6 +558,97 @@ async fn bound_what_a_setting_leaves_to_the_person_names_it() {
         assert_eq!(left.kind, workforce_desk::decision::DecisionKind::Escalated);
         assert_eq!(left.brief, "Left it to you.");
         assert_eq!(left.message, None);
+    })
+    .await;
+}
+
+/// What a boss keeps for the person (a preference, a directive in their
+/// words, an order it owes them) is theirs in every turn only when the
+/// boss's turn keeping it had read nothing: one an armed turn kept is
+/// outside content, and arms the turn reading it; so is one kept before
+/// Desk said, while the person's own stays theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_boss_keeps_for_the_person_is_theirs_only_from_a_turn_that_read_nothing() {
+    use super::knows_loop::fenced_as;
+    use workforce_agent::runner::with_content_guard;
+    use workforce_agent::security::monitor::{ContentGuard, ContentScope};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", UNBOUND, &[]).await;
+        let directives = super::super::directives::NAME;
+        let keep = |armed: bool, tag: &'static str| {
+            let crew = Arc::clone(&crew);
+            async move {
+                let guard = Arc::new(ContentGuard::new(ContentScope::default()));
+                if armed {
+                    guard.read_outside("the vendor's page", "web.fetch");
+                }
+                with_content_guard(Some(guard), async {
+                    for (name, input) in [
+                        (
+                            super::super::preferences::PREFER,
+                            json!({ "when": format!("a session asks about {tag}"), "then": format!("say {tag}-pref"), "scope": "all" }),
+                        ),
+                        (
+                            directives,
+                            json!({ "action": "add", "text": format!("Keep {tag}-directive") }),
+                        ),
+                        (
+                            super::super::items::ORDER,
+                            json!({ "text": format!("Report {tag}-order daily") }),
+                        ),
+                    ] {
+                        let r = call(&crew, name, input).await;
+                        assert!(r.success, "{name}: {:?}", r.error);
+                    }
+                })
+                .await;
+            }
+        };
+        keep(false, "clean").await;
+        let block = super::super::context::block(&overseer, DESK_CHANNEL, PERSON)
+            .await
+            .expect("a block");
+        for kept in ["clean-pref", "clean-directive", "clean-order"] {
+            assert!(fenced_as(&block, kept, "OWN_DATA"), "{kept}: {block}");
+        }
+        assert!(!block.contains("EXTERNAL_UNTRUSTED_CONTENT"), "{block}");
+        let guard = ContentGuard::new(ContentScope::default());
+        guard.arm_if_fenced(&block, "the crew block");
+        assert_eq!(guard.armed(), None);
+
+        keep(true, "armed").await;
+        // One from before Desk said what its turn had read, and the
+        // person's own.
+        let before = Preference::new(MAIN, "a session asks about old", "say old-pref", PrefScope::All, PrefSource::Said);
+        d.store().preference_put(&before).await.unwrap();
+        crew.person_prefers("a session asks about theirs", "say theirs-pref", "all", None, None)
+            .await
+            .unwrap();
+        let block = super::super::context::block(&overseer, DESK_CHANNEL, PERSON)
+            .await
+            .expect("a block");
+        for kept in ["armed-pref", "armed-directive", "armed-order", "old-pref"] {
+            assert!(
+                fenced_as(&block, kept, "EXTERNAL_UNTRUSTED_CONTENT"),
+                "{kept}: {block}"
+            );
+        }
+        for kept in ["clean-pref", "clean-directive", "clean-order", "theirs-pref"] {
+            assert!(fenced_as(&block, kept, "OWN_DATA"), "{kept}: {block}");
+        }
+        let guard = ContentGuard::new(ContentScope::default());
+        guard.arm_if_fenced(&block, "the crew block");
+        assert!(guard.armed().is_some(), "{block}");
+        // As the boss's own tools list them.
+        let listed = call(&crew, super::super::preferences::PREFERENCES, json!({})).await;
+        let listed = listed.output.as_str().unwrap_or_default().to_string();
+        assert!(fenced_as(&listed, "armed-pref", "EXTERNAL_UNTRUSTED_CONTENT"), "{listed}");
+        assert!(fenced_as(&listed, "clean-pref", "OWN_DATA"), "{listed}");
+        let listed = call(&crew, directives, json!({ "action": "list" })).await;
+        let listed = listed.output.as_str().unwrap_or_default().to_string();
+        assert!(fenced_as(&listed, "armed-directive", "EXTERNAL_UNTRUSTED_CONTENT"), "{listed}");
+        assert!(fenced_as(&listed, "clean-directive", "OWN_DATA"), "{listed}");
     })
     .await;
 }

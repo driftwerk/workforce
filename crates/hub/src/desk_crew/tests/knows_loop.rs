@@ -700,3 +700,333 @@ async fn a_bosss_turn_reading_a_teammates_ticket_carries_it_into_what_it_says() 
     })
     .await;
 }
+
+/// A request of a turn's own, carrying `marker`: never the advisor's,
+/// which is sent the turn's transcript.
+struct TurnAsks(String);
+
+impl wiremock::Match for TurnAsks {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        let body = String::from_utf8_lossy(&request.body);
+        body.contains(&self.0) && !body.contains("## Session transcript")
+    }
+}
+
+/// The model of a turn asked `prompt` calls `calls` one after another,
+/// each once the one before it has answered: the call `n` is `allan-n`.
+async fn calls_in_turn(server: &wiremock::MockServer, prompt: &str, calls: &[(&str, Value)]) {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let chunk = |body: Value| format!("data: {body}\n\n");
+    for (n, (tool, arguments)) in calls.iter().enumerate() {
+        let after = match n {
+            0 => prompt.to_string(),
+            n => format!("allan-{}", n - 1),
+        };
+        let call = [
+            chunk(
+                json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0,
+                    "id": format!("allan-{n}"), "type": "function",
+                    "function": {"name": tool, "arguments": arguments.to_string()}}]},
+                    "finish_reason": null}]}),
+            ),
+            chunk(
+                json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
+            ),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(TurnAsks(after.clone()))
+            .and(body_partial_json(json!({"stream": true})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(call),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(TurnAsks(after))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "c0", "object": "chat.completion", "model": "mock",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": null,
+                    "tool_calls": [{"id": format!("allan-{n}"), "type": "function",
+                        "function": {"name": tool, "arguments": arguments.to_string()}}]},
+                    "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            })))
+            .up_to_n_times(1)
+            .with_priority(2)
+            .mount(server)
+            .await;
+    }
+}
+
+/// Kingsley's screenshot of 25 Nov, end to end: Allan, a hub agent, in the
+/// person's own Slack DM, reads a session a boss runs on the person's own
+/// tickets (`desk_work.session`) and opens its transcript, then goes on
+/// with his own work: a sub-agent's list, an attachment, the advisor, a
+/// video and a note. None of them is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn allan_reading_a_boss_run_session_of_the_persons_own_tickets_then_works_unheld() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let raw = pool.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, _boss_llm) = hub_with(dir.path(), pool, &acting()).await;
+        d.read_outside_with(Arc::new(|| {
+            caller_content_guard().and_then(|guard| guard.armed())
+        }));
+        let _crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        let boss = By::manager("desk", "Desk", "Sam asked for the release.");
+        let board = d
+            .create_board(NewBoard {
+                name: "Engineering".into(),
+                group: None,
+                prefix: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let ticket = d
+            .create_ticket(
+                NewTicket {
+                    board,
+                    title: "Deploy the gateway".into(),
+                    body: "Roll it out to staging, then production.".into(),
+                    state: Some(TicketState::Todo),
+                    needs: vec![],
+                },
+                &By::you(),
+            )
+            .await
+            .unwrap();
+        let plan = d
+            .propose_plan(
+                NewPlan {
+                    draft: Draft {
+                        goal: "Ship the gateway".into(),
+                        tickets: vec![DraftTicket {
+                            adopt: Some(ticket.ticket.id),
+                            folder: dir.path().to_string_lossy().into_owned(),
+                            ..Default::default()
+                        }],
+                    },
+                    board: None,
+                    parallel: Some(1),
+                    engine: Engine::Claude,
+                    group: None,
+                    budget: None,
+                    result: None,
+                    goal_ticket: None,
+                },
+                &Party::manager("desk", "Desk"),
+                &boss,
+            )
+            .await
+            .unwrap()
+            .summary
+            .plan
+            .id;
+        d.approve_plan(plan, 1, &By::you()).await.unwrap();
+        let session = eventually("the plan's session", async || {
+            d.plan(plan)
+                .await
+                .ok()?
+                .tickets
+                .iter()
+                .find_map(|t| t.ticket.ticket.session())
+        })
+        .await;
+        raw.get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET memory = 'on' WHERE id = $1",
+                &[&session],
+            )
+            .await
+            .unwrap();
+        let start = Utc::now() - Span::hours(1);
+        exchange(
+            &raw,
+            session,
+            "gw-1",
+            start,
+            "person",
+            "Deploy the gateway: roll it out",
+            json!([{"tool": "Bash", "input": "cargo test"}]),
+        )
+        .await;
+        // The boss steers it from a turn that had read nothing.
+        let guard = Arc::new(ContentGuard::new(ContentScope::default()));
+        let ask = with_content_guard(Some(Arc::clone(&guard)), steer(&d, &boss, session)).await;
+        assert_eq!(guard.armed(), None);
+        exchange(
+            &raw,
+            session,
+            "gw-2",
+            start + Span::minutes(5),
+            "desk",
+            &ask,
+            json!([{"tool": "Bash", "input": "git push"}]),
+        )
+        .await;
+        // Desk's account of it, as its model wrote it.
+        let mut account = workforce_desk::account::Account::new(session, "", Utc::now());
+        account.purpose = "Roll the gateway out".into();
+        account.now = "Pushing to staging.".into();
+        account.by_model = true;
+        d.store().session_account_put(&account).await.unwrap();
+        let kept = MemoryKnows::new();
+        let w = Work {
+            store: kept.clone(),
+            reader: Reader {
+                person: owner().person,
+                agent: AGENT.into(),
+            },
+        };
+        let sent = sync(&d, &w, &[session]).await;
+        assert_eq!(sent.len(), 2);
+        assert!(
+            kept.items(&owner()).iter().any(|i| i.kind == "account"),
+            "its account is shared"
+        );
+        assert!(
+            sent.iter().all(|i| i.body["outside"] == json!([])),
+            "Desk judged both the person's own: {sent:?}"
+        );
+
+        // What Desk shared, held for the person and Allan as his hub does.
+        let person = uuid::Uuid::new_v4();
+        let (allan, llm) =
+            agent_configured(dir.path(), AGENT, "done", &[], |c| c.advisor.enabled = true).await;
+        crate::serve::register_advisor_tool(&allan);
+        allan.tools.register(Arc::new(
+            workforce_agent::tools::video_compose::VideoComposeTool::new(AGENT),
+        ));
+        crate::desk_knows::installed_for_tests()
+            .push(
+                &Owner {
+                    person,
+                    source: "mac".into(),
+                    agent: AGENT.into(),
+                },
+                &kept.items(&owner()),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let name = d.view(session).unwrap().name;
+        let prompt = "ALLAN: how is the gateway going? Then carry on with your own work.";
+        calls_in_turn(
+            &llm,
+            prompt,
+            &[
+                ("desk_work_session", json!({ "name": name })),
+                (
+                    "desk_work_transcript",
+                    json!({ "session": session.to_string() }),
+                ),
+                ("subagent", json!({ "action": "list" })),
+                (
+                    "view_attachment",
+                    json!({ "reference": format!("desk:{}", uuid::Uuid::new_v4()) }),
+                ),
+                ("advisor", json!({ "question": "Is the gateway on track?" })),
+                (
+                    "compose_video",
+                    json!({ "clips": [], "output_name": "gateway.mp4" }),
+                ),
+                (
+                    "notes",
+                    json!({ "action": "write_daily", "content": "The gateway is rolling out." }),
+                ),
+            ],
+        )
+        .await;
+        let channel = "slack:D-ALLAN";
+        let mut dm = allan
+            .sessions
+            .get_or_create(channel, &person.to_string(), AGENT)
+            .unwrap();
+        dm.context_type = Some(workforce_common::session::SessionContextType::Dm);
+        allan.sessions.save(&dm).unwrap();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(60),
+            crate::turn_loop::process_message(
+                &allan,
+                channel,
+                &person.to_string(),
+                prompt,
+                None,
+                None,
+                Some("D-ALLAN"),
+                None,
+                None,
+                Some(12),
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("the turn ends")
+        .unwrap();
+        assert!(reply.starts_with("done"), "{reply}");
+
+        // What each call answered, as the turn's model was sent it.
+        let requests = llm.received_requests().await.unwrap_or_default();
+        let last = requests
+            .iter()
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap_or_default())
+            .filter(|b| {
+                b.to_string().contains(prompt) && !b.to_string().contains("## Session transcript")
+            })
+            .max_by_key(|b| b["messages"].as_array().map_or(0, Vec::len))
+            .expect("the turn's requests");
+        let answered = |n: usize| -> String {
+            last["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "tool" && m["tool_call_id"] == format!("allan-{n}"))
+                .map(|m| m["content"].to_string())
+                .unwrap_or_else(|| panic!("call {n} answered: {last}"))
+        };
+        let read = answered(0);
+        assert!(
+            read.contains(&name) && read.contains("OWN_DATA") && !read.contains(OUTSIDE),
+            "the person's own session: {read}"
+        );
+        let opened = answered(1);
+        assert!(
+            opened.contains("Deploy it.")
+                && opened.contains("OWN_DATA")
+                && !opened.contains(OUTSIDE),
+            "its transcript, the boss's steer in it: {opened}"
+        );
+        for (n, tool) in [
+            (2, "subagent"),
+            (3, "view_attachment"),
+            (4, "advisor"),
+            (5, "compose_video"),
+            (6, "notes"),
+        ] {
+            let said = answered(n);
+            assert!(
+                !said.contains("outside content") && !said.to_lowercase().contains("held"),
+                "{tool} is held: {said}"
+            );
+        }
+    })
+    .await;
+}

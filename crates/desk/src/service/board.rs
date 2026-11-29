@@ -2119,7 +2119,11 @@ impl Desk {
     /// read nothing, or the person, replaces its description: a rename or
     /// an addition leaves the words it had.
     pub(super) async fn stamp_written(&self, id: Uuid, by: &By, whole: bool) -> eyre::Result<()> {
-        let outside = self.carried_by(by);
+        // A session's or another agent's edit leaves its words there.
+        let outside = self.carried_by(by).or_else(|| {
+            (!crate::knows_outside::own(&by.party.kind))
+                .then(|| format!("{}'s words", by.party.name))
+        });
         let vouches = matches!(by.party.kind, PartyKind::Manager | PartyKind::You);
         if outside.is_some() || (whole && vouches) {
             self.0

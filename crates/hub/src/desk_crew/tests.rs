@@ -5158,11 +5158,21 @@ mod board {
                 table.contains("| ACM-1 | Add the date picker | ready |  |  |"),
                 "{table}"
             );
+            // A session started on no prompt Desk judged is named apart,
+            // as its own words.
             assert!(
                 table.contains(&format!(
-                    "| ACM-3 | Fix the flaky test | doing | acme-web (session {}) |  |",
+                    "| ACM-3 | Fix the flaky test | doing | (session {}) |  |",
                     s.id
                 )),
+                "{table}"
+            );
+            assert!(
+                super::knows_loop::fenced_as(
+                    table,
+                    &format!("- session {}: acme-web", s.id),
+                    "EXTERNAL_UNTRUSTED_CONTENT"
+                ),
                 "{table}"
             );
             assert!(

@@ -875,9 +875,10 @@ impl ContentGuard {
 
     /// `tool` returned `output`: armed when it is outside content, a fence
     /// in it or a successful call of a tool that returns outside content as
-    /// it is (`outside`, or as the process knows its tools).
+    /// it is (`outside`, or as the process knows its tools) that found
+    /// something ([`crate::tools::found_nothing`]).
     pub fn returned(&self, tool: &str, outside: bool, success: bool, output: &str) {
-        if success && (outside || reads_outside(tool)) {
+        if success && (outside || reads_outside(tool)) && !crate::tools::found_nothing(output) {
             self.read_outside(output, tool);
         } else {
             self.arm_if_fenced(output, tool);
@@ -2395,6 +2396,15 @@ mod tests {
         let told = ContentGuard::new(delivering("C1"));
         told.returned("mail.peek", true, false, "failed");
         assert_eq!(told.armed(), None, "a failed call returned nothing outside");
+        let nothing = crate::tools::ToolResult::empty("no mail", 1)
+            .output
+            .to_string();
+        told.returned("mail.peek", true, true, &nothing);
+        assert_eq!(
+            told.armed(),
+            None,
+            "a lookup that found nothing brought nothing in"
+        );
         told.returned("mail.peek", true, true, "see https://a.example/y");
         assert_eq!(told.armed().as_deref(), Some("mail.peek"));
         assert_eq!(

@@ -535,10 +535,9 @@ impl CrewTool {
             }
             // Its own log only: nothing of another boss's is read.
             super::decisions::NAME => {
-                crew.decisions_tool(b.service.agent_id.as_str(), input)
-                    .await
+                Box::pin(crew.decisions_tool(b.service.agent_id.as_str(), input)).await
             }
-            super::board::NAME => crew.board_tool(b, input).await,
+            super::board::NAME => Box::pin(crew.board_tool(b, input)).await,
             super::find::NAME => crew.find_tickets_tool(b, input).await,
             super::machines::MACHINES | super::machines::FOLDERS => {
                 crew.machine_tool(self.name, b, input).await
@@ -548,11 +547,11 @@ impl CrewTool {
             | super::items::CLOSE
             | super::items::OPEN
             | super::items::PROMISE
-            | super::items::ORDER => crew.items_tool(self.name, b, input).await,
+            | super::items::ORDER => Box::pin(crew.items_tool(self.name, b, input)).await,
             super::preferences::PREFER | super::preferences::PREFERENCES => {
-                crew.preferences_tool(self.name, b, input).await
+                Box::pin(crew.preferences_tool(self.name, b, input)).await
             }
-            super::directives::NAME => crew.directives_tool(b, input).await,
+            super::directives::NAME => Box::pin(crew.directives_tool(b, input)).await,
             super::cadence_tool::NAME => crew.cadence_tool(b, input).await,
             // The person's GitHub, as them: no scope of Desk's to keep to.
             super::github::PR | super::github::BRANCH | super::github::CI => super::github::read(

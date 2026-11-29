@@ -49,6 +49,13 @@ pub fn installed() -> Option<Arc<dyn KnowsStore>> {
     STORE.get().cloned()
 }
 
+/// The store this process's turns read, kept in memory: for a test's
+/// turns, which no Postgres store is opened for.
+#[cfg(test)]
+pub(crate) fn installed_for_tests() -> Arc<dyn KnowsStore> {
+    Arc::clone(STORE.get_or_init(|| store::MemoryKnows::new()))
+}
+
 /// Opens the store once (Postgres only; without it nothing is kept and the
 /// routes say so), and keeps it pruned.
 pub async fn install(config: &WorkforceConfig) {

@@ -555,6 +555,10 @@ async fn directive_own(
     };
     match s.desk.store().directive_own(YOU, &scope, &b.text).await {
         Ok(Ok(p)) => {
+            // The person's own words carry nothing in.
+            if let Err(e) = s.desk.store().put_written_outside(p.id, None).await {
+                tracing::warn!(id = %p.id, error = %e, "the person's directive wasn't kept as theirs");
+            }
             s.desk.picture_note(crate::picture::Note::new(
                 crate::picture::What::Order,
                 format!("directive: {}", p.then_text),

@@ -137,9 +137,7 @@ pub fn install_video_tools(tools: &ToolRegistry, agent_id: &str) -> bool {
         );
         return false;
     }
-    tools.register(Arc::new(VideoComposeTool {
-        agent_id: agent_id.to_string(),
-    }));
+    tools.register(Arc::new(VideoComposeTool::new(agent_id)));
     tools.register(Arc::new(TrimVideoTool {
         agent_id: agent_id.to_string(),
     }));
@@ -151,6 +149,14 @@ pub fn install_video_tools(tools: &ToolRegistry, agent_id: &str) -> bool {
 
 pub struct VideoComposeTool {
     agent_id: String,
+}
+
+impl VideoComposeTool {
+    pub fn new(agent_id: &str) -> Self {
+        Self {
+            agent_id: agent_id.to_string(),
+        }
+    }
 }
 
 #[async_trait]

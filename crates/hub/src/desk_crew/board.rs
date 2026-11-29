@@ -76,24 +76,30 @@ pub(crate) const NO_SESSION: &str = "in Doing, no session";
 
 /// Who has a ticket, with the id the overseer addresses them by. A session
 /// that `live` says no longer runs doesn't have it: a ticket in Doing says
-/// it has no session.
+/// it has no session. A session is named only when `named` says so of
+/// its id: its name may be its own words.
 fn holder(
     v: &TicketView,
     live: &dyn Fn(&str) -> bool,
     login: &dyn Fn(&str) -> Option<String>,
+    named: &dyn Fn(&str) -> bool,
 ) -> String {
+    let name = |a: &crew::Party| match named(&a.id) {
+        true => format!("{} ", a.name),
+        false => String::new(),
+    };
     match &v.ticket.assignee {
         None => String::new(),
         Some(a) => match a.kind {
             PartyKind::Session if !live(&a.id) && v.ticket.state == TicketState::Doing => {
-                format!("{NO_SESSION} ({} was session {})", a.name, a.id)
+                format!("{NO_SESSION} ({}was session {})", name(a), a.id)
             }
             PartyKind::Session if !live(&a.id) => {
-                format!("{} (session {}, no longer running)", a.name, a.id)
+                format!("{}(session {}, no longer running)", name(a), a.id)
             }
             PartyKind::Session => match login(&a.id) {
-                Some(l) => format!("{} (session {}, on login {l})", a.name, a.id),
-                None => format!("{} (session {})", a.name, a.id),
+                Some(l) => format!("{}(session {}, on login {l})", name(a), a.id),
+                None => format!("{}(session {})", name(a), a.id),
             },
             PartyKind::Agent => format!("{} (agent {})", a.name, a.id),
             _ => a.name.clone(),
@@ -111,6 +117,7 @@ fn table(
     waits: &HashMap<Uuid, String>,
     live: &dyn Fn(&str) -> bool,
     login: &dyn Fn(&str) -> Option<String>,
+    named: &dyn Fn(&str) -> bool,
 ) -> String {
     let mut rows: Vec<(Column, &TicketView)> = views
         .iter()
@@ -137,7 +144,7 @@ fn table(
             v.key.as_deref().unwrap_or("-"),
             cell(&v.ticket.said_title()),
             c.word(),
-            cell(&holder(v, live, login)),
+            cell(&holder(v, live, login, named)),
             cell(&waiting),
         ));
     }
@@ -145,6 +152,31 @@ fn table(
 }
 
 impl CrewHub {
+    /// The sessions that have `views`: those named in a clean table, which
+    /// started on what carried nothing in, and the rest's names as lines of
+    /// their own (a session's name is its start's words).
+    async fn session_names(&self, views: &[&TicketView]) -> (HashSet<String>, Vec<String>) {
+        let mut own = HashSet::new();
+        let mut theirs = Vec::new();
+        for a in views
+            .iter()
+            .filter_map(|v| v.ticket.assignee.as_ref())
+            .filter(|a| a.kind == PartyKind::Session)
+        {
+            let started = match a.id.parse::<Uuid>() {
+                Ok(id) => self.desk.store().session_start(id).await.ok().flatten(),
+                Err(_) => None,
+            };
+            match started {
+                Some(None) => {
+                    own.insert(a.id.clone());
+                }
+                _ => theirs.push(format!("- session {}: {}", a.id, cell(&a.name))),
+            }
+        }
+        (own, theirs)
+    }
+
     /// `crew.board`, for the boss `b`: the board, or with `plan_id` one
     /// plan in its sight read back, briefs too when asked.
     pub(super) async fn board_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
@@ -160,7 +192,7 @@ impl CrewHub {
             {
                 return Err("Briefs are read for one plan: give its plan_id with briefs.".into());
             }
-            return self.board(&b.seen).await;
+            return Box::pin(self.board(&b.seen)).await;
         };
         let briefs = super::plan::briefs_of(input)?;
         let id: Uuid = raw
@@ -264,22 +296,41 @@ impl CrewHub {
                     Some(why) => carrying.push((v, why)),
                 }
             }
-            let rows = |views: &[&TicketView]| {
-                table(views, &waits, &|id| self.session_runs(id), &|id| {
-                    let id = id.parse::<Uuid>().ok()?;
-                    self.desk.view(id).ok()?.account.map(|a| a.name)
-                })
+            let rows = |views: &[&TicketView], named: &dyn Fn(&str) -> bool| {
+                table(
+                    views,
+                    &waits,
+                    &|id| self.session_runs(id),
+                    &|id| {
+                        let id = id.parse::<Uuid>().ok()?;
+                        self.desk.view(id).ok()?.account.map(|a| a.name)
+                    },
+                    named,
+                )
             };
             out.push_str(&format!("Board “{}”:\n", cell(&name)));
             if !clean.is_empty() {
-                out.push_str(&as_carried(&rows(&clean), "the board's tickets", None));
+                let (own_names, mut theirs) = Box::pin(self.session_names(&clean)).await;
+                out.push_str(&as_carried(
+                    &rows(&clean, &|id| own_names.contains(id)),
+                    "the board's tickets",
+                    None,
+                ));
                 out.push('\n');
+                theirs.dedup();
+                if !theirs.is_empty() {
+                    out.push_str(&reported(
+                        &theirs.join("\n"),
+                        "the names of the sessions that have them",
+                    ));
+                    out.push('\n');
+                }
             }
             if !carrying.is_empty() {
                 let views: Vec<&TicketView> = carrying.iter().map(|(v, _)| *v).collect();
                 let why: Vec<&str> = carrying.iter().map(|(_, w)| w.as_str()).collect();
                 out.push_str(&reported(
-                    &rows(&views),
+                    &rows(&views, &|_| true),
                     &format!(
                         "the board's tickets that may carry outside content ({})",
                         why.join("; ")

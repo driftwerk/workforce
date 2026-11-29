@@ -123,7 +123,11 @@ fn gh_reads(args: &[&str]) -> bool {
 
 /// Whether `kind` writes the person's own words here: the person, their
 /// bosses, Desk.
-fn own(kind: &PartyKind) -> bool {
+/// The fields of an issue there whose words a reader is given: its
+/// title (Jira's summary) and its description.
+const WORDS: &[&str] = &["title", "summary", "description", "environment"];
+
+pub(crate) fn own(kind: &PartyKind) -> bool {
     matches!(kind, PartyKind::You | PartyKind::Manager | PartyKind::Desk)
 }
 
@@ -159,7 +163,7 @@ impl Writers<'_> {
 /// (whose turns had read none): one made here by one of them, its
 /// bosses' comments too, or an issue synced from where the person is
 /// known that they wrote, with every one of its comments (as kept) theirs
-/// and none unread, no description edit of another's in its history
+/// and none unread, no title or description edit of another's in its history
 /// ([`edited_by_them`]), and no boss's turn that had read some rewriting
 /// it here.
 pub fn ticket_outside(t: &Ticket, b: &Board, w: Writers<'_>) -> Option<String> {
@@ -191,7 +195,7 @@ pub fn ticket_outside(t: &Ticket, b: &Board, w: Writers<'_>) -> Option<String> {
     let read = w.comments.iter().filter(|c| c.remote_id.is_some()).count();
     let edited_by_another = w.history.into_iter().flatten().any(|e| {
         e.kind == HistoryKind::Field
-            && e.field.as_deref() == Some("description")
+            && e.field.as_deref().is_some_and(|f| WORDS.contains(&f))
             && e.by != HistoryBy::Desk
             && !edited_by_them(e, me, me_name)
     });

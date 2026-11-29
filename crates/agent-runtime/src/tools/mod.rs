@@ -458,7 +458,8 @@ impl ToolResult {
     /// aren't any" (empty) or "I couldn't check" (failure).
     ///
     /// Succeeds, so it is never flagged as unrecovered, and carries
-    /// `found: false` so a caller can branch without parsing prose.
+    /// `found: false` so a caller can branch without parsing prose
+    /// ([`found_nothing`]).
     pub fn empty(message: impl Into<String>, duration_ms: u64) -> Self {
         Self {
             success: true,
@@ -477,6 +478,19 @@ impl ToolResult {
             ..self
         }
     }
+}
+
+/// Whether `output`, a call's result as the model is given it, is
+/// [`ToolResult::empty`]'s: a lookup that found nothing, so brought nothing
+/// in.
+pub fn found_nothing(output: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(output)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .is_some_and(|o| {
+            o.get("found") == Some(&serde_json::Value::Bool(false))
+                && o.keys().all(|k| k == "found" || k == "message")
+        })
 }
 
 #[cfg(test)]
@@ -504,6 +518,12 @@ mod tool_result_tests {
         assert!(r.error.is_none(), "no error, or the turn gets flagged");
         assert_eq!(r.output["found"], false, "machine-readable, not prose");
         assert_eq!(r.output["message"], "no files found in this conversation");
+        assert!(found_nothing(&r.output.to_string()));
+        assert!(!found_nothing(
+            &ToolResult::success(serde_json::json!({"found": false, "file": "x"}), 1)
+                .output
+                .to_string()
+        ));
     }
 
     /// The distinction the constructor exists to preserve.

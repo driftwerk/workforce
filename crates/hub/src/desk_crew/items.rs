@@ -685,6 +685,7 @@ impl CrewHub {
             _ => self.desk.store().item_open(&new).await,
         }
         .map_err(Self::item_err)?;
+        self.stamp_written(opened.item().id, false).await;
         Ok(json!(match opened {
             Opened::New(i) => format!(
                 "Kept as item {}: it is tracked until it is done, and in every turn of yours till then{}.",
@@ -868,6 +869,7 @@ impl CrewHub {
             // kept with the assignments it made.
             Ok(opened) => {
                 let item = opened.item().id;
+                self.stamp_written(item, true).await;
                 for turn in std::iter::once(sid).chain(rolled.as_deref()) {
                     if let Err(e) = self
                         .desk
@@ -1805,21 +1807,39 @@ impl CrewHub {
             ),
             false => listed,
         };
-        let mut parts = Vec::new();
+        // Its own are those the person said or a turn of its that had read
+        // nothing kept; the rest (kept by a turn that had read outside
+        // content, or by Desk from what its sessions did) may carry some.
+        let ids: Vec<Uuid> = mine.iter().map(|i| i.id).collect();
+        let clean = self.written_clean(&ids).await;
+        let (mine, carried): (Vec<_>, Vec<_>) =
+            mine.into_iter().partition(|i| clean.contains(&i.id));
         let head =
             "What you owe the person now (your open items: when they answer one in their own \
              words, or it is settled, close it with crew.close_item):\n";
-        let listed = open_item::listed(&mine, now, tz);
-        if !listed.is_empty() {
-            parts.push((format!("{head}{}", cut(listed)), false));
-        }
-        let listed = open_item::listed(&theirs, now, tz);
-        if !listed.is_empty() {
-            let head = match parts.is_empty() {
-                true => head,
-                false => "And what its sessions asked, given to the person:\n",
-            };
-            parts.push((format!("{head}{}", cut(listed)), true));
+        let mut parts: Vec<(String, bool)> = Vec::new();
+        for (items, then, outside) in [
+            (mine, head, false),
+            (
+                carried,
+                "And what you owe them that a turn of yours kept after reading outside content, \
+                 or Desk kept from its sessions:\n",
+                true,
+            ),
+            (
+                theirs,
+                "And what its sessions asked, given to the person:\n",
+                true,
+            ),
+        ] {
+            let listed = open_item::listed(&items, now, tz);
+            if !listed.is_empty() {
+                let head = match parts.is_empty() {
+                    true => head,
+                    false => then,
+                };
+                parts.push((format!("{head}{}", cut(listed)), outside));
+            }
         }
         parts
     }
@@ -1887,13 +1907,12 @@ impl CrewHub {
     /// cover `session`, in their words, for an ask at Act fully.
     async fn standing_words(&self, boss: &str, o: &Oversight, session: Option<Uuid>) -> String {
         let orders = self.orders_words(boss, session).await;
-        let prefs = self
-            .preferences_context(
+        let prefs = Box::pin(self.preferences_context(
                 &workforce_desk::preference::boss_scope_of(o.scope.group()),
                 session,
                 true,
-            )
-            .await
+        ))
+        .await
             .map(|p| p.listed.trim_end().to_string());
         [orders, prefs]
             .into_iter()

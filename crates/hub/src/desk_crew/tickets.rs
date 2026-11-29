@@ -606,24 +606,48 @@ impl CrewHub {
         }
         match self.desk.ticket_history(id, None, SHOWN as i64).await {
             Ok(page) => {
-                // Its lines carry its title and others' names as typed.
-                let lines: Vec<String> = page
-                    .events
-                    .iter()
-                    .map(|e| {
-                        format!(
-                            "{} · {} · {}",
-                            e.at.to_rfc3339(),
-                            e.actor.name,
-                            cell(&e.text)
+                // Its lines carry its title, and others' names and values
+                // as they typed them: the person's, their bosses' and
+                // Desk's changes carry what its title does (a boss's
+                // rewrite is kept with the ticket), a session's or another
+                // agent's are their words.
+                let line = |e: &&crew::Event| {
+                    format!(
+                        "{} · {} · {}",
+                        e.at.to_rfc3339(),
+                        e.actor.name,
+                        cell(&e.text)
+                    )
+                };
+                let (theirs, others): (Vec<_>, Vec<_>) = page.events.iter().partition(|e| {
+                    matches!(
+                        e.actor.kind,
+                        PartyKind::You | PartyKind::Manager | PartyKind::Desk
+                    )
+                });
+                let theirs: Vec<String> = theirs.iter().map(line).collect();
+                let others: Vec<String> = others.iter().map(line).collect();
+                let history: Vec<String> = [
+                    (!theirs.is_empty()).then(|| {
+                        as_carried(
+                            &theirs.join("\n"),
+                            &format!(
+                                "{key}'s history, the person's, their bosses' and Desk's changes"
+                            ),
+                            carries,
                         )
-                    })
-                    .collect();
-                out["history"] = json!(as_carried(
-                    &lines.join("\n"),
-                    &format!("{key}'s history"),
-                    carries
-                ));
+                    }),
+                    (!others.is_empty()).then(|| {
+                        super::watcher::reported(
+                            &others.join("\n"),
+                            &format!("{key}'s history, others' changes"),
+                        )
+                    }),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                out["history"] = json!(history.join("\n"));
             }
             Err(e) => {
                 tracing::warn!(ticket = %id, error = %e, "a ticket's history couldn't be read for crew.ticket");

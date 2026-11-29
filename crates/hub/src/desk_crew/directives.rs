@@ -85,18 +85,32 @@ impl CrewHub {
                         )
                     })
                     .collect();
-                for o in &v.own {
-                    lines.push(format!("- Their own: {} (preference {})", o.text, o.id));
-                }
+                let ids: Vec<uuid::Uuid> = v.own.iter().map(|o| o.id).collect();
+                let clean = self.written_clean(&ids).await;
+                let (theirs, carried): (Vec<_>, Vec<_>) =
+                    v.own.iter().partition(|o| clean.contains(&o.id));
+                let own_line =
+                    |o: &directive::Own| format!("- Their own: {} (preference {})", o.text, o.id);
+                lines.extend(theirs.into_iter().map(own_line));
                 let asking = match v.stop_asking {
                     true => "They said to stop asking about unanswered ones.",
                     false => "Desk asks about unanswered ones at most once a day.",
                 };
-                // Desk's questions and the person's answers and own words.
-                return Ok(json!(super::watcher::own(
+                // Desk's questions and the person's answers and own words;
+                // their own a turn of yours wrote after reading outside
+                // content, apart.
+                let mut out = super::watcher::own(
                     &format!("{}\n{asking}", lines.join("\n")),
-                    "the person's directives"
-                )));
+                    "the person's directives",
+                );
+                if !carried.is_empty() {
+                    out.push('\n');
+                    out.push_str(&super::watcher::reported(
+                        &carried.into_iter().map(own_line).collect::<Vec<_>>().join("\n"),
+                        "the person's directives a turn of yours kept after reading outside content",
+                    ));
+                }
+                return Ok(json!(out));
             }
             "answer" => {
                 let key = text(input, "key").ok_or("Say which directive (key).")?;
@@ -119,6 +133,7 @@ impl CrewHub {
                     .directive_own(YOU, &scope, &t)
                     .await
                     .map_err(Self::directives_err)??;
+                self.stamp_written(p.id, false).await;
                 format!("Kept their own directive: {}.", p.then_text)
             }
             "forget" => {

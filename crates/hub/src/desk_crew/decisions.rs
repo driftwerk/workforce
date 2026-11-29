@@ -490,14 +490,8 @@ impl CrewHub {
                     ..
                 }
             );
-        let clean = workforce_agent::runner::caller_content_guard()
-            .is_some_and(|g| g.armed().is_none())
-            && by.outside.is_none()
-            && !quotes;
-        if clean {
-            if let Err(e) = self.desk.store().put_written_outside(d.id, None).await {
-                tracing::warn!(decision = %d.id, error = %e, "what a boss's decision had read wasn't kept");
-            }
+        if super::watcher::turn_carries().is_none() && by.outside.is_none() && !quotes {
+            self.stamp_written(d.id, false).await;
         }
         if let Some(p) = d.preference {
             self.preference_used(p).await;
@@ -919,16 +913,9 @@ impl CrewHub {
     /// before Desk kept that too) as outside content.
     async fn decision_log(&self, list: &[BossDecision], tz: chrono_tz::Tz) -> String {
         let ids: Vec<Uuid> = list.iter().map(|d| d.id).collect();
-        let stamps = self
-            .desk
-            .store()
-            .written_outside(&ids)
-            .await
-            .unwrap_or_default();
-        let (mine, rest): (Vec<BossDecision>, Vec<BossDecision>) = list
-            .iter()
-            .cloned()
-            .partition(|d| matches!(stamps.get(&d.id), Some(None)));
+        let clean = self.written_clean(&ids).await;
+        let (mine, rest): (Vec<BossDecision>, Vec<BossDecision>) =
+            list.iter().cloned().partition(|d| clean.contains(&d.id));
         let name = |s| self.name_of_session(s);
         match (mine.is_empty(), rest.is_empty()) {
             (_, true) => super::watcher::own(&grouped(&mine, tz, name), "your decision log"),

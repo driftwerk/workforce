@@ -308,6 +308,53 @@ pub(crate) fn as_carried(text: &str, from: &str, carries: Option<&str>) -> Strin
     }
 }
 
+/// What a boss's words written in the calling turn carry in from outside:
+/// nothing only when the turn's guard is there and has read nothing.
+pub(crate) fn turn_carries() -> Option<String> {
+    workforce_agent::runner::caller_content_guard().map_or_else(
+        || Some("written where no turn of a boss's could be seen".to_string()),
+        |guard| guard.armed(),
+    )
+}
+
+impl CrewHub {
+    /// Keeps with `id` (a directive, a preference or an item a boss wrote)
+    /// what its words carry in: [`turn_carries`] for a boss's write, none
+    /// for the person's own (`person`). A reason once kept stays.
+    pub(crate) async fn stamp_written(&self, id: uuid::Uuid, person: bool) {
+        let carries = match person {
+            true => None,
+            false => turn_carries(),
+        };
+        // Boxed: it is awaited deep in the crew's actions.
+        if let Err(e) = Box::pin(
+            self.desk
+                .store()
+                .put_written_outside(id, carries.as_deref()),
+        )
+        .await
+        {
+            tracing::warn!(%id, error = %e, "what a write had read wasn't kept");
+        }
+    }
+
+    /// Those of `ids` Desk kept as written by the person, or by a boss's
+    /// turn that had read nothing: the rest (a boss's turn that had read
+    /// outside content, or from before Desk kept that) may carry some.
+    pub(crate) async fn written_clean(&self, ids: &[uuid::Uuid]) -> HashSet<uuid::Uuid> {
+        match Box::pin(self.desk.store().written_outside(ids)).await {
+            Ok(kept) => kept
+                .into_iter()
+                .filter_map(|(id, carries)| carries.is_none().then_some(id))
+                .collect(),
+            Err(e) => {
+                tracing::info!(error = %e, "what the person's notes carry couldn't be read");
+                HashSet::new()
+            }
+        }
+    }
+}
+
 fn who(p: &Party) -> String {
     match (p.kind, p.engine) {
         (PartyKind::Session, Some(engine)) => format!(
