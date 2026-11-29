@@ -180,7 +180,7 @@ async fn boss_turn(
         json!({ "session_id": to.to_string(), "message": message, "reason": "Its ticket says so." }),
     )
     .await;
-    crew.run_turn_with(boss, PERSON, channel, prompt, 0, None, None, None)
+    crew.run_turn_with(boss, PERSON, channel, prompt, 0, None, None, None, None)
         .await
         .unwrap();
     // The turn read the board, then the ticket, before it nudged: a request

@@ -79,6 +79,7 @@ mod handoff_tests;
 mod knows;
 mod knows_sync;
 pub use handoff::{HandedOff, HandoffPreview, Hop, LineageView};
+pub use knows::HAND_NEED;
 pub use knows_sync::Gather as KnowsGather;
 mod issues;
 mod lifecycle;

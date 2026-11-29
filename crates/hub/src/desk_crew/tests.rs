@@ -2178,6 +2178,7 @@ mod holds;
 
 mod goal_checks;
 mod goals;
+mod handed;
 mod knows_loop;
 mod plan_finish;
 mod plan_watch;
