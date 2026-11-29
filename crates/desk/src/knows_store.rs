@@ -22,6 +22,9 @@ pub struct KeptRule {
     pub rule: Rule,
     pub revision: i64,
     pub changed_at: DateTime<Utc>,
+    /// Whether it may hand the person's boss requests: none until the
+    /// person says, which is off.
+    pub may_hand: Option<bool>,
 }
 
 /// One line of an agent's log.
@@ -77,10 +80,11 @@ fn kept(r: &Row) -> Result<KeptRule> {
         .map_err(|e| eyre::eyre!(e))?,
         revision: r.try_get(4)?,
         changed_at: r.try_get(5)?,
+        may_hand: r.try_get(6)?,
     })
 }
 
-const RULE_COLUMNS: &str = "agent, places, transcripts, digest, revision, changed_at";
+const RULE_COLUMNS: &str = "agent, places, transcripts, digest, revision, changed_at, may_hand";
 
 impl DeskStore {
     /// Every agent's rule.
@@ -112,7 +116,9 @@ impl DeskStore {
     }
 
     /// Keeps `rule` for `agent`, the revision after the one it had, and logs
-    /// the change with the places it names, in one transaction.
+    /// the change with the places it names, in one transaction. Whether it
+    /// may hand the person's boss requests stays as it was
+    /// ([`Self::knows_hand_put`]).
     pub async fn knows_rule_put(
         &self,
         agent: &str,
@@ -152,6 +158,29 @@ impl DeskStore {
         .await?;
         tx.commit().await?;
         kept(&row)
+    }
+
+    /// Whether `agent`, linked, may hand the person's boss requests now
+    /// (`on`), logged: false when it has no rule kept, so no link.
+    pub async fn knows_hand_put(&self, agent: &str, on: bool, now: DateTime<Utc>) -> Result<bool> {
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        let changed = tx
+            .execute(
+                "UPDATE knows_rules SET may_hand = $2 WHERE agent = $1",
+                &[&agent, &on],
+            )
+            .await?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO knows_log (id, at, agent, what, detail, done_at) VALUES ($1, $2, $3, 'hand', $4, $2)",
+            &[&Uuid::new_v4(), &now, &agent, &serde_json::json!({ "on": on })],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// What `agent` holds now that the person hasn't settled: everything
@@ -633,12 +662,35 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!((k.revision, k.rule.clone()), (1, r));
+            assert_eq!(k.may_hand, None, "off until the person says");
+            assert!(
+                !store
+                    .knows_hand_put("patchwork/lattice", true, now)
+                    .await
+                    .unwrap(),
+                "never linked"
+            );
+            assert!(store
+                .knows_hand_put("driftwerk/allan", true, now)
+                .await
+                .unwrap());
             let r2 = Rule::new(&["group:patchwork".into()], false, Digest::Off).unwrap();
             let k = store
                 .knows_rule_put("driftwerk/allan", &r2, now)
                 .await
                 .unwrap();
             assert_eq!(k.revision, 2);
+            assert_eq!(k.may_hand, Some(true), "a rule changed keeps it");
+            assert!(store
+                .knows_hand_put("driftwerk/allan", false, now)
+                .await
+                .unwrap());
+            let k = store.knows_rule("driftwerk/allan").await.unwrap().unwrap();
+            assert_eq!(
+                (k.revision, k.may_hand),
+                (2, Some(false)),
+                "turned off alone"
+            );
             assert_eq!(store.knows_rules().await.unwrap().len(), 1);
             let s = Uuid::from_u128(1);
             store
@@ -738,6 +790,7 @@ mod tests {
                 .map(|e| e.what)
                 .collect();
             assert_eq!(whats.iter().filter(|w| *w == "rule").count(), 2);
+            assert_eq!(whats.iter().filter(|w| *w == "hand").count(), 2);
             assert!(whats.contains(&"delete".to_string()) && whats.contains(&"keep".to_string()));
             let shared = store
                 .knows_shared_since("driftwerk/allan", now - chrono::Duration::hours(1))

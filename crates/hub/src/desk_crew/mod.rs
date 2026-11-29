@@ -46,6 +46,8 @@ mod github;
 mod github_seen;
 mod goal;
 mod goal_check;
+mod handed;
+pub(crate) use handed::delivering;
 mod handover;
 mod held;
 mod hold;
@@ -463,6 +465,15 @@ pub(crate) fn for_state(state: &Arc<GatewayState>) -> Option<Arc<CrewHub>> {
         .iter()
         .filter_map(Weak::upgrade)
         .find(|c| Arc::ptr_eq(&c.state, state))
+}
+
+/// The crew of the hub `state` is, by reference.
+pub(crate) fn for_state_ref(state: &GatewayState) -> Option<Arc<CrewHub>> {
+    CREWS
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|c| std::ptr::eq(Arc::as_ptr(&c.state), state))
 }
 
 /// The person's follow-up, steered into a boss's running DM turn: in the
