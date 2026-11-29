@@ -350,11 +350,10 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
     // The person's preferences that cover what the turn is about: like
     // what it owes them, never dropped for room.
     let prefs = Box::pin(crew.preferences_context(
-            &workforce_desk::preference::boss_scope_of(o.scope.group()),
-            about,
-            crew.unbound_given(boss.agent_id.as_str(), &o),
-        )
-    )
+        &workforce_desk::preference::boss_scope_of(o.scope.group()),
+        about,
+        crew.unbound_given(boss.agent_id.as_str(), &o),
+    ))
     .await;
     let (parts, how) = match prefs {
         Some(p) => (p.parts, Some(p.how)),

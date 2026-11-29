@@ -1908,12 +1908,12 @@ impl CrewHub {
     async fn standing_words(&self, boss: &str, o: &Oversight, session: Option<Uuid>) -> String {
         let orders = self.orders_words(boss, session).await;
         let prefs = Box::pin(self.preferences_context(
-                &workforce_desk::preference::boss_scope_of(o.scope.group()),
-                session,
-                true,
+            &workforce_desk::preference::boss_scope_of(o.scope.group()),
+            session,
+            true,
         ))
         .await
-            .map(|p| p.listed.trim_end().to_string());
+        .map(|p| p.listed.trim_end().to_string());
         [orders, prefs]
             .into_iter()
             .flatten()
