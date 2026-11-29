@@ -323,6 +323,15 @@ fn a_synced_issue_is_the_persons_only_when_they_wrote_it_and_all_its_comments() 
         read(vec![edit(HistoryBy::Remote)]).is_some(),
         "a teammate's edit"
     );
+    // A teammate's title or summary is their words too; a label isn't.
+    for field in ["title", "summary"] {
+        let mut e = edit(HistoryBy::Remote);
+        e.field = Some(field.into());
+        assert!(read(vec![e]).is_some(), "a teammate's {field} edit");
+    }
+    let mut label = edit(HistoryBy::Remote);
+    label.field = Some("labels".into());
+    assert_eq!(read(vec![label]), None, "a label is no one's words");
 }
 
 /// A description edit in a synced issue's history is another's only when

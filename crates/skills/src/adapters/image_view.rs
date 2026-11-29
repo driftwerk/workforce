@@ -307,6 +307,11 @@ impl Tool for ViewAttachmentTool {
         true
     }
 
+    /// "No files found" is its own word: it read nothing.
+    fn says_when_it_found_nothing(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, input: serde_json::Value) -> Result<ToolResult> {
         let start = Instant::now();
         let elapsed = || start.elapsed().as_millis() as u64;

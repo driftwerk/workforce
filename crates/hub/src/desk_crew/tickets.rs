@@ -610,7 +610,9 @@ impl CrewHub {
                 // as they typed them: the person's, their bosses' and
                 // Desk's changes carry what its title does (a boss's
                 // rewrite is kept with the ticket), a session's or another
-                // agent's are their words.
+                // agent's are their words, and so is what a sync pulled
+                // from its issue there (Desk's party for that system, not
+                // Desk itself), whoever changed it there.
                 let line = |e: &&crew::Event| {
                     format!(
                         "{} · {} · {}",
@@ -619,12 +621,12 @@ impl CrewHub {
                         cell(&e.text)
                     )
                 };
-                let (theirs, others): (Vec<_>, Vec<_>) = page.events.iter().partition(|e| {
-                    matches!(
-                        e.actor.kind,
-                        PartyKind::You | PartyKind::Manager | PartyKind::Desk
-                    )
-                });
+                let (theirs, others): (Vec<_>, Vec<_>) =
+                    page.events.iter().partition(|e| match e.actor.kind {
+                        PartyKind::You | PartyKind::Manager => true,
+                        PartyKind::Desk => e.actor.id == crew::Party::desk().id,
+                        _ => false,
+                    });
                 let theirs: Vec<String> = theirs.iter().map(line).collect();
                 let others: Vec<String> = others.iter().map(line).collect();
                 let history: Vec<String> = [

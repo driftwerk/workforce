@@ -52,11 +52,12 @@ impl Tool for GuardedTool {
             ));
         }
         let result = self.inner.execute(input).await?;
+        let output = result.output.to_string();
         self.guard.returned(
             name,
             self.inner.reads_outside_content(),
-            result.success,
-            &result.output.to_string(),
+            crate::tools::brought_something(Some(self.inner.as_ref()), result.success, &output),
+            &output,
         );
         Ok(result)
     }

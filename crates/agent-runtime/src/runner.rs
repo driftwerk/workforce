@@ -1977,10 +1977,13 @@ pub fn arm_on_result(
     success: bool,
     output: &str,
 ) {
+    let registered = tools.get(tool);
     guard.returned(
         tool,
-        tools.get(tool).is_some_and(|t| t.reads_outside_content()),
-        success,
+        registered
+            .as_ref()
+            .is_some_and(|t| t.reads_outside_content()),
+        crate::tools::brought_something(registered.as_deref(), success, output),
         output,
     );
 }
