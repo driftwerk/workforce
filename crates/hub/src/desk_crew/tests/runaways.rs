@@ -117,7 +117,7 @@ async fn a_boss_stopped_as_a_runaway_is_asked_once_and_resumed_by_the_person() {
         );
         assert_eq!(
             crew.answer_item(ask.id, "Resume now").await.unwrap(),
-            "Resumed: it goes on now."
+            "Resumed: it goes on with its next check-in or notice."
         );
         assert!(!guard.is_stopped(&work.key));
         assert!(own_wake(&crew, &overseer, &work).await, "goes on");
@@ -170,15 +170,17 @@ async fn a_boss_left_stopped_stays_stopped_and_its_ask_closes_when_the_stop_ends
         .await;
         assert_ne!(newer.id, ask.id);
         guard.release(&work.key);
-        crew.sweep_items(chrono::Duration::zero()).await;
-        let closed = d.store().open_item(newer.id).await.unwrap().unwrap();
+        let closed = eventually("its ask closed as its stop ended", async || {
+            d.store()
+                .open_item(newer.id)
+                .await
+                .unwrap()
+                .filter(|i| i.state == OpenState::Closed)
+        })
+        .await;
         assert_eq!(
-            (closed.state, closed.closed_by, closed.closed_why.as_deref()),
-            (
-                OpenState::Closed,
-                Some(ClosedBy::Lapsed),
-                Some("It went on by itself.")
-            )
+            (closed.closed_by, closed.closed_why.as_deref()),
+            (Some(ClosedBy::Lapsed), Some("It went on by itself."))
         );
     })
     .await;

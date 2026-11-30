@@ -47,11 +47,11 @@ Three faults, in G/plan_guard.rs and H/deliver.rs.
 
    Its one line (`layout.question`, as the DM shows asks in one line with the rest behind "more") is "I paused Atlas's own turns for using far more of your plan than usual." Its options are `Resume now` and `Leave it`. `cant_decide` is "Only you can resume work the plan guard paused.", so Act fully still shows the buttons and the boss never resumes itself. `holding_up` is "Atlas's check-ins, notices and wake-ups".
 6. **Desk answers it, never the boss.** `answer_item` claims the item (`item_close`, which only one answer wins), then `runaway_answer`:
-   - `Resume now`: `PlanGuard::release_stop(work.key, at)` releases the stop only if it is still the one asked about (`true`), so a stale button never lets go of a newer stop. Said: "Resumed: Atlas's own turns go on now." When it had already ended: "It had already gone on."
+   - `Resume now`: `PlanGuard::release_stop(work.key, at)` releases the stop only if it is still the one asked about (`true`), so a stale button never lets go of a newer stop. Said: "Resumed: it goes on with its next check-in or notice." When it had already ended: "It had already gone on."
    - `Leave it`: nothing changes. Said: "Left paused: it goes on by itself at 18:14."
    - `goes_to_boss` is false for both.
    - Released, what the boss did before is not held against it (`release` stamps `released`).
-7. **The ask closes when the stop ends.** `past()` gains `runaway_ask_past`: an ask whose stop is no longer the guard's (it lapsed, was released, or the hub restarted) is closed `Lapsed`, "It went on by itself.", so its buttons go dead.
+7. **The ask closes when the stop ends.** `past()` gains `runaway_ask_past`, which the items loop runs over every open item each minute (`look_at_items`): an ask whose stop is no longer the guard's (it lapsed, was released, or the hub restarted) is closed `Lapsed`, "It went on by itself.", so its buttons go dead.
 8. **Bosses only.** A job is turned off and told by the scheduler, a monitor by its engine, and each is resumed by turning it back on. Neither changes. `stopped_choices` loses its boss wording ("or when you say so"): only the ask says what a boss's person can do.
 
 No Desk app change: an ask with options already shows its buttons in the DM (`Answers`). No migration: the ask lives in the open-item store and the stop in the guard's memory.

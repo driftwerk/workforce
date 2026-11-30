@@ -146,7 +146,7 @@ impl CrewHub {
         let gone = "It had already gone on.".to_string();
         Some(match answer {
             Answer::Resume if guard.as_ref().is_some_and(|g| g.release_stop(work, at)) => {
-                "Resumed: it goes on now.".into()
+                "Resumed: it goes on with its next check-in or notice.".into()
             }
             Answer::Resume => gone,
             Answer::Leave => {
