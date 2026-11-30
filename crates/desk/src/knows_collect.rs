@@ -549,6 +549,21 @@ impl DeskStore {
         Ok(())
     }
 
+    /// Of `sessions`, what each one's first prompt carried in
+    /// ([`Self::session_start`]): absent, one Desk didn't start on one.
+    pub async fn session_starts(&self, sessions: &[Uuid]) -> Result<HashMap<Uuid, Option<String>>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT session, outside FROM session_starts WHERE session = ANY($1)",
+                &[&sessions],
+            )
+            .await?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect()
+    }
+
     /// What `session`'s first prompt carried in, when Desk started it on
     /// one: `Some(None)` nothing.
     pub async fn session_start(&self, session: Uuid) -> Result<Option<Option<String>>> {

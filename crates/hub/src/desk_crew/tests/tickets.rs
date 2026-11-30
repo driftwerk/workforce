@@ -273,6 +273,35 @@ async fn a_tickets_history_is_the_persons_only_where_they_or_their_bosses_change
             !super::knows_loop::fenced_as(&out, "Build it.", "OWN_DATA"),
             "its brief carries the session's words with it: {out}"
         );
+
+        // The person giving a clean ticket to a session: the line names it
+        // as it is called, so it is theirs only when Desk started the
+        // session on what carried nothing in.
+        for (title, started, fence) in [
+            (
+                "Wire the cache in",
+                Some("web.fetch"),
+                "EXTERNAL_UNTRUSTED_CONTENT",
+            ),
+            ("Ship the cache", None, "OWN_DATA"),
+        ] {
+            let t = ticket(&d, b, title, "").await;
+            let s = new_session(&d, dir.path(), "cache-work").await;
+            d.store().put_session_start(s.id, started).await.unwrap();
+            d.assign_ticket(
+                t.ticket.id,
+                Some(workforce_desk::AssignTo::Session(s.id)),
+                &By::you(),
+            )
+            .await
+            .unwrap();
+            let key = t.key.clone().unwrap();
+            let out = read(&key).await;
+            assert!(
+                super::knows_loop::fenced_as(&out, &format!("gave {key} to"), fence),
+                "given to a session started on {started:?}: {out}"
+            );
+        }
     })
     .await;
 }

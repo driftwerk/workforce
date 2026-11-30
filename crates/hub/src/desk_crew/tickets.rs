@@ -612,7 +612,10 @@ impl CrewHub {
                 // rewrite is kept with the ticket), a session's or another
                 // agent's are their words, and so is what a sync pulled
                 // from its issue there (Desk's party for that system, not
-                // Desk itself), whoever changed it there.
+                // Desk itself), whoever changed it there. A change naming
+                // a session (giving it, taking it off, moving it as it has
+                // it) names it as it is called, its start's words: theirs
+                // only when Desk started it on what carried nothing in.
                 let line = |e: &&crew::Event| {
                     format!(
                         "{} · {} · {}",
@@ -621,12 +624,23 @@ impl CrewHub {
                         cell(&e.text)
                     )
                 };
-                let (theirs, others): (Vec<_>, Vec<_>) =
-                    page.events.iter().partition(|e| match e.actor.kind {
+                fn named(e: &crew::Event) -> Option<&str> {
+                    e.subject
+                        .as_ref()
+                        .filter(|p| p.kind == PartyKind::Session)
+                        .map(|p| p.id.as_str())
+                }
+                let clean = self
+                    .clean_starts(page.events.iter().filter_map(named))
+                    .await;
+                let (theirs, others): (Vec<_>, Vec<_>) = page.events.iter().partition(|e| {
+                    let by_them = match e.actor.kind {
                         PartyKind::You | PartyKind::Manager => true,
                         PartyKind::Desk => e.actor.id == crew::Party::desk().id,
                         _ => false,
-                    });
+                    };
+                    by_them && named(e).is_none_or(|s| clean.contains(s))
+                });
                 let theirs: Vec<String> = theirs.iter().map(line).collect();
                 let others: Vec<String> = others.iter().map(line).collect();
                 let history: Vec<String> = [

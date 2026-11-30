@@ -834,7 +834,11 @@ async fn dm_turn(
                 .unwrap()
                 .iter()
                 .find(|m| m["role"] == "tool" && m["tool_call_id"] == format!("{id}-{n}"))
-                .map(|m| m["content"].to_string())
+                .map(|m| {
+                    m["content"]
+                        .as_str()
+                        .map_or_else(|| m["content"].to_string(), str::to_string)
+                })
                 .unwrap_or_else(|| panic!("call {n} answered: {last}"))
         })
         .collect()
@@ -1022,6 +1026,18 @@ async fn allan_reading_a_boss_run_session_of_the_persons_own_tickets_then_works_
         };
         let unheld =
             |said: &str| !said.contains("outside content") && !said.to_lowercase().contains("held");
+        // What each answers when it ran: a sub-agent's list, an attachment
+        // lookup that found none, the advice, the composer's own answer
+        // (no artifact store or ffmpeg here: it ran, and said so itself),
+        // and the note written.
+        let ran = |tool: &str, said: &str| match tool {
+            "subagent" => said.contains("\"tasks\""),
+            "view_attachment" => said.contains("\"found\":false"),
+            "advisor" => said.contains("\"advice\""),
+            "compose_video" => said.contains("artifact store is not configured"),
+            "notes" => said.contains("\"status\":\"written\""),
+            _ => false,
+        };
         let mut calls = vec![
             ("desk_work_session", json!({ "name": name })),
             (
@@ -1057,6 +1073,7 @@ async fn allan_reading_a_boss_run_session_of_the_persons_own_tickets_then_works_
         );
         for (said, (tool, _)) in answered[2..].iter().zip(own_work("own")) {
             assert!(unheld(said), "{tool} is held: {said}");
+            assert!(ran(tool, said), "{tool} ran: {said}");
         }
 
         // A caveated exchange: the boss's steer from a turn that had read a
@@ -1116,6 +1133,7 @@ async fn allan_reading_a_boss_run_session_of_the_persons_own_tickets_then_works_
         );
         for (said, (tool, _)) in answered[1..5].iter().zip(own_work("caveated")) {
             assert!(unheld(said), "{tool} is held after a caveated read: {said}");
+            assert!(ran(tool, said), "{tool} ran after a caveated read: {said}");
         }
         assert!(
             answered[5].contains("later turns trust"),

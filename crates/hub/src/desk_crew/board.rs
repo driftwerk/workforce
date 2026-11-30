@@ -156,25 +156,45 @@ impl CrewHub {
     /// started on what carried nothing in, and the rest's names as lines of
     /// their own (a session's name is its start's words).
     async fn session_names(&self, views: &[&TicketView]) -> (HashSet<String>, Vec<String>) {
-        let mut own = HashSet::new();
-        let mut theirs = Vec::new();
-        for a in views
+        let sessions: Vec<&crew::Party> = views
             .iter()
             .filter_map(|v| v.ticket.assignee.as_ref())
             .filter(|a| a.kind == PartyKind::Session)
-        {
-            let started = match a.id.parse::<Uuid>() {
-                Ok(id) => self.desk.store().session_start(id).await.ok().flatten(),
-                Err(_) => None,
-            };
-            match started {
-                Some(None) => {
-                    own.insert(a.id.clone());
-                }
-                _ => theirs.push(format!("- session {}: {}", a.id, cell(&a.name))),
+            .collect();
+        let clean = self
+            .clean_starts(sessions.iter().map(|a| a.id.as_str()))
+            .await;
+        let mut theirs = std::collections::BTreeSet::new();
+        for a in sessions.iter().filter(|a| !clean.contains(&a.id)) {
+            theirs.insert(format!("- session {}: {}", a.id, cell(&a.name)));
+        }
+        (clean, theirs.into_iter().collect())
+    }
+
+    /// Of `sessions` (by id), those Desk started on what carried nothing
+    /// in (`session_starts` none), read at once; none when it can't be.
+    pub(super) async fn clean_starts<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a str>,
+    ) -> HashSet<String> {
+        let ids: Vec<Uuid> = sessions
+            .into_iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if ids.is_empty() {
+            return HashSet::new();
+        }
+        match self.desk.store().session_starts(&ids).await {
+            Ok(starts) => starts
+                .into_iter()
+                .filter(|(_, outside)| outside.is_none())
+                .map(|(id, _)| id.to_string())
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "sessions' starts couldn't be read");
+                HashSet::new()
             }
         }
-        (own, theirs)
     }
 
     /// `crew.board`, for the boss `b`: the board, or with `plan_id` one
