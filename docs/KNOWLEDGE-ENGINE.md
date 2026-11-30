@@ -565,4 +565,6 @@ with a single indexed repo the argument may be omitted. In single-agent setups
 (no canonical resolver) `repo` is instead a workspace-relative path, preserving
 the legacy behaviour; the old `path` key is still accepted as an alias. A GitHub
 push triggers a canonical maintenance pass rather than re-indexing the service
-root.
+root, and only when its delivery is signed with a secret the hub holds for
+GitHub: a GitHub webhook trigger's secret, or the vault key
+`workflows/github/webhook`. With neither set, pushes re-index nothing.

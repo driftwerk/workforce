@@ -5461,11 +5461,10 @@ pub fn create_webhook_router(
     service: Arc<AgentService>,
     workflow_runtime: Option<Arc<dyn crate::hosts::WorkflowHost>>,
 ) -> axum::Router {
-    let state = std::sync::Arc::new(crate::webhooks::WebhookState {
+    crate::webhooks::router(std::sync::Arc::new(crate::webhooks::WebhookState::new(
         service,
         workflow_runtime,
-    });
-    crate::webhooks::router(state)
+    )))
 }
 
 /// Create the HTTP trigger [`Router`](axum::Router) serving `POST /triggers/{path}`.

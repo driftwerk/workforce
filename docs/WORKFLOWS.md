@@ -442,7 +442,16 @@ For example:
 - **Linear**: Settings > Webhooks > URL: `https://host:8091/webhooks/linear`
 - **GitHub**: Repo > Settings > Webhooks > URL: `https://host:8091/webhooks/github`
 
-Signature verification is supported for GitHub (`X-Hub-Signature-256`) and Linear (`Linear-Signature`).
+Signature verification is supported for GitHub (`X-Hub-Signature-256`), Linear (`Linear-Signature`) and HubSpot (`X-HubSpot-Signature-v3`, which needs `[hub].public_url`).
+
+Deliveries are verified before any work starts. For these sources the hub holds a secret when any loaded webhook trigger for the source declares one that resolves in the vault, or when the source's own key `workflows/<source>/webhook` (marker `[[vault:<source>/webhook]]`) is set:
+
+- A delivery whose signature matches none of the held secrets is refused with `401` and logged at warn with the source and the connection's peer address.
+- A verified delivery is acknowledged with `200` and starts only the workflows whose trigger secret signed it.
+- A GitHub `push` re-indexes the knowledge base only when its delivery verified; with no secret held for GitHub, pushes are acknowledged but re-index nothing.
+- Sources without a signing scheme, and signing sources the hub holds no secret for, are acknowledged with `200`; their triggers still need a verified secret to start.
+
+At most 64 deliveries are processed at once; past that the hub answers `503` so the sender retries.
 
 ## Slack Thread Control
 

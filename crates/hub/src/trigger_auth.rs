@@ -1,9 +1,16 @@
 //! Primitives shared by the webhook receiver and the HTTP trigger handler:
 //! vault-secret resolution, constant-time secret comparison, HMAC-SHA256
-//! verification, and dot-path payload matching. Keeping them here means the
-//! two trigger paths share one implementation rather than duplicating it.
+//! verification, dot-path payload matching and the caller's address for
+//! audit lines. Keeping them here means the two trigger paths share one
+//! implementation rather than duplicating it.
 
+use std::convert::Infallible;
+use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::request::Parts;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -51,10 +58,46 @@ pub fn any_vault_secret_satisfies(
     marker: &str,
     predicate: impl Fn(&str) -> bool,
 ) -> bool {
-    stores.iter().any(|store| {
-        resolve_vault_refs(marker, store, WORKFLOW_VAULT_PREFIX)
-            .is_ok_and(|secret| predicate(&secret))
-    })
+    vault_secrets(stores, marker).any(|secret| predicate(&secret))
+}
+
+/// The cleartext `marker` resolves to in each store that holds it, in store
+/// order. Empty when no store resolves it.
+pub fn vault_secrets<'a>(
+    stores: &'a [Arc<dyn SecretStore>],
+    marker: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    stores
+        .iter()
+        .filter_map(move |store| resolve_vault_refs(marker, store, WORKFLOW_VAULT_PREFIX).ok())
+}
+
+/// The connection peer a request arrived from, for audit lines. Behind a
+/// reverse proxy this is the proxy; unknown when the server was not started
+/// with connect info.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerAddr(pub Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| *addr),
+        ))
+    }
+}
+
+impl fmt::Display for PeerAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(addr) => addr.fmt(f),
+            None => f.write_str("unknown"),
+        }
+    }
 }
 
 /// Constant-time equality of two secrets.
@@ -142,6 +185,68 @@ mod tests {
         let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body);
         hex::encode(mac.finalize().into_bytes())
+    }
+
+    #[derive(Default)]
+    struct MapStore(HashMap<String, String>);
+
+    impl SecretStore for MapStore {
+        fn get(&self, path: &str) -> Option<String> {
+            self.0.get(path).cloned()
+        }
+        fn set(&self, _: &str, _: &str) -> eyre::Result<()> {
+            unreachable!("tests do not write")
+        }
+        fn delete(&self, _: &str) -> eyre::Result<bool> {
+            unreachable!("tests do not delete")
+        }
+        fn list(&self, _: Option<&str>) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn store(entries: &[(&str, &str)]) -> Arc<dyn SecretStore> {
+        Arc::new(MapStore(
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn vault_secrets_yields_each_resolving_store_in_order() {
+        let stores = [
+            store(&[("workflows/hook", "first")]),
+            store(&[]),
+            store(&[("workflows/hook", "second")]),
+        ];
+        assert_eq!(
+            vault_secrets(&stores, "[[vault:hook]]").collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(vault_secrets(&stores, "[[vault:absent]]").count(), 0);
+        assert_eq!(vault_secrets(&[], "[[vault:hook]]").count(), 0);
+        assert!(any_vault_secret_satisfies(&stores, "[[vault:hook]]", |s| s == "second"));
+        assert!(!any_vault_secret_satisfies(
+            &stores,
+            "[[vault:hook]]",
+            |s| s == "third"
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_addr_reads_connect_info_and_tolerates_its_absence() {
+        let addr: SocketAddr = "203.0.113.7:4431".parse().unwrap();
+        let mut request = axum::http::Request::new(());
+        request.extensions_mut().insert(ConnectInfo(addr));
+        let (mut parts, ()) = request.into_parts();
+        let peer = PeerAddr::from_request_parts(&mut parts, &()).await.unwrap();
+        assert_eq!(peer.to_string(), "203.0.113.7:4431");
+
+        let (mut bare, ()) = axum::http::Request::new(()).into_parts();
+        let unknown = PeerAddr::from_request_parts(&mut bare, &()).await.unwrap();
+        assert_eq!(unknown.to_string(), "unknown");
     }
 
     #[test]

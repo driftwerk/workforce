@@ -80,6 +80,9 @@ mod stats_routes;
 #[path = "api/trigger_routes.rs"]
 mod trigger_routes;
 
+#[path = "api/webhook_routes.rs"]
+mod webhook_routes;
+
 #[path = "api/slack_routes.rs"]
 mod slack_routes;
 
