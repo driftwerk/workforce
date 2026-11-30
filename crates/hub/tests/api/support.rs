@@ -111,9 +111,7 @@ impl GatewayParts {
             rate_limiter: None,
             pair_rate_limiter: None,
             action_limiter: None,
-            trusted_proxies: Arc::new(
-                workforce_hub::trusted_proxy::TrustedProxyConfig::from_strings(&[]).unwrap(),
-            ),
+            trusted_proxies: Arc::new(workforce_hub::trusted_proxy::TrustedProxyConfig::default()),
             skills_dir: self.skills_dir,
             slack: Default::default(),
             skill_catalog: Arc::new(SkillCatalog::live(

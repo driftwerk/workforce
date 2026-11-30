@@ -693,13 +693,8 @@ pub(crate) async fn handler(
     // proxy's own.
     let peer = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .cloned();
-    let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    let address = Some(crate::trusted_proxy::extract_client_ip(
-        &peer,
-        xff,
-        &state.trusted_proxies,
-    ));
+        .map(|info| info.0);
+    let address = Some(state.trusted_proxies.limit_key(peer, &headers));
     let Some(place) = state.uplinks.unproved(first.token.id, address) else {
         audit(
             &state,

@@ -1,4 +1,5 @@
 import { useAuthStore, TOKEN_KEY } from "@/stores/auth-store";
+import { fetchPastAccess, pendingForever, reloadForAccess } from "@/lib/access-expiry";
 
 class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -7,30 +8,44 @@ class ApiError extends Error {
   }
 }
 
-let refreshPromise: Promise<boolean> | null = null;
+type RefreshOutcome = "refreshed" | "refused" | "unavailable" | "reloading";
 
-async function tryRefresh(): Promise<boolean> {
+const isHubRefusal = (status: number): boolean => status === 401 || status === 403;
+
+let refreshPromise: Promise<RefreshOutcome> | null = null;
+
+async function tryRefresh(): Promise<RefreshOutcome> {
   if (refreshPromise) return refreshPromise;
-  refreshPromise = (async () => {
+  refreshPromise = (async (): Promise<RefreshOutcome> => {
     const token = useAuthStore.getState().token;
-    if (!token) return false;
+    if (!token) return "refused";
     try {
-      const res = await fetch("/api/auth/refresh", {
+      const result = await fetchPastAccess("/api/auth/refresh", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!res.ok) return false;
-      const data = await res.json();
+      if (result.blocked) return reloadForAccess() ? "reloading" : "refused";
+      if (!result.res.ok) return isHubRefusal(result.res.status) ? "refused" : "unavailable";
+      const data = await result.res.json();
       sessionStorage.setItem(TOKEN_KEY, data.token);
       useAuthStore.setState({ token: data.token });
-      return true;
+      return "refreshed";
     } catch {
-      return false;
+      return "unavailable";
     } finally {
       refreshPromise = null;
     }
   })();
   return refreshPromise;
+}
+
+async function recoverFrom401<T>(retry: () => Promise<T>): Promise<T> {
+  const outcome = await tryRefresh();
+  if (outcome === "refreshed") return retry();
+  if (outcome === "reloading") return pendingForever();
+  if (outcome === "unavailable") throw new ApiError(503, "Service unavailable");
+  useAuthStore.getState().logout();
+  throw new ApiError(401, "Unauthorized");
 }
 
 async function send(
@@ -54,12 +69,7 @@ async function send(
   const res = await fetch(`${baseUrl}${path}`, { ...options, headers });
 
   if (res.status === 401 && !retried) {
-    const refreshed = await tryRefresh();
-    if (refreshed) {
-      return send(baseUrl, path, options, true);
-    }
-    useAuthStore.getState().logout();
-    throw new ApiError(401, "Unauthorized");
+    return recoverFrom401(() => send(baseUrl, path, options, true));
   }
 
   if (!res.ok) {
@@ -97,9 +107,7 @@ async function requestBlob(path: string, retried = false): Promise<Blob> {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (res.status === 401 && !retried) {
-    if (await tryRefresh()) return requestBlob(path, true);
-    useAuthStore.getState().logout();
-    throw new ApiError(401, "Unauthorized");
+    return recoverFrom401(() => requestBlob(path, true));
   }
   if (!res.ok) {
     throw new ApiError(res.status, await res.text().catch(() => "Unknown error"));
