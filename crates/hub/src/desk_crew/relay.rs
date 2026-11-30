@@ -89,6 +89,22 @@ pub struct RelayCall {
     /// done later. Desk leaves it out of what it sends the machine, whose
     /// `served` route refuses a field it doesn't know.
     pub left_ms: u64,
+    /// What the boss's turn making it had read of outside content, when it
+    /// had: what it says to a session there carries that in. Said only
+    /// then, so a call of a turn that read none is exactly what a machine
+    /// older than this takes. Where it doesn't get there:
+    /// - A machine older than this refuses the call: Desk's native side
+    ///   posts its body to the machine's hub as it is, and that hub's
+    ///   `served` route takes no field it doesn't know. The boss is told it
+    ///   wasn't done; nothing is said there without what it carried.
+    /// - Desk's native side older than this hub would build the machine's
+    ///   body again from the fields it knows, dropping it. It ships with
+    ///   this hub (its `hub.ref`), so one install never pairs them; a Desk
+    ///   that old says nothing of what its sessions' exchanges carry
+    ///   either, so the person's agents read them with the "Desk didn't
+    ///   say" caveat (`desk_knows::tools::UNJUDGED`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside: Option<String>,
 }
 
 impl RelayCall {
@@ -116,6 +132,7 @@ impl RelayCall {
             level: ceiling.level,
             act: ceiling.relayed_act(),
             left_ms: 0,
+            outside: None,
         }
     }
 
@@ -285,7 +302,10 @@ impl CrewHub {
             return Err(unreached());
         }
         let wait = *self.relay_wait.lock();
-        let call = RelayCall::of(machine, group, tool, input, agent, ceiling);
+        let call = RelayCall {
+            outside: self.desk().turn_read_outside(),
+            ..RelayCall::of(machine, group, tool, input, agent, ceiling)
+        };
         // Too large to carry: never queued, so nothing of it is done.
         if !call.carried() {
             return Err(MachineRefused::Refused(format!(
@@ -502,6 +522,9 @@ struct Relayed {
     level: String,
     #[serde(default)]
     act: Value,
+    /// What the boss's turn had read of outside content; absent, none.
+    #[serde(default)]
+    outside: Option<String>,
 }
 
 /// On the machine: a boss's call relayed from the home, decided under the
@@ -569,6 +592,7 @@ async fn served(State(s): S, h: HeaderMap, Query(q): Query<TokenQuery>, body: By
                         link_id: Some(RELAY_LINK.to_string()),
                         call_id: Some(r.id),
                         ceiling: Some(ceiling),
+                        outside: r.outside.map(|read| super::served::relayed_read(&read)),
                     },
                     &r.group,
                 )

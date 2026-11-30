@@ -27,6 +27,22 @@ use crate::store::DeskStore;
 pub const HISTORY_MAX: usize = 100;
 /// How long an issue's history read is taken as current.
 pub const FRESH: chrono::Duration = chrono::Duration::minutes(5);
+
+/// The most issue histories a board's sync pass reads again for who made
+/// their changes by id ([`crate::Desk::reread_unnamed_histories`]).
+pub const REREAD_PER_PASS: usize = 10;
+
+/// The setting, by board id after it, that says from when and whether a
+/// board's issue histories were read again for who made their changes.
+pub const REREAD_KEY: &str = "ticket_history.reread.";
+
+/// Whether `events` name someone there who made a change without their
+/// id: kept before Desk kept ids.
+pub fn unnamed(events: &[HistoryEvent]) -> bool {
+    events
+        .iter()
+        .any(|e| e.by == HistoryBy::Remote && e.actor.is_some() && e.actor_id.is_none())
+}
 /// Forgets the history of board `$1`'s tickets: read as one person,
 /// through one hub, it is never served for another.
 pub const FORGET_HISTORY: &str =
@@ -58,6 +74,10 @@ pub enum HistoryKind {
     Field,
 }
 
+/// Who made a change there: as Desk says it, by their name, and by their
+/// id there when it says.
+type Who = (HistoryBy, Option<String>, Option<String>);
+
 /// One change there, as Desk shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +85,10 @@ pub struct HistoryEvent {
     pub at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// Their id there (Linear's user id, Jira's account id), when it says:
+    /// none on a change kept before Desk kept it, or by no one named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
     pub by: HistoryBy,
     pub kind: HistoryKind,
     /// The field it changed, for a `field` change.
@@ -77,10 +101,11 @@ pub struct HistoryEvent {
 }
 
 impl HistoryEvent {
-    fn new(at: DateTime<Utc>, who: &(HistoryBy, Option<String>), kind: HistoryKind) -> Self {
+    fn new(at: DateTime<Utc>, who: &Who, kind: HistoryKind) -> Self {
         Self {
             at,
             actor: who.1.clone(),
+            actor_id: who.2.clone(),
             by: who.0,
             kind,
             field: None,
@@ -149,21 +174,18 @@ pub fn writer_of(system: System, answer: &Value) -> Option<String> {
 
 /// Who made a change: Desk, when it was the account Desk writes with;
 /// GitHub's app; or whoever there.
-fn who(
-    id: Option<&str>,
-    name: Option<String>,
-    app: bool,
-    writer: Option<&str>,
-) -> (HistoryBy, Option<String>) {
+fn who(id: Option<&str>, name: Option<String>, app: bool, writer: Option<&str>) -> Who {
+    let id = id.map(str::trim).filter(|i| !i.is_empty());
+    let kept = id.map(str::to_string);
     if id.is_some() && id == writer {
-        return (HistoryBy::Desk, name);
+        return (HistoryBy::Desk, name, kept);
     }
     let github = name
         .as_deref()
         .is_some_and(|n| n.to_lowercase().contains("github"));
     match app && github {
-        true => (HistoryBy::Github, name),
-        false => (HistoryBy::Remote, name),
+        true => (HistoryBy::Github, name, kept),
+        false => (HistoryBy::Remote, name, kept),
     }
 }
 
@@ -193,11 +215,7 @@ fn linked_key(words: &str) -> String {
 }
 
 /// One changelog item as an event, or none for noise.
-fn jira_item(
-    at: DateTime<Utc>,
-    who: &(HistoryBy, Option<String>),
-    item: &Value,
-) -> Option<HistoryEvent> {
+fn jira_item(at: DateTime<Utc>, who: &Who, item: &Value) -> Option<HistoryEvent> {
     let field = text(&item["field"])?;
     let lower = field.to_lowercase();
     if JIRA_NOISE.contains(&lower.as_str()) {
@@ -307,11 +325,11 @@ fn linear_entry(n: &Value, writer: Option<&str>) -> Vec<HistoryEvent> {
         (false, Some(b)) => {
             let github = b["type"].as_str() == Some("github");
             match github {
-                true => (HistoryBy::Github, text(&b["name"])),
+                true => (HistoryBy::Github, text(&b["name"]), None),
                 false => who(None, text(&b["name"]), true, writer),
             }
         }
-        (false, None) => (HistoryBy::Remote, None),
+        (false, None) => (HistoryBy::Remote, None, None),
     };
     let e = |kind| HistoryEvent::new(at, &who, kind);
     let pair = |a: &str, b: &str, f: fn(&Value) -> Option<String>| {

@@ -2016,10 +2016,7 @@ impl CrewHub {
             }
         };
         self.after_action(action, &who, &done).await;
-        if let Some(d) = self
-            .record_action(action, &who, &said, &done, &before)
-            .await
-        {
+        if let Some(d) = Box::pin(self.record_action(action, &who, &said, &done, &before)).await {
             // An answer it gave a session is said at once, unless the
             // composer is on: then it is an "I decided" line of the next
             // update.

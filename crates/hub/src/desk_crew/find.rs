@@ -12,7 +12,7 @@ use workforce_desk::find::{self, TicketFind, FIND_MAX};
 use workforce_desk::Found;
 
 use super::tools::{cell, Bound};
-use super::watcher::reported;
+use super::watcher::{own, reported};
 use super::CrewHub;
 
 pub const NAME: &str = "crew.find_tickets";
@@ -179,9 +179,24 @@ impl CrewHub {
             .iter()
             .filter(|r| r["can_take_on"] == json!(true))
             .count();
-        let mut table =
-            String::from("| Key | Title | Board | State | Type | Labels | Has it |\n|---|---|---|---|---|---|---|\n");
+        // Fenced by where their words came from: the person's own tickets
+        // apart from those that may carry outside content.
+        let head = "| Key | Title | Board | State | Type | Labels | Has it |\n|---|---|---|---|---|---|---|\n";
+        let (mut table, mut table_out) = (String::from(head), String::from(head));
+        let (mut clean, mut carrying, mut why) = (Vec::new(), Vec::new(), Vec::new());
         for (f, r) in found.iter().zip(&rows) {
+            let carries = self.desk.ticket_carries(&f.view.ticket).await;
+            let table = match carries {
+                None => {
+                    clean.push(r);
+                    &mut table
+                }
+                Some(w) => {
+                    carrying.push(r);
+                    why.push(w);
+                    &mut table_out
+                }
+            };
             table.push_str(&format!(
                 "| {} | {} | {} | {} | {} | {} | {} |\n",
                 f.view.key.as_deref().unwrap_or("-"),
@@ -213,11 +228,37 @@ impl CrewHub {
             "found": total,
             "shown": found.len(),
             "free": free,
-            "tickets": reported(&serde_json::to_string(&rows).unwrap_or_default(), "the board's tickets"),
-            "table": reported(&table, "the board's tickets"),
+            "tickets": split(
+                &serde_json::to_string(&clean).unwrap_or_default(),
+                &serde_json::to_string(&carrying).unwrap_or_default(),
+                &clean,
+                &carrying,
+                &why,
+            ),
+            "table": split(&table, &table_out, &clean, &carrying, &why),
             "note": note,
         }))
     }
+}
+
+/// The found tickets' `clean` part as Desk's own, and their `carrying`
+/// part, `why` each may carry outside content, as reported: each said
+/// only when it has a ticket.
+fn split(clean: &str, carrying: &str, c: &[&Value], o: &[&Value], why: &[String]) -> String {
+    let mut out = Vec::new();
+    if !c.is_empty() {
+        out.push(own(clean, "the board's tickets"));
+    }
+    if !o.is_empty() {
+        out.push(reported(
+            carrying,
+            &format!(
+                "the board's tickets that may carry outside content ({})",
+                why.join("; ")
+            ),
+        ));
+    }
+    out.join("\n")
 }
 
 #[cfg(test)]

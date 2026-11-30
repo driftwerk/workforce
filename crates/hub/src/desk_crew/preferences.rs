@@ -253,6 +253,7 @@ impl CrewHub {
             .iter()
             .map(|o| format!("{} (from {})", o.rule(), o.date(tz)))
             .collect();
+        self.stamp_written(p.id, false).await;
         self.picture_order(
             &format!(
                 "when {}, {} (for {})",
@@ -292,10 +293,18 @@ impl CrewHub {
             if kept.is_empty() {
                 return Ok(json!("The person has no preferences for you yet."));
             }
-            return Ok(json!(super::watcher::reported(
-                &preference::listed(&kept, tz, usize::MAX),
-                "the person's preferences"
-            )));
+            let ids: Vec<Uuid> = kept.iter().map(|p| p.id).collect();
+            let clean = self.written_clean(&ids).await;
+            let (theirs, carried): (Vec<Preference>, Vec<Preference>) =
+                kept.into_iter().partition(|p| clean.contains(&p.id));
+            return Ok(json!(prefs_fenced(&theirs, &carried, tz, usize::MAX)
+                .into_iter()
+                .map(|(text, outside)| match outside {
+                    true => super::watcher::reported(&text, CARRIED),
+                    false => super::watcher::own(&text, "the person's preferences"),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")));
         }
         let id =
             pref_id(&text(input, "preference_id").ok_or("Say which preference (preference_id).")?)?;
@@ -342,6 +351,9 @@ impl CrewHub {
         }
         .map_err(Self::pref_err)?
         .ok_or_else(|| format!("There is no preference {id} of the person's for you."))?;
+        if action == "change" {
+            self.stamp_written(id, false).await;
+        }
         let verb = match action {
             "change" => "Changed",
             "pause" => "Paused",
@@ -388,23 +400,35 @@ impl CrewHub {
                 return None;
             }
         };
-        // The directives are said apart, as the orders they are.
-        let directives = match self.desk.store().directive_view(YOU, boss_scope).await {
-            Ok((v, named)) => workforce_desk::directive::context(&v, &named, unbound),
+        // The directives are said apart, as the orders they are; carrying
+        // outside content when one in the person's own words was kept by a
+        // turn that had read some.
+        let (directives, carries) = match self.desk.store().directive_view(YOU, boss_scope).await {
+            Ok((v, named)) => {
+                let ids: Vec<Uuid> = v.own.iter().map(|o| o.id).collect();
+                let clean = self.written_clean(&ids).await;
+                (
+                    workforce_desk::directive::context(&v, &named, unbound)
+                        .map(|d| d.trim_end().to_string()),
+                    v.own.iter().any(|o| !clean.contains(&o.id)),
+                )
+            }
             Err(e) => {
                 tracing::info!(error = %e, "the person's directives couldn't be read for a boss's turn");
-                None
+                (None, false)
             }
+        };
+        let only_directives = |d: String| PrefsContext {
+            parts: vec![(d.clone(), carries)],
+            listed: d,
+            how: DIRECTIVES_HOW.to_string(),
         };
         let prefs: Vec<Preference> = prefs
             .into_iter()
             .filter(|p| p.directive.is_none())
             .collect();
         if prefs.is_empty() {
-            return directives.map(|d| PrefsContext {
-                listed: d.trim_end().to_string(),
-                how: DIRECTIVES_HOW.to_string(),
-            });
+            return directives.map(only_directives);
         }
         let prefs = match about {
             None => prefs,
@@ -423,26 +447,31 @@ impl CrewHub {
             }
         };
         if prefs.is_empty() {
-            return directives.map(|d| PrefsContext {
-                listed: d.trim_end().to_string(),
-                how: DIRECTIVES_HOW.to_string(),
-            });
+            return directives.map(only_directives);
         }
-        let listed = preference::listed(
-            &preference::ranked(prefs),
-            self.desk.timezone(),
-            CONTEXT_CHARS,
-        );
+        let tz = self.desk.timezone();
+        let ranked = preference::ranked(prefs);
+        let ids: Vec<Uuid> = ranked.iter().map(|p| p.id).collect();
+        let clean = self.written_clean(&ids).await;
+        let (theirs, carried): (Vec<Preference>, Vec<Preference>) =
+            ranked.iter().cloned().partition(|p| clean.contains(&p.id));
+        let listed = preference::listed(&ranked, tz, CONTEXT_CHARS);
         let close = match unbound {
             true => "close when it is near but not quite its own case: apply a close match and say so, never ask",
             false => "close when it is near but not quite its own case: apply a close match when what you do can be undone, otherwise ask the person whether it covers this case (crew.ask_person, options Yes / No / Not this time)",
         };
+        let parts = directives
+            .iter()
+            .map(|d| (d.clone(), carries))
+            .chain(prefs_fenced(&theirs, &carried, tz, CONTEXT_CHARS))
+            .collect();
         let listed = match directives {
-            Some(d) => format!("{}\n\nThe person's preferences:\n{listed}", d.trim_end()),
+            Some(d) => format!("{d}\n\nThe person's preferences:\n{listed}"),
             None => format!("The person's preferences:\n{listed}"),
         };
         Some(PrefsContext {
             listed,
+            parts,
             how: format!(
                 "Check the person's preferences (in Desk's notes above) before you decide or ask; the \
                  first that fits wins: the most specific scope, then the newest. Apply one by passing \
@@ -453,6 +482,38 @@ impl CrewHub {
             ),
         })
     }
+}
+
+/// Where preferences a boss's turn kept after reading outside content
+/// come from, as their fence says.
+const CARRIED: &str = "the person's preferences a turn of yours kept after reading outside content";
+
+/// `theirs` (the person's, or kept by a boss's turn that had read nothing)
+/// and `carried` (the rest), each listed at most `cap` long, as parts
+/// saying whether they may carry outside content.
+fn prefs_fenced(
+    theirs: &[Preference],
+    carried: &[Preference],
+    tz: chrono_tz::Tz,
+    cap: usize,
+) -> Vec<(String, bool)> {
+    [
+        (theirs, "The person's preferences:", false),
+        (
+            carried,
+            "The person's preferences a turn of yours kept after reading outside content:",
+            true,
+        ),
+    ]
+    .into_iter()
+    .filter(|(prefs, _, _)| !prefs.is_empty())
+    .map(|(prefs, head, outside)| {
+        (
+            format!("{head}\n{}", preference::listed(prefs, tz, cap)),
+            outside,
+        )
+    })
+    .collect()
 }
 
 /// How a turn given directives and no other preferences applies them.
@@ -566,6 +627,7 @@ impl CrewHub {
         );
         p.from_item = from_item;
         store.preference_keep(&p).await.map_err(cant)?;
+        self.stamp_written(p.id, true).await;
         Ok(p)
     }
 
@@ -801,6 +863,9 @@ impl CrewHub {
 /// to apply them, which is the boss's own instruction.
 pub(crate) struct PrefsContext {
     pub listed: String,
+    /// `listed`, part by part, each saying whether it may carry outside
+    /// content.
+    pub parts: Vec<(String, bool)>,
     pub how: String,
 }
 

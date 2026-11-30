@@ -1894,22 +1894,40 @@ impl CrewHub {
     /// What a boss's turn reads of its assignments: the open and held ones,
     /// newest first, at most 20, read with one query for their sessions'
     /// accounts and one for the holders the held ones wait on.
+    #[cfg(test)]
     pub(super) async fn assignments_block(&self, boss: &str) -> Option<String> {
+        let parts = self.assignments_parts(boss).await;
+        (!parts.is_empty()).then(|| parts.into_iter().map(|(text, _)| text).collect())
+    }
+
+    /// What a boss's turn reads of its assignments (the open and held ones,
+    /// newest first, at most 20) part by part, each saying whether it may
+    /// carry outside content, as `crew.assignments` fences them: a line
+    /// quoting its session or for an order not sent clean may.
+    pub(super) async fn assignments_parts(&self, boss: &str) -> Vec<(String, bool)> {
         let store = self.desk.store();
-        let live = store.assignments_of(boss, true).await.ok()?;
+        let Ok(live) = store.assignments_of(boss, true).await else {
+            return Vec::new();
+        };
         let live: Vec<Assignment> = live.into_iter().take(20).collect();
         if live.is_empty() {
-            return None;
+            return Vec::new();
         }
         let looked = self.looked_up(&live).await;
-        let mut lines = Vec::new();
+        let mut parts: Vec<(String, bool)> = vec![(
+            "Your open assignments, newest first (one session holds a job at a time; move one with replaces):\n".into(),
+            false,
+        )];
         for a in &live {
-            lines.push(format!("- {}", self.assignment_line(a, &looked).await));
+            let (line, quotes) = self.assignment_said(a, &looked).await;
+            let outside = quotes || !self.ordered_clean(a).await;
+            let line = format!("- {line}\n");
+            match parts.last_mut() {
+                Some((last, o)) if *o == outside => last.push_str(&line),
+                _ => parts.push((line, outside)),
+            }
         }
-        Some(format!(
-            "Your open assignments, newest first (one session holds a job at a time; move one with replaces):\n{}",
-            lines.join("\n")
-        ))
+        parts
     }
 
     /// What `list`'s lines read besides themselves, read at once.
@@ -1943,7 +1961,10 @@ impl CrewHub {
     }
 
     /// One assignment in a line: `a:id → session · job · times · state`.
-    async fn assignment_line(&self, a: &Assignment, looked: &Looked) -> String {
+    /// One assignment's line, and whether it quotes its session's words
+    /// (what its account says it did).
+    async fn assignment_said(&self, a: &Assignment, looked: &Looked) -> (String, bool) {
+        let mut quotes = false;
         let tz = self.desk.timezone();
         let at = |t: DateTime<Utc>| t.with_timezone(&tz).format("%H:%M").to_string();
         let mut times = vec![format!("sent {}", at(a.sent_at))];
@@ -1981,19 +2002,39 @@ impl CrewHub {
             let account = looked.accounts.iter().find(|x| x.session == a.session);
             if let Some(account) = account {
                 if let Some(done) = self.looks_done(a, Some(account)).await {
+                    quotes = true;
                     state.push_str(&format!(
                         " · looks done (“{done}”): close it with crew.assignment"
                     ));
                 }
             }
         }
-        format!(
+        let line = format!(
             "{} → {} · {} · {} · {state}",
             short(a.id),
             self.holder_name(a),
             a.about(),
             times.join(", ")
-        )
+        );
+        (line, quotes)
+    }
+
+    /// Whether assignment `a`'s order is its boss's own words: sent on its
+    /// line by a turn that had read no outside content, as Desk kept it.
+    async fn ordered_clean(&self, a: &Assignment) -> bool {
+        let Some(id) = a.line_message else {
+            return false;
+        };
+        match self.desk.store().line_message(id).await {
+            Ok(Some(m)) => {
+                m.outside.is_none()
+                    && matches!(
+                        m.from.kind,
+                        PartyKind::Manager | PartyKind::You | PartyKind::Desk
+                    )
+            }
+            _ => false,
+        }
     }
     /// `crew.assignments`: the boss's assignments in full.
     pub(super) async fn assignments_tool(
@@ -2012,19 +2053,38 @@ impl CrewHub {
                 "Your assignments couldn't be read just now.".to_string()
             })?;
         let looked = self.looked_up(&list).await;
-        let mut rows = Vec::new();
+        // Fenced by where their words came from: an order its boss's turn
+        // sent having read no outside content, with nothing of its
+        // session's, is its own; the rest are reported.
+        let (mut mine, mut rest) = (Vec::new(), Vec::new());
         for a in &list {
-            let mut row = self.assignment_line(a, &looked).await;
+            let (mut row, mut quotes) = self.assignment_said(a, &looked).await;
             if !a.state.live() {
                 if let Some(why) = &a.closed_why {
                     row.push_str(&format!(" ({why})"));
+                    quotes |= a.closed_by.as_deref() != Some("desk");
                 }
             }
-            rows.push(json!({ "line": row, "text": crew::clip(&a.text, 600) }));
+            let row = json!({ "line": row, "text": crew::clip(&a.text, 600) });
+            match !quotes && self.ordered_clean(a).await {
+                true => mine.push(row),
+                false => rest.push(row),
+            }
         }
-        Ok(
-            json!({ "assignments": super::watcher::reported(&json!(rows).to_string(), "your assignments") }),
-        )
+        let mut parts = Vec::new();
+        if !mine.is_empty() || rest.is_empty() {
+            parts.push(super::watcher::own(
+                &json!(mine).to_string(),
+                "your assignments",
+            ));
+        }
+        if !rest.is_empty() {
+            parts.push(super::watcher::reported(
+                &json!(rest).to_string(),
+                "your assignments that quote a session or were sent by a turn that had read outside content",
+            ));
+        }
+        Ok(json!({ "assignments": parts.join("\n") }))
     }
 
     /// `crew.assignment`: the boss closes one of its own, or lets a held
