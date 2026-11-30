@@ -166,6 +166,11 @@ pub struct GatewayState {
     /// make pairing-code brute force computationally infeasible alongside
     /// the 12-char code length (~59 bits).
     pub pair_rate_limiter: Option<crate::rate_limit::SharedRateLimiter<std::net::IpAddr>>,
+    /// Password sign-in failures per client address and a backoff per
+    /// account. `None` skips them — test harnesses can omit it.
+    pub login_limits: Option<Arc<crate::rate_limit::LoginLimits>>,
+    /// The argon2 verifications password sign-in may run at once.
+    pub password_checks: Arc<crate::jwt::PasswordChecks>,
     /// Per-identity limiter for expensive authenticated operations: chat
     /// (LLM cost), session mutations, agent CRUD, vault writes. Keyed on
     /// identity_id (falls back to device_id). Closes audit finding F4
@@ -14470,9 +14475,17 @@ async fn auth_login(
     State(state): State<Arc<GatewayState>>,
     axum::Json(req): axum::Json<crate::jwt::LoginRequest>,
 ) -> Result<Json<crate::jwt::LoginResponse>, (StatusCode, Json<crate::jwt::ErrorBody>)> {
-    let ip = state.trusted_proxies.limit_key(Some(peer), &headers);
-    let key = crate::rate_limit::CredentialKey::new(ip, &req.email);
-    if let Err(retry_after) = check_rate_limit(state.rate_limiter.as_ref(), &key) {
+    let client = state.trusted_proxies.limit_key(Some(peer), &headers);
+    let key = crate::rate_limit::CredentialKey::new(client, &req.email);
+    let account = crate::rate_limit::AccountDigest::of(&req.email);
+    let limited = check_rate_limit(state.rate_limiter.as_ref(), &key).and_then(|()| {
+        state
+            .login_limits
+            .as_deref()
+            .map_or(Ok(()), |limits| limits.check(client, &account))
+    });
+    if let Err(retry_after) = limited {
+        crate::jwt::record_failed_login(&account, client, "rate_limited");
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(crate::jwt::ErrorBody {
@@ -14494,13 +14507,26 @@ async fn auth_login(
         static_token: Some(state.auth_token.clone()),
         device_pairing: state.device_pairing.clone(),
         identity_store: state.identity_store.clone(),
+        password_checks: Arc::clone(&state.password_checks),
     });
     let result = crate::jwt::login_handler(State(auth_state), axum::Json(req)).await;
 
-    if matches!(&result, Err((status, _)) if *status == StatusCode::UNAUTHORIZED) {
-        if let Some(ref limiter) = state.rate_limiter {
-            limiter.record_failure(key);
+    match &result {
+        Ok(_) => {
+            if let Some(limits) = &state.login_limits {
+                limits.succeeded(client, account);
+            }
         }
+        Err((StatusCode::UNAUTHORIZED, _)) => {
+            if let Some(limiter) = &state.rate_limiter {
+                limiter.record_failure(key);
+            }
+            if let Some(limits) = &state.login_limits {
+                limits.failed(client, account.clone());
+            }
+            crate::jwt::record_failed_login(&account, client, "bad_credentials");
+        }
+        Err(_) => {}
     }
 
     result
@@ -14523,6 +14549,7 @@ async fn auth_refresh(
         static_token: Some(state.auth_token.clone()),
         device_pairing: state.device_pairing.clone(),
         identity_store: state.identity_store.clone(),
+        password_checks: Arc::clone(&state.password_checks),
     });
     crate::jwt::refresh_handler(State(auth_state), request).await
 }

@@ -5148,6 +5148,12 @@ rules:
                 limiter
             };
 
+            // Password sign-in: failures per address and a backoff per
+            // account (see `LoginLimits::default`).
+            let login_limits =
+                std::sync::Arc::new(workforce_hub::rate_limit::LoginLimits::default());
+            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&login_limits));
+
             // Unauthenticated pairing endpoints (request + status polling)
             // need a looser threshold than login: legitimate clients poll
             // repeatedly during the approval window. 30/min/IP is well
@@ -5338,6 +5344,8 @@ rules:
                 jwt_config,
                 rate_limiter: Some(rate_limiter),
                 pair_rate_limiter: Some(pair_rate_limiter),
+                login_limits: Some(login_limits),
+                password_checks: Default::default(),
                 action_limiter: Some(action_limiter),
                 trusted_proxies: std::sync::Arc::new(
                     workforce_hub::trusted_proxy::TrustedProxyConfig::from_gateway(

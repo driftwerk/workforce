@@ -38,6 +38,10 @@ pub enum AuditDecision {
     /// didn't match the requester (DW-525).
     #[serde(rename = "deny_owner_mismatch")]
     DeniedOwnerMismatch,
+    /// The caller was refused outright, such as a sign-in with a wrong
+    /// password or one tried too often.
+    #[serde(rename = "deny")]
+    Denied,
 }
 
 impl AuditDecision {
@@ -46,6 +50,7 @@ impl AuditDecision {
             Self::Allow => "allow",
             Self::DeniedUnscoped => "deny_unscoped",
             Self::DeniedOwnerMismatch => "deny_owner_mismatch",
+            Self::Denied => "deny",
         }
     }
 }
@@ -99,6 +104,9 @@ pub enum AuditOperation {
     /// in, by an admin assigning it, or by an agent for the person who asked.
     /// Resource = `"device:{id}"`, owner = the identity it was connected to.
     DevicePair,
+    /// Somebody failed to sign in with a password. Resource =
+    /// `"account:{digest}"`, the blake3 digest of the email they named.
+    PasswordSignIn,
 }
 
 impl AuditOperation {
@@ -119,6 +127,7 @@ impl AuditOperation {
             Self::ResourceOwnerChange => "resource_owner_change",
             Self::WorkflowRunSteer => "workflow_run_steer",
             Self::DevicePair => "device_pair",
+            Self::PasswordSignIn => "password_sign_in",
         }
     }
 }
