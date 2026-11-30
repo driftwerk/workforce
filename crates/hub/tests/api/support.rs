@@ -44,6 +44,8 @@ pub struct GatewayParts {
     /// The base config file the overlay writes beside.
     pub config_path: Option<std::path::PathBuf>,
     pub pictures: Option<Arc<dyn workforce_hub::pictures::PictureStore>>,
+    pub pairing_limits: Option<Arc<workforce_hub::rate_limit::PairingLimits>>,
+    pub trusted_proxies: workforce_hub::trusted_proxy::TrustedProxyConfig,
     pub login_limits: Option<Arc<workforce_hub::rate_limit::LoginLimits>>,
 }
 
@@ -65,6 +67,8 @@ impl GatewayParts {
             destructive_baseline_active: false,
             config_path: None,
             pictures: None,
+            pairing_limits: None,
+            trusted_proxies: Default::default(),
             login_limits: None,
         }
     }
@@ -111,11 +115,11 @@ impl GatewayParts {
             telemetry_store: self.telemetry_store,
             jwt_config: Some(jwt()),
             rate_limiter: None,
-            pair_rate_limiter: None,
+            pairing_limits: self.pairing_limits,
             login_limits: self.login_limits,
             password_checks: Default::default(),
             action_limiter: None,
-            trusted_proxies: Arc::new(workforce_hub::trusted_proxy::TrustedProxyConfig::default()),
+            trusted_proxies: Arc::new(self.trusted_proxies),
             skills_dir: self.skills_dir,
             slack: Default::default(),
             skill_catalog: Arc::new(SkillCatalog::live(

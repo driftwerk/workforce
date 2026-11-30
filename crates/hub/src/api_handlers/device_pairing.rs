@@ -16,8 +16,7 @@
 //!
 //! `[pairing] who_can_connect = "admins"` limits approving to admins.
 
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -30,6 +29,7 @@ use workforce_pairing::DevicePairingService;
 
 use crate::device_link::{self, ApproveError, LinkChoice};
 use crate::gateway::{CallerContext, GatewayState};
+use crate::rate_limit::PairingLimits;
 
 type Rejection = (StatusCode, Json<serde_json::Value>);
 type ApiResult<T> = Result<Json<T>, Rejection>;
@@ -42,25 +42,22 @@ fn refused(why: ApproveError) -> Rejection {
     err(why.status(), why.message())
 }
 
-/// Approvals and rejections a person may make: ten in ten minutes is far more
-/// than connecting their own devices needs, and far too few to sweep codes.
-static CONNECT_LIMITER: LazyLock<crate::rate_limit::IdentityActionLimiter> =
-    LazyLock::new(|| crate::rate_limit::IdentityActionLimiter::new(10, Duration::from_secs(600)));
-
-fn connect_rate_limit(identity: &Identity) -> Result<(), Rejection> {
-    CONNECT_LIMITER
-        .check_and_record(&identity.id.to_string())
-        .map_err(|retry_after| {
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({
-                    "error": format!(
-                        "Too many pairing attempts. Try again in {retry_after} seconds."
-                    ),
-                    "retry_after_secs": retry_after,
-                })),
-            )
-        })
+/// `limit` applied to `identity`'s pairing budget, as a 429 when it's spent.
+fn connect_rate_limit(
+    state: &GatewayState,
+    identity: &Identity,
+    limit: impl FnOnce(&PairingLimits, &str) -> Result<(), u64>,
+) -> Result<(), Rejection> {
+    let person = identity.id.to_string();
+    crate::gateway::pairing_limit(state, |limits| limit(limits, &person)).map_err(|retry_after| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": format!("Too many pairing attempts. Try again in {retry_after} seconds."),
+                "retry_after_secs": retry_after,
+            })),
+        )
+    })
 }
 
 fn device_pairing(state: &GatewayState) -> Result<&Arc<DevicePairingService>, Rejection> {
@@ -161,10 +158,17 @@ pub async fn pending(
     {
         return Err(crate::gateway::too_many_requests_err(retry_after));
     }
+    connect_rate_limit(&state, &signed.identity, PairingLimits::look_up)?;
     let pairing = device_pairing(&state)?;
     let req = device_link::pending_request(pairing, &device_link::normalise_code(&code))
         .await
-        .map_err(refused)?;
+        .map_err(|why| {
+            if let (ApproveError::NotFound, Some(limits)) = (&why, state.pairing_limits.as_deref())
+            {
+                limits.missed_lookup(&signed.identity.id.to_string());
+            }
+            refused(why)
+        })?;
     Ok(Json(serde_json::json!({
         "code": req.code,
         "device_name": req.device_name,
@@ -189,7 +193,7 @@ pub async fn approve_self(
     let signed = signed_in_person(&state, &headers).await?;
     let pairing = device_pairing(&state)?;
     may_connect(pairing, signed.is_admin)?;
-    connect_rate_limit(&signed.identity)?;
+    connect_rate_limit(&state, &signed.identity, PairingLimits::approve)?;
 
     let id = signed.identity.id.to_string();
     let approval = device_link::approve_and_link(
@@ -223,7 +227,7 @@ pub async fn reject_self(
 ) -> ApiResult<serde_json::Value> {
     let signed = signed_in_person(&state, &headers).await?;
     let pairing = device_pairing(&state)?;
-    connect_rate_limit(&signed.identity)?;
+    connect_rate_limit(&state, &signed.identity, PairingLimits::approve)?;
     let code = device_link::normalise_code(&body.code);
     device_link::pending_request(pairing, &code)
         .await

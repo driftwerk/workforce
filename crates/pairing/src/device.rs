@@ -35,40 +35,20 @@ impl DevicePairingService {
         identity_hint: Option<String>,
         device_kind: Option<String>,
     ) -> Result<DevicePairingRequest> {
-        if !self.config.device_pairing_enabled {
-            return Err(eyre::eyre!("Device pairing is not enabled"));
-        }
-
-        let total_pending = self.store.count_pending()?;
-        if total_pending >= self.config.max_pending {
-            return Err(eyre::eyre!("Too many pending pairing requests"));
-        }
-
-        if let Err(e) = self.store.expire_stale_requests(Utc::now()) {
-            tracing::warn!(error = %e, "clearing stale pairing requests failed");
-        }
-        let code = generate_pairing_code();
-        let now = Utc::now();
-        let req = DevicePairingRequest {
-            id: Uuid::new_v4().to_string(),
-            code,
-            device_name: device_name.to_string(),
-            client_id,
-            public_key: public_key.map(|s| s.to_string()),
-            scopes,
-            status: PairingStatus::Pending,
-            created_at: now,
-            expires_at: now + Duration::seconds(self.config.code_ttl_secs as i64),
-            approved_by: None,
-            approved_at: None,
-            pending_token: None,
-            identity_hint,
-            device_kind,
-        };
-        self.store.create_device_request(&req)?;
-
-        log_created(&req);
-        Ok(req)
+        initiate_in(
+            self.store.as_ref(),
+            &self.config,
+            DeviceAsk {
+                device_name: device_name.to_string(),
+                scopes,
+                public_key: public_key.map(str::to_string),
+                client_id,
+                identity_hint,
+                device_kind,
+                requester: None,
+                by_admin: false,
+            },
+        )
     }
 
     /// Approve a device pairing request. Returns the approved device and a bearer token.
@@ -195,55 +175,14 @@ impl DevicePairingService {
 
     // ── Async wrappers (tokio-safe via spawn_blocking) ──────────────
 
-    /// Async-safe version of [`initiate`].
-    pub async fn initiate_async(
-        &self,
-        device_name: String,
-        scopes: Vec<String>,
-        public_key: Option<String>,
-        client_id: Option<String>,
-        identity_hint: Option<String>,
-        device_kind: Option<String>,
-    ) -> Result<DevicePairingRequest> {
+    /// Async-safe version of [`initiate`], capped per [`DeviceAsk::requester`].
+    /// A refusal by a cap is a [`PairingRefused`] inside the report.
+    pub async fn initiate_async(&self, ask: DeviceAsk) -> Result<DevicePairingRequest> {
         let store = Arc::clone(&self.store);
         let config = self.config.clone();
-        tokio::task::spawn_blocking(move || {
-            if !config.device_pairing_enabled {
-                return Err(eyre::eyre!("Device pairing is not enabled"));
-            }
-            let total_pending = store.count_pending()?;
-            if total_pending >= config.max_pending {
-                return Err(eyre::eyre!("Too many pending pairing requests"));
-            }
-            // Tokens nobody collected in time are cleared as requests come in
-            // too, not only as they are approved.
-            if let Err(e) = store.expire_stale_requests(Utc::now()) {
-                tracing::warn!(error = %e, "clearing stale pairing requests failed");
-            }
-            let code = generate_pairing_code();
-            let now = Utc::now();
-            let req = DevicePairingRequest {
-                id: Uuid::new_v4().to_string(),
-                code,
-                device_name: device_name.clone(),
-                client_id,
-                public_key,
-                scopes,
-                status: PairingStatus::Pending,
-                created_at: now,
-                expires_at: now + Duration::seconds(config.code_ttl_secs as i64),
-                approved_by: None,
-                approved_at: None,
-                pending_token: None,
-                identity_hint,
-                device_kind,
-            };
-            store.create_device_request(&req)?;
-            log_created(&req);
-            Ok(req)
-        })
-        .await
-        .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+        tokio::task::spawn_blocking(move || initiate_in(store.as_ref(), &config, ask))
+            .await
+            .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
     }
 
     /// Async-safe version of [`approve`].
@@ -420,6 +359,42 @@ impl DevicePairingService {
     }
 }
 
+/// Issue a code for `ask` if the caps in `config` admit it. Stale requests
+/// are expired first, so they never count against a cap.
+fn initiate_in(
+    store: &dyn PairingStore,
+    config: &PairingConfig,
+    ask: DeviceAsk,
+) -> Result<DevicePairingRequest> {
+    if !config.device_pairing_enabled {
+        return Err(eyre::eyre!("Device pairing is not enabled"));
+    }
+    let now = Utc::now();
+    if let Err(e) = store.expire_stale_requests(now) {
+        tracing::warn!(error = %e, "clearing stale pairing requests failed");
+    }
+    let caps = PendingCaps::for_ask(config, &ask);
+    let req = DevicePairingRequest {
+        id: Uuid::new_v4().to_string(),
+        code: generate_pairing_code(),
+        device_name: ask.device_name,
+        client_id: ask.client_id,
+        public_key: ask.public_key,
+        scopes: ask.scopes,
+        status: PairingStatus::Pending,
+        created_at: now,
+        expires_at: now + Duration::seconds(config.code_ttl_secs as i64),
+        approved_by: None,
+        approved_at: None,
+        pending_token: None,
+        identity_hint: ask.identity_hint,
+        device_kind: ask.device_kind,
+    };
+    store.admit_device_request(&req, ask.requester.as_deref(), caps)??;
+    log_created(&req);
+    Ok(req)
+}
+
 /// Approve the pending request `code`: claim it (once, however many approvers
 /// race), then register the device and park its one-time token for the
 /// device to collect.
@@ -522,6 +497,7 @@ mod tests {
             platform_policies: HashMap::new(),
             code_ttl_secs: 300,
             max_pending: 50,
+            max_pending_per_address: 5,
             device_pairing_enabled: true,
             node_pairing_enabled: false,
             device_token_ttl_secs: 2_592_000,
@@ -678,6 +654,101 @@ mod tests {
             .unwrap()
             .expect("current generation valid");
         assert_eq!(third_kind, TokenMatch::Current);
+    }
+
+    fn ask_from(requester: Option<&str>) -> DeviceAsk {
+        DeviceAsk {
+            device_name: "phone".into(),
+            scopes: vec!["chat".into()],
+            requester: requester.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn refusal(result: Result<DevicePairingRequest>) -> Option<PairingRefused> {
+        result
+            .err()
+            .and_then(|e| e.downcast_ref::<PairingRefused>().copied())
+    }
+
+    #[tokio::test]
+    async fn one_address_fills_only_its_own_share_of_pending_codes() {
+        let svc = DevicePairingService::new(
+            Arc::new(SqlitePairingStore::in_memory().unwrap()),
+            PairingConfig {
+                max_pending_per_address: 2,
+                ..device_config()
+            },
+        );
+        for _ in 0..2 {
+            svc.initiate_async(ask_from(Some("requester-a")))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            refusal(svc.initiate_async(ask_from(Some("requester-a"))).await),
+            Some(PairingRefused::RequesterFull)
+        );
+        assert!(svc
+            .initiate_async(ask_from(Some("requester-b")))
+            .await
+            .is_ok());
+        assert!(svc.initiate_async(ask_from(None)).await.is_ok());
+    }
+
+    #[test]
+    fn a_full_hub_refuses_new_codes_and_keeps_every_waiting_one() {
+        let store = Arc::new(SqlitePairingStore::in_memory().unwrap());
+        let config = PairingConfig {
+            max_pending: 2,
+            ..device_config()
+        };
+        let lapsed = DevicePairingService::new(
+            store.clone(),
+            PairingConfig {
+                code_ttl_secs: 0,
+                ..config.clone()
+            },
+        );
+        for _ in 0..3 {
+            lapsed
+                .initiate("lapsed", vec![], None, None, None, None)
+                .unwrap();
+        }
+        let svc = DevicePairingService::new(store.clone(), config);
+        let ask = || svc.initiate("phone", vec![], None, None, None, None);
+
+        let first = ask().expect("lapsed codes never fill the hub");
+        let second = ask().unwrap();
+        assert_eq!(refusal(ask()), Some(PairingRefused::HubFull));
+
+        svc.approve(&first.code, "admin").unwrap();
+        let waiting = svc.check_status(&second.code).unwrap().unwrap();
+        assert_eq!(waiting.status, PairingStatus::Pending);
+        assert!(ask().is_ok(), "an approval frees its place");
+    }
+
+    #[tokio::test]
+    async fn an_admin_still_pairs_a_device_on_a_full_hub() {
+        let svc = DevicePairingService::new(
+            Arc::new(SqlitePairingStore::in_memory().unwrap()),
+            PairingConfig {
+                max_pending: 1,
+                ..device_config()
+            },
+        );
+        svc.initiate_async(ask_from(Some("requester-a")))
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal(svc.initiate_async(ask_from(None)).await),
+            Some(PairingRefused::HubFull)
+        );
+        let by_admin = DeviceAsk {
+            by_admin: true,
+            ..ask_from(None)
+        };
+        assert!(svc.initiate_async(by_admin).await.is_ok());
     }
 
     #[test]

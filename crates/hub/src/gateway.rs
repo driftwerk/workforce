@@ -159,13 +159,10 @@ pub struct GatewayState {
     /// they verify no user-supplied password.
     pub rate_limiter:
         Option<crate::rate_limit::SharedRateLimiter<crate::rate_limit::CredentialKey>>,
-    /// Rate limiter for the unauthenticated pairing endpoints
-    /// (`/api/pair/device/request`, `/api/pair/device/status/{code}`).
-    /// Looser threshold (e.g. 30/min) because legitimate clients poll
-    /// repeatedly during the approval window, but still tight enough to
-    /// make pairing-code brute force computationally infeasible alongside
-    /// the 12-char code length (~59 bits).
-    pub pair_rate_limiter: Option<crate::rate_limit::SharedRateLimiter<std::net::IpAddr>>,
+    /// The limits on pairing a device: codes asked for, guessed and polled per
+    /// client address, and approvals per person. `None` skips them — test
+    /// harnesses can omit it.
+    pub pairing_limits: Option<Arc<crate::rate_limit::PairingLimits>>,
     /// Password sign-in failures per client address and a backoff per
     /// account. `None` skips them — test harnesses can omit it.
     pub login_limits: Option<Arc<crate::rate_limit::LoginLimits>>,
@@ -8723,46 +8720,104 @@ async fn pair_device_request_unauthenticated(
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<InitiateDeviceRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    if check_rate_limit(
-        state.pair_rate_limiter.as_ref(),
-        &state.trusted_proxies.limit_key(Some(peer), &headers),
-    )
-    .is_err()
-    {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
-    let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let identity_hint = normalise_identity_hint(req.identity_hint);
-    let device_kind = match resolve_device_kind(req.device_kind.as_deref()) {
-        Ok(kind) => kind,
-        Err(status) => return Err(status),
-    };
-    match pairing
-        .initiate_async(
-            req.device_name.clone(),
-            crate::jwt::device_scopes(),
-            req.public_key,
-            req.client_id,
-            identity_hint,
-            device_kind,
-        )
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
+    let client = state.trusted_proxies.limit_key(Some(peer), &headers);
+    pairing_limit(&state, |limits| limits.ask(client)).map_err(rate_limited_response)?;
+    issue_device_code(&state, &headers, client, req)
         .await
-    {
-        Ok(pairing_req) => Ok(Json(serde_json::json!({
-            "code": pairing_req.code,
-            "device_name": pairing_req.device_name,
-            "approve_url": pair_approve_url(&state, &headers, &pairing_req.code),
-            "expires_at": pairing_req.expires_at.to_rfc3339(),
-            // What the device calls this workspace: only what the hub
-            // says of itself, before anyone signed in.
-            "name": published_name(&state),
-        }))),
-        Err(e) => {
-            tracing::warn!("Device pairing initiation failed: {e}");
-            Err(StatusCode::BAD_REQUEST)
+        .map_err(IntoResponse::into_response)
+}
+
+/// A code for the device at `client`, capped by its address unless it is on
+/// loopback.
+async fn issue_device_code(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    client: std::net::IpAddr,
+    req: InitiateDeviceRequest,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let requester = (!client.is_loopback()).then(|| requester_key(state, client));
+    let pairing_req = pairing
+        .initiate_async(device_ask(req, requester, false)?)
+        .await
+        .map_err(|e| initiate_refused(&e))?;
+    Ok(Json(serde_json::json!({
+        "code": pairing_req.code,
+        "device_name": pairing_req.device_name,
+        "approve_url": pair_approve_url(state, headers, &pairing_req.code),
+        "expires_at": pairing_req.expires_at.to_rfc3339(),
+        // What the device calls this workspace: only what the hub
+        // says of itself, before anyone signed in.
+        "name": published_name(state),
+    })))
+}
+
+/// The key the per-address pending cap counts `client` by, so the store never
+/// holds the address.
+fn requester_key(state: &GatewayState, client: std::net::IpAddr) -> String {
+    blake3::keyed_hash(
+        &digest_key(state, "workforce pairing requester v1"),
+        client.to_string().as_bytes(),
+    )
+    .to_hex()
+    .to_string()
+}
+
+/// The key for `purpose`'s digests of what callers send, derived from the
+/// hub's signing secret, which every replica shares: a digest can't be matched
+/// to what it was made from without the secret.
+pub(crate) fn digest_key(state: &GatewayState, purpose: &str) -> [u8; 32] {
+    let secret = state
+        .jwt_config
+        .as_ref()
+        .map_or(&[][..], |jwt| jwt.secret.as_bytes());
+    blake3::derive_key(purpose, secret)
+}
+
+/// What a device asked for, from `requester` when a per-address cap applies.
+fn device_ask(
+    req: InitiateDeviceRequest,
+    requester: Option<String>,
+    by_admin: bool,
+) -> Result<workforce_pairing::DeviceAsk, StatusCode> {
+    Ok(workforce_pairing::DeviceAsk {
+        device_kind: resolve_device_kind(req.device_kind.as_deref())?,
+        device_name: req.device_name,
+        scopes: crate::jwt::device_scopes(),
+        public_key: req.public_key,
+        client_id: req.client_id,
+        identity_hint: normalise_identity_hint(req.identity_hint),
+        requester,
+        by_admin,
+    })
+}
+
+/// The answer to a device refused a code: 429 when its address has as many
+/// waiting as it may, 503 when the hub has, 400 otherwise.
+fn initiate_refused(e: &eyre::Report) -> StatusCode {
+    match e.downcast_ref::<workforce_pairing::PairingRefused>() {
+        Some(workforce_pairing::PairingRefused::RequesterFull) => {
+            debug!("Device pairing refused: {e}");
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        Some(workforce_pairing::PairingRefused::HubFull) => {
+            warn!("Device pairing refused: {e}");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        None => {
+            warn!("Device pairing initiation failed: {e}");
+            StatusCode::BAD_REQUEST
         }
     }
+}
+
+/// `limit` applied to the hub's pairing limits; always allowed without them.
+pub(crate) fn pairing_limit(
+    state: &GatewayState,
+    limit: impl FnOnce(&crate::rate_limit::PairingLimits) -> Result<(), u64>,
+) -> Result<(), u64> {
+    state.pairing_limits.as_deref().map_or(Ok(()), limit)
 }
 
 /// The longest name a workspace gives itself; longer is cut.
@@ -8946,15 +9001,22 @@ async fn pair_device_status(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    if check_rate_limit(
-        state.pair_rate_limiter.as_ref(),
-        &state.trusted_proxies.limit_key(Some(peer), &headers),
-    )
-    .is_err()
-    {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
+    let client = state.trusted_proxies.limit_key(Some(peer), &headers);
+    pairing_limit(&state, |limits| limits.poll(client)).map_err(rate_limited_response)?;
+    let status = device_status(&state, code).await;
+    if let (Err(StatusCode::NOT_FOUND), Some(limits)) = (&status, state.pairing_limits.as_deref()) {
+        limits.miss(client);
     }
+    status.map_err(IntoResponse::into_response)
+}
+
+/// Where the request for `code` stands; 404 for a code that doesn't exist or
+/// has expired alike.
+async fn device_status(
+    state: &GatewayState,
+    code: String,
+) -> Result<Json<serde_json::Value>, StatusCode> {
     let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
 
     let req = pairing
@@ -9004,13 +9066,13 @@ async fn pair_device_status(
                     "status": "approved",
                     "token": token,
                     "scopes": req.scopes,
-                    "identity": approved_identity(&state, pairing, &req).await,
+                    "identity": approved_identity(state, pairing, &req).await,
                 })))
             } else {
                 // Token already retrieved
                 Ok(Json(serde_json::json!({
                     "status": "approved",
-                    "identity": approved_identity(&state, pairing, &req).await,
+                    "identity": approved_identity(state, pairing, &req).await,
                 })))
             }
         }
@@ -9037,32 +9099,15 @@ async fn pair_initiate_device(
     )
     .await?;
     let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let identity_hint = normalise_identity_hint(req.identity_hint);
-    let device_kind = match resolve_device_kind(req.device_kind.as_deref()) {
-        Ok(kind) => kind,
-        Err(status) => return Err(status),
-    };
-    match pairing
-        .initiate_async(
-            req.device_name.clone(),
-            crate::jwt::device_scopes(),
-            req.public_key,
-            req.client_id,
-            identity_hint,
-            device_kind,
-        )
+    let pairing_req = pairing
+        .initiate_async(device_ask(req, None, true)?)
         .await
-    {
-        Ok(pairing_req) => Ok(Json(serde_json::json!({
-            "code": pairing_req.code,
-            "device_name": pairing_req.device_name,
-            "expires_at": pairing_req.expires_at.to_rfc3339(),
-        }))),
-        Err(e) => {
-            warn!("Device pairing initiation failed: {e}");
-            Err(StatusCode::BAD_REQUEST)
-        }
-    }
+        .map_err(|e| initiate_refused(&e))?;
+    Ok(Json(serde_json::json!({
+        "code": pairing_req.code,
+        "device_name": pairing_req.device_name,
+        "expires_at": pairing_req.expires_at.to_rfc3339(),
+    })))
 }
 
 /// List paired devices.
@@ -14467,17 +14512,6 @@ fn check_rate_limit<K: crate::rate_limit::RateLimitKey>(
         Some(limiter) => limiter.check(key),
         None => Ok(()),
     }
-}
-
-/// The key for `purpose`'s digests of what callers send, derived from the
-/// hub's signing secret, which every replica shares: a digest can't be matched
-/// to what it was made from without the secret.
-pub(crate) fn digest_key(state: &GatewayState, purpose: &str) -> [u8; 32] {
-    let secret = state
-        .jwt_config
-        .as_ref()
-        .map_or(&[][..], |jwt| jwt.secret.as_bytes());
-    blake3::derive_key(purpose, secret)
 }
 
 async fn auth_login(

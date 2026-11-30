@@ -1507,6 +1507,12 @@ Each trigger has a `type` field (defaults to "webhook" if omitted for back-compa
 | match      | map str→str     | no       | Dot-path conditions, all must match (AND logic) |
 | secret     | string          | yes      | `[[vault:<key>]]` marker; HMAC secret that verifies the payload |
 
+Trigger secrets (a webhook's `secret`, an HTTP trigger's `token` or `secret`) resolve
+`[[vault:<key>]]` at vault key `workflows/<key>`. A system workflow reads the shared key;
+a workflow a member owns reads its owner's own `workflows/<key>` (My vault), or a shared
+key only under `workflows/workflow_shared/`. Saving a member's workflow whose trigger
+secret its owner cannot read is refused, so store the secret first.
+
 Senders deliver to `{[hub].public_url}/webhooks/{source}`. HubSpot: the secret is the
 app's client secret; `[hub].public_url` must be set because HubSpot signs the full request
 URL; each event in a delivery batch is matched separately, with `event_type` taken from

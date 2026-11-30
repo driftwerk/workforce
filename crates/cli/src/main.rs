@@ -5154,25 +5154,11 @@ rules:
                 std::sync::Arc::new(workforce_hub::rate_limit::LoginLimits::default());
             workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&login_limits));
 
-            // Unauthenticated pairing endpoints (request + status polling)
-            // need a looser threshold than login: legitimate clients poll
-            // repeatedly during the approval window. 30/min/IP is well
-            // above legit traffic and far below what brute force needs
-            // alongside the 12-char pairing code (~59 bits).
-            let pair_rate_limiter = {
-                let limiter = std::sync::Arc::new(workforce_hub::rate_limit::RateLimiter::<
-                    std::net::IpAddr,
-                >::new(
-                    workforce_hub::rate_limit::RateLimitConfig {
-                        max_attempts: 30,
-                        window: std::time::Duration::from_secs(60),
-                        lockout: std::time::Duration::from_secs(300),
-                        exempt_loopback: true,
-                    },
-                ));
-                workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&limiter));
-                limiter
-            };
+            // Pairing: codes asked for and guessed, status polls, and
+            // approvals, each limited (see `PairingLimits::default`).
+            let pairing_limits =
+                std::sync::Arc::new(workforce_hub::rate_limit::PairingLimits::default());
+            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&pairing_limits));
 
             // Per-identity action limiter for expensive authenticated
             // operations (chat, vault writes, session mutations, agent
@@ -5185,14 +5171,7 @@ rules:
                         120,
                         std::time::Duration::from_secs(60),
                     ));
-                let cleanup = std::sync::Arc::clone(&limiter);
-                tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                    loop {
-                        interval.tick().await;
-                        cleanup.cleanup();
-                    }
-                });
+                workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&limiter));
                 limiter
             };
 
@@ -5343,9 +5322,9 @@ rules:
                 telemetry_store: Some(Arc::clone(&hub_state_for_gateway.telemetry_store)),
                 jwt_config,
                 rate_limiter: Some(rate_limiter),
-                pair_rate_limiter: Some(pair_rate_limiter),
                 login_limits: Some(login_limits),
                 password_checks: Default::default(),
+                pairing_limits: Some(pairing_limits),
                 action_limiter: Some(action_limiter),
                 trusted_proxies: std::sync::Arc::new(
                     workforce_hub::trusted_proxy::TrustedProxyConfig::from_gateway(
@@ -8801,6 +8780,7 @@ rules:
                 }
                 println!("  Code TTL:         {}s", config.code_ttl_secs);
                 println!("  Max pending:      {}", config.max_pending);
+                println!("  Per address:      {}", config.max_pending_per_address);
                 println!(
                     "  Device pairing:   {}",
                     if config.device_pairing_enabled {
@@ -8878,7 +8858,7 @@ rules:
                             }
                         }
 
-                        let total = store.count_pending()?;
+                        let total = store.count_pending(chrono::Utc::now())?;
                         if total == 0 {
                             println!("{} No pending pairing requests", style("✓").green());
                         }

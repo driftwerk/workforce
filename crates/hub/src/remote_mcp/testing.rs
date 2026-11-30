@@ -78,7 +78,7 @@ pub(crate) fn fixture_with(enabled: bool, bind_tokens: bool) -> Fixture {
         telemetry_store: None,
         jwt_config: None,
         rate_limiter: None,
-        pair_rate_limiter: None,
+        pairing_limits: None,
         login_limits: None,
         password_checks: Default::default(),
         action_limiter: None,

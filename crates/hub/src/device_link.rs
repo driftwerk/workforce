@@ -689,14 +689,14 @@ mod tests {
         client_id: Option<&str>,
     ) -> String {
         pairing
-            .initiate_async(
-                "Test device".to_string(),
-                vec!["chat".to_string()],
-                None,
-                client_id.map(str::to_string),
-                hint.map(str::to_string),
-                kind.map(str::to_string),
-            )
+            .initiate_async(workforce_pairing::DeviceAsk {
+                device_name: "Test device".to_string(),
+                scopes: vec!["chat".to_string()],
+                client_id: client_id.map(str::to_string),
+                identity_hint: hint.map(str::to_string),
+                device_kind: kind.map(str::to_string),
+                ..Default::default()
+            })
             .await
             .unwrap()
             .code

@@ -29,6 +29,8 @@ use workforce_orchestrator::workflow_store::{
 
 const TRIGGER_TOKEN: &str = "a-trigger-bearer-token";
 const VAULT_KEY: &str = "workflows/trigger-token";
+/// Where a member-owned workflow reads the same marker: its owner's own key.
+const MEMBER_VAULT_KEY: &str = "users/alice/workflows/trigger-token";
 /// The default response mode is SSE; the cases that assert on a started
 /// instance want the `202` one.
 const FIRE_FORGET: &str = "response = \"fire_forget\"\n";
@@ -105,6 +107,10 @@ impl Harness {
             router,
             _dir: dir,
         }
+    }
+
+    fn vault(&self) -> &workforce_hub::vault::Vault {
+        self.service.vault.as_deref().expect("vault")
     }
 
     async fn post(&self, path: &str, token: &str, body: &str) -> axum::response::Response {
@@ -388,6 +394,9 @@ where
         WorkflowStore::build_pool,
         |pool| async move {
             let hub = Harness::with_disk_workflows(&[]).await;
+            hub.vault()
+                .set(MEMBER_VAULT_KEY, TRIGGER_TOKEN)
+                .expect("seed the member's own trigger secret");
             let store = WorkflowStore::new(pool.clone()).await.expect("store");
             save_member_workflow(&store, &workflow_toml("deployer", "deploy", FIRE_FORGET)).await;
             hub.runtime.set_store(Arc::clone(&store));
@@ -458,6 +467,56 @@ async fn both_forms_carry_the_same_authentication() {
                 "{path} must authenticate the caller"
             );
         }
+    })
+    .await;
+}
+
+/// A member's trigger reads its owner's own key, never the shared one an
+/// operator holds under the same marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_trigger_never_authenticates_with_a_shared_secret() {
+    with_member_workflow(|hub, _store, _pool, key| async move {
+        hub.vault()
+            .delete(MEMBER_VAULT_KEY)
+            .expect("drop the member's own key");
+        let stable = hub.stable_path(&key).await;
+
+        for path in [stable.as_str(), "alice/deploy"] {
+            assert_eq!(
+                hub.post(path, TRIGGER_TOKEN, "{}").await.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} must not accept the operator's shared token"
+            );
+        }
+    })
+    .await;
+}
+
+/// Saving a member's workflow refuses a trigger secret its owner cannot read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_save_naming_a_shared_secret_is_refused() {
+    with_member_workflow(|hub, _store, _pool, _key| async move {
+        hub.vault()
+            .delete(MEMBER_VAULT_KEY)
+            .expect("drop the member's own key");
+        let refused = hub
+            .runtime
+            .save_definition_source(
+                "notifier",
+                &workflow_toml("notifier", "notify", FIRE_FORGET),
+                Some("alice"),
+                Visibility::Private,
+                RunAsWrite::Unchanged,
+                EditContext::new("agent_tool", Some("alice")),
+            )
+            .await
+            .expect_err("the shared token is not alice's to name");
+
+        assert!(
+            format!("{refused:#}").contains("[[vault:trigger-token]]"),
+            "{refused:#}"
+        );
+        assert!(hub.runtime.trigger_urls("alice/notifier").await.is_empty());
     })
     .await;
 }
