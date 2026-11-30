@@ -52,16 +52,9 @@ describe("fetchPastAccess", () => {
     expect(await fetchPastAccess("/x", {})).toEqual({ blocked: false, res });
   });
 
-  it("flags a rejected fetch as blocked while online", async () => {
-    vi.stubGlobal("navigator", { onLine: true });
+  it("propagates a rejected fetch instead of calling it blocked", async () => {
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
-    expect(await fetchPastAccess("/x", {})).toEqual({ blocked: true });
-  });
-
-  it("rethrows a rejected fetch while offline", async () => {
-    vi.stubGlobal("navigator", { onLine: false });
-    fetchMock.mockRejectedValue(new TypeError("offline"));
-    await expect(fetchPastAccess("/x", {})).rejects.toThrow("offline");
+    await expect(fetchPastAccess("/x", {})).rejects.toThrow("Failed to fetch");
   });
 });
 

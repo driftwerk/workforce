@@ -8,7 +8,9 @@ class ApiError extends Error {
   }
 }
 
-type RefreshOutcome = "refreshed" | "refused" | "reloading";
+type RefreshOutcome = "refreshed" | "refused" | "unavailable" | "reloading";
+
+const isHubRefusal = (status: number): boolean => status === 401 || status === 403;
 
 let refreshPromise: Promise<RefreshOutcome> | null = null;
 
@@ -23,13 +25,13 @@ async function tryRefresh(): Promise<RefreshOutcome> {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (result.blocked) return reloadForAccess() ? "reloading" : "refused";
-      if (!result.res.ok) return "refused";
+      if (!result.res.ok) return isHubRefusal(result.res.status) ? "refused" : "unavailable";
       const data = await result.res.json();
       sessionStorage.setItem(TOKEN_KEY, data.token);
       useAuthStore.setState({ token: data.token });
       return "refreshed";
     } catch {
-      return "refused";
+      return "unavailable";
     } finally {
       refreshPromise = null;
     }
@@ -41,6 +43,7 @@ async function recoverFrom401<T>(retry: () => Promise<T>): Promise<T> {
   const outcome = await tryRefresh();
   if (outcome === "refreshed") return retry();
   if (outcome === "reloading") return pendingForever();
+  if (outcome === "unavailable") throw new ApiError(503, "Service unavailable");
   useAuthStore.getState().logout();
   throw new ApiError(401, "Unauthorized");
 }

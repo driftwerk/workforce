@@ -11,25 +11,18 @@ const isProxyAnswer = (res: Response): boolean =>
   res.status === 0 ||
   (!isJson(res) && (res.ok || res.status === 401 || res.status === 403));
 
-const isOffline = (): boolean =>
-  typeof navigator !== "undefined" && navigator.onLine === false;
-
 /**
  * Fetches an auth endpoint that sits behind the reverse-proxy sign-in. A
  * reply the hub did not write (an opaque redirect, status 0 or a non-JSON
- * body) or a rejected fetch while online means the proxy session expired.
+ * body) means the proxy session expired. A rejected fetch is a network
+ * failure, not an expiry, so it propagates to the caller.
  */
 export async function fetchPastAccess(
   input: string,
   init: RequestInit,
 ): Promise<AccessResult> {
-  try {
-    const res = await fetch(input, { ...init, redirect: "manual" });
-    return isProxyAnswer(res) ? { blocked: true } : { blocked: false, res };
-  } catch (err) {
-    if (isOffline()) throw err;
-    return { blocked: true };
-  }
+  const res = await fetch(input, { ...init, redirect: "manual" });
+  return isProxyAnswer(res) ? { blocked: true } : { blocked: false, res };
 }
 
 const recentlyReloaded = (now: number): boolean => {
@@ -43,7 +36,7 @@ const recentlyReloaded = (now: number): boolean => {
 
 /**
  * Reloads the page so the proxy can sign the person in again. Returns false,
- * without reloading, when it already reloaded within the last few seconds, so
+ * without reloading, when it already reloaded within the window, so
  * a persistent failure cannot loop.
  */
 export function reloadForAccess(now: number = Date.now()): boolean {

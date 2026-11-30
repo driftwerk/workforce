@@ -61,6 +61,26 @@ describe("send after a 401", () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a 502", () => new Response("bad gateway", { status: 502 })],
+    ["a JSON 503", () => json(503, { error: "restarting" })],
+    ["a 429", () => json(429, { error: "slow" })],
+  ])("keeps the session when the refresh gets %s", async (_, answer) => {
+    routes(answer);
+    await expect(gateway.get("/api/things")).rejects.toMatchObject({ status: 503 });
+    expect(logout).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("keeps the session and does not reload when the refresh cannot reach the hub", async () => {
+    routes(() => {
+      throw new TypeError("Failed to fetch");
+    });
+    await expect(gateway.get("/api/things")).rejects.toMatchObject({ status: 503 });
+    expect(logout).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
   it("logs out instead of looping when it already reloaded recently", async () => {
     routes(() => opaqueRedirect);
     store.set("workforce-access-reload-at", String(Date.now()));
