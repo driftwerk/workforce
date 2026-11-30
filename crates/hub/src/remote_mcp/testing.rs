@@ -80,9 +80,7 @@ pub(crate) fn fixture_with(enabled: bool, bind_tokens: bool) -> Fixture {
         rate_limiter: None,
         pair_rate_limiter: None,
         action_limiter: None,
-        trusted_proxies: Arc::new(
-            crate::trusted_proxy::TrustedProxyConfig::from_strings(&[]).expect("empty proxies"),
-        ),
+        trusted_proxies: Arc::new(crate::trusted_proxy::TrustedProxyConfig::default()),
         skills_dir,
         slack: Default::default(),
         skill_catalog: Arc::new(crate::skill_catalog::SkillCatalog::live(

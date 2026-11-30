@@ -1,216 +1,265 @@
-//! Trusted proxy support for extracting real client IPs.
+//! The real client address of a request that reached the hub through reverse
+//! proxies (Caddy, a cloud load balancer, a CDN).
 //!
-//! When the hub is behind a reverse proxy (nginx, Caddy, Traefik), the client IP
-//! seen by axum is the proxy's IP, not the real client. This module extracts the
-//! real client IP from the X-Forwarded-For header, but only when the request
-//! comes from a trusted proxy IP to prevent IP spoofing.
-//!
-//! Trusted proxies can be specified as single IPs or CIDR blocks (e.g. `10.0.0.0/8`).
+//! Forwarded addresses are believed only when the direct peer is one of the
+//! configured `[gateway] trusted_proxies`. A proxy chain appends to
+//! `X-Forwarded-For`, so its leftmost entries are whatever the client sent;
+//! the header is therefore read right to left and the first hop that is not a
+//! trusted proxy is the client. A `client_address_header` (e.g.
+//! `CF-Connecting-IP`), when configured, is read before `X-Forwarded-For`.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::ControlFlow;
 
-use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, HeaderName};
 use ipnetwork::IpNetwork;
+use workforce_common::settings::GatewayConfig;
 
-/// Configuration for trusted proxy handling.
+/// Which peers may say who the client is, and how they say it.
 #[derive(Debug, Clone, Default)]
 pub struct TrustedProxyConfig {
-    /// List of trusted proxy networks. Supports single IPs and CIDR blocks.
-    pub trusted_networks: Vec<IpNetwork>,
+    trusted_networks: Vec<IpNetwork>,
+    client_address_header: Option<HeaderName>,
 }
 
 impl TrustedProxyConfig {
-    pub fn new(networks: Vec<IpNetwork>) -> Self {
-        Self {
-            trusted_networks: networks,
-        }
-    }
-
-    /// Create a config from string addresses (single IPs or CIDR notation).
-    ///
-    /// Single IPs like "10.0.0.1" are treated as /32 (IPv4) or /128 (IPv6).
-    /// CIDR blocks like "10.0.0.0/8" match any IP in that range.
-    pub fn from_strings(addrs: &[String]) -> eyre::Result<Self> {
-        let networks = addrs
-            .iter()
-            .map(|s| {
-                s.parse::<IpNetwork>()
-                    .map_err(|e| eyre::eyre!("Invalid trusted proxy address '{}': {}", s, e))
-            })
-            .collect::<eyre::Result<Vec<_>>>()?;
+    /// The forwarding settings of a `[gateway]` table, refused as
+    /// [`GatewayConfig::validate`] refuses them.
+    pub fn from_gateway(gateway: &GatewayConfig) -> eyre::Result<Self> {
+        gateway.validate()?;
         Ok(Self {
-            trusted_networks: networks,
+            trusted_networks: gateway.trusted_proxies.clone(),
+            client_address_header: gateway.client_address_header_name()?,
         })
     }
 
-    /// Check if a given IP is a trusted proxy (exact match or within a CIDR block).
-    pub fn is_trusted(&self, ip: &IpAddr) -> bool {
-        self.trusted_networks.iter().any(|net| net.contains(*ip))
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.trusted_networks.iter().any(|net| net.contains(ip))
+    }
+
+    /// The client behind `peer`, the socket the request arrived on.
+    ///
+    /// An untrusted peer is the client, whatever its headers say. A trusted
+    /// peer's `client_address_header` is taken when it holds one address;
+    /// otherwise `X-Forwarded-For` is walked right to left past trusted hops.
+    /// A hop that is not an address ends the walk at the nearest hop already
+    /// vouched for, and a chain of trusted hops only resolves to its leftmost.
+    /// Without a peer every request shares the loopback address.
+    pub fn client_ip(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> IpAddr {
+        let peer = peer.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |peer| {
+            peer.ip().to_canonical()
+        });
+        if !self.is_trusted(peer) {
+            return peer;
+        }
+        self.client_address_header
+            .as_ref()
+            .and_then(|name| single_address(headers, name))
+            .unwrap_or_else(|| self.forwarded_client(headers, peer))
+    }
+
+    fn forwarded_client(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+        let walk = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .rev()
+            .flat_map(|line| match line.to_str() {
+                Ok(line) => line.split(',').rev().map(parse_address).collect(),
+                Err(_) => vec![None],
+            })
+            .try_fold(peer, |nearest, hop| match hop {
+                Some(ip) if self.is_trusted(ip) => ControlFlow::Continue(ip),
+                Some(ip) => ControlFlow::Break(ip),
+                None => ControlFlow::Break(nearest),
+            });
+        match walk {
+            ControlFlow::Continue(ip) | ControlFlow::Break(ip) => ip,
+        }
     }
 }
 
-/// Extract the real client IP from a request, respecting trusted proxy configuration.
-///
-/// If the direct connection comes from a trusted proxy, extracts the client IP from
-/// the X-Forwarded-For header (taking the leftmost/first entry). Otherwise, returns
-/// the direct connection IP.
-///
-/// The X-Forwarded-For header format is: `client, proxy1, proxy2`
-/// We take the first (leftmost) IP which is the original client.
-pub fn extract_client_ip(
-    connect_info: &Option<ConnectInfo<SocketAddr>>,
-    xff_header: Option<&str>,
-    config: &TrustedProxyConfig,
-) -> IpAddr {
-    let direct_ip = connect_info
-        .as_ref()
-        .map(|ci| ci.0.ip())
-        .unwrap_or(IpAddr::from([127, 0, 0, 1]));
-
-    // If no trusted proxies configured, always use direct IP
-    if config.trusted_networks.is_empty() {
-        return direct_ip;
+fn single_address(headers: &HeaderMap, name: &HeaderName) -> Option<IpAddr> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok().and_then(parse_address),
+        _ => None,
     }
+}
 
-    // Only trust X-Forwarded-For if the direct connection is from a trusted proxy
-    if !config.is_trusted(&direct_ip) {
-        return direct_ip;
-    }
-
-    // Parse X-Forwarded-For header
-    if let Some(xff) = xff_header {
-        // Take the first (leftmost) IP — this is the original client
-        if let Some(client_ip_str) = xff.split(',').next() {
-            if let Ok(ip) = client_ip_str.trim().parse::<IpAddr>() {
-                return ip;
-            }
-        }
-    }
-
-    direct_ip
+fn parse_address(raw: &str) -> Option<IpAddr> {
+    let raw = raw.trim();
+    raw.parse::<IpAddr>()
+        .or_else(|_| raw.parse::<SocketAddr>().map(|addr| addr.ip()))
+        .ok()
+        .map(|ip| ip.to_canonical())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn proxy_config() -> TrustedProxyConfig {
-        TrustedProxyConfig::new(vec!["10.0.0.1/32".parse().unwrap()])
+    fn config(proxies: &[&str], header: Option<&str>) -> TrustedProxyConfig {
+        TrustedProxyConfig::from_gateway(&GatewayConfig {
+            trusted_proxies: proxies.iter().map(|net| net.parse().unwrap()).collect(),
+            client_address_header: header.map(str::to_string),
+            ..GatewayConfig::default()
+        })
+        .unwrap()
     }
 
-    fn cidr_config() -> TrustedProxyConfig {
-        TrustedProxyConfig::new(vec!["10.0.0.0/8".parse().unwrap()])
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(name, value)| (HeaderName::from_static(name), value.parse().unwrap()))
+            .collect()
     }
 
-    fn connect_info(ip: &str) -> Option<ConnectInfo<SocketAddr>> {
-        Some(ConnectInfo(format!("{ip}:1234").parse().unwrap()))
+    fn resolve(config: &TrustedProxyConfig, peer: &str, pairs: &[(&'static str, &str)]) -> IpAddr {
+        config.client_ip(Some(SocketAddr::new(ip(peer), 4321)), &headers(pairs))
+    }
+
+    fn ip(raw: &str) -> IpAddr {
+        raw.parse().unwrap()
     }
 
     #[test]
-    fn no_proxy_config_uses_direct_ip() {
+    fn the_default_gateway_believes_a_ten_network_proxy_that_replaced_the_header() {
+        let config = TrustedProxyConfig::from_gateway(&GatewayConfig::default()).unwrap();
+        let xff = [("x-forwarded-for", "203.0.113.7")];
+        assert_eq!(resolve(&config, "10.0.1.20", &xff), ip("203.0.113.7"));
+        assert_eq!(resolve(&config, "172.31.4.4", &xff), ip("172.31.4.4"));
+    }
+
+    #[test]
+    fn no_trusted_proxies_means_the_peer_is_always_the_client() {
         let config = TrustedProxyConfig::default();
-        let info = connect_info("192.168.1.100");
-        let ip = extract_client_ip(&info, Some("1.2.3.4"), &config);
-        assert_eq!(ip, "192.168.1.100".parse::<IpAddr>().unwrap());
+        let pairs = [("x-forwarded-for", "203.0.113.7")];
+        assert_eq!(resolve(&config, "10.0.0.1", &pairs), ip("10.0.0.1"));
     }
 
     #[test]
-    fn trusted_proxy_extracts_xff() {
-        let config = proxy_config();
-        let info = connect_info("10.0.0.1"); // from trusted proxy
-        let ip = extract_client_ip(&info, Some("203.0.113.50, 10.0.0.1"), &config);
-        assert_eq!(ip, "203.0.113.50".parse::<IpAddr>().unwrap());
+    fn an_untrusted_peer_is_the_client_whatever_its_headers_claim() {
+        let config = config(&["10.0.0.0/8"], Some("cf-connecting-ip"));
+        let pairs = [
+            ("x-forwarded-for", "1.2.3.4, 10.0.0.1"),
+            ("cf-connecting-ip", "5.6.7.8"),
+        ];
+        assert_eq!(resolve(&config, "198.51.100.5", &pairs), ip("198.51.100.5"));
     }
 
     #[test]
-    fn untrusted_proxy_ignores_xff() {
-        let config = proxy_config();
-        let info = connect_info("192.168.1.100"); // NOT trusted
-        let ip = extract_client_ip(&info, Some("1.2.3.4"), &config);
-        assert_eq!(ip, "192.168.1.100".parse::<IpAddr>().unwrap());
+    fn a_forged_leftmost_hop_loses_to_the_address_the_proxy_appended() {
+        let config = config(&["172.31.0.0/16"], None);
+        let pairs = [("x-forwarded-for", "9.9.9.9, 203.0.113.7")];
+        assert_eq!(resolve(&config, "172.31.8.9", &pairs), ip("203.0.113.7"));
     }
 
     #[test]
-    fn single_ip_in_xff() {
-        let config = proxy_config();
-        let info = connect_info("10.0.0.1");
-        let ip = extract_client_ip(&info, Some("8.8.8.8"), &config);
-        assert_eq!(ip, "8.8.8.8".parse::<IpAddr>().unwrap());
+    fn a_multi_hop_chain_skips_every_trusted_hop_from_the_right() {
+        let config = config(&["10.0.0.0/8", "172.31.0.0/16"], None);
+        let pairs = [(
+            "x-forwarded-for",
+            "9.9.9.9, 203.0.113.7, 172.31.2.2, 10.1.1.1",
+        )];
+        assert_eq!(resolve(&config, "10.0.0.5", &pairs), ip("203.0.113.7"));
     }
 
     #[test]
-    fn no_xff_header_uses_direct() {
-        let config = proxy_config();
-        let info = connect_info("10.0.0.1");
-        let ip = extract_client_ip(&info, None, &config);
-        assert_eq!(ip, "10.0.0.1".parse::<IpAddr>().unwrap());
+    fn repeated_forwarded_lines_are_read_as_one_list_in_order() {
+        let config = config(&["172.31.0.0/16"], None);
+        let pairs = [
+            ("x-forwarded-for", "9.9.9.9"),
+            ("x-forwarded-for", "203.0.113.7, 172.31.2.2"),
+        ];
+        assert_eq!(resolve(&config, "172.31.8.9", &pairs), ip("203.0.113.7"));
     }
 
     #[test]
-    fn invalid_xff_uses_direct() {
-        let config = proxy_config();
-        let info = connect_info("10.0.0.1");
-        let ip = extract_client_ip(&info, Some("not-an-ip"), &config);
-        assert_eq!(ip, "10.0.0.1".parse::<IpAddr>().unwrap());
+    fn a_garbled_hop_ends_the_walk_at_the_nearest_vouched_for_address() {
+        let config = config(&["10.0.0.0/8"], None);
+        let cases = [
+            ("9.9.9.9, not-an-ip", "10.0.0.5"),
+            ("9.9.9.9, , 10.2.2.2", "10.2.2.2"),
+            ("not-an-ip", "10.0.0.5"),
+        ];
+        for (xff, expected) in cases {
+            let pairs = [("x-forwarded-for", xff)];
+            assert_eq!(resolve(&config, "10.0.0.5", &pairs), ip(expected), "{xff}");
+        }
     }
 
     #[test]
-    fn is_trusted_works() {
-        let config = proxy_config();
-        assert!(config.is_trusted(&"10.0.0.1".parse().unwrap()));
-        assert!(!config.is_trusted(&"10.0.0.2".parse().unwrap()));
-    }
-
-    // CIDR-specific tests
-
-    #[test]
-    fn cidr_matches_range() {
-        let config = cidr_config();
-        assert!(config.is_trusted(&"10.0.0.1".parse().unwrap()));
-        assert!(config.is_trusted(&"10.1.2.3".parse().unwrap()));
-        assert!(config.is_trusted(&"10.255.255.255".parse().unwrap()));
-        assert!(!config.is_trusted(&"11.0.0.1".parse().unwrap()));
-        assert!(!config.is_trusted(&"192.168.1.1".parse().unwrap()));
+    fn a_chain_of_trusted_hops_resolves_to_its_leftmost() {
+        let config = config(&["10.0.0.0/8"], None);
+        let pairs = [("x-forwarded-for", "10.9.9.9, 10.1.1.1")];
+        assert_eq!(resolve(&config, "10.0.0.5", &pairs), ip("10.9.9.9"));
+        assert_eq!(resolve(&config, "10.0.0.5", &[]), ip("10.0.0.5"));
     }
 
     #[test]
-    fn cidr_proxy_extracts_xff() {
-        let config = cidr_config();
-        let info = connect_info("10.42.0.5"); // within 10.0.0.0/8
-        let ip = extract_client_ip(&info, Some("203.0.113.50, 10.42.0.5"), &config);
-        assert_eq!(ip, "203.0.113.50".parse::<IpAddr>().unwrap());
+    fn hops_with_ports_and_mapped_addresses_are_read_as_their_addresses() {
+        let config = config(&["10.0.0.0/8"], None);
+        let pairs = [(
+            "x-forwarded-for",
+            "203.0.113.7:51000, [::ffff:10.1.1.1]:443",
+        )];
+        assert_eq!(
+            resolve(&config, "::ffff:10.0.0.5", &pairs),
+            ip("203.0.113.7")
+        );
+        let pairs = [("x-forwarded-for", "[2001:db8::7]:51000")];
+        assert_eq!(resolve(&config, "10.0.0.5", &pairs), ip("2001:db8::7"));
     }
 
     #[test]
-    fn from_strings_single_ip() {
-        let config = TrustedProxyConfig::from_strings(&["10.0.0.1".to_string()]).unwrap();
-        assert!(config.is_trusted(&"10.0.0.1".parse().unwrap()));
-        assert!(!config.is_trusted(&"10.0.0.2".parse().unwrap()));
+    fn a_trusted_peers_client_address_header_wins_over_the_forwarded_chain() {
+        let config = config(&["172.31.0.0/16"], Some("CF-Connecting-IP"));
+        let pairs = [
+            ("x-forwarded-for", "9.9.9.9, 203.0.113.7, 104.16.0.1"),
+            ("cf-connecting-ip", " 203.0.113.7 "),
+        ];
+        assert_eq!(resolve(&config, "172.31.8.9", &pairs), ip("203.0.113.7"));
     }
 
     #[test]
-    fn from_strings_cidr() {
-        let config = TrustedProxyConfig::from_strings(&["172.16.0.0/12".to_string()]).unwrap();
-        assert!(config.is_trusted(&"172.16.0.1".parse().unwrap()));
-        assert!(config.is_trusted(&"172.31.255.255".parse().unwrap()));
-        assert!(!config.is_trusted(&"172.32.0.1".parse().unwrap()));
+    fn a_missing_repeated_or_garbled_client_address_header_falls_back_to_the_chain() {
+        let config = config(&["172.31.0.0/16"], Some("cf-connecting-ip"));
+        let xff = ("x-forwarded-for", "9.9.9.9, 198.51.100.5");
+        let cases: [&[(&'static str, &str)]; 4] = [
+            &[xff],
+            &[
+                xff,
+                ("cf-connecting-ip", "1.1.1.1"),
+                ("cf-connecting-ip", "2.2.2.2"),
+            ],
+            &[xff, ("cf-connecting-ip", "1.1.1.1, 2.2.2.2")],
+            &[xff, ("cf-connecting-ip", "unknown")],
+        ];
+        for pairs in cases {
+            assert_eq!(
+                resolve(&config, "172.31.8.9", pairs),
+                ip("198.51.100.5"),
+                "{pairs:?}"
+            );
+        }
     }
 
     #[test]
-    fn from_strings_mixed() {
-        let config = TrustedProxyConfig::from_strings(&[
-            "10.0.0.0/8".to_string(),
-            "192.168.1.1".to_string(),
-        ])
-        .unwrap();
-        assert!(config.is_trusted(&"10.1.2.3".parse().unwrap()));
-        assert!(config.is_trusted(&"192.168.1.1".parse().unwrap()));
-        assert!(!config.is_trusted(&"192.168.1.2".parse().unwrap()));
+    fn without_a_peer_every_request_shares_loopback() {
+        let config = config(&["10.0.0.0/8"], None);
+        let headers = headers(&[("x-forwarded-for", "203.0.113.7")]);
+        assert_eq!(
+            config.client_ip(None, &headers),
+            IpAddr::from([127, 0, 0, 1])
+        );
     }
 
     #[test]
-    fn from_strings_invalid() {
-        let result = TrustedProxyConfig::from_strings(&["not-an-ip".to_string()]);
-        assert!(result.is_err());
+    fn a_gateway_that_trusts_every_peer_is_refused() {
+        assert!(TrustedProxyConfig::from_gateway(&GatewayConfig {
+            trusted_proxies: vec!["0.0.0.0/0".parse().unwrap()],
+            ..GatewayConfig::default()
+        })
+        .is_err());
     }
 }

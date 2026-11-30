@@ -5339,15 +5339,10 @@ rules:
                 rate_limiter: Some(rate_limiter),
                 pair_rate_limiter: Some(pair_rate_limiter),
                 action_limiter: Some(action_limiter),
-                // F12 (2026-05-15): trust X-Forwarded-For from the
-                // docker-swarm overlay network. Operators deploying
-                // outside swarm can override via config; the empty
-                // default (test harnesses) disables XFF trust entirely.
                 trusted_proxies: std::sync::Arc::new(
-                    workforce_hub::trusted_proxy::TrustedProxyConfig::from_strings(&[
-                        "10.0.0.0/8".to_string()
-                    ])
-                    .expect("static CIDR parses"),
+                    workforce_hub::trusted_proxy::TrustedProxyConfig::from_gateway(
+                        &wf_config.gateway,
+                    )?,
                 ),
                 skills_dir,
                 slack: Arc::clone(&slack_slot),
