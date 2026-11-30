@@ -423,9 +423,13 @@ async fn a_goal_the_person_paused_is_read_and_wakes_no_one_one_paused_for_budget
             d.plan(id).await.ok()?.goal?.parts.first()?.newest.clone()
         })
         .await;
+        // A stall the checks saw before the pause, on a slow runner more
+        // than the half second of the stall window after the goal was
+        // agreed, wakes the boss as it should: only wakes after are counted.
+        let before = asked_with(&llm, &[STALLED, CI]).await;
         assert_eq!(
             asked_after(&llm, &[STALLED, CI], 1500).await,
-            0,
+            before,
             "the person's pause wakes no one"
         );
         assert!(crew.goal_notes("desk", chrono::Utc::now()).is_empty());
