@@ -275,7 +275,7 @@ fn quota_exceeded(running_ids: &[String], owner: &str, cap: usize) -> bool {
 }
 
 /// The owner of a composite addressing key, or `None` for a bare (system) id.
-fn owner_of_key(key: &str) -> Option<&str> {
+pub(crate) fn owner_of_key(key: &str) -> Option<&str> {
     key.split_once('/').map(|(owner, _)| owner)
 }
 

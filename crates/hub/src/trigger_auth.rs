@@ -1,20 +1,28 @@
 //! Primitives shared by the webhook receiver and the HTTP trigger handler:
 //! vault-secret resolution, constant-time secret comparison, HMAC-SHA256
-//! verification, and dot-path payload matching. Keeping them here means the
-//! two trigger paths share one implementation rather than duplicating it.
+//! verification, dot-path payload matching and the caller's address for
+//! audit lines. Keeping them here means the two trigger paths share one
+//! implementation rather than duplicating it.
 
+use std::convert::Infallible;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::request::Parts;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use workforce_common::settings::SecretStore;
 use workforce_skills::adapters::credential_resolver::resolve_vault_refs;
 
 use crate::serve::AgentService;
+use crate::trusted_proxy::TrustedProxyConfig;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -51,15 +59,66 @@ pub fn any_vault_secret_satisfies(
     marker: &str,
     predicate: impl Fn(&str) -> bool,
 ) -> bool {
-    stores.iter().any(|store| {
-        resolve_vault_refs(marker, store, WORKFLOW_VAULT_PREFIX)
-            .is_ok_and(|secret| predicate(&secret))
-    })
+    vault_secrets(stores, marker).any(|secret| predicate(&secret))
 }
 
-/// Constant-time equality of two secrets.
+/// The cleartext `marker` resolves to in each store that holds it, in store
+/// order. An empty value is no secret, since anyone could sign with it or
+/// present it, so it is skipped. Empty when no store resolves it.
+pub fn vault_secrets<'a>(
+    stores: &'a [Arc<dyn SecretStore>],
+    marker: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    stores
+        .iter()
+        .filter_map(move |store| resolve_vault_refs(marker, store, WORKFLOW_VAULT_PREFIX).ok())
+        .filter(|secret| !secret.is_empty())
+}
+
+/// Where a request came from, for audit lines: the connection peer and, when
+/// that peer is a trusted proxy (the gateway's `Arc<TrustedProxyConfig>`,
+/// layered on as an extension), the client it forwards for. Unknown when the
+/// server was not started with connect info.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerAddr {
+    peer: Option<SocketAddr>,
+    client: Option<IpAddr>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        let client = peer
+            .and(parts.extensions.get::<Arc<TrustedProxyConfig>>())
+            .map(|trusted| trusted.client_ip(peer, &parts.headers));
+        Ok(Self { peer, client })
+    }
+}
+
+impl fmt::Display for PeerAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.client, self.peer) {
+            (Some(client), Some(peer)) if client != peer.ip().to_canonical() => {
+                write!(f, "{client} via {peer}")
+            }
+            (_, Some(peer)) => peer.fmt(f),
+            (_, None) => f.write_str("unknown"),
+        }
+    }
+}
+
+/// Constant-time equality of two secrets. Both sides are hashed first so the
+/// comparison does not end early on a length mismatch and reveal the
+/// secret's length.
 pub fn secrets_match(presented: &str, expected: &str) -> bool {
-    presented.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1
+    Sha256::digest(presented)
+        .ct_eq(&Sha256::digest(expected))
+        .into()
 }
 
 /// Constant-time check of an `sha256=<hex>` HMAC-SHA256 header over `body`.
@@ -144,12 +203,112 @@ mod tests {
         hex::encode(mac.finalize().into_bytes())
     }
 
+    #[derive(Default)]
+    struct MapStore(HashMap<String, String>);
+
+    impl SecretStore for MapStore {
+        fn get(&self, path: &str) -> Option<String> {
+            self.0.get(path).cloned()
+        }
+        fn set(&self, _: &str, _: &str) -> eyre::Result<()> {
+            unreachable!("tests do not write")
+        }
+        fn delete(&self, _: &str) -> eyre::Result<bool> {
+            unreachable!("tests do not delete")
+        }
+        fn list(&self, _: Option<&str>) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn store(entries: &[(&str, &str)]) -> Arc<dyn SecretStore> {
+        Arc::new(MapStore(
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn vault_secrets_yields_each_resolving_store_in_order() {
+        let stores = [
+            store(&[("workflows/hook", "first")]),
+            store(&[]),
+            store(&[("workflows/hook", "second")]),
+        ];
+        assert_eq!(
+            vault_secrets(&stores, "[[vault:hook]]").collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(vault_secrets(&stores, "[[vault:absent]]").count(), 0);
+        assert_eq!(
+            vault_secrets(&[store(&[("workflows/blank", "")])], "[[vault:blank]]").count(),
+            0
+        );
+        assert_eq!(vault_secrets(&[], "[[vault:hook]]").count(), 0);
+        assert!(any_vault_secret_satisfies(&stores, "[[vault:hook]]", |s| s == "second"));
+        assert!(!any_vault_secret_satisfies(
+            &stores,
+            "[[vault:hook]]",
+            |s| s == "third"
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_addr_reads_connect_info_and_tolerates_its_absence() {
+        let addr: SocketAddr = "203.0.113.7:4431".parse().unwrap();
+        let mut request = axum::http::Request::new(());
+        request.extensions_mut().insert(ConnectInfo(addr));
+        let (mut parts, ()) = request.into_parts();
+        let peer = PeerAddr::from_request_parts(&mut parts, &()).await.unwrap();
+        assert_eq!(peer.to_string(), "203.0.113.7:4431");
+
+        let (mut bare, ()) = axum::http::Request::new(()).into_parts();
+        let unknown = PeerAddr::from_request_parts(&mut bare, &()).await.unwrap();
+        assert_eq!(unknown.to_string(), "unknown");
+    }
+
+    async fn forwarded_peer(peer: &str, trusted: &[&str]) -> String {
+        let peer: SocketAddr = peer.parse().unwrap();
+        let config = TrustedProxyConfig::from_gateway(&workforce_common::settings::GatewayConfig {
+            trusted_proxies: trusted.iter().map(|net| net.parse().unwrap()).collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut request = axum::http::Request::builder()
+            .header("x-forwarded-for", "198.51.100.4, 10.0.0.9")
+            .body(())
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request.extensions_mut().insert(Arc::new(config));
+        let (mut parts, ()) = request.into_parts();
+        PeerAddr::from_request_parts(&mut parts, &())
+            .await
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn peer_addr_names_the_forwarded_client_only_behind_a_trusted_proxy() {
+        assert_eq!(
+            forwarded_peer("10.0.0.5:443", &["10.0.0.0/8"]).await,
+            "198.51.100.4 via 10.0.0.5:443"
+        );
+        assert_eq!(
+            forwarded_peer("203.0.113.7:4431", &["10.0.0.0/8"]).await,
+            "203.0.113.7:4431"
+        );
+        assert_eq!(forwarded_peer("10.0.0.5:443", &[]).await, "10.0.0.5:443");
+    }
+
     #[test]
     fn secrets_match_is_exact() {
         assert!(secrets_match("topsecret", "topsecret"));
         assert!(!secrets_match("topsecret", "topsecre"));
         assert!(!secrets_match("topsecret", "Topsecret"));
         assert!(!secrets_match("", "x"));
+        assert!(!secrets_match("x", ""));
     }
 
     #[test]

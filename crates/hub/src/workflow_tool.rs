@@ -1550,7 +1550,9 @@ request body becomes the workflow payload.
 
 `[trigger.auth]` modes: `bearer` (default; `token` is a `[[vault:...]]` marker
 compared against `Authorization: Bearer <token>`), `hmac` (`secret` is a
-`[[vault:...]]` marker verifying an `X-Signature-256: sha256=<hex>` body HMAC),
+`[[vault:...]]` marker verifying an `X-Signature-256: sha256=<hex>` body HMAC;
+optional `max_age_secs` adds a replay window: the HMAC then covers
+`{timestamp}.{body}` with `X-Signature-Timestamp` in unix seconds),
 and `oidc` (`issuer` + `audience` + non-empty `allowed_principals`; optional
 `principal_claim` (default `sub`) and `run_as_caller`).
 

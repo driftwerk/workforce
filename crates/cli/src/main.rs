@@ -5460,8 +5460,11 @@ rules:
 
             workforce_hub::desk_attachments::configure(&wf_config.desk);
             let gateway_app = workforce_hub::gateway::router(gateway_state.clone())
-                .merge(webhook_router)
-                .merge(trigger_router)
+                .merge(
+                    webhook_router
+                        .merge(trigger_router)
+                        .layer(axum::Extension(Arc::clone(&gateway_state.trusted_proxies))),
+                )
                 .merge(admin_nested)
                 .merge(mcp_callback_router)
                 .merge(mcp_api_router)

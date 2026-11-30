@@ -57,7 +57,7 @@ impl TrustedProxyConfig {
     /// A hop that is not an address ends the walk at the nearest hop already
     /// vouched for, and a chain of trusted hops only resolves to its leftmost.
     /// Without a peer every request shares the loopback address.
-    fn client_ip(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> IpAddr {
+    pub fn client_ip(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> IpAddr {
         let peer = peer.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |peer| {
             peer.ip().to_canonical()
         });

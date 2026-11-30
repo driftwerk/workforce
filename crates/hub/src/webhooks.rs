@@ -1,23 +1,32 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tokio::sync::Semaphore;
+use tracing::{debug, info, warn};
 
 use workforce_common::settings::SecretStore;
+use workforce_orchestrator::workflow::definition::{TriggerDefinition, WorkflowDefinition};
+use workforce_orchestrator::workflow::instance::{TriggerInfo, TriggerSource};
 
 use crate::serve::AgentService;
 use crate::trigger_auth::{
-    any_vault_secret_satisfies, hmac_sha256_base64_matches, hmac_sha256_header_matches,
-    hmac_sha256_hex_matches, match_rules_pass, trigger_secret_stores,
+    hmac_sha256_base64_matches, hmac_sha256_header_matches, hmac_sha256_hex_matches,
+    match_rules_pass, trigger_secret_stores, vault_secrets, PeerAddr, WORKFLOW_VAULT_PREFIX,
 };
+use crate::workflow_runtime::owner_of_key;
+
+/// Verified deliveries whose dispatch (workflow admission, re-index) may run
+/// at once; past it a delivery is refused with `503` rather than queued
+/// without bound. Linear and HubSpot retry a `503`; GitHub does not, so a
+/// refused GitHub delivery must be redelivered from the hook's settings.
+pub const MAX_IN_FLIGHT_DELIVERIES: usize = 64;
 
 /// Inbound webhook event (normalized).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,16 +42,32 @@ pub struct WebhookEvent {
 pub struct WebhookState {
     pub service: Arc<AgentService>,
     pub workflow_runtime: Option<Arc<dyn crate::hosts::WorkflowHost>>,
+    /// One permit per delivery whose reactions are running.
+    pub in_flight: Arc<Semaphore>,
+}
+
+impl WebhookState {
+    pub fn new(
+        service: Arc<AgentService>,
+        workflow_runtime: Option<Arc<dyn crate::hosts::WorkflowHost>>,
+    ) -> Self {
+        Self {
+            service,
+            workflow_runtime,
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_DELIVERIES)),
+        }
+    }
 }
 
 /// One inbound delivery as the sender signed it: the raw body, the public URL
 /// it was addressed to (`[hub].public_url` plus the request target — unknown
-/// when no public URL is configured) and the receipt time freshness checks
-/// measure against.
+/// when no public URL is configured), the receipt time freshness checks
+/// measure against and the source's relevant headers.
 struct Delivery {
     body: Bytes,
     url: Option<String>,
     received_at: DateTime<Utc>,
+    headers: HashMap<String, String>,
 }
 
 /// Build the webhook receiver router.
@@ -57,44 +82,100 @@ pub fn router(state: Arc<WebhookState>) -> Router {
 async fn receive_webhook(
     State(state): State<Arc<WebhookState>>,
     Path((source, event_type)): Path<(String, String)>,
+    peer: PeerAddr,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
-) -> impl IntoResponse {
-    accept_webhook(state, &source, Some(&event_type), &uri, &headers, body)
+) -> StatusCode {
+    accept_webhook(
+        state,
+        &source,
+        Some(&event_type),
+        peer,
+        &uri,
+        &headers,
+        body,
+    )
+    .await
 }
 
 /// Receive a webhook with auto-detected event type.
 async fn receive_webhook_generic(
     State(state): State<Arc<WebhookState>>,
     Path(source): Path<String>,
+    peer: PeerAddr,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
-) -> impl IntoResponse {
-    accept_webhook(state, &source, None, &uri, &headers, body)
+) -> StatusCode {
+    accept_webhook(state, &source, None, peer, &uri, &headers, body).await
 }
 
-/// Parse the payload, then hand all slow work (agent turn, workflow start,
+/// Verify the delivery's signature, then hand the slow work (workflow start,
 /// re-indexing) to a detached task so the sender is acknowledged immediately.
 ///
-/// GitHub's delivery timeout is ~10s and an agent turn easily exceeds it;
+/// Only a verified delivery can start anything, so one from a source without
+/// a signing scheme, or one that verified under no secret, is acknowledged
+/// without work. A source the operator holds a secret for refuses a delivery
+/// no held secret verifies with `401`. GitHub's delivery timeout is ~10s;
 /// doing the work inline let the request future be cancelled on disconnect,
 /// dropping the workflow before it started. Detaching makes processing
-/// independent of the request lifecycle.
-fn accept_webhook(
+/// independent of the request lifecycle; the in-flight permit bounds how much
+/// runs at once.
+async fn accept_webhook(
     state: Arc<WebhookState>,
     source: &str,
     explicit_event_type: Option<&str>,
+    peer: PeerAddr,
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    let payload: serde_json::Value = serde_json::from_slice(&body)
-        .unwrap_or_else(|_| serde_json::json!({"raw": String::from_utf8_lossy(&body).to_string()}));
+    let Some(scheme) = SignatureScheme::for_source(source) else {
+        debug!(source, client = %peer, "Webhook from a source with no signing scheme — nothing to start");
+        return StatusCode::OK;
+    };
+    let delivery = Delivery {
+        url: public_request_url(state.service.config.hub.public_url.as_deref(), uri),
+        received_at: Utc::now(),
+        headers: extract_relevant_headers(source, headers),
+        body,
+    };
+    let definitions = match &state.workflow_runtime {
+        Some(runtime) => runtime.all_definitions_keyed().await,
+        None => Vec::new(),
+    };
+    let stores = trigger_secret_stores(&state.service);
+    let held = held_secrets(source, &stores, &definitions);
+    let Some(verified) = authenticate_delivery(scheme, &held, &delivery) else {
+        warn!(
+            target: "sentinel.audit",
+            source,
+            client = %peer,
+            "Webhook signature verification failed — delivery refused"
+        );
+        return StatusCode::UNAUTHORIZED;
+    };
 
-    let received_at = Utc::now();
-    let events = webhook_events(source, explicit_event_type, headers, payload, received_at);
+    let payload: serde_json::Value = serde_json::from_slice(&delivery.body).unwrap_or_else(
+        |_| serde_json::json!({"raw": String::from_utf8_lossy(&delivery.body).to_string()}),
+    );
+    let events = webhook_events(source, explicit_event_type, headers, &delivery, payload);
+    if verified.markers.is_empty() {
+        if events.iter().any(is_github_push) {
+            warn!(
+                client = %peer,
+                "GitHub push not re-indexed: the hub holds no GitHub webhook secret — \
+                 store the hook's secret at vault key workflows/github/webhook"
+            );
+        }
+        debug!(source, client = %peer, "Webhook verified under no held secret — nothing to start");
+        return StatusCode::OK;
+    }
+    let Ok(permit) = Arc::clone(&state.in_flight).try_acquire_owned() else {
+        warn!(source, client = %peer, "Webhook deliveries at capacity — delivery refused");
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
     info!(
         source = source,
         events = events.len(),
@@ -102,12 +183,10 @@ fn accept_webhook(
         "Webhook received"
     );
 
-    let delivery = Delivery {
-        body,
-        url: public_request_url(state.service.config.hub.public_url.as_deref(), uri),
-        received_at,
-    };
-    tokio::spawn(dispatch_delivery(state, events, delivery));
+    tokio::spawn(async move {
+        let _permit = permit;
+        dispatch_delivery(&state, &events, &definitions, &verified).await;
+    });
     StatusCode::OK
 }
 
@@ -117,10 +196,9 @@ fn webhook_events(
     source: &str,
     explicit_event_type: Option<&str>,
     headers: &HeaderMap,
+    delivery: &Delivery,
     payload: serde_json::Value,
-    received_at: DateTime<Utc>,
 ) -> Vec<WebhookEvent> {
-    let raw_headers = extract_relevant_headers(source, headers);
     let payloads = match (source, payload) {
         ("hubspot", serde_json::Value::Array(events)) => events,
         (_, payload) => vec![payload],
@@ -133,8 +211,8 @@ fn webhook_events(
                 .map(str::to_string)
                 .unwrap_or_else(|| detect_event_type(source, headers, &payload)),
             payload,
-            timestamp: received_at.to_rfc3339(),
-            raw_headers: raw_headers.clone(),
+            timestamp: delivery.received_at.to_rfc3339(),
+            raw_headers: delivery.headers.clone(),
         })
         .collect()
 }
@@ -146,26 +224,34 @@ fn public_request_url(public_url: Option<&str>, uri: &Uri) -> Option<String> {
     public_url.map(|base| format!("{}{target}", base.trim_end_matches('/')))
 }
 
-/// Run the independent reactions to a delivery concurrently: knowledge
-/// re-indexing and deterministic workflow auto-start.
+/// Run the independent reactions to an admitted delivery concurrently:
+/// knowledge re-indexing and deterministic workflow auto-start.
 async fn dispatch_delivery(
-    state: Arc<WebhookState>,
-    events: Vec<WebhookEvent>,
-    delivery: Delivery,
+    state: &WebhookState,
+    events: &[WebhookEvent],
+    definitions: &[(String, WorkflowDefinition)],
+    verified: &Verification,
 ) {
+    let reindex = async {
+        if verified.by_operator && events.iter().any(is_github_push) {
+            reindex_knowledge(state).await;
+        }
+    };
     tokio::join!(
-        futures::future::join_all(events.iter().map(|event| maybe_reindex(&state, event))),
-        run_matching_workflows(&state, &events, &delivery),
+        reindex,
+        run_matching_workflows(state, events, definitions, verified)
     );
 }
 
-/// Re-index the knowledge base on GitHub `push` events. Prefers the canonical
-/// maintenance pass (one fresh index per repo); falls back to a root re-index
-/// only where no runner is wired (single-agent setups).
-async fn maybe_reindex(state: &WebhookState, event: &WebhookEvent) {
-    if !(event.source == "github" && event.event_type == "push") {
-        return;
-    }
+/// A GitHub `push`, which re-indexes the knowledge base when its delivery
+/// verified under a secret the operator holds.
+fn is_github_push(event: &WebhookEvent) -> bool {
+    event.source == "github" && event.event_type == "push"
+}
+
+/// Prefers the canonical maintenance pass (one fresh index per repo); falls
+/// back to a root re-index only where no runner is wired (single-agent setups).
+async fn reindex_knowledge(state: &WebhookState) {
     if let Some(runner) = crate::knowledge::maintenance_runner(&state.service) {
         info!("Triggering canonical knowledge re-index from GitHub push webhook");
         if let Err(e) = runner
@@ -184,40 +270,158 @@ async fn maybe_reindex(state: &WebhookState, event: &WebhookEvent) {
 
 // ── Signature verification ──────────────────────────────────────────
 
-/// Verify the HMAC-SHA256 signature an event carried in its extracted headers
-/// against `secret`, dispatching on the platform's scheme. GitHub sends a
+/// How a source signs its deliveries with HMAC-SHA256. GitHub sends a
 /// `sha256=`-prefixed header; Linear sends bare hex; HubSpot signs the full
-/// request URL and a timestamp as well as the body. An unknown source — or one
-/// whose signature header is absent — fails closed, since the trigger
-/// explicitly asked for verification.
-fn verify_event_signature(
-    source: &str,
-    secret: &str,
-    delivery: &Delivery,
-    raw_headers: &HashMap<String, String>,
-) -> bool {
-    match source {
-        "github" => raw_headers
-            .get("x-hub-signature-256")
-            .is_some_and(|sig| hmac_sha256_header_matches(secret, &delivery.body, sig)),
-        "linear" => raw_headers
-            .get("linear-signature")
-            .is_some_and(|sig| hmac_sha256_hex_matches(secret, &delivery.body, sig)),
-        "hubspot" => match delivery.url.as_deref() {
-            Some(url) => hubspot_signature_matches(
-                secret,
-                url,
-                &delivery.body,
-                raw_headers,
-                delivery.received_at,
-            ),
-            None => {
-                warn!("HubSpot signatures cover the full request URL — set [hub].public_url");
-                false
-            }
-        },
-        _ => false,
+/// request URL and a timestamp as well as the body. Other sources have no
+/// scheme the hub verifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignatureScheme {
+    GitHub,
+    Linear,
+    HubSpot,
+}
+
+impl SignatureScheme {
+    fn for_source(source: &str) -> Option<Self> {
+        match source {
+            "github" => Some(Self::GitHub),
+            "linear" => Some(Self::Linear),
+            "hubspot" => Some(Self::HubSpot),
+            _ => None,
+        }
     }
+
+    /// Whether `delivery` carries a valid signature under `secret`. A missing
+    /// signature header fails closed.
+    fn verifies(self, secret: &str, delivery: &Delivery) -> bool {
+        let headers = &delivery.headers;
+        match self {
+            Self::GitHub => headers
+                .get("x-hub-signature-256")
+                .is_some_and(|sig| hmac_sha256_header_matches(secret, &delivery.body, sig)),
+            Self::Linear => headers
+                .get("linear-signature")
+                .is_some_and(|sig| hmac_sha256_hex_matches(secret, &delivery.body, sig)),
+            Self::HubSpot => match delivery.url.as_deref() {
+                Some(url) => hubspot_signature_matches(
+                    secret,
+                    url,
+                    &delivery.body,
+                    headers,
+                    delivery.received_at,
+                ),
+                None => {
+                    warn!("HubSpot signatures cover the full request URL — set [hub].public_url");
+                    false
+                }
+            },
+        }
+    }
+}
+
+/// A secret the hub holds for a signing source: the marker naming it, its
+/// cleartext in each vault that holds it, and whether the operator holds it —
+/// the source's own key or a system workflow's trigger — rather than only a
+/// member's own workflow.
+struct HeldSecret {
+    marker: String,
+    secrets: Vec<String>,
+    by_operator: bool,
+}
+
+/// What a delivery verified under: the markers whose secret signed it, and
+/// whether one of them is held by the operator.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Verification {
+    markers: HashSet<String>,
+    by_operator: bool,
+}
+
+/// The source's own `[[vault:<source>/webhook]]` (vault key
+/// `workflows/<source>/webhook`), which needs no workflow.
+fn source_key_marker(source: &str) -> String {
+    format!("[[vault:{source}/webhook]]")
+}
+
+/// Each secret marker the hub may hold for `source`, and whether the operator
+/// holds it: every loaded webhook trigger's for that source (operator-held
+/// when any system definition declares it) and the source's own key (always
+/// operator-held).
+fn source_secret_markers(
+    source: &str,
+    definitions: &[(String, WorkflowDefinition)],
+) -> BTreeMap<String, bool> {
+    definitions
+        .iter()
+        .flat_map(|(key, def)| def.triggers.iter().map(move |trigger| (key, trigger)))
+        .filter_map(|(key, trigger)| match trigger {
+            TriggerDefinition::Webhook {
+                source: trigger_source,
+                secret: Some(secret),
+                ..
+            } if trigger_source == source => Some((secret.clone(), owner_of_key(key).is_none())),
+            _ => None,
+        })
+        .chain(std::iter::once((source_key_marker(source), true)))
+        .fold(BTreeMap::new(), |mut markers, (marker, by_operator)| {
+            *markers.entry(marker).or_default() |= by_operator;
+            markers
+        })
+}
+
+/// The secrets the hub holds for `source`, each marker resolved in every
+/// vault; markers that resolve nowhere are dropped. The source's own key is
+/// read directly, so a hub without one logs no missing-key line per delivery.
+fn held_secrets(
+    source: &str,
+    stores: &[Arc<dyn SecretStore>],
+    definitions: &[(String, WorkflowDefinition)],
+) -> Vec<HeldSecret> {
+    let own_marker = source_key_marker(source);
+    let own_path = format!("{WORKFLOW_VAULT_PREFIX}{source}/webhook");
+    source_secret_markers(source, definitions)
+        .into_iter()
+        .map(|(marker, by_operator)| {
+            let secrets: Vec<String> = if marker == own_marker {
+                stores
+                    .iter()
+                    .filter_map(|store| store.get(&own_path))
+                    .filter(|secret| !secret.is_empty())
+                    .collect()
+            } else {
+                vault_secrets(stores, &marker).collect()
+            };
+            HeldSecret {
+                marker,
+                secrets,
+                by_operator,
+            }
+        })
+        .filter(|held| !held.secrets.is_empty())
+        .collect()
+}
+
+/// What `delivery` verified under, or `None` when it must be refused: the
+/// operator holds a secret for its source and no held secret verifies it. A
+/// member's own trigger secret never makes the hub refuse other deliveries.
+fn authenticate_delivery(
+    scheme: SignatureScheme,
+    held: &[HeldSecret],
+    delivery: &Delivery,
+) -> Option<Verification> {
+    let signed: Vec<&HeldSecret> = held
+        .iter()
+        .filter(|held| {
+            held.secrets
+                .iter()
+                .any(|secret| scheme.verifies(secret, delivery))
+        })
+        .collect();
+    let refused = signed.is_empty() && held.iter().any(|held| held.by_operator);
+    (!refused).then(|| Verification {
+        markers: signed.iter().map(|held| held.marker.clone()).collect(),
+        by_operator: signed.iter().any(|held| held.by_operator),
+    })
 }
 
 const HUBSPOT_MAX_TIMESTAMP_AGE_MS: i64 = 5 * 60 * 1000;
@@ -376,45 +580,38 @@ fn extract_relevant_headers(source: &str, headers: &HeaderMap) -> HashMap<String
 
 // ── Workflow trigger matching ───────────────────────────────────────
 
-use workforce_orchestrator::workflow::definition::{TriggerDefinition, WorkflowDefinition};
-use workforce_orchestrator::workflow::instance::{TriggerInfo, TriggerSource};
-
 /// Auto-start every loaded workflow whose webhook trigger matches an event in
-/// this delivery. Every webhook trigger declares a `secret`, so a workflow
-/// starts only when the delivery's signature verifies against it; the
-/// signature belongs to the delivery, shared by all its events, so each secret
-/// is verified once per delivery. HTTP and schedule triggers never match a
-/// webhook event.
+/// this delivery and whose secret the delivery verified under, so a delivery
+/// signed for one workflow never starts another listening on the same source.
+/// HTTP and schedule triggers never match a webhook event.
 async fn run_matching_workflows(
     state: &WebhookState,
     events: &[WebhookEvent],
-    delivery: &Delivery,
+    definitions: &[(String, WorkflowDefinition)],
+    verified: &Verification,
 ) {
     let Some(runtime) = state.workflow_runtime.as_ref() else {
         return;
     };
-    let stores = trigger_secret_stores(&state.service);
-    let definitions = runtime.all_definitions_keyed().await;
-    let mut verified_secrets: HashMap<&str, bool> = HashMap::new();
-
     for event in events {
-        for (key, trigger) in matching_triggers(&definitions, event) {
-            let verified = trigger_secret(trigger).is_none_or(|marker| {
-                *verified_secrets
-                    .entry(marker)
-                    .or_insert_with(|| verify_trigger_secret(&stores, event, delivery, marker))
-            });
-            if !verified {
-                warn!(
+        for (key, trigger) in matching_triggers(definitions, event) {
+            if trigger_authorized(trigger, &verified.markers) {
+                start_from_trigger(runtime, key, event).await;
+            } else {
+                debug!(
                     workflow_id = %key,
                     source = %event.source,
-                    "Webhook signature verification failed — workflow not started"
+                    "Webhook delivery not signed with this trigger's secret — workflow not started"
                 );
-                continue;
             }
-            start_from_trigger(runtime, key, event).await;
         }
     }
+}
+
+/// Whether a matched trigger may start its workflow: the delivery verified
+/// under the secret it declares. One declaring none starts nothing.
+fn trigger_authorized(trigger: &TriggerDefinition, verified: &HashSet<String>) -> bool {
+    trigger_secret(trigger).is_some_and(|marker| verified.contains(marker))
 }
 
 /// Every (runtime key, webhook trigger) pair `event` fires. A member-owned
@@ -476,29 +673,6 @@ fn trigger_secret(trigger: &TriggerDefinition) -> Option<&str> {
         TriggerDefinition::Webhook { secret, .. } => secret.as_deref(),
         TriggerDefinition::Schedule { .. } | TriggerDefinition::Http { .. } => None,
     }
-}
-
-/// Resolve a trigger's `[[vault:<key>]]` secret from the `workflows/` namespace
-/// and verify the event signature against it. Accepts the first vault whose
-/// resolved secret verifies; fails closed when none do — the trigger asked to
-/// be verified.
-fn verify_trigger_secret(
-    stores: &[Arc<dyn SecretStore>],
-    event: &WebhookEvent,
-    delivery: &Delivery,
-    marker: &str,
-) -> bool {
-    if stores.is_empty() {
-        warn!("Webhook trigger declares a secret but no vault is configured");
-        return false;
-    }
-    let verified = any_vault_secret_satisfies(stores, marker, |secret| {
-        verify_event_signature(&event.source, secret, delivery, &event.raw_headers)
-    });
-    if !verified {
-        warn!(target: "sentinel.audit", "Webhook secret resolution or verification failed");
-    }
-    verified
 }
 
 /// Check if a webhook event matches a trigger definition. Only webhook triggers
@@ -598,11 +772,68 @@ mod tests {
     }
 
     fn delivery(body: &[u8], url: Option<&str>, received_at: DateTime<Utc>) -> Delivery {
+        signed_delivery(body, url, received_at, HashMap::new())
+    }
+
+    fn signed_delivery(
+        body: &[u8],
+        url: Option<&str>,
+        received_at: DateTime<Utc>,
+        headers: HashMap<String, String>,
+    ) -> Delivery {
         Delivery {
             body: Bytes::copy_from_slice(body),
             url: url.map(String::from),
             received_at,
+            headers,
         }
+    }
+
+    fn github_delivery(secret: &str, body: &[u8]) -> Delivery {
+        signed_delivery(
+            body,
+            None,
+            at_ms(0),
+            HashMap::from([(
+                "x-hub-signature-256".to_string(),
+                github_signature(secret, body),
+            )]),
+        )
+    }
+
+    fn authenticate(
+        source: &str,
+        stores: &[Arc<dyn SecretStore>],
+        definitions: &[(String, WorkflowDefinition)],
+        delivery: &Delivery,
+    ) -> Option<Verification> {
+        let scheme = SignatureScheme::for_source(source).expect("a signing source");
+        authenticate_delivery(scheme, &held_secrets(source, stores, definitions), delivery)
+    }
+
+    fn verified(markers: &[&str], by_operator: bool) -> Option<Verification> {
+        Some(Verification {
+            markers: markers.iter().map(ToString::to_string).collect(),
+            by_operator,
+        })
+    }
+
+    fn webhook_definition(
+        id: &str,
+        source: &str,
+        event_type: &str,
+        secret_key: &str,
+    ) -> (String, WorkflowDefinition) {
+        let toml = format!(
+            "[workflow]\nid = \"{id}\"\nname = \"{id}\"\n\n\
+             [[trigger]]\ntype = \"webhook\"\nsource = \"{source}\"\n\
+             event_type = \"{event_type}\"\nsecret = \"[[vault:{secret_key}]]\"\n\n\
+             [[step]]\nid = \"only\"\nname = \"Only\"\ntask = \"noop\"\nexit = true\n"
+        );
+        (
+            id.to_string(),
+            WorkflowDefinition::from_toml(&toml).unwrap(),
+        )
     }
 
     fn make_event(source: &str, event_type: &str, payload: serde_json::Value) -> WebhookEvent {
@@ -673,47 +904,56 @@ mod tests {
     }
 
     #[test]
-    fn verify_event_signature_dispatches_by_source() {
-        let received_at = at_ms(1_700_000_000_000);
-        let received = delivery(b"payload", Some(HUBSPOT_URL), received_at);
-        let body = &received.body;
-        let github = HashMap::from([(
-            "x-hub-signature-256".to_string(),
-            github_signature("sec", body),
-        )]);
-        assert!(verify_event_signature("github", "sec", &received, &github));
-        assert!(!verify_event_signature(
-            "github", "wrong", &received, &github
-        ));
-        // Missing the signature header fails closed.
-        assert!(!verify_event_signature(
-            "github",
-            "sec",
-            &received,
-            &HashMap::new()
-        ));
-        // Unknown source can't be verified, so it fails closed.
-        assert!(!verify_event_signature("gitlab", "sec", &received, &github));
+    fn signature_schemes_cover_the_signing_sources_only() {
+        assert_eq!(
+            SignatureScheme::for_source("github"),
+            Some(SignatureScheme::GitHub)
+        );
+        assert_eq!(
+            SignatureScheme::for_source("linear"),
+            Some(SignatureScheme::Linear)
+        );
+        assert_eq!(
+            SignatureScheme::for_source("hubspot"),
+            Some(SignatureScheme::HubSpot)
+        );
+        assert_eq!(SignatureScheme::for_source("gitlab"), None);
+        assert_eq!(SignatureScheme::for_source("custom"), None);
+    }
 
-        let linear =
-            HashMap::from([("linear-signature".to_string(), linear_signature("ls", body))]);
-        assert!(verify_event_signature("linear", "ls", &received, &linear));
-        assert!(!verify_event_signature(
-            "linear",
-            "ls",
-            &received,
-            &HashMap::new()
-        ));
+    #[test]
+    fn signature_scheme_verifies_each_platform_format() {
+        let received_at = at_ms(1_700_000_000_000);
+        let body = b"payload";
+
+        let github = github_delivery("sec", body);
+        assert!(SignatureScheme::GitHub.verifies("sec", &github));
+        assert!(!SignatureScheme::GitHub.verifies("wrong", &github));
+        assert!(!SignatureScheme::GitHub.verifies("sec", &delivery(body, None, received_at)));
+
+        let linear = signed_delivery(
+            body,
+            None,
+            received_at,
+            HashMap::from([("linear-signature".to_string(), linear_signature("ls", body))]),
+        );
+        assert!(SignatureScheme::Linear.verifies("ls", &linear));
+        assert!(!SignatureScheme::Linear.verifies("ls", &delivery(body, None, received_at)));
 
         let sent = received_at.timestamp_millis().to_string();
-        let hubspot = hubspot_headers(&hubspot_signature("hs", HUBSPOT_URL, body, &sent), &sent);
-        assert!(verify_event_signature("hubspot", "hs", &received, &hubspot));
+        let hubspot_headers =
+            hubspot_headers(&hubspot_signature("hs", HUBSPOT_URL, body, &sent), &sent);
+        let hubspot = signed_delivery(
+            body,
+            Some(HUBSPOT_URL),
+            received_at,
+            hubspot_headers.clone(),
+        );
+        assert!(SignatureScheme::HubSpot.verifies("hs", &hubspot));
         // Without [hub].public_url the signed URL is unknown, so HubSpot fails closed.
-        assert!(!verify_event_signature(
-            "hubspot",
+        assert!(!SignatureScheme::HubSpot.verifies(
             "hs",
-            &delivery(b"payload", None, received_at),
-            &hubspot
+            &signed_delivery(body, None, received_at, hubspot_headers)
         ));
     }
 
@@ -854,30 +1094,43 @@ mod tests {
     }
 
     #[test]
-    fn verify_trigger_secret_verifies_hubspot_against_app_secret() {
-        let request = delivery(b"[]", Some(HUBSPOT_URL), at_ms(1_700_000_000_000));
+    fn authenticate_delivery_verifies_hubspot_against_app_secret() {
         let sent = "1700000000000";
-        let event = WebhookEvent {
-            raw_headers: hubspot_headers(
-                &hubspot_signature("app-secret", HUBSPOT_URL, &request.body, sent),
+        let request = signed_delivery(
+            b"[]",
+            Some(HUBSPOT_URL),
+            at_ms(1_700_000_000_000),
+            hubspot_headers(
+                &hubspot_signature("app-secret", HUBSPOT_URL, b"[]", sent),
                 sent,
             ),
-            ..make_event("hubspot", "contact.creation", serde_json::json!({}))
-        };
+        );
+        let definitions = [webhook_definition(
+            "triage",
+            "hubspot",
+            "ticket.creation",
+            "hubspot/app",
+        )];
         let store = StubStore::with(&[("workflows/hubspot/app", "app-secret")]);
-        assert!(verify_trigger_secret(
-            std::slice::from_ref(&store),
-            &event,
-            &request,
-            "[[vault:hubspot/app]]",
-        ));
+        assert_eq!(
+            authenticate(
+                "hubspot",
+                std::slice::from_ref(&store),
+                &definitions,
+                &request
+            ),
+            verified(&["[[vault:hubspot/app]]"], true)
+        );
         let wrong = StubStore::with(&[("workflows/hubspot/app", "other")]);
-        assert!(!verify_trigger_secret(
-            std::slice::from_ref(&wrong),
-            &event,
-            &request,
-            "[[vault:hubspot/app]]",
-        ));
+        assert_eq!(
+            authenticate(
+                "hubspot",
+                std::slice::from_ref(&wrong),
+                &definitions,
+                &request
+            ),
+            None
+        );
     }
 
     #[test]
@@ -886,7 +1139,13 @@ mod tests {
             {"subscriptionType": "contact.creation", "objectId": 1},
             {"subscriptionType": "contact.propertyChange", "objectId": 2},
         ]);
-        let events = webhook_events("hubspot", None, &HeaderMap::new(), batch.clone(), at_ms(0));
+        let events = webhook_events(
+            "hubspot",
+            None,
+            &HeaderMap::new(),
+            &delivery(b"", None, at_ms(0)),
+            batch.clone(),
+        );
         let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
         assert_eq!(types, ["contact.creation", "contact.propertyChange"]);
         assert_eq!(events[1].payload["objectId"], 2);
@@ -895,8 +1154,8 @@ mod tests {
             "hubspot",
             Some("contact.creation"),
             &HeaderMap::new(),
+            &delivery(b"", None, at_ms(0)),
             batch,
-            at_ms(0),
         );
         assert_eq!(explicit.len(), 2);
         assert!(explicit.iter().all(|e| e.event_type == "contact.creation"));
@@ -905,8 +1164,8 @@ mod tests {
             "hubspot",
             None,
             &HeaderMap::new(),
+            &delivery(b"", None, at_ms(0)),
             serde_json::json!([]),
-            at_ms(0)
         )
         .is_empty());
 
@@ -914,8 +1173,8 @@ mod tests {
             "hubspot",
             None,
             &HeaderMap::new(),
+            &delivery(b"", None, at_ms(0)),
             serde_json::json!({"subscriptionType": "deal.creation"}),
-            at_ms(0),
         );
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].event_type, "deal.creation");
@@ -924,8 +1183,8 @@ mod tests {
             "github",
             None,
             &HeaderMap::new(),
+            &delivery(b"", None, at_ms(0)),
             serde_json::json!([{"action": "opened"}]),
-            at_ms(0),
         );
         assert_eq!(github.len(), 1);
         assert!(github[0].payload.is_array());
@@ -1017,73 +1276,327 @@ mod tests {
     }
 
     #[test]
-    fn verify_trigger_secret_resolves_from_workflows_namespace() {
-        let request = delivery(b"the-raw-body", None, at_ms(0));
-        let store: Arc<dyn SecretStore> =
-            StubStore::with(&[("workflows/github/webhook1", "topsecret")]);
-        let event = WebhookEvent {
-            raw_headers: HashMap::from([(
-                "x-hub-signature-256".to_string(),
-                github_signature("topsecret", &request.body),
-            )]),
-            ..make_event("github", "pull_request", serde_json::json!({}))
+    fn source_secret_markers_gather_the_sources_triggers_and_its_own_key() {
+        let owned_by_alice = |id: &str, secret_key: &str| {
+            let (_, definition) = webhook_definition(id, "github", "push", secret_key);
+            (format!("alice/{id}"), definition)
         };
-
-        assert!(verify_trigger_secret(
-            std::slice::from_ref(&store),
-            &event,
-            &request,
-            "[[vault:github/webhook1]]",
-        ));
-        let wrong: Arc<dyn SecretStore> =
-            StubStore::with(&[("workflows/github/webhook1", "different")]);
-        assert!(!verify_trigger_secret(
-            std::slice::from_ref(&wrong),
-            &event,
-            &request,
-            "[[vault:github/webhook1]]",
-        ));
-        // Unknown key → resolution fails closed.
-        assert!(!verify_trigger_secret(
-            std::slice::from_ref(&store),
-            &event,
-            &request,
-            "[[vault:github/absent]]",
-        ));
-        // No vault configured → fails closed.
-        assert!(!verify_trigger_secret(
-            &[],
-            &event,
-            &request,
-            "[[vault:github/webhook1]]"
-        ));
-        // Found in the second vault when the first lacks the key.
-        let empty: Arc<dyn SecretStore> = StubStore::with(&[]);
-        assert!(verify_trigger_secret(
-            &[empty, store],
-            &event,
-            &request,
-            "[[vault:github/webhook1]]",
-        ));
+        let definitions = [
+            webhook_definition("a", "github", "push", "github/a"),
+            webhook_definition("b", "github", "pull_request", "github/b"),
+            webhook_definition("again", "github", "issues", "github/a"),
+            webhook_definition("other", "linear", "Issue.create", "linear/hook"),
+            owned_by_alice("mine", "github/mine"),
+            owned_by_alice("shared", "github/a"),
+        ];
+        assert_eq!(
+            source_secret_markers("github", &definitions),
+            BTreeMap::from([
+                ("[[vault:github/a]]".to_string(), true),
+                ("[[vault:github/b]]".to_string(), true),
+                ("[[vault:github/mine]]".to_string(), false),
+                ("[[vault:github/webhook]]".to_string(), true),
+            ])
+        );
+        assert_eq!(
+            source_secret_markers("hubspot", &[]),
+            BTreeMap::from([("[[vault:hubspot/webhook]]".to_string(), true)])
+        );
     }
 
     #[test]
-    fn verify_trigger_secret_rejects_namespace_escape() {
-        let request = delivery(b"body", None, at_ms(0));
-        let store: Arc<dyn SecretStore> = StubStore::with(&[("skills/github/token", "ghp_x")]);
-        let event = WebhookEvent {
-            raw_headers: HashMap::from([(
-                "x-hub-signature-256".to_string(),
-                github_signature("ghp_x", &request.body),
-            )]),
-            ..make_event("github", "pull_request", serde_json::json!({}))
-        };
-        assert!(!verify_trigger_secret(
-            std::slice::from_ref(&store),
-            &event,
-            &request,
-            "[[vault:../skills/github/token]]",
+    fn authenticate_delivery_admits_a_source_the_operator_holds_no_secret_for() {
+        let store = StubStore::with(&[("workflows/github/a", "topsecret")]);
+        let unsigned = delivery(b"{}", None, at_ms(0));
+        assert_eq!(
+            authenticate("github", std::slice::from_ref(&store), &[], &unsigned),
+            verified(&[], false)
+        );
+        let unresolvable = [webhook_definition("a", "github", "push", "github/absent")];
+        assert_eq!(
+            authenticate(
+                "github",
+                std::slice::from_ref(&store),
+                &unresolvable,
+                &unsigned
+            ),
+            verified(&[], false)
+        );
+        let blank = StubStore::with(&[("workflows/github/webhook", "")]);
+        assert_eq!(
+            authenticate(
+                "github",
+                std::slice::from_ref(&blank),
+                &[],
+                &github_delivery("", b"{}")
+            ),
+            verified(&[], false)
+        );
+    }
+
+    #[test]
+    fn a_members_secret_neither_refuses_others_nor_reindexes() {
+        let (_, mine) = webhook_definition("mine", "github", "push", "github/mine");
+        let definitions = [("alice/mine".to_string(), mine)];
+        let store = StubStore::with(&[("workflows/github/mine", "member-chosen")]);
+        let stores = std::slice::from_ref(&store);
+        assert_eq!(
+            authenticate(
+                "github",
+                stores,
+                &definitions,
+                &delivery(b"{}", None, at_ms(0))
+            ),
+            verified(&[], false)
+        );
+        assert_eq!(
+            authenticate(
+                "github",
+                stores,
+                &definitions,
+                &github_delivery("member-chosen", b"{}")
+            ),
+            verified(&["[[vault:github/mine]]"], false)
+        );
+    }
+
+    #[test]
+    fn authenticate_delivery_refuses_a_bad_or_missing_signature_once_a_secret_is_held() {
+        let definitions = [webhook_definition("a", "github", "push", "github/a")];
+        let store = StubStore::with(&[("workflows/github/a", "topsecret")]);
+        let stores = std::slice::from_ref(&store);
+        assert_eq!(
+            authenticate(
+                "github",
+                stores,
+                &definitions,
+                &delivery(b"{}", None, at_ms(0))
+            ),
+            None
+        );
+        assert_eq!(
+            authenticate(
+                "github",
+                stores,
+                &definitions,
+                &github_delivery("guess", b"{}")
+            ),
+            None
+        );
+        assert_eq!(
+            authenticate(
+                "github",
+                &[],
+                &definitions,
+                &github_delivery("topsecret", b"{}")
+            ),
+            verified(&[], false)
+        );
+    }
+
+    #[test]
+    fn authenticate_delivery_verifies_only_the_secret_that_signed_it() {
+        let definitions = [
+            webhook_definition("a", "github", "push", "github/a"),
+            webhook_definition("b", "github", "push", "github/b"),
+        ];
+        let store = StubStore::with(&[
+            ("workflows/github/a", "secret-a"),
+            ("workflows/github/b", "secret-b"),
+            ("workflows/github/webhook", "secret-hub"),
+        ]);
+        let stores = std::slice::from_ref(&store);
+        assert_eq!(
+            authenticate(
+                "github",
+                stores,
+                &definitions,
+                &github_delivery("secret-a", b"{}")
+            ),
+            verified(&["[[vault:github/a]]"], true)
+        );
+        assert_eq!(
+            authenticate("github", stores, &[], &github_delivery("secret-hub", b"{}")),
+            verified(&["[[vault:github/webhook]]"], true)
+        );
+    }
+
+    #[test]
+    fn authenticate_delivery_accepts_a_secret_from_any_vault() {
+        let definitions = [webhook_definition("a", "github", "push", "github/a")];
+        let empty = StubStore::with(&[]);
+        let holder = StubStore::with(&[("workflows/github/a", "topsecret")]);
+        assert_eq!(
+            authenticate(
+                "github",
+                &[empty, holder],
+                &definitions,
+                &github_delivery("topsecret", b"{}")
+            ),
+            verified(&["[[vault:github/a]]"], true)
+        );
+    }
+
+    #[test]
+    fn authenticate_delivery_rejects_namespace_escape() {
+        let definitions = [webhook_definition(
+            "a",
+            "github",
+            "push",
+            "../skills/github/token",
+        )];
+        let store = StubStore::with(&[
+            ("skills/github/token", "ghp_x"),
+            ("workflows/github/webhook", "hub-secret"),
+        ]);
+        assert_eq!(
+            authenticate(
+                "github",
+                std::slice::from_ref(&store),
+                &definitions,
+                &github_delivery("ghp_x", b"body")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_github_push_is_told_apart_from_other_events() {
+        assert!(is_github_push(&make_event(
+            "github",
+            "push",
+            serde_json::json!({})
+        )));
+        assert!(!is_github_push(&make_event(
+            "github",
+            "pull_request",
+            serde_json::json!({})
+        )));
+        assert!(!is_github_push(&make_event(
+            "gitlab",
+            "push",
+            serde_json::json!({})
+        )));
+    }
+
+    #[test]
+    fn a_trigger_starts_only_under_its_own_verified_secret() {
+        let trigger = make_trigger("github", "push", vec![]);
+        assert!(trigger_authorized(
+            &trigger,
+            &HashSet::from(["[[vault:github/webhook1]]".to_string()])
         ));
+        assert!(!trigger_authorized(
+            &trigger,
+            &HashSet::from(["[[vault:github/other]]".to_string()])
+        ));
+        assert!(!trigger_authorized(&trigger, &HashSet::new()));
+        let unsecured = TriggerDefinition::Webhook {
+            source: "github".to_string(),
+            event_type: "push".to_string(),
+            match_rules: HashMap::new(),
+            secret: None,
+        };
+        assert!(!trigger_authorized(&unsecured, &HashSet::new()));
+    }
+
+    async fn post_github_push(state: Arc<WebhookState>, signature: Option<String>) -> StatusCode {
+        use axum::extract::ConnectInfo;
+        use tower::ServiceExt;
+        let peer: std::net::SocketAddr = "203.0.113.9:40000".parse().unwrap();
+        let mut request =
+            axum::http::Request::post("/webhooks/github").header("x-github-event", "push");
+        if let Some(signature) = signature {
+            request = request.header("x-hub-signature-256", signature);
+        }
+        let mut request = request.body(axum::body::Body::from("{}")).unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        router(state).oneshot(request).await.unwrap().status()
+    }
+
+    async fn github_hub(secret: &str) -> Arc<WebhookState> {
+        let service = crate::environments::test_service().await;
+        service
+            .vault
+            .as_ref()
+            .expect("the default config enables a vault")
+            .set("workflows/github/webhook", secret)
+            .unwrap();
+        Arc::new(WebhookState::new(service, None))
+    }
+
+    #[tokio::test]
+    async fn a_forged_push_is_refused_with_its_client_logged_and_no_secret() {
+        let state = github_hub("hub-webhook-secret").await;
+        let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+
+        assert_eq!(
+            post_github_push(Arc::clone(&state), Some(github_signature("guess", b"{}"))).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post_github_push(Arc::clone(&state), None).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let refused = lines.at("WARN", "Webhook signature verification failed");
+        assert_eq!(refused.len(), 2, "{}", lines.text());
+        assert!(refused
+            .iter()
+            .all(|line| line.contains("github") && line.contains("203.0.113.9:40000")));
+        assert!(!lines.text().contains("hub-webhook-secret"));
+        assert_eq!(
+            state.in_flight.available_permits(),
+            MAX_IN_FLIGHT_DELIVERIES
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unverifiable_push_is_acknowledged_with_a_hint_and_takes_no_permit() {
+        let state = Arc::new(WebhookState::new(
+            crate::environments::test_service().await,
+            None,
+        ));
+        let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+
+        assert_eq!(
+            post_github_push(Arc::clone(&state), None).await,
+            StatusCode::OK
+        );
+
+        let hint = lines.at("WARN", "GitHub push not re-indexed");
+        assert_eq!(hint.len(), 1, "{}", lines.text());
+        assert!(lines.at("WARN", "vault marker rejected").is_empty());
+        assert_eq!(
+            state.in_flight.available_permits(),
+            MAX_IN_FLIGHT_DELIVERIES
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signed_push_is_admitted() {
+        let state = github_hub("hub-webhook-secret").await;
+        assert_eq!(
+            post_github_push(state, Some(github_signature("hub-webhook-secret", b"{}"))).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delivery_past_capacity_answers_503_and_spawns_nothing() {
+        let state = github_hub("hub-webhook-secret").await;
+        let _held = Arc::clone(&state.in_flight)
+            .try_acquire_many_owned(MAX_IN_FLIGHT_DELIVERIES as u32)
+            .unwrap();
+        assert_eq!(
+            post_github_push(
+                Arc::clone(&state),
+                Some(github_signature("hub-webhook-secret", b"{}"))
+            )
+            .await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(state.in_flight.available_permits(), 0);
     }
 
     #[test]
