@@ -19,26 +19,6 @@ pub(crate) fn curation_tool_patterns() -> Vec<String> {
         .collect()
 }
 
-/// Whether a built-in adapter contributes read-only tools a worker may use —
-/// i.e. at least one of its static tool names is in
-/// [`read_only_adapter_tools`](workforce_skills::adapters::read_only_adapter_tools)
-/// and therefore survives [`worker_tool_patterns`]. Decides which configured
-/// adapters [`AgentService::ensure_worker_adapters_loaded_as`] pre-loads before a
-/// worker's registry is snapshotted. Deliberately keyed on the read-only
-/// *service* adapter set (linear/jira/datadog/metabase/postmark/sendgrid), not the full
-/// worker allowlist: heavyweight or non-service tools the worker patterns also
-/// permit (e.g. `browser.*`) stay deferred rather than being eagerly spun up
-/// for every research worker.
-pub(crate) fn adapter_contributes_worker_reads(skill: &str) -> bool {
-    let worker_reads: std::collections::HashSet<&str> =
-        workforce_skills::adapters::read_only_adapter_tools()
-            .into_iter()
-            .collect();
-    crate::skill_loader::static_skill_tool_names(skill)
-        .iter()
-        .any(|t| worker_reads.contains(t))
-}
-
 /// Model tier a worker sub-agent defaults to.
 pub(crate) const WORKER_MODEL_TIER: &str = "cheap";
 

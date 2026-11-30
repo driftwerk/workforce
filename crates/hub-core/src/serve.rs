@@ -1576,6 +1576,8 @@ pub struct AgentService {
     pub skills_dir: PathBuf,
     /// Tracks which skills are loaded at runtime.
     pub skill_state: Arc<crate::hub_core::skill_state::SkillStateTracker>,
+    /// The skill loads made as one person or another, remembered for a while.
+    pub skill_loads: Arc<crate::hub_core::skill_loads::SkillLoads>,
     /// Runtime model override — takes precedence over config when set.
     pub active_model: Arc<parking_lot::RwLock<Option<String>>>,
     /// Runtime owner override — takes precedence over config when set.

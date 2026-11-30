@@ -444,15 +444,15 @@ impl LocalRemote {
                 (),
             )
         };
-        if !crate::skill_loader::skill_tools_registered(skill, &service.tools) && due() {
+        let callable = sync::callable(self.system);
+        if callable.iter().any(|tool| !service.tools.has(tool)) && due() {
             workforce_agent::runner::CURRENT_USER_ID.sync_scope(self.person.clone(), || {
-                crate::skill_loader::ensure_adapters_loaded(service, |s| s == skill)
+                crate::skill_loader::ensure_adapters_loaded(service, |tool| {
+                    callable.contains(&tool)
+                })
             });
         }
-        let patterns: Vec<String> = sync::callable(self.system)
-            .iter()
-            .map(|t| t.to_string())
-            .collect();
+        let patterns: Vec<String> = callable.iter().map(|t| t.to_string()).collect();
         crate::mcp::build_mcp_registry(&service.tools, &patterns)
     }
 }

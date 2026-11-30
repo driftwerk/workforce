@@ -155,10 +155,8 @@ pub(crate) async fn turn_tools_in(
         .or_else(|| workforce_agent::runner::tool_whitelist().map(|w| w.tools.to_vec()))
         .or_else(|| session.tool_whitelist());
     if let Some(whitelist) = &whitelist {
-        crate::skill_loader::ensure_adapters_loaded(service, |skill| {
-            crate::skill_loader::static_skill_tool_names(skill)
-                .iter()
-                .any(|tool| whitelist.iter().any(|entry| names_tool(entry, tool)))
+        crate::skill_loader::ensure_adapters_loaded(service, |tool| {
+            whitelist.iter().any(|entry| names_tool(entry, tool))
         });
     }
     let base = session_registry(service, session, private).await;
@@ -736,6 +734,128 @@ pub(crate) mod tests {
                 "{channel}"
             );
         }
+    }
+
+    /// Bob's own email account, on an agent whose email was loaded outside
+    /// anyone's scope: its setup wizard alone.
+    async fn bobs_mail_set_up_only(dir: &std::path::Path) -> Arc<AgentService> {
+        let service = plain_service(dir).await;
+        let vault = service.vault.clone().expect("agent vault");
+        [
+            ("username", "bob@example.com"),
+            ("password", "pw"),
+            ("imap_host", "imap.example.com"),
+            ("smtp_host", "smtp.example.com"),
+        ]
+        .into_iter()
+        .for_each(|(key, value)| {
+            vault
+                .set(
+                    &format!("users/bob/skills/email/accounts/work/{key}"),
+                    value,
+                )
+                .unwrap();
+        });
+        crate::skill_loader::load_and_track(
+            "email",
+            vault,
+            service.global_vault.clone(),
+            &service.config,
+            &service.tools,
+            &service.skill_state,
+            "vault",
+        )
+        .unwrap();
+        assert!(service.tools.has("email.setup") && !service.tools.has("email.read"));
+        service
+    }
+
+    /// A job's turn whose tools name Bob's mail reads, run as Bob on an agent
+    /// with email's setup wizard alone, is offered them: a skill with some
+    /// tool registered is not taken for one with what the turn wants.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_whitelisted_turn_loads_the_tools_it_names_that_a_partial_skill_lacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = bobs_mail_set_up_only(tmp.path()).await;
+        let session = automated_session(&service);
+        let whitelist = ["email.read".to_string(), "email.search".to_string()];
+
+        let turn = workforce_agent::runner::CURRENT_USER_ID
+            .scope(
+                "bob".to_string(),
+                turn_tools(&service, &session, Some(&whitelist)),
+            )
+            .await;
+
+        let names = names_of(&turn);
+        for tool in &whitelist {
+            assert!(names.contains(tool), "{tool}: {names:?}");
+        }
+    }
+
+    /// A tool a skill never registers in this configuration (`google.setup`
+    /// on Desk) costs one load as the person, not one each turn; a tool that
+    /// load did register, gone since (another person's reload), is loaded
+    /// again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tool_a_load_never_registers_is_not_loaded_for_on_every_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, _server) =
+            crate::serve::testing::service_on_mock_llm_with(tmp.path(), |config| {
+                config.desk.enabled = true
+            })
+            .await;
+        let vault = service.vault.clone().expect("agent vault");
+        [
+            ("skills/google/oauth_client/client_id", "cid"),
+            ("skills/google/oauth_client/client_secret", "secret"),
+            (
+                "users/bob/skills/google/workspaces/work/refresh_token",
+                "rt",
+            ),
+        ]
+        .into_iter()
+        .for_each(|(path, value)| vault.set(path, value).unwrap());
+        let session = automated_session(&service);
+        let whitelist = ["google".to_string()];
+        let turn = || {
+            workforce_agent::runner::CURRENT_USER_ID.scope(
+                "bob".to_string(),
+                turn_tools(&service, &session, Some(&whitelist)),
+            )
+        };
+        let google = |names: Vec<String>| {
+            sorted(
+                names
+                    .into_iter()
+                    .filter(|name| name.starts_with("google."))
+                    .collect(),
+            )
+        };
+
+        let offered = google(names_of(&turn().await));
+        assert!(!offered.is_empty());
+        assert!(!service.tools.has("google.setup"), "not on Desk");
+        assert!(matches!(
+            service
+                .skill_loads
+                .remembered("google", "bob", &["google.setup".to_string()]),
+            Some(Ok(_))
+        ));
+
+        service.skill_state.mark_unloaded("google");
+        assert_eq!(google(names_of(&turn().await)), offered);
+        assert!(
+            !service.skill_state.is_loaded("google"),
+            "not loaded again for the setup tool"
+        );
+
+        service.tools.unregister(&offered[0]);
+        assert_eq!(google(names_of(&turn().await)), offered);
+        assert!(
+            service.skill_state.is_loaded("google"),
+            "loaded again for the tool it registered"
+        );
     }
 
     #[tokio::test]

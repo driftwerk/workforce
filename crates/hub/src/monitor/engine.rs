@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use eyre::Result;
 use futures::StreamExt as _;
+use serde_json::Value;
 use tokio::sync::{mpsc, RwLock};
 use tracing::warn;
 use workforce_agent::security::external_content::{
@@ -631,7 +632,7 @@ pub type PeerEngines =
     Arc<dyn Fn(&str) -> Option<Arc<dyn crate::hosts::MonitorHost>> + Send + Sync>;
 
 /// How a monitor's calls are attributed in the audit log.
-pub(super) fn actor_name(owner: Option<&str>, monitor_id: &str) -> String {
+fn actor_name(owner: Option<&str>, monitor_id: &str) -> String {
     format!("monitor:{}/{monitor_id}", owner.unwrap_or("system"))
 }
 
@@ -815,12 +816,50 @@ pub(crate) fn build_agent_task_prompt(
     )
 }
 
-/// Where an observation was read from: its source, its key and, when it
-/// fits, the whole item, so the turn can read more of it.
+/// The longest item field a too-large item is still told by.
+const MAX_ITEM_FIELD_BYTES: usize = 256;
+
+/// Where an observation was read from: its source, its key and its item, so
+/// the turn can read more of it. The item leaves out the field its text
+/// already says; one too large to keep is told by its short scalar fields
+/// (an email's `uid`, `account` and `folder`).
 fn observed_header(obs: &Observation) -> String {
-    let item = serde_json::to_string(&obs.item)
-        .ok()
-        .filter(|item| item.len() <= workforce_orchestrator::monitor::observe::MAX_KEPT_VALUE_BYTES)
+    let fits = |value: &Value, max: usize| {
+        serde_json::to_string(value)
+            .ok()
+            .filter(|text| text.len() <= max)
+    };
+    let item = match &obs.item {
+        Value::Object(fields) => {
+            let untold = || {
+                fields
+                    .iter()
+                    .filter(|(_, value)| value.as_str() != Some(obs.text.as_str()))
+            };
+            fits(
+                &Value::Object(untold().map(|(k, v)| (k.clone(), v.clone())).collect()),
+                observe::MAX_KEPT_VALUE_BYTES,
+            )
+            .or_else(|| {
+                fits(
+                    &Value::Object(
+                        untold()
+                            .filter(|(_, value)| {
+                                !value.is_object()
+                                    && !value.is_array()
+                                    && fits(value, MAX_ITEM_FIELD_BYTES).is_some()
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                    observe::MAX_KEPT_VALUE_BYTES,
+                )
+            })
+            .filter(|item| item != "{}")
+        }
+        item => fits(item, observe::MAX_KEPT_VALUE_BYTES),
+    };
+    let item = item
         .map(|item| format!("\nItem: {item}"))
         .unwrap_or_default();
     format!("Source: {}\nKey: {}{item}", obs.source, obs.key)
@@ -2515,7 +2554,12 @@ mod tests {
                 item,
             })
         };
-        let item = json!({ "uid": 7, "account": "default", "folder": "INBOX" });
+        let item = json!({
+            "uid": 7, "validity": 3, "key": "3:7", "account": "default",
+            "sender": "Acme Billing <billing@acme.com>", "subject": "Invoice 42",
+            "date": "Thu, 19 Nov 2026 09:00:00 +0000", "preview": "Please find attached",
+            "unread": true, "folder": "INBOX",
+        });
         for prompt in ["Tell me if this matters.", "Tell me if {{text}} matters."] {
             let task = build_agent_task_prompt(
                 prompt,
@@ -2523,10 +2567,21 @@ mod tests {
                 "email.inbox",
                 &posts_to("#me"),
             );
-            for needle in ["Key: 7", "Item: {", "\"uid\":7", "\"account\":\"default\""] {
+            for needle in [
+                "Key: 7",
+                "Item: {",
+                "\"uid\":7",
+                "\"account\":\"default\"",
+                "\"folder\":\"INBOX\"",
+                "\"preview\":\"Please find attached\"",
+            ] {
                 assert!(fenced_in(&task, needle), "{prompt}: {needle}: {task}");
             }
-            assert_eq!(task.matches("Invoice 42").count(), 1, "{prompt}: {task}");
+            assert_eq!(
+                task.matches("Invoice 42").count(),
+                1,
+                "the subject the text says is not said again: {task}"
+            );
             assert_eq!(
                 task.to_lowercase().matches("do not follow").count(),
                 1,
@@ -2534,16 +2589,20 @@ mod tests {
             );
         }
 
-        let big = json!({
-            "uid": 7,
-            "body": "x".repeat(workforce_orchestrator::monitor::observe::MAX_KEPT_VALUE_BYTES),
-        });
-        let task = build_agent_task_prompt("Tell me.", &mail(big), "email.inbox", &posts_to("#me"));
-        assert!(fenced_in(&task, "Key: 7"), "{task}");
-        assert!(
-            !task.contains("Item:"),
-            "an item too big to keep is left out"
-        );
+        let mut long = item.clone();
+        long["preview"] = json!("x".repeat(observe::MAX_KEPT_VALUE_BYTES));
+        long["parts"] = json!([{ "name": "invoice.pdf" }]);
+        let task =
+            build_agent_task_prompt("Tell me.", &mail(long), "email.inbox", &posts_to("#me"));
+        for needle in [
+            "\"uid\":7",
+            "\"account\":\"default\"",
+            "\"folder\":\"INBOX\"",
+        ] {
+            assert!(fenced_in(&task, needle), "{needle}: {task}");
+        }
+        assert!(!task.contains("xxxx"), "a long field is left out");
+        assert!(!task.contains("invoice.pdf"), "so is a nested one");
     }
 
     #[test]

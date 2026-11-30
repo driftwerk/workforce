@@ -30,6 +30,7 @@ use workforce_agent::tools::Tool;
 use workforce_common::settings::WorkforceConfig;
 use workforce_skills::adapters::auth::{address_for, shared_get};
 
+use crate::hub_core::skill_loads::Settled;
 use crate::serve::AgentService;
 use crate::vault::Vault;
 
@@ -4765,41 +4766,72 @@ fn load_browser_tools(tools: &mut Vec<Arc<dyn Tool>>) {
     }
 }
 
-/// Pre-load the configured built-in adapters `wanted` names into the
-/// shared tool registry, so a snapshot taken from it next (a worker's
-/// filtered registry, an exclusive turn's) includes their tools. Mirrors
-/// the loader path in `system.enable_skill` and is idempotent against the
-/// registry.
+/// Load, as the person in scope, each configured built-in adapter that has a
+/// tool `wanted` names missing from the agent's tools, so a snapshot taken
+/// next (a worker's filtered registry, an exclusive turn's) includes it. A
+/// load only adds to what is there. What a load as that person came to is
+/// remembered with every other load onto the agent ([`SkillLoads`]), so one
+/// that leaves a wanted tool missing (a tool this configuration never
+/// registers, or a person without an account) is not tried again for it on
+/// every turn, while a tool it registered going missing since loads again.
+///
+/// [`SkillLoads`]: crate::hub_core::skill_loads::SkillLoads
 pub(crate) fn ensure_adapters_loaded(service: &AgentService, wanted: impl Fn(&str) -> bool) {
-    let Some(vault) = service.vault.as_ref() else {
+    let missing = |skill: &str| -> Vec<String> {
+        static_skill_tool_names(skill)
+            .into_iter()
+            .filter(|tool| wanted(tool) && !service.tools.has(tool))
+            .map(str::to_string)
+            .collect()
+    };
+    let lacking: Vec<&'static str> = builtin_skill_catalog()
+        .into_iter()
+        .map(|meta| meta.name)
+        .filter(|skill| !missing(skill).is_empty())
+        .collect();
+    let Some(vault) = service.vault.as_ref().filter(|_| !lacking.is_empty()) else {
         return;
     };
-    crate::skill_loader::agent_configured_builtin_skills(
-        Some(vault),
-        service.global_vault.as_ref(),
-    )
-    .into_iter()
-    .filter(|skill| {
-        wanted(skill) && !crate::skill_loader::skill_tools_registered(skill, &service.tools)
-    })
-    .for_each(|skill| {
-        match crate::skill_loader::load_and_track(
-            &skill,
-            Arc::clone(vault),
-            service.global_vault.clone(),
-            &service.config,
-            &service.tools,
-            &service.skill_state,
-            "vault",
-        ) {
-            Ok(result) => info!(
-                skill = %skill,
-                count = result.tool_names.len(),
-                "Pre-loaded configured adapter"
-            ),
-            Err(e) => warn!(skill = %skill, error = %e, "Failed to pre-load adapter"),
-        }
-    });
+    let user = workforce_agent::runner::CURRENT_USER_ID
+        .try_with(String::clone)
+        .unwrap_or_default();
+    let configured = agent_configured_builtin_skills(Some(vault), service.global_vault.as_ref());
+    lacking
+        .into_iter()
+        .filter(|skill| configured.iter().any(|name| name == skill))
+        .for_each(|skill| {
+            let settled = service.skill_loads.settle(
+                skill,
+                &user,
+                || missing(skill),
+                || {
+                    load_skill_from_vault(
+                        skill,
+                        Arc::clone(vault),
+                        service.global_vault.clone(),
+                        &service.config,
+                        &service.tools,
+                    )
+                    .map(|loaded| {
+                        service.skill_state.merge_loaded(
+                            skill,
+                            &loaded.tool_names,
+                            "vault",
+                            loaded.context_hint.clone(),
+                        );
+                        loaded.context_hint
+                    })
+                    .map_err(|e| format!("{e:#}"))
+                },
+            );
+            match settled {
+                Settled::Tried(Ok(_)) => info!(skill, "Pre-loaded configured adapter"),
+                Settled::Tried(Err(why)) => {
+                    warn!(skill, error = %why, "Failed to pre-load adapter")
+                }
+                Settled::Present | Settled::Remembered(_) => {}
+            }
+        });
 }
 
 #[cfg(test)]

@@ -2,13 +2,12 @@
 
 use std::sync::Arc;
 
-use workforce_agent::runner::{names_tool, with_content_guard, with_tool_whitelist, ToolWhitelist};
+use workforce_agent::runner::{with_content_guard, with_tool_whitelist, ToolWhitelist};
 use workforce_agent::security::monitor::{
     AnomalySignal, ContentGuard, ContentScope, Knowledge, Place,
 };
 use workforce_orchestrator::monitor::MonitorMeta;
 
-use super::ToolInvoke;
 use crate::serve::AgentService;
 
 /// The tool a turn posts its own result with.
@@ -90,53 +89,14 @@ pub(crate) fn turn_tools(delivery: &Delivery<'_>, named: &[String]) -> Vec<Strin
         .collect()
 }
 
-/// Per skill, the tools in `offered` a turn must find loaded: those of the
-/// skill that reads its `source`, and of each skill `named` names.
-fn needs(source: Option<&str>, named: &[String], offered: &[String]) -> Vec<Vec<&'static str>> {
-    let names =
-        |entries: &[String], tool: &str| entries.iter().any(|entry| names_tool(entry, tool));
-    let skills = source
-        .and_then(crate::skill_loader::skill_of_tool)
-        .into_iter()
-        .chain(
-            crate::skill_loader::builtin_skill_catalog()
-                .into_iter()
-                .map(|meta| meta.name)
-                .filter(|skill| {
-                    crate::skill_loader::static_skill_tool_names(skill)
-                        .iter()
-                        .any(|tool| names(named, tool))
-                }),
-        )
-        .fold(Vec::new(), |mut skills, skill| {
-            if !skills.contains(&skill) {
-                skills.push(skill);
-            }
-            skills
-        });
-    skills
-        .into_iter()
-        .map(|skill| {
-            crate::skill_loader::static_skill_tool_names(skill)
-                .into_iter()
-                .filter(|tool| names(offered, tool))
-                .collect::<Vec<_>>()
-        })
-        .filter(|tools| !tools.is_empty())
-        .collect()
-}
-
 /// One monitor's `agent_task` turn, scoped to what its job needs. The event
 /// that starts it is outside content, so it runs on a frozen set of read
 /// tools, its own delivery and what the monitor names, under a guard armed
 /// from the start that refuses rather than asks; its owner is told what was
-/// refused. What its source's skill and the skills it names offer it is
-/// loaded as its owner before it starts, as its polls load their tool.
+/// refused.
 pub(crate) struct MonitorTurn {
-    monitor: String,
     guard: Arc<ContentGuard>,
     tools: Vec<String>,
-    needs: Vec<Vec<&'static str>>,
 }
 
 impl MonitorTurn {
@@ -149,9 +109,7 @@ impl MonitorTurn {
             } => vec![Place::on(surface, dest), Place::on(surface, deliver_to)],
             Delivery::Told => Vec::new(),
         };
-        let tools = turn_tools(delivery, named);
         Self {
-            monitor: monitor.id.clone(),
             guard: Arc::new(ContentGuard::new(ContentScope {
                 expected,
                 named: named.to_vec(),
@@ -159,31 +117,7 @@ impl MonitorTurn {
                 refuses: true,
                 ..ContentScope::default()
             })),
-            needs: needs(
-                monitor.source().map(|source| source.tool.as_str()),
-                named,
-                &tools,
-            ),
-            tools,
-        }
-    }
-
-    /// Load, as `owner`, each needed skill one of whose tools `service`'s
-    /// agent is missing.
-    async fn load_needs(&self, service: &Arc<AgentService>, owner: Option<&str>) {
-        if self.needs.is_empty() {
-            return;
-        }
-        let invoker = super::GovernedInvoker::for_service(Arc::clone(service));
-        let actor = super::engine::actor_name(owner, &self.monitor);
-        let missing = self
-            .needs
-            .iter()
-            .filter_map(|tools| tools.iter().find(|tool| !invoker.has(tool)));
-        for tool in missing {
-            if let Err(why) = invoker.resolve(tool, owner, &actor).await {
-                tracing::warn!(monitor = %self.monitor, tool, error = %why, "A monitor's turn runs without a tool its job reads");
-            }
+            tools: turn_tools(delivery, named),
         }
     }
 
@@ -196,7 +130,6 @@ impl MonitorTurn {
         dest: Option<&str>,
         owner: Option<&str>,
     ) -> eyre::Result<crate::serve::TurnOutcome> {
-        self.load_needs(service, owner).await;
         with_tool_whitelist(
             Some(ToolWhitelist::for_own_session(&self.tools)),
             with_content_guard(
@@ -675,40 +608,6 @@ mod tests {
         for tool in workforce_skills::adapters::email::WRITE_TOOLS {
             assert!(!offers(tool), "{tool} is offered: {offered:?}");
         }
-    }
-
-    #[test]
-    fn a_turn_needs_its_sources_skill_and_the_skills_it_names_as_it_is_offered_them() {
-        let offered = |named: &[String]| turn_tools(&posts(), named);
-        let sorted = |mut tools: Vec<&'static str>| {
-            tools.sort_unstable();
-            tools
-        };
-
-        let [email] = needs(Some("email.inbox"), &[], &offered(&[]))
-            .try_into()
-            .unwrap();
-        assert_eq!(
-            sorted(email),
-            sorted(workforce_skills::adapters::email::READ_TOOLS.to_vec())
-        );
-        assert_eq!(needs(None, &[], &offered(&[])), Vec::<Vec<&str>>::new());
-        assert_eq!(
-            needs(Some("no.such_tool"), &[], &offered(&[])),
-            Vec::<Vec<&str>>::new()
-        );
-
-        let named = vec!["email.move".to_string()];
-        let [email] = needs(Some("email.inbox"), &named, &offered(&named))
-            .try_into()
-            .unwrap();
-        assert!(email.contains(&"email.move"), "{email:?}");
-        assert!(!email.contains(&"email.send"), "{email:?}");
-
-        let named = vec!["linear".to_string()];
-        let both = needs(Some("email.inbox"), &named, &offered(&named));
-        assert_eq!(both.len(), 2, "{both:?}");
-        assert!(both[1].iter().all(|tool| tool.starts_with("linear.")));
     }
 
     #[test]
