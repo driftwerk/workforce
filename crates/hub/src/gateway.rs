@@ -8721,7 +8721,7 @@ async fn pair_device_request_unauthenticated(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     if check_rate_limit(
         state.pair_rate_limiter.as_ref(),
-        &state.trusted_proxies.client_ip(Some(peer), &headers),
+        &state.trusted_proxies.limit_key(Some(peer), &headers),
     )
     .is_err()
     {
@@ -8944,7 +8944,7 @@ async fn pair_device_status(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     if check_rate_limit(
         state.pair_rate_limiter.as_ref(),
-        &state.trusted_proxies.client_ip(Some(peer), &headers),
+        &state.trusted_proxies.limit_key(Some(peer), &headers),
     )
     .is_err()
     {
@@ -14470,7 +14470,7 @@ async fn auth_login(
     State(state): State<Arc<GatewayState>>,
     axum::Json(req): axum::Json<crate::jwt::LoginRequest>,
 ) -> Result<Json<crate::jwt::LoginResponse>, (StatusCode, Json<crate::jwt::ErrorBody>)> {
-    let ip = state.trusted_proxies.client_ip(Some(peer), &headers);
+    let ip = state.trusted_proxies.limit_key(Some(peer), &headers);
     let key = crate::rate_limit::CredentialKey::new(ip, &req.email);
     if let Err(retry_after) = check_rate_limit(state.rate_limiter.as_ref(), &key) {
         return Err((

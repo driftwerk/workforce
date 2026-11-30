@@ -7,8 +7,10 @@
 //! the header is therefore read right to left and the first hop that is not a
 //! trusted proxy is the client. A `client_address_header` (e.g.
 //! `CF-Connecting-IP`), when configured, is read before `X-Forwarded-For`.
+//! A forwarded loopback or unspecified address is never believed, since the
+//! limiters exempt loopback.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::ControlFlow;
 
 use axum::http::{HeaderMap, HeaderName};
@@ -26,15 +28,25 @@ impl TrustedProxyConfig {
     /// The forwarding settings of a `[gateway]` table, refused as
     /// [`GatewayConfig::validate`] refuses them.
     pub fn from_gateway(gateway: &GatewayConfig) -> eyre::Result<Self> {
-        gateway.validate()?;
         Ok(Self {
-            trusted_networks: gateway.trusted_proxies.clone(),
             client_address_header: gateway.client_address_header_name()?,
+            trusted_networks: gateway.trusted_proxies.clone(),
         })
     }
 
     fn is_trusted(&self, ip: IpAddr) -> bool {
         self.trusted_networks.iter().any(|net| net.contains(ip))
+    }
+
+    /// The address the per-client limits key on: the client behind `peer`,
+    /// with an IPv6 client widened to its /64, which one client holds whole.
+    pub fn limit_key(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> IpAddr {
+        match self.client_ip(peer, headers) {
+            IpAddr::V6(ip) if !ip.is_loopback() => {
+                IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64)))
+            }
+            ip => ip,
+        }
     }
 
     /// The client behind `peer`, the socket the request arrived on.
@@ -45,7 +57,7 @@ impl TrustedProxyConfig {
     /// A hop that is not an address ends the walk at the nearest hop already
     /// vouched for, and a chain of trusted hops only resolves to its leftmost.
     /// Without a peer every request shares the loopback address.
-    pub fn client_ip(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> IpAddr {
+    fn client_ip(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> IpAddr {
         let peer = peer.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |peer| {
             peer.ip().to_canonical()
         });
@@ -92,6 +104,7 @@ fn parse_address(raw: &str) -> Option<IpAddr> {
         .or_else(|_| raw.parse::<SocketAddr>().map(|addr| addr.ip()))
         .ok()
         .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
 }
 
 #[cfg(test)]
@@ -242,6 +255,69 @@ mod tests {
                 "{pairs:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_forwarded_loopback_or_unspecified_address_is_never_believed() {
+        let config = config(&["10.0.0.0/8"], Some("cf-connecting-ip"));
+        for forged in [
+            "127.0.0.1",
+            "127.8.8.8",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+        ] {
+            let xff = [("x-forwarded-for", forged)];
+            assert_eq!(
+                resolve(&config, "10.0.0.5", &xff),
+                ip("10.0.0.5"),
+                "{forged}"
+            );
+            let both = [
+                ("x-forwarded-for", "203.0.113.7"),
+                ("cf-connecting-ip", forged),
+            ];
+            assert_eq!(
+                resolve(&config, "10.0.0.5", &both),
+                ip("203.0.113.7"),
+                "{forged}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loopback_peer_stays_loopback() {
+        let config = config(&["10.0.0.0/8"], None);
+        for peer in ["127.0.0.1", "::1"] {
+            let key = config.limit_key(
+                Some(SocketAddr::new(ip(peer), 4321)),
+                &headers(&[("x-forwarded-for", "203.0.113.7")]),
+            );
+            assert!(key.is_loopback(), "{peer}: {key}");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_client_is_limited_by_its_slash_64() {
+        let config = config(&["10.0.0.0/8"], Some("cf-connecting-ip"));
+        let key = |client: &str| {
+            config.limit_key(
+                Some(SocketAddr::new(ip("10.0.0.5"), 4321)),
+                &headers(&[("cf-connecting-ip", client)]),
+            )
+        };
+        assert_eq!(key("2001:db8:1:2:aaaa::1"), ip("2001:db8:1:2::"));
+        assert_eq!(key("2001:db8:1:2:bbbb::9"), key("2001:db8:1:2:aaaa::1"));
+        assert_ne!(key("2001:db8:1:3::1"), key("2001:db8:1:2::1"));
+        assert_eq!(key("::ffff:203.0.113.7"), ip("203.0.113.7"));
+        assert_eq!(
+            config.limit_key(
+                Some(SocketAddr::new(ip("2001:db8::7"), 1)),
+                &HeaderMap::new()
+            ),
+            ip("2001:db8::")
+        );
     }
 
     #[test]

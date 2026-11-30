@@ -694,7 +694,7 @@ pub(crate) async fn handler(
     let peer = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0);
-    let address = Some(state.trusted_proxies.client_ip(peer, &headers));
+    let address = Some(state.trusted_proxies.limit_key(peer, &headers));
     let Some(place) = state.uplinks.unproved(first.token.id, address) else {
         audit(
             &state,
