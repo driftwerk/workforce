@@ -606,12 +606,15 @@ fn footer_is_empty_when_nothing_fired() {
 
 #[test]
 fn worker_preloads_only_read_only_service_adapters() {
-    let reads = workforce_skills::adapters::read_only_adapter_tools();
+    let reads = crate::turn_loop::worker::worker_reads();
     let adapter_contributes_worker_reads = |adapter: &str| {
         crate::skill_loader::static_skill_tool_names(adapter)
-            .iter()
-            .any(|tool| reads.contains(tool))
+            .into_iter()
+            .any(&reads)
     };
+    assert!(workforce_skills::adapters::read_only_adapter_tools()
+        .into_iter()
+        .all(&reads));
     // The read-only service adapters a worker/investigate fan-out needs are
     // pre-loaded into the shared registry before the worker snapshot, since
     // a worker can't `system.enable_skill` them itself. Each must report it

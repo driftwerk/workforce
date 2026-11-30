@@ -170,13 +170,13 @@ impl ImapConnector {
 
         let cache_key = (name, config.username.clone());
 
-        if !self.clients.contains_key(&cache_key) {
-            debug!(account = %cache_key.0, user = %cache_key.1, "Connecting to IMAP account");
-            let client = ImapClient::connect(config).await?;
-            self.clients.insert(cache_key.clone(), client);
-        } else {
-            let client = self.clients.get_mut(&cache_key).unwrap();
-            client.ensure_connected().await?;
+        match self.clients.get_mut(&cache_key) {
+            Some(client) if client.serves(&config) => client.ensure_connected().await?,
+            _ => {
+                debug!(account = %cache_key.0, user = %cache_key.1, "Connecting to IMAP account");
+                let client = ImapClient::connect(config).await?;
+                self.clients.insert(cache_key.clone(), client);
+            }
         }
 
         Ok(self.clients.get_mut(&cache_key).unwrap())
@@ -202,7 +202,12 @@ impl ImapConnector {
             (key, config, turn)
         };
         let turn = turn.lock_owned().await;
-        let client = connector.lock().await.clients.remove(&key);
+        let client = connector
+            .lock()
+            .await
+            .clients
+            .remove(&key)
+            .filter(|client| client.serves(&config));
         Ok(Lent {
             key,
             config,
@@ -366,6 +371,42 @@ mod tests {
             ImapConnector::lend(&connector, "nope").await,
             Err(EmailError::AccountNotFound { .. })
         ));
+    }
+
+    /// Two people's accounts of one name and username, on one shared agent,
+    /// are told apart by everything else they resolve to: a session made for
+    /// one is never lent to the other, whose own credentials connect anew.
+    #[tokio::test]
+    async fn a_session_is_lent_only_to_the_account_it_was_made_for() {
+        use crate::adapters::test_support::InMem;
+
+        let account = |password: &str| {
+            InMem::from(&[
+                ("skills/email/accounts/work/username", "bob@co.com"),
+                ("skills/email/accounts/work/password", password),
+                ("skills/email/accounts/work/imap_host", "imap.co.com"),
+            ])
+        };
+        let bobs = ImapConnector::with_store(&test_skill_config(), account("bobs-pw"))
+            .resolve_account_config("work")
+            .expect("bob's account");
+        let session = |store: Arc<dyn SecretStore>| {
+            let mut connector = ImapConnector::with_store(&test_skill_config(), store);
+            connector.clients.insert(
+                ("work".into(), "bob@co.com".into()),
+                ImapClient::unconnected(bobs.clone()),
+            );
+            tokio::sync::Mutex::new(connector)
+        };
+
+        let guessed = session(account("a-guess"));
+        let lent = ImapConnector::lend(&guessed, "work").await.unwrap();
+        assert!(lent.client.is_none(), "bob's session served to a guess");
+        assert_eq!(lent.config.password, "a-guess");
+
+        let his = session(account("bobs-pw"));
+        let lent = ImapConnector::lend(&his, "work").await.unwrap();
+        assert!(lent.client.is_some_and(|client| client.serves(&bobs)));
     }
 
     #[test]

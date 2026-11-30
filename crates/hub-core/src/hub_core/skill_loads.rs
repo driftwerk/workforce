@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-/// How long what a load came to is answered from memory.
+/// How long a load that succeeded is answered from memory.
 pub const REMEMBERED_FOR: Duration = Duration::from_secs(300);
+
+/// How long a load that failed is: what failed (a vault read, a network
+/// blip) may well not fail again.
+pub const FAILURE_REMEMBERED_FOR: Duration = Duration::from_secs(30);
 
 /// What a load said about itself (its hint), or why it failed.
 pub type Outcome = Result<Option<String>, String>;
@@ -28,12 +32,18 @@ pub enum Settled {
 
 type Key = (String, String);
 
-/// What one load came to, when, and the wanted tools it left missing.
+/// What one load came to, when, and the skill's tools it left absent.
 #[derive(Debug)]
 struct Tried {
     at: Instant,
     outcome: Outcome,
     left: Vec<String>,
+}
+
+impl Tried {
+    fn answers(&self, missing: &[String]) -> bool {
+        missing.iter().all(|tool| self.left.contains(tool))
+    }
 }
 
 /// The skill loads one agent's tools have had, by skill and person.
@@ -44,36 +54,49 @@ pub struct SkillLoads {
     /// callers loading the same skill as the same person wait on each other.
     loading: Mutex<HashMap<Key, Arc<Mutex<()>>>>,
     remembered_for: Duration,
+    failure_remembered_for: Duration,
 }
 
 impl Default for SkillLoads {
     fn default() -> Self {
-        Self::remembering_for(REMEMBERED_FOR)
+        Self {
+            tried: Mutex::default(),
+            loading: Mutex::default(),
+            remembered_for: REMEMBERED_FOR,
+            failure_remembered_for: FAILURE_REMEMBERED_FOR,
+        }
     }
 }
 
 impl SkillLoads {
+    /// Loads remembered for `remembered_for`, failed or not.
     pub fn remembering_for(remembered_for: Duration) -> Self {
         Self {
-            tried: Mutex::default(),
-            loading: Mutex::default(),
             remembered_for,
+            failure_remembered_for: remembered_for,
+            ..Self::default()
         }
     }
 
     /// What loading `skill` as `owner` lately came to, if that load left
-    /// every tool in `missing` missing too: loading again would add none.
+    /// every tool in `missing` absent too: loading again would add none.
     pub fn remembered(&self, skill: &str, owner: &str, missing: &[String]) -> Option<Outcome> {
         let mut tried = self.tried.lock();
-        tried.retain(|_, done| done.at.elapsed() < self.remembered_for);
+        tried.retain(|_, done| {
+            done.at.elapsed()
+                < match done.outcome {
+                    Ok(_) => self.remembered_for,
+                    Err(_) => self.failure_remembered_for,
+                }
+        });
         tried
             .get(&key(skill, owner))
-            .filter(|done| missing.iter().all(|tool| done.left.contains(tool)))
+            .filter(|done| done.answers(missing))
             .map(|done| done.outcome.clone())
     }
 
     /// Remember that loading `skill` as `owner` came to `outcome`, leaving
-    /// `left` missing.
+    /// `left` of the skill's tools absent.
     pub fn remember(&self, skill: &str, owner: &str, outcome: Outcome, left: Vec<String>) {
         self.tried.lock().insert(
             key(skill, owner),
@@ -86,15 +109,19 @@ impl SkillLoads {
     }
 
     /// Load `skill` as `owner` with `load` unless no wanted tool is
-    /// `missing`, or a remembered load as them left all of those missing too.
-    /// Loads of one skill as one person run one at a time, and the second
-    /// finds what the first loaded; any other load goes ahead. The wait and
-    /// the load block their thread, never a runtime worker's turn.
+    /// `missing`, or a remembered load as them left all of those absent too.
+    /// What the load came to is remembered with what of the skill is
+    /// `absent` after it, whatever this caller wanted, so callers wanting
+    /// different tools of a skill answer each other. Loads of one skill as
+    /// one person run one at a time, and the second finds what the first
+    /// loaded; any other load goes ahead. The wait and the load block their
+    /// thread, never a runtime worker's turn.
     pub fn settle(
         &self,
         skill: &str,
         owner: &str,
         missing: impl Fn() -> Vec<String>,
+        absent: impl FnOnce() -> Vec<String>,
         load: impl FnOnce() -> Outcome,
     ) -> Settled {
         let answered = || {
@@ -109,12 +136,16 @@ impl SkillLoads {
         if let Some(settled) = answered() {
             return settled;
         }
-        let gate = Arc::clone(self.loading.lock().entry(key(skill, owner)).or_default());
+        let gate = {
+            let mut loading = self.loading.lock();
+            loading.retain(|_, gate| Arc::strong_count(gate) > 1);
+            Arc::clone(loading.entry(key(skill, owner)).or_default())
+        };
         blocking(|| {
             let _loading = gate.lock();
             answered().unwrap_or_else(|| {
                 let outcome = load();
-                self.remember(skill, owner, outcome.clone(), missing());
+                self.remember(skill, owner, outcome.clone(), absent());
                 Settled::Tried(outcome)
             })
         })
@@ -139,8 +170,21 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn tools(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
     fn read() -> Vec<String> {
-        vec!["email.read".to_string()]
+        tools(&["email.read"])
+    }
+
+    fn inbox() -> Vec<String> {
+        tools(&["email.inbox"])
+    }
+
+    /// What a load with no account leaves of email.
+    fn but_setup() -> Vec<String> {
+        tools(&["email.inbox", "email.read"])
     }
 
     #[test]
@@ -149,24 +193,20 @@ mod tests {
         let runs = AtomicUsize::new(0);
         let load = || {
             runs.fetch_add(1, Ordering::SeqCst);
-            Err("no account".to_string())
+            Ok(None)
         };
 
         assert_eq!(
-            loads.settle("email", "bob", read, load),
-            Settled::Tried(Err("no account".into()))
+            loads.settle("email", "bob", read, but_setup, load),
+            Settled::Tried(Ok(None))
         );
         assert_eq!(
-            loads.settle("email", "bob", read, load),
-            Settled::Remembered(Err("no account".into()))
+            loads.settle("email", "bob", read, but_setup, load),
+            Settled::Remembered(Ok(None))
         );
         assert_eq!(
-            loads.remembered("email", "bob", &read()),
-            Some(Err("no account".into()))
-        );
-        assert_eq!(
-            loads.settle("email", "ann", read, load),
-            Settled::Tried(Err("no account".into())),
+            loads.settle("email", "ann", read, but_setup, load),
+            Settled::Tried(Ok(None)),
             "another person's load is their own"
         );
         assert_eq!(runs.load(Ordering::SeqCst), 2);
@@ -174,40 +214,75 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(loads.remembered("email", "bob", &read()), None);
         assert!(matches!(
-            loads.settle("email", "bob", read, load),
+            loads.settle("email", "bob", read, but_setup, load),
             Settled::Tried(_)
         ));
         assert_eq!(runs.load(Ordering::SeqCst), 3);
     }
 
-    /// A load that left only a tool this configuration never registers is
-    /// not repeated for it, but a tool it did register going missing since
-    /// is loaded again.
+    /// Callers wanting different tools of one skill (a poll its inbox, a
+    /// turn its reads) answer each other from one load, which is
+    /// remembered for all it left absent, not just what its caller wanted.
     #[test]
-    fn a_load_is_remembered_only_for_what_it_left_missing() {
+    fn callers_wanting_different_tools_of_a_skill_answer_each_other() {
+        let loads = SkillLoads::default();
+        let runs = AtomicUsize::new(0);
+        let load = || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(Some("No email accounts configured.".into()))
+        };
+        for wanted in [inbox, read, inbox, read] {
+            loads.settle("email", "bob", wanted, but_setup, load);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A tool a remembered load registered, gone since, is loaded again.
+    #[test]
+    fn a_tool_the_load_registered_going_missing_loads_again() {
         let loads = SkillLoads::default();
         let runs = AtomicUsize::new(0);
         let load = || {
             runs.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         };
-        let setup = || vec!["email.setup".to_string()];
-        let both = || vec!["email.setup".to_string(), "email.read".to_string()];
-
+        let setup = || tools(&["email.setup"]);
         assert_eq!(
-            loads.settle("email", "bob", setup, load),
+            loads.settle("email", "bob", setup, setup, load),
             Settled::Tried(Ok(None))
         );
         assert_eq!(
-            loads.settle("email", "bob", setup, load),
+            loads.settle("email", "bob", setup, setup, load),
             Settled::Remembered(Ok(None))
         );
-        assert_eq!(loads.remembered("email", "bob", &both()), None);
         assert_eq!(
-            loads.settle("email", "bob", both, load),
+            loads.settle("email", "bob", read, setup, load),
             Settled::Tried(Ok(None))
         );
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// A failure is answered from memory for a short while only.
+    #[test]
+    fn a_failure_is_remembered_for_less_long_than_a_success() {
+        let loads = SkillLoads::default();
+        loads.remember("email", "bob", Err("vault down".into()), read());
+        loads.remember("jira", "bob", Ok(None), tools(&["jira.search"]));
+        assert_eq!(
+            loads.remembered("email", "bob", &read()),
+            Some(Err("vault down".into()))
+        );
+        let stale = Instant::now() - FAILURE_REMEMBERED_FOR;
+        loads
+            .tried
+            .lock()
+            .values_mut()
+            .for_each(|done| done.at = stale);
+        assert_eq!(loads.remembered("email", "bob", &read()), None);
+        assert_eq!(
+            loads.remembered("jira", "bob", &tools(&["jira.search"])),
+            Some(Ok(None))
+        );
     }
 
     /// A slow load holds up only callers loading the same skill as the
@@ -227,7 +302,7 @@ mod tests {
                 Arc::clone(&release),
             );
             std::thread::spawn(move || {
-                loads.settle("google", "ann", read, || {
+                loads.settle("google", "ann", read, read, || {
                     started.wait();
                     release.wait();
                     Ok(None)
@@ -240,7 +315,7 @@ mod tests {
         for (skill, owner) in [("email", "bob"), ("google", "bob")] {
             let (loads, done) = (Arc::clone(&loads), done.clone());
             std::thread::spawn(move || {
-                done.send(loads.settle(skill, owner, read, || Ok(None)))
+                done.send(loads.settle(skill, owner, read, read, || Ok(None)))
                     .unwrap()
             });
         }
@@ -254,6 +329,12 @@ mod tests {
 
         release.wait();
         assert_eq!(slow.join().unwrap(), Settled::Tried(Ok(None)));
+        loads.settle("jira", "bob", read, read, || Ok(None));
+        assert_eq!(
+            loads.loading.lock().len(),
+            1,
+            "a load's lock goes once no one holds it"
+        );
     }
 
     /// A load waiting on the same skill and person finds what the first
@@ -267,7 +348,7 @@ mod tests {
             let (loads, runs, started) =
                 (Arc::clone(&loads), Arc::clone(&runs), Arc::clone(&started));
             std::thread::spawn(move || {
-                loads.settle("email", "bob", read, || {
+                loads.settle("email", "bob", read, read, || {
                     started.wait();
                     std::thread::sleep(Duration::from_millis(50));
                     runs.fetch_add(1, Ordering::SeqCst);
@@ -277,7 +358,7 @@ mod tests {
         };
         started.wait();
         assert_eq!(
-            loads.settle("email", "bob", read, || {
+            loads.settle("email", "bob", read, read, || {
                 runs.fetch_add(1, Ordering::SeqCst);
                 Ok(None)
             }),
@@ -294,7 +375,7 @@ mod tests {
     fn what_is_present_is_never_loaded() {
         let loads = SkillLoads::default();
         assert_eq!(
-            loads.settle("email", "bob", Vec::new, || unreachable!()),
+            loads.settle("email", "bob", Vec::new, Vec::new, || unreachable!()),
             Settled::Present
         );
         assert_eq!(loads.remembered("email", "bob", &[]), None);

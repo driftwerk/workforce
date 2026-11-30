@@ -59,8 +59,8 @@ pub(crate) use records::{
     resolve_max_rounds, settle_served, with_cancel_opt,
 };
 pub(crate) use worker::{
-    curation_tool_patterns, CURATOR_EVICTION_INTERVAL, WORKER_MAX_ROUNDS, WORKER_MODEL_TIER,
-    WORKER_READ_SOURCES_HINT, WORKER_SYSTEM_PROMPT,
+    curation_tool_patterns, worker_reads, CURATOR_EVICTION_INTERVAL, WORKER_MAX_ROUNDS,
+    WORKER_MODEL_TIER, WORKER_READ_SOURCES_HINT, WORKER_SYSTEM_PROMPT,
 };
 
 use workforce_agent::runner::AgentRunner;
@@ -4568,13 +4568,10 @@ pub(crate) async fn run_isolated(
 /// contribute worker-usable read tools are loaded (so write-only/non-research
 /// adapters like github/google/email and heavyweight ones stay deferred).
 pub(crate) fn ensure_worker_adapters_loaded_as(service: &AgentService, principal: &TurnPrincipal) {
-    workforce_agent::runner::CURRENT_USER_ID.sync_scope(
-        principal.run_as.clone().unwrap_or_default(),
-        || {
-            let reads = workforce_skills::adapters::read_only_adapter_tools();
-            crate::skill_loader::ensure_adapters_loaded(service, |tool| reads.contains(&tool))
-        },
-    )
+    workforce_agent::runner::CURRENT_USER_ID
+        .sync_scope(principal.run_as.clone().unwrap_or_default(), || {
+            crate::skill_loader::ensure_adapters_loaded(service, worker_reads())
+        })
 }
 
 /// Build the read-only tool registry for a worker sub-agent from this

@@ -4784,25 +4784,59 @@ fn load_browser_tools(tools: &mut Vec<Arc<dyn Tool>>) {
     }
 }
 
+/// Load `skill` into `service`'s tools from its vaults, within the scope in
+/// force, adding to what is there; what the load said about itself (its
+/// context hint). What every turn reads of the skill stays the agent's: the
+/// load's tools join those already listed, and its hint (one person's view)
+/// replaces the standing one only when it added any.
+pub(crate) fn load_onto(service: &AgentService, skill: &str) -> eyre::Result<Option<String>> {
+    let Some(vault) = service.vault.as_ref() else {
+        eyre::bail!("this agent has no vault to load {skill} from");
+    };
+    let loaded = load_skill_from_vault(
+        skill,
+        Arc::clone(vault),
+        service.global_vault.clone(),
+        &service.config,
+        &service.tools,
+    )?;
+    service.skill_state.merge_loaded(
+        skill,
+        &loaded.tool_names,
+        "vault",
+        loaded.context_hint.clone(),
+    );
+    Ok(loaded.context_hint)
+}
+
+/// The tools of `skill` that `wanted` names, it can register on a hub
+/// configured as `config`, and `tools` lacks.
+pub(crate) fn missing_tools(
+    skill: &str,
+    config: &WorkforceConfig,
+    tools: &ToolRegistry,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    skill_tool_names_here(skill, config)
+        .into_iter()
+        .filter(|tool| wanted(tool) && !tools.has(tool))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Load, as the person in scope, each configured built-in adapter that has a
 /// tool `wanted` names, and can register on this hub, missing from the
 /// agent's tools, so a snapshot taken next (a worker's filtered registry, an
 /// exclusive turn's) includes it. A load only adds to what is there. What a
 /// load as that person came to is remembered with every other load onto the
 /// agent ([`SkillLoads`]) and answered before the vault is read, so one that
-/// leaves a wanted tool missing (a person without an account) is not tried
+/// leaves a wanted tool absent (a person without an account) is not tried
 /// again for it on every turn, while a tool it registered going missing
 /// since loads again.
 ///
 /// [`SkillLoads`]: crate::hub_core::skill_loads::SkillLoads
 pub(crate) fn ensure_adapters_loaded(service: &AgentService, wanted: impl Fn(&str) -> bool) {
-    let missing = |skill: &str| -> Vec<String> {
-        skill_tool_names_here(skill, &service.config)
-            .into_iter()
-            .filter(|tool| wanted(tool) && !service.tools.has(tool))
-            .map(str::to_string)
-            .collect()
-    };
+    let missing = |skill: &str| missing_tools(skill, &service.config, &service.tools, &wanted);
     let user = workforce_agent::runner::CURRENT_USER_ID
         .try_with(String::clone)
         .unwrap_or_default();
@@ -4830,25 +4864,8 @@ pub(crate) fn ensure_adapters_loaded(service: &AgentService, wanted: impl Fn(&st
                 skill,
                 &user,
                 || missing(skill),
-                || {
-                    load_skill_from_vault(
-                        skill,
-                        Arc::clone(vault),
-                        service.global_vault.clone(),
-                        &service.config,
-                        &service.tools,
-                    )
-                    .map(|loaded| {
-                        service.skill_state.merge_loaded(
-                            skill,
-                            &loaded.tool_names,
-                            "vault",
-                            loaded.context_hint.clone(),
-                        );
-                        loaded.context_hint
-                    })
-                    .map_err(|e| format!("{e:#}"))
-                },
+                || missing_tools(skill, &service.config, &service.tools, |_| true),
+                || load_onto(service, skill).map_err(|e| format!("{e:#}")),
             );
             match settled {
                 Settled::Tried(Ok(_)) => info!(skill, "Pre-loaded configured adapter"),
@@ -6595,6 +6612,62 @@ mod tests {
             let names = loaded(skill, &vaults, &WorkforceConfig::default(), &server).tool_names;
             assert!(names.iter().any(|n| n == setup), "{skill}: {names:?}");
             assert!(server.get(setup).is_some(), "{skill}");
+        }
+    }
+
+    /// Email loaded onto the agent's one registry as Bob, with his own
+    /// account, is not his for anyone else: Ann's calls resolve her own
+    /// accounts, and she sees none of his and cannot read from it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_persons_email_load_never_shows_another_their_account() {
+        use workforce_agent::runner::CURRENT_USER_ID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Vault::open(&dir.path().join("agent"), "k").unwrap());
+        let global = Arc::new(Vault::open(&dir.path().join("global"), "k").unwrap());
+        [
+            ("username", "bob@co.example"),
+            ("password", "bobs-pw"),
+            ("imap_host", "127.0.0.1"),
+            ("smtp_host", "127.0.0.1"),
+        ]
+        .into_iter()
+        .for_each(|(key, value)| {
+            agent
+                .set(
+                    &format!("users/bob/skills/email/accounts/work/{key}"),
+                    value,
+                )
+                .unwrap()
+        });
+        let mut config = WorkforceConfig::default();
+        config.hub.data_dir = dir.path().to_string_lossy().into_owned();
+        let registry = ToolRegistry::new();
+        CURRENT_USER_ID
+            .sync_scope("bob".to_string(), || {
+                load_skill_from_vault("email", agent, Some(global), &config, &registry)
+            })
+            .unwrap();
+        let call = |who: &str, tool: &str, input: serde_json::Value| {
+            let tool = registry.get(tool).expect("loaded");
+            CURRENT_USER_ID.scope(who.to_string(), async move {
+                format!("{:?}", tool.execute(input).await)
+            })
+        };
+
+        let bobs = call("bob", "email.accounts", serde_json::json!({})).await;
+        assert!(bobs.contains("bob@co.example"), "{bobs}");
+        for answer in [
+            call("ann", "email.accounts", serde_json::json!({})).await,
+            call(
+                "ann",
+                "email.read",
+                serde_json::json!({ "account": "work", "uid": 1, "folder": "INBOX" }),
+            )
+            .await,
+        ] {
+            assert!(!answer.contains("bob@co.example"), "{answer}");
+            assert!(!answer.contains("bobs-pw"), "{answer}");
         }
     }
 

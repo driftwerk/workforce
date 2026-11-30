@@ -786,7 +786,12 @@ pub(crate) fn build_agent_task_prompt(
         ),
         MonitorEvent::Observed(obs) => (
             format!("an item {} returned", obs.source),
-            observed_header(obs),
+            // The text is said beside the item unless the prompt inlines
+            // only the value.
+            observed_header(
+                obs,
+                !MonitorEvent::inlines_body(prompt) || MonitorEvent::inlines_text(prompt),
+            ),
         ),
     };
     let quote = |content: &str| quote_external_content(content, &source).wrapped_content;
@@ -821,9 +826,9 @@ const MAX_ITEM_FIELD_BYTES: usize = 256;
 
 /// Where an observation was read from: its source, its key and its item, so
 /// the turn can read more of it. The item leaves out the field its text
-/// already says; one too large to keep is told by its short scalar fields
-/// (an email's `uid`, `account` and `folder`).
-fn observed_header(obs: &Observation) -> String {
+/// says when the text is `told` beside it; one too large to keep is told by
+/// its short scalar fields (an email's `uid`, `account` and `folder`).
+fn observed_header(obs: &Observation, told: bool) -> String {
     let fits = |value: &Value, max: usize| {
         serde_json::to_string(value)
             .ok()
@@ -834,7 +839,7 @@ fn observed_header(obs: &Observation) -> String {
             let untold = || {
                 fields
                     .iter()
-                    .filter(|(_, value)| value.as_str() != Some(obs.text.as_str()))
+                    .filter(|(_, value)| !told || value.as_str() != Some(obs.text.as_str()))
             };
             fits(
                 &Value::Object(untold().map(|(k, v)| (k.clone(), v.clone())).collect()),
@@ -2543,13 +2548,13 @@ mod tests {
 
     #[test]
     fn an_observations_item_is_given_as_fenced_data() {
-        let mail = |item: Value| {
+        let mail = |item: Value, value: Value| {
             MonitorEvent::Observed(Observation {
                 source: "email.inbox".into(),
                 key: "7".into(),
                 observed_at: Utc::now(),
                 text: "Invoice 42".into(),
-                value: json!("Invoice 42"),
+                value,
                 previous: None,
                 item,
             })
@@ -2563,7 +2568,7 @@ mod tests {
         for prompt in ["Tell me if this matters.", "Tell me if {{text}} matters."] {
             let task = build_agent_task_prompt(
                 prompt,
-                &mail(item.clone()),
+                &mail(item.clone(), json!("Invoice 42")),
                 "email.inbox",
                 &posts_to("#me"),
             );
@@ -2592,8 +2597,12 @@ mod tests {
         let mut long = item.clone();
         long["preview"] = json!("x".repeat(observe::MAX_KEPT_VALUE_BYTES));
         long["parts"] = json!([{ "name": "invoice.pdf" }]);
-        let task =
-            build_agent_task_prompt("Tell me.", &mail(long), "email.inbox", &posts_to("#me"));
+        let task = build_agent_task_prompt(
+            "Tell me.",
+            &mail(long, json!("Invoice 42")),
+            "email.inbox",
+            &posts_to("#me"),
+        );
         for needle in [
             "\"uid\":7",
             "\"account\":\"default\"",
@@ -2603,6 +2612,17 @@ mod tests {
         }
         assert!(!task.contains("xxxx"), "a long field is left out");
         assert!(!task.contains("invoice.pdf"), "so is a nested one");
+
+        let task = build_agent_task_prompt(
+            "Tell me if {{value}} is overdue.",
+            &mail(item, json!("£1,250.00")),
+            "email.inbox",
+            &posts_to("#me"),
+        );
+        assert!(
+            fenced_in(&task, "\"subject\":\"Invoice 42\""),
+            "a prompt inlining only the value keeps the subject in the item: {task}"
+        );
     }
 
     #[test]

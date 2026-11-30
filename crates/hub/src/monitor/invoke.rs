@@ -175,7 +175,8 @@ impl GovernedInvoker {
     }
 
     /// How long what a load came to, or a refusal, is answered from memory.
-    pub fn with_load_retry(self, after: std::time::Duration) -> Self {
+    #[cfg(test)]
+    fn with_load_retry(self, after: std::time::Duration) -> Self {
         Self {
             loads: Arc::new(SkillLoads::remembering_for(after)),
             refusals: SkillLoads::remembering_for(after),
@@ -190,28 +191,8 @@ impl GovernedInvoker {
         let gates = Arc::clone(&service);
         let access = Arc::clone(&service);
         let loads = Arc::clone(&service.skill_loads);
-        let load: SkillLoad = Arc::new(move |skill: &str| {
-            let Some(vault) = service.vault.as_ref() else {
-                eyre::bail!("this agent has no vault to load {skill} from");
-            };
-            let loaded = crate::skill_loader::load_skill_from_vault(
-                skill,
-                Arc::clone(vault),
-                service.global_vault.clone(),
-                &service.config,
-                &service.tools,
-            )?;
-            // What every turn reads of the skill stays the agent's: this
-            // load adds its tools to those already listed, and its hint (one
-            // owner's view) replaces the standing one only when it added any.
-            service.skill_state.merge_loaded(
-                skill,
-                &loaded.tool_names,
-                "vault",
-                loaded.context_hint.clone(),
-            );
-            Ok(loaded.context_hint)
-        });
+        let load: SkillLoad =
+            Arc::new(move |skill: &str| crate::skill_loader::load_onto(&service, skill));
         Self::new(
             Arc::clone(&gates.tools),
             Arc::clone(&gates.policy),
@@ -326,6 +307,13 @@ impl GovernedInvoker {
                     Some(tool.clone())
                         .filter(|tool| tools.get(tool).is_none())
                         .into_iter()
+                        .collect()
+                },
+                || {
+                    crate::skill_loader::static_skill_tool_names(&skill)
+                        .into_iter()
+                        .filter(|tool| tools.get(tool).is_none())
+                        .map(str::to_string)
                         .collect()
                 },
                 || {

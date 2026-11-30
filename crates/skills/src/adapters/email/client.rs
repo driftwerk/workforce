@@ -502,6 +502,24 @@ impl ImapClient {
         self.config.imap_port
     }
 
+    /// Whether this client was made for exactly `config`: an account of the
+    /// same name and username may be another person's, with other
+    /// credentials, and must never be served this one's session.
+    pub fn serves(&self, config: &EmailAccountConfig) -> bool {
+        &self.config == config
+    }
+
+    /// A client for `config` that has not connected.
+    #[cfg(test)]
+    pub(crate) fn unconnected(config: EmailAccountConfig) -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(config.connect_timeout_secs as u64),
+            command_timeout: Duration::from_secs(config.command_timeout_secs as u64),
+            config,
+            session: None,
+        }
+    }
+
     /// Returns whether this client has an active session.
     pub fn is_connected(&self) -> bool {
         self.session.is_some()

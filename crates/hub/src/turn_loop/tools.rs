@@ -835,6 +835,11 @@ pub(crate) mod tests {
         let offered = google(names_of(&turn().await));
         assert!(!offered.is_empty());
         assert!(!service.tools.has("google.setup"), "not on Desk");
+        assert_eq!(
+            crate::skill_loader::missing_tools("google", &service.config, &service.tools, |_| true),
+            Vec::<String>::new(),
+            "nothing of google is missing on Desk once loaded"
+        );
 
         service.skill_state.mark_unloaded("google");
         assert_eq!(google(names_of(&turn().await)), offered);

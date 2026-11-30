@@ -19,6 +19,21 @@ pub(crate) fn curation_tool_patterns() -> Vec<String> {
         .collect()
 }
 
+/// Whether a tool is one of the read-only service adapters' tools a worker
+/// may use ([`read_only_adapter_tools`]): what
+/// [`ensure_worker_adapters_loaded_as`] loads before a worker's registry is
+/// snapshotted, since a worker cannot `system.enable_skill` them itself.
+/// Keyed on that set (linear/jira/datadog/metabase/postmark/sendgrid), not
+/// the whole worker allowlist: heavyweight tools the worker patterns also
+/// permit (e.g. `browser.*`) stay deferred.
+///
+/// [`read_only_adapter_tools`]: workforce_skills::adapters::read_only_adapter_tools
+/// [`ensure_worker_adapters_loaded_as`]: super::ensure_worker_adapters_loaded_as
+pub(crate) fn worker_reads() -> impl Fn(&str) -> bool {
+    let reads = workforce_skills::adapters::read_only_adapter_tools();
+    move |tool| reads.contains(&tool)
+}
+
 /// Model tier a worker sub-agent defaults to.
 pub(crate) const WORKER_MODEL_TIER: &str = "cheap";
 
