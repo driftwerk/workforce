@@ -88,6 +88,8 @@ def eol_candidates(report):
         product, parts = EOL_OS[os_info["Family"]]
         found.append((product, os_info["Name"], release_of(os_info["Name"], parts)))
     for result in report.get("Results") or []:
+        if result.get("Class") != "os-pkgs":
+            continue  # a node_modules or pip package named like a runtime isn't the runtime
         for pkg in result.get("Packages") or []:
             if pkg.get("Name") in EOL_PACKAGES:
                 product, parts = EOL_PACKAGES[pkg["Name"]]
