@@ -276,40 +276,34 @@ pub struct JwtAuthState {
 }
 
 /// The argon2 verifications that may run at once, each on a blocking thread.
-/// A check waits briefly for a slot and is then refused rather than queued
-/// for longer, so a flood of sign-ins can't pile up work on the hub while a
-/// few at once still all go through.
+/// One past the cap is refused rather than queued: the sign-in limits only
+/// count a check once it has run, so a queue would let one burst of requests
+/// try many passwords before the first failure is recorded.
 pub struct PasswordChecks {
     slots: Arc<tokio::sync::Semaphore>,
-    wait: std::time::Duration,
 }
 
 impl PasswordChecks {
-    pub fn new(at_once: usize, wait: std::time::Duration) -> Self {
+    pub fn new(at_once: usize) -> Self {
         Self {
             slots: Arc::new(tokio::sync::Semaphore::new(at_once)),
-            wait,
         }
     }
 
-    /// Whether `password` matches `hash`; 503 when no slot frees up in time.
-    /// The slot is held by the check itself, so a caller that goes away can't
+    /// Whether `password` matches `hash`; 503 while every slot is taken. The
+    /// slot is held by the check itself, so a caller that goes away can't
     /// free it while argon2 still runs.
     async fn verify(
         &self,
         password: String,
         hash: String,
     ) -> Result<bool, (StatusCode, axum::Json<ErrorBody>)> {
-        let busy = || {
+        let slot = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
             json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Too many sign-ins at once. Try again in a moment.",
             )
-        };
-        let slot = tokio::time::timeout(self.wait, Arc::clone(&self.slots).acquire_owned())
-            .await
-            .map_err(|_| busy())?
-            .map_err(|_| busy())?;
+        })?;
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             workforce_identity::password::verify_password(&password, &hash).unwrap_or(false)
@@ -320,12 +314,9 @@ impl PasswordChecks {
 }
 
 impl Default for PasswordChecks {
-    /// One check per core, each waiting up to two seconds for its turn.
+    /// One check per core.
     fn default() -> Self {
-        Self::new(
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
-            std::time::Duration::from_secs(2),
-        )
+        Self::new(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
     }
 }
 
@@ -1108,10 +1099,7 @@ mod tests {
             static_token: None,
             device_pairing: None,
             identity_store: Some(Arc::new(store)),
-            password_checks: Arc::new(PasswordChecks::new(
-                at_once,
-                std::time::Duration::from_millis(50),
-            )),
+            password_checks: Arc::new(PasswordChecks::new(at_once)),
         })
     }
 
@@ -1123,7 +1111,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_in_is_refused_while_every_password_check_stays_taken() {
+    async fn sign_in_is_refused_at_once_while_every_password_check_is_taken() {
         let state = state_with_password(0);
         for email in ["member@example.com", "nobody@example.com"] {
             let err = login_handler(State(Arc::clone(&state)), login(email, "right-password"))
@@ -1132,15 +1120,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("a full pool refuses"));
             assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
         }
-    }
-
-    #[tokio::test]
-    async fn a_password_check_waits_its_turn_for_a_slot() {
-        let checks = PasswordChecks::new(1, std::time::Duration::from_secs(30));
-        let check = || checks.verify("guess".to_string(), DUMMY_HASH.to_string());
-        let (first, second) = tokio::join!(check(), check());
-        assert!(matches!(first, Ok(false)));
-        assert!(matches!(second, Ok(false)));
     }
 
     #[tokio::test]
