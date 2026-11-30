@@ -76,15 +76,16 @@ fn normalise_email(email: &str) -> String {
     email.trim().to_ascii_lowercase()
 }
 
-/// The account a password login names, as limits and logs hold it: the
-/// blake3 digest of its normalised email, never the email itself, and a
-/// fixed size however long the email.
+/// The account a password login names, as limits and logs hold it: a keyed
+/// digest of its normalised email, never the email itself, which can't be
+/// matched to an email without the key, and a fixed size however long the
+/// email.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct AccountDigest([u8; 32]);
 
 impl AccountDigest {
-    pub fn of(email: &str) -> Self {
-        Self(*blake3::hash(normalise_email(email).as_bytes()).as_bytes())
+    pub fn of(key: &[u8; 32], email: &str) -> Self {
+        Self(*blake3::keyed_hash(key, normalise_email(email).as_bytes()).as_bytes())
     }
 }
 
@@ -356,9 +357,9 @@ impl<K: Clone + Eq + Hash> Backoff<K> {
 
 /// The limits on password sign-in beyond the per-(address, account) one:
 /// failures per client address, which catch one password tried across many
-/// accounts, and a backoff per account from any address, which an account
-/// skips at the addresses it last signed in from, so nobody can lock a
-/// person out of the places they use.
+/// accounts, and a backoff per account from any address. An account skips
+/// both at the addresses it last signed in from, so nobody can lock a person
+/// out of the places they use.
 pub struct LoginLimits {
     accounts: Backoff<AccountDigest>,
     addresses: RateLimiter<IpAddr>,
@@ -380,12 +381,14 @@ impl LoginLimits {
         }
     }
 
-    /// Whether `client` may try a password for `account` now.
+    /// Whether `client` may try a password for `account` now. Where the
+    /// account signed in before, neither limit holds it back: only its own
+    /// password opens that pair, so nobody else at the address can spend it.
     pub fn check(&self, client: IpAddr, account: &AccountDigest) -> Result<(), u64> {
-        self.addresses.check(&client)?;
         if self.knows(client, account) {
             return Ok(());
         }
+        self.addresses.check(&client)?;
         self.accounts.check(account)
     }
 
@@ -710,12 +713,16 @@ mod tests {
 
     #[test]
     fn an_account_digest_normalises_its_email_and_never_holds_it() {
-        let digest = AccountDigest::of("  Person@Example.COM ");
-        assert_eq!(digest, AccountDigest::of("person@example.com"));
+        let digest = account("  Person@Example.COM ");
+        assert_eq!(digest, account("person@example.com"));
         let shown = digest.to_string();
         assert_eq!(shown.len(), 64);
         assert!(shown.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(!format!("{digest:?}").contains("example"));
+    }
+
+    fn account(email: &str) -> AccountDigest {
+        AccountDigest::of(&[7; 32], email)
     }
 
     fn login_limits(address_failures: u32) -> LoginLimits {
@@ -739,11 +746,11 @@ mod tests {
         let limits = login_limits(3);
         let sprayer: IpAddr = "203.0.113.9".parse().unwrap();
         for n in 0..3 {
-            let account = AccountDigest::of(&format!("person{n}@example.com"));
+            let account = account(&format!("person{n}@example.com"));
             assert!(limits.check(sprayer, &account).is_ok());
             limits.failed(sprayer, account);
         }
-        let fresh = AccountDigest::of("fresh@example.com");
+        let fresh = account("fresh@example.com");
         assert!(limits.check(sprayer, &fresh).is_err());
         assert!(limits
             .check("203.0.113.10".parse().unwrap(), &fresh)
@@ -755,7 +762,7 @@ mod tests {
         let limits = login_limits(30);
         let home: IpAddr = "198.51.100.4".parse().unwrap();
         let elsewhere: IpAddr = "203.0.113.9".parse().unwrap();
-        let account = AccountDigest::of("member@example.com");
+        let account = account("member@example.com");
 
         limits.succeeded(home, account.clone());
         limits.failed(elsewhere, account.clone());
@@ -769,6 +776,28 @@ mod tests {
         assert!(
             limits.check(elsewhere, &account).is_ok(),
             "a sign-in clears its strikes"
+        );
+    }
+
+    #[test]
+    fn a_locked_out_address_still_lets_in_whoever_signed_in_there_before() {
+        let limits = login_limits(2);
+        let office: IpAddr = "198.51.100.4".parse().unwrap();
+        let member = account("member@example.com");
+        limits.succeeded(office, member.clone());
+
+        for n in 0..2 {
+            limits.failed(office, account(&format!("person{n}@example.com")));
+        }
+        assert!(limits.check(office, &account("fresh@example.com")).is_err());
+        assert!(limits.check(office, &member).is_ok());
+    }
+
+    #[test]
+    fn an_account_digest_depends_on_its_key() {
+        assert_ne!(
+            AccountDigest::of(&[1; 32], "member@example.com"),
+            AccountDigest::of(&[2; 32], "member@example.com")
         );
     }
 
@@ -789,8 +818,8 @@ mod tests {
             Duration::from_millis(1),
         );
         let client: IpAddr = "203.0.113.9".parse().unwrap();
-        limits.failed(client, AccountDigest::of("a@example.com"));
-        limits.succeeded(client, AccountDigest::of("b@example.com"));
+        limits.failed(client, account("a@example.com"));
+        limits.succeeded(client, account("b@example.com"));
 
         std::thread::sleep(Duration::from_millis(5));
         limits.sweep();

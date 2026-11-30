@@ -39,7 +39,7 @@ pub enum AuditDecision {
     #[serde(rename = "deny_owner_mismatch")]
     DeniedOwnerMismatch,
     /// The caller was refused outright, such as a sign-in with a wrong
-    /// password or one tried too often.
+    /// password.
     #[serde(rename = "deny")]
     Denied,
 }
@@ -104,8 +104,8 @@ pub enum AuditOperation {
     /// in, by an admin assigning it, or by an agent for the person who asked.
     /// Resource = `"device:{id}"`, owner = the identity it was connected to.
     DevicePair,
-    /// Somebody failed to sign in with a password. Resource =
-    /// `"account:{digest}"`, the blake3 digest of the email they named.
+    /// Somebody gave a wrong password. Resource = `"account:{digest}"`, a
+    /// digest of the email they named under the hub's secret.
     PasswordSignIn,
 }
 

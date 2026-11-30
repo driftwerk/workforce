@@ -14469,6 +14469,17 @@ fn check_rate_limit<K: crate::rate_limit::RateLimitKey>(
     }
 }
 
+/// The key for `purpose`'s digests of what callers send, derived from the
+/// hub's signing secret, which every replica shares: a digest can't be matched
+/// to what it was made from without the secret.
+pub(crate) fn digest_key(state: &GatewayState, purpose: &str) -> [u8; 32] {
+    let secret = state
+        .jwt_config
+        .as_ref()
+        .map_or(&[][..], |jwt| jwt.secret.as_bytes());
+    blake3::derive_key(purpose, secret)
+}
+
 async fn auth_login(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
@@ -14477,7 +14488,10 @@ async fn auth_login(
 ) -> Result<Json<crate::jwt::LoginResponse>, (StatusCode, Json<crate::jwt::ErrorBody>)> {
     let client = state.trusted_proxies.limit_key(Some(peer), &headers);
     let key = crate::rate_limit::CredentialKey::new(client, &req.email);
-    let account = crate::rate_limit::AccountDigest::of(&req.email);
+    let account = crate::rate_limit::AccountDigest::of(
+        &digest_key(&state, "workforce sign-in account v1"),
+        &req.email,
+    );
     let limited = check_rate_limit(state.rate_limiter.as_ref(), &key).and_then(|()| {
         state
             .login_limits
@@ -14485,7 +14499,7 @@ async fn auth_login(
             .map_or(Ok(()), |limits| limits.check(client, &account))
     });
     if let Err(retry_after) = limited {
-        crate::jwt::record_failed_login(&account, client, "rate_limited");
+        debug!(account = %account, "Password sign-in held back by its limits");
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(crate::jwt::ErrorBody {
@@ -14524,7 +14538,7 @@ async fn auth_login(
             if let Some(limits) = &state.login_limits {
                 limits.failed(client, account.clone());
             }
-            crate::jwt::record_failed_login(&account, client, "bad_credentials");
+            crate::jwt::record_failed_login(&account, client);
         }
         Err(_) => {}
     }
