@@ -93,6 +93,18 @@ jobs:
           case "$RANGE" in 0000000000000000000000000000000000000000..*) RANGE=${RANGE#*..} ;; esac
           "$RUNNER_TEMP/gitleaks" git --no-banner --redact --config .gitleaks.toml --log-opts="$RANGE" .
 
+  # The CI scripts' own tests: the security scan's report and action rules.
+  scripts:
+    name: CI scripts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
   ui:
     name: UI
     runs-on: ubuntu-latest
@@ -762,7 +774,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [changes, secrets, ui, fmt, licenses, clippy, test-build, test-run, postgres, test-count, test-doc, desk-postgres, vellev-node, docs-embed]
+    needs: [changes, secrets, scripts, ui, fmt, licenses, clippy, test-build, test-run, postgres, test-count, test-doc, desk-postgres, vellev-node, docs-embed]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
