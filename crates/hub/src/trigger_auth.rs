@@ -22,7 +22,7 @@ use workforce_common::settings::SecretStore;
 use workforce_skills::adapters::credential_resolver::resolve_vault_refs;
 
 use crate::serve::AgentService;
-use crate::trusted_proxy::{extract_client_ip, TrustedProxyConfig};
+use crate::trusted_proxy::TrustedProxyConfig;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -76,8 +76,8 @@ pub fn vault_secrets<'a>(
 }
 
 /// Where a request came from, for audit lines: the connection peer and, when
-/// that peer is a trusted proxy (the `Arc<TrustedProxyConfig>` extension the
-/// gateway layers on), the client `X-Forwarded-For` names. Unknown when the
+/// that peer is a trusted proxy (the gateway's `Arc<TrustedProxyConfig>`,
+/// layered on as an extension), the client it forwards for. Unknown when the
 /// server was not started with connect info.
 #[derive(Debug, Clone, Copy)]
 pub struct PeerAddr {
@@ -89,26 +89,23 @@ impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
-        let connect_info = parts.extensions.get::<ConnectInfo<SocketAddr>>().cloned();
-        let forwarded = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok());
-        let client = connect_info
-            .as_ref()
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        let client = peer
             .and(parts.extensions.get::<Arc<TrustedProxyConfig>>())
-            .map(|trusted| extract_client_ip(&connect_info, forwarded, trusted));
-        Ok(Self {
-            peer: connect_info.map(|ConnectInfo(addr)| addr),
-            client,
-        })
+            .map(|trusted| trusted.client_ip(peer, &parts.headers));
+        Ok(Self { peer, client })
     }
 }
 
 impl fmt::Display for PeerAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.client, self.peer) {
-            (Some(client), Some(peer)) if client != peer.ip() => write!(f, "{client} via {peer}"),
+            (Some(client), Some(peer)) if client != peer.ip().to_canonical() => {
+                write!(f, "{client} via {peer}")
+            }
             (_, Some(peer)) => peer.fmt(f),
             (_, None) => f.write_str("unknown"),
         }
@@ -274,9 +271,10 @@ mod tests {
 
     async fn forwarded_peer(peer: &str, trusted: &[&str]) -> String {
         let peer: SocketAddr = peer.parse().unwrap();
-        let config = TrustedProxyConfig::from_strings(
-            &trusted.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        )
+        let config = TrustedProxyConfig::from_gateway(&workforce_common::settings::GatewayConfig {
+            trusted_proxies: trusted.iter().map(|net| net.parse().unwrap()).collect(),
+            ..Default::default()
+        })
         .unwrap();
         let mut request = axum::http::Request::builder()
             .header("x-forwarded-for", "198.51.100.4, 10.0.0.9")
