@@ -4,15 +4,15 @@
 //!
 //! - However the stop was made, the person is asked once, in the DM.
 //! - Resume, answered by Desk, lets the boss's own turns go on at once.
-//! - Left, it stays stopped; its ask closes once the stop ends, parked or
-//!   not, released or lapsed.
+//! - Left, it stays stopped; its ask closes once the stop ends, released or
+//!   lapsed; parked, it and a plan-limit ask close all the same.
 //! - The boss never settles it, nor a plan-limit or plan-ending ask.
 
 use workforce_common::work_use::Work;
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind, OpenState};
 
 use super::holds::call;
-use super::plans::{hub_with, ACTS};
+use super::plans::{hub_with, proposed, ACTS};
 use super::*;
 
 const WHY: &str = "Desk's own turns began 400 turns in the last hour. I've paused it.";
@@ -213,10 +213,6 @@ async fn a_boss_left_stopped_stays_stopped_and_its_ask_closes_when_the_stop_ends
             ),
             "an answer to the older stop"
         );
-        d.store()
-            .item_said(newer.id, chrono::Utc::now(), true)
-            .await
-            .unwrap();
         guard.release(&work.key);
         let closed = eventually("its ask closed as its stop ended", async || {
             d.store()
@@ -336,6 +332,76 @@ async fn the_boss_never_settles_what_only_the_person_can() {
                 kept.closed_by.is_none_or(|by| by == ClosedBy::Lapsed),
                 "{key}: {:?}",
                 kept.closed_by
+            );
+        }
+    })
+    .await;
+}
+
+/// Parked asks the person never answered close as what held them ends: a
+/// runaway's when its stop is released, a plan limit's when its plan isn't
+/// paused by the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn parked_runaway_and_plan_limit_asks_close_when_what_held_them_ends() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, work, _llm) = crew_for(dir.path(), pool).await;
+        let guard = overseer.cost_governor.plan_guard();
+        guard.stop(&work.key, WHY.into(), chrono::Utc::now());
+        assert!(!own_wake(&crew, &overseer, &work).await);
+        let runaway = eventually("the runaway asked", async || {
+            asks(&d, &work).await.into_iter().next()
+        })
+        .await;
+        let plan = proposed(&d, dir.path(), 1).await.summary.plan.id;
+        let now = chrono::Utc::now();
+        let mut new = NewItem::ask(
+            "desk",
+            OpenKind::Ask,
+            None,
+            "“Make the suite green” is paused.",
+        );
+        new.dedupe_key =
+            workforce_desk::plan::limit_key(plan, now, now + chrono::Duration::days(2));
+        new.options = vec!["Raise to 95%".into(), "Keep".into()];
+        let limit = match d.store().item_open(&new).await.unwrap() {
+            workforce_desk::open_item_store::Opened::New(i)
+            | workforce_desk::open_item_store::Opened::Again(i) => i,
+        };
+        for id in [runaway.id, limit.id] {
+            d.store()
+                .item_said(id, chrono::Utc::now(), true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            d.store()
+                .open_item(runaway.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            OpenState::Parked
+        );
+        guard.release(&work.key);
+        for (id, why) in [
+            (runaway.id, "It went on by itself."),
+            (
+                limit.id,
+                "“Make the suite green” isn't paused by the plan limit any more.",
+            ),
+        ] {
+            let closed = eventually("the parked ask closed", async || {
+                d.store()
+                    .open_item(id)
+                    .await
+                    .unwrap()
+                    .filter(|i| i.state == OpenState::Closed)
+            })
+            .await;
+            assert_eq!(
+                (closed.closed_by, closed.closed_why.as_deref()),
+                (Some(ClosedBy::Lapsed), Some(why))
             );
         }
     })

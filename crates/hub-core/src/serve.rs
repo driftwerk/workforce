@@ -3543,10 +3543,11 @@ impl AgentService {
         &self,
         identity: Option<&str>,
         channel_id: Option<&str>,
+        model: Option<&str>,
     ) -> Option<String> {
         self.hosts
             .turn
-            .admit_turn_or_deny(self, identity, channel_id)
+            .admit_turn_or_deny(self, identity, channel_id, model)
             .await
     }
 }

@@ -3355,14 +3355,14 @@ async fn nothing_is_admitted_to_run_as_a_suspended_person() {
     let (service, active, suspended) = service_with_members(tmp.path()).await;
     assert_eq!(
         service
-            .admit_turn_or_deny(Some(&suspended.id.to_string()), None)
+            .admit_turn_or_deny(Some(&suspended.id.to_string()), None, None)
             .await
             .as_deref(),
         Some("suspended is suspended, so nothing can run as them.")
     );
     assert_eq!(
         service
-            .admit_turn_or_deny(Some(&active.id.to_string()), None)
+            .admit_turn_or_deny(Some(&active.id.to_string()), None, None)
             .await,
         None
     );

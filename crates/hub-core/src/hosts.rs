@@ -610,11 +610,14 @@ pub trait TurnHost: Send + Sync {
     /// Whether a turn started now on `model`, else the agent's default, has a
     /// route to run on.
     async fn has_route(&self, service: &AgentService, model: Option<&str>) -> bool;
+    /// Whether a turn on `model`, else the agent's default, may run now:
+    /// `Some` is why not.
     async fn admit_turn_or_deny(
         &self,
         service: &AgentService,
         identity: Option<&str>,
         channel_id: Option<&str>,
+        model: Option<&str>,
     ) -> Option<String>;
 }
 

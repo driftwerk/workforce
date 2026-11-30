@@ -665,11 +665,13 @@ pub fn rate_from(hour: &[work_use::WorkUseSum], before: &[work_use::WorkUseSum])
             .filter(|s| s.row.window_minutes.is_none() && s.row.turns > 0)
     };
     let capped = |h: u32| h.min(USUAL_HOURS as u32);
-    // The hours its turns began in, on any plan, else any.
-    let hours = match turned().map(|s| s.hours).sum::<u32>() {
-        0 => before.iter().map(|s| s.hours).max().unwrap_or(0),
-        h => h,
-    };
+    // The hours its turns began in, else any: the most on one plan, so an
+    // hour with turns on two counts once.
+    let hours = turned()
+        .map(|s| s.hours)
+        .max()
+        .or_else(|| before.iter().map(|s| s.hours).max())
+        .unwrap_or(0);
     let hours = capped(hours);
     let (usual_total, moved_hours) = on_window(before);
     let plan_hours = capped(
@@ -1495,6 +1497,27 @@ mod tests {
         ));
         let rate = rate_of_all(&rows, now);
         assert!((rate.usual_share - 1.0 / 3.0).abs() < 1e-9, "{rate:?}");
+    }
+
+    #[test]
+    fn an_hour_with_turns_on_two_plans_counts_once_toward_the_usual_turns() {
+        let job = Work::job("atlas", "j1", "inbox check");
+        let now = at("2026-11-24T17:14:00Z");
+        let mut rows = Vec::new();
+        for h in 2..=25 {
+            let t = now - chrono::Duration::hours(h);
+            for plan in [Some("claude"), Some("chatgpt"), None] {
+                rows.extend((0..2).map(|_| WorkUseRow::turn(&job, Some("p"), plan, t)));
+            }
+        }
+        rows.push(WorkUseRow::turn(
+            &job,
+            Some("p"),
+            Some("claude"),
+            now - chrono::Duration::minutes(10),
+        ));
+        let rate = rate_of_all(&rows, now);
+        assert!((rate.usual_turns - 6.0).abs() < 1e-9, "{rate:?}");
     }
 
     #[test]

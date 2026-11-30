@@ -852,9 +852,10 @@ impl<T: TurnHost> TurnHost for Observed<T> {
         service: &AgentService,
         identity: Option<&str>,
         channel_id: Option<&str>,
+        model: Option<&str>,
     ) -> Option<String> {
         self.0
-            .admit_turn_or_deny(service, identity, channel_id)
+            .admit_turn_or_deny(service, identity, channel_id, model)
             .await
     }
 }

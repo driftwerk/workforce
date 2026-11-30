@@ -128,3 +128,9 @@ hub `desk_crew/tests/runaways.rs` (a boss of a person of its own, so the hub's s
 - An answer to an older stop while a newer one holds says so: "It's still paused, under a newer stop: it goes on by itself at …".
 - `holding_up` is "Atlas's check-ins, notices and wake-ups".
 - Tests: a stop made inside the boss's own turn is asked as the turn ends; a stop that lapses unanswered closes its ask and the boss goes on; the boss can't close any of the three asks; the rare-work and plan-hours cases in `plan_guard`.
+
+## Re-review fixes
+
+- The turns usual's hours are the most on any one plan, so an hour with turns on two plans (or a plan and an API key) counts once.
+- `admit_turn_or_deny` on the turn host takes the call's model (`None`: the agent's default), so a turn admitted for a model is judged and its turn counted on that model's plan; the eval grader resolves its model first and passes it.
+- Tests: a mixed-plan week keeps its turns usual; a turn admitted on a model is judged on its plan; parked runaway and plan-limit asks close `Lapsed` when what held them ends.

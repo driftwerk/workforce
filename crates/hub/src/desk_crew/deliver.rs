@@ -721,6 +721,37 @@ mod tests {
         );
     }
 
+    /// A turn admitted for the model it names is judged, and its turn
+    /// counted, on that model's plan, never the agent's default's.
+    #[tokio::test]
+    async fn a_turn_admitted_on_a_model_is_judged_on_that_models_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        // Claude nearly used up; the agent's default is on ChatGPT.
+        let (service, owner, _server) = boss_with_plans(dir.path(), 95.0, 10.0).await;
+        let work = Work::boss(service.agent_id.as_str(), &owner, "Desk");
+        let admit = |model: Option<&'static str>| {
+            let (service, owner, work) =
+                (std::sync::Arc::clone(&service), owner.clone(), work.clone());
+            async move {
+                crate::user_config::billed_to(
+                    owner.parse().ok(),
+                    workforce_common::work_use::within(
+                        work,
+                        service.admit_turn_or_deny(Some(&owner), None, model),
+                    ),
+                )
+                .await
+            }
+        };
+        assert_eq!(admit(None).await, None, "on its ChatGPT default");
+        assert!(
+            admit(Some(CLAUDE))
+                .await
+                .is_some_and(|why| why.contains("your weekly Claude plan is at")),
+            "on Claude"
+        );
+    }
+
     #[tokio::test]
     async fn a_bosss_turn_on_a_plan_with_room_runs_while_its_default_plan_is_nearly_used() {
         let dir = tempfile::tempdir().unwrap();
