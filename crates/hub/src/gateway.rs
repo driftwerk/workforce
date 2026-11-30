@@ -8715,31 +8715,66 @@ async fn pair_device_request_unauthenticated(
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<InitiateDeviceRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
     let client = state.trusted_proxies.limit_key(Some(peer), &headers);
-    pairing_limit(&state, |limits| limits.ask(client))
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    pairing_limit(&state, |limits| limits.ask(client)).map_err(rate_limited_response)?;
+    issue_device_code(&state, &headers, client, req)
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
+/// A code for the device at `client`, capped by its address unless it is on
+/// loopback.
+async fn issue_device_code(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    client: std::net::IpAddr,
+    req: InitiateDeviceRequest,
+) -> Result<Json<serde_json::Value>, StatusCode> {
     let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let ask = device_ask(req, (!client.is_loopback()).then_some(client))?;
+    let requester = (!client.is_loopback()).then(|| requester_key(state, client));
     let pairing_req = pairing
-        .initiate_async(ask)
+        .initiate_async(device_ask(req, requester, false)?)
         .await
         .map_err(|e| initiate_refused(&e))?;
     Ok(Json(serde_json::json!({
         "code": pairing_req.code,
         "device_name": pairing_req.device_name,
-        "approve_url": pair_approve_url(&state, &headers, &pairing_req.code),
+        "approve_url": pair_approve_url(state, headers, &pairing_req.code),
         "expires_at": pairing_req.expires_at.to_rfc3339(),
         // What the device calls this workspace: only what the hub
         // says of itself, before anyone signed in.
-        "name": published_name(&state),
+        "name": published_name(state),
     })))
+}
+
+/// The key the per-address pending cap counts `client` by, so the store never
+/// holds the address.
+fn requester_key(state: &GatewayState, client: std::net::IpAddr) -> String {
+    blake3::keyed_hash(
+        &digest_key(state, "workforce pairing requester v1"),
+        client.to_string().as_bytes(),
+    )
+    .to_hex()
+    .to_string()
+}
+
+/// The key for `purpose`'s digests of what callers send, derived from the
+/// hub's signing secret, which every replica shares: a digest can't be matched
+/// to what it was made from without the secret.
+pub(crate) fn digest_key(state: &GatewayState, purpose: &str) -> [u8; 32] {
+    let secret = state
+        .jwt_config
+        .as_ref()
+        .map_or(&[][..], |jwt| jwt.secret.as_bytes());
+    blake3::derive_key(purpose, secret)
 }
 
 /// What a device asked for, from `requester` when a per-address cap applies.
 fn device_ask(
     req: InitiateDeviceRequest,
-    requester: Option<std::net::IpAddr>,
+    requester: Option<String>,
+    by_admin: bool,
 ) -> Result<workforce_pairing::DeviceAsk, StatusCode> {
     Ok(workforce_pairing::DeviceAsk {
         device_kind: resolve_device_kind(req.device_kind.as_deref())?,
@@ -8749,17 +8784,26 @@ fn device_ask(
         client_id: req.client_id,
         identity_hint: normalise_identity_hint(req.identity_hint),
         requester,
+        by_admin,
     })
 }
 
 /// The answer to a device refused a code: 429 when its address has as many
 /// waiting as it may, 503 when the hub has, 400 otherwise.
 fn initiate_refused(e: &eyre::Report) -> StatusCode {
-    warn!("Device pairing initiation failed: {e}");
     match e.downcast_ref::<workforce_pairing::PairingRefused>() {
-        Some(workforce_pairing::PairingRefused::RequesterFull) => StatusCode::TOO_MANY_REQUESTS,
-        Some(workforce_pairing::PairingRefused::HubFull) => StatusCode::SERVICE_UNAVAILABLE,
-        None => StatusCode::BAD_REQUEST,
+        Some(workforce_pairing::PairingRefused::RequesterFull) => {
+            debug!("Device pairing refused: {e}");
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        Some(workforce_pairing::PairingRefused::HubFull) => {
+            warn!("Device pairing refused: {e}");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        None => {
+            warn!("Device pairing initiation failed: {e}");
+            StatusCode::BAD_REQUEST
+        }
     }
 }
 
@@ -8952,15 +8996,14 @@ async fn pair_device_status(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
     let client = state.trusted_proxies.limit_key(Some(peer), &headers);
-    pairing_limit(&state, |limits| limits.poll(client))
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    pairing_limit(&state, |limits| limits.poll(client)).map_err(rate_limited_response)?;
     let status = device_status(&state, code).await;
     if let (Err(StatusCode::NOT_FOUND), Some(limits)) = (&status, state.pairing_limits.as_deref()) {
         limits.miss(client);
     }
-    status
+    status.map_err(IntoResponse::into_response)
 }
 
 /// Where the request for `code` stands; 404 for a code that doesn't exist or
@@ -9052,7 +9095,7 @@ async fn pair_initiate_device(
     .await?;
     let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
     let pairing_req = pairing
-        .initiate_async(device_ask(req, None)?)
+        .initiate_async(device_ask(req, None, true)?)
         .await
         .map_err(|e| initiate_refused(&e))?;
     Ok(Json(serde_json::json!({

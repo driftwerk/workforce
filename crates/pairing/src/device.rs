@@ -46,6 +46,7 @@ impl DevicePairingService {
                 identity_hint,
                 device_kind,
                 requester: None,
+                by_admin: false,
             },
         )
     }
@@ -372,6 +373,7 @@ fn initiate_in(
     if let Err(e) = store.expire_stale_requests(now) {
         tracing::warn!(error = %e, "clearing stale pairing requests failed");
     }
+    let caps = PendingCaps::for_ask(config, &ask);
     let req = DevicePairingRequest {
         id: Uuid::new_v4().to_string(),
         code: generate_pairing_code(),
@@ -388,8 +390,7 @@ fn initiate_in(
         identity_hint: ask.identity_hint,
         device_kind: ask.device_kind,
     };
-    let requester = ask.requester.map(requester_key);
-    store.admit_device_request(&req, requester.as_deref(), PendingCaps::from(config))??;
+    store.admit_device_request(&req, ask.requester.as_deref(), caps)??;
     log_created(&req);
     Ok(req)
 }
@@ -659,7 +660,7 @@ mod tests {
         DeviceAsk {
             device_name: "phone".into(),
             scopes: vec!["chat".into()],
-            requester: requester.map(|ip| ip.parse().unwrap()),
+            requester: requester.map(str::to_string),
             ..Default::default()
         }
     }
@@ -680,16 +681,16 @@ mod tests {
             },
         );
         for _ in 0..2 {
-            svc.initiate_async(ask_from(Some("203.0.113.7")))
+            svc.initiate_async(ask_from(Some("requester-a")))
                 .await
                 .unwrap();
         }
         assert_eq!(
-            refusal(svc.initiate_async(ask_from(Some("203.0.113.7"))).await),
+            refusal(svc.initiate_async(ask_from(Some("requester-a"))).await),
             Some(PairingRefused::RequesterFull)
         );
         assert!(svc
-            .initiate_async(ask_from(Some("198.51.100.9")))
+            .initiate_async(ask_from(Some("requester-b")))
             .await
             .is_ok());
         assert!(svc.initiate_async(ask_from(None)).await.is_ok());
@@ -725,6 +726,29 @@ mod tests {
         let waiting = svc.check_status(&second.code).unwrap().unwrap();
         assert_eq!(waiting.status, PairingStatus::Pending);
         assert!(ask().is_ok(), "an approval frees its place");
+    }
+
+    #[tokio::test]
+    async fn an_admin_still_pairs_a_device_on_a_full_hub() {
+        let svc = DevicePairingService::new(
+            Arc::new(SqlitePairingStore::in_memory().unwrap()),
+            PairingConfig {
+                max_pending: 1,
+                ..device_config()
+            },
+        );
+        svc.initiate_async(ask_from(Some("requester-a")))
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal(svc.initiate_async(ask_from(None)).await),
+            Some(PairingRefused::HubFull)
+        );
+        let by_admin = DeviceAsk {
+            by_admin: true,
+            ..ask_from(None)
+        };
+        assert!(svc.initiate_async(by_admin).await.is_ok());
     }
 
     #[test]

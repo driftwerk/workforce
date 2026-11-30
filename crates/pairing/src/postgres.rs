@@ -414,7 +414,7 @@ impl PairingStore for PostgresPairingStore {
                 .await?;
             let d = conn
                 .execute(
-                    "UPDATE device_pairing_requests SET status = 'expired'
+                    "UPDATE device_pairing_requests SET status = 'expired', requester = NULL
                      WHERE status = 'pending' AND expires_at < $1",
                     &[&cutoff],
                 )
@@ -540,7 +540,7 @@ impl PairingStore for PostgresPairingStore {
             };
             conn.execute(
                 "UPDATE device_pairing_requests
-                 SET status = $1, approved_by = $2, approved_at = $3
+                 SET status = $1, approved_by = $2, approved_at = $3, requester = NULL
                  WHERE id = $4",
                 &[&status.as_str(), &approved_by, &approved_at, &id],
             )
@@ -557,7 +557,7 @@ impl PairingStore for PostgresPairingStore {
             let changed = conn
                 .execute(
                     "UPDATE device_pairing_requests
-                     SET status = 'approved', approved_by = $1, approved_at = $2
+                     SET status = 'approved', approved_by = $1, approved_at = $2, requester = NULL
                      WHERE id = $3 AND status = 'pending'",
                     &[&approved_by, &Utc::now(), &id],
                 )
@@ -1002,6 +1002,36 @@ mod tests {
     async fn parity_device_requests_are_admitted_under_their_caps() {
         with_embedded_pg(|store| async move {
             crate::store::device_admission_contract(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parity_device_requests_asked_for_at_once_stay_under_their_caps() {
+        with_embedded_pg(|store| async move {
+            crate::store::concurrent_admission_contract(store).await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parity_settled_device_requests_forget_their_requester() {
+        with_embedded_pg(|store| async move {
+            crate::store::settled_requests_forget_their_requester(store.as_ref(), || {
+                store
+                    .block_on(async {
+                        let conn = store.pool.get().await?;
+                        let row = conn
+                            .query_one(
+                                "SELECT COUNT(*) FROM device_pairing_requests
+                                 WHERE requester IS NOT NULL",
+                                &[],
+                            )
+                            .await?;
+                        Ok(row.get::<_, i64>(0))
+                    })
+                    .unwrap()
+            });
         })
         .await;
     }

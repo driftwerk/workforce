@@ -654,7 +654,7 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         "pairing",
         "device_pairing_requests",
         "requester",
-        NotPersonal("a hash of the client address a device asked from, not an identity"),
+        NotPersonal("a keyed digest of the client address, held only while the request waits"),
     ),
     (
         "pairing",

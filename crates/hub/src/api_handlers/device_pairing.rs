@@ -29,6 +29,7 @@ use workforce_pairing::DevicePairingService;
 
 use crate::device_link::{self, ApproveError, LinkChoice};
 use crate::gateway::{CallerContext, GatewayState};
+use crate::rate_limit::PairingLimits;
 
 type Rejection = (StatusCode, Json<serde_json::Value>);
 type ApiResult<T> = Result<Json<T>, Rejection>;
@@ -41,20 +42,22 @@ fn refused(why: ApproveError) -> Rejection {
     err(why.status(), why.message())
 }
 
-fn connect_rate_limit(state: &GatewayState, identity: &Identity) -> Result<(), Rejection> {
-    crate::gateway::pairing_limit(state, |limits| limits.approve(&identity.id.to_string())).map_err(
-        |retry_after| {
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({
-                    "error": format!(
-                        "Too many pairing attempts. Try again in {retry_after} seconds."
-                    ),
-                    "retry_after_secs": retry_after,
-                })),
-            )
-        },
-    )
+/// `limit` applied to `identity`'s pairing budget, as a 429 when it's spent.
+fn connect_rate_limit(
+    state: &GatewayState,
+    identity: &Identity,
+    limit: impl FnOnce(&PairingLimits, &str) -> Result<(), u64>,
+) -> Result<(), Rejection> {
+    let person = identity.id.to_string();
+    crate::gateway::pairing_limit(state, |limits| limit(limits, &person)).map_err(|retry_after| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": format!("Too many pairing attempts. Try again in {retry_after} seconds."),
+                "retry_after_secs": retry_after,
+            })),
+        )
+    })
 }
 
 fn device_pairing(state: &GatewayState) -> Result<&Arc<DevicePairingService>, Rejection> {
@@ -155,10 +158,17 @@ pub async fn pending(
     {
         return Err(crate::gateway::too_many_requests_err(retry_after));
     }
+    connect_rate_limit(&state, &signed.identity, PairingLimits::look_up)?;
     let pairing = device_pairing(&state)?;
     let req = device_link::pending_request(pairing, &device_link::normalise_code(&code))
         .await
-        .map_err(refused)?;
+        .map_err(|why| {
+            if let (ApproveError::NotFound, Some(limits)) = (&why, state.pairing_limits.as_deref())
+            {
+                limits.missed_lookup(&signed.identity.id.to_string());
+            }
+            refused(why)
+        })?;
     Ok(Json(serde_json::json!({
         "code": req.code,
         "device_name": req.device_name,
@@ -183,7 +193,7 @@ pub async fn approve_self(
     let signed = signed_in_person(&state, &headers).await?;
     let pairing = device_pairing(&state)?;
     may_connect(pairing, signed.is_admin)?;
-    connect_rate_limit(&state, &signed.identity)?;
+    connect_rate_limit(&state, &signed.identity, PairingLimits::approve)?;
 
     let id = signed.identity.id.to_string();
     let approval = device_link::approve_and_link(
@@ -217,7 +227,7 @@ pub async fn reject_self(
 ) -> ApiResult<serde_json::Value> {
     let signed = signed_in_person(&state, &headers).await?;
     let pairing = device_pairing(&state)?;
-    connect_rate_limit(&state, &signed.identity)?;
+    connect_rate_limit(&state, &signed.identity, PairingLimits::approve)?;
     let code = device_link::normalise_code(&body.code);
     device_link::pending_request(pairing, &code)
         .await

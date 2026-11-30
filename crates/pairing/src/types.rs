@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -310,9 +309,11 @@ fn default_device_token_ttl() -> u64 {
     2_592_000 // 30 days
 }
 
-/// What a device sends to ask for a pairing code, and the client address it
-/// asked from. `requester` is `None` for callers no per-address cap applies
-/// to: an admin, the hub itself, or a client on loopback.
+/// What a device sends to ask for a pairing code, and who asked. `requester`
+/// is an opaque key the caller derives from the client's address (never the
+/// address itself), and `None` where no per-address cap applies: an admin, the
+/// hub itself, or a client on loopback. `by_admin` asks are never turned away
+/// by the hub-wide cap, so an admin can still pair a device while it is full.
 #[derive(Debug, Clone, Default)]
 pub struct DeviceAsk {
     pub device_name: String,
@@ -321,7 +322,8 @@ pub struct DeviceAsk {
     pub client_id: Option<String>,
     pub identity_hint: Option<String>,
     pub device_kind: Option<String>,
-    pub requester: Option<IpAddr>,
+    pub requester: Option<String>,
+    pub by_admin: bool,
 }
 
 /// The caps a new device request is admitted under, counted over live
@@ -334,11 +336,16 @@ pub struct PendingCaps {
     pub total: usize,
 }
 
-impl From<&PairingConfig> for PendingCaps {
-    fn from(config: &PairingConfig) -> Self {
+impl PendingCaps {
+    /// The caps `config` sets for `ask`.
+    pub fn for_ask(config: &PairingConfig, ask: &DeviceAsk) -> Self {
         Self {
             per_requester: config.max_pending_per_address,
-            total: config.max_pending,
+            total: if ask.by_admin {
+                usize::MAX
+            } else {
+                config.max_pending
+            },
         }
     }
 }
@@ -364,11 +371,3 @@ impl std::fmt::Display for PairingRefused {
 }
 
 impl std::error::Error for PairingRefused {}
-
-/// How a requester's address is kept with its pending requests: hashed, so
-/// the store never holds client addresses.
-pub fn requester_key(requester: IpAddr) -> String {
-    blake3::hash(requester.to_string().as_bytes())
-        .to_hex()
-        .to_string()
-}

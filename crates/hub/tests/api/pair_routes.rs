@@ -678,3 +678,106 @@ async fn approvals_are_limited_per_person() {
     );
     assert_eq!(hub.approve_self(&other, &third).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn an_ipv6_client_is_capped_by_its_64() {
+    let hub = hub_behind_proxy(
+        PairingConfig {
+            max_pending_per_address: 1,
+            ..Default::default()
+        },
+        limits(30, 120, 10),
+    )
+    .await;
+
+    assert_eq!(
+        hub.ask_from(Some("2001:db8:1:2::7"), None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        hub.ask_from(Some("2001:db8:1:2:ffff::8"), None).await.0,
+        StatusCode::TOO_MANY_REQUESTS,
+        "another address in the same /64 shares its cap"
+    );
+    assert_eq!(
+        hub.ask_from(Some("2001:db8:1:3::7"), None).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_device_is_told_when_to_try_again() {
+    let hub = hub_behind_proxy(PairingConfig::default(), limits(1, 120, 10)).await;
+    hub.code_from("203.0.113.1").await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/api/pair/device/request", hub.addr))
+        .header("x-forwarded-for", "203.0.113.1")
+        .json(&json!({ "device_name": "Studio Mac" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn an_admin_pairs_a_device_while_the_hub_is_full() {
+    let hub = hub_behind_proxy(
+        PairingConfig {
+            max_pending: 1,
+            ..Default::default()
+        },
+        limits(30, 120, 10),
+    )
+    .await;
+    let (_, admin) = hub.person("admin@example.com", IdentityRole::SystemAdmin);
+    hub.code_from("203.0.113.1").await;
+
+    assert_eq!(
+        hub.ask_from(Some("203.0.113.2"), None).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (status, body) = hub
+        .call(
+            Some(&admin),
+            Method::POST,
+            "/api/pair/device",
+            Some(json!({ "device_name": "Lab iPad" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn guessing_codes_on_the_pair_page_spends_the_approval_budget() {
+    let hub = hub_behind_proxy(PairingConfig::default(), limits(30, 120, 2)).await;
+    let (_, person) = hub.person("member@example.com", IdentityRole::Member);
+    let code = hub.code_from("203.0.113.1").await;
+    let look_up = |code: String| {
+        let person = person.clone();
+        let hub = &hub;
+        async move {
+            hub.call(
+                Some(&person),
+                Method::GET,
+                &format!("/api/pair/device/pending/{code}"),
+                None,
+            )
+            .await
+            .0
+        }
+    };
+
+    for _ in 0..5 {
+        assert_eq!(look_up(code.clone()).await, StatusCode::OK);
+    }
+    for guess in ["AAAAAAAAAAAA", "BBBBBBBBBBBB"] {
+        assert_eq!(look_up(guess.to_string()).await, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(look_up(code.clone()).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        hub.approve_self(&person, &code).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}

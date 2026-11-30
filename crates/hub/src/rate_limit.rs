@@ -216,19 +216,29 @@ impl IdentityActionLimiter {
     /// the caller should respond `429 Too Many Requests`.
     pub fn check_and_record(&self, identity: &str) -> Result<(), u64> {
         let now = Instant::now();
-        let window_start = now - self.window;
         let mut entry = self.entries.entry(identity.to_string()).or_default();
-        entry.retain(|t| *t > window_start);
-        if entry.len() >= self.max_per_window as usize {
-            let oldest = entry.iter().min().copied().unwrap_or(now);
-            let retry_after = (oldest + self.window)
-                .saturating_duration_since(now)
-                .as_secs()
-                .max(1);
-            return Err(retry_after);
+        self.verdict(&mut entry, now).inspect(|()| entry.push(now))
+    }
+
+    /// Whether `identity` has budget left, without spending any. An unknown
+    /// identity is allowed and never allocates.
+    pub fn check(&self, identity: &str) -> Result<(), u64> {
+        self.entries
+            .get_mut(identity)
+            .map_or(Ok(()), |mut entry| self.verdict(&mut entry, Instant::now()))
+    }
+
+    fn verdict(&self, attempts: &mut Vec<Instant>, now: Instant) -> Result<(), u64> {
+        let window_start = now - self.window;
+        attempts.retain(|t| *t > window_start);
+        if attempts.len() < self.max_per_window as usize {
+            return Ok(());
         }
-        entry.push(now);
-        Ok(())
+        let oldest = attempts.iter().min().copied().unwrap_or(now);
+        Err((oldest + self.window)
+            .saturating_duration_since(now)
+            .as_secs()
+            .max(1))
     }
 
     /// Drop entries whose entire window has elapsed. Called periodically
@@ -289,11 +299,24 @@ impl PairingLimits {
     pub fn approve(&self, person: &str) -> Result<(), u64> {
         self.approvals.check_and_record(person)
     }
+
+    /// `person` looks a code up before approving it. Only a lookup that
+    /// misses spends from the approval budget (see [`Self::missed_lookup`]),
+    /// so reloading the page never does, but guessing does.
+    pub fn look_up(&self, person: &str) -> Result<(), u64> {
+        self.approvals.check(person)
+    }
+
+    /// `person` looked up a code that doesn't exist or has expired.
+    pub fn missed_lookup(&self, person: &str) {
+        let _ = self.approvals.check_and_record(person);
+    }
 }
 
 impl Default for PairingLimits {
-    /// Thirty codes asked for or guessed a minute, a poll a second with room
-    /// to spare, and ten approvals in ten minutes: well above any person
+    /// Thirty codes asked for or guessed a minute, five polls a second (ten
+    /// clients behind one address polling every two seconds), and ten
+    /// approvals or missed lookups in ten minutes: well above any person
     /// connecting their own devices, far below sweeping 12-character codes.
     fn default() -> Self {
         Self::new(
@@ -304,7 +327,7 @@ impl Default for PairingLimits {
                 exempt_loopback: true,
             },
             RateLimitConfig {
-                max_attempts: 120,
+                max_attempts: 300,
                 window: Duration::from_secs(60),
                 lockout: Duration::from_secs(60),
                 exempt_loopback: true,
@@ -604,6 +627,31 @@ mod tests {
         assert!(limits.approve("alice").is_ok());
         assert!(limits.approve("alice").is_err());
         assert!(limits.approve("bob").is_ok());
+    }
+
+    #[test]
+    fn only_missed_lookups_spend_the_approval_budget() {
+        let limits = pairing_limits();
+
+        for _ in 0..10 {
+            assert!(limits.look_up("alice").is_ok());
+        }
+        limits.missed_lookup("alice");
+        limits.missed_lookup("alice");
+        assert!(limits.look_up("alice").is_err());
+        assert!(limits.approve("alice").is_err());
+        assert!(limits.look_up("bob").is_ok());
+    }
+
+    #[test]
+    fn default_poll_budget_covers_several_clients_behind_one_address() {
+        let limits = PairingLimits::default();
+        let ip: IpAddr = "203.0.113.8".parse().unwrap();
+        let ten_clients_polling_every_two_seconds = 10 * 30;
+
+        for _ in 0..ten_clients_polling_every_two_seconds {
+            assert!(limits.poll(ip).is_ok());
+        }
     }
 
     #[test]
