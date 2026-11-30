@@ -23,6 +23,7 @@ use workforce_common::channels::{
     self, ChannelSurface, OutboundMessage, Reaction, SurfaceRegistry,
 };
 use workforce_common::persistence::WorkflowInstanceRow;
+use workforce_common::secret_policy::WORKFLOW_SHARED_SECRET_PREFIX;
 use workforce_common::session::TurnPrincipal;
 use workforce_common::settings::{CodingEngineConfig, CodingEngineKind};
 use workforce_common::subscription::WORKFLOW_ENGINE;
@@ -255,12 +256,6 @@ fn system_def(def: WorkflowDefinition) -> OwnedDefinition {
         content_hash: None,
     }
 }
-
-/// Operator-curated namespace a member-owned definition may reference for
-/// shared (`agent`/`global`) secrets. Only operators can write shared vault
-/// tiers, so a member can reference a shared secret only after one is placed
-/// here — infra credentials outside it stay unreferenceable.
-const WORKFLOW_SHARED_SECRET_PREFIX: &str = "workflow_shared/";
 
 /// Whether `owner` owns at least `cap` of the given running addressing keys.
 /// Matches on the `{owner}/` prefix, so `alice` never counts `alice2`'s runs
@@ -3335,6 +3330,20 @@ impl WorkflowRuntime {
                 id,
                 issues.join("\n  - ")
             ));
+        }
+
+        if let Some(owner) = owner {
+            let stores = crate::trigger_auth::trigger_secret_stores(&self.service);
+            let unreadable = crate::trigger_auth::unreadable_trigger_secrets(&stores, owner, &def);
+            if !unreadable.is_empty() {
+                return Err(eyre!(
+                    "Workflow '{id}' names trigger secrets its owner cannot read: {}. A workflow \
+                     a member owns reads `[[vault:<key>]]` from that member's own vault key \
+                     `workflows/<key>` (store it in My vault first), or from a shared \
+                     `workflows/{WORKFLOW_SHARED_SECRET_PREFIX}...` key an administrator provides.",
+                    unreadable.join(", ")
+                ));
+            }
         }
 
         if let Some(store) = self.def_store() {
@@ -12452,6 +12461,58 @@ mod tests {
             "the definition is saved all the same"
         );
         assert!(save(toml.replace(requires, "")).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn saving_a_member_workflow_refuses_trigger_secrets_its_owner_cannot_read() {
+        let runtime = test_runtime().await;
+        let vault = runtime.service.vault.as_ref().expect("a vault");
+        vault.set("workflows/github/pr", "operator").unwrap();
+        vault
+            .set("users/alice/workflows/deploy/token", "alice")
+            .unwrap();
+        let toml = |webhook_key: &str, token_key: &str| {
+            format!(
+                "[workflow]\nid = \"guarded\"\nname = \"Guarded\"\n\n\
+                 [[trigger]]\ntype = \"webhook\"\nsource = \"github\"\nevent_type = \"push\"\n\
+                 secret = \"[[vault:{webhook_key}]]\"\n\n\
+                 [[trigger]]\ntype = \"http\"\nid = \"guarded-deploy\"\n\
+                 [trigger.auth]\nmode = \"bearer\"\ntoken = \"[[vault:{token_key}]]\"\n\n\
+                 [[step]]\nid = \"run\"\nname = \"R\"\ntask = \"go\"\nexit = true\n"
+            )
+        };
+        let save = |source: String, owner: Option<&'static str>| {
+            let runtime = Arc::clone(&runtime);
+            async move {
+                runtime
+                    .save_definition_source(
+                        "guarded",
+                        &source,
+                        owner,
+                        Visibility::Private,
+                        RunAsWrite::Unchanged,
+                        workforce_orchestrator::workflow_store::EditContext::new("test", owner),
+                    )
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            }
+        };
+
+        let refused = save(toml("github/pr", "deploy/token"), Some("alice"))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("cannot read: [[vault:github/pr]].") && refused.contains("My vault"),
+            "{refused}"
+        );
+        let passed = save(toml("deploy/token", "deploy/token"), Some("alice"))
+            .await
+            .unwrap_err();
+        assert!(
+            passed.contains("member-owned workflows require a database store"),
+            "a readable secret passes the check: {passed}"
+        );
+        assert!(save(toml("github/pr", "absent/token"), None).await.is_ok());
     }
 
     #[tokio::test]
