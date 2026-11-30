@@ -39,7 +39,7 @@ pub struct DialogAnswerer {
 /// person last gave each session input Desk doesn't see in its terminal.
 #[derive(Default)]
 pub(crate) struct Charges {
-    rows: HashMap<Uuid, Charge>,
+    pub(super) rows: HashMap<Uuid, Charge>,
     /// The person's own prompts and composer messages, by session.
     pub(super) driven: HashMap<Uuid, DateTime<Utc>>,
     /// What each boss that took a session on is called, by agent id.
@@ -146,9 +146,13 @@ impl Desk {
                     }
                     (c.session, c)
                 });
-                let mut st = self.0.state.lock();
-                st.charges.rows = rows.collect();
-                st.charges.loaded = true;
+                {
+                    let mut st = self.0.state.lock();
+                    st.charges.rows = rows.collect();
+                    st.charges.loaded = true;
+                }
+                // What a Codex session started in before is known now.
+                self.modes_changed();
                 true
             }
             Err(e) => {
@@ -339,6 +343,10 @@ impl Desk {
         // request is a dialog only its terminal answers.
         let Some(p) = view.pending.as_ref() else {
             return match view.state {
+                // Codex says it waits before what it waits on comes, and
+                // after Desk answered: it shows in its terminal only once
+                // nothing Desk answers has come for a while.
+                SessionState::Blocked if view.engine == crate::model::Engine::Codex => None,
                 SessionState::Blocked => Some("Only its terminal can answer this.".into()),
                 SessionState::Asking if Self::wheel_now(st, c).person() => {
                     Some("You're driving it.".into())
@@ -490,6 +498,15 @@ impl Desk {
         Self::hold_of(&self.0.state.lock(), boss)
     }
 
+    /// How long the person's input holds session `id`: the hold of the
+    /// boss that runs it, [`charge::HOLD`] when none does.
+    pub(super) fn hold_on(st: &super::State, id: Uuid) -> chrono::Duration {
+        st.charges
+            .rows
+            .get(&id)
+            .map_or(charge::HOLD, |c| Self::hold_of(st, &c.boss))
+    }
+
     /// How long the person's input holds a session `boss` runs.
     fn hold_of(st: &super::State, boss: &str) -> chrono::Duration {
         st.charges.holds.get(boss).copied().unwrap_or(charge::HOLD)
@@ -595,10 +612,13 @@ impl Desk {
         Self::last_input(&self.0.state.lock(), id)
     }
 
-    /// When the person last gave `id` input: typed in its terminal,
-    /// prompted it, or wrote to it.
+    /// When the person last gave `id` input: typed in its terminal, had
+    /// their draft put in its prompt, prompted it, or wrote to it.
     pub(super) fn last_input(st: &super::State, id: Uuid) -> Option<DateTime<Utc>> {
-        let typed = st.live.get(&id).and_then(|l| l.pty.typed_at());
+        let typed = st
+            .live
+            .get(&id)
+            .and_then(|l| l.pty.typed_at().max(l.pty.draft_at()));
         typed.max(st.charges.driven.get(&id).copied())
     }
 
@@ -1002,6 +1022,168 @@ impl Desk {
 }
 
 impl Desk {
+    /// Why `id`'s call of `tool` with `input` is refused before it runs,
+    /// whatever its mode or its own allow rules say, while a boss acting
+    /// fully has it and the person isn't in it: a merge of a pull request
+    /// ([`crate::computer::boss::merges_a_pull`]), which that boss makes
+    /// once a clean review is recorded at its head, or a push straight to
+    /// a default branch pull requests merge into
+    /// ([`Self::pushes_past_review`]).
+    pub(crate) async fn past_review_refused(
+        &self,
+        id: Uuid,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> Option<String> {
+        use crate::computer::boss::{may_push, merges_a_pull};
+        let command = input["command"].as_str().filter(|_| tool == "Bash")?;
+        let merges = merges_a_pull(command);
+        if !merges && !may_push(command) {
+            return None;
+        }
+        self.acting_fully_alone(id)?;
+        if merges {
+            return Some(crate::plan::own_merge_refused());
+        }
+        let (desk, command) = (self.clone(), command.to_string());
+        let pending = crate::model::PendingApproval {
+            id: Uuid::new_v4(),
+            tool: "Bash".into(),
+            detail: command.clone(),
+            since: Utc::now(),
+            answerable: false,
+            choices: Vec::new(),
+            why: None,
+            options: None,
+            request: Some(crate::model::Request {
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": command }),
+                cwd: None,
+                read_only: false,
+            }),
+            call: None,
+            agent: None,
+            cli_session: None,
+        };
+        tokio::task::spawn_blocking(move || desk.pushes_past_review(id, &pending))
+            .await
+            .unwrap_or(false)
+            .then(crate::plan::default_push_refused)
+    }
+
+    /// The boss acting fully that has `id` while the person isn't in it.
+    fn acting_fully_alone(&self, id: Uuid) -> Option<String> {
+        let boss = self.charge_of(id).filter(Charge::live)?.boss;
+        let fully = match crate::grant::is_served(&boss) {
+            true => self
+                .0
+                .served_full
+                .lock()
+                .clone()
+                .is_some_and(|j| j.full_of(&boss).is_some()),
+            false => self.0.state.lock().charges.full.contains_key(&boss),
+        };
+        let now = Utc::now() - chrono::Duration::minutes(charge::PERSON_NOW_MINUTES);
+        let person_in = self.last_input_of(id).is_some_and(|at| at > now)
+            || self.wheel_of(id).is_some_and(Wheel::person);
+        (fully && !person_in).then_some(boss)
+    }
+
+    /// Whether `id`'s request `pending` pushes straight to the default
+    /// branch of the repository it pushes from
+    /// ([`crate::computer::boss::pushes_a_default`]), read now where its
+    /// `cd`s and `git -C` lead from where it runs (where it runs, when that
+    /// isn't a repository; the session's folder, when Desk can't tell where
+    /// it runs), and GitHub requires a pull request to change that branch
+    /// ([`Self::requires_pull_requests`]).
+    fn pushes_past_review(&self, id: Uuid, pending: &crate::model::PendingApproval) -> bool {
+        let (Some(bounds), Ok(view)) = (self.judging_bounds(), self.view(id)) else {
+            return false;
+        };
+        let moved = self.0.state.lock().live.get(&id).is_some_and(|l| l.moved);
+        let facts = charge::facts_of(view.engine, pending, &view, &bounds.home, moved);
+        let charge::What::Command(command) = &facts.what else {
+            return false;
+        };
+        let cwd = facts
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from(&view.cwd));
+        let from = |dir: Option<&std::path::Path>| {
+            dir.and_then(|d| pushing_from(&cwd.join(d)))
+                .or_else(|| pushing_from(&cwd))
+        };
+        crate::computer::boss::pushes_a_default(command, &from, &|repo| {
+            repo.pulls_into
+                .as_ref()
+                .zip(repo.default_branch.as_deref())
+                .is_some_and(|(repo, branch)| self.requires_pull_requests(repo, branch))
+        })
+    }
+
+    /// Whether GitHub requires a pull request to change `repo`'s `branch`,
+    /// as its rulesets (`rules/branches/<branch>`) or its classic
+    /// protection (`branches/<branch>/protection`) say, both read at once
+    /// with the person's own `gh` within [`GITHUB_WITHIN`], and kept for
+    /// [`PROTECTION_FOR`], or [`UNREAD_FOR`] when GitHub couldn't say.
+    /// Unprotected, unreadable, or not the person's to read: no.
+    fn requires_pull_requests(&self, repo: &crate::repos::Repo, branch: &str) -> bool {
+        let key = (repo.key(), branch.to_string());
+        let now = std::time::Instant::now();
+        if let Some(&(until, required)) = self.0.protections.lock().get(&key) {
+            if now < until {
+                return required;
+            }
+        }
+        let env = crate::repos::kept_env(self.login_env());
+        let home = self.home_folder().unwrap_or_default();
+        let gh = crate::repos::program("gh", &home, &env);
+        let until = now + GITHUB_WITHIN;
+        let read = |tail: &[&str]| {
+            let mut cmd = std::process::Command::new(gh.as_ref()?);
+            cmd.args(["api", &github_path(repo, tail)])
+                .env_clear()
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .env("HOME", &home)
+                .env("GH_PROMPT_DISABLED", "1");
+            output_until(cmd, until)
+                .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ok())
+        };
+        let (rules, classic) = std::thread::scope(|s| {
+            let classic = s.spawn(|| read(&["branches", branch, "protection"]));
+            let rules = read(&["rules", "branches", branch]);
+            (rules, classic.join().ok().flatten())
+        });
+        let rules = rules.and_then(|rules| rules.as_array().cloned());
+        let required = rules
+            .iter()
+            .flatten()
+            .any(|rule| rule["type"] == "pull_request")
+            || classic.is_some_and(|p| !p["required_pull_request_reviews"].is_null());
+        let kept = match required || rules.is_some() {
+            true => PROTECTION_FOR,
+            false => UNREAD_FOR,
+        };
+        self.0
+            .protections
+            .lock()
+            .insert(key, (now + kept, required));
+        required
+    }
+
+    /// Whether `id`'s request `approval` pushes past review
+    /// ([`Self::pushes_past_review`]): its repository is read only when its
+    /// words may push.
+    pub fn request_pushes_past_review(&self, id: Uuid, approval: Uuid) -> bool {
+        self.pending_of(id, approval)
+            .filter(|p| {
+                p.request
+                    .as_ref()
+                    .is_some_and(|r| crate::computer::boss::may_push(&r.input.to_string()))
+            })
+            .is_some_and(|p| self.pushes_past_review(id, &p))
+    }
+
     /// Whether a call of `id` Desk doesn't judge safe is asked, for `boss`
     /// (served from a grant) to decide: while it is at Act fully in force,
     /// a live grant of it holds the session, and the session's mode, as
@@ -1046,6 +1228,96 @@ impl Desk {
         Some(bounds)
     }
 
+    /// The class of the riskiest push in `id`'s open request `approval`,
+    /// read as [`Self::boss_answerable`] reads it for `boss`
+    /// ([`crate::computer::boss::PushKind`]); `None` when it is answered,
+    /// isn't a command, or pushes nothing.
+    pub fn push_kind(
+        &self,
+        id: Uuid,
+        approval: Uuid,
+        boss: &str,
+    ) -> Option<crate::computer::boss::PushKind> {
+        let pending = self.pending_of(id, approval)?;
+        match self.judged_facts(id, &pending, boss) {
+            Ok((facts, bounds)) => {
+                charge::push_kind(&facts, &bounds, &crate::computer::boss::resolve_real)
+            }
+            // Not read: a push it may run is unknown, never none.
+            Err(_) => crate::computer::boss::may_push(&pending.detail)
+                .then_some(crate::computer::boss::PushKind::Unknown),
+        }
+    }
+
+    /// The class of `id`'s open request `approval`, read as
+    /// [`Self::push_kind`] reads it for `boss`, in its folder's repository
+    /// as it is now ([`crate::computer::boss::Class`]): anything but a
+    /// command Desk read in full is [`crate::computer::boss::Class::Other`].
+    pub fn request_class(
+        &self,
+        id: Uuid,
+        approval: Uuid,
+        boss: &str,
+    ) -> crate::computer::boss::Class {
+        use crate::computer::boss::{Class, Repo};
+        let Some(pending) = self
+            .pending_of(id, approval)
+            .filter(|p| p.request.as_ref().is_some_and(|r| r.tool == "Bash"))
+        else {
+            return Class::Other;
+        };
+        let Ok((facts, bounds)) = self.judged_facts(id, &pending, boss) else {
+            return Class::Other;
+        };
+        let Some(cwd) = facts.cwd.clone().filter(|_| facts.branch.is_some()) else {
+            return Class::Other;
+        };
+        let aliases = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["config", "-z", "--get-regexp", r"^alias\."])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| aliases_of(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        let is_branch = |b: &str| {
+            git_line(
+                &cwd,
+                &["rev-parse", "-q", "--verify", &format!("refs/heads/{b}")],
+            )
+            .is_some()
+        };
+        let head_pushed = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["merge-base", "--is-ancestor", "HEAD", "@{push}"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let upstream = git_line(&cwd, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
+        // Read only once an alias is met, and then once.
+        let env = self.with_added(&self.0.state.lock().session_env.clone());
+        let listed = std::cell::OnceCell::new();
+        let git_has = |name: &str| {
+            listed
+                .get_or_init(|| git_commands(&self.0.shell, std::path::Path::new(&cwd), &env))
+                .as_ref()
+                .map(|c: &HashSet<String>| c.contains(name))
+        };
+        let repo = Repo {
+            aliases: &aliases,
+            git_has: &git_has,
+            is_branch: &is_branch,
+            head_pushed,
+            upstream: upstream.as_deref().and_then(|u| u.split('/').next()),
+        };
+        charge::class_of(&facts, &bounds, &crate::computer::boss::resolve_real, &repo)
+    }
+
     /// Whether `boss` may let `pending`, a request of `id`, go on itself:
     /// what Desk reads in full and judges safe.
     fn boss_judges(
@@ -1054,6 +1326,40 @@ impl Desk {
         pending: &crate::model::PendingApproval,
         boss: &str,
     ) -> Result<(), charge::Irreversible> {
+        let (facts, bounds) = self.judged_facts(id, pending, boss)?;
+        let top = crate::computer::boss::resolve_real(&facts.own);
+        let tracked = |p: &std::path::Path| {
+            top.as_ref().is_some_and(|top| {
+                p.strip_prefix(top).is_ok_and(|rel| {
+                    std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(top)
+                        .args(["ls-files", "--error-unmatch", "--"])
+                        .arg(rel)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                })
+            })
+        };
+        charge::answerable(
+            &facts,
+            &bounds,
+            &crate::computer::boss::resolve_real,
+            &tracked,
+        )
+    }
+
+    /// What Desk reads of `pending`, a request of `id`, for `boss` to judge
+    /// it by, and where: its folder's repository as it is now.
+    fn judged_facts(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+        boss: &str,
+    ) -> Result<(charge::Facts, charge::Bounds), charge::Irreversible> {
         let no = |why: &str| Err(charge::Irreversible(why.into()));
         let Some(bounds) = self.judging_bounds() else {
             return no("Desk can't judge requests for a boss yet");
@@ -1078,6 +1384,7 @@ impl Desk {
             let own = crate::computer::boss::resolve_real(&facts.own);
             if top.is_some() && top == own {
                 facts.branch = git_line(&cwd, &["symbolic-ref", "--short", "-q", "HEAD"]);
+                facts.push_to = push_to(&cwd);
                 facts.default_branch = git_line(
                     &cwd,
                     &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
@@ -1172,29 +1479,7 @@ impl Desk {
                 }
             }
         }
-        let top = crate::computer::boss::resolve_real(&facts.own);
-        let tracked = |p: &std::path::Path| {
-            top.as_ref().is_some_and(|top| {
-                p.strip_prefix(top).is_ok_and(|rel| {
-                    std::process::Command::new("git")
-                        .arg("-C")
-                        .arg(top)
-                        .args(["ls-files", "--error-unmatch", "--"])
-                        .arg(rel)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success())
-                })
-            })
-        };
-        charge::answerable(
-            &facts,
-            &bounds,
-            &crate::computer::boss::resolve_real,
-            &tracked,
-        )
+        Ok((facts, bounds))
     }
 
     /// Whether `id`'s open request `approval` would change an agent's own
@@ -1337,6 +1622,90 @@ impl Desk {
             .chain(l.codex_asks.iter().map(|a| &a.pending))
             .find(|p| p.id == approval)
             .cloned()
+    }
+
+    /// Cancels the requests of `id` that `boss` decides itself, so it can
+    /// close the session where it acts fully: each a command, file change
+    /// or permissions request Desk was sent whole and the boss may answer,
+    /// never left to the person. Codex's is cancelled and Claude's denied,
+    /// each through [`Self::decide`] as `boss`'s answer. Refused, saying
+    /// why, for a request left to the person (in its terminal, asked of
+    /// them, or a boss served from a grant), a question the session asked
+    /// itself, or where `boss` doesn't act fully. The ids it cancelled;
+    /// none when nothing waits.
+    pub async fn cancel_boss_pending(&self, id: Uuid, boss: &By) -> Result<Vec<Uuid>, DeskError> {
+        use crate::model::Decision;
+        let refuse = |why: &str| Err(DeskError::Conflict(why.into()));
+        if boss.party.kind != PartyKind::Manager {
+            return Err(DeskError::Invalid(
+                "only a boss cancels a request to close its session".into(),
+            ));
+        }
+        if crate::grant::is_served(&boss.party.id) {
+            return refuse(
+                "a boss served from a grant leaves its sessions' requests to the person",
+            );
+        }
+        if !self.acts_fully_in(id, &boss.party.id) && !self.full_of(&boss.party.id).unbound {
+            return refuse("only a boss acting fully cancels a request to close a session");
+        }
+        if !self
+            .charge_of(id)
+            .is_some_and(|c| c.live() && c.boss == boss.party.id)
+        {
+            return refuse("it isn't a session this boss runs");
+        }
+        let view = self.view(id)?;
+        if view.state == SessionState::Asking || view.asked.is_some() {
+            return refuse("it's asking something of its own; that's the person's to answer");
+        }
+        let pending: Vec<(crate::model::PendingApproval, bool)> = {
+            let st = self.0.state.lock();
+            let Some(l) = st.live.get(&id) else {
+                return Ok(Vec::new());
+            };
+            if l.open_question.is_some()
+                || l.codex_question.is_some()
+                || l.holder().is_some_and(|h| h.question)
+            {
+                return refuse("it's asking something of its own; that's the person's to answer");
+            }
+            // Codex's front request is one of its asks: cancelled once.
+            l.pending
+                .iter()
+                .filter(|p| !l.codex_asks.iter().any(|a| a.pending.id == p.id))
+                .map(|p| (p.clone(), false))
+                .chain(l.codex_asks.iter().map(|a| (a.pending.clone(), true)))
+                .collect()
+        };
+        for (p, _) in &pending {
+            if !p.answerable || p.request.is_none() || p.options.is_some() {
+                return refuse("its request waits on the person; it's theirs to answer");
+            }
+            let key = crate::open_item::approval_key(&id.to_string(), &p.id.to_string());
+            if self
+                .0
+                .store
+                .item_ever_keyed(&boss.party.id, &key)
+                .await
+                .map_err(DeskError::Internal)?
+            {
+                return refuse("its request was left to the person; it's theirs to answer");
+            }
+        }
+        pending
+            .into_iter()
+            .map(|(p, codex)| {
+                let cancel =
+                    codex && (p.choices.is_empty() || p.choices.contains(&Decision::Cancel));
+                let decision = match cancel {
+                    true => Decision::Cancel,
+                    false => Decision::Deny,
+                };
+                self.decide(id, p.id, decision, Some(boss.clone()))
+                    .map(|_| p.id)
+            })
+            .collect()
     }
 
     /// Whether `boss` may make `decision` on `id`'s request `approval`:
@@ -2075,30 +2444,75 @@ fn has_hooks(own: &std::path::Path) -> bool {
 /// How long `origin` has to say where its default branch is.
 const LS_REMOTE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// [`git_line`], given `within` to answer, never asking for a password or
-/// a passphrase; `None` when it doesn't answer in time.
-fn git_line_within(
-    dir: &std::path::Path,
-    args: &[&str],
-    within: std::time::Duration,
-) -> Option<String> {
+/// How long GitHub has to say how a branch is protected.
+const GITHUB_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long what GitHub said of a branch's protection is kept.
+const PROTECTION_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How long a branch's protection GitHub couldn't say is taken as none.
+const UNREAD_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// GitHub's REST path for `repo` and `tail`, each of `tail` one segment
+/// however it is spelled (a branch's `#`, `%` or `/`).
+fn github_path(repo: &crate::repos::Repo, tail: &[&str]) -> String {
+    let mut url = url::Url::parse("https://api.github.com").expect("a base");
+    url.path_segments_mut()
+        .expect("a base")
+        .extend(["repos", repo.owner.as_str(), repo.name.as_str()])
+        .extend(tail);
+    url.path().trim_start_matches('/').to_string()
+}
+
+/// What a push from `dir` reads of its repository
+/// ([`crate::computer::boss::Pushing`]): none outside one.
+fn pushing_from(dir: &std::path::Path) -> Option<crate::computer::boss::Pushing> {
+    git_line(dir, &["rev-parse", "--show-toplevel"])?;
+    let default_branch = git_line(
+        dir,
+        &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
+    )
+    .map(|d| d.strip_prefix("origin/").map(str::to_string).unwrap_or(d));
+    let published = default_branch.as_deref().is_some_and(|d| {
+        git_line(
+            dir,
+            &[
+                "rev-parse",
+                "-q",
+                "--verify",
+                &format!("refs/remotes/origin/{d}"),
+            ],
+        )
+        .is_some()
+    });
+    let pulls_into = git_line(dir, &["remote", "get-url", "--push", "origin"])
+        .as_deref()
+        .and_then(crate::repos::repo_of)
+        .filter(|r| published && r.host == "github.com");
+    Some(crate::computer::boss::Pushing {
+        branch: git_line(dir, &["symbolic-ref", "--short", "-q", "HEAD"]),
+        default_branch,
+        push_to: push_to(dir),
+        pulls_into,
+    })
+}
+
+/// What `cmd` prints, read as it prints it, once it ends well before
+/// `until`: none when it fails, or is killed for taking longer.
+fn output_until(mut cmd: std::process::Command, until: std::time::Instant) -> Option<String> {
     use std::io::Read;
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        cmd.env(
-            "GIT_SSH_COMMAND",
-            "ssh -o BatchMode=yes -o ConnectTimeout=5",
-        );
-    }
-    let mut child = cmd.spawn().ok()?;
-    let until = std::time::Instant::now() + within;
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (said, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = said.send(stdout.read_to_string(&mut out).map(|_| out));
+    });
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
@@ -2111,10 +2525,97 @@ fn git_line_within(
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
         }
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    heard
+        .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+        .ok()?
+        .ok()
+}
+
+/// [`git_line`], given `within` to answer, never asking for a password or
+/// a passphrase; `None` when it doesn't answer in time.
+fn git_line_within(
+    dir: &std::path::Path,
+    args: &[&str],
+    within: std::time::Duration,
+) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=5",
+        );
+    }
+    let out = output_until(cmd, std::time::Instant::now() + within)?;
     let line = out.lines().next().unwrap_or_default().trim().to_string();
     (!line.is_empty()).then_some(line)
+}
+
+/// Git's own commands and those it finds where a session finds them: in
+/// `cwd`, through its login `shell` (`-lc`, as Codex runs its commands)
+/// with `env`, so an external `git-<name>` on a path the shell's profile
+/// sets counts. None when that shell can't say within [`GIT_WITHIN`].
+fn git_commands(
+    shell: &str,
+    cwd: &std::path::Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Option<HashSet<String>> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(shell)
+        .args(["-lc", "git --list-cmds=main,others"])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let until = std::time::Instant::now() + GIT_WITHIN;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if std::time::Instant::now() >= until => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let commands = commands_of(&out);
+    (!commands.is_empty()).then_some(commands)
+}
+
+/// How long a session's login shell has to say git's commands.
+const GIT_WITHIN: Duration = Duration::from_secs(5);
+
+/// The commands `git --list-cmds` says, one a line.
+fn commands_of(listed: &str) -> HashSet<String> {
+    listed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Git's aliases from `git config -z --get-regexp ^alias\.`: each entry
+/// its key, a newline, then its value whole, however many lines it has.
+fn aliases_of(z: &str) -> HashMap<String, String> {
+    z.split('\0')
+        .filter_map(|e| {
+            let (k, v) = e.split_once('\n')?;
+            Some((k.strip_prefix("alias.")?.to_string(), v.to_string()))
+        })
+        .collect()
 }
 
 /// Every line git prints in `dir`; none when it can't say.
@@ -2136,6 +2637,27 @@ fn git_lines(dir: &std::path::Path, args: &[&str]) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Where a bare `git push` in `dir` sends its branch, as git's `@{push}`
+/// says (`origin/feat/x`): none when its config doesn't say plainly
+/// (`push.default` of `matching` or `nothing`, a remote's own push
+/// refspecs) or git can't tell.
+fn push_to(dir: &std::path::Path) -> Option<String> {
+    let default = git_line(dir, &["config", "push.default"]);
+    let refspecs = git_lines(dir, &["config", "--get-regexp", r"^remote\..*\.push$"]);
+    if matches!(default.as_deref(), Some("matching" | "nothing")) || !refspecs.is_empty() {
+        return None;
+    }
+    git_line(
+        dir,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{push}",
+        ],
+    )
 }
 
 /// One line git prints in `dir`, or `None` when it can't say.

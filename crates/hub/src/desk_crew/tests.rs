@@ -337,27 +337,46 @@ async fn desk_as(
     bosses: workforce_desk::grant::BossOptions,
     sight: workforce_desk::SightOptions,
 ) -> Desk {
+    let options = Options {
+        bosses,
+        sight,
+        ..options(dir, claude, codex)
+    };
+    desk_on(pool, options, floor).await
+}
+
+/// A desk's options under `dir`, its Claude Code `claude` and Codex `codex`.
+fn options(dir: &Path, claude: PathBuf, codex: PathBuf) -> Options {
+    Options {
+        programs: BTreeMap::from([
+            (workforce_desk::engine::Engine::Claude, claude),
+            (workforce_desk::engine::Engine::Codex, codex),
+        ]),
+        env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        run_dir: dir.join("run"),
+        scrollback_bytes: 4096,
+        approval_timeout: Duration::from_secs(60),
+        restore: RestorePolicy::Off,
+        adopt_every: None,
+        holder: None,
+        hub_internal: Default::default(),
+        account_keys: None,
+        line_reach: workforce_desk::line::Reach::Group,
+        memory: Default::default(),
+        bosses: Default::default(),
+        sight: Default::default(),
+    }
+}
+
+/// A desk started with `options` and `floor`.
+async fn desk_on(
+    pool: workforce_postgres::PostgresPool,
+    options: Options,
+    floor: workforce_desk::Floor,
+) -> Desk {
     Desk::start(
         DeskStore::with_pool(pool).await.unwrap(),
-        Options {
-            programs: BTreeMap::from([
-                (workforce_desk::engine::Engine::Claude, claude),
-                (workforce_desk::engine::Engine::Codex, codex),
-            ]),
-            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
-            run_dir: dir.join("run"),
-            scrollback_bytes: 4096,
-            approval_timeout: Duration::from_secs(60),
-            restore: RestorePolicy::Off,
-            adopt_every: None,
-            holder: None,
-            hub_internal: Default::default(),
-            account_keys: None,
-            line_reach: workforce_desk::line::Reach::Group,
-            memory: Default::default(),
-            bosses,
-            sight,
-        },
+        options,
         floor,
         CancellationToken::new(),
     )
@@ -412,6 +431,24 @@ pub(crate) async fn eventually<T>(what: &str, mut check: impl AsyncFnMut() -> Op
     panic!("{what} never happened");
 }
 
+/// A turn of its own in `boss`'s session `session`, begun once no other
+/// holds it, with the inbox its follow-ups reach.
+pub(crate) async fn hold_session(
+    boss: &AgentService,
+    session: &str,
+) -> (crate::live_turns::LiveTurn, crate::serve::TurnInbox) {
+    eventually("the session held", async || {
+        boss.begin_live_turn(
+            session,
+            workforce_agent::tools::approval::SelfServe::answerable_if(false),
+            None,
+        )
+        .await
+        .ok()
+    })
+    .await
+}
+
 struct Anyone;
 
 #[async_trait::async_trait]
@@ -447,6 +484,7 @@ pub(crate) async fn new_session(
             account: None,
             env: Default::default(),
             group: None,
+            review_of: None,
         },
         Some(By::you()),
     )
@@ -1404,6 +1442,96 @@ async fn the_overseer_messages_the_crew_within_the_loop_guard() {
     .await;
 }
 
+/// A message to an agent whose DM is mid-turn waits for that turn, the
+/// overseer's taking the agent's mind only once the DM is free, and reaches
+/// it once the turn ends. The person's go-ahead that can't get there is
+/// told to them in that DM; the overseer's, to the overseer in its picture.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_an_agent_mid_turn_waits_for_it_and_a_lost_go_ahead_is_told() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, _s) = agent(dir.path(), "scout", "Nearly done.").await;
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "scout")
+            .unwrap();
+        scout.sessions.save(&dm).unwrap();
+        let (overseer, crew, _d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"act\"\n",
+            &[Arc::clone(&scout)],
+        )
+        .await;
+        eventually("the overseer's tools", async || {
+            overseer.tools.has("crew.nudge").then_some(())
+        })
+        .await;
+        let nudge = |message: &str| super::actions::Action::Nudge {
+            to: super::actions::Target::Agent("scout".into()),
+            message: message.into(),
+            reply_to: None,
+        };
+        let in_dm = |said: &str| {
+            scout
+                .sessions
+                .find(DESK_CHANNEL, PERSON)
+                .unwrap()
+                .is_some_and(|dm| dm.messages.iter().any(|m| m.content.contains(said)))
+        };
+
+        let (running, _) = hold_session(&scout, &dm.id).await;
+        let by = crew.by_overseer("Quiet for 40 min.").unwrap();
+        let done = crew
+            .perform(&nudge("How is the staging check going?"), by)
+            .await;
+        assert_eq!(done.as_deref(), Ok("asked Scout"), "{done:?}");
+        let yes = crew.perform(&nudge("Ship the docs fix."), By::you()).await;
+        assert!(yes.is_ok(), "{yes:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!in_dm("How is the staging check going?") && !in_dm("Ship the docs fix."));
+        assert!(
+            crew.mind_holder("scout").is_none(),
+            "no mind is held while the DM is busy"
+        );
+        drop(running);
+        for said in ["How is the staging check going?", "Ship the docs fix."] {
+            eventually("the message reaches Scout", async || {
+                in_dm(said).then_some(())
+            })
+            .await;
+        }
+
+        let (_running, _) = hold_session(&scout, &dm.id).await;
+        crew.set_mind_wait_max(Duration::from_millis(300));
+        let yes = crew
+            .perform(&nudge("Merge the guide fix."), By::you())
+            .await;
+        assert!(yes.is_ok(), "{yes:?}");
+        eventually("the person told", async || {
+            in_dm("Your go-ahead “Merge the guide fix.” didn't reach Scout").then_some(())
+        })
+        .await;
+
+        let by = crew.by_overseer("Quiet for an hour.").unwrap();
+        let done = crew.perform(&nudge("Rebase the guide."), by).await;
+        assert_eq!(done.as_deref(), Ok("asked Scout"), "{done:?}");
+        assert!(crate::shutdown::settling() >= 1, "the drain waits for it");
+        let told = eventually("the overseer told", async || {
+            crew.desk
+                .picture_recent_for(overseer.agent_id.as_str(), 20)
+                .into_iter()
+                .find(|r| r.what == workforce_desk::picture::What::Undelivered)
+        })
+        .await;
+        assert_eq!(told.text, "to Scout “Rebase the guide.”");
+        assert!(told.said(chrono_tz::UTC).contains("never reached it"));
+        assert!(!in_dm("Rebase the guide."));
+    })
+    .await;
+}
+
 /// At level act the overseer hands an agent nothing on its own, however it
 /// words it: an agent acts on a message under its own permissions, which can
 /// reach outside Desk unasked. What it sends a session Desk started goes at
@@ -2050,14 +2178,19 @@ mod holds;
 
 mod goal_checks;
 mod goals;
+mod handed;
+mod knows_loop;
+mod plan_finish;
 mod plan_watch;
 mod plans;
 
 mod act_fully;
+mod ships;
 
 mod act_fully_budget;
 
 mod decides_at_once;
+mod standing;
 
 mod answers_questions;
 mod assignments;
@@ -3905,6 +4038,10 @@ async fn every_turn_of_the_boss_is_given_the_same_block_and_its_posts_survive_a_
         let mut account = workforce_desk::account::Account::new(s.id, "", chrono::Utc::now());
         account.purpose = PURPOSE.into();
         account.now = "Waiting for CI on the fix.".into();
+        // Desk's model wrote it: Desk's own summary (one written plainly
+        // from the session's words is the session's,
+        // `a_plain_account_is_the_sessions_words_and_a_models_is_desks`).
+        account.by_model = true;
         d.store().session_account_put(&account).await.unwrap();
         // The boss told the person something, then its DM rolled over.
         let mut dm = overseer
@@ -3930,14 +4067,15 @@ async fn every_turn_of_the_boss_is_given_the_same_block_and_its_posts_survive_a_
                 block.contains(POST),
                 "{turn}: the post survives the rollover: {block}"
             );
+            // Desk's own notes: fenced as data that arms nothing.
             assert!(
-                block.contains("<<<EXTERNAL_UNTRUSTED_CONTENT_"),
-                "{turn}: fenced as data"
+                block.contains("<<<OWN_DATA_") && !block.contains("EXTERNAL_UNTRUSTED_CONTENT"),
+                "{turn}: fenced as data: {block}"
             );
             // Told to check a STALE summary first, outside the fence.
             let check = block.find(super::context::CHECK_FIRST);
             assert!(
-                check.is_some_and(|at| at < block.find("<<<EXTERNAL_UNTRUSTED_CONTENT_").unwrap()),
+                check.is_some_and(|at| at < block.find("<<<OWN_DATA_").unwrap()),
                 "{turn}: {block}"
             );
         }
@@ -5021,11 +5159,21 @@ mod board {
                 table.contains("| ACM-1 | Add the date picker | ready |  |  |"),
                 "{table}"
             );
+            // A session started on no prompt Desk judged is named apart,
+            // as its own words.
             assert!(
                 table.contains(&format!(
-                    "| ACM-3 | Fix the flaky test | doing | acme-web (session {}) |  |",
+                    "| ACM-3 | Fix the flaky test | doing | (session {}) |  |",
                     s.id
                 )),
+                "{table}"
+            );
+            assert!(
+                super::knows_loop::fenced_as(
+                    table,
+                    &format!("- session {}: acme-web", s.id),
+                    "EXTERNAL_UNTRUSTED_CONTENT"
+                ),
                 "{table}"
             );
             assert!(

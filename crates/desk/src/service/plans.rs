@@ -31,6 +31,7 @@ use crate::plan::{
     Problem, Progress, Revision, Snapshot, Start, TicketEdit,
 };
 use crate::plan_store::{Adopt, BeginStart, Claim, Runs, Starting};
+use crate::scope;
 use workforce_core::budget::{BudgetScope, Standing};
 
 /// What a ticket's session is told when a session worked on it before
@@ -54,6 +55,8 @@ pub struct PlanSummary {
     #[serde(flatten)]
     pub plan: Plan,
     pub boss_name: String,
+    /// What the person calls its group; none in Ungrouped.
+    pub group_name: Option<String>,
     /// Why it is paused, in the person's words, while it is.
     pub paused_why: Option<String>,
     pub progress: Progress,
@@ -66,6 +69,10 @@ pub struct PlanSummary {
     /// How many sessions it runs at once: its own limit within its boss's,
     /// as its runner counts them; none while no boss of it oversees.
     pub limit: Option<usize>,
+    /// What its pause asks the person, as the chat carries it, while the
+    /// plan limit pauses it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<crate::open_item::MentionedItem>,
 }
 
 /// A plan's ticket as its card shows it.
@@ -101,6 +108,17 @@ pub struct PlanTicketView {
     pub session_closed: bool,
 }
 
+/// A plan moved to another group, and why its running sessions weren't
+/// moved with it, when they weren't.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Regrouped {
+    #[serde(flatten)]
+    pub plan: PlanDetail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmoved: Option<String>,
+}
+
 /// A plan in full: its tickets, its waves, and every revision.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,7 +147,7 @@ pub struct NewPlan {
     pub parallel: Option<i16>,
     /// The engine of a ticket that names none: the boss's default.
     pub engine: Engine,
-    /// The boss's group; none is the main boss's.
+    /// The group its work belongs to; none is Ungrouped.
     pub group: Option<String>,
     /// What it may spend, as the boss proposes it.
     pub budget: Option<PlanBudget>,
@@ -258,6 +276,15 @@ pub enum OnDrop {
     Leave,
 }
 
+/// How a plan is stopped before it is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopping {
+    /// Its tickets not started are dropped; its working sessions as `OnDrop` says.
+    Drop(OnDrop),
+    /// Its tickets stay as they are; its working sessions go on as the person's.
+    End,
+}
+
 fn internal(e: eyre::Report) -> DeskError {
     DeskError::Internal(e)
 }
@@ -343,9 +370,9 @@ impl Desk {
     fn paused_why(&self, p: &Plan) -> Option<String> {
         let why = p.paused?;
         let said = match why {
-            Paused::StartFailing => p.paused_why.clone(),
+            Paused::StartFailing | Paused::PlanLimit => p.paused_why.clone(),
             Paused::Budget => self
-                .plan_starts_held(p.group.as_deref(), p.id)
+                .plan_starts_held(self.live_group(p), p.id)
                 .map(|(_, ask)| ask)
                 .filter(|a| !a.is_empty()),
             Paused::BossHeld => self
@@ -408,18 +435,48 @@ impl Desk {
         Ok((tickets, runs, starting))
     }
 
+    /// Whether a plan ticket's `session` is at work ([`SessionState::busy`]),
+    /// as [`plan::holding`] reads it: one here by its state now, one on a
+    /// machine (`machine/id`, whose state is read there) as at work.
+    pub fn session_busy(&self, session: &str) -> bool {
+        match Uuid::parse_str(session) {
+            Ok(id) => self.view(id).is_ok_and(|v| v.state.busy()),
+            Err(_) => true,
+        }
+    }
+
     async fn plan_summary(&self, p: Plan) -> Result<PlanSummary, DeskError> {
         let tickets = self.plan_tickets(p.id).await?;
         let budget = self.applied(&p).await?.budget;
         Ok(PlanSummary {
             boss_name: self.plan_boss_name(&p),
+            group_name: p.group.as_deref().and_then(|g| self.group_name(g)),
             paused_why: self.paused_why(&p),
-            progress: plan::progress(&tickets),
+            progress: plan::progress(&tickets, |s| self.session_busy(s)),
             budget,
             held: self.plan_held(&p),
             limit: self.plan_limit(&p),
+            ask: self.plan_ask(&p).await?,
             plan: p,
         })
+    }
+
+    /// What `p`'s plan-limit pause asks the person, while it is paused so.
+    async fn plan_ask(
+        &self,
+        p: &Plan,
+    ) -> Result<Option<crate::open_item::MentionedItem>, DeskError> {
+        if p.paused != Some(Paused::PlanLimit) {
+            return Ok(None);
+        }
+        Ok(self
+            .0
+            .store
+            .items_keyed_from(&plan::limit_prefix(p.id))
+            .await
+            .map_err(internal)?
+            .first()
+            .map(|i| i.mention_at(true)))
     }
 
     /// How many sessions `p` runs at once ([`PlanSummary::limit`]).
@@ -432,7 +489,7 @@ impl Desk {
         if matches!(p.state, PlanState::Done | PlanState::Dropped) {
             return None;
         }
-        self.plan_starts_held(p.group.as_deref(), p.id)
+        self.plan_starts_held(self.live_group(p), p.id)
             .map(|(_, ask)| ask)
     }
 
@@ -531,17 +588,28 @@ impl Desk {
             waves: plan::waves(&rows),
             summary: PlanSummary {
                 boss_name: self.plan_boss_name(&p),
+                group_name: p.group.as_deref().and_then(|g| self.group_name(g)),
                 paused_why: self.paused_why(&p),
-                progress: plan::progress(&rows),
+                progress: plan::progress(&rows, |s| self.session_busy(s)),
                 budget: applied.budget.clone(),
                 held: self.plan_held(&p),
                 limit: self.plan_limit(&p),
+                ask: self.plan_ask(&p).await?,
                 plan: p,
             },
             tickets: shown,
             revisions,
             spend,
         })
+    }
+
+    /// How `p` closes now its work is done ([`plan::closing`]), as its
+    /// tickets stand; none while some is left.
+    pub async fn plan_closing(&self, p: &Plan) -> Result<Option<plan::Closing>, DeskError> {
+        if !matches!(p.state, PlanState::Running | PlanState::Paused) {
+            return Ok(None);
+        }
+        Ok(plan::closing(p, &self.plan_tickets(p.id).await?))
     }
 
     /// Whether a ticket on this computer may run in a folder: one there, or
@@ -601,6 +669,7 @@ impl Desk {
                 boss: s.plan.boss,
                 boss_name: s.boss_name,
                 state: s.plan.state,
+                paused: s.plan.paused,
                 paused_why: s.paused_why,
                 progress: s.progress,
             })
@@ -704,6 +773,11 @@ impl Desk {
     /// Writes `p`, keeps its need, and announces it.
     async fn plan_saved(&self, p: &Plan) -> Result<PlanDetail, DeskError> {
         self.0.store.put_plan(p).await.map_err(internal)?;
+        self.plan_heard(p).await
+    }
+
+    /// Keeps `p`'s need, as it is stored, and announces it.
+    async fn plan_heard(&self, p: &Plan) -> Result<PlanDetail, DeskError> {
         self.plan_awaits(p).await;
         let detail = self.plan_detail(p.clone()).await?;
         self.announce(DeskEvent::Plan {
@@ -759,6 +833,7 @@ impl Desk {
         by: &By,
     ) -> Result<PlanDetail, DeskError> {
         let _write = self.0.plan_write.lock().await;
+        self.named_group(new.group.as_deref())?;
         let mut draft = new.draft;
         let goal = draft.goal.clone();
         self.take_sessions_on(
@@ -817,9 +892,9 @@ impl Desk {
         let b = match new.board.or(first_taken) {
             Some(id) => {
                 let b = self.board_of(id).await?;
-                if b.group != new.group {
+                if !self.in_scope(b.group.as_deref(), new.group.as_deref()) {
                     return Err(DeskError::Invalid(
-                        "That board isn't in the group you run.".into(),
+                        "That board isn't in a group the plan's boss runs.".into(),
                     ));
                 }
                 b
@@ -835,12 +910,15 @@ impl Desk {
         let p = Plan {
             id: Uuid::new_v4(),
             board: b.id,
-            group: b.group.clone(),
+            group: new.group.clone(),
             boss: boss.id.clone(),
             goal: s.goal.clone(),
             state: PlanState::Proposed,
             paused: None,
             paused_why: None,
+            paused_until: None,
+            paused_at: None,
+            paused_for: None,
             parallel: new.parallel,
             revision: 1,
             approved_revision: None,
@@ -938,6 +1016,11 @@ impl Desk {
             summary,
             snapshot: s.clone(),
         };
+        for (t, _) in &rows {
+            self.stamp_written(t.id, by, true).await.map_err(internal)?;
+        }
+        // Its goal and the briefs it holds are its boss's words.
+        self.stamp_written(p.id, by, true).await.map_err(internal)?;
         if let Err(e) = self.0.store.add_plan(&p, &mut rows, &adopt, &r).await {
             return Err(self.adopt_failed(e, None).await);
         }
@@ -987,7 +1070,7 @@ impl Desk {
             }
             let outside = || {
                 DeskError::Invalid(format!(
-                    "Ticket {} takes on a ticket that isn't on a board of the plan's group.",
+                    "Ticket {} takes on a ticket that isn't on a board of a group the plan's boss runs.",
                     i + 1
                 ))
             };
@@ -996,7 +1079,7 @@ impl Desk {
                 Err(DeskError::NotFound) => return Err(outside()),
                 Err(e) => return Err(e),
             };
-            if self.board_of(t.board).await?.group.as_deref() != group {
+            if !self.in_scope(self.board_of(t.board).await?.group.as_deref(), group) {
                 return Err(outside());
             }
             let why = match d.session {
@@ -1327,13 +1410,30 @@ impl Desk {
                 }
             }
         }
-        // Only the needs the plan added go; one the person or the tracker
-        // had stays, as does one its issue has there now too.
+        let unneeded = self.plan_unneeded(p.id, id).await?;
+        self.0
+            .store
+            .release_ticket(p.id, id, &unneeded)
+            .await
+            .map_err(internal)?;
+        self.announce_tickets(unneeded.iter().map(|(a, _)| *a).chain([id]))
+            .await;
+        Ok(())
+    }
+
+    /// The needs plan `plan` added that `ticket` is in which go with the
+    /// plan: one the person or the tracker had stays, as does one its issue
+    /// has there now too.
+    async fn plan_unneeded(
+        &self,
+        plan: Uuid,
+        ticket: Uuid,
+    ) -> Result<Vec<(Uuid, Uuid)>, DeskError> {
         let mut unneeded = Vec::new();
         for (a, b) in self
             .0
             .store
-            .plan_added_needs(p.id, id)
+            .plan_added_needs(plan, ticket)
             .await
             .map_err(internal)?
         {
@@ -1348,20 +1448,18 @@ impl Desk {
                 unneeded.push((a, b));
             }
         }
-        self.0
-            .store
-            .release_ticket(p.id, id, &unneeded)
-            .await
-            .map_err(internal)?;
-        let touched = unneeded.iter().map(|(a, _)| *a).chain([id]);
-        for t in touched.collect::<HashSet<_>>() {
+        Ok(unneeded)
+    }
+
+    /// Announces each of `ids`' tickets as it now is, once.
+    async fn announce_tickets(&self, ids: impl IntoIterator<Item = Uuid>) {
+        for t in ids.into_iter().collect::<HashSet<_>>() {
             if let Ok(v) = self.ticket(t).await {
                 self.announce(DeskEvent::Ticket {
                     ticket: Box::new(v),
                 });
             }
         }
-        Ok(())
     }
 
     /// The board a plan in `group` goes on: the group's first, or one made
@@ -1453,9 +1551,9 @@ impl Desk {
 
     /// Re-files plan `id` on board `board`, as `by`: every ticket of it
     /// moves there under a new key, still in the plan, with what it needs,
-    /// its links, history and whoever has it. The board is in the plan's
-    /// group and one of Desk's own; nothing moves while a ticket of it is
-    /// starting.
+    /// its links, history and whoever has it. The board is one of Desk's
+    /// own, in a group the plan's boss runs; nothing moves while a ticket
+    /// of it is starting.
     pub async fn move_plan(&self, id: Uuid, board: Uuid, by: &By) -> Result<PlanDetail, DeskError> {
         let _write = self.0.plan_write.lock().await;
         let mut p = self.plan_of(id).await?;
@@ -1463,9 +1561,9 @@ impl Desk {
             return self.plan_detail(p).await;
         }
         let to = self.board_of(board).await?;
-        if to.group != p.group {
+        if !self.in_scope(to.group.as_deref(), p.group.as_deref()) {
             return Err(DeskError::Invalid(format!(
-                "{} isn't in the plan's group: name a board of that group, or pass new_board to make one there.",
+                "{} isn't in a group the plan's boss runs: name a board of one, or pass new_board to make one there.",
                 to.name
             )));
         }
@@ -1541,6 +1639,228 @@ impl Desk {
             ),
         );
         self.plan_saved(&p).await
+    }
+
+    /// Moves plan `id` to `group` (none: Ungrouped), as `by`: the group its
+    /// work belongs to, where the sessions it starts from now on start. Its
+    /// sessions still in its old group move there too; its tickets stay on
+    /// their boards, under their keys. Only to a group its boss runs (as
+    /// its group's scope, when its boss isn't one now).
+    pub async fn regroup_plan(
+        &self,
+        id: Uuid,
+        group: Option<String>,
+        by: &By,
+    ) -> Result<Regrouped, DeskError> {
+        let _write = self.0.plan_write.lock().await;
+        let _one = self.0.plan_starting.lock().await;
+        let mut p = self.plan_of(id).await?;
+        let name = self.named_group(group.as_deref())?;
+        if matches!(p.state, PlanState::Done | PlanState::Dropped) {
+            return Err(DeskError::Invalid(
+                "A finished plan stays where it was.".into(),
+            ));
+        }
+        if p.group == group {
+            return Ok(Regrouped {
+                plan: self.plan_detail(p).await?,
+                unmoved: None,
+            });
+        }
+        let bossed = self.bossed();
+        let theirs = scope::scope_of(group.as_deref(), &bossed);
+        let ours = self
+            .scope_of_boss(&p.boss)
+            .unwrap_or_else(|| scope::scope_of(p.group.as_deref(), &bossed));
+        if ours != theirs {
+            return Err(DeskError::Conflict(
+                match self.boss_of(&theirs) {
+                    Some(b) => format!(
+                        "{name} is {}'s to run, not this plan's boss's: a plan moves only between groups its own boss runs.",
+                        b.name
+                    ),
+                    None => format!(
+                        "No boss runs {name}: a plan moves only between groups its own boss runs."
+                    ),
+                },
+            ));
+        }
+        let layout = self.layout();
+        let moving: Vec<String> = self
+            .0
+            .store
+            .plan_tickets(p.id)
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .filter(|t| matches!(t.state, TicketState::Doing | TicketState::Review))
+            .filter_map(|t| t.assignee.filter(|a| a.kind == PartyKind::Session))
+            .map(|a| format!("session:{}", a.id))
+            .filter(|item| scope::group_of(item, &layout) == p.group.as_deref())
+            .collect();
+        p.group = group;
+        p.updated_at = crew::now();
+        self.plan_note(
+            &p,
+            by,
+            Kind::PlanChanged,
+            format!("moved the plan to {name}: {}", crew::one_line(&p.goal, 120)),
+        );
+        let plan = self.plan_saved(&p).await?;
+        let to = p.group.as_deref().unwrap_or(super::UNGROUPED);
+        let unmoved = match moving.is_empty() {
+            true => None,
+            false => self
+                .change_layout(|l| {
+                    moving
+                        .iter()
+                        .try_fold(l.clone(), |l, item| l.put(item, to, None))
+                })
+                .await
+                .err()
+                .map(|e| {
+                    tracing::warn!(plan = %p.id, error = %e, "a plan's sessions weren't moved to its group");
+                    let said = format!("Its running sessions stayed where they were: {e}");
+                    self.plan_note(
+                        &p,
+                        &By::desk("Moving its sessions failed."),
+                        Kind::PlanChanged,
+                        format!("{said} ({})", crew::one_line(&p.goal, 120)),
+                    );
+                    said
+                }),
+        };
+        Ok(Regrouped { plan, unmoved })
+    }
+
+    /// What the person calls `group` (none: Ungrouped), when the sidebar
+    /// has it.
+    fn named_group(&self, group: Option<&str>) -> Result<String, DeskError> {
+        match group {
+            None => Ok(super::UNGROUPED_NAME.into()),
+            Some(g) => self
+                .group_name(g)
+                .ok_or_else(|| DeskError::Invalid("The sidebar has no such group.".into())),
+        }
+    }
+
+    /// Whether rows of groups `a` and `b` are the same boss's.
+    fn in_scope(&self, a: Option<&str>, b: Option<&str>) -> bool {
+        let bossed = self.bossed();
+        scope::scope_of(a, &bossed) == scope::scope_of(b, &bossed)
+    }
+
+    /// The group plan `p`'s calls to the person's machines go under: its
+    /// group, when that is a boundary; none in the main overseer's part,
+    /// whose plans run in grants of their own there.
+    pub fn relay_group<'a>(&self, p: &'a Plan) -> Option<&'a str> {
+        self.live_group(p).filter(|g| self.bossed().contains(*g))
+    }
+
+    /// Plan `p`'s group while the sidebar has it; none (Ungrouped) once it
+    /// is deleted.
+    pub fn live_group<'a>(&self, p: &'a Plan) -> Option<&'a str> {
+        p.group
+            .as_deref()
+            .filter(|g| self.layout().groups.iter().any(|x| x.id == *g))
+    }
+
+    /// The repository each of `tickets`' folders is in on this computer
+    /// (none outside the home folder, or for the home folder's own), for
+    /// [`Self::work_group`].
+    pub async fn checkouts(
+        &self,
+        tickets: &[DraftTicket],
+    ) -> Vec<Option<crate::plan_group::Found>> {
+        let none = vec![None; tickets.len()];
+        let Some(home) = self.home_folder().and_then(|h| h.canonicalize().ok()) else {
+            return none;
+        };
+        let folders: Vec<std::path::PathBuf> =
+            tickets.iter().map(|t| t.folder.clone().into()).collect();
+        tokio::task::spawn_blocking(move || {
+            let inside = |p: &std::path::Path| p.starts_with(&home) && p != home;
+            folders
+                .iter()
+                .map(|f| {
+                    let r = crate::folders::repo_around(f, &inside)?;
+                    let below = f.canonicalize().ok()?;
+                    Some(crate::plan_group::Found {
+                        root: r.root.file_name()?.to_string_lossy().into_owned(),
+                        remote: r.remote,
+                        below: below
+                            .strip_prefix(&r.top)
+                            .ok()?
+                            .to_string_lossy()
+                            .into_owned(),
+                    })
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or(none)
+    }
+
+    /// The group `tickets`' work belongs to among the groups `sees` lets
+    /// a boss use ([`crate::plan_group::pick`]), by this computer's open
+    /// sessions and the repositories `found` for them ([`Self::checkouts`]).
+    pub fn work_group(
+        &self,
+        tickets: &[DraftTicket],
+        found: &[Option<crate::plan_group::Found>],
+        sees: impl Fn(Option<&str>) -> bool,
+    ) -> Option<crate::plan_group::Picked> {
+        use crate::plan_group::{pick, Choice, Work, Working};
+        let layout = self.layout();
+        let groups: Vec<Choice> = layout
+            .groups
+            .iter()
+            .filter(|g| sees(Some(&g.id)))
+            .map(|g| Choice {
+                id: &g.id,
+                name: &g.name,
+            })
+            .collect();
+        let views = self.list();
+        let working: Vec<Working> = views
+            .iter()
+            .filter(|v| !matches!(v.state, crate::model::SessionState::Closed))
+            .filter_map(|v| {
+                v.group.as_ref().map(|g| Working {
+                    cwd: &v.cwd,
+                    group: &g.id,
+                })
+            })
+            .collect();
+        let work: Vec<Work> = tickets
+            .iter()
+            .zip(found.iter().chain(std::iter::repeat(&None)))
+            .map(|(t, found)| Work {
+                folder: &t.folder,
+                repo: t.repo.as_deref(),
+                session: t
+                    .session
+                    .and_then(|s| views.iter().find(|v| v.id == s))
+                    .and_then(|v| v.group.as_ref())
+                    .map(|g| g.id.as_str()),
+                checkout: found.as_ref().map(crate::plan_group::Found::checkout),
+            })
+            .collect();
+        pick(&work, &working, &groups)
+    }
+
+    /// Announces each of `plans` as it is stored now: their group was
+    /// deleted, so they are ungrouped.
+    pub(super) async fn plans_ungrouped(&self, plans: &[Uuid]) {
+        for id in plans {
+            let heard = match self.plan_of(*id).await {
+                Ok(p) => self.plan_heard(&p).await.map(drop),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = heard {
+                tracing::warn!(plan = %id, error = %e, "an ungrouped plan wasn't announced");
+            }
+        }
     }
 
     async fn add_revision(
@@ -1627,6 +1947,9 @@ impl Desk {
                 version: 0,
             };
             rank += RANK_STEP;
+            self.stamp_written(row.id, by, true)
+                .await
+                .map_err(internal)?;
             self.0.store.add_ticket(&mut row).await.map_err(internal)?;
             self.put_runs(p, t, None).await?;
         }
@@ -1662,16 +1985,21 @@ impl Desk {
             let was = before.ticket(t.id).filter(|_| !t.adopted);
             let mut row = self.ticket_of(t.id).await?;
             let mut changed = false;
+            let mut replaced = false;
             if was.is_some_and(|w| w.title != t.title) {
                 row.title.clone_from(&t.title);
                 changed = true;
             }
-            if was.is_some_and(|w| w.body != t.body) {
+            if let Some(w) = was.filter(|w| w.body != t.body) {
+                replaced = super::board::rewrites(by, &w.body, &t.body);
                 row.body.clone_from(&t.body);
                 changed = true;
             }
             if changed {
                 row.updated_at = crew::now();
+                self.stamp_written(row.id, by, replaced)
+                    .await
+                    .map_err(internal)?;
                 self.save_ticket(&mut row).await?;
             }
             if let Some(w) = before.ticket(t.id).filter(|w| {
@@ -1960,6 +2288,13 @@ impl Desk {
         if let Some(goal) = &edit.goal {
             next.goal = goal.trim().to_string();
         }
+        // What the boss's turn changing it had read stays with it; a goal
+        // said again whole by one that had read none vouches for it.
+        let whole = edit
+            .goal
+            .as_ref()
+            .is_some_and(|g| super::board::rewrites(by, &newest.goal, g));
+        self.stamp_written(id, by, whole).await.map_err(internal)?;
         if let Some(par) = edit.parallel {
             next.parallel = par;
         }
@@ -2284,18 +2619,43 @@ impl Desk {
         why: Paused,
         by: &By,
     ) -> Result<PlanDetail, DeskError> {
-        self.pause_plan_saying(id, why, None, by).await
+        self.pause_plan_saying(id, why, None, None, by)
+            .await
+            .map(|(detail, _)| detail)
     }
 
-    /// [`Self::pause_plan`], `said` saying why in the person's words: a
-    /// pause for the same reason saying something new keeps the newer.
+    /// Pauses plan `id` because the person's plan limit holds its boss
+    /// until `until`, `said` saying so in their words, as Desk. Whether it
+    /// was not paused for that before.
+    pub async fn pause_plan_limit(
+        &self,
+        id: Uuid,
+        said: &str,
+        until: DateTime<Utc>,
+    ) -> Result<(PlanDetail, bool), DeskError> {
+        let by = By::desk("The person's plan limit holds its boss.");
+        self.pause_plan_saying(
+            id,
+            Paused::PlanLimit,
+            Some(said.to_string()),
+            Some(until),
+            &by,
+        )
+        .await
+    }
+
+    /// [`Self::pause_plan`], `said` saying why in the person's words, until
+    /// `until` when that is known: a pause for the same reason saying
+    /// something new keeps the newer. Whether it was not paused for `why`
+    /// before.
     async fn pause_plan_saying(
         &self,
         id: Uuid,
         why: Paused,
         said: Option<String>,
+        until: Option<DateTime<Utc>>,
         by: &By,
-    ) -> Result<PlanDetail, DeskError> {
+    ) -> Result<(PlanDetail, bool), DeskError> {
         let _write = self.0.plan_write.lock().await;
         let mut p = self.plan_of(id).await?;
         if !matches!(p.state, PlanState::Running | PlanState::Paused) {
@@ -2306,22 +2666,21 @@ impl Desk {
         // A pause of the person's stays theirs: Desk's own reasons never
         // replace it.
         if p.paused == Some(Paused::Person) && why != Paused::Person {
-            return self.plan_detail(p).await;
+            return Ok((self.plan_detail(p).await?, false));
         }
         // Paused so already: only a newer reason is kept, said once.
         if p.paused == Some(why) {
-            return match p.paused_why == said {
-                true => self.plan_detail(p).await,
+            return match (&p.paused_why, p.paused_until) == (&said, until) {
+                true => Ok((self.plan_detail(p).await?, false)),
                 false => {
                     p.paused_why = said;
+                    p.paused_until = until;
                     p.updated_at = crew::now();
-                    self.plan_saved(&p).await
+                    Ok((self.plan_saved(&p).await?, false))
                 }
             };
         }
-        p.state = PlanState::Paused;
-        p.paused = Some(why);
-        p.paused_why = said;
+        p.pause(why, said, until);
         p.updated_at = crew::now();
         self.plan_note_why(
             &p,
@@ -2330,7 +2689,7 @@ impl Desk {
             format!("paused the plan: {}", why.why()),
             Some(why),
         );
-        self.plan_saved(&p).await
+        Ok((self.plan_saved(&p).await?, true))
     }
 
     /// Plan `id` passes to the boss `to`: its boss moved to another scope.
@@ -2341,9 +2700,7 @@ impl Desk {
         let mut p = self.plan_of(id).await?;
         p.boss = to.id.clone();
         if p.state == PlanState::Running {
-            p.state = PlanState::Paused;
-            p.paused = Some(Paused::NoBoss);
-            p.paused_why = None;
+            p.pause(Paused::NoBoss, None, None);
         }
         p.updated_at = crew::now();
         self.plan_note(
@@ -2368,6 +2725,20 @@ impl Desk {
         self.resume_read(p, why, by).await
     }
 
+    /// Resumes plan `id` while the person's plan limit pauses it, as Desk:
+    /// whether it did.
+    pub async fn resume_plan_limit(&self, id: Uuid) -> Result<bool, DeskError> {
+        let _write = self.0.plan_write.lock().await;
+        let p = self.plan_of(id).await?;
+        if p.paused != Some(Paused::PlanLimit) {
+            return Ok(false);
+        }
+        let by = By::desk("The person's plan limit no longer holds its boss.");
+        self.resume_read(p, &[Paused::PlanLimit], &by)
+            .await
+            .map(|_| true)
+    }
+
     /// Resumes plan `id` if Desk paused it because its boss was held or the
     /// breaker held its new starts, and that is over now: read again with
     /// the plan's writes held, so a hold come back meanwhile keeps it
@@ -2381,7 +2752,7 @@ impl Desk {
         let p = self.plan_of(id).await?;
         let lifted = match p.paused {
             Some(Paused::BossHeld) => self.agent_held(&p.boss).is_none(),
-            Some(Paused::Budget) => self.plan_starts_held(p.group.as_deref(), p.id).is_none(),
+            Some(Paused::Budget) => self.plan_starts_held(self.live_group(&p), p.id).is_none(),
             _ => false,
         };
         if !lifted {
@@ -2408,8 +2779,7 @@ impl Desk {
             };
         };
         p.state = PlanState::Running;
-        p.paused = None;
-        p.paused_why = None;
+        p.unpause();
         p.updated_at = crew::now();
         self.plan_note_why(
             &p,
@@ -2427,8 +2797,9 @@ impl Desk {
     pub async fn pause_plan_failing(&self, id: Uuid, why: &str) -> Result<PlanDetail, DeskError> {
         let why = crew::one_line(why, 300);
         let by = By::desk(&why);
-        self.pause_plan_saying(id, Paused::StartFailing, Some(why), &by)
+        self.pause_plan_saying(id, Paused::StartFailing, Some(why), None, &by)
             .await
+            .map(|(detail, _)| detail)
     }
 
     /// The person keeps plan `id` as approved and turns down the boss's
@@ -2534,12 +2905,28 @@ impl Desk {
     /// working on the rest are stopped, or left running as the person's
     /// own (`on`).
     pub async fn drop_plan(&self, id: Uuid, on: OnDrop, by: &By) -> Result<PlanDetail, DeskError> {
+        self.stop_plan(id, Stopping::Drop(on), by).await
+    }
+
+    /// Ends running or paused plan `id`, leaving its tickets as they are:
+    /// the sessions working on them go on as the person's own, and the
+    /// tickets it took on are let go where they are.
+    pub async fn end_plan(&self, id: Uuid, by: &By) -> Result<PlanDetail, DeskError> {
+        self.stop_plan(id, Stopping::End, by).await
+    }
+
+    async fn stop_plan(&self, id: Uuid, how: Stopping, by: &By) -> Result<PlanDetail, DeskError> {
         let _write = self.0.plan_write.lock().await;
-        // No start is under way while it drops: one begun finished first.
+        // No start is under way while it stops: one begun finished first.
         let _one = self.0.plan_starting.lock().await;
         let mut p = self.plan_of(id).await?;
         if p.state == PlanState::Dropped {
             return self.plan_detail(p).await;
+        }
+        if how == Stopping::End && !matches!(p.state, PlanState::Running | PlanState::Paused) {
+            return Err(DeskError::Conflict(
+                "Only a running or paused plan can be ended.".into(),
+            ));
         }
         let rows = self.0.store.plan_tickets(p.id).await.map_err(internal)?;
         // A start a stop cut off never starts now.
@@ -2560,6 +2947,10 @@ impl Desk {
             .filter(|(_, r)| r.adopted)
             .map(|(id, _)| id)
             .collect();
+        let on = match how {
+            Stopping::Drop(on) => on,
+            Stopping::End => OnDrop::Leave,
+        };
         for t in rows {
             // One taken on goes back where it is, whatever its column: one
             // done stays the plan's record.
@@ -2580,16 +2971,17 @@ impl Desk {
                 .collect();
             let working = matches!(t.state, TicketState::Doing | TicketState::Review);
             match (on, working) {
-                (_, false) if matches!(t.state, TicketState::Done | TicketState::Dropped) => {}
+                _ if matches!(t.state, TicketState::Done | TicketState::Dropped) => {}
                 (OnDrop::Leave, true) => {
                     for s in sessions {
                         if self.charge_of(s).is_some_and(|c| c.live()) {
                             if let Err(e) = self.release(s, by).await {
-                                tracing::info!(session = %s, error = %e, "a dropped plan's session wasn't let go");
+                                tracing::info!(session = %s, error = %e, "a stopped plan's session wasn't let go");
                             }
                         }
                     }
                 }
+                (_, false) if how == Stopping::End => {}
                 (OnDrop::Stop, true) | (_, false) => {
                     for s in sessions {
                         if let Err(e) = self.stop(s, Some(by.clone())) {
@@ -2606,50 +2998,122 @@ impl Desk {
             }
         }
         p.state = PlanState::Dropped;
-        p.paused = None;
-        p.paused_why = None;
+        p.unpause();
         p.updated_at = crew::now();
-        self.plan_budget_ends(&p, by).await;
-        self.plan_note(
-            &p,
-            by,
-            Kind::PlanDropped,
-            format!("dropped the plan: {}", crew::one_line(&p.goal, 120)),
-        );
+        let goal = crew::one_line(&p.goal, 120);
+        let text = match how {
+            Stopping::Drop(_) => format!("dropped the plan: {goal}"),
+            Stopping::End => format!("ended the plan, leaving its tickets as they are: {goal}"),
+        };
+        self.plan_closed(&p, by, Kind::PlanDropped, text).await;
         self.plan_saved(&p).await
     }
 
-    /// Plan `id` is done: every ticket of it is Done or Dropped.
-    pub async fn finish_plan(&self, id: Uuid, by: &By) -> Result<PlanDetail, DeskError> {
+    /// Plan `id` is done: nothing is left of it to do ([`plan::closing`]).
+    /// The plan as this call made it Done; none when it was Done already.
+    pub async fn finish_plan(&self, id: Uuid, by: &By) -> Result<Option<PlanDetail>, DeskError> {
         let _write = self.0.plan_write.lock().await;
         let mut p = self.plan_of(id).await?;
         if p.state == PlanState::Done {
-            return self.plan_detail(p).await;
+            return Ok(None);
         }
-        let tickets = self.plan_tickets(id).await?;
-        if !p.goal_done() {
-            return Err(DeskError::Conflict(
-                "Its goal isn't met yet: only a met reading or the person's own words close it."
-                    .into(),
-            ));
-        }
-        if p.met.is_none() && !plan::settled(&tickets) {
-            return Err(DeskError::Conflict(
-                "Some of the plan's tickets aren't done yet.".into(),
-            ));
+        if self.plan_closing(&p).await?.is_none() {
+            return Err(DeskError::Conflict(match p.paused {
+                Some(Paused::Person) => {
+                    "The person paused it: it isn't finished under them.".into()
+                }
+                _ => "Some of the plan's tickets aren't done yet.".into(),
+            }));
         }
         p.state = PlanState::Done;
-        p.paused = None;
-        p.paused_why = None;
+        p.unpause();
         p.updated_at = crew::now();
-        self.plan_budget_ends(&p, by).await;
+        let text = format!("finished the plan: {}", crew::one_line(&p.goal, 120));
+        self.plan_closed(&p, by, Kind::PlanDone, text).await;
+        self.plan_saved(&p).await.map(Some)
+    }
+
+    /// What `p` leaving the running ones does once, noted as `kind` for
+    /// `text`: its budget ends, its watches end and its asks close.
+    async fn plan_closed(&self, p: &Plan, by: &By, kind: Kind, text: String) {
+        const ENDED: &str = "its plan ended";
+        self.plan_budget_ends(p, by).await;
+        if let Err(e) = self.0.store.watches_end_plan(p.id, ENDED).await {
+            tracing::warn!(plan = %p.id, error = %e, "an ended plan's watches weren't ended");
+        }
+        if let Err(e) = self
+            .0
+            .store
+            .items_close_of_plan(p.id, "Its plan ended.")
+            .await
+        {
+            tracing::warn!(plan = %p.id, error = %e, "an ended plan's asks weren't closed");
+        }
+        // Its plan-limit asks and the person's End or Keep carry no plan,
+        // only their key: closed by it, parked ones too.
+        let keys = [
+            plan::limit_prefix(p.id),
+            plan::ending_key(p.id, plan::Ending::End),
+        ];
+        self.close_keyed(p.id, &keys, "Its plan ended.").await;
+        self.plan_note(p, by, kind, text);
+    }
+
+    /// Closes plan `id`'s items keyed from any of `keys`, as lapsed, for
+    /// `why`.
+    async fn close_keyed(&self, id: Uuid, keys: &[String], why: &str) {
+        for key in keys {
+            if let Err(e) = self
+                .0
+                .store
+                .item_close_of_key_prefix(key, crate::open_item::ClosedBy::Lapsed, why)
+                .await
+            {
+                tracing::warn!(plan = %id, error = %e, "a plan's keyed asks weren't closed");
+            }
+        }
+    }
+
+    /// Removes finished or ended plan `id`: its tickets stay where they
+    /// are, as no plan's, without the needs it added between them.
+    pub async fn remove_plan(&self, id: Uuid, by: &By) -> Result<(), DeskError> {
+        let _write = self.0.plan_write.lock().await;
+        let p = self.plan_of(id).await?;
+        if !matches!(p.state, PlanState::Done | PlanState::Dropped) {
+            return Err(DeskError::Conflict(
+                "End the plan first: only a finished or ended plan can be removed.".into(),
+            ));
+        }
+        let tickets = self.0.store.plan_tickets(id).await.map_err(internal)?;
+        let mut unneeded = Vec::new();
+        for t in &tickets {
+            unneeded.extend(self.plan_unneeded(id, t.id).await?);
+        }
+        unneeded.sort_unstable();
+        unneeded.dedup();
+        let released = self
+            .0
+            .store
+            .remove_plan(id, &unneeded)
+            .await
+            .map_err(internal)?;
+        self.0.boss_plans.lock().awaiting.remove(&id);
         self.plan_note(
             &p,
             by,
-            Kind::PlanDone,
-            format!("finished the plan: {}", crew::one_line(&p.goal, 120)),
+            Kind::PlanRemoved,
+            format!("removed the plan: {}", crew::one_line(&p.goal, 120)),
         );
-        self.plan_saved(&p).await
+        self.close_keyed(
+            id,
+            &[format!("{}{id}:", plan::ENDING_KEY)],
+            "Its plan was removed.",
+        )
+        .await;
+        self.announce(DeskEvent::PlanRemoved { id });
+        self.announce_tickets(released.into_iter().chain(unneeded.iter().map(|(a, _)| *a)))
+            .await;
+        Ok(())
     }
 
     /// Plan `id`'s goal is met as `met` says: kept once, and the ticket
@@ -2716,7 +3180,8 @@ impl Desk {
             self.plan_prepare(p, start.ticket, boss).await?;
         }
         let _one = self.0.plan_starting.lock().await;
-        if let Some((_, ask)) = self.plan_starts_held(p.group.as_deref(), p.id) {
+        let p = &self.plan_of(p.id).await?;
+        if let Some((_, ask)) = self.plan_starts_held(self.live_group(p), p.id) {
             return Err(StartRefused::Skipped(format!(
                 "Desk's breaker holds new sessions: {ask} The person can say Continue on Desk's Floor."
             )));
@@ -2826,7 +3291,7 @@ impl Desk {
                 })?;
                 let body = serde_json::json!({ "remote": repo.key(), "folder": folder });
                 let answer = crew
-                    .machine_call(machine, p.group.as_deref(), &boss.id, "desk.checkout", body)
+                    .machine_call(machine, self.relay_group(p), &boss.id, "desk.checkout", body)
                     .await
                     .map_err(|e| {
                         StartRefused::Failed(DeskError::Invalid(match e {
@@ -2984,7 +3449,7 @@ impl Desk {
         let still = t.state == TicketState::Doing && t.assignee.is_none();
         let held = p
             .as_ref()
-            .and_then(|p| self.plan_starts_held(p.group.as_deref(), p.id))
+            .and_then(|p| self.plan_starts_held(self.live_group(p), p.id))
             .is_some();
         // A start on a machine that may have made its session there keeps
         // its link while it can't be looked for (no boss, paused or held):
@@ -3149,7 +3614,7 @@ impl Desk {
                 })
                 .map_err(StartRefused::from),
             Some(m) => match self
-                .plan_spawn_on(&m, p, &t, session, since, retry, runs, worktree, boss)
+                .plan_spawn_on(&m, p, &t, session, since, retry, runs, worktree, boss, by)
                 .await
             {
                 Ok(started) => Ok((started, None)),
@@ -3200,6 +3665,7 @@ impl Desk {
         runs: &Runs,
         worktree: bool,
         boss: &Party,
+        by: &By,
     ) -> Result<Started, (StartRefused, bool)> {
         let failed = |e: DeskError, unsure: bool| (StartRefused::Failed(e), unsure);
         let sure = |e: DeskError| failed(e, false);
@@ -3236,31 +3702,36 @@ impl Desk {
             crew::MachineRefused::Refused(why) => sure(DeskError::Invalid(format!(
                 "{machine} didn't start {key}: {why}"
             ))),
+            crew::MachineRefused::WorktreeTaken(why, holder) => {
+                sure(DeskError::WorktreeTaken { why, holder })
+            }
             e @ crew::MachineRefused::Unknown(_) => failed(DeskError::Invalid(e.to_string()), true),
             e => sure(DeskError::Invalid(e.to_string())),
         };
         // Started in its plan's grant there, run by its boss from launch, for
         // a plan of the main boss on an engine Desk checks every call of;
         // Desk carries the start's grant and boss from the call itself.
-        let held = (p.group.is_none() && crate::engine::boss_safe(engine))
+        let group = self.relay_group(p);
+        let held = (group.is_none() && crate::engine::boss_safe(engine))
             .then(|| crate::grant::plan_key(p.id));
-        let group = p.group.as_deref();
-        let listed = crew
-            .machine_call(
-                machine,
-                group,
-                &boss.id,
-                "desk.sessions",
-                serde_json::json!({}),
-            )
-            .await
-            .map_err(read_refused)?;
-        let listed: Vec<crew::MachineSession> = serde_json::from_value(listed).map_err(|_| {
-            failed(
-                DeskError::Invalid(format!("{machine}'s sessions couldn't be read.")),
-                retry,
-            )
-        })?;
+        let read = || async {
+            let listed = crew
+                .machine_call(
+                    machine,
+                    group,
+                    &boss.id,
+                    "desk.sessions",
+                    serde_json::json!({}),
+                )
+                .await
+                .map_err(read_refused)?;
+            serde_json::from_value::<Vec<crew::MachineSession>>(listed).map_err(|_| {
+                failed(
+                    DeskError::Invalid(format!("{machine}'s sessions couldn't be read.")),
+                    retry,
+                )
+            })
+        };
         let made_in = |cwd: &str| {
             cwd == folder
                 || cwd.starts_with(&format!("{}/.worktrees/", folder.trim_end_matches('/')))
@@ -3270,37 +3741,49 @@ impl Desk {
         // (a start not held, or a machine that doesn't take its id), one of
         // its key made since: an older session of the same key (the ticket
         // was sent back and started again) is never taken up. Wide enough
-        // for the two computers' clocks to differ. A held start takes up
-        // only one its boss has there: never the person's own of that name.
+        // for the two computers' clocks to differ. A held start takes up its
+        // own session there by its id, whatever that machine's clock says;
+        // by its name, only one its boss has there, never the person's own,
+        // and never one resting there made before this start began: that is
+        // an earlier start's, which `free_resting` replaces.
         let after = since - chrono::Duration::minutes(10);
+        let earlier = |s: &crew::MachineSession, made: chrono::DateTime<chrono::Utc>| {
+            made < since && matches!(s.state.as_str(), "idle" | "done")
+        };
         // There, a boss of this hub goes by its agent's id
         // ([`crate::grant::BossRef::name`]).
         let made_for = |s: &crew::MachineSession| match held {
             Some(_) => {
-                s.created_at.is_some_and(|c| c >= after)
+                s.created_at.is_some_and(|c| c >= after && !earlier(s, c))
                     && s.boss_has.as_deref() == Some(boss.id.as_str())
             }
             None => s.created_at.is_none_or(|c| c >= after),
         };
-        let by_name = || {
+        let there = |listed: &[crew::MachineSession]| {
+            let by_name = || {
+                listed
+                    .iter()
+                    .filter(|s| {
+                        s.name == key
+                            && made_in(&s.cwd)
+                            && !matches!(s.state.as_str(), "closed" | "stopped")
+                            && made_for(s)
+                    })
+                    .max_by_key(|s| s.created_at)
+            };
             listed
                 .iter()
-                .filter(|s| {
-                    s.name == key
-                        && made_in(&s.cwd)
-                        && !matches!(s.state.as_str(), "closed" | "stopped")
-                        && made_for(s)
+                .find(|s| held.is_some() && s.id == session)
+                .or_else(by_name)
+                .map(|s| Started {
+                    id: s.id,
+                    machine: Some(machine.to_string()),
+                    name: s.label().to_string(),
+                    note: None,
                 })
-                .max_by_key(|s| s.created_at)
         };
-        let by_id = listed.iter().find(|s| held.is_some() && s.id == session);
-        if let Some(there) = by_id.or_else(by_name) {
-            return Ok(Started {
-                id: there.id,
-                machine: Some(machine.to_string()),
-                name: there.label().to_string(),
-                note: None,
-            });
+        if let Some(started) = there(&read().await?) {
+            return Ok(started);
         }
         let prompt = format!(
             "{}{}\n\n{}",
@@ -3308,12 +3791,15 @@ impl Desk {
             self.again_note(t).await,
             machine_note(&key, machine)
         );
+        // What its prompt carries in from outside, as here
+        // ([`Self::plan_spawn`]), kept with its start there: null, nothing.
         let mut body = serde_json::json!({
             "engine": engine.as_str(),
             "name": key,
             "cwd": folder,
             "goal": board::goal_of(&key, t),
             "prompt": prompt,
+            "outside": self.carried_by(by).or(self.ticket_carries(t).await),
         });
         if let Some(view) = runs.view {
             body["view"] = view.as_str().into();
@@ -3323,6 +3809,22 @@ impl Desk {
         if worktree {
             body["worktree"] = branch_for(&key).into();
         }
+        // Held there for its boss, its boss's own earlier session of it
+        // resting in that worktree gives way, as here; a Desk there older
+        // than that ignores it, and the start is refused as taken.
+        if worktree && held.is_some() {
+            body["free_resting"] = true.into();
+            // The session its ticket names there now (`<machine>/<id>`, as
+            // [`Self::assign_machine_session`] names it), which never gives way.
+            let assigned = t
+                .assignee
+                .as_ref()
+                .and_then(|a| a.id.strip_prefix(machine)?.strip_prefix('/'))
+                .and_then(|id| id.parse::<Uuid>().ok());
+            if let Some(a) = assigned {
+                body["assigned"] = a.to_string().into();
+            }
+        }
         body["deps"] = true.into();
         if let Some(model) = &runs.model {
             body["model"] = model.clone().into();
@@ -3330,7 +3832,7 @@ impl Desk {
         if held.is_some() {
             body["id"] = session.to_string().into();
         }
-        let made = crew
+        let made = match crew
             .machine_call(
                 machine,
                 held.as_deref().or(group),
@@ -3339,7 +3841,18 @@ impl Desk {
                 body,
             )
             .await
-            .map_err(refused)?;
+        {
+            // A retry's worktree may be held by the session its first try
+            // made there: taken up when it is.
+            Err(crew::MachineRefused::WorktreeTaken(why, holder)) if retry => {
+                return read()
+                    .await
+                    .ok()
+                    .and_then(|listed| there(&listed))
+                    .ok_or_else(|| sure(DeskError::WorktreeTaken { why, holder }));
+            }
+            made => made.map_err(refused)?,
+        };
         let made: crew::MachineSession = serde_json::from_value(made).map_err(|_| {
             // Started there, its answer unread: found there next time.
             failed(
@@ -3379,11 +3892,7 @@ impl Desk {
     /// that session in the plan's group in the sidebar, and the ticket its.
     async fn plan_link_on(&self, p: &Plan, t: Ticket, started: &Started, by: &By) {
         let item = started.item();
-        if let Some(g) = p
-            .group
-            .clone()
-            .filter(|g| self.layout().groups.iter().any(|x| &x.id == g))
-        {
+        if let Some(g) = self.live_group(p).map(str::to_string) {
             if self.group_of_member(&item).as_deref() != Some(g.as_str()) {
                 if let Err(e) = self.change_layout(|l| l.put(&item, &g, None)).await {
                     tracing::info!(%item, error = %e, "a machine's plan session wasn't put in its group");
@@ -3440,30 +3949,25 @@ impl Desk {
             )));
         };
         // Its own worktree, when another of the plan's tickets works in the
-        // same folder and it is a repository: made once, and found again by
-        // a start cut off after.
-        let worktree = worktree && crate::worktree::in_repo(Path::new(&folder)).await;
-        let (cwd, branch) = match worktree {
-            false => (folder, None),
-            true => {
-                let branch = branch_for(&key);
-                let made = crate::worktree::existing(Path::new(&folder), &branch).await;
-                match made {
-                    Some(path) => (path.to_string_lossy().into_owned(), None),
-                    None => (folder, Some(branch)),
-                }
+        // same folder and it is a repository: made once, and started in
+        // again by each later start of it.
+        let branch = (worktree && crate::worktree::in_repo(Path::new(&folder)).await)
+            .then(|| branch_for(&key));
+        // Its session from an earlier start, resting there since it was
+        // moved back to To do, gives way.
+        if let Some(b) = &branch {
+            if let Ok((_, tree)) = crate::worktree::located(Path::new(&folder), b).await {
+                let assigned = t.assignee.as_ref().map(|a| a.id.as_str());
+                self.free_resting(&tree, &key, assigned, boss).await?;
             }
-        };
-        let group = p
-            .group
-            .clone()
-            .filter(|g| self.layout().groups.iter().any(|x| &x.id == g));
+        }
+        let group = self.live_group(p).map(str::to_string);
         let new = NewSession {
             fresh_worktree: false,
             engine,
             view: runs.view,
             name: key.clone(),
-            cwd,
+            cwd: folder,
             goal: board::goal_of(&key, t),
             worktree: branch,
             prompt: Some(format!(
@@ -3480,8 +3984,13 @@ impl Desk {
             account: None,
             env: BTreeMap::new(),
             group,
+            review_of: None,
         };
-        self.create_for_as(session, new, boss, by.clone()).await
+        let by = By {
+            outside: self.carried_by(by).or(self.ticket_carries(t).await),
+            ..by.clone()
+        };
+        self.create_for_as(session, new, boss, by).await
     }
 
     /// Gives `t` to the session started for it, as it is now: the person's
@@ -3632,3 +4141,11 @@ mod tests;
 #[cfg(test)]
 #[path = "plans_adopt_tests.rs"]
 mod adopt_tests;
+
+#[cfg(test)]
+#[path = "plans_end_tests.rs"]
+mod end_tests;
+
+#[cfg(test)]
+#[path = "plans_group_tests.rs"]
+mod group_tests;

@@ -6,7 +6,7 @@
 //! command and file approvals the person answers in Desk; whoever answers
 //! first, Desk or the terminal, wins (verified on CLI 0.166).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,49 +71,131 @@ const ALTERNATE_SCREEN: &str = "tui.alternate_screen=\"always\"";
 const PRIORITY: &str = "priority";
 
 /// What a thread runs in: its approval policy and sandbox, as Codex's
-/// settings and its app-server's `thread/resume` both spell them, and who
-/// reviews its approvals. A new thread takes them from the TUI's settings:
-/// on the app-server alone they don't reach it (verified on CLI 0.166,
-/// `/status`). A resumed one takes them from the app-server only: the TUI
-/// refuses them on a resume through `--remote` ("Permission overrides are
-/// not supported when resuming a remote task", 0.166) and joins the
-/// thread Desk resumed with them ([`resume_params`]).
+/// settings and its app-server's `thread/resume` both spell them, its
+/// network, and who reviews its approvals. A new thread takes them from
+/// the TUI's settings ([`Self::args`]), which it forwards to its own
+/// `thread/start` and which keep the TUI's own settings (CLI 0.166,
+/// `tui/src/app_server_session.rs`). A resumed one takes them from the
+/// app-server only ([`resume_params`]): the TUI refuses them on a resume
+/// through `--remote` ("Permission overrides are not supported when
+/// resuming a remote task") and joins the thread Desk resumed with them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Permissions {
     pub approval: &'static str,
     pub sandbox: &'static str,
-    pub reviewer: &'static str,
+    pub network: Network,
+    pub reviewer: Reviewer,
 }
+
+/// A workspace-write sandbox's network: the person's own setting, or on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Network {
+    Person,
+    On,
+}
+
+crate::model::text_enum!(Reviewer { User => "user", AutoReview => "auto_review" });
 
 impl Permissions {
     /// What a session runs in, where Desk sets it: the mode Desk keeps for
-    /// it, over Approve for me's, else Codex's default; its approvals
-    /// reviewed by Codex's own reviewer in auto mode or with Approve for
-    /// me, else by the person. Neither, none: it runs in the person's own,
-    /// from Codex's settings or as its thread last ran.
-    pub fn of(mode: Option<crate::mode::Mode>, approve_for_me: bool) -> Option<Self> {
-        use crate::mode::Mode;
-        (approve_for_me || mode.is_some()).then(|| {
-            let (approval, sandbox) = mode.unwrap_or(Mode::Default).codex_permissions();
-            Self {
-                approval,
-                sandbox,
-                reviewer: if approve_for_me || mode == Some(Mode::Auto) {
-                    "auto_review"
-                } else {
-                    "user"
-                },
-            }
+    /// it, else Codex's default, under a boss's charge or not, with Approve
+    /// for me or not ([`crate::mode::Mode::codex_permissions`]). With no
+    /// mode kept, no charge and no Approve for me, none: it runs in the
+    /// person's own, from Codex's settings or as its thread last ran.
+    pub fn of(
+        mode: Option<crate::mode::Mode>,
+        approve_for_me: bool,
+        charged: bool,
+    ) -> Option<Self> {
+        (approve_for_me || charged || mode.is_some()).then(|| {
+            mode.unwrap_or(crate::mode::Mode::Default)
+                .codex_permissions(charged, approve_for_me)
         })
     }
 
     /// As the TUI's settings, for a new thread.
-    fn settings(self) -> [String; 3] {
+    pub fn args(self) -> Vec<String> {
         [
-            format!("approvals_reviewer={}", self.reviewer),
+            format!("approvals_reviewer={}", self.reviewer.as_str()),
             format!("approval_policy={}", self.approval),
             format!("sandbox_mode={}", self.sandbox),
         ]
+        .into_iter()
+        .chain((self.network == Network::On).then(|| NETWORK_ON.to_string()))
+        .collect()
+    }
+
+    /// Into a `thread/resume`'s params.
+    fn resume_into(self, params: &mut Value) {
+        params["approvalPolicy"] = json!(self.approval);
+        params["sandbox"] = json!(self.sandbox);
+        params["approvalsReviewer"] = json!(self.reviewer.as_str());
+        if self.network == Network::On {
+            params["config"] = json!({ "sandbox_workspace_write": { "network_access": true } });
+        }
+    }
+}
+
+/// How Codex starts its refusal to resume a thread it never wrote a turn
+/// of (CLI 0.166, `core/src/thread_manager.rs`).
+pub const NO_ROLLOUT: &str = "no rollout found for thread id";
+
+/// The setting that turns a workspace-write sandbox's network on.
+const NETWORK_ON: &str = "sandbox_workspace_write.network_access=true";
+
+/// What a thread runs in, as its app-server says on `thread/resume`: who
+/// reviews its approvals, its sandbox's kind, and whether its network is
+/// on. The truth, whatever Desk asked: the person's own config layers and
+/// profiles can't be read reliably.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runs {
+    pub reviewer: Option<String>,
+    pub sandbox: Option<String>,
+    pub network: Option<bool>,
+}
+
+impl Runs {
+    /// What a `thread/resume` result says of it; none when it says nothing.
+    fn of(result: &Value) -> Option<Self> {
+        let text = |p: &str| {
+            result
+                .pointer(p)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let runs = Self {
+            reviewer: text("/approvalsReviewer"),
+            sandbox: text("/sandbox/type"),
+            network: result
+                .pointer("/sandbox/networkAccess")
+                .and_then(|n| n.as_bool().or_else(|| n.as_str().map(|s| s == "enabled"))),
+        };
+        (runs.reviewer.is_some() || runs.sandbox.is_some()).then_some(runs)
+    }
+
+    /// How it differs from `asked`, in words: none when it runs in what
+    /// was asked, as far as Codex says.
+    pub fn differs(&self, asked: &Permissions) -> Option<String> {
+        let sandbox = asked.sandbox.replace('-', "");
+        let mut said = Vec::new();
+        if let Some(r) = self
+            .reviewer
+            .as_deref()
+            .filter(|r| *r != asked.reviewer.as_str())
+        {
+            said.push(format!("reviewer {r} (asked {})", asked.reviewer.as_str()));
+        }
+        if let Some(s) = self
+            .sandbox
+            .as_deref()
+            .filter(|s| !s.eq_ignore_ascii_case(&sandbox))
+        {
+            said.push(format!("sandbox {s} (asked {})", asked.sandbox));
+        }
+        if asked.network == Network::On && self.network == Some(false) {
+            said.push("network off (asked on)".into());
+        }
+        (!said.is_empty()).then(|| said.join(", "))
     }
 }
 
@@ -132,7 +214,7 @@ pub fn spawn(s: &CodexSpawn<'_>) -> Spawn {
     let settings = [NO_UPDATE_PROMPT, ALTERNATE_SCREEN]
         .map(str::to_string)
         .into_iter()
-        .chain(permissions.into_iter().flat_map(Permissions::settings))
+        .chain(permissions.into_iter().flat_map(Permissions::args))
         .chain(s.fast.then(|| FAST.to_string()))
         // A TOML string, so it is only ever the value of `model`.
         .chain(
@@ -172,9 +254,7 @@ pub fn resume_params(
         "cwd": cwd,
     });
     if let Some(p) = permissions {
-        params["approvalPolicy"] = json!(p.approval);
-        params["sandbox"] = json!(p.sandbox);
-        params["approvalsReviewer"] = json!(p.reviewer);
+        p.resume_into(&mut params);
     }
     if let Some(m) = model.filter(|m| crate::plan::model_ok(m)) {
         params["model"] = json!(m);
@@ -252,19 +332,40 @@ fn toml_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// What shell a session's app-server runs its commands in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandShell {
+    /// The person's login shell, its profiles read first: Codex's own.
+    Login,
+    /// A plain one, with no login shell and no snapshot of one
+    /// ([`PLAIN_SHELL`]): what the person's profiles put on `PATH` can't go
+    /// ahead of the `PATH` Desk gives it (its own `gh` first,
+    /// [`crate::gh_shim`]), which must already be the person's login one.
+    Plain,
+}
+
+/// The settings of a [`CommandShell::Plain`] (CLI 0.166).
+pub const PLAIN_SHELL: [&str; 2] = ["allow_login_shell=false", "features.shell_snapshot=false"];
+
 /// How to run a session's app-server, listening on `socket`, with Desk's
-/// line at `line` when it has one.
+/// line at `line` when it has one, its commands run in `shell`.
 pub fn app_server(
     program: &Path,
     socket: &Path,
     env: &BTreeMap<String, String>,
     line: Option<LineMcp<'_>>,
+    shell: CommandShell,
 ) -> Spawn {
     let mut args = vec![
         "app-server".to_string(),
         "--listen".into(),
         format!("unix://{}", socket.display()),
     ];
+    if shell == CommandShell::Plain {
+        for setting in PLAIN_SHELL {
+            args.extend(["-c".to_string(), setting.to_string()]);
+        }
+    }
     let mut env = env.clone();
     if let Some(line) = line {
         for setting in line_settings(line.url) {
@@ -287,6 +388,17 @@ pub fn app_server(
 pub async fn prepare_socket(socket: &Path) -> Result<()> {
     if let Some(dir) = socket.parent() {
         tokio::fs::create_dir_all(dir).await?;
+        // Codex listens only in a folder no other user can write in, which
+        // a umask of 002 would leave it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = tokio::fs::metadata(dir).await?.permissions().mode();
+            if mode & 0o022 != 0 {
+                tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & !0o022))
+                    .await?;
+            }
+        }
     }
     last_server_ended(socket, LAST_SERVER_WITHIN).await;
     let _ = tokio::fs::remove_file(socket).await;
@@ -351,9 +463,10 @@ impl AppServer {
         socket: PathBuf,
         env: &BTreeMap<String, String>,
         line: Option<LineMcp<'_>>,
+        shell: CommandShell,
     ) -> Result<Self> {
         prepare_socket(&socket).await?;
-        let spec = app_server(program, &socket, env, line);
+        let spec = app_server(program, &socket, env, line, shell);
         let child = Command::new(&spec.program)
             .args(&spec.args)
             .env_clear()
@@ -553,11 +666,23 @@ pub enum CodexEvent {
         waiting: bool,
     },
     Idle,
+    /// A turn of its thread started (`turn/started`), whoever prompted it.
+    TurnStarted,
     Prompt(String),
     Tool(String),
     /// A tool call it ran failed (a command's non-zero exit, a failed MCP
     /// call).
-    Failed(String),
+    ToolFailed(String),
+    /// Its turn failed (`turn/completed` with an error, or its thread's
+    /// `systemError`): on its plan's usage limit, or in Codex's words, or
+    /// [`TURN_FAILED`] until it says. Said before the turn's
+    /// [`CodexEvent::Idle`].
+    TurnFailed(crate::limit::TurnFailure),
+    /// Desk couldn't follow it again within [`SIGHT_WITHIN`] of losing its
+    /// app-server's connection: it keeps trying, every [`LOST_AGAIN`].
+    Lost,
+    /// Followed again after it was [`CodexEvent::Lost`].
+    Found,
     Reply(String),
     /// A sub-agent thread it started.
     Child(String),
@@ -575,6 +700,15 @@ pub enum CodexEvent {
         /// secret): what a boss that answers its dialogs answers.
         asks: Option<Value>,
     },
+    /// It asks something Desk never answers: its TUI's to (a dynamic tool
+    /// call, a sign-in refresh, the legacy approvals), or a request Desk
+    /// doesn't know (`known: false`). The request's JSON-RPC id, and its
+    /// method.
+    Elsewhere {
+        request: Value,
+        method: String,
+        known: bool,
+    },
     /// A request it asked was answered, by Desk or the terminal (the
     /// request's JSON-RPC id).
     Resolved(Value),
@@ -586,9 +720,9 @@ pub enum CodexEvent {
     /// What Desk said into its running turn (`turn/steer`) didn't go in:
     /// no turn ran, or Codex refused it. The line message's id.
     SteerRefused(Uuid),
-    /// Who answers its thread's approvals, as Codex said when subscribed:
-    /// `user`, or `auto_review` ("Approve for me").
-    Reviewer(String),
+    /// What its thread runs in, as Codex said when Desk subscribed to it
+    /// or resumed it.
+    Runs(Runs),
     /// Its automatic reviewer ("Approve for me") decided a request: what
     /// it was, and the verdict in plain words.
     Reviewed {
@@ -785,9 +919,87 @@ fn deletes(change: &Value) -> bool {
         || kind.and_then(|k| k.get("type")).and_then(Value::as_str) == Some("delete")
 }
 
+/// Who answers a server request, by its method: every request CLI 0.166's
+/// app-server sends (`app-server-protocol/src/protocol/common.rs`,
+/// `server_request_definitions!`), and any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// Desk: an approval of a command, a file change or more permissions
+    /// ([`ask_of`]), or a question ([`question_of`]).
+    Desk,
+    /// The TUI: Desk only sees it.
+    Tui,
+    /// No request 0.166 sends: Desk never answers it.
+    Unknown,
+}
+
+pub fn owner_of(method: &str) -> Owner {
+    match method {
+        "item/commandExecution/requestApproval"
+        | "item/fileChange/requestApproval"
+        | "item/permissions/requestApproval"
+        | "item/tool/requestUserInput"
+        | "mcpServer/elicitation/request" => Owner::Desk,
+        "item/tool/call"
+        | "account/chatgptAuthTokens/refresh"
+        | "attestation/generate"
+        | "currentTime/read"
+        | "applyPatchApproval"
+        | "execCommandApproval" => Owner::Tui,
+        _ => Owner::Unknown,
+    }
+}
+
+/// What a permissions request asks, in words: its network, and the
+/// folders it would read and write.
+fn permissions_asked(asked: &Value, home: Option<&Path>) -> String {
+    let paths = |k: &str| -> Vec<String> {
+        asked
+            .pointer(&format!("/fileSystem/{k}"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|p| tilde(p, home))
+            .collect()
+    };
+    let network = (asked.pointer("/network/enabled").and_then(Value::as_bool) == Some(true))
+        .then(|| "network access".to_string());
+    let listed =
+        |verb: &str, p: Vec<String>| (!p.is_empty()).then(|| format!("{verb} {}", p.join(", ")));
+    let entries = asked
+        .pointer("/fileSystem/entries")
+        .and_then(Value::as_array)
+        .is_some_and(|e| !e.is_empty())
+        .then(|| "file system entries".to_string());
+    let said: Vec<String> = network
+        .into_iter()
+        .chain(listed("write", paths("write")))
+        .chain(listed("read", paths("read")))
+        .chain(entries)
+        .collect();
+    match said.is_empty() {
+        true => "more permissions".into(),
+        false => said.join("; "),
+    }
+}
+
+/// The permissions a request asks, as Codex takes them back granted:
+/// exactly its profile's network and file system, nothing it might add.
+fn requested_grant(params: &Value) -> Value {
+    let asked = params.get("permissions");
+    let mut grant = serde_json::Map::new();
+    for k in ["network", "fileSystem"] {
+        if let Some(v) = asked.and_then(|a| a.get(k)).filter(|v| !v.is_null()) {
+            grant.insert(k.to_string(), v.clone());
+        }
+    }
+    Value::Object(grant)
+}
+
 /// The approval a server request is, when it is one Desk answers: a
-/// command's, or a file change's (whose files and diffs its item named, in
-/// `changed`).
+/// command's, a file change's (whose files and diffs its item named, in
+/// `changed`), or more permissions for the rest of its turn.
 pub fn ask_of(
     method: &str,
     id: &Value,
@@ -871,6 +1083,12 @@ pub fn ask_of(
                 .unwrap_or_default();
             ("Edit", named, input)
         }
+        "item/permissions/requestApproval" => {
+            let grant = requested_grant(params);
+            let detail = permissions_asked(&grant, home);
+            let input = json!({ "permissions": grant, "cwd": cwd });
+            ("Permissions", detail, Some(input))
+        }
         _ => return None,
     };
     Some(Seen {
@@ -880,7 +1098,10 @@ pub fn ask_of(
             tool: tool.into(),
             detail,
             why: why_of(params, home),
-            choices: choices_of(params),
+            choices: match method {
+                "item/permissions/requestApproval" => vec![Decision::Allow, Decision::Deny],
+                _ => choices_of(params),
+            },
             whole: input.map(|input| crate::model::Request {
                 tool: tool.into(),
                 input,
@@ -1020,6 +1241,7 @@ pub fn interpret(method: &str, params: &Value) -> Option<Seen> {
             };
             seen(s("/threadId"), event)
         }
+        "turn/started" => seen(s("/threadId"), CodexEvent::TurnStarted),
         "item/started" => {
             let event = match params.pointer("/item/type").and_then(Value::as_str)? {
                 "userMessage" => CodexEvent::Prompt(
@@ -1067,7 +1289,7 @@ pub fn interpret(method: &str, params: &Value) -> Option<Seen> {
                 _ => return None,
             };
             failed
-                .then(|| seen(s("/threadId"), CodexEvent::Failed(label)))
+                .then(|| seen(s("/threadId"), CodexEvent::ToolFailed(label)))
                 .flatten()
         }
         _ => None,
@@ -1144,7 +1366,7 @@ pub struct Follower {
     /// The files each file change item it started touches, and how.
     files: Changed,
     /// The requests it forwarded that nobody has answered, by id.
-    open: HashMap<String, String>,
+    open: HashMap<String, Opened>,
     home: Option<PathBuf>,
     /// The thread's turn running now, which a steer must name.
     turn: Option<String>,
@@ -1156,6 +1378,50 @@ pub struct Follower {
     steering: std::collections::VecDeque<Uuid>,
     /// Its own resume of the thread, before its TUI's, while unanswered.
     priming: Option<Priming>,
+    /// The turn it last said failed: `Some(None)` when the turn wasn't
+    /// known. Its completion's words then replace the ones said first.
+    failed: Option<Option<String>>,
+    /// Codex answered its subscription on this connection.
+    followed: bool,
+    /// Joined again on a new connection, its subscription not yet answered:
+    /// the answer says the thread's status, which may have moved meanwhile.
+    rejoined: bool,
+    /// What it had open as it joined again, until Codex sends each again
+    /// ([`Self::confirmed`]).
+    unconfirmed: Option<HashSet<String>>,
+    /// The methods of what Codex sent that Desk couldn't read, each said once.
+    unread: HashSet<String>,
+    /// Codex refused to follow its thread: its connection ends, to be made
+    /// again.
+    refused: bool,
+    /// Desk's answers Codex hasn't said resolved, by request: one Codex
+    /// sends again as it is followed again never had its answer, which goes
+    /// again; one it doesn't was answered.
+    sent: HashMap<String, Sent>,
+    /// Its turn running now ran into its plan's usage limit, as Codex said.
+    limited: bool,
+    /// Desk lost sight of it ([`CodexEvent::Lost`]) and hasn't followed it
+    /// since.
+    lost: bool,
+}
+
+/// An answer Desk sent: the request it answers, its thread, the request
+/// as Codex sent it, and the answer.
+struct Sent {
+    request: Value,
+    thread: String,
+    asked: Value,
+    answer: Value,
+}
+
+/// A request it forwarded: its thread, and for a permissions request, what
+/// it asks, which is what an allow grants.
+struct Opened {
+    request: Value,
+    /// The request as Codex sent it, its method and params.
+    asked: Value,
+    thread: String,
+    grant: Option<Value>,
 }
 
 /// A follower's resume of its thread as it joins ([`Follower::resuming`]).
@@ -1178,6 +1444,64 @@ const HELD_ELSEWHERE: &str = "already has an active writer";
 const HELD_WAITS: u32 = 5;
 const HELD_WAIT: Duration = Duration::from_secs(1);
 
+/// What a failed turn says until Codex says how it failed.
+pub const TURN_FAILED: &str = "Codex's turn failed";
+
+/// How long Desk tries to follow a session again once it loses its
+/// app-server's connection, before it says it lost sight of it.
+pub const SIGHT_WITHIN: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(30)
+};
+
+/// How long Codex has, once it follows a thread again, to send again what
+/// it still asks. It sends each straight after its answer, the same
+/// request with the same id (CLI 0.166: `thread/resume` replays
+/// `pending_requests_for_thread`, app-server/src/outgoing_message.rs,
+/// `replay_requests_to_connection_for_thread`).
+const REPLAY_WITHIN: Duration = Duration::from_secs(2);
+
+/// How long Desk's own resume of a thread, as it joins, may take to load
+/// it before its connection is made again.
+const RESUME_WITHIN: Duration = Duration::from_secs(300);
+
+/// How often Desk tries to follow a session again once it lost sight of it.
+const LOST_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(30)
+};
+
+/// What Codex calls the error of a turn its plan's usage limit stopped.
+const USAGE_LIMIT: &str = "usageLimitExceeded";
+
+/// The waits between tries to follow a session again, the last repeated.
+const AGAIN_AFTER: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// How a turn Codex completed failed, in its words, or [`TURN_FAILED`]
+/// when it gave none; none for a turn that didn't fail.
+fn turn_error(params: &Value) -> Option<String> {
+    let error = params.pointer("/turn/error").filter(|e| !e.is_null());
+    let failed =
+        error.is_some() || params.pointer("/turn/status").and_then(Value::as_str) == Some("failed");
+    failed.then(|| {
+        error
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(TURN_FAILED)
+            .to_string()
+    })
+}
+
 impl Follower {
     pub fn new(thread: Option<String>, home: Option<PathBuf>) -> Self {
         Self {
@@ -1191,6 +1515,15 @@ impl Follower {
             settled: false,
             steering: std::collections::VecDeque::new(),
             priming: None,
+            failed: None,
+            followed: false,
+            rejoined: false,
+            unconfirmed: None,
+            unread: HashSet::new(),
+            refused: false,
+            sent: HashMap::new(),
+            limited: false,
+            lost: false,
         }
     }
 
@@ -1242,6 +1575,100 @@ impl Follower {
         self.at_once.then(|| self.subscribe()).flatten()
     }
 
+    /// Joins again on a new connection: the thread it follows is
+    /// subscribed to again at once as it joins, what it had open
+    /// stays open until Codex sends it again or doesn't ([`Self::confirmed`]),
+    /// and what the line said into its turn, which Codex can no longer
+    /// answer, is said refused.
+    pub fn rejoin(&mut self) -> Vec<Seen> {
+        self.subscribed = false;
+        self.followed = false;
+        self.rejoined = true;
+        self.refused = false;
+        self.at_once = true;
+        let held: HashSet<String> = self.open.keys().chain(self.sent.keys()).cloned().collect();
+        self.unconfirmed = (!held.is_empty()).then_some(held);
+        let refused = self
+            .steering
+            .drain(..)
+            .filter_map(|row| {
+                self.thread.clone().map(|thread| Seen {
+                    thread,
+                    event: CodexEvent::SteerRefused(row),
+                })
+            })
+            .collect();
+        refused
+    }
+
+    /// Whether it waits to hear what Codex sends again of what it had
+    /// open: Desk's answers wait with it, so none goes to a request this
+    /// connection doesn't hold yet.
+    pub fn confirming(&self) -> bool {
+        self.unconfirmed.is_some()
+    }
+
+    /// What it had open, or answered without hearing it resolved, that
+    /// Codex didn't send again once it followed the thread again: answered
+    /// while Desk couldn't see, so gone.
+    pub fn confirmed(&mut self) -> Vec<Seen> {
+        let unconfirmed = self.unconfirmed.take().unwrap_or_default();
+        unconfirmed
+            .iter()
+            .filter_map(|k| {
+                let open = self.open.remove(k).map(|o| (o.thread, o.request));
+                open.or_else(|| self.sent.remove(k).map(|s| (s.thread, s.request)))
+            })
+            .map(|(thread, request)| Seen {
+                thread,
+                event: CodexEvent::Resolved(request),
+            })
+            .collect()
+    }
+
+    /// How long Codex has to answer its subscription, while it is asked
+    /// and not yet answered: its own resume of the thread as it joins
+    /// takes as long as the thread takes to load.
+    fn asking(&self) -> Option<Duration> {
+        let within = match self.priming {
+            Some(_) => RESUME_WITHIN,
+            None => SIGHT_WITHIN,
+        };
+        (self.subscribed && !self.followed).then_some(within)
+    }
+
+    /// Desk lost sight of it: once followed again, it says so
+    /// ([`CodexEvent::Found`]).
+    pub fn lose(&mut self) {
+        self.lost = true;
+    }
+
+    /// How its turn failed, said in `words`: on its plan's usage limit
+    /// when Codex said so.
+    fn failure_of(&self, words: String) -> crate::limit::TurnFailure {
+        match self.limited {
+            true => crate::limit::TurnFailure::Limit(crate::limit::LimitHit {
+                window: None,
+                resets_at: None,
+                at: None,
+            }),
+            false => crate::limit::TurnFailure::Failed(words),
+        }
+    }
+
+    /// Whether Codex refused to follow its thread since last asked.
+    pub fn refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
+    }
+
+    /// Says, once per method, that Codex sent `method` in a shape Desk
+    /// couldn't read.
+    pub fn unreadable(&mut self, method: &str) {
+        if self.unread.insert(method.to_string()) {
+            tracing::warn!(%method, "codex sent a message Desk couldn't read");
+        }
+    }
+
     /// What `v` says, and what to send for it. A server request other than
     /// a command's or a file change's approval is never answered here,
     /// not even with an error: the first answer wins, and it is the TUI's.
@@ -1249,9 +1676,6 @@ impl Follower {
         let method = v.get("method").and_then(Value::as_str);
         match (v.get("id"), method) {
             (Some(id), None) => {
-                // The thread can't be resumed before its first turn has
-                // written it down ("no rollout found"): again at its next
-                // status.
                 // A steer Codex refused (its turn had ended): what was
                 // said goes in at the next idle instead.
                 if id.as_i64() == Some(LINE_STEER) {
@@ -1271,12 +1695,12 @@ impl Follower {
                 }
                 let priming = self.priming.take();
                 if let Some(error) = v.get("error") {
+                    let why = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| error.to_string(), str::to_string);
                     match priming {
                         Some(mut p) => {
-                            let why = error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| error.to_string(), str::to_string);
                             if p.waits > 0 && why.contains(HELD_ELSEWHERE) {
                                 tracing::debug!(why = %why, "codex: its thread's last app-server still holds it; asking again");
                                 p.waits -= 1;
@@ -1286,9 +1710,16 @@ impl Follower {
                                 let _ = p.told.send(Err(why));
                             }
                         }
-                        None => {
-                            tracing::debug!(error = %error, "codex: not subscribed to the thread yet");
+                        // Its first turn hasn't written it down yet: again
+                        // at its next status.
+                        None if why.contains(NO_ROLLOUT) => {
+                            tracing::debug!(why = %why, "codex: not subscribed to the thread yet");
                             self.subscribed = false;
+                        }
+                        None => {
+                            tracing::warn!(why = %why, "codex refused to follow the session's thread; following it again");
+                            self.subscribed = false;
+                            self.refused = true;
                         }
                     }
                     return (Vec::new(), None);
@@ -1297,6 +1728,22 @@ impl Follower {
                     return (Vec::new(), None);
                 };
                 tracing::info!(target: crate::STARTS, %thread, "codex: following its thread");
+                self.followed = true;
+                let found = std::mem::take(&mut self.lost).then(|| Seen {
+                    thread: thread.clone(),
+                    event: CodexEvent::Found,
+                });
+                // Joined again: where its thread got to meanwhile, as its
+                // status would have said it.
+                let moved = std::mem::take(&mut self.rejoined)
+                    .then(|| v.pointer("/result/thread/status"))
+                    .flatten()
+                    .map(|status| {
+                        self.heard(&json!({ "method": "thread/status/changed",
+                            "params": { "threadId": thread, "status": status } }))
+                            .0
+                    })
+                    .unwrap_or_default();
                 // Loaded by its own resume: a resume says no
                 // `thread/started` (CLI 0.166), so this is where it is.
                 let loaded = priming.map(|p| {
@@ -1311,35 +1758,90 @@ impl Follower {
                         },
                     }
                 });
-                // What it runs with, as Codex says it.
-                let reviewer = v
-                    .pointer("/result/approvalsReviewer")
-                    .and_then(Value::as_str)
-                    .map(|reviewer| Seen {
-                        thread,
-                        event: CodexEvent::Reviewer(reviewer.to_string()),
-                    });
-                (loaded.into_iter().chain(reviewer).collect(), None)
+                // What it runs in, as Codex says it.
+                let runs = v.get("result").and_then(Runs::of).map(|runs| Seen {
+                    thread,
+                    event: CodexEvent::Runs(runs),
+                });
+                (
+                    found
+                        .into_iter()
+                        .chain(loaded)
+                        .chain(runs)
+                        .chain(moved)
+                        .collect(),
+                    None,
+                )
             }
             (Some(id), Some(method)) => {
                 let params = v.get("params").cloned().unwrap_or(Value::Null);
-                let asks = ask_of(method, id, &params, &self.files, self.home.as_deref())
-                    .filter(|s| self.thread.as_deref() == Some(s.thread.as_str()));
-                if let Some(s) = &asks {
-                    self.open.insert(id.to_string(), s.thread.clone());
+                let following = self.thread.clone();
+                let ours = |thread: &str| following.as_deref() == Some(thread);
+                if owner_of(method) != Owner::Desk {
+                    // Its thread as it names it (`conversationId` on the
+                    // legacy approvals): one naming none (a sign-in's
+                    // refresh, the time) is no thread's wait, and no
+                    // `serverRequest/resolved`, which names a thread, ends it.
+                    let thread = ["threadId", "conversationId"]
+                        .iter()
+                        .find_map(|k| params.get(*k).and_then(Value::as_str))
+                        .filter(|t| ours(t))
+                        .map(str::to_string);
+                    let seen = thread.map(|thread| Seen {
+                        thread,
+                        event: CodexEvent::Elsewhere {
+                            request: id.clone(),
+                            method: method.to_string(),
+                            known: owner_of(method) == Owner::Tui,
+                        },
+                    });
+                    return (seen.into_iter().collect(), None);
                 }
+                let key = id.to_string();
+                let asked_now = json!({ "method": method, "params": params });
+                if let Some(sent) = self.sent.get(&key).filter(|s| s.asked == asked_now) {
+                    tracing::info!(%method, "codex asked again what Desk answered: its answer goes again");
+                    if let Some(unconfirmed) = &mut self.unconfirmed {
+                        unconfirmed.remove(&key);
+                    }
+                    return (Vec::new(), Some(sent.answer.clone()));
+                }
+                let asks = ask_of(method, id, &params, &self.files, self.home.as_deref());
                 // A question is the terminal's to answer: only shown.
                 let asked = asks
                     .is_none()
                     .then(|| question_of(method, id, &params))
-                    .flatten()
-                    .filter(|s| self.thread.as_deref() == Some(s.thread.as_str()));
+                    .flatten();
+                if asks.is_none() && asked.is_none() {
+                    self.unreadable(method);
+                }
+                let asks = asks.filter(|s| ours(&s.thread));
+                let asked = asked.filter(|s| ours(&s.thread));
                 // One a boss may answer is open until answered anywhere.
-                if let Some(s) = asked
+                let opened = asks
                     .as_ref()
-                    .filter(|s| matches!(&s.event, CodexEvent::Question { asks: Some(_), .. }))
-                {
-                    self.open.insert(id.to_string(), s.thread.clone());
+                    .map(|s| (s, method == "item/permissions/requestApproval"))
+                    .or_else(|| {
+                        asked
+                            .as_ref()
+                            .filter(|s| {
+                                matches!(&s.event, CodexEvent::Question { asks: Some(_), .. })
+                            })
+                            .map(|s| (s, false))
+                    });
+                if let Some((s, permissions)) = opened {
+                    if let Some(unconfirmed) = &mut self.unconfirmed {
+                        unconfirmed.remove(&key);
+                    }
+                    self.open.insert(
+                        key,
+                        Opened {
+                            request: id.clone(),
+                            asked: asked_now,
+                            thread: s.thread.clone(),
+                            grant: permissions.then(|| requested_grant(&params)),
+                        },
+                    );
                 }
                 (asks.into_iter().chain(asked).collect(), None)
             }
@@ -1383,39 +1885,63 @@ impl Follower {
                     && params.get("threadId").and_then(Value::as_str) == self.thread.as_deref();
                 // A turn's end, when its status never said it: the turn
                 // is over whatever became of the thread. Said once, which
-                // ever of the two comes first.
+                // ever of the two comes first; how it failed, before it.
                 let mut ended = None;
+                let mut failure = None;
                 let mut said_already = false;
+                let turn = params
+                    .pointer("/turn/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 match method {
                     "turn/started" if ours => {
-                        self.turn = params
-                            .pointer("/turn/id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
+                        self.turn = turn;
                         self.settled = false;
+                        self.failed = None;
+                        self.limited = false;
+                        self.sent.clear();
+                    }
+                    "error" if ours => {
+                        self.limited |= params.pointer("/error/codexErrorInfo")
+                            == Some(&json!(USAGE_LIMIT))
+                            && params.get("willRetry") != Some(&json!(true));
                     }
                     "turn/completed" if ours => {
                         self.turn = None;
-                        if !std::mem::replace(&mut self.settled, true) {
-                            ended = self.thread.clone().map(|thread| Seen {
-                                thread,
-                                event: CodexEvent::Idle,
-                            });
+                        self.limited |= params.pointer("/turn/error/codexErrorInfo")
+                            == Some(&json!(USAGE_LIMIT));
+                        let first = !std::mem::replace(&mut self.settled, true);
+                        // Its status said it failed first: these are its words.
+                        let fills = self
+                            .failed
+                            .as_ref()
+                            .is_some_and(|f| f.is_none() || *f == turn);
+                        failure = turn_error(&params)
+                            .filter(|e| first || (fills && (e != TURN_FAILED || self.limited)));
+                        if failure.is_some() {
+                            self.failed = Some(turn);
+                        }
+                        if first {
+                            ended = Some(CodexEvent::Idle);
                         }
                     }
                     "thread/status/changed" if ours => {
-                        let end = matches!(
-                            params.pointer("/status/type").and_then(Value::as_str),
-                            Some("idle" | "systemError")
-                        );
+                        let status = params.pointer("/status/type").and_then(Value::as_str);
+                        let end = matches!(status, Some("idle" | "systemError"));
+                        if status == Some("systemError") && !self.settled {
+                            self.failed = Some(self.turn.clone());
+                            failure = Some(TURN_FAILED.to_string());
+                        }
                         said_already = end && self.settled;
                         self.settled = end;
                     }
                     _ => {}
                 }
+                let failure = failure.map(|words| CodexEvent::TurnFailed(self.failure_of(words)));
                 if method == "serverRequest/resolved" {
                     if let Some(request) = params.get("requestId") {
                         self.open.remove(&request.to_string());
+                        self.sent.remove(&request.to_string());
                     }
                     let seen = params
                         .get("threadId")
@@ -1441,7 +1967,10 @@ impl Follower {
                     }
                     _ => None,
                 };
-                (seen.into_iter().chain(ended).collect(), send)
+                let own = |event| self.thread.clone().map(|thread| Seen { thread, event });
+                let failure = failure.and_then(own);
+                let ended = ended.and_then(own);
+                (failure.into_iter().chain(seen).chain(ended).collect(), send)
             }
             (None, None) => (Vec::new(), None),
         }
@@ -1474,41 +2003,158 @@ impl Follower {
     /// What to send for `reply`, and what to say of it: nothing is sent to
     /// a request already answered.
     pub fn reply(&mut self, reply: &Reply) -> (Option<Seen>, Option<Value>) {
-        let thread = self.open.remove(&reply.request.to_string());
-        let answer = answer_of(reply).filter(|_| thread.is_some());
+        let key = reply.request.to_string();
+        let opened = self.open.remove(&key);
+        let answer = opened
+            .as_ref()
+            .and_then(|o| answer_of(reply, o.grant.as_ref()));
         let event = match answer {
             Some(_) => CodexEvent::Answered(reply.request.clone()),
             None => CodexEvent::Late(reply.request.clone()),
         };
-        let thread = thread.or_else(|| self.thread.clone());
+        if let Some((o, answer)) = opened.as_ref().zip(answer.as_ref()) {
+            let sent = Sent {
+                request: o.request.clone(),
+                thread: o.thread.clone(),
+                asked: o.asked.clone(),
+                answer: answer.clone(),
+            };
+            self.sent.insert(key, sent);
+        }
+        let thread = opened.map(|o| o.thread).or_else(|| self.thread.clone());
         (thread.map(|thread| Seen { thread, event }), answer)
     }
 }
 
-/// The answer to send for `reply`.
-fn answer_of(reply: &Reply) -> Option<Value> {
+/// The answer to send for `reply`: to a permissions request (`grant`, what
+/// it asks), that grant for its turn or none at all, never for the rest of
+/// the session nor with a stricter review.
+fn answer_of(reply: &Reply, grant: Option<&Value>) -> Option<Value> {
     if let Some(answers) = &reply.answers {
         return Some(json!({ "id": reply.request, "result": { "answers": answers } }));
+    }
+    if let Some(grant) = grant {
+        let granted = match reply.decision {
+            Decision::Allow => grant.clone(),
+            Decision::Deny | Decision::Cancel => json!({}),
+            Decision::AllowForSession | Decision::Terminal => return None,
+        };
+        return Some(json!({ "id": reply.request,
+            "result": { "permissions": granted, "scope": "turn" } }));
     }
     let decision = codex_decision(reply.decision)?;
     Some(json!({ "id": reply.request, "result": { "decision": decision } }))
 }
 
-/// Joins the app-server as a second client until `cancel` fires or the
-/// server goes away, forwarding what it sees, and the account's rate
-/// limits to `plans`; subscribed to `thread` (else the first it starts),
-/// it forwards what it is asked, and sends `replies`.
+/// What Desk says to a session's app-server through its observer, kept
+/// across its connections: each channel read until it closes.
+struct Inbox {
+    replies: mpsc::UnboundedReceiver<Reply>,
+    steers: mpsc::UnboundedReceiver<String>,
+    line_steers: mpsc::UnboundedReceiver<(Uuid, String)>,
+    replying: bool,
+    steering: bool,
+    line_steering: bool,
+}
+
+/// Joins the app-server as a second client until `cancel` fires,
+/// forwarding what it sees, and the account's rate limits to `plans`;
+/// subscribed to `thread` (else the first it starts), it forwards what it
+/// is asked, and sends `replies`. A connection that ends (the server
+/// closed it, or refused to follow the thread) is made again, the
+/// follower's open requests kept; when none follows the thread again
+/// within [`SIGHT_WITHIN`], it says it lost sight of it
+/// ([`CodexEvent::Lost`]), and keeps trying every [`LOST_AGAIN`] until
+/// one does ([`CodexEvent::Found`]) or `cancel` fires.
 pub async fn observe(
     socket: PathBuf,
     mut follower: Follower,
     events: mpsc::Sender<Seen>,
-    mut replies: mpsc::UnboundedReceiver<Reply>,
-    mut steers: mpsc::UnboundedReceiver<String>,
-    mut line_steers: mpsc::UnboundedReceiver<(Uuid, String)>,
+    replies: mpsc::UnboundedReceiver<Reply>,
+    steers: mpsc::UnboundedReceiver<String>,
+    line_steers: mpsc::UnboundedReceiver<(Uuid, String)>,
     plans: Option<Arc<dyn PlanSink>>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let stream = UnixStream::connect(&socket)
+    let mut inbox = Inbox {
+        replies,
+        steers,
+        line_steers,
+        replying: true,
+        steering: true,
+        line_steering: true,
+    };
+    let mut limits = None;
+    let mut lost: Option<tokio::time::Instant> = None;
+    let mut tries = 0;
+    loop {
+        let ended = follow(
+            &socket,
+            &mut follower,
+            &events,
+            &mut inbox,
+            plans.as_ref(),
+            &mut limits,
+            &cancel,
+        )
+        .await;
+        if cancel.is_cancelled() || events.is_closed() {
+            return Ok(());
+        }
+        // It saw the session on that connection: Codex followed its
+        // thread, or it had none yet to follow.
+        if follower.followed || (follower.thread.is_none() && ended.is_ok()) {
+            lost = None;
+            tries = 0;
+        }
+        let since = *lost.get_or_insert_with(tokio::time::Instant::now);
+        if let Err(e) = &ended {
+            tracing::debug!(error = %e, "codex: couldn't follow the session");
+        }
+        if since.elapsed() >= SIGHT_WITHIN && !follower.lost {
+            tracing::warn!(
+                secs = SIGHT_WITHIN.as_secs(),
+                "codex observer couldn't follow the session again; Desk lost sight of it, and keeps trying"
+            );
+            let thread = follower.thread.clone().unwrap_or_default();
+            events
+                .send(Seen {
+                    thread,
+                    event: CodexEvent::Lost,
+                })
+                .await?;
+            follower.lose();
+        }
+        if tries == 0 {
+            tracing::warn!("codex observer lost the session's app-server; following it again");
+        }
+        let wait = match follower.lost {
+            true => LOST_AGAIN,
+            false => AGAIN_AFTER[tries.min(AGAIN_AFTER.len() - 1)],
+        };
+        tries += 1;
+        tokio::select! {
+            () = cancel.cancelled() => return Ok(()),
+            () = tokio::time::sleep(wait) => {}
+        }
+        for seen in follower.rejoin() {
+            events.send(seen).await?;
+        }
+    }
+}
+
+/// Follows the session on one connection to `socket` until the server
+/// closes it, or refuses to follow its thread (`Ok`), or `cancel` fires.
+async fn follow(
+    socket: &Path,
+    follower: &mut Follower,
+    events: &mpsc::Sender<Seen>,
+    inbox: &mut Inbox,
+    plans: Option<&Arc<dyn PlanSink>>,
+    limits: &mut Option<Value>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let stream = UnixStream::connect(socket)
         .await
         .with_context(|| format!("connecting to {}", socket.display()))?;
     let (ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
@@ -1530,31 +2176,46 @@ pub async fn observe(
     if let Some(subscribe) = follower.joined() {
         tx.send(Message::text(subscribe.to_string())).await?;
     }
-    let mut limits: Option<Value> = None;
+    // When a subscription Codex hasn't answered is given up on, and the
+    // connection with it.
+    let mut unanswered = give_up_at(follower.asking(), None, tokio::time::Instant::now());
     // When its resume, refused while the thread was held elsewhere, is
     // asked again.
     let mut again: Option<tokio::time::Instant> = None;
-    let mut replying = true;
-    let mut steering = true;
-    let mut line_steering = true;
+    // When what it had open and Codex didn't send again is taken as gone.
+    let mut confirm: Option<tokio::time::Instant> = None;
+
+    let at = |when: Option<tokio::time::Instant>| when.unwrap_or_else(tokio::time::Instant::now);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            () = tokio::time::sleep_until(again.unwrap_or_else(tokio::time::Instant::now)), if again.is_some() => {
+            () = tokio::time::sleep_until(at(again)), if again.is_some() => {
                 again = None;
                 if let Some(send) = follower.again() {
                     tx.send(Message::text(send.to_string())).await?;
                 }
             }
-            steer = steers.recv(), if steering => match steer {
+            () = tokio::time::sleep_until(at(confirm)), if confirm.is_some() => {
+                confirm = None;
+                for seen in follower.confirmed() {
+                    events.send(seen).await?;
+                }
+            }
+            () = tokio::time::sleep_until(at(unanswered.map(|(_, at)| at))), if unanswered.is_some() => {
+                tracing::warn!(
+                    "codex never answered the subscription to the session's thread in time; connecting again"
+                );
+                return Ok(());
+            }
+            steer = inbox.steers.recv(), if inbox.steering => match steer {
                 Some(text) => {
                     if let Some(send) = follower.steer(&text) {
                         tx.send(Message::text(send.to_string())).await?;
                     }
                 }
-                None => steering = false,
+                None => inbox.steering = false,
             },
-            said = line_steers.recv(), if line_steering => match said {
+            said = inbox.line_steers.recv(), if inbox.line_steering => match said {
                 Some((row, text)) => match follower.line_steer(row, &text) {
                     Some(send) => tx.send(Message::text(send.to_string())).await?,
                     // No turn runs, or the thread isn't known yet: said at
@@ -1564,9 +2225,10 @@ pub async fn observe(
                         events.send(Seen { thread, event: CodexEvent::SteerRefused(row) }).await?;
                     }
                 },
-                None => line_steering = false,
+                None => inbox.line_steering = false,
             },
-            reply = replies.recv(), if replying => match reply {
+            // Held while what it had open isn't yet known to be open here.
+            reply = inbox.replies.recv(), if inbox.replying && !follower.confirming() => match reply {
                 Some(reply) => {
                     let (seen, answer) = follower.reply(&reply);
                     if let Some(answer) = answer {
@@ -1576,23 +2238,26 @@ pub async fn observe(
                         events.send(seen).await?;
                     }
                 }
-                None => replying = false,
+                None => inbox.replying = false,
             },
             msg = rx.next() => {
                 let Some(msg) = msg else { return Ok(()) };
                 let Message::Text(text) = msg? else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                    follower.unreadable(method_in(&text).unwrap_or("a message that isn't JSON"));
+                    continue;
+                };
                 let reported = match (v.get("id"), v.get("method").and_then(Value::as_str)) {
                     (Some(id), None) if id.as_i64() == Some(LIMITS_READ) => v.get("result"),
                     (None, Some("account/rateLimits/updated")) => v.get("params"),
                     _ => None,
                 };
                 if let (Some(plans), Some(merged)) = (
-                    &plans,
+                    plans,
                     reported.and_then(|r| merge_limits(limits.as_ref(), r)),
                 ) {
                     plans.local(LocalPlan::Codex, merged.clone(), account_of(&merged));
-                    limits = Some(merged);
+                    *limits = Some(merged);
                 }
                 let (seen, send) = follower.heard(&v);
                 if let Some(send) = send {
@@ -1601,12 +2266,47 @@ pub async fn observe(
                 if again.is_none() && follower.waits() {
                     again = Some(tokio::time::Instant::now() + HELD_WAIT);
                 }
+                if confirm.is_none() && follower.confirming() && follower.followed {
+                    confirm = Some(tokio::time::Instant::now() + REPLAY_WITHIN);
+                }
+                unanswered = give_up_at(follower.asking(), unanswered, tokio::time::Instant::now());
                 for seen in seen {
                     events.send(seen).await?;
+                }
+                if follower.refused() {
+                    return Ok(());
                 }
             }
         }
     }
+}
+
+/// When a subscription Codex hasn't answered is given up on, as `asking`
+/// says how long it has ([`Follower::asking`]): when it `had` while it is
+/// the same ask, and from `now` once it is another, as when Desk's own
+/// resume is refused and its subscription is left to answer.
+fn give_up_at(
+    asking: Option<Duration>,
+    had: Option<(Duration, tokio::time::Instant)>,
+    now: tokio::time::Instant,
+) -> Option<(Duration, tokio::time::Instant)> {
+    asking.map(|within| match had {
+        Some((was, at)) if was == within => (was, at),
+        _ => (within, now + within),
+    })
+}
+
+/// The method a message names, read from its text where it isn't JSON.
+fn method_in(text: &str) -> Option<&str> {
+    let after = text
+        .split_once("\"method\"")?
+        .1
+        .trim_start()
+        .strip_prefix(':')?;
+    let name = after.trim_start().strip_prefix('"')?;
+    name.split_once('"')
+        .map(|(m, _)| m)
+        .filter(|m| !m.is_empty())
 }
 
 /// Codex keeps each conversation in `~/.codex/sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`.
@@ -1704,6 +2404,28 @@ pub(crate) mod tests {
         );
     }
 
+    /// Only a plain command shell takes Codex's login shell and its
+    /// snapshot away.
+    #[test]
+    fn an_app_server_runs_its_commands_in_the_shell_it_is_given() {
+        let settings = |shell| {
+            let spec = app_server(
+                Path::new("/bin/codex"),
+                Path::new("/run/s.sock"),
+                &BTreeMap::new(),
+                None,
+                shell,
+            );
+            spec.args
+                .windows(2)
+                .filter(|w| w[0] == "-c")
+                .map(|w| w[1].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(settings(CommandShell::Plain), PLAIN_SHELL);
+        assert!(settings(CommandShell::Login).is_empty());
+    }
+
     #[test]
     fn resume_reattaches_the_tui_to_the_session_app_server() {
         let env = BTreeMap::new();
@@ -1748,7 +2470,7 @@ pub(crate) mod tests {
             prompt: Some("go"),
             fast: false,
             model: None,
-            permissions: Permissions::of(mode, approve_for_me),
+            permissions: Permissions::of(mode, approve_for_me, false),
             env: &BTreeMap::new(),
         })
         .args
@@ -1756,9 +2478,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_new_thread_starts_in_its_permissions_from_the_tuis_settings() {
-        let tail = |a: Vec<String>| a[a.len() - 8..].to_vec();
+        use crate::mode::Mode;
+        let tail = |a: Vec<String>, n: usize| a[a.len() - n..].to_vec();
         assert_eq!(
-            tail(args(Launch::New, true, None)),
+            tail(args(Launch::New, true, None), 8),
             [
                 "-c",
                 "approvals_reviewer=auto_review",
@@ -1770,16 +2493,27 @@ pub(crate) mod tests {
                 "go"
             ]
         );
-        // The mode Desk keeps for it over Approve for me's.
         assert_eq!(
-            tail(args(
-                Launch::New,
-                true,
-                Some(crate::mode::Mode::BypassPermissions)
-            )),
+            tail(args(Launch::New, false, Some(Mode::Auto)), 10),
             [
                 "-c",
                 "approvals_reviewer=auto_review",
+                "-c",
+                "approval_policy=on-request",
+                "-c",
+                "sandbox_mode=workspace-write",
+                "-c",
+                "sandbox_workspace_write.network_access=true",
+                "--",
+                "go"
+            ],
+            "auto mode, uncharged: Codex's own reviewer, with its network on"
+        );
+        assert_eq!(
+            tail(args(Launch::New, true, Some(Mode::BypassPermissions)), 8),
+            [
+                "-c",
+                "approvals_reviewer=user",
                 "-c",
                 "approval_policy=never",
                 "-c",
@@ -1806,30 +2540,62 @@ pub(crate) mod tests {
         );
     }
 
-    /// Auto mode doesn't ask the person: Codex's own reviewer answers, with
-    /// Approve for me or without.
+    /// One value, two serializers: each field once in each.
     #[test]
-    fn auto_mode_has_codexs_reviewer_answer_for_the_person() {
+    fn a_threads_permissions_are_written_once_each_for_a_start_and_a_resume() {
         use crate::mode::Mode;
-        for approve_for_me in [false, true] {
-            assert_eq!(
-                Permissions::of(Some(Mode::Auto), approve_for_me),
-                Some(Permissions {
-                    approval: "on-request",
-                    sandbox: "workspace-write",
-                    reviewer: "auto_review"
-                })
-            );
+        for mode in Mode::ALL {
+            for (afm, charged) in [(false, false), (true, false), (false, true), (true, true)] {
+                let p = Permissions::of(Some(mode), afm, charged).unwrap();
+                let a = p.args();
+                for key in ["approvals_reviewer=", "approval_policy=", "sandbox_mode="] {
+                    assert_eq!(a.iter().filter(|x| x.starts_with(key)).count(), 1, "{key}");
+                }
+                assert_eq!(
+                    a.iter()
+                        .filter(|x| x.starts_with("sandbox_workspace_write"))
+                        .count(),
+                    usize::from(p.network == Network::On)
+                );
+                let r = resume_params("t1", Path::new("/repo"), None, false, Some(p));
+                assert_eq!(r["approvalPolicy"], p.approval);
+                assert_eq!(r["sandbox"], p.sandbox);
+                assert_eq!(r["approvalsReviewer"], p.reviewer.as_str());
+                assert_eq!(
+                    r.pointer("/config/sandbox_workspace_write/network_access"),
+                    (p.network == Network::On).then_some(&json!(true))
+                );
+            }
         }
-        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan] {
-            assert_eq!(
-                Permissions::of(Some(mode), false).map(|p| p.reviewer),
-                Some("user"),
-                "{mode:?} asks the person"
-            );
-        }
-        assert!(args(Launch::New, false, Some(Mode::Auto))
-            .contains(&"approvals_reviewer=auto_review".to_string()));
+        assert_eq!(Permissions::of(None, false, false), None);
+        assert_eq!(
+            Permissions::of(None, false, true),
+            Some(Mode::Default.codex_permissions(true, false)),
+            "under a charge, whatever the person's config says, the boss decides"
+        );
+    }
+
+    #[test]
+    fn what_codex_says_its_thread_runs_in_is_read_against_what_was_asked() {
+        let asked = crate::mode::Mode::Auto.codex_permissions(false, false);
+        let runs = Runs::of(&json!({"approvalsReviewer": "auto_review",
+            "sandbox": {"type": "workspaceWrite", "networkAccess": true}}))
+        .unwrap();
+        assert_eq!(runs.differs(&asked), None);
+        let off = Runs::of(&json!({"approvalsReviewer": "user",
+            "sandbox": {"type": "workspaceWrite", "networkAccess": false}}))
+        .unwrap();
+        assert_eq!(
+            off.differs(&asked).as_deref(),
+            Some("reviewer user (asked auto_review), network off (asked on)")
+        );
+        let plan = crate::mode::Mode::Plan.codex_permissions(false, false);
+        assert_eq!(
+            Runs::of(&json!({"approvalsReviewer": "user", "sandbox": {"type": "readOnly"}}))
+                .and_then(|r| r.differs(&plan)),
+            None
+        );
+        assert_eq!(Runs::of(&json!({"thread": {"id": "t1"}})), None);
     }
 
     /// CLI 0.166 refuses a resume through `--remote` that sets any of these
@@ -1859,24 +2625,23 @@ pub(crate) mod tests {
     #[test]
     fn desk_resumes_a_thread_in_its_permissions_and_the_tuis_own_settings() {
         use crate::mode::Mode;
-        let plan = Permissions::of(Some(Mode::Plan), true);
+        let plan = Permissions::of(Some(Mode::Plan), true, false);
         assert_eq!(
             resume_params("t1", Path::new("/repo"), Some("gpt-6.1-sol"), true, plan),
             json!({"threadId": "t1", "excludeTurns": true, "cwd": "/repo",
                 "approvalPolicy": "on-request", "sandbox": "read-only",
-                "approvalsReviewer": "auto_review", "model": "gpt-6.1-sol",
+                "approvalsReviewer": "user", "model": "gpt-6.1-sol",
                 "serviceTier": "priority"})
         );
         // Its own: what it last ran in, which may be what the person chose
         // in its terminal or Codex's settings.
-        assert_eq!(Permissions::of(None, false), None);
         assert_eq!(
             resume_params("t1", Path::new("/repo"), Some("a\" b"), false, None),
             json!({"threadId": "t1", "excludeTurns": true, "cwd": "/repo"})
         );
         // What 0.166's app-server takes: never `on-failure`, which it refuses.
         for mode in Mode::ALL {
-            let p = Permissions::of(Some(mode), false).unwrap();
+            let p = Permissions::of(Some(mode), false, false).unwrap();
             assert!(
                 ["untrusted", "on-request", "never"].contains(&p.approval),
                 "{mode:?}"
@@ -2125,9 +2890,7 @@ pub(crate) mod tests {
                 .filter(|e| {
                     matches!(
                         e,
-                        CodexEvent::Thread { .. }
-                            | CodexEvent::Loaded { .. }
-                            | CodexEvent::Reviewer(_)
+                        CodexEvent::Thread { .. } | CodexEvent::Loaded { .. } | CodexEvent::Runs(_)
                     )
                 })
                 .collect();
@@ -2140,7 +2903,11 @@ pub(crate) mod tests {
                         "/home/me/.codex/sessions/2026/11/24/rollout-2026-11-24T13-00-00-{thread}.jsonl"
                     ))
                 },
-                CodexEvent::Reviewer("user".into()),
+                CodexEvent::Runs(Runs {
+                    reviewer: Some("user".into()),
+                    sandbox: Some("workspaceWrite".into()),
+                    network: Some(false),
+                }),
             ]
         );
     }
@@ -2181,10 +2948,14 @@ pub(crate) mod tests {
         let started =
             json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u1"}}});
         let completed = json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "failed"}}});
+        let failed = CodexEvent::TurnFailed(crate::limit::TurnFailure::Failed(TURN_FAILED.into()));
         heard(&mut f, status("active"));
         heard(&mut f, started.clone());
-        // No status at all: the completion is its end.
-        assert_eq!(heard(&mut f, completed.clone()), [CodexEvent::Idle]);
+        // No status at all: the completion is its end, and it failed.
+        assert_eq!(
+            heard(&mut f, completed.clone()),
+            [failed.clone(), CodexEvent::Idle]
+        );
         // And a status after it isn't a second one.
         assert_eq!(heard(&mut f, status("idle")), []);
         // The next turn ends at its status, and its completion says no more.
@@ -2193,8 +2964,11 @@ pub(crate) mod tests {
             [CodexEvent::Working { waiting: false }]
         );
         heard(&mut f, started);
-        assert_eq!(heard(&mut f, status("systemError")), [CodexEvent::Idle]);
-        assert_eq!(heard(&mut f, completed.clone()), []);
+        assert_eq!(
+            heard(&mut f, status("systemError")),
+            [failed, CodexEvent::Idle]
+        );
+        assert_eq!(heard(&mut f, completed.clone()), [], "no more words");
         // Another thread's completion is not this session's.
         let other =
             json!({"method": "turn/completed", "params": {"threadId": "t2", "turn": {"id": "x"}}});
@@ -2208,6 +2982,217 @@ pub(crate) mod tests {
             .map(|s| s.event),
             Some(CodexEvent::Idle)
         );
+    }
+
+    /// A turn that failed is said so once, with Codex's words, whichever
+    /// of its completion and its thread's `systemError` comes first; a
+    /// turn that didn't fail, or that was interrupted, isn't.
+    #[test]
+    fn a_failed_turn_is_said_with_its_words_in_either_order() {
+        use crate::limit::{LimitHit, TurnFailure};
+        let limit = || {
+            CodexEvent::TurnFailed(TurnFailure::Limit(LimitHit {
+                window: None,
+                resets_at: None,
+                at: None,
+            }))
+        };
+        let heard = |f: &mut Follower, v: Value| -> Vec<CodexEvent> {
+            f.heard(&v).0.into_iter().map(|s| s.event).collect()
+        };
+        let started = |turn: &str| json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": turn}}});
+        let system_error = json!({"method": "thread/status/changed", "params": {"threadId": "t1", "status": {"type": "systemError"}}});
+        let words = "stream disconnected before completion";
+        let completed = |turn: &str| {
+            json!({"method": "turn/completed", "params": {"threadId": "t1",
+            "turn": {"id": turn, "status": "failed", "error": {"message": words}}}})
+        };
+        let said = CodexEvent::TurnFailed(TurnFailure::Failed(words.into()));
+        let unsaid = CodexEvent::TurnFailed(TurnFailure::Failed(TURN_FAILED.into()));
+
+        // Its status first: said failed at once, its words once they come.
+        let mut f = Follower::new(Some("t1".into()), None);
+        heard(&mut f, started("u1"));
+        assert_eq!(
+            heard(&mut f, system_error.clone()),
+            [unsaid.clone(), CodexEvent::Idle]
+        );
+        assert_eq!(heard(&mut f, completed("u1")), std::slice::from_ref(&said));
+        // Another turn's completion doesn't speak for it.
+        heard(&mut f, started("u2"));
+        heard(&mut f, system_error.clone());
+        assert_eq!(heard(&mut f, completed("u1")), []);
+
+        // Its completion first: its words, then nothing more.
+        let mut f = Follower::new(Some("t1".into()), None);
+        heard(&mut f, started("u1"));
+        assert_eq!(
+            heard(&mut f, completed("u1")),
+            [said.clone(), CodexEvent::Idle]
+        );
+        assert_eq!(heard(&mut f, system_error), []);
+
+        // Its usage limit, as Codex says it on the turn's completion.
+        let mut f = Follower::new(Some("t1".into()), None);
+        heard(&mut f, started("u1"));
+        let limited = json!({"method": "turn/completed", "params": {"threadId": "t1",
+            "turn": {"id": "u1", "status": "failed",
+            "error": {"message": "You’ve hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}}}});
+        assert_eq!(heard(&mut f, limited), [limit(), CodexEvent::Idle]);
+        // The next turn's start leaves it behind.
+        heard(&mut f, started("u2"));
+        assert_eq!(
+            heard(&mut f, completed("u2")),
+            [said.clone(), CodexEvent::Idle]
+        );
+
+        // As Codex 0.166 recorded a usage limit: its status first, then its
+        // error and words, the limit; a finished or interrupted turn, never.
+        for (recording, failures) in [
+            (
+                include_str!("../fixtures/codex/app-server-0.166-failed.jsonl"),
+                vec![unsaid, limit()],
+            ),
+            (
+                include_str!("../fixtures/codex/app-server-0.166-ok.jsonl"),
+                vec![],
+            ),
+            (
+                include_str!("../fixtures/codex/app-server-0.166-interrupted.jsonl"),
+                vec![],
+            ),
+        ] {
+            let mut f = Follower::new(None, None);
+            let seen: Vec<CodexEvent> = recording
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .flat_map(|v| f.heard(&v).0)
+                .map(|s| s.event)
+                .filter(|e| matches!(e, CodexEvent::TurnFailed(_)))
+                .collect();
+            assert_eq!(seen, failures);
+        }
+    }
+
+    /// Joined again on a new connection, it subscribes to its thread at
+    /// once, takes the thread's status from the answer, keeps what Codex
+    /// sends again of its open requests and lets go of the rest (and of
+    /// what it answered that Codex never said resolved), and says refused
+    /// what the line said into the turn Codex can no longer answer.
+    #[test]
+    fn joined_again_it_keeps_what_codex_still_asks_and_lets_go_of_the_rest() {
+        let mut f = Follower::new(Some("t1".into()), None).at_once();
+        f.joined();
+        f.heard(&json!({"id": SUBSCRIBE, "result": {"thread": {"id": "t1"}}}));
+        f.heard(
+            &json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u1"}}}),
+        );
+        let ask = |id: i64| {
+            json!({"id": id, "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": "t1", "turnId": "u1", "itemId": format!("exec-{id}"),
+                "command": "rm a.txt", "cwd": "/repo"}})
+        };
+        let reply = |request: i64| Reply {
+            request: json!(request),
+            decision: Decision::Allow,
+            answers: None,
+        };
+        f.heard(&ask(7));
+        f.heard(&ask(8));
+        f.heard(&ask(9));
+        assert!(f.reply(&reply(9)).1.is_some());
+        let row = Uuid::new_v4();
+        f.line_steer(row, "and the docs").unwrap();
+        assert!(!f.confirming());
+
+        let refused: Vec<CodexEvent> = f.rejoin().into_iter().map(|s| s.event).collect();
+        assert_eq!(refused, [CodexEvent::SteerRefused(row)]);
+        assert!(f.confirming(), "answers wait until it's known what's open");
+        let subscribe = f.joined().expect("subscribed again at once");
+        assert_eq!(subscribe["method"], "thread/resume");
+        // The answer says its turn ended meanwhile; Codex sends 7 again.
+        let (seen, _) = f.heard(&json!({"id": SUBSCRIBE, "result": {"thread": {"id": "t1",
+            "status": {"type": "idle"}}}}));
+        assert!(seen.iter().any(|s| s.event == CodexEvent::Idle), "{seen:?}");
+        let (seen, _) = f.heard(&ask(7));
+        assert!(
+            matches!(seen.as_slice(), [Seen { event: CodexEvent::Asks(a), .. }] if a.request == json!(7))
+        );
+        let mut gone: Vec<String> = f
+            .confirmed()
+            .into_iter()
+            .map(|s| format!("{:?}", s.event))
+            .collect();
+        gone.sort();
+        let resolved = |id: i64| format!("{:?}", CodexEvent::Resolved(json!(id)));
+        assert_eq!(gone, [resolved(8), resolved(9)]);
+        assert!(!f.confirming());
+        // What it still asks is answered here; what went, isn't.
+        assert!(f.reply(&reply(7)).1.is_some());
+        assert!(f.reply(&reply(8)).1.is_none());
+    }
+
+    /// Codex refusing to follow a thread before its first turn wrote it
+    /// down is asked again at its next status; any other refusal ends the
+    /// connection, to be made again.
+    #[test]
+    fn a_refused_subscription_is_asked_again_or_ends_the_connection() {
+        let mut f = Follower::new(Some("t1".into()), None).at_once();
+        f.joined();
+        f.heard(&json!({"id": SUBSCRIBE, "error": {"code": -32600,
+            "message": format!("{NO_ROLLOUT} t1")}}));
+        assert!(!f.refused());
+        let status = json!({"method": "thread/status/changed",
+            "params": {"threadId": "t1", "status": {"type": "idle"}}});
+        assert!(f.heard(&status).1.is_some(), "asked again");
+        f.heard(&json!({"id": SUBSCRIBE, "error": {"code": -32603, "message": "internal error"}}));
+        assert!(f.refused());
+        assert!(!f.refused(), "said once");
+    }
+
+    /// A subscription Codex doesn't answer is given up on within
+    /// [`SIGHT_WITHIN`]; Desk's own resume as it joins, which loads the
+    /// thread, within [`RESUME_WITHIN`]; neither once answered.
+    #[test]
+    fn an_unanswered_subscription_has_its_time_and_a_resume_more() {
+        let mut f = Follower::new(Some("t1".into()), None).at_once();
+        assert_eq!(f.asking(), None);
+        f.joined();
+        assert_eq!(f.asking(), Some(SIGHT_WITHIN));
+        f.heard(&json!({"id": SUBSCRIBE, "result": {"thread": {"id": "t1"}}}));
+        assert_eq!(f.asking(), None);
+
+        let (tx, _rx) = oneshot::channel();
+        let mut f = Follower::new(Some("t1".into()), None).resuming(json!({}), tx);
+        f.joined();
+        assert_eq!(f.asking(), Some(RESUME_WITHIN));
+    }
+
+    /// The same ask keeps its time; another, as when Desk's own resume is
+    /// refused and its subscription is left unanswered, has its own from
+    /// then.
+    #[test]
+    fn an_unanswered_subscription_left_after_a_refused_resume_has_its_own_time() {
+        let start = tokio::time::Instant::now();
+        let resume = give_up_at(Some(RESUME_WITHIN), None, start);
+        assert_eq!(resume, Some((RESUME_WITHIN, start + RESUME_WITHIN)));
+        let later = start + Duration::from_secs(10);
+        assert_eq!(give_up_at(Some(RESUME_WITHIN), resume, later), resume);
+        assert_eq!(
+            give_up_at(Some(SIGHT_WITHIN), resume, later),
+            Some((SIGHT_WITHIN, later + SIGHT_WITHIN))
+        );
+        assert_eq!(give_up_at(None, resume, later), None);
+    }
+
+    #[test]
+    fn a_message_that_isnt_json_is_named_by_its_method_when_it_says_one() {
+        assert_eq!(
+            method_in(r#"{"method": "item/started", "params": {"#),
+            Some("item/started")
+        );
+        assert_eq!(method_in(r#"{"id": 3, "result": "#), None);
+        assert_eq!(method_in("garbage"), None);
     }
 
     #[test]
@@ -2259,12 +3244,12 @@ pub(crate) mod tests {
             json!({"type": "commandExecution", "command": "cargo test", "status": "completed", "exitCode": 101}),
         );
         assert!(
-            matches!(failed, Some(Seen { event: CodexEvent::Failed(l), .. }) if l.contains("cargo test"))
+            matches!(failed, Some(Seen { event: CodexEvent::ToolFailed(l), .. }) if l.contains("cargo test"))
         );
         let failed =
             item(json!({"type": "mcpToolCall", "server": "gh", "tool": "pr", "status": "failed"}));
         assert!(
-            matches!(failed, Some(Seen { event: CodexEvent::Failed(l), .. }) if l == "gh · pr")
+            matches!(failed, Some(Seen { event: CodexEvent::ToolFailed(l), .. }) if l == "gh · pr")
         );
         assert!(item(json!({"type": "commandExecution", "command": "ls", "status": "completed", "exitCode": 0})).is_none());
     }
@@ -2350,7 +3335,7 @@ pub(crate) mod tests {
             ),
         );
         let env = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
-        let server = AppServer::start(&program, socket.clone(), &env, None)
+        let server = AppServer::start(&program, socket.clone(), &env, None, CommandShell::Login)
             .await
             .unwrap();
         let pid = server.pid().unwrap();
@@ -2711,9 +3696,8 @@ pub(crate) mod tests {
         let resume = json!({"id": SUBSCRIBE, "method": "thread/resume", "params": {"threadId": "t1", "excludeTurns": true}});
         assert_eq!(f.heard(&active).1, Some(resume.clone()));
         assert_eq!(f.heard(&active).1, None, "asked once");
-        f.heard(
-            &json!({"id": SUBSCRIBE, "error": {"code": -32600, "message": "no rollout found"}}),
-        );
+        f.heard(&json!({"id": SUBSCRIBE, "error": {"code": -32600,
+            "message": format!("{NO_ROLLOUT} t1")}}));
         assert_eq!(
             f.heard(&active).1,
             Some(resume),
@@ -2735,7 +3719,11 @@ pub(crate) mod tests {
             seen,
             [Seen {
                 thread: "t9".into(),
-                event: CodexEvent::Reviewer("auto_review".into())
+                event: CodexEvent::Runs(Runs {
+                    reviewer: Some("auto_review".into()),
+                    sandbox: None,
+                    network: None,
+                })
             }],
             "a new thread's start was said already, once"
         );
@@ -2745,6 +3733,128 @@ pub(crate) mod tests {
             Some(
                 json!({"id": SUBSCRIBE, "method": "thread/resume", "params": {"threadId": "t9", "excludeTurns": true}})
             )
+        );
+    }
+
+    /// Every request 0.166's app-server sends is Desk's to answer, its
+    /// TUI's, or none Desk knows: each the thread's is seen, and only
+    /// Desk's are open for Desk to answer. One naming no thread is none
+    /// of its session's waits.
+    #[test]
+    fn every_request_0_166_sends_is_desks_or_its_tuis_and_any_other_is_unknown() {
+        let mut f = Follower::new(Some("t1".into()), None);
+        let mut kinds = Vec::new();
+        for line in include_str!("../fixtures/codex/server-requests-0.166.jsonl").lines() {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let method = v["method"].as_str().unwrap().to_string();
+            let (seen, send) = f.heard(&v);
+            assert_eq!(send, None, "{method}: never answered as it is heard");
+            let kind = match seen.as_slice() {
+                [Seen {
+                    event: CodexEvent::Asks(a),
+                    ..
+                }] => a.tool.clone(),
+                [Seen {
+                    event: CodexEvent::Question { .. },
+                    ..
+                }] => "Question".into(),
+                [Seen {
+                    event: CodexEvent::Elsewhere { known: true, .. },
+                    ..
+                }] => "Tui".into(),
+                [] => "No thread's".into(),
+                other => panic!("{method}: {other:?}"),
+            };
+            kinds.push((method, kind));
+        }
+        let owners: Vec<(&str, Owner)> = kinds
+            .iter()
+            .map(|(m, _)| (m.as_str(), owner_of(m)))
+            .collect();
+        assert!(
+            owners[..5].iter().all(|(_, o)| *o == Owner::Desk),
+            "{owners:?}"
+        );
+        assert!(
+            owners[5..].iter().all(|(_, o)| *o == Owner::Tui),
+            "{owners:?}"
+        );
+        assert_eq!(kinds[4].1, "Permissions");
+        let unthreaded: Vec<&str> = kinds
+            .iter()
+            .filter(|(_, k)| k == "No thread's")
+            .map(|(m, _)| m.as_str())
+            .collect();
+        assert_eq!(
+            unthreaded,
+            ["account/chatgptAuthTokens/refresh", "attestation/generate"]
+        );
+        assert!(kinds
+            .iter()
+            .any(|(m, k)| m == "execCommandApproval" && k == "Tui"));
+        let (seen, _) =
+            f.heard(&json!({"id": 31, "method": "item/tool/call", "params": {"threadId": "t2"}}));
+        assert_eq!(seen, [], "another thread's");
+        let (seen, _) =
+            f.heard(&json!({"id": 30, "method": "item/someday/new", "params": {"threadId": "t1"}}));
+        assert_eq!(
+            seen[0].event,
+            CodexEvent::Elsewhere {
+                request: json!(30),
+                method: "item/someday/new".into(),
+                known: false
+            }
+        );
+        assert_eq!(owner_of("item/someday/new"), Owner::Unknown);
+    }
+
+    /// A permissions request is allowed with exactly what it asks, for its
+    /// turn, and denied with nothing; never for the session, never with a
+    /// stricter review.
+    #[test]
+    fn a_permissions_request_is_granted_what_it_asks_for_its_turn_or_nothing() {
+        let request = |id: i64| {
+            json!({"id": id, "method": "item/permissions/requestApproval", "params": {
+                "threadId": "t1", "turnId": "u1", "itemId": "perm-1", "startedAtMs": 1,
+                "cwd": "/repo", "reason": "Select a workspace root",
+                "permissions": {"network": {"enabled": true},
+                    "fileSystem": {"write": ["/repo", "/shared"]}, "later": {"x": 1}}}})
+        };
+        let mut f = Follower::new(Some("t1".into()), None);
+        let (seen, _) = f.heard(&request(7));
+        let CodexEvent::Asks(ask) = &seen[0].event else {
+            panic!("{seen:?}")
+        };
+        assert_eq!(ask.tool, "Permissions");
+        assert_eq!(ask.detail, "network access; write /repo, /shared");
+        assert_eq!(ask.choices, [Decision::Allow, Decision::Deny]);
+        assert_eq!(
+            ask.whole.as_ref().unwrap().input,
+            json!({"permissions": {"network": {"enabled": true},
+                "fileSystem": {"write": ["/repo", "/shared"]}}, "cwd": "/repo"})
+        );
+        let reply = |id: i64, decision| Reply {
+            request: json!(id),
+            decision,
+            answers: None,
+        };
+        assert_eq!(
+            f.reply(&reply(7, Decision::Allow)).1,
+            Some(
+                json!({"id": 7, "result": {"permissions": {"network": {"enabled": true},
+                "fileSystem": {"write": ["/repo", "/shared"]}}, "scope": "turn"}})
+            )
+        );
+        f.heard(&request(8));
+        assert_eq!(
+            f.reply(&reply(8, Decision::Deny)).1,
+            Some(json!({"id": 8, "result": {"permissions": {}, "scope": "turn"}}))
+        );
+        f.heard(&request(9));
+        assert_eq!(
+            f.reply(&reply(9, Decision::Cancel)).1,
+            Some(json!({"id": 9, "result": {"permissions": {}, "scope": "turn"}})),
+            "cancelled as a boss closing its session cancels: nothing granted"
         );
     }
 
@@ -2767,19 +3877,25 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(
-            answer_of(&Reply {
-                request: json!(0),
-                decision: Decision::AllowForSession,
-                answers: None,
-            }),
+            answer_of(
+                &Reply {
+                    request: json!(0),
+                    decision: Decision::AllowForSession,
+                    answers: None,
+                },
+                None
+            ),
             Some(json!({"id": 0, "result": {"decision": "acceptForSession"}}))
         );
         assert_eq!(
-            answer_of(&Reply {
-                request: json!(0),
-                decision: Decision::Terminal,
-                answers: None,
-            }),
+            answer_of(
+                &Reply {
+                    request: json!(0),
+                    decision: Decision::Terminal,
+                    answers: None,
+                },
+                None
+            ),
             None
         );
     }
@@ -2794,6 +3910,22 @@ pub(crate) mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_async(stream).await.unwrap()
         })
+    }
+
+    /// An app-server on `socket` that takes each connection made to it.
+    pub(crate) fn fake_servers(
+        socket: &Path,
+    ) -> mpsc::UnboundedReceiver<tokio_tungstenite::WebSocketStream<UnixStream>> {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
+                    let _ = tx.send(ws);
+                }
+            }
+        });
+        rx
     }
 
     /// The next message the observer sends whose `method` (or answer) is
@@ -2819,6 +3951,160 @@ pub(crate) mod tests {
 
     pub(crate) async fn say(ws: &mut tokio_tungstenite::WebSocketStream<UnixStream>, v: Value) {
         ws.send(Message::text(v.to_string())).await.unwrap();
+    }
+
+    /// The app-server's connection lost while its TUI lives: the observer
+    /// follows the thread again, keeps what Codex sends again of what it
+    /// had open, answers again what Codex never had Desk's answer to, and
+    /// lets go of what Codex no longer asks.
+    #[tokio::test]
+    async fn the_observer_follows_again_and_keeps_what_codex_still_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let mut servers = fake_servers(&socket);
+        let (events, mut seen) = mpsc::channel(16);
+        let (replies, answers) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        tokio::spawn(observe(
+            socket,
+            Follower::new(Some("t1".into()), None).at_once(),
+            events,
+            answers,
+            mpsc::unbounded_channel().1,
+            mpsc::unbounded_channel().1,
+            None,
+            cancel.clone(),
+        ));
+        let asked = |id: i64| json!({"id": id, "method": "item/commandExecution/requestApproval", "params": escalated()});
+        let allow = |id: i64| Reply {
+            request: json!(id),
+            decision: Decision::Allow,
+            answers: None,
+        };
+        let accepted = |id: i64| json!({"id": id, "result": {"decision": "accept"}});
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event
+        };
+        let followed = async |ws: &mut tokio_tungstenite::WebSocketStream<UnixStream>,
+                              status: Value| {
+            let resume = next_sent(ws, |v| v["method"] == "thread/resume").await;
+            say(
+                ws,
+                json!({"id": resume["id"], "result": {"thread": {"id": "t1", "status": status}}}),
+            )
+            .await;
+        };
+        let mut ws = servers.recv().await.unwrap();
+        followed(&mut ws, json!({"type": "active", "activeFlags": []})).await;
+        for id in [0, 3, 5] {
+            say(&mut ws, asked(id)).await;
+            assert!(matches!(next().await, CodexEvent::Asks(a) if a.request == json!(id)));
+        }
+        // Answered, and the connection lost before Codex said so.
+        replies.send(allow(0)).unwrap();
+        assert_eq!(
+            next_sent(&mut ws, |v| v.get("result").is_some()).await,
+            accepted(0)
+        );
+        assert_eq!(next().await, CodexEvent::Answered(json!(0)));
+        drop(ws);
+
+        let mut ws = servers.recv().await.unwrap();
+        next_sent(&mut ws, |v| v["method"] == "initialize").await;
+        followed(
+            &mut ws,
+            json!({"type": "active", "activeFlags": ["waitingOnApproval"]}),
+        )
+        .await;
+        assert_eq!(next().await, CodexEvent::Working { waiting: true });
+        // Codex sends again what it still asks, 0 and 3, never 5: 0's
+        // answer goes again, 3 is still asked.
+        say(&mut ws, asked(0)).await;
+        assert_eq!(
+            next_sent(&mut ws, |v| v.get("result").is_some()).await,
+            accepted(0)
+        );
+        say(&mut ws, asked(3)).await;
+        assert!(matches!(next().await, CodexEvent::Asks(a) if a.request == json!(3)));
+        assert_eq!(next().await, CodexEvent::Resolved(json!(5)));
+        replies.send(allow(3)).unwrap();
+        assert_eq!(
+            next_sent(&mut ws, |v| v.get("result").is_some()).await,
+            accepted(3)
+        );
+        assert_eq!(next().await, CodexEvent::Answered(json!(3)));
+        cancel.cancel();
+    }
+
+    /// A Codex session Desk lost sight of is followed again once its
+    /// app-server answers: said found, its thread's status as it is now.
+    /// A subscription Codex never answers ends its connection, to be made
+    /// again.
+    #[tokio::test]
+    async fn a_session_desk_lost_sight_of_is_found_again_and_an_unanswered_subscription_asked_again(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let mut servers = fake_servers(&socket);
+        let (events, mut seen) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        tokio::spawn(observe(
+            socket,
+            Follower::new(Some("t1".into()), None).at_once(),
+            events,
+            mpsc::unbounded_channel().1,
+            mpsc::unbounded_channel().1,
+            mpsc::unbounded_channel().1,
+            None,
+            cancel.clone(),
+        ));
+        // Asked, never answered: given up on, and asked again on a new
+        // connection.
+        let mut ws = servers.recv().await.unwrap();
+        next_sent(&mut ws, |v| v["method"] == "thread/resume").await;
+        let again = tokio::time::timeout(SIGHT_WITHIN * 2, servers.recv())
+            .await
+            .expect("connected again")
+            .unwrap();
+        drop((ws, again));
+        // Every connection lost at once: lost sight of, said once.
+        let lost = tokio::time::timeout(SIGHT_WITHIN * 3, async {
+            loop {
+                tokio::select! {
+                    ws = servers.recv() => drop(ws),
+                    lost = seen.recv() => return lost.unwrap().event,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(lost, CodexEvent::Lost);
+        let mut ws = tokio::time::timeout(LOST_AGAIN * 4, servers.recv())
+            .await
+            .expect("tried again")
+            .unwrap();
+        // Its app-server back: followed, found, and where its thread is.
+        let resume = next_sent(&mut ws, |v| v["method"] == "thread/resume").await;
+        say(
+            &mut ws,
+            json!({"id": resume["id"], "result": {"thread": {"id": "t1",
+                "status": {"type": "active", "activeFlags": []}}}}),
+        )
+        .await;
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event
+        };
+        assert_eq!(next().await, CodexEvent::Found);
+        assert_eq!(next().await, CodexEvent::Working { waiting: false });
+        cancel.cancel();
     }
 
     #[tokio::test]
@@ -2892,9 +4178,23 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(next!().event, CodexEvent::Late(json!(0)));
-        // The server goes (without a goodbye): so does the observer, and
-        // what it forwards.
+        // The server goes (without a goodbye) for good: the observer tries
+        // to follow it again, says it lost sight of it once none follows
+        // within its time, once, and keeps trying until it is stopped.
         drop(ws);
+        let lost = tokio::time::timeout(SIGHT_WITHIN * 3, seen.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lost.event, CodexEvent::Lost);
+        assert!(
+            tokio::time::timeout(LOST_AGAIN * 4, seen.recv())
+                .await
+                .is_err(),
+            "said once"
+        );
+        assert!(!observer.is_finished());
+        cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(5), observer)
             .await
             .unwrap()

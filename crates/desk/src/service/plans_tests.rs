@@ -11,11 +11,11 @@ use super::*;
 use crate::floor::{Answer, DecideRef};
 use crate::store::build_pool;
 
-fn sarah() -> Party {
+pub(super) fn sarah() -> Party {
     Party::manager("sarah", "Sarah")
 }
 
-fn by_sarah() -> By {
+pub(super) fn by_sarah() -> By {
     By::manager("sarah", "Sarah", "The person asked for the checkout.")
 }
 
@@ -42,7 +42,7 @@ fn draft(dir: &Path, titles: &[(&str, &[usize])]) -> Draft {
     }
 }
 
-fn new_plan(dir: &Path, titles: &[(&str, &[usize])]) -> NewPlan {
+pub(super) fn new_plan(dir: &Path, titles: &[(&str, &[usize])]) -> NewPlan {
     NewPlan {
         draft: draft(dir, titles),
         board: None,
@@ -459,7 +459,7 @@ async fn a_start_cut_off_before_its_session_starts_that_session_and_no_other() {
         assert!(d.view(session).is_err());
         let rows = d.plan_tickets(id).await.unwrap();
         assert!(rows[0].starting);
-        assert_eq!(plan::progress(&rows).doing, 1);
+        assert_eq!(plan::progress(&rows, |_| true).doing, 1);
 
         let link = d.0.store.starting().await.unwrap().remove(0);
         let started = d
@@ -512,6 +512,7 @@ async fn a_start_cut_off_before_its_session_starts_that_session_and_no_other() {
                     account: None,
                     env: Default::default(),
                     group: None,
+                    review_of: None,
                 },
                 &sarah(),
                 by_sarah(),
@@ -557,6 +558,7 @@ async fn a_start_cut_off_after_its_session_started_only_links_it() {
             account: None,
             env: Default::default(),
             group: None,
+            review_of: None,
         };
         d.create_for_as(session, new, &sarah(), by_sarah())
             .await
@@ -1008,7 +1010,7 @@ async fn a_paused_plan_starts_nothing_until_the_person_resumes_it() {
     .await;
 }
 
-async fn call(
+pub(super) async fn call(
     app: &axum::Router,
     method: &str,
     uri: &str,
@@ -1597,6 +1599,7 @@ async fn the_breaker_holding_the_plans_group_holds_its_starts() {
                     account: None,
                     env: Default::default(),
                     group: Some("g-acme".into()),
+                    review_of: None,
                 },
                 Some(By::you()),
             )
@@ -2619,7 +2622,9 @@ async fn a_closed_or_removed_session_frees_its_plans_slot_and_a_restart_keeps_it
                     .id,
             );
         }
-        let held = async |d: &crate::Desk| crate::plan::held(&d.plan_tickets(id).await.unwrap());
+        let held = async |d: &crate::Desk| {
+            crate::plan::held(&d.plan_tickets(id).await.unwrap(), |s| d.session_busy(s))
+        };
         assert_eq!(held(&d).await, 2);
         d.end(sessions[0], Some(By::you())).await.unwrap();
         d.persisted().await;
@@ -2714,7 +2719,7 @@ async fn a_goal_ends_only_once_it_is_met_and_desk_closes_its_ticket() {
         );
         assert!(ran.summary.plan.covered());
         let refused = d.finish_plan(id, &by_sarah()).await.unwrap_err();
-        assert!(refused.to_string().contains("goal isn't met"), "{refused}");
+        assert!(refused.to_string().contains("aren't done yet"), "{refused}");
 
         let met = Met {
             at: crew::now(),
@@ -2727,8 +2732,12 @@ async fn a_goal_ends_only_once_it_is_met_and_desk_closes_its_ticket() {
             d.ticket(t.ticket.id).await.unwrap().ticket.state,
             TicketState::Done
         );
-        let done = d.finish_plan(id, &by_sarah()).await.unwrap();
+        let done = d.finish_plan(id, &by_sarah()).await.unwrap().unwrap();
         assert_eq!(done.summary.plan.state, PlanState::Done);
+        assert!(
+            d.finish_plan(id, &by_sarah()).await.unwrap().is_none(),
+            "done once"
+        );
     })
     .await;
 }
@@ -2768,4 +2777,202 @@ fn assert_keys_once(detail: &PlanDetail) {
         }
     }
     assert_eq!(keys.len(), sent.as_object().unwrap().len(), "{keys:?}");
+}
+
+/// A ticket whose worktree is there from an earlier start of it starts in
+/// that worktree, its uncommitted work kept; a start on its branch while
+/// its session runs there is refused as taken, and one after it closed
+/// starts in it again.
+#[tokio::test]
+async fn a_plans_ticket_starts_in_its_own_worktree_from_before() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        crate::worktree::test_repo(dir.path()).await;
+        let d = desk(pool, dir.path()).await;
+        let p = d
+            .propose_plan(new_plan(dir.path(), &[("a", &[])]), &sarah(), &by_sarah())
+            .await
+            .unwrap();
+        let p = d.approve_plan(p.summary.plan.id, 1, &By::you()).await.unwrap();
+        let key = p.tickets[0].ticket.key.clone().unwrap();
+        let branch = branch_for(&key);
+        let before = crate::worktree::create(dir.path(), &branch).await.unwrap();
+        std::fs::write(before.join("half-done.rs"), "fn wip() {}").unwrap();
+        let start = Start {
+            repo: None,
+            ticket: p.tickets[0].ticket.ticket.id,
+            engine: Engine::Claude,
+            folder: dir.path().to_string_lossy().into_owned(),
+            view: None,
+            worktree: true,
+        };
+        let s = d
+            .plan_start(&p.summary.plan, &start, &sarah(), &by_sarah())
+            .await
+            .unwrap();
+        let v = d.view(s.id).unwrap();
+        assert_eq!(Path::new(&v.cwd), before);
+        assert_eq!(v.branch.as_deref(), Some(branch.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(before.join("half-done.rs")).unwrap(),
+            "fn wip() {}"
+        );
+
+        let beside = || NewSession {
+            fresh_worktree: false,
+            engine: Engine::Claude,
+            view: None,
+            name: "beside".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            goal: String::new(),
+            worktree: Some(branch.clone()),
+            prompt: None,
+            approvals: None,
+            approve_for_me: false,
+            fast: false,
+            model: None,
+            account: None,
+            env: Default::default(),
+            group: None,
+            review_of: None,
+        };
+        let taken = d.create(beside(), Some(By::you())).await.unwrap_err();
+        assert!(
+            matches!(&taken, DeskError::WorktreeTaken { why, .. } if why.contains("is in use") && why.contains(&key)),
+            "{taken:?}"
+        );
+        d.end(s.id, Some(By::you())).await.unwrap();
+        super::super::tests::eventually("its session closed", async || {
+            d.view(s.id)
+                .is_ok_and(|v| !v.state.is_running())
+                .then_some(())
+        })
+        .await;
+        let again = d.create(beside(), Some(By::you())).await.unwrap();
+        assert_eq!(Path::new(&again.cwd), before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_plan_the_plan_limit_pauses_says_until_when_and_carries_only_its_own_ask() {
+    use crate::open_item::{NewItem, OpenKind};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let p = d
+            .propose_plan(new_plan(dir.path(), &[("a", &[])]), &sarah(), &by_sarah())
+            .await
+            .unwrap();
+        let (id, boss) = (p.summary.plan.id, p.summary.plan.boss.clone());
+        d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let until =
+            chrono::DateTime::from_timestamp(crate::crew::now().timestamp() + 86_400, 0).unwrap();
+        let at_88 = "by plan limit until Fri 09:00: your weekly ChatGPT plan is at 88%";
+        let (paused, new) = d.pause_plan_limit(id, at_88, until).await.unwrap();
+        assert!(new, "a new pause");
+        assert_eq!(paused.summary.plan.paused, Some(Paused::PlanLimit));
+        assert_eq!(paused.summary.paused_why.as_deref(), Some(at_88));
+        let pause = paused.summary.plan.limit_key().expect("its pause's key");
+        assert_eq!(
+            paused.summary.plan.paused_for.as_deref(),
+            Some(boss.as_str())
+        );
+        let at_91 = "by plan limit until Fri 09:00: your weekly ChatGPT plan is at 91%";
+        let (_, new) = d.pause_plan_limit(id, at_91, until).await.unwrap();
+        assert!(!new, "paused so already");
+        let read = d.plan(id).await.unwrap().summary;
+        assert_eq!(
+            read.paused_why.as_deref(),
+            Some(at_91),
+            "its words kept current"
+        );
+        assert_eq!(read.plan.paused_until, Some(until));
+        assert_eq!(read.plan.limit_key(), Some(pause.clone()), "the same pause");
+        assert!(read.ask.is_none(), "nothing asked yet");
+        d.pass_plan(id, &crate::crew::Party::manager("ada", "Ada"), &By::you())
+            .await
+            .unwrap();
+        let read = d.plan(id).await.unwrap().summary;
+        assert_eq!(
+            (
+                read.plan.boss.as_str(),
+                read.plan.paused,
+                read.plan.paused_until
+            ),
+            ("ada", Some(Paused::PlanLimit), Some(until)),
+            "a plan passed on keeps its limit pause"
+        );
+        assert!(
+            read.plan.paused_for_another(),
+            "paused under its former boss"
+        );
+        assert_eq!(read.plan.limit_key(), Some(pause.clone()));
+        assert_eq!(read.paused_why.as_deref(), Some(at_91));
+
+        let ask = |key: String| {
+            let mut new = NewItem::ask(&boss, OpenKind::Ask, None, "Raise?");
+            new.dedupe_key = key;
+            new.options = vec!["Raise to 95%".into(), "Keep".into()];
+            new.cant_decide = Some("Only you can change your plan limit.".into());
+            new
+        };
+        d.store()
+            .item_open(&ask(format!("plan-stopped:{id}")))
+            .await
+            .unwrap();
+        assert!(
+            d.plan(id).await.unwrap().summary.ask.is_none(),
+            "another ask of the plan's isn't its"
+        );
+        let crate::open_item_store::Opened::New(limit) =
+            d.store().item_open(&ask(pause.clone())).await.unwrap()
+        else {
+            panic!("a new ask");
+        };
+        let carried = d.plan(id).await.unwrap().summary.ask.expect("its ask");
+        assert_eq!(
+            carried.item_id,
+            limit.id.to_string(),
+            "its ask, whoever's boss it is"
+        );
+        assert_eq!(carried.options, ["Raise to 95%", "Keep"]);
+
+        assert!(d.resume_plan_limit(id).await.unwrap());
+        let read = d.plan(id).await.unwrap().summary;
+        assert_eq!(
+            (
+                read.plan.paused,
+                read.plan.paused_why.clone(),
+                read.plan.paused_until
+            ),
+            (None, None, None),
+            "resumed, nothing of the pause is left"
+        );
+        assert_eq!((read.plan.paused_at, read.plan.paused_for), (None, None));
+        assert!(
+            read.ask.is_none(),
+            "only a plan the limit pauses carries it"
+        );
+        assert!(!d.resume_plan_limit(id).await.unwrap(), "not paused so");
+        let (again, new) = d.pause_plan_limit(id, at_88, until).await.unwrap();
+        assert!(new);
+        assert!(
+            again.summary.plan.limit_key().is_some_and(|k| k != pause),
+            "a pause of its own, in the same window"
+        );
+        assert!(d.resume_plan_limit(id).await.unwrap());
+
+        d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
+        let (_, new) = d.pause_plan_limit(id, at_88, until).await.unwrap();
+        assert!(!new);
+        let read = d.plan(id).await.unwrap().summary;
+        assert_eq!(
+            read.plan.paused,
+            Some(Paused::Person),
+            "the person's pause stays theirs"
+        );
+        assert_eq!(read.plan.paused_until, None);
+    })
+    .await;
 }

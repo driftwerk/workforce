@@ -115,6 +115,12 @@ impl Minds {
             .unwrap_or(false)
     }
 
+    /// Whether one of the person's turns in `boss`'s DM runs, however long
+    /// ago it began.
+    pub(super) fn person_in_turn(&self, boss: &str) -> bool {
+        self.person.lock().contains_key(boss)
+    }
+
     /// Whether one of the person's turns in `boss`'s DM runs, begun within
     /// [`PERSON_YIELD`].
     fn person_running(&self, boss: &str) -> bool {
@@ -158,6 +164,9 @@ impl Drop for PersonTurn {
             t.remove(&self.mark);
             if t.is_empty() {
                 person.remove(&self.boss);
+                // What they said in it may change what the boss's standing
+                // verdicts rest on.
+                crew.standings.forget(&self.boss);
             }
         }
     }
@@ -258,7 +267,7 @@ impl CrewHub {
     ) -> impl Future<Output = F::Output> + 'a {
         let f = Box::pin(f);
         async move {
-            let wait = *self.minds.wait_max.lock();
+            let wait = self.mind_wait_max();
             match self.mind_held(boss, what, wait, f).await {
                 Ok(out) => out,
                 Err(f) => {
@@ -446,6 +455,12 @@ impl CrewHub {
     /// [`PERSON_YIELD`]).
     pub(super) fn mind_may_start(&self, boss: &str, due: Instant) -> bool {
         self.mind_free(boss) || (due.elapsed() >= STARVE && !self.minds.person_running(boss))
+    }
+
+    /// The longest anything waits for a boss's mind: [`WAIT_MAX`], shorter
+    /// in tests.
+    pub(super) fn mind_wait_max(&self) -> Duration {
+        *self.minds.wait_max.lock()
     }
 
     /// What `boss`'s mind is doing, while held.

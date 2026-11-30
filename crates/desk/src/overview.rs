@@ -270,9 +270,13 @@ fn as_needed(mut item: Item, needs: &[Need], midnight: DateTime<Utc>) -> Item {
     item
 }
 
-/// The requests `needs` wait on.
+/// The requests `needs` wait on: a session's, by its key, and an agent
+/// elsewhere asking to hand the person's boss requests, by its need's id.
 fn waiting_on(needs: &[Need]) -> impl Iterator<Item = &str> {
     needs.iter().filter_map(|n| {
+        if n.id.starts_with(crate::service::HAND_NEED) {
+            return Some(n.id.as_str());
+        }
         n.id.strip_prefix("wait:")?
             .split_once(':')
             .map(|(_, key)| key)
@@ -658,16 +662,38 @@ mod tests {
             own(&scout, Kind::Finished, "finished"),
         ];
         let latest = events[3].clone();
+        let allan = Party {
+            kind: PartyKind::Desk,
+            id: "hand:dw/allan".into(),
+            name: "Allan".into(),
+            engine: None,
+            origin: None,
+        };
+        let hand = own(
+            &allan,
+            Kind::NeedsYou,
+            "Allan asked to hand your boss requests",
+        )
+        .approval("hand:dw/allan");
+        let mut events = events;
+        events.push(hand.clone());
+        events.push(own(&allan, Kind::NeedsYou, "said before").approval("hand:dw/other"));
         let needs = [
             need("wait:t1:a2", NeedKind::Approval, PartyKind::Session, "s1"),
             need("question:t2", NeedKind::Question, PartyKind::Agent, "scout"),
+            need(
+                "hand:dw/allan",
+                NeedKind::Approval,
+                PartyKind::Desk,
+                "hand:dw/allan",
+            ),
         ];
         assert_eq!(
             open_events(events, &needs)
                 .iter()
                 .map(|e| e.id.clone())
                 .collect::<Vec<_>>(),
-            [latest.id, open_ask.id]
+            [hand.id, latest.id, open_ask.id]
         );
     }
 

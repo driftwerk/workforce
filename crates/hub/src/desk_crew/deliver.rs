@@ -10,9 +10,10 @@
 //! place the person always allows from their own turns. Its prompt is not
 //! the person's own words, so it is read at paired trust.
 
+use std::future::Future;
 use std::sync::Arc;
 
-use eyre::{bail, Result};
+use eyre::Result;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
@@ -46,6 +47,31 @@ pub(super) fn stopped(e: &eyre::Report) -> bool {
     e.chain().any(|c| c.is::<TurnStopped>())
 }
 
+/// What a message of the DM that someone other than the person sent on is
+/// marked with, before its own id: never read as the person's words.
+pub(super) const SENT_ON_MARK: &str = "desk-sent-on:";
+
+/// What a message of the DM Desk sent as the person's own (their answer
+/// on the Floor, their go-ahead) is marked with, before its own id.
+const THEIRS_MARK: &str = "desk-relay:";
+
+tokio::task_local! {
+    /// Set around a crew turn whose caller is told once its prompt is kept
+    /// in the session, before it runs ([`told_when_asked`]).
+    static ASKED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
+}
+
+/// Runs `turn`, sending on `asked` once the crew turn in it has kept its
+/// prompt; dropped unsent when it never does.
+pub(super) async fn told_when_asked<F: Future>(
+    asked: tokio::sync::oneshot::Sender<()>,
+    turn: F,
+) -> F::Output {
+    ASKED
+        .scope(std::cell::RefCell::new(Some(asked)), turn)
+        .await
+}
+
 impl CrewHub {
     /// Runs `prompt` as a turn in `service`'s Desk DM with `owner`, at `hop`
     /// hand-offs; `listed` are the requests a wake-up names. A prompt with
@@ -63,6 +89,36 @@ impl CrewHub {
     ) -> Result<(String, String)> {
         self.run_turn(service, owner, DESK_CHANNEL, prompt, hop, listed, author)
             .await
+    }
+
+    /// Runs `turn` in `service`'s DM with `owner`, and again each time
+    /// another turn held the DM, once it lets go
+    /// ([`crate::live_turns::when_free`]): for as long as anything waits for
+    /// a boss's mind, and not once the hub drains.
+    pub(crate) async fn run_dm_turn_queued<T, Fut>(
+        &self,
+        service: &AgentService,
+        owner: &str,
+        turn: impl FnMut() -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        crate::live_turns::when_free(
+            service,
+            || {
+                service
+                    .sessions
+                    .find(DESK_CHANNEL, owner)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.id)
+            },
+            self.mind_wait_max(),
+            self.state.drain_token.cancelled(),
+            turn,
+        )
+        .await
     }
 
     /// [`Self::run_dm_turn`] for a message a boss (`author`) sent on in
@@ -86,6 +142,7 @@ impl CrewHub {
             None,
             Some(author),
             Some(theirs),
+            None,
         )
         .await
         .map(Ran::said)
@@ -106,15 +163,18 @@ impl CrewHub {
         listed: Option<Vec<MentionedApproval>>,
         author: Option<Speaker>,
     ) -> Result<(String, String)> {
-        self.run_turn_with(service, owner, channel, prompt, hop, listed, author, None)
-            .await
-            .map(Ran::said)
+        self.run_turn_with(
+            service, owner, channel, prompt, hop, listed, author, None, None,
+        )
+        .await
+        .map(Ran::said)
     }
 
     /// [`Self::run_turn`], answering `theirs` (the person's words a boss
     /// sent on) when it is an overseer's message in the DM, and saying too
     /// whether the turn did something: a call of a tool not known only to
-    /// look ([`super::tools::only_looks`]).
+    /// look ([`super::tools::only_looks`]). `told` is what the turn is told
+    /// beside the message, never kept with it.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_turn_with(
         &self,
@@ -126,6 +186,7 @@ impl CrewHub {
         listed: Option<Vec<MentionedApproval>>,
         author: Option<Speaker>,
         theirs: Option<String>,
+        told: Option<&str>,
     ) -> Result<Ran> {
         let agent_id = service.agent_id.as_str();
         let in_dm = channel == DESK_CHANNEL;
@@ -134,12 +195,6 @@ impl CrewHub {
         // the answer. The person's next connect rolls a stale one.
         let session = service.sessions.get_or_create(channel, owner, agent_id)?;
         let sid = session.id.clone();
-        if hop > 0 {
-            self.hops.lock().insert(sid.clone(), hop);
-        }
-        if let Some(listed) = listed {
-            self.listed.lock().insert(sid.clone(), listed);
-        }
         // What another overseer sent on is never the person's word, unless
         // it was sent in answer to theirs: then their own words, relayed,
         // are what this turn answers.
@@ -150,9 +205,14 @@ impl CrewHub {
         let _relayed = by_overseer.then(|| Relayed::mark(&self.relayed_turns, &sid));
         let theirs = theirs.filter(|_| by_overseer);
         // A message of the DM is found again by a mark of its own.
-        let relay = author
-            .is_some()
-            .then(|| format!("desk-relay:{}", workforce_desk::crew::new_id()));
+        let relay = author.as_ref().map(|a| {
+            let mark = if a.kind == workforce_desk::conversations::SpeakerKind::You {
+                THEIRS_MARK
+            } else {
+                SENT_ON_MARK
+            };
+            format!("{mark}{}", workforce_desk::crew::new_id())
+        });
         let tx = self.state.broadcast_tx.clone();
         // Theirs, relayed: in this boss's picture as their word, before
         // its turn on it begins.
@@ -164,11 +224,14 @@ impl CrewHub {
             .await
         {
             Ok(begun) => begun,
-            Err(busy) => {
-                self.hops.lock().remove(&sid);
-                bail!("{busy}");
-            }
+            Err(busy) => return Err(busy.into()),
         };
+        if hop > 0 {
+            self.hops.lock().insert(sid.clone(), hop);
+        }
+        if let Some(listed) = listed {
+            self.listed.lock().insert(sid.clone(), listed);
+        }
         // Started holding the boss's mind: its tools hold it too. Marked
         // once the turn is its own, never while the session is busy with
         // another.
@@ -242,7 +305,7 @@ impl CrewHub {
                     relay.as_deref(),
                     Some(&sid),
                     None,
-                    None,
+                    told,
                     None,
                     None,
                     Some(inbox),
@@ -264,6 +327,9 @@ impl CrewHub {
         ))
         .await?;
         let session_id = progress.session_id.clone();
+        if let Some(asked) = ASKED.try_with(|a| a.take()).ok().flatten() {
+            let _ = asked.send(());
+        }
         let tx = if session_id == sid {
             tx
         } else {
@@ -319,34 +385,44 @@ pub(super) struct TurnOn<'a> {
     pub(super) model: Option<&'a str>,
 }
 
-/// The plan guard's word on the boss's own turn `work` for `owner`, judged
-/// on the owner's plan for the model the turn runs on.
-pub(super) async fn plan_admits(
+/// The plan login the boss's own turn `work` for `owner` runs on: the
+/// owner's, for the model the turn runs on.
+pub(super) async fn wake_login(
     service: &AgentService,
     owner: &str,
     work: &workforce_common::work_use::Work,
     on: TurnOn<'_>,
-) -> crate::cost_governor::Admission {
+) -> Option<crate::hub_core::logins::resolve::Login> {
     let runs_on = on.model.map_or_else(
         || service.resolve_chat_model(on.session, on.prompt),
         str::to_string,
     );
     let person = owner.parse::<uuid::Uuid>().ok();
-    workforce_common::work_use::within(work.clone(), async {
-        let login = crate::user_config::billed_to(
+    workforce_common::work_use::within(
+        work.clone(),
+        crate::user_config::billed_to(
             person,
             crate::turn_loop::plan_login(service, Some(&runs_on)),
-        )
-        .await;
+        ),
+    )
+    .await
+}
+
+/// The plan guard's word on the boss's own turn `work` for `owner`, on
+/// `login`.
+fn plan_admits_on(
+    service: &AgentService,
+    owner: &str,
+    work: &workforce_common::work_use::Work,
+    login: Option<&crate::hub_core::logins::resolve::Login>,
+) -> crate::cost_governor::Admission {
+    workforce_common::work_use::sync_within_opt(Some(work.clone()), || {
         service.cost_governor.preflight_on(
             service.agent_id.as_str(),
             Some(owner),
-            crate::cost_governor::OnPlan {
-                login: login.as_ref(),
-            },
+            crate::cost_governor::OnPlan { login },
         )
     })
-    .await
 }
 
 impl CrewHub {
@@ -360,7 +436,10 @@ impl CrewHub {
         on: TurnOn<'_>,
     ) -> Option<String> {
         use crate::cost_governor::Admission;
-        match plan_admits(service, owner, work, on).await {
+        let login = wake_login(service, owner, work, on).await;
+        let admitted = plan_admits_on(service, owner, work, login.as_ref());
+        self.note_wake(service, login, &admitted, chrono::Utc::now());
+        match admitted {
             Admission::Waits(why) => Some(why),
             Admission::Stopped { why, first } => {
                 if first {
@@ -548,7 +627,7 @@ fn ran_call(call: &workforce_agent::runner::ToolInvocation) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{plan_admits, TurnOn};
+    use super::{plan_admits_on, wake_login, TurnOn};
     use crate::cost_governor::Admission;
     use crate::serve::AgentService;
     use workforce_common::session::Session;
@@ -619,7 +698,8 @@ mod tests {
             prompt: "Notices: MAN-544 is waiting.",
             model: None,
         };
-        plan_admits(service, owner, &work, on).await
+        let login = wake_login(service, owner, &work, on).await;
+        plan_admits_on(service, owner, &work, login.as_ref())
     }
 
     fn waits_on(admitted: &Admission, plan: &str) {

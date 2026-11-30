@@ -16,6 +16,7 @@ use super::{Desk, DeskError, Floor};
 use crate::codex::tests::{next_sent, say};
 use crate::crew::By;
 use crate::floor::{Answer, DecideRef, TurnOp};
+use crate::limit::TurnFailure;
 use crate::model::{Decision, Engine, NewSession, SessionState};
 use crate::store::{build_pool, DeskStore};
 
@@ -36,23 +37,44 @@ fn fake_codex(dir: &Path) -> PathBuf {
     path
 }
 
+/// Where the stand-in in `dir` was told to listen, once it was.
+async fn listened(dir: &Path) -> PathBuf {
+    let told = dir.join("listen");
+    loop {
+        if let Ok(s) = std::fs::read_to_string(&told) {
+            if !s.trim().is_empty() {
+                return PathBuf::from(s.trim());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Listens where the stand-in was told to, and takes the observer's
 /// connection.
 fn serve(dir: &Path) -> tokio::task::JoinHandle<WebSocketStream<UnixStream>> {
-    let told = dir.join("listen");
+    let dir = dir.to_path_buf();
     tokio::spawn(async move {
-        let socket = loop {
-            if let Ok(s) = std::fs::read_to_string(&told) {
-                if !s.trim().is_empty() {
-                    break PathBuf::from(s.trim());
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = tokio::net::UnixListener::bind(listened(&dir).await).unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         tokio_tungstenite::accept_async(stream).await.unwrap()
     })
+}
+
+/// Listens where the stand-in was told to, and takes each connection the
+/// observer makes; once the receiver is dropped, each is closed at once.
+fn serving(dir: &Path) -> tokio::sync::mpsc::UnboundedReceiver<WebSocketStream<UnixStream>> {
+    let dir = dir.to_path_buf();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut each = crate::codex::tests::fake_servers(&listened(&dir).await);
+        while let Some(ws) = each.recv().await {
+            if tx.send(ws).is_err() {
+                return;
+            }
+        }
+    });
+    rx
 }
 
 pub(super) async fn until(mut ok: impl FnMut() -> bool) {
@@ -92,6 +114,7 @@ pub(super) fn codex_session(dir: &Path, approve_for_me: bool) -> NewSession {
         account: None,
         env: Default::default(),
         group: None,
+        review_of: None,
     }
 }
 
@@ -136,17 +159,15 @@ async fn codex_asks_are_answered_from_desk_and_go_when_answered_anywhere() {
         assert_eq!(resume["params"]["threadId"], "t1", "subscribed, to be asked");
         say(&mut ws, json!({"id": resume["id"], "result": {"thread": {"id": "t1"}}})).await;
 
-        // It says it waits, then what for: the same request, answerable.
+        // It says it waits, then what for: the request, answerable.
         say(&mut ws, status(&["waitingOnApproval"])).await;
-        until(|| d.view(s.id).unwrap().pending.is_some()).await;
-        let waited = d.view(s.id).unwrap().pending.unwrap();
+        until(|| d.view(s.id).unwrap().state == SessionState::Blocked).await;
         say(&mut ws, ask(0, Some(json!(["accept", {"acceptWithExecpolicyAmendment":
             {"execpolicy_amendment": ["rm", "a.txt"]}}, "cancel"])))).await;
         until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.answerable)).await;
         let v = d.view(s.id).unwrap();
         let p = v.pending.unwrap();
         assert_eq!(v.state, SessionState::Blocked);
-        assert_eq!(p.id, waited.id, "the request it said it waited on");
         assert_eq!((p.tool.as_str(), p.detail.as_str()), ("Bash", "rm a.txt"));
         assert_eq!(p.choices, [Decision::Allow, Decision::Cancel]);
         assert!(
@@ -401,7 +422,11 @@ async fn a_codex_question_shows_its_words_until_the_terminal_answers_it() {
         // Its status says it waits on the person, then the request says what for.
         say(&mut ws, status(&["waitingOnUserInput"])).await;
         until(|| d.view(s.id).unwrap().state == SessionState::Blocked).await;
-        let generic = d.view(s.id).unwrap().pending.unwrap();
+        assert_eq!(
+            d.view(s.id).unwrap().pending,
+            None,
+            "nothing yet says what it waits on"
+        );
         say(&mut ws, json!({"id": 4, "method": "item/tool/requestUserInput", "params": {
             "threadId": "t1", "turnId": "u1", "itemId": "q-1", "isBlocking": true,
             "questions": [{"id": "where", "header": "Target", "question": "Deploy main or the release branch?",
@@ -411,8 +436,8 @@ async fn a_codex_question_shows_its_words_until_the_terminal_answers_it() {
         until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.tool == "Question")).await;
         let p = d.view(s.id).unwrap().pending.unwrap();
         assert_eq!(
-            (p.detail.as_str(), p.options.clone(), p.answerable, p.since),
-            ("Deploy main or the release branch?", Some(vec!["main".to_string(), "release".to_string()]), false, generic.since)
+            (p.detail.as_str(), p.options.clone(), p.answerable),
+            ("Deploy main or the release branch?", Some(vec!["main".to_string(), "release".to_string()]), false)
         );
         assert!(d.decide(s.id, p.id, Decision::Allow, None).is_err(), "the terminal's to answer");
         assert!(
@@ -589,12 +614,542 @@ async fn a_codex_turn_that_failed_leaves_its_session_done() {
             say(&mut ws, v.clone()).await;
         }
         until(|| d.view(s.id).unwrap().state == SessionState::Done).await;
+        // How it failed, once Codex says: on its plan's usage limit.
+        until(|| {
+            d.view(s.id)
+                .unwrap()
+                .failure
+                .as_ref()
+                .is_some_and(|f| f.limit().is_some())
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let v = d.view(s.id).unwrap();
+        assert_eq!(v.state, SessionState::Done, "and stays so");
         assert_eq!(
-            d.view(s.id).unwrap().state,
-            SessionState::Done,
-            "and stays so"
+            serde_json::to_value(&v).unwrap()["failed"],
+            "It stopped on its plan's usage limit"
         );
+        // Asked again: its failure is behind it.
+        say(
+            &mut ws,
+            json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u2"}}}),
+        )
+        .await;
+        until(|| d.view(s.id).unwrap().failure.is_none()).await;
+    })
+    .await;
+}
+
+/// A turn whose completion says it failed before its status does is done,
+/// with Codex's words, and asks nothing.
+#[tokio::test]
+async fn a_codex_turn_completed_failed_first_is_done_with_its_words() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, s, mut ws) = following(pool, dir.path()).await;
+        say(
+            &mut ws,
+            json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u1"}}}),
+        )
+        .await;
+        say(
+            &mut ws,
+            json!({"method": "thread/status/changed", "params": {"threadId": "t1",
+            "status": {"type": "active", "activeFlags": []}}}),
+        )
+        .await;
+        until(|| d.view(s.id).unwrap().state == SessionState::Working).await;
+        say(
+            &mut ws,
+            json!({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1",
+            "status": "failed", "error": {"message": "stream disconnected before completion"}}}}),
+        )
+        .await;
+        until(|| d.view(s.id).unwrap().state == SessionState::Done).await;
+        let v = d.view(s.id).unwrap();
+        assert_eq!(
+            v.failure,
+            Some(TurnFailure::Failed(
+                "stream disconnected before completion".into()
+            ))
+        );
+        assert_eq!(v.asked, None);
+        say(
+            &mut ws,
+            json!({"method": "thread/status/changed", "params": {"threadId": "t1",
+            "status": {"type": "systemError"}}}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(d.view(s.id).unwrap().failure, v.failure, "its words kept");
+    })
+    .await;
+}
+
+/// The observer's connection to the app-server lost while its TUI runs:
+/// followed again, what Codex still asks stays the same request, answered
+/// from Desk there; not followed again in time, the session says Desk
+/// lost sight of it, said in Activity too, until it is followed again.
+#[tokio::test]
+async fn a_codex_session_followed_again_keeps_its_request_and_one_lost_says_so() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let d = Desk::start(
+            DeskStore::from_pool(pool),
+            options(dir.path()).with_program(Engine::Codex, fake_codex(dir.path())),
+            Default::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut servers = serving(dir.path());
+        let s = d
+            .create(codex_session(dir.path(), false), None)
+            .await
+            .unwrap();
+        let mut ws = servers.recv().await.unwrap();
+        next_sent(&mut ws, |v| v["method"] == "initialized").await;
+        say(
+            &mut ws,
+            json!({"method": "thread/started", "params": {"thread": {"id": "t1",
+            "environments": [{"cwd": "/repo"}], "path": null}}}),
+        )
+        .await;
+        say(&mut ws, status(&[])).await;
+        let resume = next_sent(&mut ws, |v| v["method"] == "thread/resume").await;
+        say(&mut ws, json!({"id": resume["id"], "result": {"thread": {"id": "t1"}}})).await;
+        say(&mut ws, status(&["waitingOnApproval"])).await;
+        say(&mut ws, ask(0, None)).await;
+        until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.answerable)).await;
+        let p = d.view(s.id).unwrap().pending.unwrap();
+
+        drop(ws);
+        let mut ws = servers.recv().await.unwrap();
+        let resume = next_sent(&mut ws, |v| v["method"] == "thread/resume").await;
+        assert_eq!(resume["params"]["threadId"], "t1");
+        say(
+            &mut ws,
+            json!({"id": resume["id"], "result": {"thread": {"id": "t1",
+            "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}}}}),
+        )
+        .await;
+        say(&mut ws, ask(0, None)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let v = d.view(s.id).unwrap();
+        assert_eq!(v.state, SessionState::Blocked);
+        assert_eq!(v.pending.as_ref().map(|q| q.id), Some(p.id), "the same request");
+        assert_eq!(v.failure, None);
+        d.decide(s.id, p.id, Decision::Allow, Some(By::you()))
+            .unwrap();
+        let answer = next_sent(&mut ws, |v| v.get("result").is_some()).await;
+        assert_eq!(answer, json!({"id": 0, "result": {"decision": "accept"}}));
+        say(
+            &mut ws,
+            json!({"method": "serverRequest/resolved", "params": {"threadId": "t1", "requestId": 0}}),
+        )
+        .await;
+        say(&mut ws, ask(1, None)).await;
+        until(|| d.view(s.id).unwrap().pending.is_some_and(|q| q.id != p.id)).await;
+
+        // The app-server takes no more connections that last.
+        drop(ws);
+        let lost = Some(TurnFailure::Failed(
+            "Desk lost sight of this Codex session".into(),
+        ));
+        for _ in 0..100 {
+            if d.view(s.id).unwrap().failure == lost {
+                break;
+            }
+            if let Ok(ws) = servers.try_recv() {
+                drop(ws);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let v = d.view(s.id).unwrap();
+        assert_eq!(v.failure, lost);
+        assert_eq!((v.state, v.pending), (SessionState::Done, None));
+        let said = d
+            .activity(crate::crew::Filter::All, None, 50)
+            .await
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.text.contains("Desk lost sight"));
+        assert!(said, "said in Activity");
+
+        // Its app-server back: followed again, what it says is so again.
+        let mut ws = servers.recv().await.unwrap();
+        let resume = next_sent(&mut ws, |v| v["method"] == "thread/resume").await;
+        say(
+            &mut ws,
+            json!({"id": resume["id"], "result": {"thread": {"id": "t1",
+            "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}}}}),
+        )
+        .await;
+        say(&mut ws, ask(1, None)).await;
+        until(|| d.view(s.id).unwrap().failure.is_none()).await;
+        until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.answerable)).await;
+        assert_eq!(d.view(s.id).unwrap().state, SessionState::Blocked);
+    })
+    .await;
+}
+
+/// A Codex session whose thread doesn't start within its start's watch
+/// is done, said not to have come up; its thread starting late brings it
+/// up after all, that behind it.
+#[tokio::test]
+async fn a_codex_session_that_comes_up_late_is_up_and_its_failure_behind_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let d = Desk::start(
+            DeskStore::from_pool(pool),
+            options(dir.path()).with_program(Engine::Codex, fake_codex(dir.path())),
+            Default::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let server = serve(dir.path());
+        let s = d
+            .create(codex_session(dir.path(), false), None)
+            .await
+            .unwrap();
+        let mut ws = server.await.unwrap();
+        next_sent(&mut ws, |v| v["method"] == "initialized").await;
+        for _ in 0..100 {
+            if d.view(s.id).unwrap().state != SessionState::Starting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let v = d.view(s.id).unwrap();
+        assert_eq!(v.state, SessionState::Done);
+        assert_eq!(v.failed.as_deref(), Some("Codex didn't come up"));
+        say(
+            &mut ws,
+            json!({"method": "thread/started", "params": {"thread": {"id": "t1",
+            "environments": [{"cwd": "/repo"}], "path": null}}}),
+        )
+        .await;
+        until(|| d.view(s.id).unwrap().state == SessionState::Idle).await;
+        assert_eq!(d.view(s.id).unwrap().failure, None);
+    })
+    .await;
+}
+
+/// A Desk on the stand-in, following a new Codex session's thread `t1`.
+async fn following(
+    pool: workforce_postgres::PostgresPool,
+    dir: &Path,
+) -> (Desk, crate::model::SessionView, WebSocketStream<UnixStream>) {
+    DeskStore::migrate(&pool).await.unwrap();
+    let d = Desk::start(
+        DeskStore::from_pool(pool),
+        options(dir).with_program(Engine::Codex, fake_codex(dir)),
+        Default::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let server = serve(dir);
+    let s = d.create(codex_session(dir, false), None).await.unwrap();
+    let mut ws = server.await.unwrap();
+    next_sent(&mut ws, |v| v["method"] == "initialized").await;
+    say(
+        &mut ws,
+        json!({"method": "thread/started", "params": {"thread": {"id": "t1",
+        "environments": [{"cwd": "/repo"}], "path": null}}}),
+    )
+    .await;
+    say(&mut ws, status(&[])).await;
+    let resume = next_sent(&mut ws, |v| v["method"] == "thread/resume").await;
+    say(
+        &mut ws,
+        json!({"id": resume["id"], "result": {"thread": {"id": "t1"}}}),
+    )
+    .await;
+    (d, s, ws)
+}
+
+/// Longer than Desk waits before it says Codex waits in its terminal.
+const PAST_WAIT: Duration = Duration::from_millis(2500);
+
+/// What its card and the person read while it waits: never that only
+/// they or the terminal can answer what Desk answers.
+fn no_false_wait(d: &Desk, id: uuid::Uuid) {
+    let v = d.view(id).unwrap();
+    assert!(
+        v.pending.as_ref().is_none_or(|p| !p.in_terminal()),
+        "{:?}",
+        v.pending
+    );
+    assert!(
+        v.waits_on_you
+            .as_deref()
+            .is_none_or(|w| !w.contains("only") && !w.contains("Only")),
+        "{:?}",
+        v.waits_on_you
+    );
+}
+
+/// Codex's status says it waits before what it waits on comes, and after
+/// Desk answered it: neither is a wait in its terminal.
+#[tokio::test]
+async fn a_request_desk_answers_never_reads_as_one_only_the_terminal_answers() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, s, mut ws) = following(pool, dir.path()).await;
+        // Its flag first, then the request, a while later: nothing says it
+        // waits in its terminal meanwhile, nor once the request lands.
+        say(&mut ws, status(&["waitingOnApproval"])).await;
+        until(|| d.view(s.id).unwrap().state == SessionState::Blocked).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        no_false_wait(&d, s.id);
+        assert_eq!(d.view(s.id).unwrap().pending, None);
+        say(&mut ws, ask(0, None)).await;
+        until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.answerable)).await;
+        tokio::time::sleep(PAST_WAIT).await;
+        no_false_wait(&d, s.id);
+        // Answered from Desk within the window, its flag still up a moment
+        // after: no wait in its terminal, then or later.
+        let p = d.view(s.id).unwrap().pending.unwrap();
+        d.decide(s.id, p.id, Decision::Allow, Some(By::you()))
+            .unwrap();
+        next_sent(&mut ws, |v| v.get("result").is_some()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        no_false_wait(&d, s.id);
+        say(
+            &mut ws,
+            json!({"method": "serverRequest/resolved",
+            "params": {"threadId": "t1", "requestId": 0}}),
+        )
+        .await;
+        say(&mut ws, status(&[])).await;
+        tokio::time::sleep(PAST_WAIT).await;
+        no_false_wait(&d, s.id);
+        let v = d.view(s.id).unwrap();
+        assert_eq!((v.state, v.pending), (SessionState::Working, None));
+        assert!(
+            matches!(
+                d.decide(
+                    s.id,
+                    uuid::Uuid::new_v4(),
+                    Decision::Terminal,
+                    Some(By::you())
+                ),
+                Err(DeskError::Conflict(_) | DeskError::Invalid(_))
+            ),
+            "nothing to hand to the terminal"
+        );
+    })
+    .await;
+}
+
+/// What its TUI answers, and a request Desk doesn't know, show as a wait in
+/// its terminal once Codex has waited on them a while, named; the moment
+/// the terminal answers, that wait goes.
+#[tokio::test]
+async fn what_only_its_terminal_answers_shows_named_after_a_while_and_goes_once_answered() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, s, mut ws) = following(pool, dir.path()).await;
+        say(
+            &mut ws,
+            json!({"id": 40, "method": "item/tool/call", "params": {"threadId": "t1",
+            "turnId": "u1", "callId": "c1", "namespace": null, "tool": "lookup", "arguments": {}}}),
+        )
+        .await;
+        say(&mut ws, status(&["waitingOnApproval"])).await;
+        until(|| d.view(s.id).unwrap().state == SessionState::Blocked).await;
+        assert_eq!(d.view(s.id).unwrap().pending, None, "not at once");
+        until(|| d.view(s.id).unwrap().pending.is_some()).await;
+        let p = d.view(s.id).unwrap().pending.unwrap();
+        assert!(
+            p.in_terminal() && p.detail.contains("item/tool/call"),
+            "{p:?}"
+        );
+        assert!(d
+            .decide(s.id, p.id, Decision::Allow, Some(By::you()))
+            .is_err());
+        say(
+            &mut ws,
+            json!({"method": "serverRequest/resolved",
+            "params": {"threadId": "t1", "requestId": 40}}),
+        )
+        .await;
+        until(|| d.view(s.id).unwrap().pending.is_none()).await;
+        assert_ne!(d.view(s.id).unwrap().state, SessionState::Blocked);
+        assert!(
+            ws_sent_nothing_for(&mut ws, 40).await,
+            "its TUI's: Desk never answers it"
+        );
+
+        // One Desk doesn't know: said, then shown named.
+        say(
+            &mut ws,
+            json!({"id": 41, "method": "item/someday/new", "params": {"threadId": "t1"}}),
+        )
+        .await;
+        say(&mut ws, status(&["waitingOnUserInput"])).await;
+        until(|| d.view(s.id).unwrap().pending.is_some()).await;
+        let p = d.view(s.id).unwrap().pending.unwrap();
+        assert!(
+            p.in_terminal() && p.detail.contains("item/someday/new"),
+            "{p:?}"
+        );
+        let mut said = false;
+        for _ in 0..200 {
+            said = d
+                .activity(crate::crew::Filter::All, None, 50)
+                .await
+                .unwrap()
+                .events
+                .iter()
+                .any(|e| e.text.contains("item/someday/new"));
+            if said {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(said, "a request Desk doesn't know is said");
+        // Its turn goes on: the wait is over, however Codex says so.
+        say(&mut ws, status(&[])).await;
+        until(|| d.view(s.id).unwrap().pending.is_none()).await;
+    })
+    .await;
+}
+
+/// Whether Desk sent nothing answering request `id` within a moment.
+async fn ws_sent_nothing_for(ws: &mut WebSocketStream<UnixStream>, id: i64) -> bool {
+    use futures::StreamExt;
+    let read = tokio::time::timeout(Duration::from_millis(300), async {
+        while let Some(Ok(m)) = ws.next().await {
+            if let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or_default()) {
+                if v["id"] == id && v.get("method").is_none() {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await;
+    !read.unwrap_or(false)
+}
+
+/// A boss acting fully closes a Codex session by cancelling what it
+/// decides: its permissions request, which has no cancel, is denied, so
+/// Codex is granted nothing.
+#[tokio::test]
+async fn a_permissions_request_cancelled_to_close_is_granted_nothing() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, s, mut ws) = following(pool, dir.path()).await;
+        // Asked before its boss takes it: what it runs in changes with the
+        // charge, once nothing waits.
+        say(
+            &mut ws,
+            json!({"id": 14, "method": "item/permissions/requestApproval",
+            "params": {"threadId": "t1", "turnId": "u1", "itemId": "perm-1", "startedAtMs": 1,
+            "cwd": "/repo", "reason": "Select a workspace root",
+            "permissions": {"network": {"enabled": true}, "fileSystem": {"write": ["/repo"]}}}}),
+        )
+        .await;
+        until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.answerable)).await;
+        d.set_full(std::collections::HashMap::from([(
+            "crew".to_string(),
+            crate::charge::FullGrant {
+                anywhere: true,
+                ..Default::default()
+            },
+        )]));
+        d.take_on(
+            s.id,
+            &crate::crew::Party::manager("crew", "Crew"),
+            crate::charge::How::Handed,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        let p = d.view(s.id).unwrap().pending.unwrap();
+        let boss = By::manager("crew", "Crew", "Its ticket is done.");
+        assert_eq!(d.cancel_boss_pending(s.id, &boss).await.unwrap(), [p.id]);
+        let sent = next_sent(&mut ws, |v| v["id"] == 14).await;
+        assert_eq!(sent["result"], json!({"permissions": {}, "scope": "turn"}));
+    })
+    .await;
+}
+
+/// What Codex asks to run is classed from the command it runs, wrapped in
+/// its shell, in the session's repository: what its boss's standing
+/// verdicts are about.
+#[tokio::test]
+async fn a_codex_request_is_classed_by_the_command_its_shell_runs() {
+    use crate::computer::boss::Class;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        let run = |at: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        run(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let git = |args: &[&str]| run(&dir, args);
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        git(&["remote", "add", "origin", &origin.path().to_string_lossy()]);
+        git(&["push", "-q", "origin", "main"]);
+        git(&["remote", "set-head", "origin", "main"]);
+        git(&["switch", "-q", "-c", "feat/x"]);
+        let (d, s, mut ws) = following(pool, &dir).await;
+        d.boss_bounds_with(crate::charge::Bounds {
+            home: dir.clone(),
+            ..Default::default()
+        });
+        for (id, command, class) in [
+            (21, "git commit -m 'a fix'", Class::Commit),
+            (22, "git push origin main", Class::DefaultBranchPush),
+            (23, "git push -f origin feat/x", Class::ForcePush),
+            (24, "npm test", Class::Other),
+        ] {
+            let mut request = ask(id, None);
+            request["params"]["command"] = json!(format!("/bin/zsh -lc \"{command}\""));
+            request["params"]["cwd"] = json!(dir);
+            request["params"]["commandActions"] = json!([]);
+            say(&mut ws, request).await;
+            until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.answerable)).await;
+            let p = d.view(s.id).unwrap().pending.unwrap();
+            assert_eq!(d.request_class(s.id, p.id, "crew"), class, "{command}");
+            d.decide(s.id, p.id, Decision::Deny, Some(By::you()))
+                .unwrap();
+            next_sent(&mut ws, |v| v["id"] == id).await;
+            say(
+                &mut ws,
+                json!({"method": "serverRequest/resolved",
+                "params": {"threadId": "t1", "requestId": id}}),
+            )
+            .await;
+            until(|| d.view(s.id).unwrap().pending.is_none()).await;
+        }
     })
     .await;
 }

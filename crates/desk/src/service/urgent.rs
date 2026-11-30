@@ -274,10 +274,14 @@ impl Desk {
                     "Its turn ended asking you something: answer that, and this goes in after."
                 }
                 line::Wait::ModeEnding => "Desk is putting it back in its own mode first.",
+                line::Wait::Restarting => {
+                    "Desk is starting it again in the permissions it now runs in first."
+                }
                 line::Wait::Dialog
                 | line::Wait::Stopped
                 | line::Wait::Working
                 | line::Wait::Typing
+                | line::Wait::Draft
                 | line::Wait::NextCall
                 | line::Wait::Awaited
                 | line::Wait::Behind => "It can't take this now.",
@@ -732,6 +736,7 @@ impl Desk {
                 suggestion_id: None,
                 hop: m.hop,
                 preference: None,
+                outside: None,
             };
             let (engine, dialog, mark) = {
                 let st = self.0.state.lock();

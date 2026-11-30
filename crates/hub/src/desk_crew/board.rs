@@ -16,7 +16,7 @@ use workforce_desk::scope::Seen;
 use workforce_desk::{TicketQuery, TicketView};
 
 use super::tools::{cell, Bound};
-use super::watcher::{reported, Trigger};
+use super::watcher::{as_carried, reported, Trigger};
 use super::CrewHub;
 
 pub const NAME: &str = "crew.board";
@@ -27,7 +27,8 @@ tickets that aren't done), each with its key (like ACM-12), who has it (with the
 id) and what it waits on. Hand a ready ticket out with crew.assign_ticket and move one with \
 crew.move_ticket, both by its key; read one in full with crew.ticket. With plan_id, one plan's tickets instead, in its order: each \
 with its key, column, needs and where it runs (machine, folder, engine, model), and with briefs \
-(true, or a list of keys) what each says, so you can read a ticket back before you change it.";
+(true, or a list of keys) what each says, so you can read a ticket back before you change it. \
+Its plans are the ones running or waiting; finished_plans the done and ended ones still on the board.";
 
 pub fn schema() -> Value {
     json!({ "type": "object", "properties": {
@@ -75,24 +76,30 @@ pub(crate) const NO_SESSION: &str = "in Doing, no session";
 
 /// Who has a ticket, with the id the overseer addresses them by. A session
 /// that `live` says no longer runs doesn't have it: a ticket in Doing says
-/// it has no session.
+/// it has no session. A session is named only when `named` says so of
+/// its id: its name may be its own words.
 fn holder(
     v: &TicketView,
     live: &dyn Fn(&str) -> bool,
     login: &dyn Fn(&str) -> Option<String>,
+    named: &dyn Fn(&str) -> bool,
 ) -> String {
+    let name = |a: &crew::Party| match named(&a.id) {
+        true => format!("{} ", a.name),
+        false => String::new(),
+    };
     match &v.ticket.assignee {
         None => String::new(),
         Some(a) => match a.kind {
             PartyKind::Session if !live(&a.id) && v.ticket.state == TicketState::Doing => {
-                format!("{NO_SESSION} ({} was session {})", a.name, a.id)
+                format!("{NO_SESSION} ({}was session {})", name(a), a.id)
             }
             PartyKind::Session if !live(&a.id) => {
-                format!("{} (session {}, no longer running)", a.name, a.id)
+                format!("{}(session {}, no longer running)", name(a), a.id)
             }
             PartyKind::Session => match login(&a.id) {
-                Some(l) => format!("{} (session {}, on login {l})", a.name, a.id),
-                None => format!("{} (session {})", a.name, a.id),
+                Some(l) => format!("{}(session {}, on login {l})", name(a), a.id),
+                None => format!("{}(session {})", name(a), a.id),
             },
             PartyKind::Agent => format!("{} (agent {})", a.name, a.id),
             _ => a.name.clone(),
@@ -110,6 +117,7 @@ fn table(
     waits: &HashMap<Uuid, String>,
     live: &dyn Fn(&str) -> bool,
     login: &dyn Fn(&str) -> Option<String>,
+    named: &dyn Fn(&str) -> bool,
 ) -> String {
     let mut rows: Vec<(Column, &TicketView)> = views
         .iter()
@@ -136,7 +144,7 @@ fn table(
             v.key.as_deref().unwrap_or("-"),
             cell(&v.ticket.said_title()),
             c.word(),
-            cell(&holder(v, live, login)),
+            cell(&holder(v, live, login, named)),
             cell(&waiting),
         ));
     }
@@ -144,6 +152,51 @@ fn table(
 }
 
 impl CrewHub {
+    /// The sessions that have `views`: those named in a clean table, which
+    /// started on what carried nothing in, and the rest's names as lines of
+    /// their own (a session's name is its start's words).
+    async fn session_names(&self, views: &[&TicketView]) -> (HashSet<String>, Vec<String>) {
+        let sessions: Vec<&crew::Party> = views
+            .iter()
+            .filter_map(|v| v.ticket.assignee.as_ref())
+            .filter(|a| a.kind == PartyKind::Session)
+            .collect();
+        let clean = self
+            .clean_starts(sessions.iter().map(|a| a.id.as_str()))
+            .await;
+        let mut theirs = std::collections::BTreeSet::new();
+        for a in sessions.iter().filter(|a| !clean.contains(&a.id)) {
+            theirs.insert(format!("- session {}: {}", a.id, cell(&a.name)));
+        }
+        (clean, theirs.into_iter().collect())
+    }
+
+    /// Of `sessions` (by id), those Desk started on what carried nothing
+    /// in (`session_starts` none), read at once; none when it can't be.
+    pub(super) async fn clean_starts<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a str>,
+    ) -> HashSet<String> {
+        let ids: Vec<Uuid> = sessions
+            .into_iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if ids.is_empty() {
+            return HashSet::new();
+        }
+        match self.desk.store().session_starts(&ids).await {
+            Ok(starts) => starts
+                .into_iter()
+                .filter(|(_, outside)| outside.is_none())
+                .map(|(id, _)| id.to_string())
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "sessions' starts couldn't be read");
+                HashSet::new()
+            }
+        }
+    }
+
     /// `crew.board`, for the boss `b`: the board, or with `plan_id` one
     /// plan in its sight read back, briefs too when asked.
     pub(super) async fn board_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
@@ -159,7 +212,7 @@ impl CrewHub {
             {
                 return Err("Briefs are read for one plan: give its plan_id with briefs.".into());
             }
-            return self.board(&b.seen).await;
+            return Box::pin(self.board(&b.seen)).await;
         };
         let briefs = super::plan::briefs_of(input)?;
         let id: Uuid = raw
@@ -167,7 +220,19 @@ impl CrewHub {
             .map_err(|_| "That isn't a plan_id from crew.board's plans.".to_string())?;
         match self.desk.plan(id).await {
             Ok(p) if b.seen.sees(p.summary.plan.group.as_deref()) => {
-                Ok(json!({ "plan": super::plan::plan_out_with(&p, &briefs) }))
+                // Each brief is fenced by who wrote it: the board's by its
+                // ticket's writers, one the plan holds by its boss's turn.
+                let mut carries = super::plan::Carries {
+                    plan: self.desk.plan_carries(&p.summary.plan).await,
+                    tickets: HashMap::new(),
+                };
+                if briefs != super::plan::Briefs::None {
+                    for t in &p.tickets {
+                        let why = self.desk.ticket_carries(&t.ticket.ticket).await;
+                        carries.tickets.insert(t.ticket.ticket.id, why);
+                    }
+                }
+                Ok(json!({ "plan": super::plan::plan_out_with(&p, &briefs, &carries) }))
             }
             _ => Err(self.not_ours(&b.oversight.scope)),
         }
@@ -241,62 +306,116 @@ impl CrewHub {
                 Some(p) => format!("{} ({p})", b.name),
                 None => b.name.clone(),
             };
-            out.push_str(&format!(
-                "Board “{}”:\n{}\n",
-                cell(&name),
-                table(&on, &waits, &|id| self.session_runs(id), &|id| {
-                    let id = id.parse::<Uuid>().ok()?;
-                    self.desk.view(id).ok()?.account.map(|a| a.name)
-                })
-            ));
+            // Its tickets fenced by where their words came from: the
+            // person's own apart from those that may carry outside content.
+            let mut clean = Vec::new();
+            let mut carrying = Vec::new();
+            for v in on {
+                match self.desk.ticket_carries(&v.ticket).await {
+                    None => clean.push(v),
+                    Some(why) => carrying.push((v, why)),
+                }
+            }
+            let rows = |views: &[&TicketView], named: &dyn Fn(&str) -> bool| {
+                table(
+                    views,
+                    &waits,
+                    &|id| self.session_runs(id),
+                    &|id| {
+                        let id = id.parse::<Uuid>().ok()?;
+                        self.desk.view(id).ok()?.account.map(|a| a.name)
+                    },
+                    named,
+                )
+            };
+            out.push_str(&format!("Board “{}”:\n", cell(&name)));
+            if !clean.is_empty() {
+                let (own_names, mut theirs) = Box::pin(self.session_names(&clean)).await;
+                out.push_str(&as_carried(
+                    &rows(&clean, &|id| own_names.contains(id)),
+                    "the board's tickets",
+                    None,
+                ));
+                out.push('\n');
+                theirs.dedup();
+                if !theirs.is_empty() {
+                    out.push_str(&reported(
+                        &theirs.join("\n"),
+                        "the names of the sessions that have them",
+                    ));
+                    out.push('\n');
+                }
+            }
+            if !carrying.is_empty() {
+                let views: Vec<&TicketView> = carrying.iter().map(|(v, _)| *v).collect();
+                let why: Vec<&str> = carrying.iter().map(|(_, w)| w.as_str()).collect();
+                out.push_str(&reported(
+                    &rows(&views, &|_| true),
+                    &format!(
+                        "the board's tickets that may carry outside content ({})",
+                        why.join("; ")
+                    ),
+                ));
+                out.push('\n');
+            }
         }
         if out.is_empty() {
             out.push_str("No ticket is ready, being done or blocked.");
         }
         let count = |c: Column| counts.get(&c).copied().unwrap_or(0);
+        let (plans, finished_plans) = self.plans_seen(seen).await;
         Ok(json!({
             "counts": {
                 "ready": count(Column::Ready),
                 "doing": count(Column::Doing),
                 "blocked": count(Column::Blocked),
             },
-            "table": reported(&out, "the board's tickets"),
-            "plans": self.plans_seen(seen).await,
+            "table": out,
+            "plans": plans,
+            "finished_plans": finished_plans,
         }))
     }
 
-    /// The plans `seen` sees that haven't ended, with where they stand.
-    pub(super) async fn plans_seen(&self, seen: &Seen) -> Value {
+    /// The plans `seen` sees, read once: those that haven't ended, with
+    /// where they stand, and those done or ended, still on the board until
+    /// removed (`crew.plan_update` remove).
+    pub(super) async fn plans_seen(&self, seen: &Seen) -> (Value, Value) {
+        use workforce_desk::plan::PlanState;
         let plans = match self.desk.plans(None, None).await {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "reading the plans for the overseer failed");
-                return json!([]);
+                return (json!([]), json!([]));
             }
         };
-        let shown: Vec<Value> = plans
+        let (finished, going): (Vec<_>, Vec<_>) = plans
             .into_iter()
             .filter(|s| seen.sees(s.plan.group.as_deref()))
-            .filter(|s| {
-                !matches!(
-                    s.plan.state,
-                    workforce_desk::plan::PlanState::Done
-                        | workforce_desk::plan::PlanState::Dropped
-                )
-            })
-            .map(|s| {
-                json!({
-                    "plan_id": s.plan.id.to_string(),
-                    "goal": reported(&s.plan.goal, "a plan's goal"),
-                    "state": s.plan.state.as_str(),
-                    "paused": s.plan.paused.map(|p| p.as_str()),
-                    "revision": s.plan.revision,
-                    "approved_revision": s.plan.approved_revision,
-                    "progress": s.progress,
-                })
-            })
-            .collect();
-        json!(shown)
+            .partition(|s| matches!(s.plan.state, PlanState::Done | PlanState::Dropped));
+        // Each goal fenced by what the boss's turn writing it had read.
+        let mut shown = Vec::new();
+        for s in &going {
+            let carries = self.desk.plan_carries(&s.plan).await;
+            shown.push(json!({
+                "plan_id": s.plan.id.to_string(),
+                "goal": as_carried(&s.plan.goal, "a plan's goal", carries.as_deref()),
+                "state": s.plan.state.as_str(),
+                "paused": s.plan.paused.map(|p| p.as_str()),
+                "revision": s.plan.revision,
+                "approved_revision": s.plan.approved_revision,
+                "progress": s.progress,
+            }));
+        }
+        let mut ended = Vec::new();
+        for s in &finished {
+            let carries = self.desk.plan_carries(&s.plan).await;
+            ended.push(json!({
+                "plan_id": s.plan.id.to_string(),
+                "goal": as_carried(&s.plan.goal, "a plan's goal", carries.as_deref()),
+                "state": s.plan.state.as_str(),
+            }));
+        }
+        (json!(shown), json!(ended))
     }
 
     /// `line`, the wake for `session`'s turn ending, with its ticket if that

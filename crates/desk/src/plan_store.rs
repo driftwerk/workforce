@@ -23,7 +23,8 @@ use crate::store::DeskStore;
 pub(crate) const PLAN: &str =
     "id, board, group_id, boss, goal, state, paused, parallel, revision, \
                     approved_revision, created_at, updated_at, paused_why, result, agreed, \
-                    agreed_at, goal_ticket, read_back_at, met_at, met_by, met_why";
+                    agreed_at, goal_ticket, read_back_at, met_at, met_by, met_why, paused_until, \
+                    paused_at, paused_for";
 const REVISION: &str = "plan, revision, at, made_by, change, summary, snapshot";
 
 /// The `ticket_links` kind of a session about to start for a ticket.
@@ -53,6 +54,9 @@ pub(crate) fn plan(row: &Row) -> Result<Plan> {
         state: PlanState::parse(row.try_get("state")?)?,
         paused: paused.as_deref().map(Paused::parse).transpose()?,
         paused_why: row.try_get("paused_why")?,
+        paused_until: row.try_get("paused_until")?,
+        paused_at: row.try_get("paused_at")?,
+        paused_for: row.try_get("paused_for")?,
         parallel: row.try_get("parallel")?,
         revision: row.try_get("revision")?,
         approved_revision: row.try_get("approved_revision")?,
@@ -118,11 +122,14 @@ async fn put_plan_in<C: tokio_postgres::GenericClient>(client: &C, p: &Plan) -> 
         .execute(
             "INSERT INTO plans (id, board, group_id, boss, goal, state, paused, parallel, \
              revision, approved_revision, created_at, updated_at, paused_why, result, agreed, \
-             agreed_at, goal_ticket) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
+             agreed_at, goal_ticket, paused_until, paused_at, paused_for) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+             $19, $20) \
              ON CONFLICT (id) DO UPDATE SET board = EXCLUDED.board, group_id = EXCLUDED.group_id, \
              boss = EXCLUDED.boss, goal = EXCLUDED.goal, state = EXCLUDED.state, \
              paused = EXCLUDED.paused, paused_why = EXCLUDED.paused_why, \
+             paused_until = EXCLUDED.paused_until, paused_at = EXCLUDED.paused_at, \
+             paused_for = EXCLUDED.paused_for, \
              parallel = EXCLUDED.parallel, \
              revision = EXCLUDED.revision, approved_revision = EXCLUDED.approved_revision, \
              updated_at = EXCLUDED.updated_at, result = EXCLUDED.result, \
@@ -146,6 +153,9 @@ async fn put_plan_in<C: tokio_postgres::GenericClient>(client: &C, p: &Plan) -> 
                 &p.agreed,
                 &p.agreed_at,
                 &p.goal_ticket,
+                &p.paused_until,
+                &p.paused_at,
+                &p.paused_for,
             ],
         )
         .await?;
@@ -664,6 +674,48 @@ impl DeskStore {
         Ok(n == 1)
     }
 
+    /// Removes plan `plan` at once: every ticket still its own let go as
+    /// [`Self::release_ticket`] does, the needs `unneeded` (`(ticket,
+    /// needs)`) gone and the rest it added kept as no plan's, its watches
+    /// and asks no longer naming it, and the plan with its revisions,
+    /// readings and facts deleted. The tickets it let go, by id; none when
+    /// there was no such plan.
+    pub async fn remove_plan(&self, plan: Uuid, unneeded: &[(Uuid, Uuid)]) -> Result<Vec<Uuid>> {
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        let released = tx
+            .query(
+                "UPDATE tickets SET plan = NULL, engine = NULL, folder = NULL, view = NULL, \
+                 machine = NULL, model = NULL, repo = NULL, adopted = false, held_back = NULL, \
+                 version = version + 1 \
+                 WHERE plan = $1 RETURNING id",
+                &[&plan],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get::<_, Uuid>(0))
+            .collect();
+        for (t, needs) in unneeded {
+            tx.execute(
+                "DELETE FROM ticket_needs WHERE ticket = $1 AND needs = $2 AND plan = $3",
+                &[t, needs, &plan],
+            )
+            .await?;
+        }
+        for sql in [
+            "UPDATE ticket_needs SET plan = NULL WHERE plan = $1",
+            "UPDATE boss_watches SET plan = NULL WHERE plan = $1",
+            "UPDATE boss_open_items SET plan = NULL WHERE plan = $1",
+        ] {
+            tx.execute(sql, &[&plan]).await?;
+        }
+        let gone = tx
+            .execute("DELETE FROM plans WHERE id = $1", &[&plan])
+            .await?;
+        tx.commit().await.context("removing a plan")?;
+        Ok(if gone == 1 { released } else { Vec::new() })
+    }
+
     /// Writes a new plan, its tickets (numbered on its board, with where
     /// each runs and what each needs), the tickets it takes on (`adopt`:
     /// each claimed with where it runs, and given what it needs) and its
@@ -853,6 +905,9 @@ pub(crate) mod tests {
             state: PlanState::Proposed,
             paused: None,
             paused_why: None,
+            paused_until: None,
+            paused_at: None,
+            paused_for: None,
             parallel: Some(2),
             revision: 1,
             approved_revision: None,
@@ -876,7 +931,11 @@ pub(crate) mod tests {
             s.put_plan(&p).await.unwrap();
             assert_eq!(s.plan(p.id).await.unwrap().as_ref(), Some(&p));
             p.state = PlanState::Paused;
-            p.paused = Some(Paused::BossHeld);
+            p.paused = Some(Paused::PlanLimit);
+            p.paused_why = Some("by plan limit until Fri 09:00".into());
+            p.paused_until = Some(crate::crew::now() + chrono::Duration::days(1));
+            p.paused_at = Some(crate::crew::now());
+            p.paused_for = Some(p.boss.clone());
             p.approved_revision = Some(1);
             s.put_plan(&p).await.unwrap();
             assert_eq!(s.plan(p.id).await.unwrap().as_ref(), Some(&p));

@@ -22,8 +22,8 @@
 //! for a day. Needs-you posts go out at once: never through the check-in
 //! budget or the watcher's held lines.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -75,6 +75,31 @@ pub const OPEN_DESCRIPTION: &str = "What you owe the person now (\"what's open?\
 
 /// A promise to report back what a session says to a status question.
 const REPLIED: &str = "replied";
+
+/// When this process's first crew started: an answer given before it was
+/// given to the process before, the only one that could have lost it.
+static STARTED: LazyLock<DateTime<Utc>> = LazyLock::new(Utc::now);
+
+/// The person's answers on their way to their bosses in this process, by
+/// [`answer_id`]: never taken for lost while they are.
+static DELIVERING: LazyLock<parking_lot::Mutex<HashSet<Uuid>>> = LazyLock::new(Default::default);
+
+/// Holds an answer in [`DELIVERING`] while it lives.
+struct Delivering(Uuid);
+
+impl Delivering {
+    fn begin(item: &OpenItem) -> Self {
+        let id = answer_id(item);
+        DELIVERING.lock().insert(id);
+        Self(id)
+    }
+}
+
+impl Drop for Delivering {
+    fn drop(&mut self) {
+        DELIVERING.lock().remove(&self.0);
+    }
+}
 
 /// What such a promise says before what it reports.
 const REPORT_BACK: &str = "Report back ";
@@ -132,7 +157,7 @@ pub fn schema(name: &str) -> Value {
             "kind": { "type": "string", "enum": ["ask", "confirm", "todo"], "description": "ask (default), confirm a decision you took, or todo: what only the person can physically do (one line, no answers; they mark it Done)" },
             "cant_decide": { "type": "string", "description": "At Act fully: why the person's own instructions (their orders, preferences, the session's instructions) don't cover this and you can't decide it yourself. Touching production or staging is no reason by itself. Without it, at Act fully you decide and act instead of asking" },
             "session_id": { "type": "string", "description": "The session it is about, if one (from crew.overview)" },
-            "options": { "type": "array", "items": { "type": "string" }, "description": "The answers to offer, as buttons" },
+            "options": { "type": "array", "items": { "type": "string" }, "description": "The answers to offer, as buttons. A question with a proposal is answered Yes or No: those are its buttons" },
             "recommendation": { "type": "string" },
             "holding_up": { "type": "string", "description": "What waits on the answer, e.g. \"Billing migration is paused on this\"" },
             "generalizes": { "type": "string", "description": "The kind of case an answer would settle from then on" },
@@ -174,7 +199,7 @@ pub(crate) const HOLD_ASKS: &str = "That holds the session on the person's word,
 
 /// Whether `i` asks the person something about session `s` that holds it:
 /// a question or a decision to confirm, not one that lets it carry on.
-fn asks_about(i: &OpenItem, s: Uuid) -> bool {
+pub(super) fn asks_about(i: &OpenItem, s: Uuid) -> bool {
     matches!(i.kind, OpenKind::Ask | OpenKind::Confirm)
         && i.session == Some(s)
         && i.state != OpenState::Closed
@@ -307,7 +332,7 @@ fn due_minutes(v: &Value) -> Result<Option<i64>, String> {
 }
 
 impl CrewHub {
-    fn item_err(e: eyre::Report) -> String {
+    pub(super) fn item_err(e: eyre::Report) -> String {
         tracing::warn!(error = %format!("{e:#}"), "an open item couldn't be kept");
         "Desk couldn't keep that just now.".to_string()
     }
@@ -366,6 +391,19 @@ impl CrewHub {
                 .map(str::to_string)
         };
         let cant_decide = some_of("cant_decide");
+        // Whether to end or remove a plan of its own: asked in Desk's words,
+        // on Desk's buttons, and done by the person's answer there alone.
+        if let Some(ending) = input["proposal"]["ending"].as_str() {
+            let ending = workforce_desk::plan::Ending::parse(ending.trim())
+                .ok_or("proposal.ending is end or remove.")?;
+            let id: Uuid = input["plan_id"]
+                .as_str()
+                .ok_or("Give the plan's plan_id, from crew.board, to ask about ending it.")?
+                .trim()
+                .parse()
+                .map_err(|_| "plan_id is a plan's id, from crew.board.".to_string())?;
+            return self.ask_ending(b, id, ending).await;
+        }
         // A question about a goal of its own: what it proposes is checked
         // now, so the person's answer applies only that.
         let about_goal = match input["plan_id"].as_str() {
@@ -492,8 +530,16 @@ impl CrewHub {
                 })
                 .unwrap_or_default()
         };
-        new.options = list("options");
-        let recommended = match some("recommended") {
+        // A question proposing a change to a goal is answered yes or no:
+        // its proposal says what a yes applies, whatever the boss labels.
+        let proposes = about_goal.as_ref().is_some_and(|(_, p)| !p.is_empty());
+        new.options = match proposes {
+            true => workforce_desk::goal::GOAL_ANSWERS
+                .map(str::to_string)
+                .to_vec(),
+            false => list("options"),
+        };
+        let recommended = match some("recommended").filter(|_| !proposes) {
             None => None,
             Some(r) => {
                 // One of the options it offers: these, else those it
@@ -639,6 +685,7 @@ impl CrewHub {
             _ => self.desk.store().item_open(&new).await,
         }
         .map_err(Self::item_err)?;
+        self.stamp_written(opened.item().id, false).await;
         Ok(json!(match opened {
             Opened::New(i) => format!(
                 "Kept as item {}: it is tracked until it is done, and in every turn of yours till then{}.",
@@ -822,6 +869,7 @@ impl CrewHub {
             // kept with the assignments it made.
             Ok(opened) => {
                 let item = opened.item().id;
+                self.stamp_written(item, true).await;
                 for turn in std::iter::once(sid).chain(rolled.as_deref()) {
                     if let Err(e) = self
                         .desk
@@ -1327,33 +1375,6 @@ impl CrewHub {
         }
     }
 
-    /// Refuses a boss's word that holds a session on the person's word
-    /// while nothing asks them about it: a hold carries its question,
-    /// asked first with `crew.ask_person`.
-    pub(crate) async fn hold_asks(&self, action: &Action, boss: &str) -> Result<(), String> {
-        let Action::Nudge {
-            to: Target::Session(s),
-            message,
-            ..
-        } = action
-        else {
-            return Ok(());
-        };
-        if !workforce_desk::line::holds_for_person(message) {
-            return Ok(());
-        }
-        let items = self
-            .desk
-            .store()
-            .items_not_closed(Some(boss))
-            .await
-            .map_err(Self::item_err)?;
-        match items.iter().any(|i| asks_about(i, *s)) {
-            true => Ok(()),
-            false => Err(HOLD_ASKS.into()),
-        }
-    }
-
     /// Posts `text` about item `i` in `boss`'s DM, with its buttons (or the
     /// request's, `approvals`), and keeps its extras: at once, never held
     /// for a check-in. While the person types to the boss it goes once they
@@ -1483,6 +1504,12 @@ impl CrewHub {
             .await
             .map_err(|e| ItemRefused::Cant(Self::item_err(e)))?
             .ok_or(ItemRefused::Closed)?;
+        if let Some(said) = self.plan_limit_answer(&closed, answer).await {
+            return said.map_err(ItemRefused::Cant);
+        }
+        if let Some(said) = self.ending_answer(&closed, answer).await {
+            return said.map_err(ItemRefused::Cant);
+        }
         // "You undid … Should I change that preference?": keeping or
         // forgetting it is done here; changing it goes to the boss.
         if let Some(done) = self.overrule_answered(&closed, answer).await {
@@ -1494,22 +1521,154 @@ impl CrewHub {
         let Some(owner) = self.person(Some(&service)) else {
             return Ok("Answered.".into());
         };
-        let message = format!(
-            "{}{}”: {answer}",
-            workforce_desk::goal::ANSWER_LEAD,
-            closed.text
-        );
         let crew = self.me();
+        let answer = answer.to_string();
+        let held = (
+            crate::shutdown::Settling::begin(),
+            Delivering::begin(&closed),
+        );
         tokio::spawn(async move {
-            if let Err(e) = crew
-                .run_dm_turn(&service, &owner, &message, 0, None, Some(Speaker::you()))
-                .await
-            {
-                tracing::warn!(agent_id = %service.agent_id, error = %e, "the person's answer didn't reach the boss");
-                crew.answer_lost(&service, &owner, &closed).await;
-            }
+            let _held = held;
+            crew.answer_delivered(&service, &owner, &closed, &answer)
+                .await;
         });
         Ok("Answered.".into())
+    }
+
+    /// The person's `answer` to `closed` goes to its boss as their message:
+    /// into the turn running in its DM, as their follow-ups do, else as the
+    /// DM's next turn once any other turn there lets go, and is noted on
+    /// the item as delivered (a turn of its own, once it has kept it). One already in the DM, before the offer or
+    /// after it (taken in by a turn whose reply was late), isn't said again. One that can't get there is
+    /// [`Self::answer_lost`]; one settled meanwhile goes no further.
+    pub(super) async fn answer_delivered(
+        &self,
+        service: &Arc<crate::serve::AgentService>,
+        owner: &str,
+        closed: &OpenItem,
+        answer: &str,
+    ) {
+        let message = answer_message(closed, answer);
+        let (me, message) = (self, message.as_str());
+        let delivered = self
+            .run_dm_turn_queued(service, owner, move || async move {
+                if !me.still_owed(closed).await {
+                    return Ok(false);
+                }
+                let held = || reached(service, owner, closed, answer).unwrap_or(false);
+                if held() || me.offered(service, owner, closed, message).await || held() {
+                    return Ok(true);
+                }
+                let (asked, kept) = tokio::sync::oneshot::channel();
+                let turn = super::deliver::told_when_asked(
+                    asked,
+                    me.run_dm_turn(service, owner, message, 0, None, Some(Speaker::you())),
+                );
+                let noted = async {
+                    if kept.await.is_ok() {
+                        me.noted_delivered(closed).await;
+                    }
+                };
+                tokio::join!(turn, noted).0.map(|_| true)
+            })
+            .await;
+        match delivered {
+            Ok(true) => self.noted_delivered(closed).await,
+            Err(e) if !super::deliver::stopped(&e) => {
+                tracing::warn!(agent_id = %service.agent_id, error = %e, "the person's answer didn't reach the boss");
+                self.answer_lost(service, owner, closed).await;
+            }
+            Ok(false) | Err(_) => {}
+        }
+    }
+
+    /// Notes on `closed` that the person's answer to it reached its boss.
+    async fn noted_delivered(&self, closed: &OpenItem) {
+        if let Err(e) = self.desk.store().item_delivered(closed.id).await {
+            tracing::warn!(item = %closed.id, error = %format!("{e:#}"), "noting an answer reached its boss failed");
+        }
+    }
+
+    /// Offers `message`, the person's answer to `closed`, to the turn running
+    /// in `service`'s DM with `owner`, as a follow-up they type there is,
+    /// under the answer's own id: whether it took it in.
+    async fn offered(
+        &self,
+        service: &crate::serve::AgentService,
+        owner: &str,
+        closed: &OpenItem,
+        message: &str,
+    ) -> bool {
+        let Some(dm) = service.sessions.find(DESK_CHANNEL, owner).ok().flatten() else {
+            return false;
+        };
+        let follow_up = workforce_nats::chat::TurnControl::FollowUp {
+            text: message.to_string(),
+            user: owner.to_string(),
+            place: Some(DeskPlace::Dm { thread: None }),
+            queue: false,
+            id: Some(answer_id(closed).to_string()),
+        };
+        let taken = crate::gateway::steer(service.nats().as_ref(), service, &dm.id, follow_up)
+            .await
+            .applied();
+        if taken {
+            self.picture_person_told(service.agent_id.as_str(), message);
+        }
+        taken
+    }
+
+    /// Whether the person's answer `closed` still waits for its boss: the
+    /// item stands as it was closed with it, then, and nothing it proposed
+    /// was applied since. What can't be read is taken to wait.
+    async fn still_owed(&self, closed: &OpenItem) -> bool {
+        let store = self.desk.store();
+        let stands = store.open_item(closed.id).await.map_or(true, |now| {
+            now.is_some_and(|i| {
+                i.state == OpenState::Closed
+                    && i.closed_why == closed.closed_why
+                    && i.closed_at == closed.closed_at
+            })
+        });
+        stands && !store.item_applied(closed.id).await.unwrap_or(false)
+    }
+
+    /// The person's answers given before `before` (this process's start),
+    /// within the longest an answer waits for its boss, that never reached
+    /// it: the hub stopped while they waited. Each is [`Self::answer_lost`].
+    pub(super) async fn answers_lost_before(&self, before: DateTime<Utc>) {
+        let since = before - chrono::Duration::from_std(self.mind_wait_max()).unwrap_or_default();
+        let answered = match self
+            .desk
+            .store()
+            .items_answered_between(since, before)
+            .await
+        {
+            Ok(answered) => answered,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "reading the person's answers at start failed");
+                return;
+            }
+        };
+        let lost: Vec<_> = answered
+            .into_iter()
+            .filter_map(|item| {
+                let answer = item
+                    .closed_why
+                    .as_deref()?
+                    .strip_prefix(workforce_desk::goal::YOU_ANSWERED)?
+                    .to_string();
+                let (service, _) = self.overseer_named(&item.boss)?;
+                let owner = self.person(Some(&service))?;
+                (goes_to_boss(&item, &answer)
+                    && !DELIVERING.lock().contains(&answer_id(&item))
+                    && !reached(&service, &owner, &item, &answer).unwrap_or(true))
+                .then_some((service, owner, item))
+            })
+            .collect();
+        for (service, owner, item) in lost {
+            self.answer_lost(&service, &owner, &item).await;
+        }
     }
 
     /// The person's answer to `closed` didn't reach its boss: never lost,
@@ -1520,6 +1679,10 @@ impl CrewHub {
         owner: &str,
         closed: &OpenItem,
     ) {
+        if !self.still_owed(closed).await {
+            tracing::info!(item = %closed.id, "an answer that didn't reach its boss was settled meanwhile");
+            return;
+        }
         let reopened = self
             .desk
             .store()
@@ -1606,29 +1769,79 @@ impl CrewHub {
     }
 
     /// What `boss` owes the person, as its turns are given it.
+    #[cfg(test)]
     pub(crate) async fn items_context(&self, boss: &str) -> Option<String> {
+        let parts = self.items_parts(boss).await;
+        (!parts.is_empty()).then(|| {
+            parts
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    /// What a boss owes the person (its open items) in parts, each saying
+    /// whether it may carry
+    /// outside content: what a session asked that was given to the person
+    /// (an item from its line, other than the person's own order) is the
+    /// session's words; the boss's own promises, asks and to-dos and the
+    /// person's orders aren't.
+    pub(crate) async fn items_parts(&self, boss: &str) -> Vec<(String, bool)> {
         let items = match self.desk.store().items_not_closed(Some(boss)).await {
             Ok(i) => i,
             Err(e) => {
                 tracing::info!(error = %e, "a boss's open items couldn't be read for its turn");
-                return None;
+                return Vec::new();
             }
         };
-        let listed = open_item::listed(&items, Utc::now(), self.desk.timezone());
-        if listed.is_empty() {
-            return None;
-        }
-        let listed = match listed.chars().count() > CONTEXT_CHARS {
+        let (theirs, mine): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|i| i.line_message.is_some() && i.kind != open_item::OpenKind::Order);
+        let now = Utc::now();
+        let tz = self.desk.timezone();
+        let cut = |listed: String| match listed.chars().count() > CONTEXT_CHARS {
             true => format!(
                 "{}…\n(crew.open_items lists them all)\n",
                 listed.chars().take(CONTEXT_CHARS).collect::<String>()
             ),
             false => listed,
         };
-        Some(format!(
+        // Its own are those the person said or a turn of its that had read
+        // nothing kept; the rest (kept by a turn that had read outside
+        // content, or by Desk from what its sessions did) may carry some.
+        let ids: Vec<Uuid> = mine.iter().map(|i| i.id).collect();
+        let clean = self.written_clean(&ids).await;
+        let (mine, carried): (Vec<_>, Vec<_>) =
+            mine.into_iter().partition(|i| clean.contains(&i.id));
+        let head =
             "What you owe the person now (your open items: when they answer one in their own \
-             words, or it is settled, close it with crew.close_item):\n{listed}"
-        ))
+             words, or it is settled, close it with crew.close_item):\n";
+        let mut parts: Vec<(String, bool)> = Vec::new();
+        for (items, then, outside) in [
+            (mine, head, false),
+            (
+                carried,
+                "And what you owe them that a turn of yours kept after reading outside content, \
+                 or Desk kept from its sessions:\n",
+                true,
+            ),
+            (
+                theirs,
+                "And what its sessions asked, given to the person:\n",
+                true,
+            ),
+        ] {
+            let listed = open_item::listed(&items, now, tz);
+            if !listed.is_empty() {
+                let head = match parts.is_empty() {
+                    true => head,
+                    false => then,
+                };
+                parts.push((format!("{head}{}", cut(listed)), outside));
+            }
+        }
+        parts
     }
 
     /// Whether `matter` (a boss's ask, by its session, or by its words when
@@ -1694,14 +1907,13 @@ impl CrewHub {
     /// cover `session`, in their words, for an ask at Act fully.
     async fn standing_words(&self, boss: &str, o: &Oversight, session: Option<Uuid>) -> String {
         let orders = self.orders_words(boss, session).await;
-        let prefs = self
-            .preferences_context(
-                &workforce_desk::preference::boss_scope_of(o.scope.group()),
-                session,
-                true,
-            )
-            .await
-            .map(|p| p.listed.trim_end().to_string());
+        let prefs = Box::pin(self.preferences_context(
+            &workforce_desk::preference::boss_scope_of(o.scope.group()),
+            session,
+            true,
+        ))
+        .await
+        .map(|p| p.listed.trim_end().to_string());
         [orders, prefs]
             .into_iter()
             .flatten()
@@ -1792,6 +2004,9 @@ impl CrewHub {
         // closed under them.
         if i.state == OpenState::Parked {
             return None;
+        }
+        if let Some(past) = self.limit_ask_past(i).await {
+            return past;
         }
         // A promise or order ends when it is kept, or lapses.
         if matches!(i.kind, OpenKind::Promise | OpenKind::Order) {
@@ -2090,7 +2305,9 @@ pub(super) fn items_loop(
     cancel: CancellationToken,
 ) -> impl std::future::Future<Output = ()> {
     let mut events = crew.desk.events();
+    let started = *STARTED;
     async move {
+        crew.answers_lost_before(started).await;
         let mut every = tokio::time::interval(crew.timing.minute);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let sweep_after = chrono::Duration::from_std(crew.timing.minute)
@@ -2125,6 +2342,54 @@ pub(super) fn items_loop(
             }
         }
     }
+}
+
+/// The person's `answer` to `item` as it is said to its boss in their DM.
+fn answer_message(item: &OpenItem, answer: &str) -> String {
+    format!(
+        "{}{}”: {answer}",
+        workforce_desk::goal::ANSWER_LEAD,
+        item.text
+    )
+}
+
+/// Whether the person's `answer` to `item` is for its boss: not a session's
+/// wait or question it goes to, nor a preference it keeps or forgets.
+fn goes_to_boss(item: &OpenItem, answer: &str) -> bool {
+    !waiting::is_waiting(&item.dedupe_key)
+        && item.line_message.is_none()
+        && super::preferences::overrule_of(item, answer).is_none()
+        && !super::plan_limit::answers(item, answer)
+        && super::plan::ending_answered(item, answer).is_none()
+}
+
+/// The id the person's answer to `item` is said to its boss under: the
+/// same for each try at it, and new each time the item is answered.
+pub(super) fn answer_id(item: &OpenItem) -> Uuid {
+    let at = item.closed_at.map_or(0, |at| at.timestamp_micros());
+    Uuid::new_v5(&item.id, &at.to_be_bytes())
+}
+
+/// Whether the person's `answer` to `item` is in `service`'s DM with
+/// `owner` since they gave it: under its [`answer_id`], or in its words.
+fn reached(
+    service: &crate::serve::AgentService,
+    owner: &str,
+    item: &OpenItem,
+    answer: &str,
+) -> eyre::Result<bool> {
+    let (id, said) = (answer_id(item).to_string(), answer_message(item, answer));
+    Ok(service
+        .sessions
+        .find(DESK_CHANNEL, owner)?
+        .is_some_and(|dm| {
+            dm.messages.iter().any(|m| {
+                m.role == workforce_common::session::MessageRole::User
+                    && (m.external_id.as_deref() == Some(id.as_str())
+                        || (item.closed_at.is_none_or(|at| m.timestamp >= at)
+                            && m.content.contains(&said)))
+            })
+        }))
 }
 
 /// Whether `message` to a session only asks it something: it opens with a
@@ -2240,6 +2505,7 @@ mod tests {
                     cant_decide: None,
                     due_at: None,
                     chased_at: None,
+                    delivered_at: None,
                 }
             })
             .collect();
@@ -2291,6 +2557,7 @@ mod tests {
             cant_decide: None,
             due_at: None,
             chased_at: None,
+            delivered_at: None,
         }
     }
 

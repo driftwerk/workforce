@@ -16,7 +16,6 @@ use workforce_desk::crew::Kind;
 use workforce_desk::model::DeskEvent;
 use workforce_desk::scope::Seen;
 
-use super::watcher::reported;
 use super::CrewHub;
 
 impl CrewHub {
@@ -85,7 +84,7 @@ impl CrewHub {
             })
             .collect();
         json!({
-            "logins": reported(&json!(logins).to_string(), "the person's logins"),
+            "logins": super::watcher::own(&json!(logins).to_string(), "the person's logins"),
             "moves": if self.desk.auto_switch() {
                 "Desk moves sessions off a login at its limit or turned away to another of the same provider's with room, by itself, and says so"
             } else {

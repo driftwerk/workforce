@@ -38,6 +38,7 @@ async fn session(d: &Desk, dir: &Path, name: &str, goal: &str) -> SessionView {
             account: None,
             env: Default::default(),
             group: None,
+            review_of: None,
         },
         None,
     )
@@ -1092,6 +1093,7 @@ async fn a_write_from_an_older_read_never_undoes_a_change_made_meanwhile() {
             suggestion_id: None,
             hop: 0,
             preference: None,
+            outside: None,
         };
         let late = d.move_read(read, to(TicketState::Review), &by).await;
         assert!(matches!(late, Err(DeskError::Conflict(_))), "{late:?}");
@@ -1544,6 +1546,102 @@ async fn a_board_whose_group_is_gone_is_ungrouped_when_the_hub_starts() {
         let d = desk(pool, dir.path()).await;
         let b = d.boards().await.unwrap().remove(0);
         assert_eq!((b.id, b.group), (id, None));
+    })
+    .await;
+}
+
+/// A boss's ticket from before Desk kept what its turn read is vouched for
+/// when a clean turn of a boss writes its description anew, never when it
+/// keeps the old words with an addition; the person's own replace always
+/// vouches.
+#[tokio::test]
+async fn a_bosss_copy_of_a_description_with_an_addition_vouches_for_nothing() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let b = board(&d, "Acme").await;
+        let boss = By::manager("sarah", "Sarah", "");
+        let made = |title: &'static str| {
+            let (d, boss, pool) = (d.clone(), boss.clone(), pool.clone());
+            async move {
+                let t = d
+                    .create_ticket(
+                        NewTicket {
+                            board: b.id,
+                            title: title.into(),
+                            body: "Fix the login on Safari.".into(),
+                            state: Some(TicketState::Todo),
+                            needs: vec![],
+                        },
+                        &boss,
+                    )
+                    .await
+                    .unwrap();
+                // As kept before Desk kept what its turn read.
+                pool.get()
+                    .await
+                    .unwrap()
+                    .execute("DELETE FROM written_outside WHERE id = $1", &[&t.ticket.id])
+                    .await
+                    .unwrap();
+                t
+            }
+        };
+        let edit = |id: Uuid, body: &str, by: &By| {
+            let (d, body, by) = (d.clone(), body.to_string(), by.clone());
+            async move {
+                d.edit_ticket(
+                    id,
+                    TicketPatch {
+                        body: Some(body),
+                        ..Default::default()
+                    },
+                    &by,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let carries = |id: Uuid| {
+            let d = d.clone();
+            async move { d.ticket_carries(&d.ticket(id).await.unwrap().ticket).await }
+        };
+
+        let copied = made("Copied").await;
+        assert!(carries(copied.ticket.id).await.is_some());
+        edit(
+            copied.ticket.id,
+            "Fix the login on Safari.\n\nAlso check Firefox.",
+            &boss,
+        )
+        .await;
+        assert!(
+            carries(copied.ticket.id).await.is_some(),
+            "the old words stay, so the addition vouches for nothing"
+        );
+
+        let anew = made("Anew").await;
+        edit(
+            anew.ticket.id,
+            "Make the login work on every browser.",
+            &boss,
+        )
+        .await;
+        assert_eq!(carries(anew.ticket.id).await, None);
+
+        let theirs = made("Theirs").await;
+        edit(
+            theirs.ticket.id,
+            "Fix the login on Safari.\n\nAnd on Firefox.",
+            &By::you(),
+        )
+        .await;
+        assert_eq!(carries(theirs.ticket.id).await, None);
+
+        assert!(!rewrites(&boss, "Fix it.", "Fix it.\n\nMore."));
+        assert!(rewrites(&boss, "", "Fix it."));
+        assert!(rewrites(&boss, "Fix it.", "Mend it."));
+        assert!(rewrites(&By::you(), "Fix it.", "Fix it.\n\nMore."));
     })
     .await;
 }

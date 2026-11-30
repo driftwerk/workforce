@@ -257,6 +257,10 @@ pub struct GoalAsk {
 /// How an item the person answered on its buttons says their answer.
 pub const YOU_ANSWERED: &str = "You answered: ";
 
+/// The buttons a question proposing a change to a goal is answered on:
+/// its proposal says what a yes applies.
+pub const GOAL_ANSWERS: [&str; 2] = ["Yes", "No"];
+
 /// Why a result doesn't read, in the boss's words.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Problem {
@@ -971,6 +975,13 @@ pub enum Said {
     /// however short ("yes"), as does at least 2 words and 6 characters of
     /// a longer one.
     Answering,
+    /// Asking, unprompted, for a plan to be ended or removed: at least 4
+    /// words and 15 characters of one message that name the plan and its
+    /// ending ([`asks_to_end`]), in a message asking for it now
+    /// ([`asked_by`]: not "don't stop the plan yet", "should we end the
+    /// plan?" or "wrap up the plan later"). A shorter reply counts for
+    /// nothing: the boss asks Desk's own End or Keep question instead.
+    Asking,
 }
 
 impl Said {
@@ -978,7 +989,7 @@ impl Said {
     pub fn floor(self) -> (usize, usize) {
         match self {
             Self::Agreeing | Self::Answering => (2, 6),
-            Self::Changing => (4, 15),
+            Self::Changing | Self::Asking => (4, 15),
         }
     }
 
@@ -1002,6 +1013,11 @@ pub enum NotSaid {
     NotWhole,
     /// In none of their messages, word for word.
     NotFound,
+    /// In a message of theirs that says no, or yes to something else
+    /// ([`consent`]: "not yet", "yes but wait").
+    Refuses,
+    /// In a message of theirs that reads as neither yes nor no ("hmm").
+    Unclear,
 }
 
 /// Text as it is compared: compatibility forms folded (NFKC), curly
@@ -1044,6 +1060,34 @@ pub fn said_by(
     since: DateTime<Utc>,
     said: Said,
 ) -> Result<DateTime<Utc>, NotSaid> {
+    found(messages, quote, since, said, &|text| match said {
+        Said::Changing => Consent::Yes,
+        _ => consent(text),
+    })
+}
+
+/// [`said_by`] for the person agreeing work `goal` ([`Said::Agreeing`]),
+/// each message read by [`agreement`] with it.
+pub fn agreed_by(
+    messages: &[(DateTime<Utc>, String)],
+    quote: &str,
+    since: DateTime<Utc>,
+    goal: &str,
+) -> Result<DateTime<Utc>, NotSaid> {
+    found(messages, quote, since, Said::Agreeing, &|text| {
+        agreement(text, goal)
+    })
+}
+
+/// When the person said `quote` as `said` asks, each message saying what
+/// `reads` makes of it.
+fn found(
+    messages: &[(DateTime<Utc>, String)],
+    quote: &str,
+    since: DateTime<Utc>,
+    said: Said,
+    reads: &dyn Fn(&str) -> Consent,
+) -> Result<DateTime<Utc>, NotSaid> {
     let quoted = compared_words(quote);
     if quoted.is_empty() {
         return Err(NotSaid::NotFound);
@@ -1051,25 +1095,33 @@ pub fn said_by(
     let (least_words, least_chars) = said.floor();
     let short = quoted.len() < least_words || quoted.join(" ").chars().count() < least_chars;
     let mut found = None;
-    let (mut too_short, mut not_whole) = (false, false);
+    let (mut too_short, mut not_whole, mut refused, mut unclear) = (false, false, false, false);
     for (at, text) in messages {
         let words = compared_words(text);
         let whole = words == quoted;
         let part = words.windows(quoted.len()).any(|w| w == quoted.as_slice());
         // An answer is the whole reply, however short: never a part of it.
-        let counts = match said {
+        let matched = match said {
             Said::Answering => whole,
             _ => (whole && said.whole_counts()) || (part && !short),
         };
-        let newer = part && !counts && *at > since;
+        // An answer or an agreement is one only when its message says yes.
+        let says = reads(text);
+        let newer = part && !matched && *at > since;
         not_whole |= newer && said == Said::Answering;
         too_short |= newer && said != Said::Answering;
-        if counts {
+        if matched && *at > since {
+            refused |= says == Consent::No;
+            unclear |= says == Consent::Unclear;
+        }
+        if matched && says == Consent::Yes {
             found = found.max(Some(*at));
         }
     }
     match found {
         Some(at) if at > since => Ok(at),
+        _ if refused => Err(NotSaid::Refuses),
+        _ if unclear => Err(NotSaid::Unclear),
         _ if not_whole => Err(NotSaid::NotWhole),
         _ if too_short => Err(NotSaid::TooShort {
             words: least_words,
@@ -1089,6 +1141,209 @@ pub fn stands_alone(text: &str) -> bool {
     words.len() >= least_words && words.join(" ").chars().count() >= least_chars
 }
 
+/// The words that ask for a plan to end or go: one of them in the
+/// person's words says it.
+const ENDING: [&str; 13] = [
+    "end", "ends", "ending", "stop", "drop", "remove", "finish", "finished", "close", "cancel",
+    "delete", "scrap", "wrap",
+];
+
+/// Words that put an ending off ("wrap up the plan later", "end it once
+/// CI is green"): not asking for it now.
+const DEFERRING: &[&str] = &[
+    "later",
+    "tomorrow",
+    "tonight",
+    "soon",
+    "eventually",
+    "after",
+    "afterwards",
+    "once",
+    "when",
+    "until",
+    "till",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "weekend",
+];
+/// Phrases that put an ending off, as [`DEFERRING`]'s words do.
+const DEFERRING_PHRASES: &[&[&str]] = &[&["next", "week"], &["next", "month"], &["next", "sprint"]];
+
+/// The plan an ending is asked for, among its boss's: its goal, the goals
+/// of the boss's other plans (finished ones too), and whether none of
+/// those is open.
+#[derive(Debug, Clone, Copy)]
+pub struct EndingOf<'a> {
+    pub goal: &'a str,
+    pub others: &'a [&'a str],
+    pub alone: bool,
+}
+
+impl EndingOf<'_> {
+    /// What `text` (its [`compared_words`], `words`) says of this plan:
+    /// where it names it, or none when it doesn't. It names it by its goal,
+    /// said whole, when that has at least 3 words, or a shorter one with
+    /// the word plan outside the goal's own words; or, `bare` allowing and
+    /// the boss having no other open plan (`alone`), by the word plan
+    /// alone. Never when it names another of the boss's plans, outside
+    /// this one's goal ("Mantis bugs" within "Mantis bugs round 2" is
+    /// this one's). Where it is named: the start of its goal and the word
+    /// plan, each a word an ending may govern.
+    fn named(&self, words: &[String], bare: bool) -> Option<Vec<usize>> {
+        let read = self.read(words);
+        let named = goal_names(self.goal, &read.own, &read.plans)
+            || (bare && self.alone && !read.plans.is_empty());
+        (named && !read.other).then(|| read.own.iter().map(|&(s, _)| s).chain(read.plans).collect())
+    }
+
+    /// Whether `text` names another of the boss's plans ([`Self::named`]).
+    fn names_other(&self, text: &str) -> bool {
+        self.read(&compared_words(text)).other
+    }
+
+    /// What `words` say of the boss's plans, as [`Self::named`] reads them.
+    fn read(&self, words: &[String]) -> Read {
+        let own = spans(words, self.goal);
+        let inside = |s: usize, e: usize| own.iter().any(|&(os, oe)| os <= s && e <= oe);
+        let plans: Vec<usize> = (0..words.len())
+            .filter(|&i| matches!(words[i].as_str(), "plan" | "plans") && !inside(i, i + 1))
+            .collect();
+        let other = self.others.iter().any(|g| {
+            let hits: Vec<_> = spans(words, g)
+                .into_iter()
+                .filter(|&(s, e)| !inside(s, e))
+                .collect();
+            goal_names(g, &hits, &plans)
+        });
+        Read { own, plans, other }
+    }
+}
+
+/// What a message says of the boss's plans: where it says this plan's
+/// goal, where the word plan stands outside it, and whether it names
+/// another plan.
+struct Read {
+    own: Vec<(usize, usize)>,
+    plans: Vec<usize>,
+    other: bool,
+}
+
+/// Whether `goal`, said at `hits`, names its plan: a goal of at least 3
+/// words alone, a shorter one with the word plan (at `plans`).
+fn goal_names(goal: &str, hits: &[(usize, usize)], plans: &[usize]) -> bool {
+    !hits.is_empty() && (!plans.is_empty() || compared_words(goal).len() >= 3)
+}
+
+/// Where `goal`'s words are said whole in `words`: each start and end.
+fn spans(words: &[String], goal: &str) -> Vec<(usize, usize)> {
+    let goal = compared_words(goal);
+    match goal.is_empty() {
+        true => Vec::new(),
+        false => words
+            .windows(goal.len())
+            .enumerate()
+            .filter(|(_, w)| *w == goal.as_slice())
+            .map(|(i, _)| (i, i + goal.len()))
+            .collect(),
+    }
+}
+
+/// How far an ending word may stand before the plan it ends: "end the
+/// Mantis bugs plan", "close out the whole plan".
+const GOVERNS: usize = 4;
+
+/// Whether `text` asks for the plan `of` to be ended or removed: it names
+/// that plan ([`EndingOf::named`]), and an ending (end, stop, drop,
+/// remove, finish, close, cancel, delete, scrap, wrap) said as a verb
+/// governs it: in the same clause, within 3 words before where it is
+/// named, or before an "it" that clause named it ahead of. "Close the
+/// PR", "finish the tests first", "The Mantis bugs plan looks good, close
+/// the PR", "Mantis bugs round 2: the PR is stale, close it", "At the end
+/// of the plan, cut a release" or another plan's goal ask no ending of it.
+pub fn asks_to_end(text: &str, of: EndingOf) -> bool {
+    let words = compared_words(text);
+    let Some(named) = of.named(&words, true) else {
+        return false;
+    };
+    let clause = clauses(text, words.len());
+    let its = (0..words.len())
+        .filter(|&i| words[i] == "it" && named.iter().any(|&n| n < i && clause[n] == clause[i]));
+    let governed: Vec<usize> = named.iter().copied().chain(its).collect();
+    (0..words.len())
+        .filter(|&i| ENDING.contains(&words[i].as_str()) && !said_as_noun(&words, i))
+        .any(|e| {
+            governed
+                .iter()
+                .any(|&n| n > e && n - e <= GOVERNS && clause[n] == clause[e])
+        })
+}
+
+/// Whether the ending word at `i` of `words` is said as a noun: after
+/// "the" or "an", or before "of" ("at the end of the plan").
+fn said_as_noun(words: &[String], i: usize) -> bool {
+    i.checked_sub(1)
+        .is_some_and(|b| matches!(words[b].as_str(), "the" | "an"))
+        || words.get(i + 1).is_some_and(|w| w == "of")
+}
+
+/// The clause of each of `text`'s `count` words ([`compared_words`]),
+/// clauses parted by , . ; : ! ? — or one clause when they can't be told.
+fn clauses(text: &str, count: usize) -> Vec<usize> {
+    let parted: Vec<usize> = text
+        .split([',', '.', ';', ':', '!', '?'])
+        .enumerate()
+        .flat_map(|(i, part)| std::iter::repeat_n(i, compared_words(part).len()))
+        .collect();
+    match parted.len() == count {
+        true => parted,
+        false => vec![0; count],
+    }
+}
+
+/// What the person's message `text` says of an ending it asks for: yes
+/// only when it asks for it now; no with a refusing word ("don't", any
+/// "n't", "not", "wait"), the ending's own words aside; unclear when it
+/// asks back ("Should we end the plan?") or puts it off ("later", "once
+/// CI is green", "next week").
+fn asks_now(text: &str) -> Consent {
+    let words = plain_words(text);
+    let others = || words.iter().filter(|w| !ENDING.contains(&w.as_str()));
+    if others().any(|w| refusing(w)) {
+        Consent::No
+    } else if text.trim_end().ends_with('?')
+        || others().any(|w| DEFERRING.contains(&w.as_str()))
+        || DEFERRING_PHRASES.iter().any(|p| holds(&words, p))
+    {
+        Consent::Unclear
+    } else {
+        Consent::Yes
+    }
+}
+
+/// [`said_by`] for the person asking for the plan `of` to be ended or
+/// removed ([`Said::Asking`]): each message read by [`asks_now`], and
+/// one naming another of the boss's plans refuses.
+pub fn asked_by(
+    messages: &[(DateTime<Utc>, String)],
+    quote: &str,
+    since: DateTime<Utc>,
+    of: EndingOf,
+) -> Result<DateTime<Utc>, NotSaid> {
+    found(
+        messages,
+        quote,
+        since,
+        Said::Asking,
+        &|text| match of.names_other(text) {
+            true => Consent::No,
+            false => asks_now(text),
+        },
+    )
+}
+
 /// Whether the person's message `text` holds `goal` in their own words:
 /// the goal they change it to, said by them.
 pub fn says_goal(text: &str, goal: &str) -> bool {
@@ -1097,6 +1352,260 @@ pub fn says_goal(text: &str, goal: &str) -> bool {
         && compared_words(text)
             .windows(words.len())
             .any(|w| w == words.as_slice())
+}
+
+/// Why the person's words don't settle what the boss proposed in its own
+/// last message to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotReplied {
+    /// The words aren't the whole of a reply typed by them since `since`,
+    /// their only one since the boss's message before it.
+    NoPlainReply,
+    /// Their reply says no, or isn't a clear yes ([`plainly`]).
+    Says(Consent),
+    /// No message of the boss's came before their reply.
+    NothingProposed,
+    /// The boss's message before their reply asks something besides what
+    /// it proposes, so a "yes" to it is unclear.
+    AsksMore,
+    /// The boss's message before their reply doesn't say the `n`th of
+    /// what it is said to propose.
+    NotProposed(usize),
+}
+
+/// What the person's words say to what was put to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consent {
+    Yes,
+    /// No, or yes to something else ("not yet", "yes but wait").
+    No,
+    /// Nothing that reads as a yes or a no ("hmm").
+    Unclear,
+}
+
+/// Words that say yes, alone or in a short reply.
+const AGREEING: &[&str] = &[
+    "yes",
+    "yep",
+    "yup",
+    "yeah",
+    "yea",
+    "ya",
+    "y",
+    "ok",
+    "okay",
+    "k",
+    "kk",
+    "sure",
+    "go",
+    "agreed",
+    "agree",
+    "lgtm",
+    "perfect",
+    "great",
+    "good",
+    "fine",
+    "alright",
+    "approved",
+    "approve",
+    "confirmed",
+    "confirm",
+    "ship",
+    "correct",
+    "absolutely",
+    "definitely",
+];
+/// Signs that say yes.
+const AGREEING_SIGNS: &[char] = &['\u{1F44D}', '\u{1F44C}', '\u{2705}'];
+/// Words that say yes together, none of them on its own.
+const AGREEING_PHRASES: &[&[&str]] = &[&["do", "it"]];
+/// Words that say no, or yes to something else, in a short reply.
+const REFUSING: &[&str] = &[
+    "no", "nope", "nah", "not", "don't", "dont", "but", "wait", "except", "change", "stop",
+    "later", "hold", "instead", "unless", "rather",
+];
+/// Words that ask for a change to what was proposed: a reply holding one
+/// is never read as a yes to it as it stands.
+const CHANGING: &[&str] = &[
+    "change", "drop", "remove", "keep", "stop", "hold", "wait", "later", "not", "don't", "dont",
+    "though", "although", "instead", "add", "also", "replace", "skip", "edit", "adjust", "tweak",
+    "move", "rename", "swap",
+];
+/// Of [`CHANGING`]'s words, those the person's own words agreeing work
+/// may hold ("Move it to devbox and start it now"): they say how the work
+/// they start runs, which the boss applies with it.
+const AGREEING_MAY_SAY: &[&str] = &["move"];
+/// Phrases with a yes word that say nothing to what was asked.
+const NOT_ANSWERS: &[&[&str]] = &[&["good", "question"], &["great", "question"]];
+/// Words that, anywhere in a longer reply, make it yes to something else.
+const QUALIFYING: &[&[&str]] = &[
+    &["but"],
+    &["except"],
+    &["instead"],
+    &["unless"],
+    &["rather"],
+    &["only", "if"],
+];
+/// Sayings with a refusing word that agree ("no rush"): read as nothing.
+const SAYINGS: &[&[&str]] = &[
+    &["no", "rush"],
+    &["no", "problem"],
+    &["no", "worries"],
+    &["no", "objection"],
+    &["not", "a", "problem"],
+    &["can't", "wait"],
+];
+/// Sayings with a changing word that say yes ("keep going"): read as yes.
+const AGREEING_SAYINGS: &[&[&str]] = &[&["keep", "going"], &["keep", "it", "up"], &["move", "on"]];
+
+/// Whether `words` open with `phrase`.
+fn opens(words: &[String], phrase: &[&str]) -> bool {
+    words.len() >= phrase.len() && words.iter().zip(phrase).all(|(a, b)| a == b)
+}
+
+/// Whether `words` hold `phrase` anywhere.
+fn holds(words: &[String], phrase: &[&str]) -> bool {
+    (0..words.len()).any(|i| opens(&words[i..], phrase))
+}
+
+/// `text`'s compared words with [`SAYINGS`] taken out.
+fn plain_words(text: &str) -> Vec<String> {
+    let words = compared_words(text);
+    let mut out = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        match SAYINGS
+            .iter()
+            .chain(AGREEING_SAYINGS)
+            .find(|s| opens(&words[i..], s))
+        {
+            Some(s) => i += s.len(),
+            None => {
+                out.push(words[i].clone());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn refusing(w: &str) -> bool {
+    REFUSING.contains(&w) || w.ends_with("n't")
+}
+
+/// Whether `words` (as [`plain_words`] leaves them) of `text` can't be
+/// read as a yes to what was proposed as it stands: they ask for a change
+/// ([`CHANGING`]), say nothing to it ([`NOT_ANSWERS`]), or ask back.
+fn unclear(text: &str, words: &[String], may_say: &[&str]) -> bool {
+    let changes = |w: &str| (CHANGING.contains(&w) && !may_say.contains(&w)) || w.ends_with("n't");
+    text.trim_end().ends_with('?')
+        || words.iter().any(|w| changes(w))
+        || NOT_ANSWERS.iter().any(|p| holds(words, p))
+}
+
+/// What a short reply says, or any typed as a plain yes to a proposal:
+/// no with a word of [`REFUSING`]'s; unclear when it asks for a change or
+/// asks back; yes with one of [`AGREEING`]'s (or its signs, or "do it");
+/// else unclear. Fillers ("please", "thanks") say nothing either way.
+pub fn plainly(text: &str) -> Consent {
+    let words = plain_words(text);
+    let agrees = words.iter().any(|w| AGREEING.contains(&w.as_str()))
+        || text.contains(AGREEING_SIGNS)
+        || AGREEING_PHRASES.iter().any(|p| holds(&words, p))
+        || AGREEING_SAYINGS
+            .iter()
+            .any(|p| holds(&compared_words(text), p));
+    if words.iter().any(|w| refusing(w)) {
+        Consent::No
+    } else if agrees && !unclear(text, &words, &[]) {
+        Consent::Yes
+    } else {
+        Consent::Unclear
+    }
+}
+
+/// What the person's message `text` says, answering what was put to them:
+/// a short one ([`stands_alone`] not) [`plainly`]; a longer one is read on
+/// its own words, no when it opens with a refusal ("No, keep it") or
+/// carries a qualifier that changes what is agreed ("Yes, but not the
+/// docs"), and unclear when it asks for any change or asks back ("Sure,
+/// drop the staging part"), so the person's change is never dropped by a
+/// yes.
+pub fn consent(text: &str) -> Consent {
+    read(text, false, &[])
+}
+
+/// What the person's message `text` says agreeing work `goal`: as
+/// [`consent`], but a longer one that says `goal` word for word ("Yes,
+/// keep the docs build green") is their own words for the work, so only a
+/// refusal or a qualifier says no; one that asks for a change to it
+/// otherwise ("Sure, drop the staging part") is unclear.
+pub fn agreement(text: &str, goal: &str) -> Consent {
+    read(text, says_goal(text, goal), AGREEING_MAY_SAY)
+}
+
+/// [`consent`]'s reading of `text`, its words asking for a change read as
+/// unclear unless they are `theirs`, the person's own words for the work,
+/// or words it `may_say`.
+fn read(text: &str, theirs: bool, may_say: &[&str]) -> Consent {
+    if !stands_alone(text) {
+        return plainly(text);
+    }
+    let words = plain_words(text);
+    let opens_no = words.first().is_some_and(|w| refusing(w));
+    if opens_no || QUALIFYING.iter().any(|q| holds(&words, q)) {
+        Consent::No
+    } else if !theirs && unclear(text, &words, may_say) {
+        Consent::Unclear
+    } else {
+        Consent::Yes
+    }
+}
+
+/// When the person's `quote` is their plain reply to what the boss
+/// proposed in its last message before it: the whole of the person's
+/// newest message in `theirs`, typed by them (not an answer on an item's
+/// buttons) since `since`, a yes [`plainly`], their only one since
+/// that message of the boss's in `boss`. That message asks nothing else and
+/// says each of `proposed` word for word.
+pub fn replied_to(
+    theirs: &[(DateTime<Utc>, String)],
+    boss: &[(DateTime<Utc>, String)],
+    quote: &str,
+    proposed: &[&str],
+    since: DateTime<Utc>,
+) -> Result<DateTime<Utc>, NotReplied> {
+    let quoted = compared_words(quote);
+    let (at, reply) = theirs
+        .iter()
+        .max_by_key(|(at, _)| *at)
+        .filter(|(at, text)| {
+            *at > since
+                && !text.trim_start().starts_with(ANSWER_LEAD)
+                && compared_words(text) == quoted
+        })
+        .map(|(at, text)| (*at, text))
+        .ok_or(NotReplied::NoPlainReply)?;
+    match plainly(reply) {
+        Consent::Yes => {}
+        says => return Err(NotReplied::Says(says)),
+    }
+    let (asked_at, asked) = boss
+        .iter()
+        .filter(|(when, _)| *when < at)
+        .max_by_key(|(when, _)| *when)
+        .ok_or(NotReplied::NothingProposed)?;
+    if theirs.iter().filter(|(when, _)| when > asked_at).count() > 1 {
+        return Err(NotReplied::NoPlainReply);
+    }
+    let questions = |text: &str| text.matches('?').count();
+    if questions(asked) > 1 + proposed.iter().map(|w| questions(w)).sum::<usize>() {
+        return Err(NotReplied::AsksMore);
+    }
+    match proposed.iter().position(|words| !says_goal(asked, words)) {
+        Some(n) => Err(NotReplied::NotProposed(n)),
+        None => Ok(at),
+    }
 }
 
 /// The prefix the person's answer on an item's buttons is posted with in

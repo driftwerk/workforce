@@ -287,12 +287,16 @@ impl Desk {
     /// [`grant::NOT_HELD`]: the start waits for it. Under `id`, the session
     /// id its plan gave it, a start sent again is the one already started
     /// in that grant, as it is now (the person may have it): never a second.
+    /// Its first prompt carries in `outside`, as the hub that handed it
+    /// judged it.
     pub async fn create_held(
         &self,
         new: crate::model::NewSession,
         boss: &str,
         id: Option<Uuid>,
         deps: bool,
+        free_resting: Option<Option<Uuid>>,
+        outside: Option<String>,
     ) -> Result<crate::model::SessionView, DeskError> {
         let Some(group) = new.group.clone().filter(|g| grant::plan_of(g).is_some()) else {
             return Err(DeskError::Invalid(
@@ -332,11 +336,31 @@ impl Desk {
                 ))),
             };
         }
-        let by = crate::crew::By::manager(
-            &party.id,
-            &party.name,
-            "The person approved its plan; Desk started its ticket for it.",
-        );
+        // Its plan starting it again in its worktree: its boss's own earlier
+        // session of it resting there gives way, as on the boss's own
+        // computer ([`Desk::free_resting`]).
+        let branch = new
+            .worktree
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| free_resting.is_some() && !b.is_empty() && !new.fresh_worktree);
+        if let (Some(branch), Some(assigned)) = (branch, free_resting) {
+            if let Ok((_, tree)) =
+                crate::worktree::located(std::path::Path::new(&new.cwd), branch).await
+            {
+                let assigned = assigned.map(|a| a.to_string());
+                self.free_resting(&tree, &new.name, assigned.as_deref(), &party)
+                    .await?;
+            }
+        }
+        let by = crate::crew::By {
+            outside,
+            ..crate::crew::By::manager(
+                &party.id,
+                &party.name,
+                "The person approved its plan; Desk started its ticket for it.",
+            )
+        };
         self.start_session(new, id, Some(&party), Some(by), true, deps)
             .await
     }
@@ -928,9 +952,20 @@ impl Desk {
             self.0.scopes.lock().granted = granted;
             return Ok(0);
         }
-        let one = self.0.layout_write.lock().await;
-        let before = self.layout();
-        let layout = grant::layout_of(next.values(), &before).checked_except(&Default::default())?;
+        // A grant taken away deletes its group, which ungroups its plans:
+        // no plan is written meanwhile (plans before the layout).
+        let mut plans = None;
+        let (one, before, layout) = loop {
+            let one = self.0.layout_write.lock().await;
+            let before = self.layout();
+            let layout =
+                grant::layout_of(next.values(), &before).checked_except(&Default::default())?;
+            if plans.is_some() || !super::groups::drops_groups(&before, &layout) {
+                break (one, before, layout);
+            }
+            drop(one);
+            plans = Some(self.0.plan_write.lock().await);
+        };
         let named: Vec<(Uuid, String)> = grant::membership(writes.iter()).into_iter().collect();
         let all: Vec<(Uuid, String)> = grant::membership(next.values()).into_iter().collect();
         let granted: Vec<String> = next.keys().filter(|g| *g != UNGROUPED).cloned().collect();
@@ -959,8 +994,8 @@ impl Desk {
         }
         self.0.state.lock().layout = layout.clone();
         self.scopes_follow(&layout);
-        self.boards_ungrouped(&written.ungrouped_boards).await;
-        drop(one);
+        self.orphans_heard(&written.orphaned).await;
+        drop((one, plans));
         self.announce(DeskEvent::Layout {
             layout: layout.clone(),
         });

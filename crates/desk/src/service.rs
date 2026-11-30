@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::adopt::{self, External, HubInternal};
@@ -62,6 +63,7 @@ mod breaker;
 mod charge;
 pub use charge::{ChargeView, DialogAnswerer};
 mod codex_terminals;
+mod codex_wait;
 mod copies;
 mod deps;
 mod devin_sessions;
@@ -77,6 +79,7 @@ mod handoff_tests;
 mod knows;
 mod knows_sync;
 pub use handoff::{HandedOff, HandoffPreview, Hop, LineageView};
+pub use knows::HAND_NEED;
 pub use knows_sync::Gather as KnowsGather;
 mod issues;
 mod lifecycle;
@@ -92,12 +95,14 @@ mod breaker_tests;
 #[cfg(test)]
 mod codex_asks_tests;
 #[cfg(test)]
+mod codex_real_tests;
+#[cfg(test)]
 mod codex_resume_tests;
 mod ledger;
 mod plans;
 pub use plans::{
-    Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView, StartRefused,
-    Started,
+    Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView, Regrouped,
+    StartRefused, Started,
 };
 #[cfg(test)]
 mod lifecycle_tests;
@@ -139,14 +144,16 @@ mod unread;
 mod urgent;
 #[cfg(test)]
 mod urgent_tests;
+mod worktree_hold;
 
 use transition::Transition;
 
 pub use grants::{GrantView, GrantWritten, GrantsView, Native, Paused};
-pub(crate) use groups::put_layout_in;
 pub use groups::{
     local_agent_item, session_item, Group, Import, Imported, Layout, Ungrouped, UNGROUPED,
+    UNGROUPED_NAME,
 };
+pub(crate) use groups::{put_layout_in, Orphaned};
 pub use sight::{
     ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript, TranscriptAsk,
 };
@@ -258,6 +265,12 @@ pub enum DeskError {
     /// answered as a 409 with its own `code`, so the start waits for it.
     #[error("{0}")]
     NotHeld(String),
+    /// A start's worktree is held by something else ([`worktree::Unmade::Taken`]),
+    /// or by the session (`holder`) still running in it: answered as a 409
+    /// with its own `code` and `holder`, so a plan pauses on it rather than
+    /// trying it again.
+    #[error("{why}")]
+    WorktreeTaken { why: String, holder: Option<Uuid> },
     /// A grant asked to last longer than this engine gives, `most` hours.
     /// Answered as a 400 with its own `code` and `mostHours`.
     #[error("{why}")]
@@ -331,6 +344,8 @@ pub(crate) struct Live {
     /// an MCP server's request), by its request's id: only the terminal
     /// answers it.
     codex_question: Option<(Value, PendingApproval)>,
+    /// What Codex waits on that Desk doesn't answer.
+    codex_wait: codex_wait::CodexWait,
     /// Its boss approved the plan it presents (that plan, in full, and
     /// when): that plan's permission check is allowed in the person's
     /// place, once, while they aren't in control. Gone when the person
@@ -665,6 +680,14 @@ impl Server {
     }
 }
 
+/// How long an adopted Codex session waits for Codex to say what its
+/// thread runs in before it is taken to run in what it should.
+const SETTLE_WITHIN: Duration = if cfg!(test) {
+    Duration::from_millis(1500)
+} else {
+    Duration::from_secs(30)
+};
+
 /// A Codex session's app-server and observer; dropping it stops the
 /// observer, and the app-server when it is the hub's own.
 struct CodexLink {
@@ -678,6 +701,28 @@ struct CodexLink {
     steers: mpsc::UnboundedSender<String>,
     /// The person's line messages (row and text) said into its running turn.
     line_steers: mpsc::UnboundedSender<(Uuid, String)>,
+    /// What Desk launched it in; none, the person's own.
+    permissions: Option<codex::Permissions>,
+    /// The mode it was launched in, from which `permissions` came.
+    mode: Option<crate::mode::Mode>,
+    /// How Desk knows `permissions` is what it runs in.
+    settled: Settled,
+    /// Whether its network is on, as Codex said it runs its thread.
+    network: Option<bool>,
+}
+
+/// How Desk knows what a Codex session runs in: one adopted from an
+/// earlier run of Desk runs in what Codex says its thread runs in
+/// ([`Desk::codex_runs`]), never started again before that is said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// Adopted, and Codex hasn't said yet.
+    Unsaid,
+    /// Codex said nothing in time: taken to be what it should run in, until
+    /// Codex first says.
+    Taken,
+    /// Desk asked for it, or Codex said it.
+    Said,
 }
 
 impl CodexLink {
@@ -1038,12 +1083,58 @@ const CODEX_START_WATCH: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 const CODEX_START_LOOK: Duration = Duration::from_millis(250);
+/// How often a Codex TUI that didn't come up in its watch is looked at.
+const CODEX_LATE_LOOK: Duration = Duration::from_secs(1);
+
+/// How a Codex session that never came up says so, before the end of its
+/// screen (at most [`NOT_UP_SHOWN`] characters of it).
+const NOT_UP: &str = "Codex didn't come up";
+const NOT_UP_SHOWN: usize = 300;
+
+/// What a Codex session's card says once Desk can no longer follow it.
+const LOST_SIGHT: &str = "Desk lost sight of this Codex session";
+
+/// Whether `f` is a Codex session's failure to come up.
+fn never_up(f: &crate::limit::TurnFailure) -> bool {
+    matches!(f, crate::limit::TurnFailure::Failed(why) if why.starts_with(NOT_UP))
+}
+
+/// Whether `f` is how a Codex session's run failed apart from its turns:
+/// it never came up, Desk lost sight of it, or it couldn't start again in
+/// its new permissions. Each is over once it runs again.
+fn codex_run_failure(f: &crate::limit::TurnFailure) -> bool {
+    never_up(f) || modes::unapplied(f) || lost_sight(f)
+}
+
+/// Whether a Codex session in `state` that is up is idle now: starting,
+/// or done for not having come up (`came_up`, that failure now behind it).
+fn is_up_now(state: SessionState, came_up: bool) -> bool {
+    state == SessionState::Starting || came_up && state == SessionState::Done
+}
+
+/// Whether `f` is Desk having lost sight of a Codex session.
+fn lost_sight(f: &crate::limit::TurnFailure) -> bool {
+    matches!(f, crate::limit::TurnFailure::Failed(why) if why == LOST_SIGHT)
+}
 
 /// How often, within a [`STOP_GRACE`], an ending process is looked for.
 const STOP_LOOKS: u32 = 10;
 
 /// Whether a Codex session's app-server took Desk's resume of its thread
 /// ([`codex::Follower::resuming`]), in time; why not, in words.
+/// Whether Codex's `refusal` to resume `r` is of a thread that never ran a
+/// turn: none Desk heard of, and no rollout of it, by Codex's word or as
+/// Desk knows its path.
+fn codex_unwritten(r: &SessionRecord, refusal: &str) -> bool {
+    r.engine == Engine::Codex
+        && r.last_prompt.is_none()
+        && r.last_reply.is_none()
+        && (refusal.contains(codex::NO_ROLLOUT)
+            || r.transcript
+                .as_deref()
+                .is_none_or(|t| !Path::new(t).is_file()))
+}
+
 async fn codex_primed(primed: oneshot::Receiver<Result<(), String>>) -> Result<(), String> {
     match tokio::time::timeout(PRIMED_WITHIN, primed).await {
         Ok(Ok(taken)) => taken,
@@ -1162,6 +1253,9 @@ struct Inner {
     palette_save: tokio::sync::Mutex<()>,
     store: Arc<DeskStore>,
     env: BTreeMap<String, String>,
+    /// Whether [`Self::env`] is the person's login shell's
+    /// ([`LOGIN_ENV_READ`]).
+    login_read: bool,
     /// The shell terminals run.
     shell: String,
     state: Mutex<State>,
@@ -1225,6 +1319,9 @@ struct Inner {
     rush: urgent::Rush,
     /// What answers sessions' MCP requests on their lines.
     line_mcp: std::sync::OnceLock<Arc<dyn line::SessionMcp>>,
+    /// What the boss's turn now calling Desk has read from outside, as its
+    /// hub says ([`Desk::read_outside_with`]).
+    read_outside: std::sync::OnceLock<crate::line::ReadOutside>,
     /// Where sessions' Linear and Jira calls go ([`crate::issues`]).
     issues: std::sync::OnceLock<Arc<dyn crate::issues::Issues>>,
     /// The crew whose overseer answers sessions on their lines.
@@ -1249,6 +1346,13 @@ struct Inner {
     /// Held from reading a plan to writing it back: a plan is written
     /// whole, so two changes at once would undo one another.
     plan_write: tokio::sync::Mutex<()>,
+    /// Held from finding no review open at a head to linking the one
+    /// started there, so one head has one open review.
+    review_starts: tokio::sync::Mutex<()>,
+    /// Whether GitHub requires a pull request to change a repository's
+    /// (`host/owner/name`) branch, and until when that is kept
+    /// ([`Self::requires_pull_requests`]).
+    protections: Mutex<HashMap<(String, String), (std::time::Instant, bool)>>,
     /// Held while the modes Desk keeps are read and written
     /// ([`crate::mode`]).
     modes_write: tokio::sync::Mutex<()>,
@@ -1494,13 +1598,20 @@ fn codex_question(
     q: claude::Question,
     asks: Option<Value>,
 ) {
-    // The generic wait its status said becomes this question.
-    let was = l
-        .pending
-        .clone()
-        .filter(|p| !p.answerable && l.codex_asks.is_empty());
+    // The generic wait its status said becomes this question; the same
+    // question asked again (sent again as Desk follows it again) stays it.
+    let again = l
+        .codex_question
+        .as_ref()
+        .filter(|(asked, _)| *asked == request)
+        .map(|(_, p)| p.clone());
+    let was = again.clone().or_else(|| {
+        l.pending
+            .clone()
+            .filter(|p| !p.answerable && l.codex_asks.is_empty())
+    });
     let pending = PendingApproval {
-        id: Uuid::new_v4(),
+        id: again.map_or_else(Uuid::new_v4, |p| p.id),
         since: was.as_ref().map_or_else(Utc::now, |p| p.since),
         tool: q.tool,
         detail: q.detail,
@@ -1652,20 +1763,22 @@ fn asking(p: &PendingApproval) -> String {
         "Plan" => "wants its plan approved".into(),
         "Bash" => format!("wants to run {}", crew::clip(&detail, 160)),
         "Edit" | "Write" | "MultiEdit" => format!("wants to edit {}", crew::clip(&detail, 160)),
-        _ if !p.answerable && p.detail == "Answer in the terminal" => {
-            "is waiting for an answer in its terminal".into()
-        }
+        _ if p.in_terminal() => "is waiting for an answer in its terminal".into(),
         _ => format!("wants to use {}", crew::clip(&p.tool, 160)),
     }
 }
 
+/// Set (to `1`) by Desk Helper in the environment Desk is given when that
+/// is the person's login shell's, as it read it: never passed on.
+pub const LOGIN_ENV_READ: &str = "DESK_LOGIN_ENV_READ";
+
 /// The environment sessions, terminals and the CLIs Desk runs start from:
 /// the hub's, without what a parent Claude Code left in it (`CLAUDE*`) and
-/// without the hub's own secrets.
+/// without the hub's own secrets, nor [`LOGIN_ENV_READ`].
 fn cli_env(base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = base
         .iter()
-        .filter(|(k, _)| !k.starts_with("CLAUDE") && !hub_secret(k))
+        .filter(|(k, _)| !k.starts_with("CLAUDE") && !hub_secret(k) && *k != LOGIN_ENV_READ)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     env.insert("TERM".into(), "xterm-256color".into());
@@ -1676,12 +1789,12 @@ fn cli_env(base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 /// The layout without sessions the registry no longer has (forgotten
 /// before the hub took them out of it, or by an older hub). A failure to
 /// save it is only logged: the next start tries again. With it, the boards
-/// it ungrouped (their group was gone).
+/// and plans it ungrouped (their group was gone).
 async fn prune_layout(
     store: &DeskStore,
     layout: Layout,
     records: &HashMap<Uuid, SessionRecord>,
-) -> (Layout, Vec<Uuid>) {
+) -> (Layout, Orphaned) {
     // A closed session is still the registry's: it keeps its group, which
     // what is harvested of it and its ledger rows are stamped with.
     let closed: HashSet<Uuid> = match store.every_session().await {
@@ -1691,21 +1804,21 @@ async fn prune_layout(
                 error = format!("{e:#}"),
                 "couldn't read the closed sessions; the sidebar's layout is left as it is"
             );
-            return (layout, vec![]);
+            return (layout, Orphaned::default());
         }
     };
     let pruned = layout.without_sessions(|id| !records.contains_key(&id) && !closed.contains(&id));
     if pruned == layout {
-        return (layout, vec![]);
+        return (layout, Orphaned::default());
     }
     match store.put_layout(&pruned).await {
-        Ok(ungrouped) => (pruned, ungrouped),
+        Ok(orphaned) => (pruned, orphaned),
         Err(e) => {
             tracing::warn!(
                 error = format!("{e:#}"),
                 "couldn't take forgotten sessions out of the sidebar's layout"
             );
-            (layout, vec![])
+            (layout, Orphaned::default())
         }
     }
 }
@@ -1934,7 +2047,7 @@ impl Desk {
             }
             records.insert(r.id, r);
         }
-        let (layout, ungrouped_boards) = prune_layout(&store, layout, &records).await;
+        let (layout, orphaned) = prune_layout(&store, layout, &records).await;
         // Taken up before anything the sessions do is seen, so what they do
         // next carries on the turns they were in.
         let (turns, open_waits) = match floor.turns.as_deref() {
@@ -1974,6 +2087,7 @@ impl Desk {
         let hook_base = format!("http://127.0.0.1:{hook_port}");
         let (persist, persist_rx) = mpsc::unbounded_channel();
         let env = cli_env(&opts.env);
+        let login_read = opts.env.get(LOGIN_ENV_READ).is_some_and(|v| v == "1");
         let (ledger, ledger_jobs) =
             ledger::LedgerRun::new(floor.pricer.clone(), floor.redactor.clone());
         let desk = Self(Arc::new(Inner {
@@ -1983,6 +2097,7 @@ impl Desk {
             palette_save: Default::default(),
             shell: terminals::login_shell(&env, terminals::account_shell, |p| p.is_file()),
             env,
+            login_read,
             opts,
             store: Arc::clone(&store),
             state: Mutex::new(State {
@@ -2045,6 +2160,7 @@ impl Desk {
             line_pump: tokio::sync::Mutex::new(()),
             rush: Default::default(),
             line_mcp: std::sync::OnceLock::new(),
+            read_outside: std::sync::OnceLock::new(),
             issues: std::sync::OnceLock::new(),
             line_crew: Mutex::new(None),
             boss_bounds: Mutex::new(None),
@@ -2055,6 +2171,8 @@ impl Desk {
             group_counts: std::sync::atomic::AtomicUsize::new(0),
             boss_plans: Mutex::default(),
             plan_write: tokio::sync::Mutex::new(()),
+            review_starts: tokio::sync::Mutex::new(()),
+            protections: Mutex::default(),
             modes_write: tokio::sync::Mutex::new(()),
             modes_restoring: tokio::sync::Mutex::new(()),
             modes_dirty: std::sync::atomic::AtomicBool::new(false),
@@ -2083,7 +2201,7 @@ impl Desk {
         desk.charge_load().await;
         tokio::spawn(desk.clone().charge_loop());
         desk.plans_load().await;
-        desk.boards_ungrouped(&ungrouped_boards).await;
+        desk.orphans_heard(&orphaned).await;
         tokio::spawn(desk.clone().watch_background());
         desk.line_load().await;
         tokio::spawn(desk.clone().line_loop());
@@ -2142,7 +2260,7 @@ impl Desk {
                 })
                 .map(|s| s.id)
                 .collect::<Vec<_>>();
-            desk.restore(&ids, None).await;
+            desk.restore_at_launch(&ids).await;
         }
         *desk.0.restoring_since.lock() = None;
         tokio::spawn({
@@ -2376,9 +2494,16 @@ impl Desk {
                     let socket = server.meta["socket"].as_str().map(PathBuf::from);
                     let (server_pty, _) = holder.adopt(&server, history, None);
                     let server = Server::Held(Arc::new(server_pty));
+                    let mode = self.kept_mode(id).await;
+                    let permissions = self.codex_permissions(id, mode, record.approve_for_me);
                     socket.map(|socket| {
                         let follower = self.codex_follower(record.cli_session_id.clone());
-                        self.observe_codex(id, server, socket, follower.at_once())
+                        let mut link =
+                            self.observe_codex(id, server, socket, follower.at_once(), permissions);
+                        link.mode = mode;
+                        link.settled = Settled::Unsaid;
+                        self.settle_unsaid(id);
+                        link
                     })
                 }
                 other => {
@@ -2439,6 +2564,7 @@ impl Desk {
                     held: None,
                     open_question: None,
                     codex_question: None,
+                    codex_wait: Default::default(),
                     plan_approved: None,
                     flights: HashMap::new(),
                     behind: Vec::new(),
@@ -2533,9 +2659,15 @@ impl Desk {
         view.reading = live.is_some_and(|l| l.reading.is_some());
         view.prompts = live.map_or(0, |l| l.prompts);
         view.failure = state.turn_failures.get(&r.id).cloned();
+        view.failed = view
+            .failure
+            .as_ref()
+            .filter(|_| r.state != SessionState::Closed && !state.verdict_pending.contains(&r.id))
+            .map(crate::limit::TurnFailure::said);
         view.exited = state.exited.get(&r.id).cloned();
         view.deps = state.deps.get(&r.id).map(|k| k.deps.clone());
         view.mode = live.and(state.modes_started.get(&r.id).copied());
+        view.network = live.and_then(|l| l._codex.as_ref()).and_then(|c| c.network);
         view.waits_on_you = Self::waits_on_you(state, &view);
         view.boss_has = Self::boss_has(state, &view);
         view.waits = Self::waits_in(state, r.id);
@@ -3696,7 +3828,22 @@ impl Desk {
         new: NewSession,
         deps: bool,
     ) -> Result<SessionView, DeskError> {
-        self.start_session(new, None, None, Some(By::you()), true, deps)
+        self.create_chosen_carrying(new, deps, None).await
+    }
+
+    /// [`Self::create_chosen`], its first prompt carrying in `outside`: a
+    /// plan's start another computer handed as the person's.
+    pub async fn create_chosen_carrying(
+        &self,
+        new: NewSession,
+        deps: bool,
+        outside: Option<String>,
+    ) -> Result<SessionView, DeskError> {
+        let by = By {
+            outside,
+            ..By::you()
+        };
+        self.start_session(new, None, None, Some(by), true, deps)
             .await
     }
 
@@ -3799,6 +3946,19 @@ impl Desk {
             ));
         }
         check_env(&new.env)?;
+        let reviewing = match (&new.review_of, boss) {
+            (Some(r), Some(b)) => {
+                r.check().map_err(DeskError::Invalid)?;
+                let held = self.0.review_starts.lock().await;
+                self.no_review_open_at(&b.id, r).await?;
+                Some(held)
+            }
+            (Some(r), None) => {
+                r.check().map_err(DeskError::Invalid)?;
+                None
+            }
+            (None, _) => None,
+        };
         let view = new
             .view
             .or_else(|| engine::views(new.engine).first().copied())
@@ -3854,25 +4014,49 @@ impl Desk {
         if !cwd.is_dir() {
             return Err(DeskError::Invalid(format!("{} is not a folder", new.cwd)));
         }
-        let (cwd, branch) = match new
-            .worktree
-            .as_deref()
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-        {
-            Some(base) if new.fresh_worktree => {
+        // A review reads its head in a worktree of its own, named for it
+        // whatever else was said.
+        let mut made = None;
+        let (cwd, branch) = match (
+            new.worktree
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty()),
+            &new.review_of,
+        ) {
+            (_, Some(r)) => {
+                let (path, fresh) = worktree::detached(
+                    &cwd,
+                    &crate::plan::review_worktree(&r.pr, &r.head_sha),
+                    &r.head_sha,
+                    &format!("refs/pull/{}/head", r.pr.number),
+                )
+                .await
+                .map_err(|e| DeskError::Invalid(e.to_string()))?;
+                made = fresh.then(|| path.clone());
+                (path, None)
+            }
+            (Some(base), None) if new.fresh_worktree => {
                 let (path, branch) = worktree::create_fresh(&cwd, base)
                     .await
                     .map_err(|e| DeskError::Invalid(e.to_string()))?;
                 (path, Some(branch))
             }
-            Some(branch) => (
-                worktree::create(&cwd, branch)
-                    .await
-                    .map_err(|e| DeskError::Invalid(e.to_string()))?,
+            (Some(branch), None) => (
+                worktree::create(&cwd, branch).await.map_err(|e| match e {
+                    worktree::Unmade::Taken(why) => DeskError::WorktreeTaken { why, holder: None },
+                    worktree::Unmade::Failed(e) => DeskError::Invalid(e.to_string()),
+                })?,
                 Some(branch.to_string()),
             ),
-            None => (cwd, None),
+            (None, _) => (cwd, None),
+        };
+        // A review reads a worktree beside the session that works in it.
+        let held =
+            worktree_hold::held_folder(&cwd, branch.is_some()).filter(|_| new.review_of.is_none());
+        let hold = match held {
+            Some(folder) => Some(self.worktree_hold(folder).await),
+            None => None,
         };
         let ready = match deps {
             true => {
@@ -3886,6 +4070,16 @@ impl Desk {
                 Some(format!("{p}\n\n{}", crate::deps::Deps::begun(f).brief()))
             }
             (p, _) => p,
+        };
+        let prompt = match &new.review_of {
+            Some(r) => {
+                let verdict = crate::plan::review_instruction(&r.head_sha);
+                Some(match prompt {
+                    Some(p) => format!("{p}\n\n{verdict}"),
+                    None => verdict,
+                })
+            }
+            None => prompt,
         };
         let now = Utc::now();
         let caps = engine::caps(new.engine, view);
@@ -3924,6 +4118,9 @@ impl Desk {
         };
         let placing = {
             let mut st = self.0.state.lock();
+            if let Some(e) = hold.as_ref().and_then(|h| h.refuses(&st, id)) {
+                return Err(e);
+            }
             st.records.insert(id, record.clone());
             boss.map(|boss| self.reserve_charge(&mut st, id, boss, group.as_deref()))
         };
@@ -3937,11 +4134,43 @@ impl Desk {
         if placed.is_ok() && named {
             placed = self.0.store.put(&record).await.map_err(DeskError::Internal);
         }
+        // Linked before it runs, to the boss that started it: a review it
+        // can't be found by is never recorded.
+        if let (Ok(()), Some(r), Some(b)) = (&placed, &new.review_of, boss) {
+            placed = self
+                .0
+                .store
+                .pr_review_link(id, &b.id, r)
+                .await
+                .map_err(DeskError::Internal);
+        }
+        drop(reviewing);
+        // What its first prompt carries in from outside, as the agents Desk
+        // shares its work with are told it.
+        if let (Ok(()), Some(_)) = (&placed, &prompt) {
+            let outside = by.as_ref().and_then(|by| self.carried_by(by));
+            placed = self
+                .0
+                .store
+                .put_session_start(id, outside.as_deref())
+                .await
+                .map_err(DeskError::Internal);
+        }
         let launched = match placed {
             Ok(()) => self.launch(&record, false, prompt.as_deref()).await,
             Err(e) => Err(e),
         };
         if let Err(e) = launched {
+            if let Some(r) = &new.review_of {
+                if let Err(e) = self.0.store.pr_review_unlink(id).await {
+                    tracing::warn!(session = %id, error = %e, "a review that didn't start stays linked");
+                }
+                if let Some(path) = &made {
+                    if let Err(e) = worktree::remove(path, &r.head_sha).await {
+                        tracing::warn!(session = %id, error = %e, "the worktree of a review that didn't start stays");
+                    }
+                }
+            }
             self.0.state.lock().records.remove(&id);
             self.start_unplaced(id, group.is_some(), boss.is_some())
                 .await;
@@ -3962,6 +4191,35 @@ impl Desk {
             self.started_note(&view, boss).await;
         }
         Ok(view)
+    }
+
+    /// Refuses a second review of `r`'s pull request at its head while a
+    /// review session `boss` started there is still open.
+    async fn no_review_open_at(
+        &self,
+        boss: &str,
+        r: &crate::plan::ReviewOf,
+    ) -> Result<(), DeskError> {
+        let started = self
+            .0
+            .store
+            .pr_reviews_at(boss, &r.pr, &r.head_sha)
+            .await
+            .map_err(DeskError::Internal)?;
+        match started.into_iter().find_map(|s| {
+            self.view(s)
+                .ok()
+                .filter(|v| v.state != SessionState::Closed)
+        }) {
+            Some(v) => Err(DeskError::Conflict(format!(
+                "{} reviews {}/{}#{} at that head already: nudge it, or record its verdict",
+                v.label(),
+                r.pr.owner,
+                r.pr.repo,
+                r.pr.number
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Puts `id`, about to run, in `group` and in `boss`'s charge.
@@ -4137,6 +4395,19 @@ impl Desk {
         prompt: Option<String>,
         by: Option<By>,
     ) -> Result<SessionView, DeskError> {
+        self.resume_as(id, prompt, by, false).await
+    }
+
+    /// [`Self::resume`]; `restoring` only for Desk's restore at its launch
+    /// ([`Self::restore_at_launch`]), which brings back what ran together
+    /// in a worktree before. Every other resume is checked against its hold.
+    async fn resume_as(
+        &self,
+        id: Uuid,
+        prompt: Option<String>,
+        by: Option<By>,
+        restoring: bool,
+    ) -> Result<SessionView, DeskError> {
         // A session Desk's breaker holds goes on only by the person: anyone
         // else's resume, or a prompt with it, is refused. A restore at start
         // (no one, no prompt) starts no turn, and the hold stays.
@@ -4147,16 +4418,19 @@ impl Desk {
             self.breaker_refuses_prompt(id, by.as_ref())?;
         }
         let carrier = by.clone();
-        self.resume_checked(id, prompt, by, carrier.as_ref()).await
+        self.resume_checked(id, prompt, by, carrier.as_ref(), restoring)
+            .await
     }
 
-    /// [`Self::resume`], the breaker already asked.
+    /// [`Self::resume`], the breaker already asked; `restoring` when it is
+    /// Desk's restore, which brings back what ran together before.
     async fn resume_checked(
         &self,
         id: Uuid,
         prompt: Option<String>,
         by: Option<By>,
         carrier: Option<&By>,
+        restoring: bool,
     ) -> Result<SessionView, DeskError> {
         // A Devin session's run before ends whole first ([`Self::on_exit`]),
         // and it is read after: what that end said is never saved over.
@@ -4213,6 +4487,15 @@ impl Desk {
             }
             self.end_held(id).await?;
         }
+        // Desk's own restore brings back what ran together before; any
+        // other resume (anyone's, a restart, a start again) is checked.
+        let held = (!restoring)
+            .then(|| worktree_hold::held_folder(Path::new(&r.cwd), r.branch.is_some()))
+            .flatten();
+        let hold = match held {
+            Some(folder) => Some(self.worktree_hold(folder).await),
+            None => None,
+        };
         let _starting = Starting::of(self, id)?;
         // Devin's conversation, as Devin still lists it in its folder; a new
         // one, the person told why, when it doesn't.
@@ -4242,6 +4525,9 @@ impl Desk {
         }
         {
             let mut st = self.0.state.lock();
+            if let Some(e) = hold.as_ref().and_then(|h| h.refuses(&st, id)) {
+                return Err(e);
+            }
             if by.is_some() {
                 st.acted.insert(id);
             }
@@ -4308,7 +4594,29 @@ impl Desk {
             (Some(n), None) => Some(n.clone()),
             (None, p) => p.clone(),
         };
-        let launched = self.launch(&r, afresh.is_none(), told.as_deref()).await;
+        let mut launched = self.launch(&r, afresh.is_none(), told.as_deref()).await;
+        // A Codex thread that never ran a turn has no rollout, and Codex
+        // won't resume it: nothing of it is lost, so it starts afresh, in
+        // what it runs in now. One that ran a turn keeps Codex's refusal.
+        let unwritten =
+            matches!(&launched, Err(DeskError::Conflict(why)) if codex_unwritten(&r, why));
+        let afresh = match afresh {
+            None if unwritten => {
+                tracing::info!(target: crate::STARTS, session = %id, "a Codex thread with no turn has no rollout: started afresh");
+                self.change(id, |r, _| {
+                    r.cli_session_id = None;
+                    r.transcript = None;
+                });
+                let r = SessionRecord {
+                    cli_session_id: None,
+                    transcript: None,
+                    ..r.clone()
+                };
+                launched = self.launch(&r, false, told.as_deref()).await;
+                Some("Started it afresh: its conversation had no turn to go on from.".to_string())
+            }
+            afresh => afresh,
+        };
         self.0.state.lock().modes_carried.remove(&id);
         {
             let mut st = self.0.state.lock();
@@ -4471,7 +4779,7 @@ impl Desk {
         }
         self.0.state.lock().acted.insert(id);
         let view = self
-            .resume_checked(id, prompt.clone(), None, Some(&by))
+            .resume_checked(id, prompt.clone(), None, Some(&by), false)
             .await?;
         let text = match &prompt {
             Some(p) => format!(
@@ -4489,9 +4797,19 @@ impl Desk {
     /// Resumes each id, returning those that came back; failures are logged
     /// and leave the session on offer.
     pub async fn restore(&self, ids: &[Uuid], by: Option<By>) -> Vec<SessionView> {
+        self.restore_as(ids, by, false).await
+    }
+
+    /// [`Self::restore`] at Desk's launch: what ran together in a worktree
+    /// before comes back together.
+    pub(crate) async fn restore_at_launch(&self, ids: &[Uuid]) -> Vec<SessionView> {
+        self.restore_as(ids, None, true).await
+    }
+
+    async fn restore_as(&self, ids: &[Uuid], by: Option<By>, restoring: bool) -> Vec<SessionView> {
         let mut back = Vec::new();
         for &id in ids {
-            match self.resume(id, None, by.clone()).await {
+            match self.resume_as(id, None, by.clone(), restoring).await {
                 Ok(v) => back.push(v),
                 Err(e) => tracing::warn!(%id, error = %e, "desk session could not be restored"),
             }
@@ -4874,15 +5192,9 @@ impl Desk {
                 .position(|a| a.pending.id == approval)
                 .ok_or_else(|| DeskError::Conflict(ALREADY_ANSWERED.into()))?;
             if decision == Decision::Terminal {
-                // Its terminal asks it too: Desk just stops offering it.
-                let asked = live.codex_asks.remove(at);
-                if live.pending.as_ref().is_some_and(|p| p.id == approval) {
-                    live.pending = Some(PendingApproval {
-                        answerable: false,
-                        ..asked.pending
-                    });
-                }
-                return self.view_after(seen, id);
+                return Err(DeskError::Invalid(
+                    "Desk answers this one: allow or deny it here, or in its terminal".into(),
+                ));
             }
             let asked = &live.codex_asks[at];
             // A boss allows only what Desk saw whole: a request whose
@@ -5038,8 +5350,41 @@ impl Desk {
     /// person at the keyboard would (bracketed paste, so newlines stay in
     /// the prompt).
     pub fn prompt(&self, id: Uuid, text: &str, by: Option<By>) -> Result<SessionView, DeskError> {
+        self.prompt_typed(id, text, text, by)
+    }
+
+    /// [`Self::prompt`] for a boss or an agent: its words go in under a
+    /// marker, kept with what its turn had read, so the agents Desk shares
+    /// the session's work with are told they are its, never the person's,
+    /// and what they carried in.
+    pub async fn prompt_for(&self, id: Uuid, text: &str, by: By) -> Result<SessionView, DeskError> {
+        self.mode_lets_anyone(id, Some(&by))?;
+        let mark = Uuid::new_v4();
+        self.0
+            .store
+            .put_typed_prompt(
+                mark,
+                id,
+                &by.party,
+                self.carried_by(&by).as_deref(),
+                crew::now(),
+            )
+            .await
+            .map_err(DeskError::Internal)?;
+        let typed = format!("{} {text}", crate::line::marker(mark));
+        self.prompt_typed(id, &typed, text, Some(by))
+    }
+
+    /// Types `typed` into `id` for `by`, noted as asking `text`.
+    fn prompt_typed(
+        &self,
+        id: Uuid,
+        typed: &str,
+        text: &str,
+        by: Option<By>,
+    ) -> Result<SessionView, DeskError> {
         self.mode_lets_anyone(id, by.as_ref())?;
-        let view = self.type_prompt(id, text, by.as_ref())?;
+        let view = self.type_prompt(id, typed, by.as_ref())?;
         if let Some(by) = by {
             self.note(by.event(
                 Kind::Nudged,
@@ -5911,8 +6256,9 @@ impl Desk {
                     url: &line,
                     token: &token,
                 };
+                let shimmed = self.gh_shimmed(r.id, &token);
                 let server = self
-                    .start_app_server(r.id, &socket, line)
+                    .start_app_server(r.id, &socket, line, &shimmed)
                     .await
                     .inspect_err(|e| tracing::warn!(session = %r.id, error = %e, "a Codex session's app-server didn't start"))?;
                 let thread = r.cli_session_id.as_deref().filter(|_| resume);
@@ -5923,7 +6269,8 @@ impl Desk {
                 // default.
                 let reset = (start_in == modes::StartIn::Reset && thread.is_some())
                     .then_some(crate::mode::Mode::Default);
-                let permissions = codex::Permissions::of(mode.or(reset), r.approve_for_me);
+                let mode = mode.or(reset);
+                let permissions = self.codex_permissions(r.id, mode, r.approve_for_me);
                 let follower = self.codex_follower(thread.map(str::to_string));
                 let (follower, primed) = match thread {
                     Some(thread) => {
@@ -5933,11 +6280,20 @@ impl Desk {
                     }
                     None => (follower, None),
                 };
-                let link = self.observe_codex(r.id, server, socket.clone(), follower);
+                let mut link =
+                    self.observe_codex(r.id, server, socket.clone(), follower, permissions);
+                link.mode = mode;
+                // Started in what it now runs in, and followed afresh: how
+                // its last run failed apart from its turns is over.
+                self.codex_failure_over(r.id, codex_run_failure);
                 if let Some(primed) = primed {
                     if let Err(why) = codex_primed(primed).await {
                         link.stop();
                         let said = format!("Codex didn't resume its conversation: {why}");
+                        // Started afresh instead: no end of it to tell.
+                        if codex_unwritten(r, &why) {
+                            return Err(DeskError::Conflict(said));
+                        }
                         self.exited_now(
                             r.id,
                             Exited {
@@ -6111,6 +6467,7 @@ impl Desk {
                 held: None,
                 open_question: None,
                 codex_question: None,
+                codex_wait: Default::default(),
                 plan_approved: None,
                 flights: HashMap::new(),
                 behind: Vec::new(),
@@ -6231,49 +6588,146 @@ impl Desk {
     /// is then said as it started, with what it printed. A TUI that `joins`
     /// a thread Desk's resume loaded says nothing to Desk as it does (CLI
     /// 0.166): its session is up once it is on its screen (the alternate
-    /// one, which it leaves to refuse), not once it is ready for input. One still starting at the watch's end is said, with
-    /// what its terminal shows.
+    /// one, which it leaves to refuse), not once it is ready for input. One
+    /// still starting at the watch's end is said, with what its terminal
+    /// shows, as its failure ([`NOT_UP`]); one that joins is looked at on
+    /// while it runs, and is up once it takes its screen after all.
     /// It holds Desk weakly, so Desk ends (and its sessions with it) as it
     /// would without it.
     async fn watch_codex_start(desk: Weak<Inner>, id: Uuid, tui: Weak<Pty>, joins: bool) {
         let until = tokio::time::Instant::now() + CODEX_START_WATCH;
         let mut watch = codex::StartWatch::default();
         let mut on_screen = false;
-        while tokio::time::Instant::now() < until {
-            tokio::time::sleep(CODEX_START_LOOK).await;
+        // Said not to have come up, it is looked at on, less often, until
+        // it takes its screen.
+        let mut late = false;
+        loop {
+            tokio::time::sleep(if late {
+                CODEX_LATE_LOOK
+            } else {
+                CODEX_START_LOOK
+            })
+            .await;
             let Some(pty) = tui.upgrade() else { return };
             let shown = pty
                 .primary_text()
                 .map(|t| crate::pty::shown_end(&t, EXITED_LINES));
             if joins && !on_screen && shown.is_none() {
                 on_screen = true;
-                tracing::info!(target: crate::STARTS, %id, "a resumed Codex session's TUI is on its screen, not refusing: it's up");
+                tracing::info!(target: crate::STARTS, %id, late, "a resumed Codex session's TUI is on its screen, not refusing: it's up");
                 let Some(desk) = desk.upgrade().map(Desk) else {
                     return;
                 };
-                desk.change(id, |r, _| {
-                    if r.state == SessionState::Starting {
-                        r.state = SessionState::Idle;
-                    }
-                });
+                desk.codex_up(id);
             }
             if let Some(why) = watch.look(shown.as_deref()) {
                 tracing::warn!(%id, why, "codex said why it didn't start and stayed up: ending it");
                 pty.kill();
                 return;
             }
+            if late || tokio::time::Instant::now() < until {
+                if late && on_screen {
+                    return;
+                }
+                continue;
+            }
+            let Some(desk) = desk.upgrade().map(Desk) else {
+                return;
+            };
+            if desk
+                .record(id)
+                .is_ok_and(|r| r.state == SessionState::Starting)
+            {
+                let shown =
+                    crate::pty::shown_end(&crate::pty::plain_text(pty.text().as_bytes()), 4);
+                tracing::warn!(%id, secs = CODEX_START_WATCH.as_secs(), shown = %shown, "a Codex session is still starting");
+                desk.codex_not_up(id, &shown);
+                late = joins && !on_screen;
+            }
+            if !late {
+                return;
+            }
         }
-        let Some(pty) = tui.upgrade() else { return };
-        let Some(desk) = desk.upgrade().map(Desk) else {
-            return;
+    }
+
+    /// `id`'s Codex is up: idle, and done no longer for not having come up.
+    fn codex_up(&self, id: Uuid) {
+        let came_up = self.codex_failure_over(id, never_up);
+        self.change(id, |r, _| {
+            if is_up_now(r.state, came_up) {
+                r.state = SessionState::Idle;
+            }
+        });
+    }
+
+    /// Says `id`'s Codex didn't come up, as its screen ends (`shown`,
+    /// redacted, and left out without a redactor): its failure, and in
+    /// Activity. It is no longer starting: done, its slot free, until it
+    /// comes up after all.
+    fn codex_not_up(&self, id: Uuid, shown: &str) {
+        let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = self
+            .0
+            .ledger
+            .redactor
+            .as_deref()
+            .map(|r| r.stored(&words).text.into_owned())
+            .unwrap_or_default();
+        let why = match words.as_str() {
+            "" => NOT_UP.to_string(),
+            words => format!("{NOT_UP}: {}", crew::clip(words, NOT_UP_SHOWN)),
         };
-        if desk
-            .record(id)
-            .is_ok_and(|r| r.state == SessionState::Starting)
-        {
-            let shown = crate::pty::shown_end(&pty.text(), 4);
-            tracing::warn!(%id, secs = CODEX_START_WATCH.as_secs(), shown = %shown, "a Codex session is still starting");
+        self.codex_failed(id, why);
+        self.change(id, |r, _| {
+            if r.state == SessionState::Starting {
+                r.state = SessionState::Done;
+            }
+        });
+    }
+
+    /// Desk couldn't follow `id`'s Codex again once it lost its app-server's
+    /// connection: said as its failure, what it asked can't be answered
+    /// from Desk, and its turn, which Desk can no longer see the end of, is
+    /// taken as over. Followed again, Codex says again what is so.
+    fn codex_lost(&self, id: Uuid) {
+        self.codex_failed(id, LOST_SIGHT.into());
+        self.codex_asks_unanswerable(id);
+        self.change(id, |r, _| {
+            if matches!(r.state, SessionState::Working | SessionState::Blocked) {
+                r.state = SessionState::Done;
+            }
+        });
+    }
+
+    /// `id`'s Codex run failed apart from its turns (`why`): its failure,
+    /// said in Activity.
+    fn codex_failed(&self, id: Uuid, why: String) {
+        tracing::warn!(%id, why, "a Codex session failed");
+        self.change_unseen(id, |st| {
+            st.turn_failures
+                .insert(id, crate::limit::TurnFailure::Failed(why.clone()));
+        });
+        if let Ok(view) = self.view(id) {
+            let me = Party::session(&view);
+            self.note(Event::new(Kind::Failed, me.clone(), Some(me), why));
         }
+    }
+
+    /// Forgets how `id`'s last turn or run failed, where `over` says that is
+    /// behind it: whether it did.
+    fn codex_failure_over(
+        &self,
+        id: Uuid,
+        over: impl Fn(&crate::limit::TurnFailure) -> bool,
+    ) -> bool {
+        let mut forgot = false;
+        self.change_unseen(id, |st| {
+            forgot = st.turn_failures.get(&id).is_some_and(over);
+            if forgot {
+                st.turn_failures.remove(&id);
+            }
+        });
+        forgot
     }
 
     /// `engine`'s version as last read, as a session records it.
@@ -6289,15 +6743,17 @@ impl Desk {
         id: Uuid,
         socket: &Path,
         line: codex::LineMcp<'_>,
+        env: &BTreeMap<String, String>,
     ) -> Result<Server, DeskError> {
         let program = self.program_of(Engine::Codex)?;
+        let shell = self.command_shell(id);
         let Some(holder) = self.holder().await else {
             let server =
-                AppServer::start(program, socket.to_path_buf(), &self.0.env, Some(line)).await?;
+                AppServer::start(program, socket.to_path_buf(), env, Some(line), shell).await?;
             return Ok(Server::Local(server));
         };
         codex::prepare_socket(socket).await?;
-        let spec = codex::app_server(program, socket, &self.0.env, Some(line));
+        let spec = codex::app_server(program, socket, env, Some(line), shell);
         let meta = serde_json::json!({
             "kind": "codex-app-server",
             "session": id,
@@ -6310,6 +6766,173 @@ impl Desk {
             return Err(e.into());
         }
         Ok(Server::Held(pty))
+    }
+
+    /// What shell a Codex session `id`'s app-server runs its commands in: a
+    /// plain one while a boss that decides its requests has it as it starts
+    /// (a plan's or the crew's start), so no profile puts another `gh`
+    /// ahead of Desk's ([`codex::CommandShell::Plain`]); else the person's
+    /// login shell, as their own sessions keep it. One a boss takes on once
+    /// it runs keeps its shell until it starts again: until then a merge it
+    /// runs past Desk's `gh` is the boss's model's to refuse, and GitHub's
+    /// protection of the branch. Only where Desk Helper says Desk's
+    /// environment is the login shell's ([`LOGIN_ENV_READ`]): elsewhere (a
+    /// hub run by hand, an older Desk Helper, a login shell it couldn't
+    /// read) the login shell stays, as without it a command might not find
+    /// the person's tools.
+    fn command_shell(&self, id: Uuid) -> codex::CommandShell {
+        let charged = self
+            .charge_of(id)
+            .is_some_and(|c| c.live() && self.boss_decides_requests(&c.boss));
+        match (charged, self.0.login_read) {
+            (true, true) => codex::CommandShell::Plain,
+            (true, false) => {
+                tracing::warn!(session = %id, "a Codex session a boss runs keeps the login shell: Desk Helper didn't say Desk's environment is the person's login one, so without it its commands might not find their tools, and a gh their profile puts first runs merges without Desk's check");
+                codex::CommandShell::Login
+            }
+            (false, _) => codex::CommandShell::Login,
+        }
+    }
+
+    /// What a Codex session `id`'s app-server runs its commands with:
+    /// Desk's own environment, its `gh` asking Desk before a merge
+    /// ([`crate::gh_shim`]), `token` its credential. Without the shim, as
+    /// it is, and said.
+    fn gh_shimmed(&self, id: Uuid, token: &str) -> BTreeMap<String, String> {
+        let mut env = self.0.env.clone();
+        let url = format!("{}/gh/{id}/{token}", self.0.hook_base);
+        let dir = self.0.opts.run_dir.join(format!("{}-bin", id.simple()));
+        let path = env.get("PATH").cloned().unwrap_or_default();
+        match crate::gh_shim::install(&dir, &url, &path) {
+            Ok(Some(path)) => {
+                env.insert("PATH".into(), path);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "a Codex session's gh runs without Desk's check of its merges")
+            }
+        }
+        env
+    }
+
+    /// What a Codex session `id` runs in where Desk sets it
+    /// ([`codex::Permissions::of`]): charged while a boss that decides its
+    /// requests (at Act or Act fully) runs it, or while Desk can't yet read
+    /// which sessions bosses run. A boss that only suggests leaves them to
+    /// the person, as an uncharged session's are.
+    pub(crate) fn codex_permissions(
+        &self,
+        id: Uuid,
+        mode: Option<crate::mode::Mode>,
+        approve_for_me: bool,
+    ) -> Option<codex::Permissions> {
+        let charged = !self.charges_loaded()
+            || self
+                .charge_of(id)
+                .is_some_and(|c| c.live() && self.boss_decides_requests(&c.boss));
+        codex::Permissions::of(mode, approve_for_me, charged)
+    }
+
+    /// What Codex says `id`'s thread runs in: kept, and said in Activity
+    /// when it isn't what Desk asked for. One adopted from an earlier run
+    /// of Desk is taken to run in whichever of its permissions, charged or
+    /// not, Codex says, else in the person's own; it is started again only
+    /// when that isn't what it should run in now.
+    fn codex_runs(&self, id: Uuid, runs: &codex::Runs) {
+        let asked = {
+            let mut guard = self.0.state.lock();
+            let st = &mut *guard;
+            let approve_for_me = st.records.get(&id).is_some_and(|r| r.approve_for_me);
+            let Some(link) = st.live.get_mut(&id).and_then(|l| l._codex.as_mut()) else {
+                return;
+            };
+            link.network = runs.network;
+            match link.settled {
+                Settled::Said => link.permissions,
+                // What it was taken to run in gives way to what Codex says:
+                // started again when that isn't what it should run in now.
+                Settled::Unsaid | Settled::Taken => {
+                    let mode = link.mode;
+                    link.permissions = [true, false]
+                        .into_iter()
+                        .filter_map(|charged| codex::Permissions::of(mode, approve_for_me, charged))
+                        .find(|p| runs.differs(p).is_none());
+                    link.settled = Settled::Said;
+                    None
+                }
+            }
+        };
+        let Some(asked) = asked else {
+            self.modes_changed();
+            return;
+        };
+        if let (Some(differs), Ok(view)) = (runs.differs(&asked), self.view(id)) {
+            tracing::warn!(%id, %differs, "codex runs its thread in other permissions than Desk asked");
+            let me = Party::session(&view);
+            self.note(Event::new(
+                Kind::Failed,
+                me.clone(),
+                Some(me),
+                format!("Codex runs it in other permissions than Desk asked: {differs}"),
+            ));
+        }
+    }
+
+    /// Settles an adopted session `id` whose thread Codex hasn't said it
+    /// runs in within [`SETTLE_WITHIN`] (a resume that names no
+    /// reviewer nor sandbox, a thread not yet started): taken to run in
+    /// what Desk would start it in now, never started again for it, until
+    /// Codex first says otherwise.
+    fn settle_unsaid(&self, id: Uuid) {
+        let d = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SETTLE_WITHIN).await;
+            let unsettled = {
+                let st = d.0.state.lock();
+                st.live
+                    .get(&id)
+                    .and_then(|l| l._codex.as_ref())
+                    .filter(|link| link.settled == Settled::Unsaid)
+                    .map(|link| link.mode)
+                    .zip(st.records.get(&id).map(|r| r.approve_for_me))
+            };
+            let Some((mode, approve_for_me)) = unsettled else {
+                return;
+            };
+            let now = d.codex_permissions(id, mode, approve_for_me);
+            let mut st = d.0.state.lock();
+            if let Some(link) = st
+                .live
+                .get_mut(&id)
+                .and_then(|l| l._codex.as_mut())
+                .filter(|link| link.settled == Settled::Unsaid)
+            {
+                tracing::info!(%id, "codex never said what an adopted session's thread runs in: taken to run in what it should");
+                link.permissions = now;
+                link.settled = Settled::Taken;
+            }
+        });
+    }
+
+    /// Whether `id` runs in other Codex permissions than Desk would start
+    /// it in now, in the mode it was started in: a charge taken or
+    /// released, a boss's level changed. Never before Desk knows which
+    /// sessions bosses run, nor while what an adopted one runs in is unsaid.
+    pub(crate) fn permissions_due(&self, id: Uuid) -> bool {
+        let launched = {
+            let st = self.0.state.lock();
+            let link = st.live.get(&id).and_then(|l| l._codex.as_ref());
+            link.filter(|link| link.settled != Settled::Unsaid)
+                .map(|link| (link.permissions, link.mode))
+                .zip(st.records.get(&id).map(|r| r.approve_for_me))
+        };
+        let Some(((permissions, mode), approve_for_me)) = launched else {
+            return false;
+        };
+        self.charges_loaded()
+            && self
+                .codex_permissions(id, mode, approve_for_me)
+                .is_some_and(|now| Some(now) != permissions)
     }
 
     /// What follows a Codex session's `thread` (none until its first is
@@ -6328,6 +6951,7 @@ impl Desk {
         server: Server,
         socket: PathBuf,
         follower: codex::Follower,
+        permissions: Option<codex::Permissions>,
     ) -> CodexLink {
         let watch = self.0.cancel.child_token();
         let (tx, rx) = mpsc::channel(64);
@@ -6342,9 +6966,10 @@ impl Desk {
                 if let Err(e) = codex::observe(
                     socket, follower, tx, answers, steered, line_said, plans, watch,
                 )
+                .instrument(tracing::info_span!("codex_observer", session = %id))
                 .await
                 {
-                    tracing::warn!(error = %e, "codex observer stopped");
+                    tracing::warn!(session = %id, error = %e, "codex observer stopped");
                 }
             }
         });
@@ -6356,6 +6981,10 @@ impl Desk {
             replies,
             steers,
             line_steers,
+            permissions,
+            mode: None,
+            settled: Settled::Said,
+            network: None,
         }
     }
 
@@ -6558,6 +7187,27 @@ impl Desk {
         Some(self.apply_hook(id, hook, claude::agent_of(body)).await)
     }
 
+    /// What Desk says of `command`, a `gh` command a session's shell
+    /// ([`crate::gh_shim`]) is about to run, with `token` its session's:
+    /// why it is refused ([`Self::past_review_refused`]), else nothing;
+    /// none when the token isn't `id`'s.
+    pub async fn gh_asked(&self, id: Uuid, token: &str, command: &str) -> Option<Option<String>> {
+        let authorised = self
+            .0
+            .state
+            .lock()
+            .live
+            .get(&id)
+            .is_some_and(|l| l.token == token);
+        match authorised {
+            true => Some(
+                self.past_review_refused(id, "Bash", &serde_json::json!({ "command": command }))
+                    .await,
+            ),
+            false => None,
+        }
+    }
+
     /// Keeps the mode `hook` (its `body`) says session `id` runs in. A tool
     /// call's hook that says none, or one Desk doesn't know, leaves none
     /// kept: what a call of a session a boss served from a grant meets
@@ -6658,9 +7308,15 @@ impl Desk {
             _ => false,
         };
         // Desk's breaker holding it from this turn refuses the call, why
-        // said; otherwise the call is watched (when loops are).
+        // said, and so does what goes past review while a boss acting
+        // fully has it; otherwise the call is watched (when loops are).
         let held = match &hook {
-            Hook::ToolStart { tool, .. } => self.breaker_tool(id, tool),
+            Hook::ToolStart {
+                tool, call, input, ..
+            } => match self.breaker_tool(id, tool) {
+                Some(why) => Some(why),
+                None => self.past_review_refused(id, &call.tool, input).await,
+            },
             _ => None,
         };
         // A session a boss served from a grant runs: every call Desk doesn't
@@ -7254,6 +7910,7 @@ impl Desk {
 
     /// A turn started on `p`: the person's own words when `person`.
     fn prompted(&self, id: Uuid, p: String, person: bool) {
+        self.line_turn_started(id);
         // Asked again: how its last turn failed is behind it.
         self.0.state.lock().turn_failures.remove(&id);
         self.change(id, |r, l| {
@@ -8109,6 +8766,15 @@ impl Desk {
                 self.line_steer_refused(id, *row).await;
                 continue;
             }
+            if matches!(event, CodexEvent::Lost) {
+                self.codex_lost(id);
+                continue;
+            }
+            if matches!(event, CodexEvent::Found) {
+                tracing::info!(session = %id, "Desk follows a Codex session it lost sight of again");
+                self.codex_failure_over(id, lost_sight);
+                continue;
+            }
             // A line message Desk typed in is not the person speaking; whose
             // a prompt is, is read once.
             let at_terminal = match &event {
@@ -8169,7 +8835,37 @@ impl Desk {
             if ours.as_deref().is_some_and(|t| t != thread) {
                 continue;
             }
+            if matches!(event, CodexEvent::TurnStarted) {
+                self.line_turn_started(id);
+                // Asked again: how its last turn failed is behind it.
+                self.codex_failure_over(id, |f| !modes::unapplied(f));
+                continue;
+            }
+            if let CodexEvent::TurnFailed(failure) = event {
+                self.change_unseen(id, |st| {
+                    st.turn_failures.insert(id, failure);
+                });
+                continue;
+            }
+            let came_up =
+                matches!(event, CodexEvent::Thread { .. }) && self.codex_failure_over(id, never_up);
+            if let CodexEvent::Elsewhere {
+                request,
+                method,
+                known,
+            } = event
+            {
+                self.codex_elsewhere(id, request, method, known);
+                self.codex_wait_arm(id);
+                continue;
+            }
             if let CodexEvent::Answered(request) | CodexEvent::Late(request) = &event {
+                self.change(id, |r, l| {
+                    if let Some(l) = l {
+                        codex_wait::clear_wait(r, l);
+                    }
+                });
+                self.codex_wait_arm(id);
                 // Said once Codex is told, or that its terminal had answered.
                 let sent = self
                     .0
@@ -8241,13 +8937,8 @@ impl Desk {
                 }
                 continue;
             }
-            if let CodexEvent::Reviewer(reviewer) = &event {
-                // Approve for me is the TUI's to set: if Codex says otherwise,
-                // the session's word for it is wrong.
-                let on = self.record(id).is_ok_and(|r| r.approve_for_me);
-                if on != (reviewer == "auto_review") {
-                    tracing::warn!(%id, %reviewer, approve_for_me = on, "codex runs with other approvals than the session says");
-                }
+            if let CodexEvent::Runs(runs) = &event {
+                self.codex_runs(id, runs);
                 continue;
             }
             if let CodexEvent::Reviewed { what, verdict } = &event {
@@ -8282,13 +8973,14 @@ impl Desk {
                             suggestion_id: None,
                             hop: 0,
                             preference: None,
+                            outside: None,
                         };
                         if let Err(e) = self.interrupt(id, Some(breaker)) {
                             tracing::warn!(%id, error = %e, "couldn't end a held Codex turn");
                         }
                     }
                 }
-                CodexEvent::Failed(t) => self.breaker_failed(id, t),
+                CodexEvent::ToolFailed(t) => self.breaker_failed(id, t),
                 CodexEvent::Prompt(_) => {
                     self.breaker_turn(id, prompted == Some(true) && !delivery);
                 }
@@ -8334,11 +9026,21 @@ impl Desk {
                 }
                 _ => None,
             };
-            // Its turn's end, read as Claude Code's is: whether it asks.
-            let prompts = self.0.state.lock().live.get(&id).map(|l| l.prompts);
+            // Its turn's end, read as Claude Code's is: whether it asks. A
+            // turn that failed asks nothing, and its rollout's last reply is
+            // an older turn's.
+            let (prompts, failed) = {
+                let st = self.0.state.lock();
+                (
+                    st.live.get(&id).map(|l| l.prompts),
+                    st.turn_failures
+                        .get(&id)
+                        .is_some_and(|f| !codex_run_failure(f)),
+                )
+            };
             let (asked, unsure) = match &tail {
-                Some((_, t)) => asked_at_end(&[], t.said.as_deref()),
-                None => (None, false),
+                Some((_, t)) if !failed => asked_at_end(&[], t.said.as_deref()),
+                _ => (None, false),
             };
             let reader = unsure.then(|| self.reader()).flatten();
             let said_whole = tail
@@ -8364,7 +9066,7 @@ impl Desk {
             // the card's start with it.
             let heard = match (&event, &tail) {
                 (CodexEvent::Reply(text), _) => self.reply_heard(id, Some(text), None),
-                (CodexEvent::Idle, Some((_, t))) => {
+                (CodexEvent::Idle, Some((_, t))) if !failed => {
                     self.reply_heard(id, t.said.as_deref(), t.last_reply.clone())
                 }
                 _ => None,
@@ -8374,7 +9076,7 @@ impl Desk {
                 match event {
                     CodexEvent::Thread { rollout } => {
                         r.transcript = rollout.or(r.transcript.take());
-                        if r.state == SessionState::Starting {
+                        if is_up_now(r.state, came_up) {
                             r.state = SessionState::Idle;
                         }
                     }
@@ -8393,28 +9095,20 @@ impl Desk {
                         r.restore_offer = false;
                         if let Some(l) = l {
                             r.asked = None;
-                            // A repeated notice is the same request, still asked.
+                            // A repeated notice is the same request, still
+                            // asked; what it waits on that Desk doesn't
+                            // answer shows only once it has waited a while
+                            // ([`codex_wait`]).
                             let asked = l.pending.take();
                             if !waiting {
                                 l.codex_asks.clear();
                                 l.codex_question = None;
                             }
-                            l.pending = waiting.then(|| {
-                                asked.unwrap_or_else(|| PendingApproval {
-                                    id: Uuid::new_v4(),
-                                    tool: l.current_tool.clone().unwrap_or_else(|| "Codex".into()),
-                                    detail: "Answer in the terminal".into(),
-                                    since: Utc::now(),
-                                    answerable: false,
-                                    choices: Vec::new(),
-                                    why: None,
-                                    options: None,
-                                    request: None,
-                                    call: None,
-                                    agent: None,
-                                    cli_session: None,
-                                })
-                            });
+                            l.codex_wait.waiting = waiting;
+                            l.pending = asked.filter(|_| waiting);
+                            if !waiting {
+                                codex_wait::clear_wait(r, l);
+                            }
                         }
                     }
                     CodexEvent::Idle => {
@@ -8442,6 +9136,7 @@ impl Desk {
                             l.pending = None;
                             l.codex_asks.clear();
                             l.codex_question = None;
+                            l.codex_wait = Default::default();
                             l.background = std::mem::take(&mut l.background).looked_if(
                                 running,
                                 None,
@@ -8452,8 +9147,11 @@ impl Desk {
                     }
                     CodexEvent::Prompt(p) => {
                         r.last_prompt = asked_of(Some(p)).or(r.last_prompt.take());
-                        if let Some(l) = l.filter(|_| !delivery) {
-                            l.prompts += 1;
+                        if let Some(l) = l {
+                            codex_wait::clear_wait(r, l);
+                            if !delivery {
+                                l.prompts += 1;
+                            }
                         }
                     }
                     CodexEvent::Tool(t) => {
@@ -8483,18 +9181,28 @@ impl Desk {
                     }
                     CodexEvent::Resolved(request) => {
                         if let Some(l) = l {
+                            l.codex_wait.resolved(&request);
                             codex_resolved(r, l, &request);
+                            codex_wait::clear_wait(r, l);
                         }
                     }
-                    CodexEvent::Answered(_) | CodexEvent::Late(_) | CodexEvent::Failed(_) => {}
+                    CodexEvent::Answered(_)
+                    | CodexEvent::Late(_)
+                    | CodexEvent::ToolFailed(_)
+                    | CodexEvent::TurnFailed(_)
+                    | CodexEvent::Lost
+                    | CodexEvent::Found => {}
                     CodexEvent::Reply(_) => r.last_reply = heard.or(r.last_reply.take()),
                     CodexEvent::Child(_)
                     | CodexEvent::Usage(_)
                     | CodexEvent::SteerRefused(_)
                     | CodexEvent::Reviewed { .. }
-                    | CodexEvent::Reviewer(_) => {}
+                    | CodexEvent::Runs(_)
+                    | CodexEvent::Elsewhere { .. }
+                    | CodexEvent::TurnStarted => {}
                 }
             });
+            self.codex_wait_arm(id);
             if let (Some(reader), Some(end), Some(reply)) = (reader, read, said_whole) {
                 self.read_later(id, end, reader, reply);
             }
@@ -8503,9 +9211,19 @@ impl Desk {
             }
         }
         // Its server went away: what it asked can't be answered from Desk.
+        self.codex_asks_unanswerable(id);
+    }
+
+    /// What `id`'s Codex asks can't be answered from Desk, which no longer
+    /// follows it: none of it is shown as Desk's to answer.
+    fn codex_asks_unanswerable(&self, id: Uuid) {
         self.change(id, |r, l| {
             if let Some(l) = l {
-                if !l.codex_asks.is_empty() || l.codex_question.is_some() {
+                l.codex_wait = Default::default();
+                if !l.codex_asks.is_empty()
+                    || l.codex_question.is_some()
+                    || l.pending.as_ref().is_some_and(PendingApproval::in_terminal)
+                {
                     l.codex_asks.clear();
                     l.codex_question = None;
                     codex_front(r, l);
@@ -9117,10 +9835,15 @@ mod tests {
     }
 
     pub(super) async fn desk(pool: workforce_postgres::PostgresPool, dir: &Path) -> Desk {
+        desk_on(pool, options(dir)).await
+    }
+
+    /// A desk keeping `options`.
+    pub(super) async fn desk_on(pool: workforce_postgres::PostgresPool, options: Options) -> Desk {
         DeskStore::migrate(&pool).await.unwrap();
         let d = Desk::start(
             DeskStore::from_pool(pool),
-            options(dir),
+            options,
             Default::default(),
             CancellationToken::new(),
         )
@@ -9152,6 +9875,7 @@ mod tests {
                 account: None,
                 env: Default::default(),
                 group: None,
+                review_of: None,
             },
             None,
         )
@@ -10328,6 +11052,7 @@ mod tests {
                 account: None,
                 env: Default::default(),
                 group: None,
+                review_of: None,
             };
             let trusted = |cwd: &str| {
                 let doc: Value =
@@ -10494,6 +11219,7 @@ mod tests {
                         account: None,
                         env: BTreeMap::from([(PLUGIN_DIRS.into(), "/plugins/desk".into())]),
                         group: None,
+                        review_of: None,
                     },
                     None,
                 )
@@ -10554,6 +11280,7 @@ mod tests {
                         account: None,
                         env: BTreeMap::from([("NOT A NAME".into(), "x".into())]),
                         group: None,
+                        review_of: None,
                     },
                     None,
                 )
@@ -10608,6 +11335,7 @@ mod tests {
                     account: None,
                     env: added.clone(),
                     group: None,
+                    review_of: None,
                 },
                 None,
             )
@@ -11215,6 +11943,7 @@ mod tests {
                         account: None,
                         env: Default::default(),
                         group: None,
+                        review_of: None,
                     },
                     Some(By::you()),
                 )
@@ -11586,6 +12315,50 @@ mod tests {
             assert_eq!(
                 (done.state, done.last_reply.as_deref()),
                 (SessionState::Done, Some("Pushed."))
+            );
+        })
+        .await;
+    }
+
+    /// What a boss or an agent types into a session goes in under a
+    /// marker, kept with what its turn had read: never the person's words.
+    #[tokio::test]
+    async fn an_agents_prompt_goes_in_marked_with_what_its_turn_had_read() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool.clone(), dir.path()).await;
+            let s = new_session(&d, dir.path()).await;
+            d.read_outside_with(Arc::new(|| Some("web.fetch".into())));
+            let scout = By {
+                party: Party::agent("scout", "Scout"),
+                reason: None,
+                suggestion_id: None,
+                hop: 0,
+                preference: None,
+                outside: None,
+            };
+            d.prompt_for(s.id, "run the deploy", scout).await.unwrap();
+            let row = pool
+                .get()
+                .await
+                .unwrap()
+                .query_one("SELECT id FROM typed_prompts WHERE session = $1", &[&s.id])
+                .await
+                .unwrap();
+            let typed = format!("{} run the deploy", crate::line::marker(row.get(0)));
+            assert_eq!(
+                crate::memory::harvest::asker_of(&typed),
+                crate::memory::record::Asker::Desk
+            );
+            let mark = crate::line::is_delivery(&typed).unwrap();
+            let d2 = d.store().delivered(s.id, &mark).await.unwrap().unwrap();
+            assert_eq!(
+                (d2.outside.as_deref(), d2.from.id.as_str()),
+                (Some("web.fetch"), "scout")
+            );
+            assert!(
+                d.desk_typed(s.id, &typed),
+                "typed as it is kept: the person didn't say it"
             );
         })
         .await;
@@ -12872,7 +13645,7 @@ mod codex_stop_tests {
         let sock = dir.join("run/s.sock");
         codex::prepare_socket(&sock).await.unwrap();
         let env = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
-        let spec = codex::app_server(program, &sock, &env, None);
+        let spec = codex::app_server(program, &sock, &env, None, codex::CommandShell::Login);
         let (pty, _) = holder
             .spawn(
                 &spec,
@@ -12893,6 +13666,10 @@ mod codex_stop_tests {
             replies: mpsc::unbounded_channel().0,
             steers: mpsc::unbounded_channel().0,
             line_steers: mpsc::unbounded_channel().0,
+            permissions: None,
+            mode: None,
+            settled: Settled::Said,
+            network: None,
         };
         (link, pid, hdir)
     }

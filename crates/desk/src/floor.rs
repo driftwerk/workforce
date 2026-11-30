@@ -164,6 +164,10 @@ pub enum DecideRef {
     /// Approve and run, Deny keeps it as it is for the person to open.
     /// Only the person answers it.
     Plan { plan: Uuid, revision: i32 },
+    /// Whether an agent elsewhere (`<hub>/<agent>`) may hand the person's
+    /// boss requests, asked when it first did: Allow lets it, Deny keeps
+    /// it off. Only the person answers it.
+    Hand { agent: String },
 }
 
 /// A stretch of a turn that waited on the person: one per ask.
@@ -753,6 +757,9 @@ pub struct PlanProgress {
     pub boss: String,
     pub boss_name: String,
     pub state: crate::plan::PlanState,
+    /// Why it starts nothing, while it is paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<crate::plan::Paused>,
     /// Why it is paused, in the person's words, while it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_why: Option<String>,

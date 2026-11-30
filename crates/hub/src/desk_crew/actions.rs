@@ -114,6 +114,9 @@ pub(crate) enum Action {
         /// The person asked for a new session: none already there is
         /// given the work instead.
         fresh: bool,
+        /// The pull request it reviews, at its head as GitHub says it
+        /// ([`super::review`]).
+        review_of: Option<workforce_desk::plan::ReviewOf>,
     },
     Assign {
         agent: String,
@@ -258,6 +261,9 @@ struct Input {
     timeout_secs: Option<u64>,
     /// `crew.switch_login`'s login: its id (a name is resolved to it first).
     login: Option<String>,
+    /// `crew.start_session`'s pull request to review: `{repo, number}`,
+    /// with its head as Desk read it once it has.
+    review_of: Option<Value>,
 }
 
 fn id(raw: Option<&str>, what: &str) -> Result<Uuid, String> {
@@ -359,6 +365,23 @@ pub(crate) fn model_on(engine: Engine, asked: Option<&str>, o: &Oversight) -> Op
         .map(str::to_string)
 }
 
+/// A review's pull request as said (`{repo, number}`), at the head Desk
+/// read of it and for the session whose work it is, when it has.
+fn review_of(v: &Value) -> Result<workforce_desk::plan::ReviewOf, String> {
+    let (owner, repo) =
+        workforce_desk::goal::github_repo(v["repo"].as_str().unwrap_or_default())
+            .ok_or("Say the pull request to review as review_of: { repo: owner/name, number }.")?;
+    let number = v["number"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .ok_or("Say the number of the pull request to review (review_of.number).")?;
+    Ok(workforce_desk::plan::ReviewOf {
+        pr: workforce_desk::plan::PrRef::new(owner, repo, number),
+        head_sha: v["head_sha"].as_str().unwrap_or_default().to_string(),
+        for_session: v["for_session"].as_str().and_then(|s| s.parse().ok()),
+    })
+}
+
 fn blank_none(raw: Option<String>) -> Option<String> {
     raw.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
@@ -452,6 +475,7 @@ impl Action {
                 view: i.view,
                 worktree: blank_none(i.worktree),
                 fresh: i.fresh.unwrap_or(false),
+                review_of: i.review_of.as_ref().map(review_of).transpose()?,
             },
             "crew.assign" => Self::Assign {
                 agent: text(i.agent_id, "which agent")?,
@@ -651,7 +675,8 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
     match e {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
-        | workforce_desk::DeskError::NotHeld(why) => why,
+        | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e
         @ (workforce_desk::DeskError::CrossesBoss | workforce_desk::DeskError::TooLong { .. }) => {
             e.to_string()
@@ -677,6 +702,21 @@ const CLOSES_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a boss is told of a resume or restart Desk didn't finish within
 /// [`STARTS_WITHIN`]: it may still be starting.
+/// What a boss is told of its message the person's keystroke `k` holds,
+/// at `now`: how long ago they typed, and when it goes in unless they type
+/// on.
+fn keystroke_said(
+    k: workforce_desk::line::Keystroke,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let ms = (k.ends - now).num_milliseconds().max(1);
+    format!(
+        "the person typed in its terminal {} s ago: it goes in within {} s, unless they type on",
+        (now - k.at).num_seconds(),
+        (ms + 999) / 1000
+    )
+}
+
 fn still_starting(session: uuid::Uuid) -> String {
     tracing::warn!(%session, "a boss's resume or restart didn't finish within a minute");
     format!(
@@ -714,7 +754,8 @@ pub(super) fn board_plain(e: workforce_desk::DeskError) -> String {
     match e {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
-        | workforce_desk::DeskError::NotHeld(why) => why,
+        | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e
         @ (workforce_desk::DeskError::CrossesBoss | workforce_desk::DeskError::TooLong { .. }) => {
             e.to_string()
@@ -1119,19 +1160,26 @@ impl CrewHub {
         let why = match (rushed, self.desk.line_waits(&now).await, now.delivery) {
             (Some(r), ..) => r,
             (None, Some(w), _) => match w {
-                Wait::Stopped => "it is stopped and gets it when it runs again",
-                Wait::Working => "it gets it once its turn ends",
-                Wait::Dialog => "a dialog in its terminal waits on an answer: it gets it once that is answered and its turn ends",
-                Wait::Asking => "its turn ended asking the person something, so it gets it once they answer",
-                Wait::Typing => "the person is typing in its terminal: it gets it once they stop",
-                Wait::Paused => "Desk's breaker paused it: it gets it once the person lets it go on",
-                Wait::ModeEnding => "Desk starts it again in its own mode first, then it gets it",
-                Wait::PersonDriving => "the person is driving it, so your message waits until they stop giving it input for a little while or hand it back",
-                Wait::NextCall => "it reads it with its next tool call's result",
-                Wait::Awaited => "its call waiting on that question takes it as its answer",
-                Wait::Behind => "an earlier message is still on its way in, and this one goes after it",
-            }
-            .into(),
+                Wait::Stopped => "it is stopped and gets it when it runs again".into(),
+                Wait::Working => "it gets it once its turn ends".into(),
+                Wait::Dialog => "a dialog in its terminal waits on an answer: it gets it once that is answered and its turn ends".into(),
+                Wait::Asking => "its turn ended asking the person something, so it gets it once they answer".into(),
+                Wait::Typing => now
+                    .to_session()
+                    .and_then(|s| self.desk.line_keystroke(s))
+                    .map_or_else(
+                        || "it goes in next".into(),
+                        |k| keystroke_said(k, chrono::Utc::now()),
+                    ),
+                Wait::Draft => "the person's draft is waiting in its prompt: it gets this once they send or clear it".into(),
+                Wait::Paused => "Desk's breaker paused it: it gets it once the person lets it go on".into(),
+                Wait::ModeEnding => "Desk starts it again in its own mode first, then it gets it".into(),
+                Wait::Restarting => "Desk starts it again in the permissions it now runs in first, then it gets it".into(),
+                Wait::PersonDriving => "the person is driving it, so your message waits until they stop giving it input for a little while or hand it back".into(),
+                Wait::NextCall => "it reads it with its next tool call's result".into(),
+                Wait::Awaited => "its call waiting on that question takes it as its answer".into(),
+                Wait::Behind => "an earlier message is still on its way in, and this one goes after it".into(),
+            },
             (None, None, Delivery::Handed) => "it is on its way in, not yet said to have arrived".into(),
             (None, None, _) => "it goes in next".into(),
         };
@@ -1968,10 +2016,7 @@ impl CrewHub {
             }
         };
         self.after_action(action, &who, &done).await;
-        if let Some(d) = self
-            .record_action(action, &who, &said, &done, &before)
-            .await
-        {
+        if let Some(d) = Box::pin(self.record_action(action, &who, &said, &done, &before)).await {
             // An answer it gave a session is said at once, unless the
             // composer is on: then it is an "I decided" line of the next
             // update.
@@ -2277,6 +2322,7 @@ impl CrewHub {
                     if let Some(why) = self.close_held(&was, &by.party.id).await {
                         return Err(why);
                     }
+                    self.cancel_to_close(&was, &by).await?;
                 }
                 // The person's yes to a suggestion made a while ago: what has
                 // changed since is closed as they said, but removed only
@@ -2533,6 +2579,7 @@ impl CrewHub {
             model,
             view,
             worktree,
+            review_of,
             ..
         } = action
         else {
@@ -2574,6 +2621,7 @@ impl CrewHub {
                     account: None,
                     env: Default::default(),
                     group: self.boss_group(&service, &o),
+                    review_of: review_of.clone(),
                 },
                 &boss,
                 by,
@@ -2619,6 +2667,7 @@ impl CrewHub {
             engine,
             worktree: None,
             fresh: false,
+            review_of: None,
             ..
         } = &*action
         else {
@@ -3063,7 +3112,7 @@ impl CrewHub {
                 // Desk's): only the person lets them go on.
                 if let Ok(Some(plan)) = d.store().plan_of_ticket(id).await {
                     if let Ok(Some(p)) = d.store().plan(plan).await {
-                        if let Some((_, ask)) = d.plan_starts_held(p.group.as_deref(), p.id) {
+                        if let Some((_, ask)) = d.plan_starts_held(d.live_group(&p), p.id) {
                             return Err(format!(
                                 "Desk's breaker holds this plan's new sessions: {ask} The person \
                                  can say Continue on Desk's Floor."
@@ -3285,31 +3334,80 @@ impl CrewHub {
             .then(|| self.persons_words_in_turn(&by.party.id))
             .flatten();
         self.desk.note(event);
+        let lost = format!(
+            "Your go-ahead “{}” didn't reach {name} just now: say it again in this chat.",
+            crew::one_line(text, 200)
+        );
         let crew = self.me();
+        let (sender, to_name, text) = (by.party.id.clone(), name.clone(), text.to_string());
+        let settling = crate::shutdown::Settling::begin();
         tokio::spawn(async move {
-            let turn = async {
-                match theirs {
-                    Some(words) => {
-                        crew.run_dm_turn_for_them(&service, &owner, &message, hop, author, words)
-                            .await
+            let _settling = settling;
+            let to = service.agent_id.as_str().to_string();
+            let (me, service, owner, message, theirs, author, to) = (
+                &*crew,
+                &service,
+                owner.as_str(),
+                message.as_str(),
+                &theirs,
+                &author,
+                to.as_str(),
+            );
+            // Another boss's message is the receiver's own deciding: under
+            // its mind ([`super::mind`]), taken for each try only once its DM
+            // is free, in this task of its own, so the sender never waits on
+            // it. The person's yes is their turn.
+            let ran = me
+                .run_dm_turn_queued(service, owner, move || async move {
+                    let turn = async {
+                        match theirs {
+                            Some(words) => {
+                                me.run_dm_turn_for_them(
+                                    service,
+                                    owner,
+                                    message,
+                                    hop,
+                                    author.clone(),
+                                    words.clone(),
+                                )
+                                .await
+                            }
+                            None => {
+                                me.run_dm_turn(
+                                    service,
+                                    owner,
+                                    message,
+                                    hop,
+                                    None,
+                                    Some(author.clone()),
+                                )
+                                .await
+                            }
+                        }
+                    };
+                    match from_overseer {
+                        true => me.with_mind(to, "a message from the crew", turn).await,
+                        false => turn.await,
                     }
-                    None => {
-                        crew.run_dm_turn(&service, &owner, &message, hop, None, Some(author))
-                            .await
+                })
+                .await;
+            match ran {
+                Err(e) if !super::deliver::stopped(&e) => {
+                    tracing::warn!(agent_id = %service.agent_id, error = %e, "a message to the crew did not reach it");
+                    match from_overseer {
+                        true => me.picture_undelivered(&sender, &to_name, &text),
+                        false => {
+                            if let Err(e) = crate::desk_surface::notice(service, owner, lost).await
+                            {
+                                tracing::warn!(error = %e, "saying a go-ahead didn't reach its agent failed");
+                            }
+                        }
                     }
                 }
-            };
-            // Another boss's message is the receiver's own deciding: under
-            // its mind ([`super::mind`]), in this task of its own, so the
-            // sender never waits on it. The person's yes is their turn.
-            let ran = if from_overseer {
-                let to = service.agent_id.as_str().to_string();
-                crew.with_mind(&to, "a message from the crew", turn).await
-            } else {
-                turn.await
-            };
-            if let Err(e) = ran {
-                tracing::warn!(agent_id = %service.agent_id, error = %e, "a message to the crew did not run");
+                Err(e) => {
+                    tracing::info!(agent_id = %service.agent_id, error = %e, "a message to the crew was stopped with the hub");
+                }
+                Ok(_) => {}
             }
         });
         Ok(format!("{verb} {name}"))

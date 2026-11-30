@@ -322,9 +322,15 @@ impl Desk {
         Ok(b)
     }
 
+    /// Announces what a layout's write left in no group.
+    pub(super) async fn orphans_heard(&self, o: &super::Orphaned) {
+        self.boards_ungrouped(&o.boards).await;
+        self.plans_ungrouped(&o.plans).await;
+    }
+
     /// Boards whose sidebar group was deleted, now ungrouped: every Desk
     /// hears of them.
-    pub(super) async fn boards_ungrouped(&self, ids: &[Uuid]) {
+    async fn boards_ungrouped(&self, ids: &[Uuid]) {
         for id in ids {
             match self.0.store.board(*id).await {
                 Ok(Some(b)) => self.announce(DeskEvent::Board { board: Box::new(b) }),
@@ -776,6 +782,7 @@ impl Desk {
             updated_at: at,
             version: 0,
         };
+        self.stamp_written(t.id, by, true).await.map_err(internal)?;
         self.0.store.add_ticket(&mut t).await.map_err(internal)?;
         let key = t.key(&b).unwrap_or_default();
         let text = format!("created {key} “{}”", crew::one_line(&t.title, 120));
@@ -794,6 +801,7 @@ impl Desk {
         let mut t = self.ticket_of(id).await?;
         let at = now();
         let mut said = vec![];
+        let mut replaced = false;
         if let Some(title) = patch.title.map(|s| s.trim().to_string()) {
             if title.is_empty() {
                 return Err(DeskError::Invalid("A ticket needs a title.".into()));
@@ -813,6 +821,7 @@ impl Desk {
                 let body = body.trim().to_string();
                 if body != t.body {
                     said.push("edited its description".to_string());
+                    replaced = rewrites(by, &t.body, &body);
                     t.body = body;
                 }
             }
@@ -841,6 +850,9 @@ impl Desk {
         }
         if !said.is_empty() {
             t.updated_at = at;
+            self.stamp_written(t.id, by, replaced)
+                .await
+                .map_err(internal)?;
         }
         let quiet = said.is_empty();
         if let Some(pinned) = patch.pinned {
@@ -1240,6 +1252,7 @@ impl Desk {
                     account: None,
                     env: BTreeMap::new(),
                     group,
+                    review_of: None,
                 };
                 let view = match charged {
                     Some(c) => self.create_for(session, &c.boss, by.clone()).await?,
@@ -1485,9 +1498,13 @@ impl Desk {
         let mut text = format!("gave {key} to {}", view.label());
         if tell {
             let needs = self.need_keys(&t).await?;
+            let teller = By {
+                outside: self.carried_by(by).or(self.ticket_carries(&t).await),
+                ..by.clone()
+            };
             let said = self
                 .line_send(
-                    sender_of(by),
+                    sender_of(&teller),
                     Send::Tell {
                         to: Target::Session(view.id),
                         text: board::handed_text(key, &t, &needs),
@@ -1728,6 +1745,7 @@ impl Desk {
             suggestion_id: None,
             hop: 0,
             preference: None,
+            outside: None,
         };
         let why = format!("pull request #{} {}", pr.number, pr.state.as_str());
         match board::follows_pr(t.state, pr.state) {
@@ -1946,6 +1964,7 @@ impl Desk {
             suggestion_id: None,
             hop: 0,
             preference: None,
+            outside: None,
         };
         let say = |e: DeskError| match e {
             DeskError::NotFound => "That ticket is gone.".to_string(),
@@ -2089,6 +2108,104 @@ impl Desk {
             }
         }
     }
+}
+
+impl Desk {
+    /// What the boss's turn writing `id` (a ticket or a comment) for `by`
+    /// had read, kept for those its words are given to: every boss's one
+    /// it `whole`ly wrote (made, or a ticket's description replaced), and
+    /// any edit that carried some, which stays. A boss's ticket with none
+    /// kept is taken as from before Desk said, until a boss whose turn had
+    /// read nothing, or the person, replaces its description: a rename or
+    /// an addition leaves the words it had.
+    pub(super) async fn stamp_written(&self, id: Uuid, by: &By, whole: bool) -> eyre::Result<()> {
+        // A session's or another agent's edit leaves its words there.
+        let outside = self.carried_by(by).or_else(|| {
+            (!crate::knows_outside::own(&by.party.kind))
+                .then(|| format!("{}'s words", by.party.name))
+        });
+        let vouches = matches!(by.party.kind, PartyKind::Manager | PartyKind::You);
+        if outside.is_some() || (whole && vouches) {
+            self.0
+                .store
+                .put_written_outside(id, outside.as_deref())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Why ticket `t`'s words, as a session is given them, may carry
+    /// outside content ([`crate::knows_outside::ticket_outside`]); taken
+    /// as carrying some when they can't be read.
+    pub async fn ticket_carries(&self, t: &Ticket) -> Option<String> {
+        self.ticket_carries_each(t).await.0
+    }
+
+    /// [`Self::ticket_carries`], and why each of its comments may carry
+    /// outside content as a reader is given it, by its id
+    /// ([`crate::knows_outside::comment_outside`]): a comment whose writers
+    /// can't be read is taken as carrying some.
+    pub async fn ticket_carries_each(
+        &self,
+        t: &Ticket,
+    ) -> (Option<String>, HashMap<Uuid, Option<String>>) {
+        let read = async {
+            let b = self.board_of(t.board).await?;
+            let comments = self.ticket_comments(t.id).await?;
+            let history = match t.external.as_ref().is_some_and(|e| e.synced) {
+                true => self.0.store.history_of(t.id).await.map_err(internal)?,
+                false => None,
+            };
+            let ids: Vec<Uuid> = std::iter::once(t.id)
+                .chain(comments.iter().map(|c| c.id))
+                .collect();
+            let stamps = self.0.store.written_outside(&ids).await.map_err(internal)?;
+            let writers = crate::knows_outside::Writers {
+                comments: &comments,
+                history: history.as_ref().map(|(events, _)| events.as_slice()),
+                stamps: &stamps,
+            };
+            let each = comments
+                .iter()
+                .map(|c| (c.id, crate::knows_outside::comment_outside(&b, writers, c)))
+                .collect();
+            Ok::<_, DeskError>((crate::knows_outside::ticket_outside(t, &b, writers), each))
+        };
+        read.await.unwrap_or_else(|_| {
+            (
+                Some("a ticket whose writers couldn't be read".into()),
+                HashMap::new(),
+            )
+        })
+    }
+
+    /// Why plan `p`'s own words (its goal, the briefs it holds), as its boss
+    /// reads them, may carry outside content: what the boss's turn writing
+    /// them had read, kept with the plan; one from before Desk kept that is
+    /// the boss's own once the person approved it, and carries some until
+    /// then. Taken as carrying some when it can't be read.
+    pub async fn plan_carries(&self, p: &crate::plan::Plan) -> Option<String> {
+        match self.0.store.written_outside(&[p.id]).await {
+            Ok(stamps) => match stamps.get(&p.id) {
+                Some(Some(read)) => Some(format!("a plan whose boss's turn had read {read}")),
+                Some(None) => None,
+                None if p.approved_revision.is_some() => None,
+                None => Some(
+                    "a plan from before Desk said what its boss had read, not yet approved".into(),
+                ),
+            },
+            Err(_) => Some("a plan whose writer couldn't be read".into()),
+        }
+    }
+}
+
+/// Whether `by` replacing `old` with `new` writes it whole, so it vouches
+/// for its words ([`Desk::stamp_written`]): the person always; a boss only
+/// when `new` doesn't keep `old` (copied in with an addition, the old words
+/// stay).
+pub(super) fn rewrites(by: &By, old: &str, new: &str) -> bool {
+    let old = old.trim();
+    by.party.kind == PartyKind::You || old.is_empty() || !new.contains(old)
 }
 
 /// Who sends a ticket's message on a line, for `by`.

@@ -30,6 +30,91 @@ pub const GOAL_MAX: usize = 1_000;
 /// What a ticket names to run as a sub-agent job rather than a session.
 pub const SUBAGENT: &str = "subagent";
 
+/// What every item asking the person about a plan-limit pause is keyed by.
+pub const LIMIT_KEY: &str = "plan-limit:";
+
+/// What the items asking the person about plan `plan`'s plan-limit pauses
+/// are keyed by.
+pub fn limit_prefix(plan: Uuid) -> String {
+    format!("{LIMIT_KEY}{plan}:")
+}
+
+/// The plan an item keyed `key` asks about the plan-limit pause of.
+pub fn limit_plan(key: &str) -> Option<Uuid> {
+    key.strip_prefix(LIMIT_KEY)?.split(':').next()?.parse().ok()
+}
+
+/// The item asking the person about plan `plan`'s plan-limit pause begun
+/// `since`, until `until`: one each pause, and each window it lasts into.
+pub fn limit_key(plan: Uuid, since: DateTime<Utc>, until: DateTime<Utc>) -> String {
+    format!(
+        "{}{}:{}",
+        limit_prefix(plan),
+        since.timestamp_micros(),
+        until.timestamp()
+    )
+}
+
+/// What every item asking the person whether to end or remove a plan, on
+/// Desk's own End or Keep buttons, is keyed by.
+pub const ENDING_KEY: &str = "plan-ending:";
+
+/// Ending a plan, or removing it from its board: what a boss may ask the
+/// person about with Desk's own question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    End,
+    Remove,
+}
+
+impl Ending {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::End => "end",
+            Self::Remove => "remove",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "end" => Some(Self::End),
+            "remove" => Some(Self::Remove),
+            _ => None,
+        }
+    }
+
+    /// Its button: End or Remove.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::End => "End",
+            Self::Remove => "Remove",
+        }
+    }
+
+    /// The question Desk asks the person of the plan of `goal`.
+    pub fn question(self, goal: &str) -> String {
+        let goal = crate::crew::one_line(goal, 120);
+        match self {
+            Self::End => format!("End the plan “{goal}”? Its tickets stay as they are."),
+            Self::Remove => format!(
+                "Remove the plan “{goal}” from the board? Its tickets stay on the board as no plan's."
+            ),
+        }
+    }
+}
+
+/// The item asking the person whether to end or remove plan `plan`, as
+/// `ending` says.
+pub fn ending_key(plan: Uuid, ending: Ending) -> String {
+    format!("{ENDING_KEY}{plan}:{}", ending.as_str())
+}
+
+/// The plan, and which ending, an item keyed `key` asks the person about.
+pub fn ending_of(key: &str) -> Option<(Uuid, Ending)> {
+    let (plan, ending) = key.strip_prefix(ENDING_KEY)?.split_once(':')?;
+    Some((plan.parse().ok()?, Ending::parse(ending)?))
+}
+
 text_enum!(PlanState {
     Proposed => "proposed",
     Running => "running",
@@ -64,6 +149,8 @@ pub enum Paused {
     /// One of its tickets failed to start again and again: the person
     /// looks at why before it is tried again.
     StartFailing,
+    /// Its boss's own turns are held by the person's plan limit.
+    PlanLimit,
 }
 
 impl Paused {
@@ -75,6 +162,7 @@ impl Paused {
             Self::Restoring => "restoring",
             Self::NoBoss => "no_boss",
             Self::StartFailing => "start_failing",
+            Self::PlanLimit => "plan_limit",
         }
     }
 
@@ -86,6 +174,7 @@ impl Paused {
             "restoring" => Ok(Self::Restoring),
             "no_boss" => Ok(Self::NoBoss),
             "start_failing" => Ok(Self::StartFailing),
+            "plan_limit" => Ok(Self::PlanLimit),
             other => Err(eyre::eyre!("unknown Paused {other:?}")),
         }
     }
@@ -99,6 +188,7 @@ impl Paused {
             Self::Restoring => "Desk is resuming its sessions",
             Self::NoBoss => "its group has no boss",
             Self::StartFailing => "a ticket of it keeps failing to start",
+            Self::PlanLimit => "the plan limit holds its boss",
         }
     }
 }
@@ -109,7 +199,8 @@ impl Paused {
 pub struct Plan {
     pub id: Uuid,
     pub board: Uuid,
-    /// The board's group when it was made; none is ungrouped.
+    /// The group its work belongs to: its sessions start there; none is
+    /// Ungrouped.
     pub group: Option<String>,
     /// The boss's agent id.
     pub boss: String,
@@ -120,6 +211,15 @@ pub struct Plan {
     /// to start. Sent only as its summary's `pausedWhy`.
     #[serde(skip_serializing)]
     pub paused_why: Option<String>,
+    /// Until when it is paused, when that is known: the plan limit's window.
+    #[serde(skip_serializing)]
+    pub paused_until: Option<DateTime<Utc>>,
+    /// When its pause began.
+    #[serde(skip_serializing)]
+    pub paused_at: Option<DateTime<Utc>>,
+    /// The boss it was paused under.
+    #[serde(skip_serializing)]
+    pub paused_for: Option<String>,
     /// This plan's limit of sessions at once, when lower than its boss's.
     pub parallel: Option<i16>,
     /// Its newest revision.
@@ -169,6 +269,42 @@ impl Plan {
                 self.approved_revision != Some(self.revision)
             }
         }
+    }
+
+    /// Paused for `why`, said as `said`, until `until` when that is known.
+    pub fn pause(&mut self, why: Paused, said: Option<String>, until: Option<DateTime<Utc>>) {
+        self.state = PlanState::Paused;
+        self.paused = Some(why);
+        self.paused_why = said;
+        self.paused_until = until;
+        self.paused_at = Some(crate::crew::now());
+        self.paused_for = Some(self.boss.clone());
+    }
+
+    /// No longer paused, for any reason.
+    pub fn unpause(&mut self) {
+        self.paused = None;
+        self.paused_why = None;
+        self.paused_until = None;
+        self.paused_at = None;
+        self.paused_for = None;
+    }
+
+    /// The item asking the person about its plan-limit pause, while the
+    /// limit pauses it.
+    pub fn limit_key(&self) -> Option<String> {
+        match self.paused {
+            Some(Paused::PlanLimit) => {
+                Some(limit_key(self.id, self.paused_at?, self.paused_until?))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the limit paused it under a boss before its own: it was
+    /// passed on since.
+    pub fn paused_for_another(&self) -> bool {
+        self.paused_for.as_ref().is_some_and(|b| *b != self.boss)
     }
 
     /// Whether it may start sessions now, as far as the plan itself says.
@@ -735,7 +871,9 @@ pub enum Problem {
     BadModel { ticket: usize, model: String },
     #[error("Ticket {ticket} isn't one this plan has; leave out its id to add it.")]
     UnknownTicket { ticket: usize },
-    #[error("Ticket {ticket} takes on a ticket that isn't on a board of the plan's group.")]
+    #[error(
+        "Ticket {ticket} takes on a ticket that isn't on a board of a group the plan's boss runs."
+    )]
     UnknownAdopt { ticket: usize },
     #[error("Ticket {ticket} is in the list twice.")]
     Twice { ticket: usize },
@@ -1256,16 +1394,22 @@ pub struct Start {
 }
 
 /// The tickets of the sessions a plan holds, one each in order: every
-/// session its tickets in Doing or Review are on until it is closed or
-/// removed, and every start of one under way or whose outcome isn't known
-/// yet.
-pub fn holding(tickets: &[PlanTicket]) -> Vec<&PlanTicket> {
+/// session its tickets in Doing are on until it is closed or removed, every
+/// one its tickets in Review are on while it is `busy` (starting, working
+/// or blocked: an idle or done one waits on the merge, not on a slot), and
+/// every start of one under way or whose outcome isn't known yet.
+pub fn holding(tickets: &[PlanTicket], busy: impl Fn(&str) -> bool) -> Vec<&PlanTicket> {
     let mut seen = HashSet::new();
     tickets
         .iter()
         .filter(|t| {
-            let on = t.session.as_deref().filter(|_| {
-                t.starting || matches!(t.state, TicketState::Doing | TicketState::Review)
+            let on = t.session.as_deref().filter(|s| {
+                t.starting
+                    || match t.state {
+                        TicketState::Doing => true,
+                        TicketState::Review => busy(s),
+                        _ => false,
+                    }
             });
             match on {
                 Some(s) => seen.insert(s.to_string()),
@@ -1276,8 +1420,8 @@ pub fn holding(tickets: &[PlanTicket]) -> Vec<&PlanTicket> {
 }
 
 /// How many sessions a plan holds ([`holding`]).
-pub fn held(tickets: &[PlanTicket]) -> usize {
-    holding(tickets).len()
+pub fn held(tickets: &[PlanTicket], busy: impl Fn(&str) -> bool) -> usize {
+    holding(tickets, busy).len()
 }
 
 /// How many more sessions `plan` may start now: fewer than its own limit
@@ -1376,8 +1520,9 @@ pub struct Progress {
     pub holding: Vec<String>,
 }
 
-/// Where `tickets`, a plan's, stand.
-pub fn progress(tickets: &[PlanTicket]) -> Progress {
+/// Where `tickets`, a plan's, stand, their sessions `busy` as [`holding`]
+/// reads them.
+pub fn progress(tickets: &[PlanTicket], busy: impl Fn(&str) -> bool) -> Progress {
     let states: HashMap<Uuid, TicketState> = tickets.iter().map(|t| (t.id, t.state)).collect();
     let mut p = Progress::default();
     let mut next: Vec<&PlanTicket> = Vec::new();
@@ -1407,7 +1552,7 @@ pub fn progress(tickets: &[PlanTicket]) -> Progress {
     }
     next.sort_by(|a, b| a.rank.total_cmp(&b.rank));
     p.next = next.iter().map(|t| t.name()).collect();
-    p.holding = holding(tickets).iter().map(|t| t.name()).collect();
+    p.holding = holding(tickets, busy).iter().map(|t| t.name()).collect();
     p
 }
 
@@ -1429,6 +1574,33 @@ pub fn settled(tickets: &[PlanTicket]) -> bool {
         && tickets
             .iter()
             .all(|t| matches!(t.state, TicketState::Done | TicketState::Dropped))
+}
+
+/// How a plan whose work is done closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closing {
+    /// Its goal is met, or every ticket is settled and it has no goal.
+    Now,
+    /// Every ticket is settled and its goal isn't met: its boss has one
+    /// turn to add the work it needs or ask the person, then it closes.
+    AfterTurn,
+}
+
+/// How plan `p`, with `tickets`, closes, when nothing is left of it to
+/// do: running, or paused by Desk (never under the person's own pause),
+/// and its goal met or every ticket settled.
+pub fn closing(p: &Plan, tickets: &[PlanTicket]) -> Option<Closing> {
+    let open = match p.state {
+        PlanState::Running => true,
+        PlanState::Paused => p.paused != Some(Paused::Person),
+        PlanState::Proposed | PlanState::Done | PlanState::Dropped => false,
+    };
+    match (open, p.met.is_some(), settled(tickets)) {
+        (false, _, _) | (true, false, false) => None,
+        (true, true, _) => Some(Closing::Now),
+        (true, false, true) if p.goal_open() => Some(Closing::AfterTurn),
+        (true, false, true) => Some(Closing::Now),
+    }
 }
 
 /// What changing the plan from `applied`, the revision the runner follows,
@@ -1685,6 +1857,161 @@ pub fn describe(before: &Snapshot, after: &Snapshot) -> String {
     }
 }
 
+// ── Reviews ─────────────────────────────────────────────────────────────
+
+/// A pull request on GitHub: `owner/repo#number`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PrRef {
+    pub owner: String,
+    pub repo: String,
+    pub number: i64,
+}
+
+impl PrRef {
+    /// `owner/repo#number`, its names in lowercase as GitHub matches them,
+    /// so one pull request is one `PrRef` however it was spelled.
+    pub fn new(owner: &str, repo: &str, number: i64) -> Self {
+        Self {
+            owner: owner.to_ascii_lowercase(),
+            repo: repo.to_ascii_lowercase(),
+            number,
+        }
+    }
+}
+
+/// What a review session is started to review: a pull request, at its
+/// head as it starts, which its verdict names ([`REVIEW_VERDICT`]), and
+/// the session whose work it is, when its boss runs one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewOf {
+    #[serde(flatten)]
+    pub pr: PrRef,
+    pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_session: Option<Uuid>,
+}
+
+/// A review session as Desk linked it: the pull request it reviews, at
+/// the head it was started at, for the session whose work that is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewLink {
+    pub session: Uuid,
+    pub boss: String,
+    pub pr: PrRef,
+    pub head_sha: Option<String>,
+    pub for_session: Option<Uuid>,
+    /// Desk is done with it: its verdict recorded, or nothing left to
+    /// record ([`crate::store::DeskStore::pr_review_settle`]).
+    pub settled: bool,
+}
+
+/// The worktree a review of `pr` at `head` reads it in, under its
+/// repository's `.worktrees/`: `review-<number>-<short head>`.
+pub fn review_worktree(pr: &PrRef, head: &str) -> String {
+    format!("review-{}-{}", pr.number, &head[..head.len().min(7)])
+}
+
+/// Why a session's own merge of a pull request is refused while a boss
+/// acting fully has it.
+pub const OWN_MERGE: &str = "At Act fully a pull request is merged only by your boss, with \
+crew.github_merge, once a clean review is recorded at its head.";
+
+/// What a session does instead of merging its own pull request.
+pub const OWN_MERGE_INSTEAD: &str = "Don't merge it yourself: tell your boss on your Desk line \
+that it is ready to merge; your boss merges it once it has a clean review at its head.";
+
+/// [`OWN_MERGE`] and [`OWN_MERGE_INSTEAD`], as a refused call says them.
+pub fn own_merge_refused() -> String {
+    format!("{OWN_MERGE} {OWN_MERGE_INSTEAD}")
+}
+
+/// Why a session's push straight to a default branch that pull requests
+/// merge into is refused while a boss acting fully has it.
+pub const DEFAULT_PUSH: &str = "At Act fully the default branch changes only by a pull request \
+your boss merges once a clean review is recorded at its head.";
+
+/// What a session does instead of pushing its default branch.
+pub const DEFAULT_PUSH_INSTEAD: &str = "Push your own branch and open a pull request for it; Desk \
+has it reviewed, and your boss merges it.";
+
+/// [`DEFAULT_PUSH`] and [`DEFAULT_PUSH_INSTEAD`], as a refused call says
+/// them.
+pub fn default_push_refused() -> String {
+    format!("{DEFAULT_PUSH} {DEFAULT_PUSH_INSTEAD}")
+}
+
+impl ReviewOf {
+    /// Why it can't be reviewed as said, when it can't.
+    pub fn check(&self) -> Result<(), String> {
+        let named = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        if !named(&self.pr.owner) || !named(&self.pr.repo) || self.pr.number < 1 {
+            return Err("a review names its pull request as owner, repo and number".into());
+        }
+        match is_sha(&self.head_sha) {
+            true => Ok(()),
+            false => Err("a review names its pull request's head as a full commit SHA".into()),
+        }
+    }
+}
+
+/// What a review session said of a pull request, at the head it reviewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrReview {
+    /// The boss whose review session it was.
+    pub boss: String,
+    #[serde(flatten)]
+    pub pr: PrRef,
+    pub head_sha: String,
+    pub clean: bool,
+    pub by_session: Uuid,
+    pub at: DateTime<Utc>,
+}
+
+/// What Desk adds to a review session's prompt, `{head}` the pull
+/// request's head as it starts: the verdict line its final reply ends with
+/// ([`review_verdict`]).
+pub const REVIEW_VERDICT: &str = "When your review is done, end your final reply with exactly \
+one line of its own naming the commit you reviewed (the pull request's head is {head}): \
+REVIEW: clean {head} when it is ready to merge as it is, or REVIEW: changes {head} when it \
+needs changes.";
+
+/// [`REVIEW_VERDICT`], for a pull request at `head`.
+pub fn review_instruction(head: &str) -> String {
+    REVIEW_VERDICT.replace("{head}", head)
+}
+
+/// The verdict a review's reply ends with ([`REVIEW_VERDICT`]): its last
+/// line reading `REVIEW: clean <sha>` or `REVIEW: changes <sha>`, with the
+/// full SHA of the commit it reviewed, as a model writes it: spaced, in
+/// code or bold, or ending its sentence. `true`: clean.
+pub fn review_verdict(text: &str) -> Option<(bool, String)> {
+    text.lines().rev().find_map(|line| {
+        let bare = line
+            .trim()
+            .trim_matches(|c| matches!(c, '`' | '*'))
+            .trim_end_matches(['.', '\r'])
+            .trim_matches(|c| matches!(c, '`' | '*'));
+        let (word, sha) = bare.strip_prefix("REVIEW: ")?.split_once(' ')?;
+        let clean = match word {
+            "clean" => true,
+            "changes" => false,
+            _ => return None,
+        };
+        is_sha(sha).then(|| (clean, sha.to_string()))
+    })
+}
+
+/// Whether `s` is a full commit SHA, as git spells it: 40 lowercase hex.
+pub fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[cfg(test)]
 #[path = "plan_tests.rs"]
-mod tests;
+pub(crate) mod tests;

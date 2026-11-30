@@ -8,8 +8,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 
-use super::super::tests::{desk, new_session, went_in};
+use super::super::tests::{desk, desk_on, new_session, options, went_in};
 use super::*;
+use crate::computer::boss::PushKind;
 use crate::line::{Delivery, Send, Target, Wait, When};
 use crate::service::Sender;
 use crate::store::build_pool;
@@ -420,6 +421,7 @@ fn start_in(dir: &std::path::Path, group: Option<&str>) -> crate::model::NewSess
         account: None,
         env: Default::default(),
         group: group.map(Into::into),
+        review_of: None,
     }
 }
 
@@ -623,6 +625,265 @@ fn boss_tell(text: &str, to: Uuid) -> Send {
         text: text.into(),
         when: When::Queue,
     }
+}
+
+/// A session Sarah runs whose Desk plugin isn't heard from: what waits for
+/// it is typed in at its prompt. Taken on an hour ago, so input since is
+/// the person's.
+async fn typed_into(d: &Desk, dir: &std::path::Path) -> Uuid {
+    let s = new_session(d, dir).await;
+    hook(
+        d,
+        s.id,
+        json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+    )
+    .await;
+    d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
+        .await
+        .unwrap();
+    d.0.state.lock().charges.rows.get_mut(&s.id).unwrap().since =
+        Utc::now() - chrono::Duration::hours(1);
+    s.id
+}
+
+async fn waiting(d: &Desk, id: Uuid, row: Uuid) -> (Delivery, Option<Wait>) {
+    let thread = d.line_thread(id, None, None).await.unwrap();
+    let m = thread.iter().find(|m| m.id == row).unwrap();
+    (m.delivery, m.waiting)
+}
+
+async fn until_in(d: &Desk, id: Uuid, row: Uuid) {
+    let end = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match waiting(d, id, row).await.0 {
+            Delivery::Delivered | Delivery::Handed => return,
+            Delivery::Queued if tokio::time::Instant::now() < end => {
+                tokio::time::sleep(Duration::from_millis(20)).await
+            }
+            other => panic!("it never went in: {other:?}"),
+        }
+    }
+}
+
+/// The person's keystroke holds the boss's message only within the
+/// boss's hold, and says when that is up: then it goes in, with no prompt
+/// of theirs to free it (MAN-835 waited on a stray byte until one).
+#[tokio::test]
+async fn a_keystroke_holds_the_bosss_message_only_within_the_hold() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let id = typed_into(&d, dir.path()).await;
+        let hold = chrono::Duration::milliseconds(1500);
+        d.set_holds([("sarah".to_string(), hold)].into());
+        let pty = d.attach(id).unwrap();
+        let (viewer, _, _) = pty.attach();
+        viewer.claim();
+        viewer.input(b"hm").unwrap();
+        let k = d.line_keystroke(id).expect("typed within the hold");
+        assert_eq!(k.ends - k.at, hold);
+        let by = By::manager("sarah", "Sarah", "Next.");
+        let m = d
+            .line_send(Sender::Overseer(by), boss_tell("Push it.", id))
+            .await
+            .unwrap();
+        assert_eq!(
+            waiting(&d, id, m.id).await,
+            (Delivery::Queued, Some(Wait::Typing))
+        );
+        until_in(&d, id, m.id).await;
+        assert_eq!(d.line_keystroke(id), None, "its hold is up");
+    })
+    .await;
+}
+
+/// The person's draft, put in its prompt by Desk, is their input for the
+/// wheel and holds what Desk would type in as a draft, never as typing,
+/// with no end but the next turn's start; after it, the boss's messages go
+/// in.
+#[tokio::test]
+async fn a_draft_holds_the_bosss_message_until_the_next_turn_starts() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let id = typed_into(&d, dir.path()).await;
+        assert_eq!(d.wheel_of(id), Some(Wheel::Boss));
+        d.line_draft(id, "About your questions:").unwrap();
+        assert_eq!(d.wheel_of(id), Some(Wheel::Person), "a draft is input");
+        assert_eq!(d.line_keystroke(id), None);
+        let by = By::manager("sarah", "Sarah", "Next.");
+        let m = d
+            .line_send(Sender::Overseer(by), boss_tell("Push it.", id))
+            .await
+            .unwrap();
+        assert_eq!(
+            waiting(&d, id, m.id).await,
+            (Delivery::Queued, Some(Wait::Draft))
+        );
+        // Handed back, the draft still holds it: it has no hold to end.
+        d.hand_back(id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            waiting(&d, id, m.id).await,
+            (Delivery::Queued, Some(Wait::Draft))
+        );
+        // They send it: the turn takes the draft (and overtakes what was
+        // decided before it), and once it ends and the wheel is back the
+        // boss's next message goes in.
+        hook(
+            &d,
+            id,
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "About your questions: go on"}),
+        )
+        .await;
+        assert_ne!(waiting(&d, id, m.id).await.1, Some(Wait::Draft));
+        hook(
+            &d,
+            id,
+            json!({"hook_event_name": "Stop", "last_assistant_message": "Done."}),
+        )
+        .await;
+        d.hand_back(id).await.unwrap();
+        let by = By::manager("sarah", "Sarah", "Next.");
+        let next = d
+            .line_send(Sender::Overseer(by), boss_tell("Then commit it.", id))
+            .await
+            .unwrap();
+        until_in(&d, id, next.id).await;
+    })
+    .await;
+}
+
+/// A desk whose sessions say what they did, then show a prompt their
+/// terminal echoes what it is sent at: a draft shows there.
+async fn prompting_desk(pool: workforce_postgres::PostgresPool, dir: &std::path::Path) -> Desk {
+    let cli = dir.join("prompting-cli");
+    workforce_common::executable::write(
+        &cli,
+        "#!/bin/sh\ni=0\nwhile [ $i -lt 30 ]; do echo \"step $i of the build is done, ok\"; i=$((i+1)); done\nprintf '> '\nexec sleep 60\n",
+    )
+    .unwrap();
+    super::super::tests::logged_desk(pool, dir, cli).await.0
+}
+
+/// A draft put in the prompt of a session Sarah runs, her hold short, and
+/// her message it holds.
+async fn drafted(d: &Desk, dir: &std::path::Path) -> (Uuid, Uuid) {
+    let id = typed_into(d, dir).await;
+    for _ in 0..100 {
+        if d.terminal_text(id, 4000).unwrap().contains("step 29") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    d.set_holds([("sarah".to_string(), chrono::Duration::milliseconds(300))].into());
+    d.line_draft(id, "About your questions: keep the old table")
+        .unwrap();
+    let by = By::manager("sarah", "Sarah", "Next.");
+    let m = d
+        .line_send(Sender::Overseer(by), boss_tell("Push it.", id))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if d.terminal_text(id, 4000)
+            .unwrap()
+            .contains("keep the old table")
+        {
+            return (id, m.id);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the draft never showed");
+}
+
+/// Past the hold, a draft its screen still shows holds on: time alone
+/// never lets the boss's message in over it.
+#[tokio::test]
+async fn a_draft_still_shown_past_the_hold_holds_on() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = prompting_desk(pool, dir.path()).await;
+        let (id, m) = drafted(&d, dir.path()).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            waiting(&d, id, m).await,
+            (Delivery::Queued, Some(Wait::Draft))
+        );
+    })
+    .await;
+}
+
+/// A draft the person clears by hand (Ctrl-U erases it from the screen)
+/// holds no more: the boss's message goes in with no turn started.
+#[tokio::test]
+async fn a_draft_cleared_by_hand_lets_the_bosss_message_in() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = prompting_desk(pool, dir.path()).await;
+        let (id, m) = drafted(&d, dir.path()).await;
+        let pty = d.attach(id).unwrap();
+        let (viewer, _, _) = pty.attach();
+        viewer.claim();
+        viewer.input(b"\x15").unwrap();
+        until_in(&d, id, m).await;
+        assert_eq!(pty.draft_at(), None);
+    })
+    .await;
+}
+
+/// A short draft over two lines holds while its prompt's rows show it, and
+/// once the person clears it the boss's message goes in. Its stand-in
+/// draws the draft in its prompt as a TUI does, and clears it on Ctrl-U.
+#[tokio::test]
+async fn a_short_draft_over_two_lines_holds_until_it_is_cleared() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("composer-cli");
+        workforce_common::executable::write(
+            &cli,
+            "#!/bin/sh\nstty raw -echo\ni=0\n\
+             while [ $i -lt 30 ]; do printf 'step %s of the build is done, ok\\r\\n' $i; i=$((i+1)); done\n\
+             printf '> '\ndrawn=\n\
+             while :; do\n\
+             c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+             [ -z \"$c\" ] && exit 0\n\
+             if [ \"$c\" = 15 ]; then printf '\\r\\033[2K\\033[1A\\r\\033[2K> '; drawn=\n\
+             elif [ -z \"$drawn\" ]; then printf 'Yes.\\r\\n  Go ahead'; drawn=1; fi\n\
+             done\n",
+        )
+        .unwrap();
+        let d = super::super::tests::logged_desk(pool, dir.path(), cli).await.0;
+        let id = typed_into(&d, dir.path()).await;
+        d.set_holds([("sarah".to_string(), chrono::Duration::milliseconds(300))].into());
+        let shown = async |text: &str| {
+            for _ in 0..100 {
+                if d.terminal_text(id, 4000).unwrap().contains(text) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("{text:?} never showed");
+        };
+        shown("step 29").await;
+        d.line_draft(id, "Yes.\nGo ahead").unwrap();
+        shown("Go ahead").await;
+        let by = By::manager("sarah", "Sarah", "Next.");
+        let m = d
+            .line_send(Sender::Overseer(by), boss_tell("Push it.", id))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            waiting(&d, id, m.id).await,
+            (Delivery::Queued, Some(Wait::Draft))
+        );
+        let pty = d.attach(id).unwrap();
+        let (viewer, _, _) = pty.attach();
+        viewer.claim();
+        viewer.input(b"\x15").unwrap();
+        until_in(&d, id, m.id).await;
+    })
+    .await;
 }
 
 /// Let go while the person drives, what the boss said and the person held
@@ -1076,6 +1337,48 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 
+/// Where a bare push goes is what git's `@{push}` says, only while its
+/// config says it plainly.
+#[test]
+fn a_bare_push_goes_where_git_says_only_while_its_config_is_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (own, origin) = (base.join("acme-web"), base.join("origin.git"));
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare"]);
+    git(&own, &["init", "-q", "-b", "feat/x"]);
+    git(
+        &own,
+        &["remote", "add", "origin", &origin.to_string_lossy()],
+    );
+    assert_eq!(push_to(&own), None, "no upstream: git can't say");
+    git(
+        &own,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ],
+    );
+    git(&own, &["push", "-q", "-u", "origin", "feat/x"]);
+    assert_eq!(push_to(&own).as_deref(), Some("origin/feat/x"));
+    git(&own, &["config", "push.default", "matching"]);
+    assert_eq!(push_to(&own), None, "matching pushes every branch");
+    git(&own, &["config", "push.default", "simple"]);
+    git(
+        &own,
+        &["config", "remote.origin.push", "refs/heads/*:refs/heads/*"],
+    );
+    assert_eq!(push_to(&own), None, "a remote's own refspecs");
+}
+
 /// A push is judged by the repository it runs in: the own folder's, on a
 /// branch that isn't the default one. From another repository (another
 /// cwd, a nested one) the boss can't tell what it pushes.
@@ -1124,6 +1427,7 @@ async fn a_push_is_judged_by_the_repository_it_runs_in() {
             d.boss_answerable(s.id, a, "sarah").unwrap_err().to_string(),
             "Desk can't tell which branch this pushes"
         );
+        assert_eq!(d.push_kind(s.id, a, "sarah"), Some(PushKind::Unknown));
         d.decide(s.id, a, Decision::Deny, Some(boss.clone()))
             .unwrap();
         elsewhere.await.unwrap();
@@ -1131,6 +1435,7 @@ async fn a_push_is_judged_by_the_repository_it_runs_in() {
         let here = ask(&own);
         let a = open().await;
         assert_eq!(d.boss_answerable(s.id, a, "sarah"), Ok(()));
+        assert_eq!(d.push_kind(s.id, a, "sarah"), Some(PushKind::OwnBranch));
         d.decide(s.id, a, Decision::Allow, Some(boss)).unwrap();
         assert_eq!(
             here.await.unwrap()["hookSpecificOutput"]["decision"]["behavior"],
@@ -1437,4 +1742,679 @@ async fn an_unknown_release_reason_is_the_bosss_and_an_unreadable_charge_fails_t
         assert!(!d.charge_load().await, "the load fails, as it would unread");
     })
     .await;
+}
+
+/// A boss acting fully cancels the requests it decides itself to close a
+/// session, as its own answer; never one left to the person, nor on a
+/// session it doesn't run, nor below Act fully.
+#[tokio::test]
+async fn a_boss_acting_fully_cancels_only_the_requests_it_decides() {
+    use crate::model::Decision;
+    use crate::open_item::{approval_key, NewItem, OpenKind};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        d.boss_bounds_with(crate::charge::Bounds {
+            home: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let boss = By::manager("sarah", "Sarah", "Its ticket is done.");
+        let refused = |r: Result<Vec<Uuid>, DeskError>| match r {
+            Err(DeskError::Conflict(why) | DeskError::Invalid(why)) => why,
+            other => panic!("not refused: {other:?}"),
+        };
+        let build = ask_permission(&d, s.id, "cargo build");
+        let a = asked(&d, s.id, "cargo build").await;
+        assert_eq!(
+            refused(d.cancel_boss_pending(s.id, &boss).await),
+            "only a boss acting fully cancels a request to close a session"
+        );
+        let fully = crate::charge::FullGrant {
+            anywhere: true,
+            ..Default::default()
+        };
+        d.set_full(HashMap::from([
+            ("sarah".to_string(), fully.clone()),
+            ("mia".to_string(), fully),
+        ]));
+        assert!(refused(d.cancel_boss_pending(s.id, &By::you()).await).contains("only a boss"));
+        let mia = By::manager("mia", "Mia", "Mine now.");
+        assert_eq!(
+            refused(d.cancel_boss_pending(s.id, &mia).await),
+            "it isn't a session this boss runs"
+        );
+
+        // Left to the person: theirs, however the boss closes it.
+        let mut left = NewItem::ask("sarah", OpenKind::Ask, Some(s.id), "It waits on you.");
+        left.dedupe_key = approval_key(&s.id.to_string(), &a.to_string());
+        d.store().item_open(&left).await.unwrap();
+        assert_eq!(
+            refused(d.cancel_boss_pending(s.id, &boss).await),
+            "its request was left to the person; it's theirs to answer"
+        );
+        d.decide(s.id, a, Decision::Deny, Some(By::you())).unwrap();
+        build.await.unwrap();
+
+        // One it decides: denied as its answer, and nothing waits after.
+        let tests = ask_permission(&d, s.id, "cargo test");
+        let a = asked(&d, s.id, "cargo test").await;
+        assert_eq!(d.cancel_boss_pending(s.id, &boss).await.unwrap(), [a]);
+        assert_eq!(
+            tests.await.unwrap()["hookSpecificOutput"]["decision"]["behavior"],
+            "deny"
+        );
+        assert_eq!(
+            d.cancel_boss_pending(s.id, &boss).await.unwrap(),
+            Vec::<Uuid>::new()
+        );
+    })
+    .await;
+}
+
+/// `base/web`, a repository two commits deep: git run in it, and its
+/// first commit, the head its pull request is reviewed at.
+fn reviewed_repo(base: &std::path::Path) -> (std::path::PathBuf, String) {
+    let repo = base.join("web");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q", "-b", "main"]);
+    git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    (repo, head)
+}
+
+fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.email=d@e", "-c", "user.name=d"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn review_of(head: &str, for_session: Option<Uuid>) -> crate::plan::ReviewOf {
+    crate::plan::ReviewOf {
+        pr: crate::plan::PrRef::new("acme", "web", 7),
+        head_sha: head.into(),
+        for_session,
+    }
+}
+
+/// A review session is asked for its verdict at the head it reviews, and
+/// linked to its pull request for the session whose work it is; one named
+/// by a short head is refused.
+#[tokio::test]
+async fn a_review_session_is_asked_for_its_verdict_and_linked_to_its_pull_request() {
+    use crate::plan::{review_instruction, ReviewLink};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (repo, head) = reviewed_repo(&base);
+        let d = desk(pool, &base).await;
+        let by = || By::manager("sarah", "Sarah", "Review it.");
+        let mut new = start_in(&repo, None);
+        new.prompt = Some("Review pull request 7.".into());
+        let work = Uuid::new_v4();
+        new.review_of = Some(review_of(&head, Some(work)));
+        let s = d.create_for(new, &sarah(), by()).await.unwrap();
+        assert_eq!(
+            d.view(s.id).unwrap().last_prompt,
+            Some(format!(
+                "Review pull request 7.\n\n{}",
+                review_instruction(&head)
+            ))
+        );
+        assert_eq!(
+            d.store().pr_review_of(s.id).await.unwrap(),
+            Some(ReviewLink {
+                session: s.id,
+                boss: sarah().id,
+                pr: crate::plan::PrRef::new("acme", "web", 7),
+                head_sha: Some(head.clone()),
+                for_session: Some(work),
+                settled: false,
+            })
+        );
+
+        let mut plain = start_in(&repo, None);
+        plain.prompt = Some("Fix the date picker.".into());
+        let p = d.create_for(plain, &sarah(), by()).await.unwrap();
+        assert_eq!(
+            d.view(p.id).unwrap().last_prompt.as_deref(),
+            Some("Fix the date picker.")
+        );
+        assert_eq!(d.store().pr_review_of(p.id).await.unwrap(), None);
+
+        let mut short = start_in(&repo, None);
+        short.review_of = Some(review_of(&head[..12], None));
+        assert!(matches!(
+            d.create_for(short, &sarah(), by()).await,
+            Err(DeskError::Invalid(_))
+        ));
+    })
+    .await;
+}
+
+/// A review is read in a worktree of its own, detached at the head it
+/// reviews and named for it, whatever worktree its boss names, a ticket's
+/// own among them; a second review of that head is refused while the
+/// first is open, and may start once it is closed.
+#[tokio::test]
+async fn a_review_reads_its_head_in_a_detached_worktree_and_one_head_has_one_open_review() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (repo, head) = reviewed_repo(&base);
+        let d = desk(pool, &base).await;
+        let by = || By::manager("sarah", "Sarah", "Review it.");
+        let mut ticket = start_in(&repo, None);
+        ticket.worktree = Some("des-1".into());
+        let ticket = d.create_for(ticket, &sarah(), by()).await.unwrap();
+        let review = || {
+            let mut new = start_in(&repo, None);
+            new.worktree = Some("des-1".into());
+            new.review_of = Some(review_of(&head, Some(ticket.id)));
+            new
+        };
+        let s = d.create_for(review(), &sarah(), by()).await.unwrap();
+        let folder = repo.join(format!(".worktrees/review-7-{}", &head[..7]));
+        assert_eq!(s.cwd, folder.to_string_lossy(), "never the ticket's own");
+        assert_eq!(s.branch, None);
+        assert_eq!(git_in(&folder, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_in(&folder, &["branch", "--show-current"]), "");
+
+        let again = d.create_for(review(), &sarah(), by()).await.unwrap_err();
+        assert!(
+            matches!(&again, DeskError::Conflict(why) if why.contains("at that head already")),
+            "{again:?}"
+        );
+        d.end(s.id, Some(by())).await.unwrap();
+        let next = d.create_for(review(), &sarah(), by()).await.unwrap();
+        assert_eq!(next.cwd, s.cwd, "its worktree found again at the head");
+    })
+    .await;
+}
+
+/// A review whose session doesn't start leaves nothing behind: no link,
+/// and no worktree it made; one it found there already stays.
+#[tokio::test]
+async fn a_review_that_doesnt_start_leaves_no_link_and_no_worktree_it_made() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (repo, head) = reviewed_repo(&base);
+        crate::store::DeskStore::migrate(&pool).await.unwrap();
+        let mut opts = super::super::tests::options(&base);
+        let nowhere = base.join("no-such-claude");
+        opts.programs = crate::testing::programs(nowhere.clone(), nowhere);
+        let d = Desk::start(
+            crate::store::DeskStore::from_pool(pool),
+            opts,
+            Default::default(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let by = || By::manager("sarah", "Sarah", "Review it.");
+        let review = || {
+            let mut new = start_in(&repo, None);
+            new.review_of = Some(review_of(&head, None));
+            new
+        };
+        let folder = repo.join(format!(".worktrees/review-7-{}", &head[..7]));
+        d.create_for(review(), &sarah(), by()).await.unwrap_err();
+        assert!(!folder.exists(), "the worktree it made is removed");
+        assert!(d
+            .store()
+            .pr_reviews_at(
+                &sarah().id,
+                &crate::plan::PrRef::new("acme", "web", 7),
+                &head
+            )
+            .await
+            .unwrap()
+            .is_empty());
+
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &folder.to_string_lossy(),
+                &head,
+            ],
+        );
+        d.create_for(review(), &sarah(), by()).await.unwrap_err();
+        assert!(folder.exists(), "one it found stays");
+    })
+    .await;
+}
+
+/// A session's own merge is refused before it runs while a boss acting
+/// fully has it, in a mode that asks nothing too, and whatever else the
+/// command runs; not while the person is in it, nor under a boss that
+/// doesn't act fully, nor what only reads.
+#[tokio::test]
+async fn a_sessions_own_merge_is_refused_before_it_runs_under_a_boss_acting_fully() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let call = |command: &str| {
+            json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
+                "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": command}})
+        };
+        let refused = |answer: &Value| answer["hookSpecificOutput"]["permissionDecision"] == "deny";
+        let s = d.create(start_in(dir.path(), None), None).await.unwrap();
+        idle(&d, s.id).await;
+        d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        let merge = "git push && gh pr merge 7 --squash";
+        assert!(
+            !refused(&hook(&d, s.id, call(merge)).await),
+            "she doesn't act fully"
+        );
+
+        d.set_full(HashMap::from([(
+            sarah().id,
+            charge::FullGrant {
+                anywhere: true,
+                unbound: true,
+                ..Default::default()
+            },
+        )]));
+        let answer = hook(&d, s.id, call(merge)).await;
+        assert!(refused(&answer), "{answer}");
+        let why = answer["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            why.contains(crate::plan::OWN_MERGE) && why.contains(crate::plan::OWN_MERGE_INSTEAD),
+            "{why}"
+        );
+        assert!(!refused(&hook(&d, s.id, call("gh pr view 7")).await));
+        let token = d.0.state.lock().live[&s.id].token.clone();
+        assert_eq!(
+            d.gh_asked(s.id, &token, "gh 'pr' 'merge' '7'").await,
+            Some(Some(crate::plan::own_merge_refused())),
+            "a Codex session's gh is told the same"
+        );
+        assert_eq!(
+            d.gh_asked(s.id, "not-its-token", "gh pr merge 7").await,
+            None
+        );
+
+        d.person_typing(s.id).unwrap();
+        assert!(
+            !refused(&hook(&d, s.id, call(merge)).await),
+            "the person is in it"
+        );
+    })
+    .await;
+}
+
+/// `base/name` on `feat/x` off `main`, its `origin` at `url`; `origin`
+/// has `main` already, as its `origin/HEAD`, when `published`.
+fn pushing_repo(
+    base: &std::path::Path,
+    name: &str,
+    url: &str,
+    published: Option<&str>,
+) -> std::path::PathBuf {
+    let repo = base.join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q", "-b", published.unwrap_or("main")]);
+    git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    git_in(&repo, &["remote", "add", "origin", url]);
+    if let Some(default) = published {
+        let tip = format!("refs/remotes/origin/{default}");
+        git_in(&repo, &["update-ref", &tip, "HEAD"]);
+        git_in(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", &tip]);
+    }
+    git_in(&repo, &["switch", "-q", "-c", "feat/x"]);
+    repo
+}
+
+/// A `gh` under `base` whose `gh api <endpoint>` prints what `answers`
+/// gives that endpoint and fails for any other, each endpoint it is asked
+/// written to `base`'s `asked`; the folder it is in.
+fn gh_answering(base: &std::path::Path, answers: &[(&str, &str)]) -> std::path::PathBuf {
+    let tools = base.join("tools");
+    let said = base.join("github");
+    std::fs::create_dir_all(&said).unwrap();
+    std::fs::create_dir_all(&tools).unwrap();
+    for (endpoint, answer) in answers {
+        std::fs::write(said.join(endpoint.replace('/', "_")), answer).unwrap();
+    }
+    workforce_common::executable::write(
+        &tools.join("gh"),
+        format!(
+            "#!/bin/sh\necho \"$2\" >> '{}'\nf='{}'/$(printf %s \"$2\" | tr / _)\n[ \"$1\" = api ] && [ -f \"$f\" ] && exec cat \"$f\"\nexit 1\n",
+            base.join("asked").display(),
+            said.display()
+        ),
+    )
+    .unwrap();
+    tools
+}
+
+/// Under a boss acting fully, a push straight to a default branch GitHub
+/// requires a pull request for (by a ruleset or its classic protection)
+/// is refused before it runs, in a mode that asks nothing, GitHub asked
+/// once for a while; one GitHub doesn't protect so, or can't say about, a
+/// release branch, a repository that isn't on GitHub, or its first push
+/// isn't, nor anything while the person is in the session.
+#[tokio::test]
+async fn a_push_straight_to_a_default_branch_github_protects_is_refused_before_it_runs() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let tools = gh_answering(
+            &base,
+            &[
+                (
+                    "repos/acme/web/rules/branches/main",
+                    r#"[{"type":"deletion"},{"type":"pull_request","parameters":{}}]"#,
+                ),
+                ("repos/acme/classic/rules/branches/main", "[]"),
+                (
+                    "repos/acme/classic/branches/main/protection",
+                    r#"{"required_pull_request_reviews":{"required_approving_review_count":1}}"#,
+                ),
+                ("repos/acme/checked/rules/branches/main", "[]"),
+                (
+                    "repos/acme/checked/branches/main/protection",
+                    r#"{"required_status_checks":{"strict":true,"contexts":["ci"]}}"#,
+                ),
+                ("repos/acme/open/rules/branches/main", "[]"),
+                (
+                    "repos/acme/hash/rules/branches/main%231%25",
+                    r#"[{"type":"pull_request","parameters":{}}]"#,
+                ),
+            ],
+        );
+        let mut o = options(&base);
+        o.env
+            .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+        let d = desk_on(pool, o).await;
+        d.boss_bounds_with(crate::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        d.set_full(HashMap::from([(
+            sarah().id,
+            charge::FullGrant {
+                anywhere: true,
+                unbound: true,
+                ..Default::default()
+            },
+        )]));
+        let session = async |repo: &std::path::Path| {
+            let s = d.create(start_in(repo, None), None).await.unwrap();
+            idle(&d, s.id).await;
+            d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
+                .await
+                .unwrap();
+            s.id
+        };
+        let refused = async |id: Uuid, command: &str| {
+            let call = json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
+                "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": command}});
+            let answer = hook(&d, id, call).await;
+            (answer["hookSpecificOutput"]["permissionDecision"] == "deny").then(|| {
+                answer["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+        };
+        let github = |name: &str| format!("https://github.com/acme/{name}.git");
+        let web = session(&pushing_repo(&base, "web", &github("web"), Some("main"))).await;
+        for _ in 0..2 {
+            assert_eq!(
+                refused(web, "git push origin HEAD:main").await,
+                Some(crate::plan::default_push_refused())
+            );
+        }
+        let asked = std::fs::read_to_string(base.join("asked")).unwrap();
+        let mut asked: Vec<&str> = asked.lines().collect();
+        asked.sort_unstable();
+        assert_eq!(
+            asked,
+            [
+                "repos/acme/web/branches/main/protection",
+                "repos/acme/web/rules/branches/main",
+            ],
+            "GitHub asked once"
+        );
+        assert_eq!(
+            refused(web, "timeout 60 sh -c 'git -C . push origin main'").await,
+            Some(crate::plan::default_push_refused()),
+            "however it is run"
+        );
+        assert_eq!(refused(web, "git push origin feat/x").await, None);
+        assert_eq!(
+            refused(web, "git push origin HEAD:release-2026").await,
+            None,
+            "a release branch isn't the default one"
+        );
+        let local = base.join("origin.git").to_string_lossy().into_owned();
+        let elsewhere = session(&pushing_repo(&base, "api", &local, Some("main"))).await;
+        assert_eq!(
+            refused(elsewhere, "git push origin HEAD:main").await,
+            None,
+            "no pull requests where it isn't on GitHub"
+        );
+        for (name, refusal, what) in [
+            ("classic", Some(crate::plan::default_push_refused()), "classic protection"),
+            ("checked", None, "protected without pull requests"),
+            ("open", None, "unprotected"),
+            ("down", None, "GitHub can't say"),
+        ] {
+            let id = session(&pushing_repo(&base, name, &github(name), Some("main"))).await;
+            assert_eq!(refused(id, "git push origin HEAD:main").await, refusal, "{what}");
+        }
+        let hash = pushing_repo(&base, "hash", &github("hash"), Some("main#1%"));
+        let hash = session(&hash).await;
+        assert_eq!(
+            refused(hash, "git push origin HEAD:main#1%").await,
+            Some(crate::plan::default_push_refused()),
+            "a branch GitHub is asked about however it is spelled"
+        );
+
+        // `git -C` and a `cd` before it push from the repository they lead
+        // to, from where the session runs; from a folder that isn't one,
+        // the session's own.
+        std::fs::create_dir_all(base.join("plain")).unwrap();
+        for (id, command, refusal, what) in [
+            (web, "git -C ../open push origin HEAD:main", None, "an unprotected one"),
+            (
+                elsewhere,
+                "git -C ../web push origin HEAD:main",
+                Some(crate::plan::default_push_refused()),
+                "a protected one",
+            ),
+            (
+                web,
+                "git -C ../plain push origin HEAD:main",
+                Some(crate::plan::default_push_refused()),
+                "not a repository",
+            ),
+            (elsewhere, "git -C ../plain push origin HEAD:main", None, "not a repository"),
+            (
+                elsewhere,
+                "cd ../web && git push origin HEAD:main",
+                Some(crate::plan::default_push_refused()),
+                "a cd to a protected one",
+            ),
+            (web, "cd ../open; git push origin HEAD:main", None, "a cd to an unprotected one"),
+        ] {
+            assert_eq!(refused(id, command).await, refusal, "{what}: {command}");
+        }
+
+        let fresh = session(&pushing_repo(&base, "new", &github("new"), None)).await;
+        assert_eq!(
+            refused(fresh, "git push origin HEAD:main").await,
+            None,
+            "a new repository's first push"
+        );
+
+        d.0.state.lock().live.get_mut(&web).unwrap().moved = true;
+        assert_eq!(
+            refused(web, "git push origin HEAD:main").await,
+            Some(crate::plan::default_push_refused()),
+            "where it runs unknown: the session's folder"
+        );
+
+        d.person_typing(web).unwrap();
+        assert_eq!(
+            refused(web, "git push origin HEAD:main").await,
+            None,
+            "the person is in it"
+        );
+    })
+    .await;
+}
+
+/// An alias is read whole, a value of many lines too, as `-z` gives it.
+#[test]
+fn a_git_alias_is_read_whole_however_many_lines_it_has() {
+    let aliases = super::aliases_of("alias.st\nstatus\0alias.pf\n!f() {\n  git push -f\n}; f\0");
+    assert_eq!(aliases["st"], "status");
+    assert_eq!(aliases["pf"], "!f() {\n  git push -f\n}; f");
+}
+
+/// Git's command list is read a command a line, whatever surrounds it.
+#[test]
+fn git_says_its_commands_a_line_each() {
+    let listed = super::commands_of("add\npush\n  send-pack \n\nlfs\n");
+    assert_eq!(
+        listed,
+        ["add", "push", "send-pack", "lfs"].map(String::from).into()
+    );
+}
+
+/// Git says its own commands, and those a session's login shell finds,
+/// in its folder: a path its profile adds, or a relative one, included.
+#[cfg(unix)]
+#[test]
+fn git_says_its_own_commands_and_those_the_sessions_shell_finds() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let external = |dir: &std::path::Path, name: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        let at = dir.join(name);
+        std::fs::write(&at, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    external(&home.path().join("profiled"), "git-profiled");
+    external(&work.path().join("bin"), "git-here");
+    // Only a login shell reads it.
+    std::fs::write(
+        home.path().join(".profile"),
+        format!("PATH=\"{}/profiled:$PATH\"\n", home.path().display()),
+    )
+    .unwrap();
+    let env = std::collections::BTreeMap::from([
+        ("HOME".to_string(), home.path().display().to_string()),
+        ("PATH".to_string(), "bin:/usr/bin:/bin".to_string()),
+    ]);
+    let commands =
+        super::git_commands("/bin/sh", work.path(), &env).expect("git says its commands");
+    assert!(commands.contains("push") && commands.contains("send-pack"));
+    assert!(commands.contains("profiled"), "one its profile's path has");
+    assert!(commands.contains("here"), "one a relative path finds there");
+    assert_eq!(
+        super::git_commands("/nonexistent/sh", work.path(), &env),
+        None
+    );
+}
+
+/// A desk whose environment Desk Helper says is the person's login one
+/// ([`super::super::LOGIN_ENV_READ`]) when `read`.
+async fn desk_read(
+    pool: workforce_postgres::PostgresPool,
+    dir: &std::path::Path,
+    read: bool,
+) -> Desk {
+    let mut o = options(dir);
+    if read {
+        o.env
+            .insert(super::super::LOGIN_ENV_READ.into(), "1".into());
+    }
+    desk_on(pool, o).await
+}
+
+/// Where Desk Helper read the login environment, a Codex session a boss
+/// starts runs its commands in a plain shell, its `gh` Desk's whatever the
+/// profiles say; the person's own in their login shell; and what said so
+/// is never passed on.
+#[tokio::test]
+async fn only_a_session_a_boss_starts_runs_its_commands_in_a_plain_shell() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk_read(pool, dir.path(), true).await;
+        assert!(!d.login_env().contains_key(super::super::LOGIN_ENV_READ));
+        let by = By::manager("sarah", "Sarah", "Acme's web upgrade");
+        let started = d
+            .create_for(start_in(dir.path(), None), &sarah(), by)
+            .await
+            .unwrap();
+        assert_eq!(
+            d.command_shell(started.id),
+            crate::codex::CommandShell::Plain
+        );
+        let own = d.create(start_in(dir.path(), None), None).await.unwrap();
+        assert_eq!(d.command_shell(own.id), crate::codex::CommandShell::Login);
+    })
+    .await;
+}
+
+/// Where Desk Helper didn't say it read the login environment (a hub run
+/// by hand, an older Desk Helper, a login shell it couldn't read), even a
+/// session a boss starts keeps the login shell, its commands finding the
+/// person's tools.
+#[tokio::test]
+async fn a_login_environment_desk_helper_didnt_read_keeps_the_login_shell() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk_read(pool, dir.path(), false).await;
+        let by = By::manager("sarah", "Sarah", "Acme's web upgrade");
+        let started = d
+            .create_for(start_in(dir.path(), None), &sarah(), by)
+            .await
+            .unwrap();
+        assert_eq!(
+            d.command_shell(started.id),
+            crate::codex::CommandShell::Login
+        );
+    })
+    .await;
+}
+
+/// A command's output is read as it prints it, so one that prints more
+/// than a pipe holds ends, and is heard whole, long before its deadline.
+#[test]
+fn a_long_answer_is_read_as_it_is_printed() {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", "head -c 300000 /dev/zero | tr '\\0' a"]);
+    let started = std::time::Instant::now();
+    let out = super::output_until(cmd, started + Duration::from_secs(20)).unwrap();
+    assert_eq!(out.len(), 300_000);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
 }

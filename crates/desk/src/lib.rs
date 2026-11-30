@@ -54,6 +54,7 @@ pub mod find;
 mod first_run;
 pub mod floor;
 pub mod folders;
+mod gh_shim;
 pub mod gist;
 pub mod github_sync;
 pub mod goal;
@@ -61,7 +62,10 @@ pub mod goal_store;
 pub mod grant;
 mod grant_api;
 pub mod grant_store;
+pub mod handed;
+pub mod handed_store;
 pub mod handoff;
+pub mod hold_store;
 pub mod holder;
 pub mod identity;
 pub mod issues;
@@ -69,6 +73,7 @@ pub mod knows;
 mod knows_api;
 pub mod knows_collect;
 pub mod knows_items;
+pub mod knows_outside;
 pub mod knows_store;
 pub mod leader;
 pub mod ledger;
@@ -98,7 +103,9 @@ pub mod picture;
 pub mod picture_store;
 pub mod plan;
 mod plan_api;
+pub mod plan_group;
 pub mod plan_store;
+pub mod pr_review_store;
 pub mod preference;
 pub mod preference_store;
 mod procs;
@@ -134,7 +141,7 @@ pub mod update_store;
 pub mod update_write;
 pub mod usage;
 mod vt;
-mod worktree;
+pub mod worktree;
 
 pub use adopt::HubInternal;
 pub use api::{router, sessions_router, Authorize};
@@ -164,7 +171,7 @@ pub use service::{
     HolderOptions, Import, Imported, KeptSession, Layout, LedgerPage, LineError, MemoryHitView,
     MemorySearch, NewTerminal, Options, Removal, Removed, RestorePolicy, Sender as LineSender,
     SessionMcp, SessionMemory, SpendQuery, TerminalPatch, TerminalState, TerminalView, Ungrouped,
-    UNGROUPED,
+    UNGROUPED, UNGROUPED_NAME,
 };
 pub use service::{AccountAnswer, AccountMoment, AccountRead};
 pub use service::{
@@ -172,8 +179,8 @@ pub use service::{
     NewTicket, StartText, TicketPatch, TicketQuery, TicketView,
 };
 pub use service::{
-    Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView, StartRefused,
-    Started,
+    Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView, Regrouped,
+    StartRefused, Started,
 };
 pub use service::{CommentPost, FileBytes, PostVia, READ_FRESH};
 pub use service::{EffectView, HandoverView, MoveAsk, MoveCommit, MoveDone, MovePreview, SentNote};

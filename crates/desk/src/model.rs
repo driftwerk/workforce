@@ -33,6 +33,13 @@ impl SessionState {
         )
     }
 
+    /// At work: starting, working, or waiting on a request of its own. It
+    /// holds one of its boss's slots, and its plan ticket in Review holds
+    /// one of the plan's.
+    pub fn busy(self) -> bool {
+        matches!(self, Self::Starting | Self::Working | Self::Blocked)
+    }
+
     /// The state a running session is recorded in once its process is gone
     /// without having ended on its own (hub restart, reboot, crash).
     pub fn after_loss(self) -> Self {
@@ -168,7 +175,17 @@ impl PendingApproval {
     pub fn key(&self) -> String {
         self.id.to_string()
     }
+
+    /// Whether it only says its session waits in its terminal on what Desk
+    /// can't answer: the one request only the person can answer, there.
+    pub fn in_terminal(&self) -> bool {
+        !self.answerable && self.detail.starts_with(IN_TERMINAL)
+    }
 }
+
+/// What a request only its terminal shows says, when nothing says what it
+/// is ([`PendingApproval::in_terminal`]).
+pub const IN_TERMINAL: &str = "Answer in the terminal";
 
 /// A session's request in full, as its engine sent it.
 #[derive(Debug, Clone, PartialEq)]
@@ -250,14 +267,24 @@ pub struct SessionView {
     #[serde(skip)]
     pub reading: bool,
     /// How its last turn ended when an API error ended it: the plan's
-    /// limit, or another failure ([`crate::limit`]). Cleared once it is
-    /// asked again.
+    /// limit, or another failure ([`crate::limit`]); or how its run failed
+    /// apart from its turns (a Codex session that never came up, or that
+    /// Desk lost sight of). Cleared once it is asked again.
     #[serde(skip)]
     pub failure: Option<crate::limit::TurnFailure>,
+    /// Its [`Self::failure`] in plain words, as its card, its ticket and its
+    /// boss say it: none while Desk still reads what a rate limit was, nor
+    /// once it is closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
     /// The mode that doesn't ask (auto, bypass) an unbound boss started it
     /// in, while it runs in it: shown on its card.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::mode::Mode>,
+    /// Codex only: whether its sandbox's network is on, as Codex said it
+    /// runs its thread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<bool>,
     /// Why what it waits on (`pending`) is the person's to answer though a
     /// boss runs it, in a few words; absent while the boss has it, or no
     /// boss runs it. Its badge says "Waiting on you" while it is set.
@@ -487,9 +514,11 @@ impl SessionView {
             interrupted: false,
             reading: false,
             mode: None,
+            network: None,
             waits_on_you: None,
             boss_has: None,
             failure: None,
+            failed: None,
             exited: None,
             deps: None,
             waits: None,
@@ -593,6 +622,10 @@ pub enum DeskEvent {
     Plan {
         plan: Box<crate::service::PlanSummary>,
     },
+    /// A finished or ended plan was removed: its tickets stay, as no plan's.
+    PlanRemoved {
+        id: Uuid,
+    },
     /// A handover note's draft changed: its old boss wrote it.
     Handover {
         handover: Box<crate::moves::Handover>,
@@ -666,6 +699,11 @@ pub struct NewSession {
     /// sessions go.
     #[serde(default)]
     pub group: Option<String>,
+    /// The pull request it is started to review: Desk asks it for its
+    /// verdict on that head ([`crate::plan::REVIEW_VERDICT`]) and keeps
+    /// the link a review is recorded from.
+    #[serde(default)]
+    pub review_of: Option<crate::plan::ReviewOf>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

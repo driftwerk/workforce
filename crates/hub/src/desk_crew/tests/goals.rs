@@ -4,7 +4,8 @@
 //! the session already on the work is taken on and starts nothing; the
 //! goal's ticket is held until it is met; facts reach every turn; the goal
 //! and its result change only on the person's answer to the very proposal
-//! asked; settled tickets don't finish an unmet goal; and work sent with no
+//! asked; settled tickets finish an unmet goal after its boss's turn, said
+//! not read met; and work sent with no
 //! goal saved is said at once.
 
 use super::*;
@@ -68,6 +69,25 @@ pub(super) async fn boss_until(
     gh: &wiremock::MockServer,
     stop: CancellationToken,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
+    let d = desk_running(
+        pool,
+        dir,
+        Default::default(),
+        installed_cli(dir),
+        not_installed(dir),
+    )
+    .await;
+    boss_over(dir, d, oversight, gh, stop).await
+}
+
+/// [`boss_until`] over the desk `d`.
+pub(super) async fn boss_over(
+    dir: &Path,
+    d: Desk,
+    oversight: &str,
+    gh: &wiremock::MockServer,
+    stop: CancellationToken,
+) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let uri = gh.uri();
     let (overseer, llm) = agent_configured(dir, "desk", "ok", &[], |c| {
         c.github.base_url = uri;
@@ -84,14 +104,6 @@ pub(super) async fn boss_until(
         .unwrap();
     write_config(&overseer, oversight);
     let state = hub(std::slice::from_ref(&overseer));
-    let d = desk_running(
-        pool,
-        dir,
-        Default::default(),
-        installed_cli(dir),
-        not_installed(dir),
-    )
-    .await;
     let dm = overseer
         .sessions
         .get_or_create(DESK_CHANNEL, PERSON, "desk")
@@ -304,8 +316,9 @@ async fn a_goal_the_person_agreed_is_kept_by_desk_until_it_is_met() {
             .unwrap()
             .starts_with("No question of yours proposed that it is met"));
 
-        // Every ticket settled while the goal isn't met: the plan runs on,
-        // and its turn is told once.
+        // Every ticket settled while the goal isn't met: its turn is told so,
+        // and with nothing more done for it the plan finishes, said once in
+        // the DM as not read met.
         d.move_ticket(
             ticket,
             workforce_desk::Move { state: TicketState::Done, before: None, after: None },
@@ -314,9 +327,14 @@ async fn a_goal_the_person_agreed_is_kept_by_desk_until_it_is_met() {
         .await
         .unwrap();
         let unmet = "Every ticket is settled but the goal isn't met";
+        // This turn, or the runner pass's closing turn that saw it first.
         crew.plan_turn_now(id, vec!["MAN-1 is done.".into()]).await;
-        crew.plan_turn_now(id, vec!["Still done.".into()]).await;
-        assert_eq!(d.plan(id).await.unwrap().summary.plan.state, PlanState::Running);
+        eventually("the plan finished", async || {
+            (d.plan(id).await.ok()?.summary.plan.state == PlanState::Done).then_some(())
+        })
+        .await;
+        let p = d.plan(id).await.unwrap().summary.plan;
+        assert!(p.met.is_none(), "never read met");
         let bodies: Vec<String> = llm
             .received_requests()
             .await
@@ -324,14 +342,16 @@ async fn a_goal_the_person_agreed_is_kept_by_desk_until_it_is_met() {
             .iter()
             .map(|r| String::from_utf8_lossy(&r.body).to_string())
             .collect();
-        let turn = |marker: &str| -> Vec<&String> {
-            bodies.iter().filter(|b| b.contains(marker)).collect()
-        };
-        assert!(turn("MAN-1 is done.").iter().any(|b| b.contains(unmet)));
-        assert!(!turn("Still done.").is_empty());
+        let turns = bodies
+            .iter()
+            .filter(|b| b.contains(unmet) && b.contains("“Not read met:”"))
+            .count();
+        assert!(turns >= 1, "its one closing turn was told so");
+        crew.plan_turn_now(id, vec!["Still done.".into()]).await;
+        let again = llm.received_requests().await.unwrap();
         assert!(
-            turn("Still done.").iter().all(|b| b.matches(unmet).count() <= 1),
-            "told once"
+            !again.iter().any(|r| String::from_utf8_lossy(&r.body).contains("Still done.")),
+            "a finished plan has no turn left"
         );
     })
     .await;
@@ -394,6 +414,22 @@ async fn github_turning_green() -> wiremock::MockServer {
     gh
 }
 
+/// acme/web's CI on main, red in `gh` until now, green from now on.
+async fn ci_turns_green(gh: &wiremock::MockServer) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let now = chrono::Utc::now().to_rfc3339();
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/web/actions/runs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1, "workflow_runs": [{ "id": 9, "name": "CI", "head_branch": "main",
+            "status": "completed", "conclusion": "success", "run_number": 9,
+            "created_at": now, "run_started_at": now, "updated_at": now }] })))
+        .with_priority(1)
+        .mount(gh)
+        .await;
+}
+
 /// A session of the boss's on `folder`, working on `goal`.
 async fn session_on(
     boss: &AgentService,
@@ -444,11 +480,20 @@ async fn asked(d: &Desk, id: uuid::Uuid) -> uuid::Uuid {
 /// The person writes `text` in a thread of `boss`'s DM.
 fn person_says_in_a_thread(boss: &AgentService, text: &str) {
     let channel = workforce_core::desk::dm_thread_channel(&uuid::Uuid::new_v4().to_string());
+    says_in_thread(boss, &channel, text, true);
+}
+
+/// The person, else the boss, writes `text` in the DM thread `channel`.
+fn says_in_thread(boss: &AgentService, channel: &str, text: &str, person: bool) {
     let mut thread = boss
         .sessions
-        .get_or_create(&channel, PERSON, "desk")
+        .get_or_create(channel, PERSON, "desk")
         .unwrap();
-    thread.add_user_message(text, None);
+    if person {
+        thread.add_user_message(text, None);
+    } else {
+        thread.add_assistant_message(text, 0);
+    }
     boss.sessions.save(&thread).unwrap();
     boss.sessions
         .append_to_archive(&thread.id, thread.messages.last().unwrap())
@@ -652,6 +697,243 @@ async fn a_goal_the_person_changes_themselves_applies_on_their_words() {
         let p = d.plan(id).await.unwrap().summary.plan;
         assert_eq!(p.goal, "Keep the docs build green and fast");
         assert!(!p.awaiting(), "their own words approve it");
+    })
+    .await;
+}
+
+/// The boss proposes a new goal and result in its DM, as a table; the
+/// person's plain "yes" right after it replaces both (DW-757), as their
+/// "ok" in a thread does to one proposed there, and the goal checks then
+/// measure the new result. A reply that isn't plainly to that proposal,
+/// or a goal it didn't say, still refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_plain_yes_to_the_bosss_proposal_in_the_dm_replaces_the_goal() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let gh = github().await;
+        let (overseer, crew, d, _llm) = boss_on(&base, pool, ACTS, &gh).await;
+        let s = session_on(&overseer, &d, &base.to_string_lossy(), "Fix the docs build").await;
+        let id = agreed_plan(&overseer, &s, judged()).await;
+        let goal = "Keep acme/web's CI green on main";
+        let proposal = "**Proposed done-when goal:**\n\n| Goal | Done when |\n|---|---|\n| Keep acme/web’s CI green on main | **Done when CI on main is green** |\n\nYes, or change it?";
+        let change = |goal: &str, said: &str| {
+            json!({ "plan_id": id.to_string(), "goal": goal, "result": green("acme/web", 1),
+                    "person_said": said, "why": "They agreed." })
+        };
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+
+        pause().await;
+        boss_says(&overseer, proposal);
+        pause().await;
+        person_says(&overseer, "yes");
+        pause().await;
+        person_says(&overseer, "hmm, wait a moment");
+        let r = run(&overseer, "crew.plan_update", change(goal, "yes")).await;
+        assert!(!r.success, "more came after the yes: {r:?}");
+        let why = r.error.unwrap();
+        assert!(why.contains("Propose the change to them in your DM"), "{why}");
+        assert!(why.contains("never about this check"), "{why}");
+
+        // A "no", a yes to a message that asked more, and a yes on another
+        // item's buttons don't agree to it.
+        let button = format!("{}Shall I merge #5?”: Yes", workforce_desk::goal::ANSWER_LEAD);
+        let asks_more = format!("Shall I merge #5 first?\n\n{proposal}");
+        for (asked, reply, why) in [
+            (proposal, "no", "Propose the change"),
+            (asks_more.as_str(), "yes", "asked more than this change"),
+            (proposal, button.as_str(), "Propose the change"),
+        ] {
+            pause().await;
+            boss_says(&overseer, asked);
+            pause().await;
+            person_says(&overseer, reply);
+            let r = run(&overseer, "crew.plan_update", change(goal, "yes")).await;
+            assert!(!r.success, "{reply}: {r:?}");
+            let err = r.error.unwrap();
+            assert!(err.contains(why), "{reply}: {err}");
+        }
+
+        pause().await;
+        boss_says(&overseer, proposal);
+        pause().await;
+        person_says(&overseer, "Yes.");
+        let r = run(&overseer, "crew.plan_update", change("Ship the docs", "yes")).await;
+        assert!(!r.success, "{r:?}");
+        let why = r.error.unwrap();
+        assert!(why.contains("doesn't say the goal “Ship the docs”"), "{why}");
+        assert_eq!(d.plan(id).await.unwrap().summary.plan.goal, "Keep the docs build green");
+
+        let r = run(&overseer, "crew.plan_update", change(goal, "yes")).await;
+        assert!(r.success, "{r:?}");
+        let p = d.plan(id).await.unwrap().summary.plan;
+        assert_eq!(p.goal, goal);
+        assert_eq!(p.result.as_ref().map(|r| r.words.as_str()), Some("Done when CI on main is green"));
+        assert!(!p.awaiting(), "their yes applies it");
+        assert!(p.met.is_none(), "red as it was changed");
+
+        // Proposed in a thread of the DM, answered there.
+        let thread = workforce_core::desk::dm_thread_channel(&uuid::Uuid::new_v4().to_string());
+        let wider = "Keep acme/web's CI green on main and the docs built";
+        let in_thread = format!("How about this goal?\n\n| Goal |\n|---|\n| {wider} |");
+        pause().await;
+        says_in_thread(&overseer, &thread, &in_thread, false);
+        pause().await;
+        says_in_thread(&overseer, &thread, "ok", true);
+        pause().await;
+        says_in_thread(&overseer, &thread, "and the API docs too?", true);
+        let r = run(&overseer, "crew.plan_update", change(wider, "ok")).await;
+        assert!(!r.success, "more came after the ok: {r:?}");
+        pause().await;
+        says_in_thread(&overseer, &thread, &in_thread, false);
+        pause().await;
+        says_in_thread(&overseer, &thread, "ok", true);
+        let r = run(&overseer, "crew.plan_update", change(wider, "ok")).await;
+        assert!(r.success, "{r:?}");
+        let p = d.plan(id).await.unwrap().summary.plan;
+        assert_eq!(p.goal, wider);
+        assert!(!p.awaiting(), "their ok applies it");
+        // The DM's yes, applied already, doesn't change it back.
+        let r = run(&overseer, "crew.plan_update", change(goal, "yes")).await;
+        assert!(!r.success, "{r:?}");
+        assert_eq!(d.plan(id).await.unwrap().summary.plan.goal, wider);
+
+        ci_turns_green(&gh).await;
+        crew.plan_turn_now(id, vec!["A turn of its session ended.".into()])
+            .await;
+        let p = d.plan(id).await.unwrap().summary.plan;
+        assert_eq!(
+            p.met.as_ref().map(|m| m.by),
+            Some(workforce_desk::goal::MetBy::Result),
+            "measured by the new result"
+        );
+    })
+    .await;
+}
+
+/// The person's replies on every path: an answer to the boss's question,
+/// a first goal agreed and work started on their word. A "no" never says
+/// yes, whatever its length; one that is neither is said to be unclear; a
+/// short yes counts in its many words, and a longer one on its own words.
+const REPLIES: [(&str, Option<&str>); 6] = [
+    ("no", Some("doesn't agree to it")),
+    ("not yet", Some("doesn't agree to it")),
+    (
+        "hmm",
+        Some("couldn't read the person's “hmm” as a clear yes"),
+    ),
+    ("ok", None),
+    ("go for it", None),
+    ("Yes, that looks right to me", None),
+];
+
+/// Replies that ask for a change to what was put to them: never a yes to
+/// it as it stands, answering or agreeing work.
+const CHANGES_IT: [(&str, Option<&str>); 2] = [
+    (
+        "Sure, drop the staging part",
+        Some("couldn't read the person's “Sure, drop the staging part” as a clear yes"),
+    ),
+    (
+        "Yes start it, skip the deploy step",
+        Some("couldn't read the person's “Yes start it, skip the deploy step” as a clear yes"),
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_never_answers_or_agrees_on_any_path_and_a_longer_yes_does() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.to_string_lossy().to_string();
+        let gh = github().await;
+        let (overseer, crew, d, _llm) = boss_on(&base, pool, ACTS, &gh).await;
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+        let check = |r: &workforce_agent::tools::ToolResult, said: &str, refused: Option<&str>| {
+            match refused {
+                Some(why) => {
+                    assert!(!r.success, "{said}: {r:?}");
+                    let err = r.error.clone().unwrap();
+                    assert!(err.contains(why), "{said}: {err}");
+                }
+                None => assert!(r.success, "{said}: {r:?}"),
+            }
+        };
+        let s = session_on(&overseer, &d, &folder, "Fix the docs build").await;
+        let id = agreed_plan(&overseer, &s, judged()).await;
+        let ask = async |to: &str, options: Value| {
+            let r = run(
+                &overseer,
+                "crew.ask_person",
+                json!({ "text": format!("Shall the goal be: {to}?"), "plan_id": id.to_string(),
+                        "proposal": { "goal": to }, "options": options, "recommended": "Apply goal" }),
+            )
+            .await;
+            assert!(r.success, "{r:?}");
+            asked(&d, id).await
+        };
+        let apply = async |to: &str, said: &str| {
+            run(
+                &overseer,
+                "crew.plan_update",
+                json!({ "plan_id": id.to_string(), "goal": to, "person_said": said, "why": "Their answer." }),
+            )
+            .await
+        };
+
+        // Its buttons are Yes and No, whatever the boss labels them, and a
+        // click of Yes applies it. Each click is made with the DM idle, as
+        // a person's click lands between the boss's turns.
+        let to = "Keep the docs build green, clicked yes";
+        let item = ask(to, json!(["Apply goal", "Hold, I'll look"])).await;
+        let i = d.store().open_item(item).await.unwrap().unwrap();
+        assert_eq!(i.options, ["Yes", "No"]);
+        pause().await;
+        dm_idle(&overseer).await;
+        crew.answer_item(item, "Yes").await.unwrap();
+        check(&apply(to, "Yes").await, "Yes", None);
+        // A click of No refuses it.
+        let to = "Keep the docs build green, clicked no";
+        let item = ask(to, json!(["Apply goal"])).await;
+        pause().await;
+        dm_idle(&overseer).await;
+        crew.answer_item(item, "No").await.unwrap();
+        check(&apply(to, "No").await, "No", Some("doesn't agree to it"));
+        dm_idle(&overseer).await;
+
+        for (n, (said, refused)) in REPLIES.into_iter().chain(CHANGES_IT).enumerate() {
+            let to = format!("Keep the docs build green, step {n}");
+            let item = ask(&to, json!([])).await;
+            pause().await;
+            person_says(&overseer, said);
+            check(&apply(&to, said).await, said, refused);
+            if refused.is_some() {
+                let _ = d
+                    .store()
+                    .item_close(item, workforce_desk::open_item::ClosedBy::Boss, "Not a yes.")
+                    .await;
+            }
+        }
+        assert_eq!(
+            d.plan(id).await.unwrap().summary.plan.goal,
+            "Keep the docs build green, step 5"
+        );
+
+        for field in ["agreed", "start_now"] {
+            for (n, (said, refused)) in REPLIES.into_iter().chain(CHANGES_IT).enumerate() {
+                pause().await;
+                person_says(&overseer, said);
+                let r = run(
+                    &overseer,
+                    "crew.plan",
+                    json!({ "goal": format!("Make suite {field} {n} green"), field: { "person_said": said },
+                            "result": judged(),
+                            "tickets": [{ "title": format!("Fix suite {field} {n}"), "folder": folder }] }),
+                )
+                .await;
+                check(&r, said, refused);
+            }
+        }
     })
     .await;
 }
@@ -912,6 +1194,224 @@ async fn a_short_agreement_counts_only_after_the_bosss_last_message() {
     .await;
 }
 
+/// `text` asked of the person with buttons by `boss`: its item.
+async fn asked_with_buttons(
+    boss: &AgentService,
+    d: &workforce_desk::Desk,
+    text: &str,
+) -> uuid::Uuid {
+    let r = run(
+        boss,
+        "crew.ask_person",
+        json!({ "text": text, "options": ["Merge", "Hold"] }),
+    )
+    .await;
+    assert!(r.success, "{r:?}");
+    d.store()
+        .items_not_closed(Some("desk"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.text == text)
+        .unwrap()
+        .id
+}
+
+/// The person's `answer` to `asked` as it reaches `boss` in its DM.
+fn answer_said(asked: &str, answer: &str) -> String {
+    format!("{}{asked}”: {answer}", workforce_desk::goal::ANSWER_LEAD)
+}
+
+/// Whether `said`, the person's, is in `boss`'s DM.
+fn in_dm(boss: &AgentService, said: &str) -> bool {
+    boss.sessions
+        .find(DESK_CHANNEL, PERSON)
+        .unwrap()
+        .is_some_and(|s| {
+            s.messages.iter().any(|m| {
+                m.role == workforce_common::session::MessageRole::User && m.content.contains(said)
+            })
+        })
+}
+
+/// Whether the person was told an answer to `asked` bounced.
+fn bounced(boss: &AgentService, asked: &str) -> bool {
+    posted(boss, &format!("Your answer to “{asked}” didn't reach")) > 0
+}
+
+/// The boss's DM with the person, once it is there and free.
+async fn free_dm(boss: &AgentService) -> String {
+    dm_idle(boss).await;
+    boss.sessions
+        .find(DESK_CHANNEL, PERSON)
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+/// The person's answer on the Floor reaches the boss as their own words:
+/// it agrees the goal it says, as if typed in the DM.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_on_the_floor_is_the_persons_and_agrees_the_goal_it_says() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let gh = github().await;
+        let (overseer, crew, d, _llm) = boss_on(&base, pool, ACTS, &gh).await;
+        let s = session_on(&overseer, &d, &base.to_string_lossy(), "Fix the docs build").await;
+        let ask = "Shall I keep the docs build green as the goal?";
+        let r = run(&overseer, "crew.ask_person", json!({ "text": ask })).await;
+        assert!(r.success, "{r:?}");
+        let item = d
+            .store()
+            .items_not_closed(Some("desk"))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|i| i.text == ask)
+            .unwrap()
+            .id;
+        let answer = "Yes, keep the docs build green";
+        crew.answer_item(item, answer).await.unwrap();
+        eventually("their answer in the DM", async || {
+            in_dm(&overseer, &answer_said(ask, answer)).then_some(())
+        })
+        .await;
+        let r = run(
+            &overseer,
+            "crew.plan",
+            json!({ "goal": "Keep the docs build green", "agreed": { "person_said": answer },
+                    "result": judged(), "tickets": [{ "session": s.id.to_string() }] }),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+    })
+    .await;
+}
+
+/// Clicks that land while a turn that can't take them in runs in the
+/// boss's DM wait for it: each item stays answered, nothing bounces back,
+/// and every answer reaches the boss once the turn ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn clicks_while_the_boss_is_mid_turn_all_reach_it_once_the_turn_ends() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        use workforce_desk::open_item::OpenState;
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let gh = github().await;
+        let (overseer, crew, d, _llm) = boss_on(&base, pool, ACTS, &gh).await;
+        let asks = [
+            "Shall I merge the docs fix?",
+            "Shall I merge the guide fix?",
+        ];
+        let mut items = Vec::new();
+        for ask in asks {
+            items.push(asked_with_buttons(&overseer, &d, ask).await);
+        }
+        let dm = free_dm(&overseer).await;
+        let (running, _) = hold_session(&overseer, &dm).await;
+        for item in &items {
+            assert_eq!(crew.answer_item(*item, "Merge").await.unwrap(), "Answered.");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for (ask, item) in asks.iter().zip(&items) {
+            assert!(
+                !in_dm(&overseer, &answer_said(ask, "Merge")),
+                "held behind the running turn"
+            );
+            let i = d.store().open_item(*item).await.unwrap().unwrap();
+            assert_eq!(i.state, OpenState::Closed);
+        }
+        drop(running);
+        for ask in asks {
+            eventually("the answer reaches the boss", async || {
+                in_dm(&overseer, &answer_said(ask, "Merge")).then_some(())
+            })
+            .await;
+        }
+        dm_idle(&overseer).await;
+        for (ask, item) in asks.iter().zip(&items) {
+            let i = d.store().open_item(*item).await.unwrap().unwrap();
+            assert_eq!(i.state, OpenState::Closed);
+            assert!(!bounced(&overseer, ask));
+        }
+    })
+    .await;
+}
+
+/// Clicks that land while a turn that takes follow-ups runs in the boss's
+/// DM join it, as the person's typed words do: all of them in that one
+/// turn, and a click then "hold off" reach the boss in that order.
+#[tokio::test(flavor = "multi_thread")]
+async fn clicks_while_the_boss_is_mid_turn_join_that_turn_in_the_order_given() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        use crate::hub_core::live_turns::Control;
+        use workforce_agent::runner::InjectedMessage;
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let gh = github().await;
+        let (overseer, crew, d, _llm) = boss_on(&base, pool, ACTS, &gh).await;
+        let asks = [
+            "Shall I merge the docs fix?",
+            "Shall I merge the guide fix?",
+        ];
+        let mut items = Vec::new();
+        for ask in asks {
+            items.push(asked_with_buttons(&overseer, &d, ask).await);
+        }
+        let dm = free_dm(&overseer).await;
+        let (_running, mut inbox) = hold_session(&overseer, &dm).await;
+        for item in &items {
+            assert_eq!(crew.answer_item(*item, "Merge").await.unwrap(), "Answered.");
+        }
+        let typed = InjectedMessage::UserMessage {
+            text: "actually, hold off".into(),
+            user: PERSON.into(),
+            external_id: None,
+        };
+        let follow_up = Control::FollowUp {
+            message: typed,
+            place: Some(workforce_common::channels::desk::DeskPlace::Dm { thread: None }),
+            queue: false,
+        };
+        let said = |m: Option<InjectedMessage>| match m {
+            Some(InjectedMessage::UserMessage { text, .. }) => text,
+            other => panic!("not the person's words: {other:?}"),
+        };
+        let mut heard = Vec::new();
+        for _ in asks {
+            heard.push(said(
+                tokio::time::timeout(Duration::from_secs(10), inbox.rx.recv())
+                    .await
+                    .unwrap(),
+            ));
+        }
+        heard.sort();
+        assert!(overseer.live_turns.apply(&dm, follow_up).await.applied());
+        heard.push(said(inbox.rx.recv().await));
+        assert_eq!(
+            heard,
+            [
+                answer_said(asks[0], "Merge"),
+                answer_said(asks[1], "Merge"),
+                "actually, hold off".to_string()
+            ]
+        );
+        assert!(asks.iter().all(|ask| !bounced(&overseer, ask)));
+    })
+    .await;
+}
+
+/// Once no turn runs in `boss`'s DM: a click's answer reaches the boss in
+/// a turn of its own there, which another turn running would hold up.
+async fn dm_idle(boss: &AgentService) {
+    eventually("the DM to be idle", async || {
+        let dm = boss.sessions.find(DESK_CHANNEL, PERSON).ok().flatten()?;
+        (!boss.live_turns.running(&dm.id)).then_some(())
+    })
+    .await;
+}
+
 /// Desk posts `text` in `boss`'s DM with the person, as an update.
 async fn desk_posts(boss: &AgentService, text: &str) {
     use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
@@ -923,7 +1423,7 @@ async fn desk_posts(boss: &AgentService, text: &str) {
 }
 
 /// The boss writes `text` in its DM with the person.
-fn boss_says(boss: &AgentService, text: &str) {
+pub(super) fn boss_says(boss: &AgentService, text: &str) {
     let mut dm = boss
         .sessions
         .get_or_create(DESK_CHANNEL, PERSON, "desk")

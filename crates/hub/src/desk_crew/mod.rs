@@ -46,8 +46,11 @@ mod github;
 mod github_seen;
 mod goal;
 mod goal_check;
+mod handed;
+pub(crate) use handed::delivering;
 mod handover;
 mod held;
+mod hold;
 mod idle;
 mod inside;
 mod items;
@@ -64,6 +67,7 @@ mod orchestrator;
 mod own_settings;
 mod picture;
 mod plan;
+mod plan_limit;
 mod plan_watch;
 mod preferences;
 mod read_only;
@@ -74,11 +78,13 @@ pub(crate) mod relayed_decide;
 pub(crate) mod relayed_work;
 pub(crate) mod remote_asks;
 pub(crate) mod remote_decide;
+mod review;
 mod scope;
 pub(crate) mod served;
 pub(crate) mod shared_budget;
 mod spend;
 mod stalls;
+mod standing;
 mod tickets;
 mod tools;
 mod updates;
@@ -246,6 +252,10 @@ pub struct CrewHub {
     /// The asks at Act fully already checked against the person's own
     /// instructions, by boss and matter, and when.
     asks_checked: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// The boss turns, by key, that gave a session an instruction having
+    /// read outside content, and what they had read: their instructions in
+    /// the live picture carry it (`picture_parts`).
+    armed_instructions: Mutex<HashMap<String, String>>,
     /// The sessions boss turns acted on lately (started, told, handed
     /// work), by the turn's session id, and when: what a DM turn did for
     /// the person's order. Another turn's acts are never its own.
@@ -258,9 +268,6 @@ pub struct CrewHub {
     /// What each boss last told each session on its line, in plain form,
     /// and when: the same instruction again soon after isn't sent twice.
     told_lines: Mutex<ToldLines>,
-    /// What each plan's turn was last told of a goal whose tickets are all
-    /// settled while it isn't met: told again only when its readings move.
-    unmet_said: Mutex<HashMap<uuid::Uuid, String>>,
     /// Each running boss turn's basis in the picture (`picture`).
     turn_bases: Mutex<picture::Bases>,
     /// One lane per session, for what bosses send it (`picture`).
@@ -323,6 +330,9 @@ pub struct CrewHub {
     /// The plan tickets whose session failed to start: each is tried again
     /// after a wait that doubles.
     plan_failed: Mutex<HashMap<uuid::Uuid, plan::Failed>>,
+    /// One write of [`Self::plan_failed`] at a time, so an older one never
+    /// lands last.
+    plan_failed_kept: tokio::sync::Mutex<()>,
     /// What the plan watchdog did, once each ([`plan_watch`]).
     plan_watch: Mutex<plan_watch::Watch>,
     /// What the goal checks keep between looks ([`goal_check`]).
@@ -331,6 +341,9 @@ pub struct CrewHub {
     jobs_read: measure::JobsRead,
     /// What failed to start, for its plan's next turn.
     plan_failures: Mutex<Vec<(uuid::Uuid, String)>>,
+    /// What the plan guard last said of each boss's own wake, by boss
+    /// ([`plan_limit`]).
+    limits: Mutex<plan_limit::Noted>,
     /// What its boss is told of how a ticket started, when it isn't as
     /// asked ([`workforce_desk::Started::note`]), for its plan's next turn.
     plan_notes: Mutex<Vec<(uuid::Uuid, String)>>,
@@ -379,6 +392,8 @@ pub struct CrewHub {
     /// Each boss's mind: its own deciding, one stretch at a time
     /// ([`mind`]).
     minds: mind::Minds,
+    /// Each boss's standing verdicts on its sessions ([`standing`]).
+    standings: standing::Standings,
     /// Each oversight conversation's notices at Act fully, by boss and
     /// person ([`orchestrator`]).
     notices: orchestrator::Notices,
@@ -454,6 +469,15 @@ pub(crate) fn for_state(state: &Arc<GatewayState>) -> Option<Arc<CrewHub>> {
         .iter()
         .filter_map(Weak::upgrade)
         .find(|c| Arc::ptr_eq(&c.state, state))
+}
+
+/// The crew of the hub `state` is, by reference.
+pub(crate) fn for_state_ref(state: &GatewayState) -> Option<Arc<CrewHub>> {
+    CREWS
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|c| std::ptr::eq(Arc::as_ptr(&c.state), state))
 }
 
 /// The person's follow-up, steered into a boss's running DM turn: in the
@@ -811,11 +835,11 @@ impl CrewHub {
             turns_begun: std::sync::atomic::AtomicU64::default(),
             asked_person: Mutex::default(),
             asks_checked: Mutex::default(),
+            armed_instructions: Mutex::default(),
             turn_acts: Mutex::default(),
             person_turns: Mutex::default(),
             relayed_turns: Mutex::default(),
             told_lines: Mutex::default(),
-            unmet_said: Mutex::default(),
             turn_bases: Mutex::default(),
             lanes: Mutex::default(),
             redecided: Mutex::default(),
@@ -840,10 +864,12 @@ impl CrewHub {
             work: Mutex::default(),
             starting: tokio::sync::Mutex::new(()),
             plan_failed: Mutex::default(),
+            plan_failed_kept: tokio::sync::Mutex::default(),
             plan_watch: Mutex::default(),
             goal_checks: Mutex::default(),
             jobs_read: measure::JobsRead::default(),
             plan_failures: Mutex::default(),
+            limits: Mutex::default(),
             plan_notes: Mutex::default(),
             plan_waiting: Mutex::default(),
             machine_seen: Mutex::default(),
@@ -861,6 +887,7 @@ impl CrewHub {
             native: Arc::default(),
             relay_wait: Mutex::new(Duration::from_secs(30)),
             minds: mind::Minds::default(),
+            standings: standing::Standings::default(),
             notices: orchestrator::Notices::default(),
             watches_in_flight: Mutex::default(),
             watch_reads: Mutex::default(),
@@ -1470,6 +1497,28 @@ impl CrewHub {
     }
 }
 
+/// What `machine`'s refusal `body` of a call says: that it doesn't hold
+/// the plan's grant yet, that the worktree there is taken (by the session
+/// it names by its id, if any), or why else.
+pub(crate) fn machine_refusal(
+    machine: &str,
+    body: &serde_json::Value,
+) -> workforce_desk::crew::MachineRefused {
+    use workforce_desk::crew::MachineRefused;
+    let why = body
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| format!("{machine} refused it."), str::to_string);
+    match &body["code"] {
+        c if c == workforce_desk::grant::NOT_HELD => MachineRefused::NotHeld(why),
+        c if c == workforce_desk::worktree::TAKEN => {
+            let holder = body["holder"].as_str().and_then(|h| h.parse().ok());
+            MachineRefused::WorktreeTaken(why, holder)
+        }
+        _ => MachineRefused::Refused(why),
+    }
+}
+
 #[async_trait]
 impl Crew for CrewHub {
     /// Through the relay Desk's native side takes, as a boss's relayed
@@ -1499,18 +1548,9 @@ impl Crew for CrewHub {
         let a = self
             .relay_as(machine, group.unwrap_or(""), call, input, boss, &ceiling)
             .await?;
-        let why = || {
-            a.body
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .map_or_else(|| format!("{machine} refused it."), str::to_string)
-        };
         match a.status {
             served::ServedStatus::Ok => Ok(a.body),
-            _ if a.body["code"] == workforce_desk::grant::NOT_HELD => {
-                Err(MachineRefused::NotHeld(why()))
-            }
-            _ => Err(MachineRefused::Refused(why())),
+            _ => Err(machine_refusal(machine, &a.body)),
         }
     }
 

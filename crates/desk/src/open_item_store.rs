@@ -17,7 +17,8 @@ use crate::store::DeskStore;
 const COLUMNS: &str = "id, boss, owner, kind, session, line_message, text, holding_up, \
      recommendation, options, generalizes, done_when, dedupe_key, opened_at, last_said_at, \
      said_count, changed_at, state, closed_at, closed_by, closed_why, raised_at, sessions, \
-     prefer_scope, question, points, recommended, not_blocking, cant_decide, due_at, chased_at";
+     prefer_scope, question, points, recommended, not_blocking, cant_decide, due_at, chased_at, \
+     delivered_at";
 
 fn item(r: &Row) -> Result<OpenItem> {
     Ok(OpenItem {
@@ -57,6 +58,7 @@ fn item(r: &Row) -> Result<OpenItem> {
         cant_decide: r.try_get(28)?,
         due_at: r.try_get(29)?,
         chased_at: r.try_get(30)?,
+        delivered_at: r.try_get(31)?,
     })
 }
 
@@ -438,6 +440,25 @@ impl DeskStore {
         rows.iter().map(item).collect()
     }
 
+    /// Every boss's items not closed whose key starts with `prefix`, newest
+    /// first.
+    pub async fn items_keyed_from(&self, prefix: &str) -> Result<Vec<OpenItem>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM boss_open_items \
+                     WHERE left(dedupe_key, length($1)) = $1 AND state <> 'closed' \
+                     ORDER BY opened_at DESC, id"
+                ),
+                &[&prefix],
+            )
+            .await?
+            .iter()
+            .map(item)
+            .collect()
+    }
+
     /// `boss`'s items closed since `since`, newest first, at most `limit`.
     pub async fn items_closed_since(
         &self,
@@ -458,6 +479,61 @@ impl DeskStore {
             .iter()
             .map(item)
             .collect()
+    }
+
+    /// The items the person answered on their buttons from `since` until
+    /// `before` whose answers never reached their bosses: none of whose
+    /// proposals was applied, and none asking what an open item asks now,
+    /// oldest first.
+    pub async fn items_answered_between(
+        &self,
+        since: DateTime<Utc>,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<OpenItem>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM boss_open_items WHERE state = 'closed' \
+                     AND closed_by = 'person' AND starts_with(closed_why, $3) \
+                     AND closed_at >= $1 AND closed_at < $2 AND applied_at IS NULL \
+                     AND delivered_at IS NULL AND NOT EXISTS (SELECT 1 FROM boss_open_items o \
+                     WHERE o.boss = boss_open_items.boss AND o.dedupe_key = boss_open_items.dedupe_key \
+                     AND o.state <> 'closed') ORDER BY closed_at, id"
+                ),
+                &[&since, &before, &crate::goal::YOU_ANSWERED],
+            )
+            .await?
+            .iter()
+            .map(item)
+            .collect()
+    }
+
+    /// The person's answer to `item` reached its boss.
+    pub async fn item_delivered(&self, item: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE boss_open_items SET delivered_at = now() WHERE id = $1 \
+                 AND state = 'closed' AND delivered_at IS NULL",
+                &[&item],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Whether a proposal of question `item`'s was applied.
+    pub async fn item_applied(&self, item: Uuid) -> Result<bool> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .query_opt(
+                "SELECT applied_at IS NOT NULL AS applied FROM boss_open_items WHERE id = $1",
+                &[&item],
+            )
+            .await?
+            .map(|r| r.try_get("applied"))
+            .transpose()?
+            .unwrap_or(false))
     }
 
     /// Holds the session question `message` until the person has left its
@@ -606,6 +682,21 @@ impl DeskStore {
             .transpose()
     }
 
+    /// Says what came of the person's answer to closed item `id`, closed
+    /// with it for `was`: its why is `why` from now. False when it isn't
+    /// closed by the person for `was`.
+    pub async fn item_answer_reworded(&self, id: Uuid, was: &str, why: &str) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let n = client
+            .execute(
+                "UPDATE boss_open_items SET closed_why = $3, changed_at = now() \
+                 WHERE id = $1 AND state = 'closed' AND closed_by = 'person' AND closed_why = $2",
+                &[&id, &was, &why],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
     /// Closes the item of the session question `message`, if one is open:
     /// the item as closed.
     pub async fn item_close_of_line(
@@ -673,6 +764,32 @@ impl DeskStore {
             .await?)
     }
 
+    /// Whether a boss's item about plan `plan` is still open: a question of
+    /// its boss's the person hasn't answered.
+    pub async fn plan_asks_open(&self, plan: Uuid) -> Result<bool> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM boss_open_items WHERE plan = $1 AND state <> 'closed')",
+                &[&plan],
+            )
+            .await?
+            .get(0))
+    }
+
+    /// Closes every boss's item not closed about plan `plan`, as lapsed for
+    /// `why`: how many.
+    pub async fn items_close_of_plan(&self, plan: Uuid, why: &str) -> Result<u64> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .execute(
+                "UPDATE boss_open_items SET state = 'closed', closed_at = now(), changed_at = now(), \
+                 closed_by = $2, closed_why = $3 WHERE plan = $1 AND state <> 'closed'",
+                &[&plan, &ClosedBy::Lapsed.as_str(), &why],
+            )
+            .await?)
+    }
+
     /// Opens item `id` again, closed by a step that then didn't take: false
     /// when it isn't closed, or another of its key is open by now.
     pub async fn item_reopen(&self, id: Uuid) -> Result<bool> {
@@ -680,7 +797,8 @@ impl DeskStore {
         let n = client
             .execute(
                 "UPDATE boss_open_items SET state = 'open', closed_at = NULL, closed_by = NULL, \
-                 closed_why = NULL, changed_at = now() WHERE id = $1 AND state = 'closed' \
+                 closed_why = NULL, delivered_at = NULL, changed_at = now() \
+                 WHERE id = $1 AND state = 'closed' \
                  AND NOT EXISTS (SELECT 1 FROM boss_open_items o WHERE o.boss = boss_open_items.boss \
                  AND o.dedupe_key = boss_open_items.dedupe_key AND o.state <> 'closed')",
                 &[&id],

@@ -555,6 +555,10 @@ async fn directive_own(
     };
     match s.desk.store().directive_own(YOU, &scope, &b.text).await {
         Ok(Ok(p)) => {
+            // The person's own words carry nothing in.
+            if let Err(e) = s.desk.store().put_written_outside(p.id, None).await {
+                tracing::warn!(id = %p.id, error = %e, "the person's directive wasn't kept as theirs");
+            }
             s.desk.picture_note(crate::picture::Note::new(
                 crate::picture::What::Order,
                 format!("directive: {}", p.then_text),
@@ -765,11 +769,16 @@ async fn preference_patch(
     if change.when_text.is_none() && change.then_text.is_none() && change.scope.is_none() {
         return error(StatusCode::BAD_REQUEST, "Say what changes.");
     }
-    preference_changed(
-        &s,
-        "Changed",
-        s.desk.store().preference_change(p.id, &change).await,
-    )
+    let reworded = change.when_text.is_some() || change.then_text.is_some();
+    let r = s.desk.store().preference_change(p.id, &change).await;
+    // The person reworded it as they read it: their words, unless a boss's
+    // turn that had read outside content wrote it, which stays said.
+    if reworded && matches!(r, Ok(Some(_))) {
+        if let Err(e) = s.desk.store().put_written_outside(p.id, None).await {
+            tracing::warn!(id = %p.id, error = %e, "the person's reworded preference wasn't kept as theirs");
+        }
+    }
+    preference_changed(&s, "Changed", r)
 }
 
 /// The person sets preference `id` aside, resumes it, or forgets it.
@@ -1291,6 +1300,21 @@ mod tests {
             assert_eq!(changed["thenText"], "hold it until CI is green");
             assert_eq!(changed["scope"], "group:grp-1");
             assert_eq!(changed["whenText"], red.when_text);
+            // Reworded by the person: theirs; a scope alone vouches nothing.
+            let stamped = async |id: uuid::Uuid| store.written_outside(&[id]).await.unwrap();
+            assert_eq!(stamped(red.id).await.get(&red.id), Some(&None));
+            assert_eq!(
+                send_json(
+                    &app,
+                    "PATCH",
+                    &one(key.id, ""),
+                    &json!({ "scope": "group:grp-1" })
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            assert!(stamped(key.id).await.is_empty());
             for bad in [
                 json!({}),
                 json!({ "whenText": "  " }),

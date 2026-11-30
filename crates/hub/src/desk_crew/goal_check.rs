@@ -89,7 +89,7 @@ pub(crate) struct GoalChecks {
     notes: HashMap<String, Vec<GoalNote>>,
     /// Whether a look is under way: the next waits for it.
     looking: bool,
-    /// The met plans whose closing turn was started.
+    /// The plans whose closing turn was started.
     closing: HashSet<Uuid>,
     /// Each running goal's heads as it was agreed: kept (none), or last
     /// tried at, as GitHub couldn't be asked.
@@ -286,9 +286,14 @@ fn one_turn(looked: Vec<Looked>) -> Option<(Uuid, Vec<String>)> {
     Some((first.plan, lines))
 }
 
+/// The ids of `sessions`, as [`plan_sessions`] names them.
+pub(super) fn session_ids(sessions: &[(String, String)]) -> Vec<String> {
+    sessions.iter().map(|(id, _)| id.clone()).collect()
+}
+
 /// The sessions of `p`'s tickets, by id (`machine/id` on a machine), with
 /// what each is called: its ticket's key.
-fn plan_sessions(p: &PlanDetail) -> Vec<(String, String)> {
+pub(super) fn plan_sessions(p: &PlanDetail) -> Vec<(String, String)> {
     p.tickets
         .iter()
         .filter_map(|t| {
@@ -485,6 +490,7 @@ impl CrewHub {
             now,
             window,
         );
+        let woke = goal::wakes(&stalls, &said);
         let mut told = said.clone();
         let mut lines = self.stall_lines(o, &detail, &stalls, sessions, now, &mut told);
         lines.extend(self.undelivered_lines(plan, sessions, waiting, window, now, &mut told));
@@ -496,6 +502,12 @@ impl CrewHub {
                 tracing::warn!(plan = %id, error = %e, "what a goal's boss is told wasn't kept; it is said once it can be");
                 return Vec::new();
             }
+        }
+        if let Some(s) = goal::leading(&stalls).filter(|_| woke) {
+            let sent = self.last_sent(service, sessions, s.since).await;
+            let line = note_line(&plan.goal, now - s.since, sent, self.desk.timezone());
+            self.flag_handed(service, plan, &session_ids(sessions), &line)
+                .await;
         }
         if let Some(note) = note {
             let mut c = self.goal_checks.lock();
@@ -712,24 +724,33 @@ impl CrewHub {
             return None;
         }
         told.noted = Some((s.since, s.spell));
-        let ids: Vec<Uuid> = sessions
-            .iter()
-            .filter_map(|(id, _)| id.parse().ok())
-            .collect();
-        let sent = self
-            .desk
-            .store()
-            .line_sent_by(service.agent_id.as_str(), &ids, s.since)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, at)| at)
-            .max();
+        let sent = self.last_sent(service, sessions, s.since).await;
         Some(GoalNote {
             plan: plan.id,
             at: now,
             text: note_line(&plan.goal, now - s.since, sent, self.desk.timezone()),
         })
+    }
+
+    /// When `service` last sent any of `sessions` work since `since`.
+    async fn last_sent(
+        &self,
+        service: &AgentService,
+        sessions: &[(String, String)],
+        since: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let ids: Vec<Uuid> = sessions
+            .iter()
+            .filter_map(|(id, _)| id.parse().ok())
+            .collect();
+        self.desk
+            .store()
+            .line_sent_by(service.agent_id.as_str(), &ids, since)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, at)| at)
+            .max()
     }
 
     /// Plan `id`, its goal met for `why`, closed by its boss's closing
@@ -749,6 +770,29 @@ impl CrewHub {
     /// that it is run once whichever way its goal was met.
     pub(crate) fn closing_started(&self, id: Uuid) -> bool {
         self.goal_checks.lock().closing.insert(id)
+    }
+
+    /// Whether plan `id`'s closing turn was started and isn't over.
+    #[cfg(test)]
+    pub(super) fn closing_started_for(&self, id: Uuid) -> bool {
+        self.goal_checks.lock().closing.contains(&id)
+    }
+
+    /// Plan `id` is no longer closing: a later look may close it again.
+    pub(crate) fn closing_over(&self, id: Uuid) {
+        self.goal_checks.lock().closing.remove(&id);
+    }
+
+    /// Forgets what the goal checks keep of plan `id`, ended or removed.
+    pub(crate) fn goal_checks_forget(&self, id: Uuid) {
+        let mut c = self.goal_checks.lock();
+        c.closing.remove(&id);
+        c.pulled.remove(&id);
+        c.heads.remove(&id);
+        c.pulls.retain(|(plan, _, _), _| *plan != id);
+        for notes in c.notes.values_mut() {
+            notes.retain(|n| n.plan != id);
+        }
     }
 
     /// Whether a pull request goal plan `id` names (`refs`) moved since
@@ -789,7 +833,7 @@ impl CrewHub {
         let mut sessions = HashSet::new();
         for (p, ..) in self.goals_checked().await.unwrap_or_default() {
             if let Ok(detail) = self.desk.plan(p.id).await {
-                sessions.extend(plan_sessions(&detail).into_iter().map(|(id, _)| id));
+                sessions.extend(session_ids(&plan_sessions(&detail)));
             }
         }
         self.goal_checks

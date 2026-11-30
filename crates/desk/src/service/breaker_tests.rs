@@ -45,6 +45,7 @@ fn agent() -> By {
         suggestion_id: None,
         hop: 0,
         preference: None,
+        outside: None,
     }
 }
 
@@ -306,6 +307,7 @@ async fn a_desk_total_holds_agents_new_starts_never_the_persons_and_never_runnin
             account: None,
             env: Default::default(),
             group: None,
+            review_of: None,
         };
         assert!(matches!(d.create(start(), Some(agent())).await, Err(DeskError::Conflict(_))));
         d.create(start(), Some(By::you())).await.unwrap();
@@ -431,6 +433,7 @@ async fn no_one_but_the_person_resumes_or_restarts_a_held_session() {
             suggestion_id: None,
             hop: 0,
             preference: None,
+            outside: None,
         };
         assert!(matches!(
             d.restart(id, None, crew.clone()).await,
@@ -612,6 +615,27 @@ async fn an_agents_hold_lapses_when_its_period_ends() {
             "a new day, under its budget"
         );
         assert!(d.agent_held("atlas").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_persons_plan_limit_is_a_share_of_a_window_kept_across_a_restart() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        assert_eq!(d.plan_pause_at(), None);
+        for wrong in [0.0, 100.5, f64::NAN] {
+            assert!(
+                matches!(d.set_plan_pause_at(wrong).await, Err(DeskError::Invalid(_))),
+                "{wrong}"
+            );
+        }
+        assert_eq!(d.plan_pause_at(), None);
+        assert_eq!(d.set_plan_pause_at(95.0).await.unwrap(), 95.0);
+        assert_eq!(d.plan_pause_at(), Some(95.0));
+        let again = desk(pool, dir.path()).await;
+        assert_eq!(again.plan_pause_at(), Some(95.0), "read again as kept");
     })
     .await;
 }

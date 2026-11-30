@@ -208,6 +208,12 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ),
     (
         "desk",
+        "typed_prompts",
+        "sender",
+        NotPersonal("the boss agent or agent that typed a prompt into a session, never a person's id"),
+    ),
+    (
+        "desk",
         "boss_decisions",
         "owner",
         NotPersonal("`you`, the one person of the Desk whose own hub this is"),
@@ -281,6 +287,24 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         NotPersonal(
             "`you`, the one person of the Desk whose own hub this is, whose boss's waits these are; told ones go within days",
         ),
+    ),
+    (
+        "desk",
+        "boss_holds",
+        "owner",
+        NotPersonal("`you`, the one person of the Desk whose own hub this is, whose directive holds the session"),
+    ),
+    (
+        "desk",
+        "pr_reviews",
+        "owner",
+        NotPersonal("the GitHub account or organisation a reviewed pull request's repository is under"),
+    ),
+    (
+        "desk",
+        "pr_review_sessions",
+        "owner",
+        NotPersonal("the GitHub account or organisation a reviewed pull request's repository is under"),
     ),
     (
         "desk",
@@ -473,6 +497,14 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ("hub", "items", "person", By(C::DecisionRecords)),
     ("hub", "owners", "person", By(C::DecisionRecords)),
     ("hub", "daily", "person", By(C::DecisionRecords)),
+    ("hub", "handed", "person", By(C::DecisionRecords)),
+    ("hub", "checked_in", "person", By(C::DecisionRecords)),
+    (
+        "hub",
+        "handed",
+        "taken_by",
+        NotPersonal("the Desk (its engine) that took the request"),
+    ),
     ("hub", "identity_pictures", "identity_id", By(C::Pictures)),
     ("hub", "bulk_jobs", "owner", By(C::MailJobs)),
     ("hub", "intents", "person", By(C::KnowHow)),

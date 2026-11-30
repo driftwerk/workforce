@@ -478,6 +478,16 @@ fn pointed_at(name: &str, mine: Option<&str>, other: &Client, dir: &Path) -> Vec
                 }),
                 true,
             ),
+            // Another's group, by its id.
+            (
+                json!({
+                    "goal": "Ship it",
+                    "result": super::plans::judged(),
+                    "group": other.group,
+                    "tickets": [{ "title": "Look around", "folder": dir.to_string_lossy() }],
+                }),
+                true,
+            ),
         ],
         // A new board in another's group, by its id or its name.
         super::super::plan::BOARD_CREATE => vec![
@@ -599,6 +609,14 @@ fn pointed_at(name: &str, mine: Option<&str>, other: &Client, dir: &Path) -> Vec
                 true,
             ),
         ],
+        // Only a review session of its own scope is recorded.
+        super::super::review::RECORD => vec![(json!({ "session_id": s }), true)],
+        // Only a pull request on a branch of a session it runs is merged:
+        // nothing of another scope's is read to refuse it.
+        super::super::review::MERGE => vec![(
+            json!({ "repo": "acme/widgets", "number": 1, "reason": r }),
+            false,
+        )],
         // Its own waits alone, kept by boss and person.
         super::super::watches::WATCHES => vec![(json!({}), false)],
         // Always the person's yes, and even then never another scope's.
@@ -664,6 +682,7 @@ async fn kept_out(
                         boss.agent_id
                     );
                 } else if input.pointer("/new_board/group").is_some()
+                    || input.get("group").is_some()
                     || *name == super::super::plan::BOARD_CREATE
                 {
                     assert!(
@@ -1864,6 +1883,300 @@ async fn a_plans_limit_is_its_bosss_only_in_the_group_it_oversees() {
             .plan
             .id;
         assert_eq!(limit(elsewhere).await, None);
+    })
+    .await;
+}
+
+/// The main boss's plan is in the group its work is in (Infra's session
+/// works in its folder) and says so; the boss moves it among its own
+/// groups, never into a bossed one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_main_boss_puts_a_plan_in_its_works_group_and_moves_it_only_among_its_own() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let c = clients(dir.path(), pool).await;
+        let web = dir.path().to_string_lossy().into_owned();
+        let input = |extra: Value| {
+            let mut v = json!({
+                "goal": "Speed up the Infra web build",
+                "result": super::plans::judged(),
+                "tickets": [{ "title": "Cache the build", "folder": web }],
+            });
+            if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            v
+        };
+        let plan = c.desk.tools.get("crew.plan").unwrap();
+        let r = plan.execute(input(json!({}))).await.unwrap();
+        assert!(r.success, "{r:?}");
+        assert_eq!(r.output["proposed"]["group"], "Infra");
+        let note = r.output["note"].as_str().unwrap();
+        assert!(
+            note.contains(&format!(
+                "Its sessions start in Infra, where the sessions working in {web} are."
+            )),
+            "{note}"
+        );
+        let id: uuid::Uuid = r.output["proposed"]["plan_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            c.d.plan(id).await.unwrap().summary.plan.group.as_deref(),
+            Some("infra")
+        );
+
+        let r = plan
+            .execute(input(json!({ "group": "ungrouped" })))
+            .await
+            .unwrap();
+        assert_eq!(r.output["proposed"]["group"], "Ungrouped", "{r:?}");
+        let r = plan
+            .execute(input(json!({ "group": "Acme" })))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.error.as_deref(),
+            Some("That isn't one of yours. Name one of your groups: Ungrouped and Infra.")
+        );
+
+        let update = c.desk.tools.get("crew.plan_update").unwrap();
+        let why = "The person said.";
+        let r = update
+            .execute(json!({ "plan_id": id.to_string(), "group": "Ungrouped", "board": "INF", "why": why }))
+            .await
+            .unwrap();
+        assert_eq!(r.error.as_deref(), Some("Say group or board, not both."));
+        let r = update
+            .execute(json!({ "plan_id": id.to_string(), "group": "Ungrouped", "why": why }))
+            .await
+            .unwrap();
+        assert!(r.success, "{r:?}");
+        assert_eq!(
+            (&r.output["change"], &r.output["plan"]["group"]),
+            (&json!("group"), &json!("Ungrouped"))
+        );
+        assert_eq!(c.d.plan(id).await.unwrap().summary.plan.group, None);
+    })
+    .await;
+}
+
+/// The main boss's plans in a group that gets a boss of its own pass to
+/// that boss: a running one paused until the person says Continue, one the
+/// person paused as it was, so one Continue goes on. Both bosses' DMs say
+/// so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_whose_group_gets_a_boss_passes_to_that_boss() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let c = clients(dir.path(), pool).await;
+        let in_infra = async |goal: &str| {
+            let p =
+                c.d.propose_plan(
+                    workforce_desk::NewPlan {
+                        draft: workforce_desk::plan::Draft {
+                            goal: goal.into(),
+                            tickets: vec![workforce_desk::plan::DraftTicket {
+                                title: "Fix the flaky deploy".into(),
+                                folder: dir.path().to_string_lossy().into_owned(),
+                                ..Default::default()
+                            }],
+                        },
+                        board: None,
+                        parallel: None,
+                        engine: Engine::Claude,
+                        group: Some("infra".into()),
+                        budget: None,
+                        result: None,
+                        goal_ticket: None,
+                    },
+                    &Party::manager("desk", "Desk"),
+                    &By::manager("desk", "Desk", "For the test."),
+                )
+                .await
+                .unwrap();
+            let id = p.summary.plan.id;
+            c.d.approve_plan(id, 1, &By::you()).await.unwrap();
+            id
+        };
+        let running = in_infra("Keep Infra green").await;
+        let held = in_infra("Tidy the Infra runbooks").await;
+        c.d.pause_plan(held, workforce_desk::plan::Paused::Person, &By::you())
+            .await
+            .unwrap();
+        crate::agent_config_write::save(
+            &c.mia,
+            "mia",
+            None,
+            &format!("[oversight]\nenabled = true\ngroup = \"infra\"\n{ACTS}"),
+            workforce_orchestrator::workflow_store::EditContext::new("web", None),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        let mias = async |id: uuid::Uuid| {
+            eventually("the plan to pass to Mia", async || {
+                let p = c.d.plan(id).await.ok()?.summary.plan;
+                (p.boss == "mia").then_some(p)
+            })
+            .await
+        };
+        use workforce_desk::plan::{Paused, PlanState};
+        let now = mias(running).await;
+        assert_eq!(
+            (now.state, now.paused, now.group.as_deref()),
+            (PlanState::Paused, Some(Paused::NoBoss), Some("infra"))
+        );
+        let now = mias(held).await;
+        assert_eq!(
+            (now.state, now.paused),
+            (PlanState::Paused, Some(Paused::Person))
+        );
+        let told = |boss: &AgentService, said: &str| {
+            boss.sessions
+                .find(DESK_CHANNEL, PERSON)
+                .unwrap()
+                .is_some_and(|dm| dm.messages.iter().any(|m| m.content.contains(said)))
+        };
+        eventually("both bosses' DMs told", async || {
+            (told(&c.mia, "This plan is yours now: Mia runs Infra.")
+                && told(
+                    &c.desk,
+                    "Mia runs Infra now, so this plan is theirs: Tidy the Infra runbooks",
+                ))
+            .then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+/// A plan of the main boss's the plan limit pauses stays the main boss's
+/// while its group gets a boss of its own, its ask still on its card; once
+/// the limit lets it go, it passes to that boss as any running plan does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_the_plan_limit_pauses_stays_its_bosss_until_the_limit_lifts() {
+    use workforce_desk::plan::{self, Paused};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let c = clients(dir.path(), pool).await;
+        let p =
+            c.d.propose_plan(
+                workforce_desk::NewPlan {
+                    draft: plan::Draft {
+                        goal: "Keep Infra green".into(),
+                        tickets: vec![plan::DraftTicket {
+                            title: "Fix the flaky deploy".into(),
+                            folder: dir.path().to_string_lossy().into_owned(),
+                            ..Default::default()
+                        }],
+                    },
+                    board: None,
+                    parallel: None,
+                    engine: Engine::Claude,
+                    group: Some("infra".into()),
+                    budget: None,
+                    result: None,
+                    goal_ticket: None,
+                },
+                &Party::manager("desk", "Desk"),
+                &By::manager("desk", "Desk", "For the test."),
+            )
+            .await
+            .unwrap();
+        let id = p.summary.plan.id;
+        c.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let words =
+            "by plan limit until 09:00: your weekly Claude plan is at 88%, over your 80% limit";
+        let paused_until = async |until: chrono::DateTime<chrono::Utc>| {
+            let (paused, _) = c.d.pause_plan_limit(id, words, until).await.unwrap();
+            let mut ask = workforce_desk::open_item::NewItem::ask(
+                "desk",
+                workforce_desk::open_item::OpenKind::Ask,
+                None,
+                "“Keep Infra green” is paused.",
+            );
+            ask.dedupe_key = paused.summary.plan.limit_key().unwrap();
+            ask.options = vec!["Raise to 95%".into(), "Keep".into()];
+            ask.cant_decide = Some("Only you can change your plan limit.".into());
+            c.d.store().item_open(&ask).await.unwrap();
+        };
+        let login = crate::subscription::test_support::claude_login(&format!(
+            "token-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let read = |used: f64| {
+            let week = workforce_common::usage::Window {
+                used_percent: used,
+                resets_at: Some(chrono::Utc::now() + chrono::Duration::hours(2)),
+                minutes: workforce_common::usage::SEVEN_DAY,
+            };
+            c.desk
+                .cost_governor
+                .plan_guard()
+                .observe(&login, &[week], chrono::Utc::now());
+        };
+        read(88.0);
+        c.crew.note_wake(
+            &c.desk,
+            Some(login.clone()),
+            &crate::cost_governor::Admission::Waits(format!(
+                "{} your weekly Claude plan is at 88%",
+                crate::hub_core::plan_guard::WAITS_PREFIX
+            )),
+            chrono::Utc::now(),
+        );
+        paused_until(chrono::Utc::now() + chrono::Duration::hours(2)).await;
+        crate::agent_config_write::save(
+            &c.mia,
+            "mia",
+            None,
+            &format!("[oversight]\nenabled = true\ngroup = \"infra\"\n{ACTS}"),
+            workforce_orchestrator::workflow_store::EditContext::new("web", None),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let s = c.d.plan(id).await.unwrap().summary;
+        assert_eq!(
+            (s.plan.boss.as_str(), s.plan.paused),
+            ("desk", Some(Paused::PlanLimit)),
+            "its boss's limit holds it, so it stays theirs"
+        );
+        assert_eq!(
+            s.ask.expect("its card's ask").options,
+            ["Raise to 95%", "Keep"]
+        );
+
+        read(40.0);
+        eventually(
+            "the plan to pass to Mia once the limit lets it go",
+            async || {
+                let p = c.d.plan(id).await.ok()?.summary.plan;
+                (p.boss == "mia").then_some(p)
+            },
+        )
+        .await;
+        let s = c.d.plan(id).await.unwrap().summary;
+        assert_eq!(s.plan.paused, Some(Paused::NoBoss), "it waits for Continue");
+        assert!(s.ask.is_none(), "its limit ask closed");
+        let told = |boss: &AgentService, said: &str| {
+            boss.sessions
+                .find(DESK_CHANNEL, PERSON)
+                .unwrap()
+                .is_some_and(|dm| dm.messages.iter().any(|m| m.content.contains(said)))
+        };
+        eventually("Mia told the plan is hers", async || {
+            told(&c.mia, "This plan is yours now: Mia runs Infra.").then_some(())
+        })
+        .await;
+        assert!(
+            !told(&c.desk, "“Keep Infra green” goes on"),
+            "the boss it passed from isn't told it goes on"
+        );
     })
     .await;
 }
