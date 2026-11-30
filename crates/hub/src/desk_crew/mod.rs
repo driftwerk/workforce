@@ -253,6 +253,10 @@ pub struct CrewHub {
     /// The asks at Act fully already checked against the person's own
     /// instructions, by boss and matter, and when.
     asks_checked: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// The boss turns, by key, that gave a session an instruction having
+    /// read outside content, and what they had read: their instructions in
+    /// the live picture carry it (`picture_parts`).
+    armed_instructions: Mutex<HashMap<String, String>>,
     /// The sessions boss turns acted on lately (started, told, handed
     /// work), by the turn's session id, and when: what a DM turn did for
     /// the person's order. Another turn's acts are never its own.
@@ -832,6 +836,7 @@ impl CrewHub {
             turns_begun: std::sync::atomic::AtomicU64::default(),
             asked_person: Mutex::default(),
             asks_checked: Mutex::default(),
+            armed_instructions: Mutex::default(),
             turn_acts: Mutex::default(),
             person_turns: Mutex::default(),
             relayed_turns: Mutex::default(),

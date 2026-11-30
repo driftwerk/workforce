@@ -707,6 +707,12 @@ impl BoardSync {
             tracing::info!(board = %id, imported = pulled.imported, updated = pulled.updated,
                 detached = pulled.detached, dropped = pulled.dropped, "board pulled");
         }
+        // Histories kept before Desk kept who made each change by id are
+        // read again, once, a few a pass.
+        let reread = self.desk.reread_unnamed_histories(id, &*remote).await;
+        if reread > 0 {
+            tracing::info!(board = %id, reread, "issue histories read again for who made their changes");
+        }
         Ok(())
     }
 

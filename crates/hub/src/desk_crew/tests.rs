@@ -2194,6 +2194,7 @@ mod holds;
 mod goal_checks;
 mod goals;
 mod handed;
+mod knows_loop;
 mod plan_finish;
 mod plan_watch;
 mod plans;
@@ -4053,6 +4054,10 @@ async fn every_turn_of_the_boss_is_given_the_same_block_and_its_posts_survive_a_
         let mut account = workforce_desk::account::Account::new(s.id, "", chrono::Utc::now());
         account.purpose = PURPOSE.into();
         account.now = "Waiting for CI on the fix.".into();
+        // Desk's model wrote it: Desk's own summary (one written plainly
+        // from the session's words is the session's,
+        // `a_plain_account_is_the_sessions_words_and_a_models_is_desks`).
+        account.by_model = true;
         d.store().session_account_put(&account).await.unwrap();
         // The boss told the person something, then its DM rolled over.
         let mut dm = overseer
@@ -4078,14 +4083,15 @@ async fn every_turn_of_the_boss_is_given_the_same_block_and_its_posts_survive_a_
                 block.contains(POST),
                 "{turn}: the post survives the rollover: {block}"
             );
+            // Desk's own notes: fenced as data that arms nothing.
             assert!(
-                block.contains("<<<EXTERNAL_UNTRUSTED_CONTENT_"),
-                "{turn}: fenced as data"
+                block.contains("<<<OWN_DATA_") && !block.contains("EXTERNAL_UNTRUSTED_CONTENT"),
+                "{turn}: fenced as data: {block}"
             );
             // Told to check a STALE summary first, outside the fence.
             let check = block.find(super::context::CHECK_FIRST);
             assert!(
-                check.is_some_and(|at| at < block.find("<<<EXTERNAL_UNTRUSTED_CONTENT_").unwrap()),
+                check.is_some_and(|at| at < block.find("<<<OWN_DATA_").unwrap()),
                 "{turn}: {block}"
             );
         }
@@ -5169,11 +5175,21 @@ mod board {
                 table.contains("| ACM-1 | Add the date picker | ready |  |  |"),
                 "{table}"
             );
+            // A session started on no prompt Desk judged is named apart,
+            // as its own words.
             assert!(
                 table.contains(&format!(
-                    "| ACM-3 | Fix the flaky test | doing | acme-web (session {}) |  |",
+                    "| ACM-3 | Fix the flaky test | doing | (session {}) |  |",
                     s.id
                 )),
+                "{table}"
+            );
+            assert!(
+                super::knows_loop::fenced_as(
+                    table,
+                    &format!("- session {}: acme-web", s.id),
+                    "EXTERNAL_UNTRUSTED_CONTENT"
+                ),
                 "{table}"
             );
             assert!(

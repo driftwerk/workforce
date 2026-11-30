@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { getCachedAuthConfig } from "@/lib/api/auth-config";
+import { fetchPastAccess, pendingForever, reloadForAccess } from "@/lib/access-expiry";
 
 // Audit UI-F1 (2026-05-15): auth state lives in sessionStorage rather
 // than localStorage. Tab-scoped storage gives a smaller XSS blast
@@ -67,11 +68,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   login: async (email: string, password: string) => {
     try {
-      const res = await fetch("/api/auth/login", {
+      const result = await fetchPastAccess("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email, password }),
       });
+      if (result.blocked) {
+        return reloadForAccess() ? pendingForever() : { ok: false, status: 0 };
+      }
+      const { res } = result;
       if (!res.ok) {
         const message = await res
           .json()
@@ -140,12 +145,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const { token } = get();
     if (!token) return;
     try {
-      const res = await fetch("/api/auth/refresh", {
+      const result = await fetchPastAccess("/api/auth/refresh", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (res.ok) {
-        const data = await res.json();
+      if (result.blocked) {
+        reloadForAccess();
+        return;
+      }
+      if (result.res.ok) {
+        const data = await result.res.json();
         sessionStorage.setItem(TOKEN_KEY, data.token);
         set({ token: data.token });
       }
