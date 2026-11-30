@@ -272,3 +272,23 @@ impl workforce_common::channels::ChannelSurface for SentToSlack {
         })
     }
 }
+
+/// The tool names each agent-turn request to `server` offered; requests
+/// made outside a turn, which offer no tools, are left out.
+pub(crate) async fn offered_tools(server: &wiremock::MockServer) -> Vec<Vec<String>> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            body["tools"].as_array().map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+        })
+        .collect()
+}

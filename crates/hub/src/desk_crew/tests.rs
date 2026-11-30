@@ -121,17 +121,41 @@ async fn calls_tool_once(
     tool: &str,
     arguments: Value,
 ) {
+    answers_once(
+        server,
+        marker,
+        json!({"role": "assistant", "tool_calls": [{"index": 0,
+            "id": "call_1", "type": "function", "function": {"name": tool, "arguments": arguments.to_string()}}]}),
+        "tool_calls",
+    )
+    .await;
+}
+
+/// The mock model answers the first request carrying `marker` with `reply`.
+async fn says_once(server: &wiremock::MockServer, marker: &str, reply: &str) {
+    answers_once(
+        server,
+        marker,
+        json!({"role": "assistant", "content": reply}),
+        "stop",
+    )
+    .await;
+}
+
+async fn answers_once(server: &wiremock::MockServer, marker: &str, delta: Value, finish: &str) {
     use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
     use wiremock::{Mock, ResponseTemplate};
     let chunk = |body: Value| format!("data: {body}\n\n");
-    let call = [
-        chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
-            "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0,
-                "id": "call_1", "type": "function", "function": {"name": tool, "arguments": arguments.to_string()}}]},
-                "finish_reason": null}]})),
-        chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})),
+    let answer = [
+        chunk(
+            json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]}),
+        ),
+        chunk(
+            json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
+        ),
         "data: [DONE]\n\n".to_string(),
     ]
     .concat();
@@ -142,7 +166,7 @@ async fn calls_tool_once(
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(call),
+                .set_body_string(answer),
         )
         .up_to_n_times(1)
         .with_priority(1)
