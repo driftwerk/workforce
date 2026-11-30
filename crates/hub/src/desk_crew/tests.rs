@@ -113,8 +113,8 @@ async fn agent_configured(
     (service, server)
 }
 
-/// The mock model answers the first request carrying `marker` with a call
-/// to `tool` given `arguments`.
+/// The mock model answers the first streamed request carrying `marker` with
+/// a call to `tool` given `arguments`.
 async fn calls_tool_once(
     server: &wiremock::MockServer,
     marker: &str,
@@ -124,50 +124,60 @@ async fn calls_tool_once(
     answers_once(
         server,
         marker,
-        json!({"role": "assistant", "tool_calls": [{"index": 0,
-            "id": "call_1", "type": "function", "function": {"name": tool, "arguments": arguments.to_string()}}]}),
+        true,
+        tool_call(tool, arguments),
         "tool_calls",
     )
     .await;
 }
 
-/// The mock model answers the first request carrying `marker` with `reply`.
-async fn says_once(server: &wiremock::MockServer, marker: &str, reply: &str) {
-    answers_once(
-        server,
-        marker,
-        json!({"role": "assistant", "content": reply}),
-        "stop",
-    )
-    .await;
+/// The assistant message calling `tool` with `arguments`.
+fn tool_call(tool: &str, arguments: Value) -> Value {
+    json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+        "function": {"name": tool, "arguments": arguments.to_string()}}]})
 }
 
-async fn answers_once(server: &wiremock::MockServer, marker: &str, delta: Value, finish: &str) {
+/// The mock model answers the first request carrying `marker`, streamed or
+/// not as `stream` says, with `message` ending for `finish`.
+async fn answers_once(
+    server: &wiremock::MockServer,
+    marker: &str,
+    stream: bool,
+    message: Value,
+    finish: &str,
+) {
     use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
     use wiremock::{Mock, ResponseTemplate};
-    let chunk = |body: Value| format!("data: {body}\n\n");
-    let answer = [
-        chunk(
-            json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]}),
-        ),
-        chunk(
-            json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
-        ),
-        "data: [DONE]\n\n".to_string(),
-    ]
-    .concat();
+    let usage = json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+    let answer =
+        match stream {
+            true => {
+                let chunk = |body: Value| format!("data: {body}\n\n");
+                ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    [
+                        chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                            "choices": [{"index": 0, "delta": message, "finish_reason": null}]})),
+                        chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                            "usage": usage})),
+                        "data: [DONE]\n\n".to_string(),
+                    ]
+                    .concat(),
+                )
+            }
+            false => ResponseTemplate::new(200).set_body_json(json!({
+                "id": "c0", "object": "chat.completion", "model": "mock",
+                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                "usage": usage
+            })),
+        };
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_string_contains(marker))
-        .and(body_partial_json(json!({"stream": true})))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(answer),
-        )
+        .and(body_partial_json(json!({ "stream": stream })))
+        .respond_with(answer)
         .up_to_n_times(1)
         .with_priority(1)
         .mount(server)

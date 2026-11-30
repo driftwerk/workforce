@@ -120,7 +120,7 @@ One private fn, `observed_header(&Observation) -> String`, builds those lines fo
   - the person's Desk DM was told the gist, once.
 - Test helpers, to avoid duplication:
   - `offered_tools` moves from `serve/composed_tests.rs` to `serve::testing`, so both tests use one copy;
-  - `calls_tool_once` and a new `says_once` share one `answers_once` in `desk_crew/tests.rs`;
+  - `calls_tool_once` becomes a call to one `answers_once` (with a `tool_call` message) in `desk_crew/tests.rs`; `answers_once` answers a streamed or a whole request, since a monitor's turn asks for a whole one;
   - the inbox monitor's setup (saving it as the person's, and Scout's engine on a hub with or without Desk) is shared by the existing inbox test and the new one;
   - `scout_under` gains a `scout_and_llm_under` form that hands back Scout's model to script.
 

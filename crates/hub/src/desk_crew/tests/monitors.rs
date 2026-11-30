@@ -783,14 +783,25 @@ async fn an_inbox_alert_reads_the_mail_it_is_about_and_tells_its_gist() {
 
                 let subject = "Invoice 42 for November";
                 mailbox.receive(2, "Acme Billing <billing@acme.com>", subject);
-                super::calls_tool_once(
+                super::answers_once(
                     &llm,
                     subject,
-                    &workforce_agent::runner::to_llm_name("email.read"),
-                    json!({"account": "default", "uid": 2, "folder": "INBOX"}),
+                    false,
+                    super::tool_call(
+                        &workforce_agent::runner::to_llm_name("email.read"),
+                        json!({"account": "default", "uid": 2, "folder": "INBOX"}),
+                    ),
+                    "tool_calls",
                 )
                 .await;
-                super::says_once(&llm, "1,240.00 GBP is due on Friday", GIST).await;
+                super::answers_once(
+                    &llm,
+                    "1,240.00 GBP is due on Friday",
+                    false,
+                    json!({"role": "assistant", "content": GIST}),
+                    "stop",
+                )
+                .await;
 
                 let fired = engine.poll(&mon, state.as_ref()).await;
                 assert_eq!((fired.error, fired.fired), (None, 1));
