@@ -105,7 +105,7 @@ async fn comments_are_read_from_the_issue_and_posted_as_the_person() {
         assert_eq!(c.len(), 3, "{got}");
         assert_eq!(
             c[0]["author"],
-            json!({ "kind": "person", "name": "Dana Kim", "on": "Jira" })
+            json!({ "kind": "person", "name": "Dana Kim", "id": "acc", "on": "Jira" })
         );
         assert_eq!(
             c[0]["body"], "Keep the setup short.",
@@ -483,10 +483,10 @@ async fn history_comes_beside_the_comments_and_comments_past_a_page_are_read() {
         assert_eq!(
             got["history"],
             json!([
-                { "at": "2026-11-01T09:00:00Z", "actor": "Dana Kim", "by": "remote", "kind": "created" },
-                { "at": "2026-11-02T09:00:00Z", "actor": "Dana Kim", "by": "remote", "kind": "state",
+                { "at": "2026-11-01T09:00:00Z", "actor": "Dana Kim", "actorId": "acc-dana", "by": "remote", "kind": "created" },
+                { "at": "2026-11-02T09:00:00Z", "actor": "Dana Kim", "actorId": "acc-dana", "by": "remote", "kind": "state",
                   "from": "To Do", "to": "In Progress" },
-                { "at": "2026-11-03T09:00:00Z", "actor": "Sam", "by": "remote", "kind": "assignee", "to": "Sam" },
+                { "at": "2026-11-03T09:00:00Z", "actor": "Sam", "actorId": crate::desk_board_sync::tests::SAM_ACCOUNT, "by": "remote", "kind": "assignee", "to": "Sam" },
             ]),
             "on the person's own key, their account's changes are theirs"
         );
@@ -509,6 +509,84 @@ async fn history_comes_beside_the_comments_and_comments_past_a_page_are_read() {
         let (_, again) = send(&local, &local.jwt, "GET", &uri, json!(null)).await;
         assert_eq!(again["history"], got["history"]);
         assert_eq!(calls_of(&remote.jira, "jira.list_comments").len(), 2);
+    })
+    .await;
+}
+
+/// A history kept before Desk kept who made each change by id is read
+/// again once by the board's sync pass: one there that names ids gets
+/// them, one that names none is left as read, and neither is read again.
+#[tokio::test]
+async fn histories_kept_without_ids_are_read_again_once() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let desk = crate::desk_crew::tests::desk(pool, dir.path()).await;
+        let (local, remote, b) = synced_board(&desk, dir.path()).await;
+        seed(&remote.jira, "ACME-1", "Fix the login", &["web"]);
+        seed(&remote.jira, "ACME-2", "Fix the logout", &["web"]);
+        let changelog = |account: Option<&str>| {
+            let mut author = json!({ "id": "1", "created": "2026-11-02T09:00:00.000+0000",
+                "author": "Dana Kim", "author_account_type": "atlassian",
+                "items": [{ "field": "description", "field_id": "description", "from": null, "to": fenced("New words") }] });
+            if let Some(a) = account {
+                author["author_account_id"] = json!(a);
+            }
+            json!({
+                "created": "2026-11-01T09:00:00.000+0000",
+                "reporter": { "display_name": "Dana Kim", "account_id": "acc-dana" },
+                "changelog": { "total": 1, "histories": [author] }
+            })
+        };
+        {
+            let mut jira = remote.jira.lock().unwrap();
+            jira.history.insert("ACME-1".into(), changelog(Some("acc-dana")));
+            jira.history.insert("ACME-2".into(), changelog(None));
+        }
+        // Its issues pulled, by a pass before the upgrade.
+        local.sync.pass_board(b.id, true).await.unwrap();
+        let read = || {
+            calls_of(&remote.jira, "jira.get_issue")
+                .iter()
+                .filter(|a| a["changelog"] == json!(true))
+                .count()
+        };
+        assert_eq!(read(), 0);
+        // Both kept before it, by name alone.
+        let unnamed: Vec<workforce_desk::ticket_history::HistoryEvent> = serde_json::from_value(json!([
+            { "at": "2026-11-02T09:00:00Z", "actor": "Dana Kim", "by": "remote", "kind": "field", "field": "description" },
+        ]))
+        .unwrap();
+        let mut ids = vec![];
+        for key in ["ACME-1", "ACME-2"] {
+            let t = desk.ticket_by_key(key).await.unwrap().ticket.id;
+            desk.store()
+                .put_history(t, &unnamed, chrono::Utc::now() - chrono::Duration::days(1))
+                .await
+                .unwrap();
+            ids.push(t);
+        }
+        // From before the upgrade: never marked read again.
+        let key = format!("{}{}", workforce_desk::ticket_history::REREAD_KEY, b.id);
+        desk.store().put_settings(&[(key.as_str(), None)]).await.unwrap();
+
+        // The first pass after it.
+        local.sync.pass_board(b.id, true).await.unwrap();
+        assert_eq!(read(), 2, "each read again once");
+        let kept = |t| {
+            let desk = desk.clone();
+            async move { desk.store().history_of(t).await.unwrap().unwrap().0 }
+        };
+        assert!(
+            !workforce_desk::ticket_history::unnamed(&kept(ids[0]).await),
+            "its changes now say who made them by id"
+        );
+        assert!(workforce_desk::ticket_history::unnamed(&kept(ids[1]).await));
+
+        // Never again: not the one that named ids, nor the one that named
+        // none.
+        local.sync.pass_board(b.id, true).await.unwrap();
+        local.sync.pass_board(b.id, true).await.unwrap();
+        assert_eq!(read(), 2);
     })
     .await;
 }
@@ -576,6 +654,7 @@ fn a_comment_not_kept_is_answered_with_no_id() {
         author: Author {
             kind: AuthorKind::Person,
             name: "You".into(),
+            id: None,
             on: "Desk".into(),
         },
         posted_by: None,

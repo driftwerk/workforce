@@ -87,6 +87,10 @@ pub(crate) fn stale(refused: &str) -> bool {
     refused.starts_with(STALE)
 }
 
+/// The most boss turns whose instructions are kept as having read outside
+/// content: past it, they are forgotten all at once.
+const ARMED_KEPT: usize = 1024;
+
 impl CrewHub {
     /// The person's own words to `boss` in its DM, as they reach it:
     /// before its turn on them starts, so every turn of the boss's already
@@ -115,6 +119,15 @@ impl CrewHub {
         text: &str,
         turn: Option<String>,
     ) {
+        // What the turn giving it had read stays with it.
+        let read = workforce_agent::runner::caller_content_guard().and_then(|g| g.armed());
+        if let (Some(t), Some(read)) = (&turn, read) {
+            let mut armed = self.armed_instructions.lock();
+            if armed.len() >= ARMED_KEPT {
+                armed.clear();
+            }
+            armed.insert(t.clone(), read);
+        }
         self.desk.picture_note(
             Note::new(What::Instruction, text)
                 .boss(boss)
@@ -428,14 +441,58 @@ impl CrewHub {
         about: Option<Uuid>,
         others: &[(Uuid, String)],
     ) -> Option<String> {
+        let out: String = self
+            .picture_parts(boss, about, others)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// [`Self::picture_block`] part by part, each saying whether it may
+    /// carry outside content: a session's own words (what it wrote or
+    /// asked) and the facts its bosses kept (from what sessions said) may;
+    /// the person's words, a boss's instructions and standing orders are
+    /// the person's own work.
+    pub(super) fn picture_parts(
+        &self,
+        boss: &str,
+        about: Option<Uuid>,
+        others: &[(Uuid, String)],
+    ) -> Vec<(String, bool)> {
         let tz = self.desk.timezone();
-        let mut out = String::new();
+        let armed = self.armed_instructions.lock().clone();
+        // A boss's instruction from a turn that had read outside content
+        // carries it; one Desk doesn't know the turn of, with none.
+        let carried = |r: &Happened| {
+            r.what == What::Instruction && r.turn.as_ref().is_some_and(|t| armed.contains_key(t))
+        };
+        let mut parts: Vec<(String, bool)> = Vec::new();
+        let mut push = |text: String, outside: bool| match parts.last_mut() {
+            Some((last, o)) if *o == outside => last.push_str(&text),
+            _ => parts.push((text, outside)),
+        };
+        let rows_of = |head: &str, rows: &[Happened], push: &mut dyn FnMut(String, bool)| {
+            if rows.is_empty() {
+                return;
+            }
+            push(format!("{head}\n"), false);
+            for r in rows {
+                let outside = matches!(
+                    r.what,
+                    What::SessionReported | What::SessionAsked | What::Fact
+                ) || carried(r);
+                if let Some(line) = workforce_desk::picture::render(std::slice::from_ref(r), tz) {
+                    push(format!("{line}\n"), outside);
+                }
+            }
+        };
         let mine = self.desk.picture_recent_for(boss, SAID_ROWS);
-        if let Some(r) = workforce_desk::picture::render(&mine, tz) {
-            out.push_str("What the person told you lately, your messages that never reached the crew, and the facts and standing orders that hold, oldest first:\n");
-            out.push_str(&r);
-            out.push('\n');
-        }
+        rows_of(
+            "What the person told you lately, your messages that never reached the crew, and the facts and standing orders that hold, oldest first:",
+            &mine,
+            &mut push,
+        );
         if let Some(s) = about {
             let rows: Vec<Happened> = self
                 .desk
@@ -443,31 +500,36 @@ impl CrewHub {
                 .into_iter()
                 .filter(|r| r.session.is_some())
                 .collect();
-            if let Some(r) = workforce_desk::picture::render(&rows, tz) {
-                out.push_str("What happened for the session this turn is about, oldest first (the person's words in it, your instructions from every turn, what it said):\n");
-                out.push_str(&r);
-                out.push('\n');
-            }
+            rows_of(
+                "What happened for the session this turn is about, oldest first (the person's words in it, your instructions from every turn, what it said):",
+                &rows,
+                &mut push,
+            );
         }
-        let last: Vec<String> = others
+        let last: Vec<(String, bool)> = others
             .iter()
             .filter(|(id, _)| Some(*id) != about)
             .filter_map(|(id, name)| {
                 let i = self.desk.picture_last_instruction(boss, *id)?;
                 (Utc::now() - i.at < chrono::TimeDelta::hours(2)).then(|| {
-                    format!(
-                        "- {name}: {} “{}”",
+                    let line = format!(
+                        "- {name}: {} “{}”\n",
                         i.at.with_timezone(&tz).format("%H:%M"),
                         workforce_desk::crew::one_line(&i.text, 160)
-                    )
+                    );
+                    (line, carried(&i))
                 })
             })
             .collect();
         if !last.is_empty() {
-            out.push_str("Your last instruction to each session, from any turn of yours:\n");
-            out.push_str(&last.join("\n"));
-            out.push('\n');
+            push(
+                "Your last instruction to each session, from any turn of yours:\n".into(),
+                false,
+            );
+            for (line, outside) in last {
+                push(line, outside);
+            }
         }
-        (!out.is_empty()).then_some(out)
+        parts
     }
 }

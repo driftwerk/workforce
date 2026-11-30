@@ -42,7 +42,7 @@ use workforce_desk::{plan_group, Changed, NewPlan, PlanDetail, PlanEdit, UNGROUP
 use super::actions::{Action, Handout};
 use super::goal;
 use super::tools::Bound;
-use super::watcher::reported;
+use super::watcher::{as_carried, reported};
 use super::{name_of, CrewHub};
 use crate::serve::AgentService;
 
@@ -948,13 +948,23 @@ fn group_said(p: &PlanDetail) -> &str {
 
 /// A plan as the boss reads it back: its tickets by key, id and place.
 fn plan_out(p: &PlanDetail) -> Value {
-    plan_out_with(p, &Briefs::None)
+    plan_out_with(p, &Briefs::None, &Carries::default())
+}
+
+/// Why a plan's briefs, as its boss reads them, may carry outside content
+/// ([`workforce_desk::Desk::plan_carries`], and
+/// [`workforce_desk::Desk::ticket_carries`] by ticket id): a brief whose
+/// ticket isn't judged is taken as carrying some.
+#[derive(Debug, Default)]
+pub(crate) struct Carries {
+    pub plan: Option<String>,
+    pub tickets: HashMap<Uuid, Option<String>>,
 }
 
 /// [`plan_out`], with the briefs `briefs` asks for, as what was reported
 /// (a ticket taken on says what its board says), up to [`BRIEFS_CHARS`]
 /// in all.
-pub(crate) fn plan_out_with(p: &PlanDetail, briefs: &Briefs) -> Value {
+pub(crate) fn plan_out_with(p: &PlanDetail, briefs: &Briefs, carries: &Carries) -> Value {
     let mut out = plan_view(p);
     if *briefs == Briefs::None {
         return out;
@@ -1005,7 +1015,15 @@ pub(crate) fn plan_out_with(p: &PlanDetail, briefs: &Briefs) -> Value {
                 (false, _) => body.into(),
             };
             left = left.saturating_sub(body.chars().count());
-            row["brief"] = json!(reported(&body, &format!("{key}'s brief")));
+            let why = match changed {
+                true => carries.plan.clone(),
+                false => carries
+                    .tickets
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| Some("a brief whose writers weren't read".into())),
+            };
+            row["brief"] = json!(as_carried(&body, &format!("{key}'s brief"), why.as_deref()));
             if waits && changed {
                 row["brief_waits"] = json!(true);
                 marked = true;

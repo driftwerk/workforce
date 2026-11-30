@@ -499,7 +499,7 @@ impl CrewHub {
                     .cloned()
                     .unwrap_or(Value::Array(Vec::new()));
                 Ok(json!({
-                    "machines": reported(&listed.to_string(), "the person's machines"),
+                    "machines": super::watcher::own(&listed.to_string(), "the person's machines"),
                     "note": "Name a machine by its name here in crew.machine_folders and a plan ticket's machine.",
                 }))
             }
@@ -591,7 +591,9 @@ impl CrewHub {
                     .and_then(Value::as_str)
                     .unwrap_or(&path)
                     .to_string();
-                Ok(json!({ "machine": machine, "made": reported(&made, "the folder made") }))
+                Ok(
+                    json!({ "machine": machine, "made": super::watcher::own(&made, "the folder made") }),
+                )
             }
         }
     }

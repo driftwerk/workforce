@@ -1016,6 +1016,11 @@ impl Desk {
             summary,
             snapshot: s.clone(),
         };
+        for (t, _) in &rows {
+            self.stamp_written(t.id, by, true).await.map_err(internal)?;
+        }
+        // Its goal and the briefs it holds are its boss's words.
+        self.stamp_written(p.id, by, true).await.map_err(internal)?;
         if let Err(e) = self.0.store.add_plan(&p, &mut rows, &adopt, &r).await {
             return Err(self.adopt_failed(e, None).await);
         }
@@ -1942,6 +1947,9 @@ impl Desk {
                 version: 0,
             };
             rank += RANK_STEP;
+            self.stamp_written(row.id, by, true)
+                .await
+                .map_err(internal)?;
             self.0.store.add_ticket(&mut row).await.map_err(internal)?;
             self.put_runs(p, t, None).await?;
         }
@@ -1977,16 +1985,21 @@ impl Desk {
             let was = before.ticket(t.id).filter(|_| !t.adopted);
             let mut row = self.ticket_of(t.id).await?;
             let mut changed = false;
+            let mut replaced = false;
             if was.is_some_and(|w| w.title != t.title) {
                 row.title.clone_from(&t.title);
                 changed = true;
             }
-            if was.is_some_and(|w| w.body != t.body) {
+            if let Some(w) = was.filter(|w| w.body != t.body) {
+                replaced = super::board::rewrites(by, &w.body, &t.body);
                 row.body.clone_from(&t.body);
                 changed = true;
             }
             if changed {
                 row.updated_at = crew::now();
+                self.stamp_written(row.id, by, replaced)
+                    .await
+                    .map_err(internal)?;
                 self.save_ticket(&mut row).await?;
             }
             if let Some(w) = before.ticket(t.id).filter(|w| {
@@ -2275,6 +2288,13 @@ impl Desk {
         if let Some(goal) = &edit.goal {
             next.goal = goal.trim().to_string();
         }
+        // What the boss's turn changing it had read stays with it; a goal
+        // said again whole by one that had read none vouches for it.
+        let whole = edit
+            .goal
+            .as_ref()
+            .is_some_and(|g| super::board::rewrites(by, &newest.goal, g));
+        self.stamp_written(id, by, whole).await.map_err(internal)?;
         if let Some(par) = edit.parallel {
             next.parallel = par;
         }
@@ -3594,7 +3614,7 @@ impl Desk {
                 })
                 .map_err(StartRefused::from),
             Some(m) => match self
-                .plan_spawn_on(&m, p, &t, session, since, retry, runs, worktree, boss)
+                .plan_spawn_on(&m, p, &t, session, since, retry, runs, worktree, boss, by)
                 .await
             {
                 Ok(started) => Ok((started, None)),
@@ -3645,6 +3665,7 @@ impl Desk {
         runs: &Runs,
         worktree: bool,
         boss: &Party,
+        by: &By,
     ) -> Result<Started, (StartRefused, bool)> {
         let failed = |e: DeskError, unsure: bool| (StartRefused::Failed(e), unsure);
         let sure = |e: DeskError| failed(e, false);
@@ -3770,12 +3791,15 @@ impl Desk {
             self.again_note(t).await,
             machine_note(&key, machine)
         );
+        // What its prompt carries in from outside, as here
+        // ([`Self::plan_spawn`]), kept with its start there: null, nothing.
         let mut body = serde_json::json!({
             "engine": engine.as_str(),
             "name": key,
             "cwd": folder,
             "goal": board::goal_of(&key, t),
             "prompt": prompt,
+            "outside": self.carried_by(by).or(self.ticket_carries(t).await),
         });
         if let Some(view) = runs.view {
             body["view"] = view.as_str().into();
@@ -3962,7 +3986,11 @@ impl Desk {
             group,
             review_of: None,
         };
-        self.create_for_as(session, new, boss, by.clone()).await
+        let by = By {
+            outside: self.carried_by(by).or(self.ticket_carries(t).await),
+            ..by.clone()
+        };
+        self.create_for_as(session, new, boss, by).await
     }
 
     /// Gives `t` to the session started for it, as it is now: the person's

@@ -685,6 +685,7 @@ impl CrewHub {
             _ => self.desk.store().item_open(&new).await,
         }
         .map_err(Self::item_err)?;
+        self.stamp_written(opened.item().id, false).await;
         Ok(json!(match opened {
             Opened::New(i) => format!(
                 "Kept as item {}: it is tracked until it is done, and in every turn of yours till then{}.",
@@ -868,6 +869,7 @@ impl CrewHub {
             // kept with the assignments it made.
             Ok(opened) => {
                 let item = opened.item().id;
+                self.stamp_written(item, true).await;
                 for turn in std::iter::once(sid).chain(rolled.as_deref()) {
                     if let Err(e) = self
                         .desk
@@ -1767,29 +1769,79 @@ impl CrewHub {
     }
 
     /// What `boss` owes the person, as its turns are given it.
+    #[cfg(test)]
     pub(crate) async fn items_context(&self, boss: &str) -> Option<String> {
+        let parts = self.items_parts(boss).await;
+        (!parts.is_empty()).then(|| {
+            parts
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    /// What a boss owes the person (its open items) in parts, each saying
+    /// whether it may carry
+    /// outside content: what a session asked that was given to the person
+    /// (an item from its line, other than the person's own order) is the
+    /// session's words; the boss's own promises, asks and to-dos and the
+    /// person's orders aren't.
+    pub(crate) async fn items_parts(&self, boss: &str) -> Vec<(String, bool)> {
         let items = match self.desk.store().items_not_closed(Some(boss)).await {
             Ok(i) => i,
             Err(e) => {
                 tracing::info!(error = %e, "a boss's open items couldn't be read for its turn");
-                return None;
+                return Vec::new();
             }
         };
-        let listed = open_item::listed(&items, Utc::now(), self.desk.timezone());
-        if listed.is_empty() {
-            return None;
-        }
-        let listed = match listed.chars().count() > CONTEXT_CHARS {
+        let (theirs, mine): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|i| i.line_message.is_some() && i.kind != open_item::OpenKind::Order);
+        let now = Utc::now();
+        let tz = self.desk.timezone();
+        let cut = |listed: String| match listed.chars().count() > CONTEXT_CHARS {
             true => format!(
                 "{}…\n(crew.open_items lists them all)\n",
                 listed.chars().take(CONTEXT_CHARS).collect::<String>()
             ),
             false => listed,
         };
-        Some(format!(
+        // Its own are those the person said or a turn of its that had read
+        // nothing kept; the rest (kept by a turn that had read outside
+        // content, or by Desk from what its sessions did) may carry some.
+        let ids: Vec<Uuid> = mine.iter().map(|i| i.id).collect();
+        let clean = self.written_clean(&ids).await;
+        let (mine, carried): (Vec<_>, Vec<_>) =
+            mine.into_iter().partition(|i| clean.contains(&i.id));
+        let head =
             "What you owe the person now (your open items: when they answer one in their own \
-             words, or it is settled, close it with crew.close_item):\n{listed}"
-        ))
+             words, or it is settled, close it with crew.close_item):\n";
+        let mut parts: Vec<(String, bool)> = Vec::new();
+        for (items, then, outside) in [
+            (mine, head, false),
+            (
+                carried,
+                "And what you owe them that a turn of yours kept after reading outside content, \
+                 or Desk kept from its sessions:\n",
+                true,
+            ),
+            (
+                theirs,
+                "And what its sessions asked, given to the person:\n",
+                true,
+            ),
+        ] {
+            let listed = open_item::listed(&items, now, tz);
+            if !listed.is_empty() {
+                let head = match parts.is_empty() {
+                    true => head,
+                    false => then,
+                };
+                parts.push((format!("{head}{}", cut(listed)), outside));
+            }
+        }
+        parts
     }
 
     /// Whether `matter` (a boss's ask, by its session, or by its words when
@@ -1855,14 +1907,13 @@ impl CrewHub {
     /// cover `session`, in their words, for an ask at Act fully.
     async fn standing_words(&self, boss: &str, o: &Oversight, session: Option<Uuid>) -> String {
         let orders = self.orders_words(boss, session).await;
-        let prefs = self
-            .preferences_context(
-                &workforce_desk::preference::boss_scope_of(o.scope.group()),
-                session,
-                true,
-            )
-            .await
-            .map(|p| p.listed.trim_end().to_string());
+        let prefs = Box::pin(self.preferences_context(
+            &workforce_desk::preference::boss_scope_of(o.scope.group()),
+            session,
+            true,
+        ))
+        .await
+        .map(|p| p.listed.trim_end().to_string());
         [orders, prefs]
             .into_iter()
             .flatten()

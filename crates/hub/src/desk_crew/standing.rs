@@ -164,15 +164,14 @@ impl CrewHub {
     /// on it reads them: their standing orders and preferences, in their
     /// words.
     pub(super) async fn directive_words(&self, boss: &str, session: Uuid, o: &Oversight) -> String {
-        let prefs = self
-            .preferences_context(
-                &workforce_desk::preference::boss_scope_of(o.scope.group()),
-                Some(session),
-                true,
-            )
-            .await
-            .map(|p| format!("\n\n{}\n{}", p.listed, p.how))
-            .unwrap_or_default();
+        let prefs = Box::pin(self.preferences_context(
+            &workforce_desk::preference::boss_scope_of(o.scope.group()),
+            Some(session),
+            true,
+        ))
+        .await
+        .map(|p| format!("\n\n{}\n{}", p.listed, p.how))
+        .unwrap_or_default();
         let orders = self
             .orders_words(boss, Some(session))
             .await

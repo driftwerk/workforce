@@ -142,6 +142,88 @@ impl Desk {
         id: Uuid,
         remote: &dyn Remote,
     ) -> Result<(), RemoteError> {
+        self.read_history(id, remote, false).await
+    }
+
+    /// Board `board`'s tickets' issue histories kept before Desk kept who
+    /// made each change there by id (as the person is known), read again
+    /// once through `remote`, [`history::REREAD_PER_PASS`] a pass, so a
+    /// description edit of theirs is told apart from another's by id, not
+    /// by name. Once, from the first pass after the upgrade: a history
+    /// read since is never read again for it, and the board is done once a
+    /// pass finds none left. How many were read.
+    pub async fn reread_unnamed_histories(&self, board: Uuid, remote: &dyn Remote) -> usize {
+        let key = format!("{}{board}", history::REREAD_KEY);
+        let from = match self.0.store.setting(&key).await {
+            Ok(Some(v)) if v["done"] == json!(true) => return 0,
+            Ok(Some(v)) => v["from"]
+                .as_str()
+                .and_then(|at| at.parse::<chrono::DateTime<chrono::Utc>>().ok()),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::info!(board = %board, error = format!("{e:#}"), "whether a board's histories were read again wasn't known");
+                return 0;
+            }
+        };
+        let from = match from {
+            Some(at) => at,
+            None => {
+                let at = crate::crew::now();
+                if let Err(e) = self
+                    .0
+                    .store
+                    .put_setting(&key, &json!({ "from": at.to_rfc3339() }))
+                    .await
+                {
+                    tracing::info!(board = %board, error = format!("{e:#}"), "a board's histories weren't marked to be read again");
+                    return 0;
+                }
+                at
+            }
+        };
+        let tickets = match self.0.store.board_tickets(board).await {
+            Ok(t) => t,
+            Err(_) => return 0,
+        };
+        let mut due = Vec::new();
+        for t in tickets
+            .iter()
+            .filter(|t| t.external.as_ref().is_some_and(|e| e.synced))
+        {
+            if let Ok(Some((events, at))) = self.0.store.history_of(t.id).await {
+                if at < from && history::unnamed(&events) {
+                    due.push(t.id);
+                }
+            }
+        }
+        let mut read = 0;
+        for id in due.iter().take(history::REREAD_PER_PASS) {
+            match self.read_history(*id, remote, true).await {
+                Ok(()) => read += 1,
+                Err(e) => {
+                    tracing::info!(ticket = %id, error = %e, "a ticket's history wasn't read again");
+                    // Waiting on the person or failing: the next pass tries.
+                    return read;
+                }
+            }
+        }
+        if due.len() <= history::REREAD_PER_PASS {
+            let done = json!({ "from": from.to_rfc3339(), "done": true });
+            if let Err(e) = self.0.store.put_setting(&key, &done).await {
+                tracing::info!(board = %board, error = format!("{e:#}"), "a board's histories weren't marked read again");
+            }
+        }
+        read
+    }
+
+    /// [`Self::read_remote_history`], and when `again`, whether or not it
+    /// was read in the last [`history::FRESH`].
+    async fn read_history(
+        &self,
+        id: Uuid,
+        remote: &dyn Remote,
+        again: bool,
+    ) -> Result<(), RemoteError> {
         let fail = |e: DeskError| RemoteError::Failed(e.to_string());
         let t = self.ticket_of(id).await.map_err(fail)?;
         // GitHub's issue history isn't read: its view shows Desk's own.
@@ -159,7 +241,7 @@ impl Desk {
             .history_of(id)
             .await
             .map_err(|e| fail(internal(e)))?;
-        if kept.is_some_and(|(_, at)| now - at < history::FRESH) {
+        if !again && kept.is_some_and(|(_, at)| now - at < history::FRESH) {
             return Ok(());
         }
         let writer = self.writer_of(t.board, e.system, remote).await;
@@ -299,6 +381,13 @@ impl Desk {
                 (Uuid::nil(), false)
             }
         };
+        // A boss's comment whose turn's reading isn't kept is taken as from
+        // before Desk said.
+        if kept_ok {
+            if let Err(e) = self.stamp_written(cid, by, true).await {
+                tracing::warn!(ticket = %id, error = %e, "what a comment's writer had read wasn't kept");
+            }
+        }
         let group = self.board_of(t.board).await.ok().and_then(|b| b.group);
         self.note(
             by.event(
