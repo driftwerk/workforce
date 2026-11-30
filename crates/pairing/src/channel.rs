@@ -208,7 +208,7 @@ impl ChannelPairingService {
                                 PairingStatus::Expired,
                                 None,
                             )?;
-                            let total_pending = store.count_pending()?;
+                            let total_pending = store.count_pending(Utc::now())?;
                             if total_pending >= config.max_pending {
                                 return Err(eyre::eyre!("Too many pending pairing requests"));
                             }
@@ -232,7 +232,7 @@ impl ChannelPairingService {
                             new_code
                         }
                     } else {
-                        let total_pending = store.count_pending()?;
+                        let total_pending = store.count_pending(Utc::now())?;
                         if total_pending >= config.max_pending {
                             return Err(eyre::eyre!("Too many pending pairing requests"));
                         }
@@ -375,7 +375,7 @@ impl ChannelPairingService {
         }
 
         // Check max pending limit
-        let total_pending = self.store.count_pending()?;
+        let total_pending = self.store.count_pending(Utc::now())?;
         if total_pending >= self.config.max_pending {
             warn!(
                 total_pending,
@@ -420,6 +420,7 @@ mod tests {
             platform_policies: HashMap::new(),
             code_ttl_secs: 900,
             max_pending: 50,
+            max_pending_per_address: 5,
             device_pairing_enabled: false,
             node_pairing_enabled: false,
             device_token_ttl_secs: 2_592_000,

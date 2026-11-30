@@ -38,7 +38,7 @@ impl NodePairingService {
             return Err(eyre::eyre!("Node {node_id} is already approved"));
         }
 
-        let total_pending = self.store.count_pending()?;
+        let total_pending = self.store.count_pending(Utc::now())?;
         if total_pending >= self.config.max_pending {
             return Err(eyre::eyre!("Too many pending pairing requests"));
         }
@@ -146,6 +146,7 @@ mod tests {
             platform_policies: HashMap::new(),
             code_ttl_secs: 900,
             max_pending: 50,
+            max_pending_per_address: 5,
             device_pairing_enabled: false,
             node_pairing_enabled: true,
             device_token_ttl_secs: 2_592_000,
