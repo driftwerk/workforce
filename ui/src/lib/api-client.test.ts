@@ -8,7 +8,6 @@ vi.stubGlobal("sessionStorage", {
   removeItem: (k: string) => void store.delete(k),
 });
 vi.stubGlobal("window", { location: { reload, assign: vi.fn() } });
-vi.stubGlobal("navigator", { onLine: true });
 const fetchMock = vi.fn();
 vi.stubGlobal("fetch", fetchMock);
 
