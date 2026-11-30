@@ -171,11 +171,9 @@ pub struct GatewayState {
     /// identity_id (falls back to device_id). Closes audit finding F4
     /// (2026-05-15). `None` skips the check — test harnesses can omit it.
     pub action_limiter: Option<crate::rate_limit::SharedActionLimiter>,
-    /// CIDR allowlist of trusted reverse proxies. The hub trusts the
-    /// `X-Forwarded-For` header only when this list is non-empty. With
-    /// an empty allowlist all rate-limiter keying falls back to a
-    /// single loopback bucket — safer-but-conservative default for
-    /// embedded test harnesses. Closes audit finding F12 (2026-05-15).
+    /// The reverse proxies whose forwarded client address the per-IP
+    /// limiters believe (`[gateway] trusted_proxies`). Empty, every
+    /// request's client is its direct peer.
     pub trusted_proxies: Arc<crate::trusted_proxy::TrustedProxyConfig>,
     /// Global skills directory for non-agent-scoped skill APIs.
     pub skills_dir: std::path::PathBuf,
@@ -8723,7 +8721,7 @@ async fn pair_device_request_unauthenticated(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     if check_rate_limit(
         state.pair_rate_limiter.as_ref(),
-        &client_ip(&state.trusted_proxies, &headers, Some(peer)),
+        &state.trusted_proxies.limit_key(Some(peer), &headers),
     )
     .is_err()
     {
@@ -8946,7 +8944,7 @@ async fn pair_device_status(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     if check_rate_limit(
         state.pair_rate_limiter.as_ref(),
-        &client_ip(&state.trusted_proxies, &headers, Some(peer)),
+        &state.trusted_proxies.limit_key(Some(peer), &headers),
     )
     .is_err()
     {
@@ -14378,21 +14376,6 @@ async fn config_overlay_clear(
 
 // ── Auth login/refresh (DW-466) ─────────────────────────────────────────────
 
-/// Extract the client IP for rate-limiter keying. Honours
-/// `X-Forwarded-For` only when the direct connection peer is in
-/// `trusted` (audit F12, 2026-05-15). Without a configured allowlist
-/// or a known peer, falls back to loopback so all unverified traffic
-/// shares one rate-limit bucket.
-fn client_ip(
-    trusted: &crate::trusted_proxy::TrustedProxyConfig,
-    headers: &axum::http::HeaderMap,
-    peer: Option<std::net::SocketAddr>,
-) -> std::net::IpAddr {
-    let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    let connect_info = peer.map(axum::extract::ConnectInfo);
-    crate::trusted_proxy::extract_client_ip(&connect_info, xff, trusted)
-}
-
 /// Identity key used by the per-caller action limiter. Prefers
 /// `identity_id` → `device_id` → a single `admin` bucket for the
 /// static-token path. Returns `None` for unauthenticated callers so
@@ -14487,7 +14470,7 @@ async fn auth_login(
     State(state): State<Arc<GatewayState>>,
     axum::Json(req): axum::Json<crate::jwt::LoginRequest>,
 ) -> Result<Json<crate::jwt::LoginResponse>, (StatusCode, Json<crate::jwt::ErrorBody>)> {
-    let ip = client_ip(&state.trusted_proxies, &headers, Some(peer));
+    let ip = state.trusted_proxies.limit_key(Some(peer), &headers);
     let key = crate::rate_limit::CredentialKey::new(ip, &req.email);
     if let Err(retry_after) = check_rate_limit(state.rate_limiter.as_ref(), &key) {
         return Err((
@@ -16733,69 +16716,6 @@ mod livez_tests {
     async fn livez_returns_only_ok_true() {
         let Json(body) = livez().await;
         assert_eq!(body, serde_json::json!({ "ok": true }));
-    }
-}
-
-#[cfg(test)]
-mod client_ip_tests {
-    //! F12 (2026-05-15): client_ip honours XFF only when the direct
-    //! connection peer is a configured trusted proxy. Without a known
-    //! peer or with the empty allowlist, falls back to loopback so all
-    //! unverified traffic shares one rate-limit bucket.
-    use super::*;
-    use crate::trusted_proxy::TrustedProxyConfig;
-    use std::net::{IpAddr, SocketAddr};
-
-    fn headers_with_xff(xff: &str) -> axum::http::HeaderMap {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert("x-forwarded-for", xff.parse().unwrap());
-        h
-    }
-
-    fn peer(addr: &str) -> SocketAddr {
-        format!("{addr}:1234").parse().unwrap()
-    }
-
-    #[test]
-    fn empty_allowlist_ignores_xff() {
-        let cfg = TrustedProxyConfig::default();
-        let headers = headers_with_xff("203.0.113.7");
-        let ip = client_ip(&cfg, &headers, Some(peer("10.0.0.1")));
-        assert_eq!(ip, "10.0.0.1".parse::<IpAddr>().unwrap());
-    }
-
-    #[test]
-    fn trusted_peer_honours_leftmost_xff() {
-        let cfg = TrustedProxyConfig::from_strings(&["10.0.0.0/8".to_string()]).unwrap();
-        let headers = headers_with_xff("203.0.113.7, 10.20.0.5");
-        let ip = client_ip(&cfg, &headers, Some(peer("10.20.0.5")));
-        assert_eq!(ip, "203.0.113.7".parse::<IpAddr>().unwrap());
-    }
-
-    #[test]
-    fn untrusted_peer_ignores_xff() {
-        // Attacker claim: "I'm 10.0.0.1 forwarding for 1.2.3.4". Actual
-        // peer is 198.51.100.5 (not in 10.0.0.0/8) → spoofed XFF dropped.
-        let cfg = TrustedProxyConfig::from_strings(&["10.0.0.0/8".to_string()]).unwrap();
-        let headers = headers_with_xff("1.2.3.4");
-        let ip = client_ip(&cfg, &headers, Some(peer("198.51.100.5")));
-        assert_eq!(ip, "198.51.100.5".parse::<IpAddr>().unwrap());
-    }
-
-    #[test]
-    fn missing_peer_falls_back_to_loopback() {
-        let cfg = TrustedProxyConfig::from_strings(&["10.0.0.0/8".to_string()]).unwrap();
-        let headers = headers_with_xff("203.0.113.7");
-        let ip = client_ip(&cfg, &headers, None);
-        assert_eq!(ip, IpAddr::from([127, 0, 0, 1]));
-    }
-
-    #[test]
-    fn malformed_xff_falls_back_to_peer() {
-        let cfg = TrustedProxyConfig::from_strings(&["10.0.0.0/8".to_string()]).unwrap();
-        let headers = headers_with_xff("not-an-ip");
-        let ip = client_ip(&cfg, &headers, Some(peer("10.20.0.5")));
-        assert_eq!(ip, "10.20.0.5".parse::<IpAddr>().unwrap());
     }
 }
 
