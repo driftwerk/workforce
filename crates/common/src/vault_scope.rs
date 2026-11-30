@@ -62,6 +62,14 @@ pub fn parse_exact_scoped_marker(s: &str) -> Option<ScopedMarker> {
     })
 }
 
+/// The key of a string that is EXACTLY one unscoped `[[vault:<key>]]` marker
+/// with a safe key. `None` for anything else, a scoped marker included.
+pub fn parse_exact_marker_key(s: &str) -> Option<&str> {
+    s.strip_prefix("[[vault:")?
+        .strip_suffix("]]")
+        .filter(|key| is_safe_vault_key(key))
+}
+
 /// Whether `text` references any vault marker at all (scoped or legacy). Used to
 /// reject vault references in non-secret values.
 pub fn contains_vault_ref(text: &str) -> bool {
@@ -87,6 +95,23 @@ pub fn is_safe_vault_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_exactly_one_unscoped_marker_key() {
+        assert_eq!(
+            parse_exact_marker_key("[[vault:github/pr]]"),
+            Some("github/pr")
+        );
+        for refused in [
+            "github/pr",
+            "[[vault:agent:k]]",
+            "[[vault:a]][[vault:b]]",
+            "[[vault:../users/bob/k]]",
+            "x[[vault:k]]",
+        ] {
+            assert_eq!(parse_exact_marker_key(refused), None, "{refused}");
+        }
+    }
 
     #[test]
     fn parses_each_scope() {

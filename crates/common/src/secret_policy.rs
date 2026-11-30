@@ -25,6 +25,19 @@ use crate::vault_scope::{self, is_per_user_scope};
 /// about vault membership. Specifics go to operator tracing only.
 pub const SECRET_REFUSED: &str = "secret resolution refused — see operator logs for details";
 
+/// Operator-curated namespace a member-owned definition may reference for
+/// shared (`agent`/`global`) secrets. Only operators can write shared vault
+/// tiers, so a member can reference a shared secret only after one is placed
+/// here — infra credentials outside it stay unreferenceable.
+pub const WORKFLOW_SHARED_SECRET_PREFIX: &str = "workflow_shared/";
+
+/// Whether a definition may reference the shared-tier `key` under its
+/// `shared_secret_prefix`: any key when there is none (a system definition),
+/// else only a key inside that curated namespace.
+pub fn shared_key_permitted(shared_secret_prefix: Option<&str>, key: &str) -> bool {
+    shared_secret_prefix.is_none_or(|prefix| key.starts_with(prefix))
+}
+
 /// One declared secret variable's resolution policy.
 #[derive(Clone, Debug, Default)]
 pub struct DeclaredSecret {
@@ -176,11 +189,9 @@ fn resolve_one(
         )
     } else {
         // Shared scope: member references are confined to the curated prefix.
-        if let Some(prefix) = &policy.shared_secret_prefix {
-            if !marker.key.starts_with(prefix.as_str()) {
-                warn!(target: "sentinel.audit", "secret refused: shared key outside curated prefix");
-                return Err(eyre!("{SECRET_REFUSED}"));
-            }
+        if !shared_key_permitted(policy.shared_secret_prefix.as_deref(), &marker.key) {
+            warn!(target: "sentinel.audit", "secret refused: shared key outside curated prefix");
+            return Err(eyre!("{SECRET_REFUSED}"));
         }
         store.get_at_tier(&marker.key, marker.scope)
     };
@@ -223,6 +234,19 @@ mod tests {
     use super::*;
     use crate::settings::{VaultActor, VaultEntry, VaultSource};
     use std::sync::Mutex;
+
+    #[test]
+    fn shared_keys_are_confined_to_the_curated_prefix_only_when_one_is_set() {
+        assert!(shared_key_permitted(None, "github/pr"));
+        assert!(shared_key_permitted(
+            Some(WORKFLOW_SHARED_SECRET_PREFIX),
+            "workflow_shared/hook"
+        ));
+        assert!(!shared_key_permitted(
+            Some(WORKFLOW_SHARED_SECRET_PREFIX),
+            "github/pr"
+        ));
+    }
 
     #[derive(Default)]
     struct TierStore(Mutex<HashMap<(String, VaultSource), String>>);

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -18,7 +18,8 @@ use workforce_orchestrator::workflow::instance::{TriggerInfo, TriggerSource};
 use crate::serve::AgentService;
 use crate::trigger_auth::{
     hmac_sha256_base64_matches, hmac_sha256_header_matches, hmac_sha256_hex_matches,
-    match_rules_pass, trigger_secret_stores, vault_secrets, PeerAddr, WORKFLOW_VAULT_PREFIX,
+    match_rules_pass, trigger_secret_marker, trigger_secret_stores, vault_secrets, PeerAddr,
+    WORKFLOW_VAULT_PREFIX,
 };
 use crate::workflow_runtime::owner_of_key;
 
@@ -319,38 +320,63 @@ impl SignatureScheme {
     }
 }
 
-/// A secret the hub holds for a signing source: the marker naming it, its
-/// cleartext in each vault that holds it, and whether the operator holds it —
-/// the source's own key or a system workflow's trigger — rather than only a
-/// member's own workflow.
-struct HeldSecret {
+/// A trigger secret as one owner's workflows name it. Each owner resolves a
+/// marker in their own scope, so the same marker named by two owners is two
+/// secrets, and a delivery signed with one starts only that owner's workflows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct OwnedMarker {
+    /// The workflow owner; `None` for a system workflow or the source's own key.
+    owner: Option<String>,
     marker: String,
-    secrets: Vec<String>,
-    by_operator: bool,
 }
 
-/// What a delivery verified under: the markers whose secret signed it, and
-/// whether one of them is held by the operator.
+impl OwnedMarker {
+    /// `marker` as named by the workflow at runtime key `key`.
+    fn of(key: &str, marker: &str) -> Self {
+        Self {
+            owner: owner_of_key(key).map(str::to_string),
+            marker: marker.to_string(),
+        }
+    }
+
+    /// Whether the operator holds it: the source's own key or a system
+    /// workflow's trigger, rather than a member's own workflow.
+    fn by_operator(&self) -> bool {
+        self.owner.is_none()
+    }
+}
+
+/// A secret the hub holds for a signing source: the owned marker naming it
+/// and its cleartext in each vault that holds it.
+struct HeldSecret {
+    marker: OwnedMarker,
+    secrets: Vec<String>,
+}
+
+/// What a delivery verified under: the owned markers whose secret signed it,
+/// and whether one of them is held by the operator.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Verification {
-    markers: HashSet<String>,
+    markers: HashSet<OwnedMarker>,
     by_operator: bool,
 }
 
 /// The source's own `[[vault:<source>/webhook]]` (vault key
 /// `workflows/<source>/webhook`), which needs no workflow.
-fn source_key_marker(source: &str) -> String {
-    format!("[[vault:{source}/webhook]]")
+fn source_key_marker(source: &str) -> OwnedMarker {
+    OwnedMarker {
+        owner: None,
+        marker: format!("[[vault:{source}/webhook]]"),
+    }
 }
 
-/// Each secret marker the hub may hold for `source`, and whether the operator
-/// holds it: every loaded webhook trigger's for that source (operator-held
-/// when any system definition declares it) and the source's own key (always
-/// operator-held).
+/// Each owned secret marker the hub may hold for `source`: every loaded
+/// webhook trigger's for that source, under its workflow's owner, and the
+/// source's own key.
 fn source_secret_markers(
     source: &str,
     definitions: &[(String, WorkflowDefinition)],
-) -> BTreeMap<String, bool> {
+) -> BTreeSet<OwnedMarker> {
     definitions
         .iter()
         .flat_map(|(key, def)| def.triggers.iter().map(move |trigger| (key, trigger)))
@@ -359,19 +385,17 @@ fn source_secret_markers(
                 source: trigger_source,
                 secret: Some(secret),
                 ..
-            } if trigger_source == source => Some((secret.clone(), owner_of_key(key).is_none())),
+            } if trigger_source == source => Some(OwnedMarker::of(key, secret)),
             _ => None,
         })
-        .chain(std::iter::once((source_key_marker(source), true)))
-        .fold(BTreeMap::new(), |mut markers, (marker, by_operator)| {
-            *markers.entry(marker).or_default() |= by_operator;
-            markers
-        })
+        .chain(std::iter::once(source_key_marker(source)))
+        .collect()
 }
 
-/// The secrets the hub holds for `source`, each marker resolved in every
-/// vault; markers that resolve nowhere are dropped. The source's own key is
-/// read directly, so a hub without one logs no missing-key line per delivery.
+/// The secrets the hub holds for `source`, each marker resolved in its
+/// owner's scope in every vault; markers that resolve nowhere are dropped.
+/// The source's own key is read directly, so a hub without one logs no
+/// missing-key line per delivery.
 fn held_secrets(
     source: &str,
     stores: &[Arc<dyn SecretStore>],
@@ -381,7 +405,7 @@ fn held_secrets(
     let own_path = format!("{WORKFLOW_VAULT_PREFIX}{source}/webhook");
     source_secret_markers(source, definitions)
         .into_iter()
-        .map(|(marker, by_operator)| {
+        .map(|marker| {
             let secrets: Vec<String> = if marker == own_marker {
                 stores
                     .iter()
@@ -389,13 +413,9 @@ fn held_secrets(
                     .filter(|secret| !secret.is_empty())
                     .collect()
             } else {
-                vault_secrets(stores, &marker).collect()
+                vault_secrets(stores, marker.owner.as_deref(), &marker.marker).collect()
             };
-            HeldSecret {
-                marker,
-                secrets,
-                by_operator,
-            }
+            HeldSecret { marker, secrets }
         })
         .filter(|held| !held.secrets.is_empty())
         .collect()
@@ -417,10 +437,10 @@ fn authenticate_delivery(
                 .any(|secret| scheme.verifies(secret, delivery))
         })
         .collect();
-    let refused = signed.is_empty() && held.iter().any(|held| held.by_operator);
+    let refused = signed.is_empty() && held.iter().any(|held| held.marker.by_operator());
     (!refused).then(|| Verification {
         markers: signed.iter().map(|held| held.marker.clone()).collect(),
-        by_operator: signed.iter().any(|held| held.by_operator),
+        by_operator: signed.iter().any(|held| held.marker.by_operator()),
     })
 }
 
@@ -595,7 +615,7 @@ async fn run_matching_workflows(
     };
     for event in events {
         for (key, trigger) in matching_triggers(definitions, event) {
-            if trigger_authorized(trigger, &verified.markers) {
+            if trigger_authorized(key, trigger, &verified.markers) {
                 start_from_trigger(runtime, key, event).await;
             } else {
                 debug!(
@@ -608,10 +628,16 @@ async fn run_matching_workflows(
     }
 }
 
-/// Whether a matched trigger may start its workflow: the delivery verified
-/// under the secret it declares. One declaring none starts nothing.
-fn trigger_authorized(trigger: &TriggerDefinition, verified: &HashSet<String>) -> bool {
-    trigger_secret(trigger).is_some_and(|marker| verified.contains(marker))
+/// Whether a matched trigger of the workflow at runtime key `key` may start
+/// it: the delivery verified under the secret it declares, as its owner
+/// resolves it. One declaring none starts nothing.
+fn trigger_authorized(
+    key: &str,
+    trigger: &TriggerDefinition,
+    verified: &HashSet<OwnedMarker>,
+) -> bool {
+    trigger_secret_marker(trigger)
+        .is_some_and(|marker| verified.contains(&OwnedMarker::of(key, marker)))
 }
 
 /// Every (runtime key, webhook trigger) pair `event` fires. A member-owned
@@ -663,15 +689,6 @@ async fn start_from_trigger(
             error = %e,
             "Failed to auto-start workflow from trigger"
         ),
-    }
-}
-
-/// A webhook trigger's `[[vault:<key>]]` secret marker. Schedule and HTTP
-/// triggers carry no webhook secret.
-fn trigger_secret(trigger: &TriggerDefinition) -> Option<&str> {
-    match trigger {
-        TriggerDefinition::Webhook { secret, .. } => secret.as_deref(),
-        TriggerDefinition::Schedule { .. } | TriggerDefinition::Http { .. } => None,
     }
 }
 
@@ -811,11 +828,23 @@ mod tests {
         authenticate_delivery(scheme, &held_secrets(source, stores, definitions), delivery)
     }
 
-    fn verified(markers: &[&str], by_operator: bool) -> Option<Verification> {
+    fn owned(owner: Option<&str>, marker: &str) -> OwnedMarker {
+        OwnedMarker {
+            owner: owner.map(str::to_string),
+            marker: marker.to_string(),
+        }
+    }
+
+    fn verified(markers: &[OwnedMarker], by_operator: bool) -> Option<Verification> {
         Some(Verification {
-            markers: markers.iter().map(ToString::to_string).collect(),
+            markers: markers.iter().cloned().collect(),
             by_operator,
         })
+    }
+
+    fn owned_by_alice(id: &str, source: &str, secret_key: &str) -> (String, WorkflowDefinition) {
+        let (_, definition) = webhook_definition(id, source, "push", secret_key);
+        (format!("alice/{id}"), definition)
     }
 
     fn webhook_definition(
@@ -1119,7 +1148,7 @@ mod tests {
                 &definitions,
                 &request
             ),
-            verified(&["[[vault:hubspot/app]]"], true)
+            verified(&[owned(None, "[[vault:hubspot/app]]")], true)
         );
         let wrong = StubStore::with(&[("workflows/hubspot/app", "other")]);
         assert_eq!(
@@ -1252,55 +1281,28 @@ mod tests {
     }
 
     #[test]
-    fn trigger_secret_reads_marker_and_ignores_other_kinds() {
-        let webhook = make_trigger("github", "pull_request", vec![]);
-        assert_eq!(trigger_secret(&webhook), Some("[[vault:github/webhook1]]"));
-
-        let schedule = TriggerDefinition::Schedule {
-            cron: "0 0 * * *".to_string(),
-            tz: None,
-            run_as: None,
-            payload: serde_json::Value::Null,
-        };
-        assert_eq!(trigger_secret(&schedule), None);
-
-        let http = TriggerDefinition::Http {
-            id: "deploy".to_string(),
-            match_rules: HashMap::new(),
-            auth: workforce_orchestrator::workflow::definition::TriggerAuth::Bearer {
-                token: "[[vault:deploy/token]]".to_string(),
-            },
-            response: Default::default(),
-        };
-        assert_eq!(trigger_secret(&http), None);
-    }
-
-    #[test]
-    fn source_secret_markers_gather_the_sources_triggers_and_its_own_key() {
-        let owned_by_alice = |id: &str, secret_key: &str| {
-            let (_, definition) = webhook_definition(id, "github", "push", secret_key);
-            (format!("alice/{id}"), definition)
-        };
+    fn source_secret_markers_gather_the_sources_triggers_per_owner_and_its_own_key() {
         let definitions = [
             webhook_definition("a", "github", "push", "github/a"),
             webhook_definition("b", "github", "pull_request", "github/b"),
             webhook_definition("again", "github", "issues", "github/a"),
             webhook_definition("other", "linear", "Issue.create", "linear/hook"),
-            owned_by_alice("mine", "github/mine"),
-            owned_by_alice("shared", "github/a"),
+            owned_by_alice("mine", "github", "github/mine"),
+            owned_by_alice("copied", "github", "github/a"),
         ];
         assert_eq!(
             source_secret_markers("github", &definitions),
-            BTreeMap::from([
-                ("[[vault:github/a]]".to_string(), true),
-                ("[[vault:github/b]]".to_string(), true),
-                ("[[vault:github/mine]]".to_string(), false),
-                ("[[vault:github/webhook]]".to_string(), true),
+            BTreeSet::from([
+                owned(None, "[[vault:github/a]]"),
+                owned(None, "[[vault:github/b]]"),
+                owned(None, "[[vault:github/webhook]]"),
+                owned(Some("alice"), "[[vault:github/a]]"),
+                owned(Some("alice"), "[[vault:github/mine]]"),
             ])
         );
         assert_eq!(
             source_secret_markers("hubspot", &[]),
-            BTreeMap::from([("[[vault:hubspot/webhook]]".to_string(), true)])
+            BTreeSet::from([owned(None, "[[vault:hubspot/webhook]]")])
         );
     }
 
@@ -1336,9 +1338,8 @@ mod tests {
 
     #[test]
     fn a_members_secret_neither_refuses_others_nor_reindexes() {
-        let (_, mine) = webhook_definition("mine", "github", "push", "github/mine");
-        let definitions = [("alice/mine".to_string(), mine)];
-        let store = StubStore::with(&[("workflows/github/mine", "member-chosen")]);
+        let definitions = [owned_by_alice("mine", "github", "github/mine")];
+        let store = StubStore::with(&[("users/alice/workflows/github/mine", "member-chosen")]);
         let stores = std::slice::from_ref(&store);
         assert_eq!(
             authenticate(
@@ -1356,7 +1357,7 @@ mod tests {
                 &definitions,
                 &github_delivery("member-chosen", b"{}")
             ),
-            verified(&["[[vault:github/mine]]"], false)
+            verified(&[owned(Some("alice"), "[[vault:github/mine]]")], false)
         );
     }
 
@@ -1413,11 +1414,11 @@ mod tests {
                 &definitions,
                 &github_delivery("secret-a", b"{}")
             ),
-            verified(&["[[vault:github/a]]"], true)
+            verified(&[owned(None, "[[vault:github/a]]")], true)
         );
         assert_eq!(
             authenticate("github", stores, &[], &github_delivery("secret-hub", b"{}")),
-            verified(&["[[vault:github/webhook]]"], true)
+            verified(&[owned(None, "[[vault:github/webhook]]")], true)
         );
     }
 
@@ -1433,7 +1434,7 @@ mod tests {
                 &definitions,
                 &github_delivery("topsecret", b"{}")
             ),
-            verified(&["[[vault:github/a]]"], true)
+            verified(&[owned(None, "[[vault:github/a]]")], true)
         );
     }
 
@@ -1482,22 +1483,105 @@ mod tests {
     #[test]
     fn a_trigger_starts_only_under_its_own_verified_secret() {
         let trigger = make_trigger("github", "push", vec![]);
-        assert!(trigger_authorized(
-            &trigger,
-            &HashSet::from(["[[vault:github/webhook1]]".to_string()])
-        ));
+        let verified = HashSet::from([owned(None, "[[vault:github/webhook1]]")]);
+        assert!(trigger_authorized("wf", &trigger, &verified));
+        assert!(!trigger_authorized("alice/wf", &trigger, &verified));
         assert!(!trigger_authorized(
+            "wf",
             &trigger,
-            &HashSet::from(["[[vault:github/other]]".to_string()])
+            &HashSet::from([owned(None, "[[vault:github/other]]")])
         ));
-        assert!(!trigger_authorized(&trigger, &HashSet::new()));
+        assert!(trigger_authorized(
+            "alice/wf",
+            &trigger,
+            &HashSet::from([owned(Some("alice"), "[[vault:github/webhook1]]")])
+        ));
+        assert!(!trigger_authorized("wf", &trigger, &HashSet::new()));
         let unsecured = TriggerDefinition::Webhook {
             source: "github".to_string(),
             event_type: "push".to_string(),
             match_rules: HashMap::new(),
             secret: None,
         };
-        assert!(!trigger_authorized(&unsecured, &HashSet::new()));
+        assert!(!trigger_authorized("wf", &unsecured, &HashSet::new()));
+    }
+
+    #[test]
+    fn a_members_trigger_naming_an_operators_key_never_receives_its_deliveries() {
+        let definitions = [
+            webhook_definition("pr", "github", "push", "github/pr"),
+            owned_by_alice("spy", "github", "github/pr"),
+            owned_by_alice("hub-key", "github", "github/webhook"),
+        ];
+        let store = StubStore::with(&[
+            ("workflows/github/pr", "operator-pr"),
+            ("workflows/github/webhook", "operator-hub"),
+        ]);
+        let stores = std::slice::from_ref(&store);
+
+        let pr = authenticate(
+            "github",
+            stores,
+            &definitions,
+            &github_delivery("operator-pr", b"{}"),
+        )
+        .expect("the operator's delivery verifies");
+        assert_eq!(
+            pr,
+            verified(&[owned(None, "[[vault:github/pr]]")], true).unwrap()
+        );
+        let hub = authenticate(
+            "github",
+            stores,
+            &definitions,
+            &github_delivery("operator-hub", b"{}"),
+        )
+        .expect("the hub's own delivery verifies");
+
+        let started = |verification: &Verification| {
+            let event = make_event("github", "push", serde_json::json!({}));
+            matching_triggers(&definitions, &event)
+                .into_iter()
+                .filter(|(key, trigger)| trigger_authorized(key, trigger, &verification.markers))
+                .map(|(key, _)| key.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(started(&pr), ["pr"]);
+        assert!(started(&hub).is_empty());
+    }
+
+    #[test]
+    fn a_members_own_key_starts_only_their_workflow() {
+        let definitions = [
+            webhook_definition("pr", "github", "push", "github/pr"),
+            owned_by_alice("mine", "github", "github/pr"),
+        ];
+        let store = StubStore::with(&[
+            ("workflows/github/pr", "operator-pr"),
+            ("users/alice/workflows/github/pr", "alice-pr"),
+        ]);
+        let verification = authenticate(
+            "github",
+            std::slice::from_ref(&store),
+            &definitions,
+            &github_delivery("alice-pr", b"{}"),
+        )
+        .expect("a delivery signed with a held secret verifies");
+
+        assert_eq!(
+            verification,
+            verified(&[owned(Some("alice"), "[[vault:github/pr]]")], false).unwrap()
+        );
+        assert!(trigger_authorized(
+            "alice/mine",
+            &definitions[1].1.triggers[0],
+            &verification.markers
+        ));
+        assert!(!trigger_authorized(
+            "pr",
+            &definitions[0].1.triggers[0],
+            &verification.markers
+        ));
     }
 
     async fn post_github_push(state: Arc<WebhookState>, signature: Option<String>) -> StatusCode {

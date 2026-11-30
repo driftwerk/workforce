@@ -40,7 +40,7 @@ use crate::trigger_auth::{
     trigger_secret_stores, PeerAddr,
 };
 use crate::trigger_oidc::{resolve_run_as, OidcVerifier};
-use crate::workflow_runtime::trigger_path_form;
+use crate::workflow_runtime::{owner_of_key, trigger_path_form};
 
 /// State for the HTTP trigger router.
 pub struct TriggerHttpState {
@@ -81,7 +81,8 @@ async fn receive_trigger(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    let run_as = match authenticate(&state, &auth, &headers, &body).await {
+    let owner = owner_of_key(&workflow_id);
+    let run_as = match authenticate(&state, owner, &auth, &headers, &body).await {
         Ok(run_as) => run_as,
         Err(status) => {
             warn!(trigger_path = %id, workflow_id = %workflow_id, client = %peer,
@@ -130,11 +131,13 @@ async fn receive_trigger(
     }
 }
 
-/// Authenticate the caller per the trigger's auth mode. Returns the identity to
-/// run the workflow as (only OIDC with `run_as_caller` yields one), or the
-/// status to return on failure.
+/// Authenticate the caller per the trigger's auth mode, a vault-backed secret
+/// resolving only where the workflow's `owner` (`None` = system) may read.
+/// Returns the identity to run the workflow as (only OIDC with
+/// `run_as_caller` yields one), or the status to return on failure.
 async fn authenticate(
     state: &TriggerHttpState,
+    owner: Option<&str>,
     auth: &TriggerAuth,
     headers: &HeaderMap,
     body: &[u8],
@@ -143,9 +146,12 @@ async fn authenticate(
     match auth {
         TriggerAuth::Bearer { token } => {
             let presented = bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-            verified(any_vault_secret_satisfies(&stores, token, |secret| {
-                secrets_match(&presented, secret)
-            }))
+            verified(any_vault_secret_satisfies(
+                &stores,
+                owner,
+                token,
+                |secret| secrets_match(&presented, secret),
+            ))
             .map(|()| None)
         }
         TriggerAuth::Hmac {
@@ -155,7 +161,7 @@ async fn authenticate(
             let sig = signature_header(headers).ok_or(StatusCode::UNAUTHORIZED)?;
             let message = signed_message(*max_age_secs, headers, body, Utc::now())
                 .ok_or(StatusCode::UNAUTHORIZED)?;
-            verified(any_vault_secret_satisfies(&stores, secret, |s| {
+            verified(any_vault_secret_satisfies(&stores, owner, secret, |s| {
                 hmac_sha256_header_matches(s, &message, &sig)
             }))
             .map(|()| None)

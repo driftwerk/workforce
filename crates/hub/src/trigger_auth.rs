@@ -18,7 +18,12 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use workforce_common::secret_policy::{shared_key_permitted, WORKFLOW_SHARED_SECRET_PREFIX};
 use workforce_common::settings::SecretStore;
+use workforce_common::vault_scope::parse_exact_marker_key;
+use workforce_orchestrator::workflow::definition::{
+    TriggerAuth, TriggerDefinition, WorkflowDefinition,
+};
 use workforce_skills::adapters::credential_resolver::resolve_vault_refs;
 
 use crate::serve::AgentService;
@@ -49,30 +54,114 @@ pub fn trigger_secret_stores(service: &AgentService) -> Vec<Arc<dyn SecretStore>
     stores
 }
 
-/// Resolve `marker` (a `[[vault:<key>]]` reference) against each store in turn
-/// and return whether any resolved cleartext satisfies `predicate`. Fails
-/// closed: an empty store list, an unresolvable marker, or a failing predicate
-/// all yield `false`. The predicate carries the actual comparison so this works
-/// for both signature verification and constant-time secret equality.
+/// Resolve `marker` (a `[[vault:<key>]]` reference) as a workflow owned by
+/// `owner` (`None` = system) may read it, and return whether any resolved
+/// cleartext satisfies `predicate`. Fails closed: an empty store list, an
+/// unresolvable marker, or a failing predicate all yield `false`. The predicate
+/// carries the actual comparison so this works for both signature verification
+/// and constant-time secret equality.
 pub fn any_vault_secret_satisfies(
     stores: &[Arc<dyn SecretStore>],
+    owner: Option<&str>,
     marker: &str,
     predicate: impl Fn(&str) -> bool,
 ) -> bool {
-    vault_secrets(stores, marker).any(|secret| predicate(&secret))
+    vault_secrets(stores, owner, marker).any(|secret| predicate(&secret))
 }
 
-/// The cleartext `marker` resolves to in each store that holds it, in store
-/// order. An empty value is no secret, since anyone could sign with it or
-/// present it, so it is skipped. Empty when no store resolves it.
+/// The cleartext `marker` resolves to, in each namespace a workflow owned by
+/// `owner` may read ([`secret_prefixes`]) and each store that holds it, in
+/// that order. An empty value is no secret, since anyone could sign with it or
+/// present it, so it is skipped. Empty when nothing it may read resolves it.
 pub fn vault_secrets<'a>(
     stores: &'a [Arc<dyn SecretStore>],
+    owner: Option<&str>,
     marker: &'a str,
 ) -> impl Iterator<Item = String> + 'a {
-    stores
-        .iter()
-        .filter_map(move |store| resolve_vault_refs(marker, store, WORKFLOW_VAULT_PREFIX).ok())
+    secret_prefixes(owner, marker)
+        .into_iter()
+        .flat_map(move |prefix| {
+            stores
+                .iter()
+                .filter_map(move |store| resolve_vault_refs(marker, store, &prefix).ok())
+        })
         .filter(|secret| !secret.is_empty())
+}
+
+/// The vault namespaces a workflow owned by `owner` resolves its trigger
+/// secret `marker` under, following the workflow secret rules: a system
+/// workflow reads the shared `workflows/`; a member's reads their own
+/// `users/{owner}/workflows/`, and the shared one only for a single key
+/// inside the operator-curated namespace.
+fn secret_prefixes(owner: Option<&str>, marker: &str) -> Vec<String> {
+    let curated = owner.map(|_| WORKFLOW_SHARED_SECRET_PREFIX);
+    let shared = parse_exact_marker_key(marker)
+        .map_or(curated.is_none(), |key| shared_key_permitted(curated, key));
+    owner
+        .map(|owner| format!("users/{owner}/{WORKFLOW_VAULT_PREFIX}"))
+        .into_iter()
+        .chain(shared.then(|| WORKFLOW_VAULT_PREFIX.to_string()))
+        .collect()
+}
+
+/// The vault-backed secret a trigger authenticates its callers with: a
+/// webhook's signing secret, an HTTP trigger's bearer token or HMAC secret.
+/// Schedules and OIDC triggers carry none.
+pub fn trigger_secret_marker(trigger: &TriggerDefinition) -> Option<&str> {
+    match trigger {
+        TriggerDefinition::Webhook { secret, .. } => secret.as_deref(),
+        TriggerDefinition::Http { auth, .. } => match auth {
+            TriggerAuth::Bearer { token } => Some(token),
+            TriggerAuth::Hmac { secret, .. } => Some(secret),
+            TriggerAuth::Oidc(_) => None,
+        },
+        TriggerDefinition::Schedule { .. } => None,
+    }
+}
+
+/// A trigger whose secret resolves nowhere its workflow's owner may read, so
+/// it authenticates no caller.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnreadableTriggerSecret<'a> {
+    /// The trigger as an operator finds it in the definition: its position
+    /// and what it listens for.
+    pub trigger: String,
+    pub marker: &'a str,
+}
+
+/// The trigger secrets of `def` that resolve nowhere a workflow owned by
+/// `owner` may read. Only the owner's own scope is consulted, so the answer
+/// never says whether the key exists anywhere else.
+pub fn unreadable_trigger_secrets<'a>(
+    stores: &[Arc<dyn SecretStore>],
+    owner: &str,
+    def: &'a WorkflowDefinition,
+) -> Vec<UnreadableTriggerSecret<'a>> {
+    def.triggers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, trigger)| {
+            trigger_secret_marker(trigger)
+                .filter(|marker| vault_secrets(stores, Some(owner), marker).next().is_none())
+                .map(|marker| UnreadableTriggerSecret {
+                    trigger: trigger_label(index, trigger),
+                    marker,
+                })
+        })
+        .collect()
+}
+
+/// `#2 webhook github push`, `#1 http deploy`: a trigger's 1-based position
+/// in its definition and what it listens for.
+fn trigger_label(index: usize, trigger: &TriggerDefinition) -> String {
+    let position = index + 1;
+    match trigger {
+        TriggerDefinition::Webhook {
+            source, event_type, ..
+        } => format!("#{position} webhook {source} {event_type}"),
+        TriggerDefinition::Http { id, .. } => format!("#{position} http {id}"),
+        TriggerDefinition::Schedule { cron, .. } => format!("#{position} schedule {cron}"),
+    }
 }
 
 /// Where a request came from, for audit lines: the connection peer and, when
@@ -238,21 +327,160 @@ mod tests {
             store(&[("workflows/hook", "second")]),
         ];
         assert_eq!(
-            vault_secrets(&stores, "[[vault:hook]]").collect::<Vec<_>>(),
+            vault_secrets(&stores, None, "[[vault:hook]]").collect::<Vec<_>>(),
             ["first", "second"]
         );
-        assert_eq!(vault_secrets(&stores, "[[vault:absent]]").count(), 0);
+        assert_eq!(vault_secrets(&stores, None, "[[vault:absent]]").count(), 0);
         assert_eq!(
-            vault_secrets(&[store(&[("workflows/blank", "")])], "[[vault:blank]]").count(),
+            vault_secrets(
+                &[store(&[("workflows/blank", "")])],
+                None,
+                "[[vault:blank]]"
+            )
+            .count(),
             0
         );
-        assert_eq!(vault_secrets(&[], "[[vault:hook]]").count(), 0);
-        assert!(any_vault_secret_satisfies(&stores, "[[vault:hook]]", |s| s == "second"));
+        assert_eq!(vault_secrets(&[], None, "[[vault:hook]]").count(), 0);
+        assert!(any_vault_secret_satisfies(
+            &stores,
+            None,
+            "[[vault:hook]]",
+            |s| s == "second"
+        ));
         assert!(!any_vault_secret_satisfies(
             &stores,
+            None,
             "[[vault:hook]]",
             |s| s == "third"
         ));
+    }
+
+    #[test]
+    fn a_members_marker_resolves_in_their_own_keys_and_the_curated_shared_ones() {
+        let stores = [
+            store(&[
+                ("workflows/github/pr", "operator"),
+                ("users/alice/workflows/github/pr", "alice"),
+                ("users/bob/workflows/github/bob-only", "bob"),
+                ("workflows/workflow_shared/hook", "curated"),
+            ]),
+            store(&[("users/alice/workflows/github/pr", "alice-agent")]),
+        ];
+        let resolved = |owner, marker| vault_secrets(&stores, owner, marker).collect::<Vec<_>>();
+
+        assert_eq!(
+            resolved(Some("alice"), "[[vault:github/pr]]"),
+            ["alice", "alice-agent"]
+        );
+        assert!(resolved(Some("carol"), "[[vault:github/pr]]").is_empty());
+        assert!(resolved(Some("alice"), "[[vault:github/bob-only]]").is_empty());
+        assert_eq!(
+            resolved(Some("alice"), "[[vault:workflow_shared/hook]]"),
+            ["curated"]
+        );
+        assert_eq!(resolved(None, "[[vault:github/pr]]"), ["operator"]);
+        assert_eq!(
+            resolved(None, "[[vault:workflow_shared/hook]]"),
+            ["curated"]
+        );
+    }
+
+    #[test]
+    fn a_member_cannot_reach_shared_keys_by_splicing_markers() {
+        let stores = [store(&[
+            ("workflows/workflow_shared/hook", "curated"),
+            ("workflows/github/pr", "operator"),
+        ])];
+        assert_eq!(
+            vault_secrets(
+                &stores,
+                Some("alice"),
+                "[[vault:workflow_shared/hook]][[vault:github/pr]]"
+            )
+            .count(),
+            0
+        );
+        assert_eq!(
+            vault_secrets(&stores, Some("alice"), "[[vault:../github/pr]]").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn trigger_secret_marker_names_each_vault_backed_secret() {
+        let http = |auth| TriggerDefinition::Http {
+            id: "deploy".to_string(),
+            match_rules: HashMap::new(),
+            auth,
+            response: Default::default(),
+        };
+        assert_eq!(
+            trigger_secret_marker(&http(TriggerAuth::Bearer {
+                token: "[[vault:t]]".to_string()
+            })),
+            Some("[[vault:t]]")
+        );
+        assert_eq!(
+            trigger_secret_marker(&http(TriggerAuth::Hmac {
+                secret: "[[vault:h]]".to_string(),
+                max_age_secs: None,
+            })),
+            Some("[[vault:h]]")
+        );
+        assert_eq!(
+            trigger_secret_marker(&TriggerDefinition::Webhook {
+                source: "github".to_string(),
+                event_type: "push".to_string(),
+                match_rules: HashMap::new(),
+                secret: Some("[[vault:w]]".to_string()),
+            }),
+            Some("[[vault:w]]")
+        );
+        assert_eq!(
+            trigger_secret_marker(&TriggerDefinition::Schedule {
+                cron: "0 0 * * *".to_string(),
+                tz: None,
+                run_as: None,
+                payload: serde_json::Value::Null,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn unreadable_trigger_secrets_name_markers_outside_the_owners_scope() {
+        let def = WorkflowDefinition::from_toml(
+            "[workflow]\nid = \"wf\"\nname = \"wf\"\n\n\
+             [[trigger]]\ntype = \"webhook\"\nsource = \"github\"\n\
+             event_type = \"push\"\nsecret = \"[[vault:github/pr]]\"\n\n\
+             [[trigger]]\ntype = \"http\"\nid = \"deploy\"\n\
+             [trigger.auth]\nmode = \"bearer\"\ntoken = \"[[vault:deploy/token]]\"\n\n\
+             [[step]]\nid = \"only\"\nname = \"Only\"\ntask = \"noop\"\nexit = true\n",
+        )
+        .unwrap();
+        let stores = [store(&[
+            ("workflows/github/pr", "operator"),
+            ("users/alice/workflows/deploy/token", "alice"),
+        ])];
+
+        let unreadable = |owner| {
+            unreadable_trigger_secrets(&stores, owner, &def)
+                .into_iter()
+                .map(|u| (u.trigger, u.marker))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            unreadable("alice"),
+            [("#1 webhook github push".to_string(), "[[vault:github/pr]]")]
+        );
+        assert_eq!(
+            unreadable("bob"),
+            [
+                ("#1 webhook github push".to_string(), "[[vault:github/pr]]"),
+                ("#2 http deploy".to_string(), "[[vault:deploy/token]]"),
+            ]
+        );
     }
 
     #[tokio::test]
