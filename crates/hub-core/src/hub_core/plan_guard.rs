@@ -528,10 +528,11 @@ impl PlanGuard {
             .and_then(|hour| {
                 let from = now - chrono::Duration::hours(USUAL_HOURS + 1);
                 let before = store.work_use_sums(from, hour_ago, Some(&work.key), None, None)?;
-                Ok((hour, before))
+                let turn_hours = store.work_turn_hours(from, hour_ago, &work.key)?;
+                Ok((hour, before, turn_hours))
             });
         let rate = match read {
-            Ok((hour, before)) => rate_from(&hour, &before),
+            Ok((hour, before, turn_hours)) => rate_from(&hour, &before, turn_hours),
             Err(e) => {
                 // Fails open: a broken store never stops work.
                 tracing::warn!(error = %e, work = %work.key, "Reading a background work's use failed");
@@ -598,7 +599,19 @@ pub fn rate_of(rows: &[WorkUseRow], since: Option<DateTime<Utc>>, now: DateTime<
         .filter(|r| r.at < hour_ago || since.is_none_or(|s| r.at >= s))
         .cloned()
         .partition(|r| r.at >= hour_ago);
-    rate_from(&sums_of(hour), &sums_of(before))
+    let turn_hours = turn_hours_of(&before);
+    rate_from(&sums_of(hour), &sums_of(before), turn_hours)
+}
+
+/// The clock hours `rows`' turns began in, on any plan, as the store counts
+/// them.
+fn turn_hours_of(rows: &[WorkUseRow]) -> u32 {
+    let hours: std::collections::HashSet<i64> = rows
+        .iter()
+        .filter(|r| r.window_minutes.is_none() && r.turns > 0)
+        .map(|r| r.at.timestamp().div_euclid(3_600))
+        .collect();
+    u32::try_from(hours.len()).unwrap_or(u32::MAX)
 }
 
 /// `rows` summed by work and plan window, as the store sums them.
@@ -635,8 +648,13 @@ fn sums_of(rows: Vec<WorkUseRow>) -> Vec<work_use::WorkUseSum> {
 /// it runs in, so a job that runs once a day is held to its own run, not to
 /// a day of nothing. Its share is of the hour's plan, over the hours it ran
 /// on that plan: work that ran in other hours, on another plan, and barely on
-/// this one has no usual on it yet.
-pub fn rate_from(hour: &[work_use::WorkUseSum], before: &[work_use::WorkUseSum]) -> Rate {
+/// this one has no usual on it yet. `turn_hours` is the hours its turns
+/// began in before the last, across every plan it ran on.
+pub fn rate_from(
+    hour: &[work_use::WorkUseSum],
+    before: &[work_use::WorkUseSum],
+    turn_hours: u32,
+) -> Rate {
     let longest = |sums: &[work_use::WorkUseSum]| {
         sums.iter()
             .filter_map(|s| Some((s.row.plan.clone()?, s.row.window_minutes?, s.row.share)))
@@ -665,13 +683,12 @@ pub fn rate_from(hour: &[work_use::WorkUseSum], before: &[work_use::WorkUseSum])
             .filter(|s| s.row.window_minutes.is_none() && s.row.turns > 0)
     };
     let capped = |h: u32| h.min(USUAL_HOURS as u32);
-    // The hours its turns began in, else any: the most on one plan, so an
-    // hour with turns on two counts once.
-    let hours = turned()
-        .map(|s| s.hours)
-        .max()
-        .or_else(|| before.iter().map(|s| s.hours).max())
-        .unwrap_or(0);
+    // The hours its turns began in, on any plan (an hour with turns on two
+    // counts once), else the most it was read in on one.
+    let hours = match turn_hours {
+        0 => before.iter().map(|s| s.hours).max().unwrap_or(0),
+        h => h,
+    };
     let hours = capped(hours);
     let (usual_total, moved_hours) = on_window(before);
     let plan_hours = capped(
@@ -1518,6 +1535,50 @@ mod tests {
         ));
         let rate = rate_of_all(&rows, now);
         assert!((rate.usual_turns - 6.0).abs() < 1e-9, "{rate:?}");
+    }
+
+    /// `job`'s turns, one an hour for the week before the last hour: on
+    /// ChatGPT for the latest 100 hours, on Claude for the 68 before, and a
+    /// second on Claude in the latest hour on ChatGPT.
+    fn hopped(job: &Work, now: DateTime<Utc>) -> Vec<WorkUseRow> {
+        let mut rows: Vec<_> = (2..=USUAL_HOURS + 1)
+            .map(|h| {
+                let plan = if h <= 101 { "chatgpt" } else { "claude" };
+                WorkUseRow::turn(job, Some("p"), Some(plan), now - chrono::Duration::hours(h))
+            })
+            .collect();
+        rows.push(WorkUseRow::turn(
+            job,
+            Some("p"),
+            Some("claude"),
+            now - chrono::Duration::hours(2),
+        ));
+        rows
+    }
+
+    #[test]
+    fn work_that_hopped_plans_is_usual_over_every_hour_it_ran() {
+        let job = Work::job("atlas", "j1", "inbox check");
+        let now = at("2026-11-24T17:14:00Z");
+        let rate = rate_of_all(&hopped(&job, now), now);
+        // 169 turns in 168 hours: not over the 100 on its busiest plan, and
+        // the hour on two plans counted once.
+        assert!((rate.usual_turns - 169.0 / 168.0).abs() < 1e-9, "{rate:?}");
+    }
+
+    #[test]
+    fn the_store_counts_the_hours_of_work_that_hopped_plans_as_the_guard_does() {
+        let guard = PlanGuard::new();
+        let store: Arc<dyn TelemetryStore> =
+            Arc::new(workforce_common::persistence::SqliteStore::in_memory().unwrap());
+        guard.keep_in(Arc::clone(&store));
+        let job = Work::job("atlas", "j1", "inbox check");
+        let now = Utc::now();
+        for row in hopped(&job, now) {
+            store.record_work_use(&row).unwrap();
+        }
+        let rate = guard.rate(&job, None, now);
+        assert!((rate.usual_turns - 169.0 / 168.0).abs() < 1e-9, "{rate:?}");
     }
 
     #[test]

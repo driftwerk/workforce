@@ -1227,6 +1227,28 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// The clock hours `work`'s turns began in from `from` to `to`, on any
+    /// plan ([`crate::telemetry::TelemetryStore::work_turn_hours`]).
+    pub fn work_turn_hours(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        work: &str,
+    ) -> Result<u32> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        let hours: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT substr(at, 1, 13)) FROM work_use
+             WHERE at >= ?1 AND at <= ?2 AND work = ?3
+               AND window_minutes IS NULL AND turns > 0",
+            params![from.to_rfc3339(), to.to_rfc3339(), work],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(hours).unwrap_or(0))
+    }
+
     /// Delete what background work used before `before`.
     pub fn prune_work_use(&self, before: DateTime<Utc>) -> Result<usize> {
         let before = before.to_rfc3339();

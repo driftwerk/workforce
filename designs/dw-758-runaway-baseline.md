@@ -134,3 +134,9 @@ hub `desk_crew/tests/runaways.rs` (a boss of a person of its own, so the hub's s
 - The turns usual's hours are the most on any one plan, so an hour with turns on two plans (or a plan and an API key) counts once.
 - `admit_turn_or_deny` on the turn host takes the call's model (`None`: the agent's default), so a turn admitted for a model is judged and its turn counted on that model's plan; the eval grader resolves its model first and passes it.
 - Tests: a mixed-plan week keeps its turns usual; a turn admitted on a model is judged on its plan; parked runaway and plan-limit asks close `Lapsed` when what held them ends.
+
+## Third review fixes
+
+- The turns usual's hours are counted exactly: `TelemetryStore::work_turn_hours` counts the distinct clock hours a work's turns began in, across every plan (SQLite and Postgres, on the existing `work, at` index; no migration). Work that ran 100 hours on Claude and 68 on ChatGPT is held to 168 hours, and an hour on two plans still counts once. The in-memory `rate_of` counts the same way.
+- The paused-goal test can no longer pass without the pause working: its stall window is three seconds, the pause lands before any stall is told (asserted), and the quiet after it outlasts the window.
+- Tests: hopped work's usual over every hour, in memory and through the store; the store's count matches on SQLite and Postgres.

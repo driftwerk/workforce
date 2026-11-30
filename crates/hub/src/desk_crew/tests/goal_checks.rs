@@ -413,23 +413,27 @@ async fn a_goal_the_person_paused_is_read_and_wakes_no_one_one_paused_for_budget
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = mantis(chrono::Utc::now(), 22, "diverged").await;
-        let (_, crew, d, llm) = boss_on(&base, pool, &checking(5), &gh).await;
+        // A stall window of three seconds: the pause lands well inside it,
+        // and the quiet after it runs past it, so a stall the pause failed
+        // to hold would be told within it.
+        let (_, crew, d, llm) = boss_on(&base, pool, &checking(30), &gh).await;
         d.count_budgets_in(chrono_tz::UTC);
         let budget = PlanBudget::usd(10.0);
         let (id, s) = goal_capped(&d, &base, fast_ci(false), Some(budget)).await;
         turn_ends(&d, &base, &s, "Done for now.").await;
         d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
+        assert_eq!(
+            asked_with(&llm, &[STALLED, CI]).await,
+            0,
+            "paused before its stall window could pass"
+        );
         eventually("the paused goal read", async || {
             d.plan(id).await.ok()?.goal?.parts.first()?.newest.clone()
         })
         .await;
-        // A stall the checks saw before the pause, on a slow runner more
-        // than the half second of the stall window after the goal was
-        // agreed, wakes the boss as it should: only wakes after are counted.
-        let before = asked_with(&llm, &[STALLED, CI]).await;
         assert_eq!(
-            asked_after(&llm, &[STALLED, CI], 1500).await,
-            before,
+            asked_after(&llm, &[STALLED, CI], 3500).await,
+            0,
             "the person's pause wakes no one"
         );
         assert!(crew.goal_notes("desk", chrono::Utc::now()).is_empty());
