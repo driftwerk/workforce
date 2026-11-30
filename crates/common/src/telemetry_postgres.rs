@@ -2787,7 +2787,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 .query(
                     "SELECT MIN(at), work, MAX(label), MAX(agent_id), plan, window_minutes,
                             SUM(share)::float8, SUM(turns)::int8, SUM(tokens)::int8,
-                            COUNT(DISTINCT date_trunc('hour', at))::int8
+                            COUNT(DISTINCT date_trunc('hour', at AT TIME ZONE 'UTC'))::int8
                      FROM work_use
                      WHERE at >= $1 AND at <= $2
                        AND ($3::text IS NULL OR work = $3)
@@ -2826,7 +2826,7 @@ impl TelemetryStore for PostgresTelemetryStore {
             let conn = self.pool.get().await?;
             let row = conn
                 .query_one(
-                    "SELECT COUNT(DISTINCT date_trunc('hour', at))::int8
+                    "SELECT COUNT(DISTINCT date_trunc('hour', at AT TIME ZONE 'UTC'))::int8
                      FROM work_use
                      WHERE at >= $1 AND at <= $2 AND work = $3
                        AND window_minutes IS NULL AND turns > 0",
