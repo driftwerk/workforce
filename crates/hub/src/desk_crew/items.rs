@@ -1197,6 +1197,9 @@ impl CrewHub {
             .map_err(Self::item_err)?
             .filter(|i| i.boss == boss)
             .ok_or("That isn’t one of your open items (crew.open_items lists them).")?;
+        if persons_own(&item.dedupe_key) {
+            return Err("Only the person settles this.".into());
+        }
         if item.state == OpenState::Closed {
             return Ok(json!("That was already settled."));
         }
@@ -1952,16 +1955,18 @@ impl CrewHub {
         if waiting::is_waiting(&i.dedupe_key) {
             return self.waiting_past(i).await;
         }
-        // Parked, it waits for the person to answer or drop it: never
-        // closed under them.
-        if i.state == OpenState::Parked {
-            return None;
-        }
+        // What the plan limit or a runaway stop held ends with them, parked
+        // or not: its buttons would do nothing.
         if let Some(past) = self.limit_ask_past(i).await {
             return past;
         }
         if let Some(past) = self.runaway_ask_past(i) {
             return past;
+        }
+        // Parked, it waits for the person to answer or drop it: never
+        // closed under them.
+        if i.state == OpenState::Parked {
+            return None;
         }
         // A promise or order ends when it is kept, or lapses.
         if matches!(i.kind, OpenKind::Promise | OpenKind::Order) {
@@ -2306,6 +2311,14 @@ fn answer_message(item: &OpenItem, answer: &str) -> String {
         workforce_desk::goal::ANSWER_LEAD,
         item.text
     )
+}
+
+/// Whether an item keyed `key` is the person's alone to settle, never its
+/// boss's: a runaway stop, a plan-limit pause, or a plan's ending.
+fn persons_own(key: &str) -> bool {
+    super::runaway::asks_of(key)
+        || workforce_desk::plan::limit_plan(key).is_some()
+        || workforce_desk::plan::ending_of(key).is_some()
 }
 
 /// Whether the person's `answer` to `item` is for its boss: not a session's

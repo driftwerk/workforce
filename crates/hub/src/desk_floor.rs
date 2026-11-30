@@ -1313,7 +1313,7 @@ mod tests {
                 1.0,
                 now - Duration::hours(2),
             ),
-            WorkUseRow::turn(&email, Some("p"), now - Duration::hours(2)),
+            WorkUseRow::turn(&email, Some("p"), Some("claude"), now - Duration::hours(2)),
             WorkUseRow::share(
                 &boss,
                 Some("p"),

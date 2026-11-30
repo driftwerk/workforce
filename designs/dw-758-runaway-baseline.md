@@ -117,3 +117,14 @@ hub `desk_crew/tests/runaways.rs` (a boss of a person of its own, so the hub's s
 - `Resume now` releases it: the next wake runs, the item is closed, and the answer never reaches the boss.
 - `Leave it` keeps it stopped and says when it goes on.
 - A lapsed or released stop's ask is closed by the sweep.
+
+## Review fixes
+
+- **Rare work keeps its usual.** Work is new on a plan only when it ran more on other plans: its hours on the plan are under `USUAL_MIN_HOURS.min(hours on other plans)`. A weekly or event-driven job on one plan keeps its usual (a weekly 0.5% run looping to 8% is stopped; a heavy 9% run proceeds); the DW-758 boss, a week on Claude and an hour on ChatGPT, is still new.
+- **The usual is over the hours the work ran on the plan.** Turn rows now carry the plan the turn ran on (`WorkUseRow::turn(work, payer, plan, at)`, `PlanGuard::began(work, payer, plan)` from the admission's login), so the denominator is the work's turn-hours on that plan, not the hours the plan's reading moved (a plan reporting whole points moves in steps). Rows kept before this have no plan: their hours count as the plan's reading-moved hours and toward no other plan. The turns usual is over every plan's turn-hours.
+- **Only the person settles it.** `crew.close_item` refuses a runaway, plan-limit or plan-ending ask: "Only the person settles this."
+- `release_stop` compares and removes under one lock.
+- A parked runaway or plan-limit ask closes when its stop or pause ends: `past` checks them before the parked short-circuit.
+- An answer to an older stop while a newer one holds says so: "It's still paused, under a newer stop: it goes on by itself at …".
+- `holding_up` is "Atlas's check-ins, notices and wake-ups".
+- Tests: a stop made inside the boss's own turn is asked as the turn ends; a stop that lapses unanswered closes its ask and the boss goes on; the boss can't close any of the three asks; the rare-work and plan-hours cases in `plan_guard`.

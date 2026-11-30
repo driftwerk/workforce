@@ -29,7 +29,11 @@ const CHECKS: &str = "gh pr checks 878 --repo mantis-crm/monorepo";
 const ACT: &str = "[oversight]\nenabled = true\nlevel = \"act\"\nact = { nudge = true }\n\
                    updates = { enabled = false }\n";
 
-async fn call(crew: &Arc<CrewHub>, name: &str, input: Value) -> workforce_agent::tools::ToolResult {
+pub(super) async fn call(
+    crew: &Arc<CrewHub>,
+    name: &str,
+    input: Value,
+) -> workforce_agent::tools::ToolResult {
     let tool = super::super::tools::CrewTool::for_level(crew, "desk", &Default::default(), false)
         .into_iter()
         .find(|t| workforce_agent::tools::Tool::name(t) == name)

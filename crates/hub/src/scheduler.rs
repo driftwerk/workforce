@@ -4070,6 +4070,7 @@ mod tests {
                 .record_work_use(&workforce_common::work_use::WorkUseRow::turn(
                     &work,
                     None,
+                    None,
                     Utc::now(),
                 ))
                 .unwrap();

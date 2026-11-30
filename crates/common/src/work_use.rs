@@ -188,10 +188,11 @@ impl WorkUseRow {
         }
     }
 
-    /// A turn of `work` began.
-    pub fn turn(work: &Work, payer: Option<&str>, at: DateTime<Utc>) -> Self {
+    /// A turn of `work` began, on `plan` when it runs on one.
+    pub fn turn(work: &Work, payer: Option<&str>, plan: Option<&str>, at: DateTime<Utc>) -> Self {
         Self {
             payer: payer.map(str::to_string),
+            plan: plan.map(str::to_string),
             turns: 1,
             ..Self::of(work, at)
         }
@@ -340,7 +341,7 @@ mod tests {
         let mut renamed = job.clone();
         renamed.label = "inbox check".into();
         let rows = vec![
-            WorkUseRow::turn(&job, Some("p"), t("2026-11-19T09:00:00Z")),
+            WorkUseRow::turn(&job, Some("p"), None, t("2026-11-19T09:00:00Z")),
             WorkUseRow::tokens(&job, Some("p"), 1200, t("2026-11-19T09:00:01Z")),
             WorkUseRow::share(
                 &job,

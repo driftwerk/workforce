@@ -41,6 +41,11 @@ fn stop_asked(key: &str) -> Option<(&str, DateTime<Utc>)> {
     Some((work, DateTime::from_timestamp_nanos(at.parse().ok()?)))
 }
 
+/// Whether `key` is a runaway ask's.
+pub(super) fn asks_of(key: &str) -> bool {
+    stop_asked(key).is_some()
+}
+
 /// What `answer` to `item` says, when `item` asks about a runaway and
 /// `answer` is one of its options.
 fn answer_of(item: &OpenItem, answer: &str) -> Option<Answer> {
@@ -110,7 +115,10 @@ impl CrewHub {
         new.layout.question = Some(asked_line(work));
         new.options = vec![RESUME.into(), LEAVE.into()];
         new.cant_decide = Some(CANT_DECIDE.into());
-        new.holding_up = Some(work.label.clone());
+        new.holding_up = Some(format!(
+            "{}'s check-ins, notices and wake-ups",
+            super::name_of(service)
+        ));
         match store.item_open(&new).await {
             Ok(Opened::New(i)) => {
                 self.post_item(boss, &i, super::items::needs_you(&i), Vec::new())
@@ -143,24 +151,18 @@ impl CrewHub {
         let answer = answer_of(closed, answer)?;
         let (work, at) = stop_asked(&closed.dedupe_key)?;
         let guard = self.guard_of(&closed.boss);
-        let gone = "It had already gone on.".to_string();
-        Some(match answer {
-            Answer::Resume if guard.as_ref().is_some_and(|g| g.release_stop(work, at)) => {
-                "Resumed: it goes on with its next check-in or notice.".into()
-            }
-            Answer::Resume => gone,
-            Answer::Leave => {
-                let now = Utc::now();
-                guard
-                    .and_then(|g| g.stop_of(work, now))
-                    .filter(|s| s.at == at)
-                    .map_or(gone, |s| {
-                        format!(
-                            "Left paused: it goes on by itself at {}.",
-                            super::plan_limit::at_time(s.until, now, self.desk.timezone())
-                        )
-                    })
-            }
+        if answer == Answer::Resume && guard.as_ref().is_some_and(|g| g.release_stop(work, at)) {
+            return Some("Resumed: it goes on with its next check-in or notice.".into());
+        }
+        let now = Utc::now();
+        let until = |s: &Stop| super::plan_limit::at_time(s.until, now, self.desk.timezone());
+        Some(match guard.and_then(|g| g.stop_of(work, now)) {
+            None => "It had already gone on.".into(),
+            Some(s) if s.at != at => format!(
+                "It's still paused, under a newer stop: it goes on by itself at {}.",
+                until(&s)
+            ),
+            Some(s) => format!("Left paused: it goes on by itself at {}.", until(&s)),
         })
     }
 
