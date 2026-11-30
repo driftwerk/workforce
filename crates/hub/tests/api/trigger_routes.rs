@@ -220,6 +220,41 @@ async fn an_unknown_stable_shaped_path_is_refused() {
     }
 }
 
+/// A blank vault value is no secret: neither an empty bearer token nor an
+/// HMAC under the empty key may fire the trigger.
+#[tokio::test]
+async fn a_blank_secret_admits_no_one() {
+    let hub = Harness::with_disk_workflows(&[
+        workflow_toml("deployer", "deploy", FIRE_FORGET),
+        hmac_workflow_toml("signed", ""),
+    ])
+    .await;
+    let vault = hub.service.vault.as_ref().expect("vault");
+    vault.set(VAULT_KEY, "").expect("blank the token");
+    vault
+        .set("workflows/trigger-hmac", "")
+        .expect("blank the key");
+
+    assert_eq!(
+        hub.post_with("deploy", &[("authorization", "Bearer ")], "{}")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let signature = {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"").expect("key");
+        mac.update(b"{}");
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    };
+    assert_eq!(
+        hub.post_with("signed", &[("x-signature-256", &signature)], "{}")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
 const HMAC_KEY: &str = "a-trigger-hmac-key";
 
 /// A workflow with one HMAC trigger whose `[trigger.auth]` adds `window`.

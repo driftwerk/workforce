@@ -115,7 +115,7 @@ secret = "[[vault:linear/webhook]]" # Vault key workflows/linear/webhook
 # The webhook payload becomes the workflow's trigger payload.
 ```
 
-A delivery whose signature does not match any secret the hub holds for its source is refused with `401` and starts nothing; a verified one starts only the workflows whose secret signed it. To have GitHub pushes re-index the knowledge base without a workflow, store the GitHub webhook secret under the vault key `workflows/github/webhook`.
+A delivery that is not signed with a secret the hub holds starts nothing, and once the operator holds a secret for its source it is refused with `401`; a verified one starts only the workflows whose secret signed it. To have GitHub pushes re-index the knowledge base without a workflow, store the GitHub webhook secret under the vault key `workflows/github/webhook`.
 
 ### Adding an HTTP Trigger
 You can expose a workflow as an HTTP endpoint. Requests must include authentication (Bearer token, HMAC, or OIDC).
