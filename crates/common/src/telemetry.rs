@@ -366,6 +366,9 @@ pub trait TelemetryStore: Send + Sync + 'static {
         agent: Option<&str>,
         payer: Option<&str>,
     ) -> Result<Vec<crate::work_use::WorkUseSum>>;
+    /// The clock hours `work`'s turns began in from `from` to `to`, counted
+    /// across every plan it ran on: an hour with turns on two counts once.
+    fn work_turn_hours(&self, from: DateTime<Utc>, to: DateTime<Utc>, work: &str) -> Result<u32>;
     /// Remove what background work used before `before`.
     fn prune_work_use(&self, before: DateTime<Utc>) -> Result<usize>;
     fn cost_by_model(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<(String, f64)>>;
@@ -1314,6 +1317,9 @@ impl TelemetryStore for SqliteStore {
         payer: Option<&str>,
     ) -> Result<Vec<crate::work_use::WorkUseSum>> {
         SqliteStore::work_use_sums(self, from, to, work, agent, payer)
+    }
+    fn work_turn_hours(&self, from: DateTime<Utc>, to: DateTime<Utc>, work: &str) -> Result<u32> {
+        SqliteStore::work_turn_hours(self, from, to, work)
     }
 
     fn prune_work_use(&self, before: DateTime<Utc>) -> Result<usize> {

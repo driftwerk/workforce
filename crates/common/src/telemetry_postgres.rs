@@ -2787,7 +2787,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 .query(
                     "SELECT MIN(at), work, MAX(label), MAX(agent_id), plan, window_minutes,
                             SUM(share)::float8, SUM(turns)::int8, SUM(tokens)::int8,
-                            COUNT(DISTINCT date_trunc('hour', at))::int8
+                            COUNT(DISTINCT date_trunc('hour', at AT TIME ZONE 'UTC'))::int8
                      FROM work_use
                      WHERE at >= $1 AND at <= $2
                        AND ($3::text IS NULL OR work = $3)
@@ -2817,6 +2817,23 @@ impl TelemetryStore for PostgresTelemetryStore {
                     hours: u32::try_from(r.get::<_, i64>(9)).unwrap_or(0),
                 })
                 .collect())
+        })
+    }
+
+    fn work_turn_hours(&self, from: DateTime<Utc>, to: DateTime<Utc>, work: &str) -> Result<u32> {
+        let work = work.to_string();
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let row = conn
+                .query_one(
+                    "SELECT COUNT(DISTINCT date_trunc('hour', at AT TIME ZONE 'UTC'))::int8
+                     FROM work_use
+                     WHERE at >= $1 AND at <= $2 AND work = $3
+                       AND window_minutes IS NULL AND turns > 0",
+                    &[&from, &to, &work],
+                )
+                .await?;
+            Ok(u32::try_from(row.get::<_, i64>(0)).unwrap_or(0))
         })
     }
 
@@ -4335,6 +4352,48 @@ pub(crate) mod tests {
                 day_buckets[0].bucket_start.date_naive(),
                 now_micros().date_naive(),
             );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parity_work_turn_hours_counts_an_hour_on_two_plans_once() {
+        use crate::work_use::{Work, WorkUseRow};
+        with_embedded_pg(|store| async move {
+            let pg: Arc<dyn TelemetryStore> = store;
+            let lite: Arc<dyn TelemetryStore> =
+                Arc::new(crate::persistence::SqliteStore::in_memory().unwrap());
+            let job = Work::job("atlas", "j1", "inbox check");
+            let other = Work::job("atlas", "j2", "digest");
+            let now = now_micros();
+            let hour = |h: i64| now - chrono::Duration::hours(h);
+            let mut rows = Vec::new();
+            for h in 2..=4 {
+                rows.push(WorkUseRow::turn(&job, Some("p"), Some("claude"), hour(h)));
+            }
+            for h in 4..=6 {
+                rows.push(WorkUseRow::turn(&job, Some("p"), Some("chatgpt"), hour(h)));
+            }
+            // Neither a turn of its own: a reading of a window, another work.
+            rows.push(WorkUseRow::share(
+                &job,
+                Some("p"),
+                "claude",
+                10_080,
+                1.0,
+                hour(8),
+            ));
+            rows.push(WorkUseRow::turn(&other, Some("p"), Some("claude"), hour(9)));
+            for s in [&pg, &lite] {
+                for r in &rows {
+                    s.record_work_use(r).unwrap();
+                }
+            }
+            for s in [&pg, &lite] {
+                let hours = s.work_turn_hours(hour(10), now, &job.key).unwrap();
+                assert_eq!(hours, 5, "an hour on two plans counts once");
+                assert_eq!(s.work_turn_hours(hour(10), hour(4), &job.key).unwrap(), 3);
+            }
         })
         .await;
     }

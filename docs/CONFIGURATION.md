@@ -626,11 +626,17 @@ the next) and goes on by itself once a newer reading is under it or the
 window resets.
 
 A runaway is judged against what the work uses in an hour it runs in, so a
-job that runs once a day is held to its own run. Work with no history yet is
-a runaway only past three times `runaway_min_percent` in an hour, or three
-times `runaway_turns_per_hour` turns. A runaway job or monitor is turned off and
-its owner told once, in words, with what it used and how that compares to
-its usual; turning it back on resumes it, and the scheduler's
+job that runs once a day is held to its own run. Its share is of the plan the
+hour ran on, over the hours it ran on that plan. Work that ran more on other
+plans and on this one in fewer than three hours of the week before (a boss
+just switched from Claude to ChatGPT) has no usual on it yet; work that only
+runs on one plan, however rarely (a weekly job), keeps its own. Work with no
+usual is a runaway only past three times `runaway_min_percent` in an hour, or
+three times `runaway_turns_per_hour` turns where it has no usual turns either. A runaway
+job or monitor is turned off and its owner told once, in words, with what it
+used and how that compares to its usual; a boss's own turns are stopped for
+an hour and its person asked at once, in the DM, whether to resume them now.
+Turning a job or monitor back on resumes it, and the scheduler's
 `plan_limit_percent_per_hour` (asked of the person) sets the share an hour
 it may use instead. The run caps apply to job runs on a plan only, and never
 raise a job's own rounds; a job keeping its own session is bound by its
