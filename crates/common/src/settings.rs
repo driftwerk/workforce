@@ -9354,19 +9354,29 @@ impl Default for GatewayConfig {
 
 impl GatewayConfig {
     /// Refuses a forwarding setting that would let any client pick its own
-    /// address, saying so in plain words.
+    /// address, or that could never match a peer, saying so in plain words.
     pub fn validate(&self) -> eyre::Result<()> {
+        self.client_address_header_name().map(drop)
+    }
+
+    /// `client_address_header` as a header name, when one is set, once the
+    /// forwarding settings are known to be safe.
+    pub fn client_address_header_name(&self) -> eyre::Result<Option<http::HeaderName>> {
         if let Some(all) = self.trusted_proxies.iter().find(|net| net.prefix() == 0) {
             eyre::bail!(
                 "[gateway] trusted_proxies must not hold {all}: a /0 trusts every peer's \
                  forwarded address, so any client could choose its own."
             );
         }
-        self.client_address_header_name().map(drop)
-    }
-
-    /// `client_address_header` as a header name, when one is set.
-    pub fn client_address_header_name(&self) -> eyre::Result<Option<http::HeaderName>> {
+        if let Some(mapped) = self.trusted_proxies.iter().find(|net| match net {
+            ipnetwork::IpNetwork::V6(v6) => v6.prefix() >= 96 && v6.ip().to_ipv4_mapped().is_some(),
+            ipnetwork::IpNetwork::V4(_) => false,
+        }) {
+            eyre::bail!(
+                "[gateway] trusted_proxies entry {mapped} is an IPv4 address written as IPv6; \
+                 write it as IPv4, the way the hub sees its peers."
+            );
+        }
         self.client_address_header
             .as_deref()
             .map(|name| {
@@ -9439,6 +9449,18 @@ mod gateway_forwarding_tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn an_ipv4_proxy_written_as_ipv6_is_refused() {
+        let err = gateway(r#"trusted_proxies = ["::ffff:10.0.0.0/104"]"#)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("write it as IPv4"), "{err}");
+        gateway(r#"trusted_proxies = ["::/96", "2001:db8::/32"]"#)
+            .validate()
+            .expect("plain IPv6 networks validate");
     }
 
     #[test]
