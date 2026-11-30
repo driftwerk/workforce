@@ -660,11 +660,11 @@ cors = true
 
 #### Client addresses behind proxies
 
-Login, pairing and other per-address limits key on the client's address. When the connection comes from one of `trusted_proxies`, the hub reads `X-Forwarded-For` from right to left, skips every trusted proxy, and takes the first other address as the client. A client cannot get past this by sending its own `X-Forwarded-For`, because a proxy that appends puts the real address to the right of anything the client sent. A connection from anywhere else is its own client, whatever headers it sends. Setting `trusted_proxies` replaces the default list. A `/0` is refused, because it would let every client choose its own address.
+Login, pairing and other per-address limits key on the client's address. When the connection comes from one of `trusted_proxies`, the hub reads `X-Forwarded-For` from right to left, skips every trusted proxy, and takes the first other address as the client. A client cannot get past this by sending its own `X-Forwarded-For`, because a proxy that appends puts the real address to the right of anything the client sent. A connection from anywhere else is its own client, whatever headers it sends. A forwarded loopback address is never believed, since the limits leave loopback alone, and an IPv6 client is limited by its whole `/64`. Setting `trusted_proxies` replaces the default list. A `/0` is refused, because it would let every client choose its own address.
 
 `client_address_header` names a header that a trusted proxy fills in with the client's address on its own, such as Cloudflare's `CF-Connecting-IP`. The hub reads it before `X-Forwarded-For`, but only when the connection comes from a trusted proxy. If the header is missing, repeated or not an address, the hub falls back to `X-Forwarded-For`.
 
-A reverse proxy on a `10.x` gateway that sets `X-Forwarded-For` to the client works with the defaults. For Cloudflare in front of an AWS load balancer in a `172.31.0.0/16` VPC:
+A reverse proxy on a `10.x` gateway that sets `X-Forwarded-For` to the client works with the defaults; naming the proxy's own address instead of the whole `10.0.0.0/8` keeps other machines on that network from choosing their address. A hub reached directly on a `10.x` office or home network, with no proxy in front, should set `trusted_proxies = []`. For Cloudflare in front of an AWS load balancer in a `172.31.0.0/16` VPC:
 
 ```toml
 [gateway]
@@ -672,7 +672,7 @@ trusted_proxies = ["172.31.0.0/16"]
 client_address_header = "CF-Connecting-IP"
 ```
 
-The hub believes the header from anything that reaches it through the load balancer. So the load balancer must accept traffic only from [Cloudflare's address ranges](https://www.cloudflare.com/ips/); otherwise a client can connect to it directly and choose its own address.
+The hub believes the header from anything that reaches it through the load balancer. So the load balancer must accept only traffic that Cloudflare sent for this site; otherwise a client can connect to it directly and choose its own address. Allowing only [Cloudflare's address ranges](https://www.cloudflare.com/ips/) is not enough on its own, because any Cloudflare customer's traffic comes from those ranges too: also have Cloudflare add a secret header that a load balancer rule requires, or use authenticated origin pulls.
 
 ### `[knowledge]` — Codebase Knowledge Engine
 
