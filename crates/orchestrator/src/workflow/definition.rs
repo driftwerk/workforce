@@ -1170,6 +1170,13 @@ impl WorkflowDefinition {
 
     /// Validate the workflow definition for consistency.
     pub fn validate(&self) -> Result<()> {
+        if self.workflow.id.contains('/') {
+            return Err(eyre::eyre!(
+                "Workflow id '{}' contains '/': give a bare id — a member's workflows are \
+                 addressed as `<owner>/<id>`, so a '/' would read as an owner",
+                self.workflow.id
+            ));
+        }
         if let Some(template) = &self.workflow.failure_report {
             super::report::check(template).map_err(|e| {
                 eyre::eyre!(
@@ -3135,6 +3142,15 @@ task = "Close the ticket."
         assert_eq!(def.steps.len(), 2);
         assert_eq!(def.steps[0].id, "one");
         assert_eq!(def.steps[1].task, "Do the second thing.");
+    }
+
+    #[test]
+    fn an_id_with_a_slash_is_refused_since_it_would_read_as_an_owner() {
+        let err = WorkflowDefinition::from_toml(
+            &MINIMAL_WORKFLOW.replace("id = \"test\"", "id = \"alice/test\""),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("bare id"), "{err:#}");
     }
 
     #[test]

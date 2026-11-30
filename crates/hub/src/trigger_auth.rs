@@ -119,19 +119,49 @@ pub fn trigger_secret_marker(trigger: &TriggerDefinition) -> Option<&str> {
     }
 }
 
+/// A trigger whose secret resolves nowhere its workflow's owner may read, so
+/// it authenticates no caller.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnreadableTriggerSecret<'a> {
+    /// The trigger as an operator finds it in the definition: its position
+    /// and what it listens for.
+    pub trigger: String,
+    pub marker: &'a str,
+}
+
 /// The trigger secrets of `def` that resolve nowhere a workflow owned by
-/// `owner` may read, so saving it as theirs would leave those triggers unable
-/// to authenticate anyone.
+/// `owner` may read. Only the owner's own scope is consulted, so the answer
+/// never says whether the key exists anywhere else.
 pub fn unreadable_trigger_secrets<'a>(
     stores: &[Arc<dyn SecretStore>],
     owner: &str,
     def: &'a WorkflowDefinition,
-) -> Vec<&'a str> {
+) -> Vec<UnreadableTriggerSecret<'a>> {
     def.triggers
         .iter()
-        .filter_map(trigger_secret_marker)
-        .filter(|marker| vault_secrets(stores, Some(owner), marker).next().is_none())
+        .enumerate()
+        .filter_map(|(index, trigger)| {
+            trigger_secret_marker(trigger)
+                .filter(|marker| vault_secrets(stores, Some(owner), marker).next().is_none())
+                .map(|marker| UnreadableTriggerSecret {
+                    trigger: trigger_label(index, trigger),
+                    marker,
+                })
+        })
         .collect()
+}
+
+/// `#2 webhook github push`, `#1 http deploy`: a trigger's 1-based position
+/// in its definition and what it listens for.
+fn trigger_label(index: usize, trigger: &TriggerDefinition) -> String {
+    let position = index + 1;
+    match trigger {
+        TriggerDefinition::Webhook {
+            source, event_type, ..
+        } => format!("#{position} webhook {source} {event_type}"),
+        TriggerDefinition::Http { id, .. } => format!("#{position} http {id}"),
+        TriggerDefinition::Schedule { cron, .. } => format!("#{position} schedule {cron}"),
+    }
 }
 
 /// Where a request came from, for audit lines: the connection peer and, when
@@ -433,13 +463,23 @@ mod tests {
             ("users/alice/workflows/deploy/token", "alice"),
         ])];
 
+        let unreadable = |owner| {
+            unreadable_trigger_secrets(&stores, owner, &def)
+                .into_iter()
+                .map(|u| (u.trigger, u.marker))
+                .collect::<Vec<_>>()
+        };
+
         assert_eq!(
-            unreadable_trigger_secrets(&stores, "alice", &def),
-            ["[[vault:github/pr]]"]
+            unreadable("alice"),
+            [("#1 webhook github push".to_string(), "[[vault:github/pr]]")]
         );
         assert_eq!(
-            unreadable_trigger_secrets(&stores, "bob", &def),
-            ["[[vault:github/pr]]", "[[vault:deploy/token]]"]
+            unreadable("bob"),
+            [
+                ("#1 webhook github push".to_string(), "[[vault:github/pr]]"),
+                ("#2 http deploy".to_string(), "[[vault:deploy/token]]"),
+            ]
         );
     }
 

@@ -81,15 +81,15 @@ async fn receive_trigger(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    let run_as =
-        match authenticate(&state, owner_of_key(&workflow_id), &auth, &headers, &body).await {
-            Ok(run_as) => run_as,
-            Err(status) => {
-                warn!(trigger_path = %id, workflow_id = %workflow_id, client = %peer,
+    let owner = owner_of_key(&workflow_id);
+    let run_as = match authenticate(&state, owner, &auth, &headers, &body).await {
+        Ok(run_as) => run_as,
+        Err(status) => {
+            warn!(trigger_path = %id, workflow_id = %workflow_id, client = %peer,
                   "HTTP trigger refused: authentication failed");
-                return status.into_response();
-            }
-        };
+            return status.into_response();
+        }
+    };
 
     let payload: serde_json::Value = serde_json::from_slice(&body)
         .unwrap_or_else(|_| serde_json::json!({"raw": String::from_utf8_lossy(&body).to_string()}));
