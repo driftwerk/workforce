@@ -60,15 +60,16 @@ The defect is in `ensure_adapters_loaded`, so it is fixed there, for every calle
 pub(crate) fn ensure_adapters_loaded(service: &AgentService, wanted: impl Fn(&str) -> bool)
 ```
 
-- `wanted` is a predicate over **tool** names, not skills. A skill is loaded when one of its static tools is wanted and missing from the registry (`static_skill_tool_names`, `ToolRegistry::has`). A skill holding only `email.setup` no longer counts as loaded for a turn that wants `email.read`.
-- Nothing missing costs no vault read and no lock: the check is first.
+- `wanted` is a predicate over **tool** names, not skills. A skill is loaded when one of the tools it can register on this hub is wanted and missing from the registry (`skill_tool_names_here`, `ToolRegistry::has`). A skill holding only `email.setup` no longer counts as loaded for a turn that wants `email.read`.
+- `skill_tool_names_here(skill, config)` is the skill's static names less what this configuration never registers: the browser variant the hub does not run, and `google.setup`/`freeagent.setup` on Desk. A unit test pins it to what loading each of those skills registers on Desk and on a server. So a skill already registered is never rebuilt, and its live tools replaced, for a tool it cannot register here.
+- The check runs in order of cost. First, for each skill, which wanted tools are missing (a registry lookup). Next, whether a remembered load as this person already left exactly those missing (one short map lock). Only a skill that still needs a load reads the vault, to list the configured skills (`agent_configured_builtin_skills`). When nothing is missing, or every gap is remembered, nothing is read and no load lock is taken.
 - Only configured skills load (`agent_configured_builtin_skills`), as before, as the person in scope (`CURRENT_USER_ID`), and additively (`load_skill_from_vault` + `merge_loaded`), so one person's load never takes away another's tools.
 
 Each caller states the tools it wants: the whitelist (`names_tool`), the MCP patterns, remote MCP's exposed patterns minus `obscura`, `board_sync::callable`, and `read_only_adapter_tools()` for a worker. The skill-level `adapter_contributes_worker_reads` and the callers' `skill_tools_registered` prechecks go.
 
 #### Loads are remembered, per agent and person
 
-A wanted tool may never register: `google.setup` is not registered on a Desk hub, `browser` lists both its Chrome and headless tools and registers one, and a person with no account gets only a wizard. Without memory, every turn would reload such a skill and log a warning.
+A wanted tool may still be missing after a load: a person with no email account gets only its wizard. Without memory, every turn of theirs would reload the skill and log a warning.
 
 A new hub-core type, `SkillLoads` (`hub_core/skill_loads.rs`), is held once per agent on `AgentService` (`skill_loads: Arc<SkillLoads>`):
 
@@ -80,14 +81,15 @@ pub fn remembered(&self, skill: &str, owner: &str, missing: &[String]) -> Option
 pub fn remember(&self, skill: &str, owner: &str, outcome: Outcome, left: Vec<String>)
 ```
 
-- Each load as a person is remembered for `REMEMBERED_FOR` (300 s), with its outcome (its hint, or why it failed) and the wanted tools it **left missing**. A later call is answered from memory only when every tool missing now was also left missing by that load: loading again would add none. So "loaded, but `google.setup` is still absent" is settled silently, while `email.read`, which the load did register, going missing since (another person's reload) loads again at once. That keeps the incident from coming back inside the window.
+- Each load as a person is remembered for `REMEMBERED_FOR` (300 s), with its outcome (its hint, or why it failed) and the wanted tools it **left missing**. A later call is answered from memory only when every tool missing now was also left missing by that load: loading again would add none. So "loaded, but the reads are still absent" (no account) is settled silently, while `email.read`, which the load did register, going missing since (another person's reload) loads again at once. That keeps the incident from coming back inside the window.
 - After the window the load is tried again: what fixes a failure (an account added, a capability granted) may register nothing itself.
-- One lock is held across the check and the load, so two turns, or a turn and a poll, never load one skill at once; the second finds what the first loaded (`missing` is checked again under the lock).
+- The map of outcomes is locked only to look one up or record one. Loads are serialised per (skill, person) by their own lock (`Arc<Mutex<()>>` from a second map). A slow load holds up only callers loading the same skill as the same person, and they then find what it came to: `missing` and the memory are checked again under that lock. Any other skill, or the same skill as someone else, goes ahead.
+- The wait and the load block their thread, so `settle` runs them in `block_in_place` on a multi-threaded runtime's worker, the codebase's pattern for synchronous work there (the vault's Postgres store does the same). The monitor's poll already calls it from `spawn_blocking`.
 - A warning is logged only for a load tried now that failed, never for a remembered one.
 
 #### The poll shares it
 
-`GovernedInvoker::for_service` uses the service's `SkillLoads`, replacing its own per-invoker `failed_loads`. The poll keeps its gate: `system.enable_skill` is admitted as the owner before a load; a refusal is remembered as that load's outcome, leaving the tool missing. A turn's load and a poll's load as the same owner therefore answer each other. `with_load_retry` gives an invoker its own memory with another window, for tests.
+`GovernedInvoker::for_service` uses the service's `SkillLoads`, replacing its own per-invoker `failed_loads`. The poll keeps its gate: `system.enable_skill` is admitted as the owner before a load. A refusal is remembered in the invoker's own `refusals` (a `SkillLoads` of its own), not the shared one. It is this path's alone, so the owner's ungated turns still load the skill, while the monitor is not put through the gauntlet on every poll. The shared memory records only what an actual load came to, so a turn's load and a poll's load as the same owner answer each other. `with_load_retry` gives an invoker both memories with another window, for tests.
 
 #### The monitor turn needs nothing of its own
 
@@ -115,13 +117,16 @@ One private fn, `observed_header(&Observation) -> String`, builds those lines fo
 
 - Email bodies stay outside content. `email.read` fences the body (`fenced_body`); the monitor's guard is armed from the start and refuses rather than asks. Reads were always on the whitelist, and nothing new is whitelisted.
 - The item in the prompt is inside the external-content fence: it is what the mail says, and it is treated as data.
-- A poll's load goes through the owner's own gates. A turn's load is what it was: configured skills, as the person in scope, additively; the whitelist still decides what the turn is offered.
+- A poll's load goes through the owner's own gates (`system.enable_skill`, admitted as them).
+- The monitor's alert turn now loads through the ungated `ensure_adapters_loaded`, like any whitelisted turn: configured skills, as the person in scope, additively. No `system.enable_skill` gate runs for that load. This is accepted and is no widening: the turn is still offered only its whitelist, each call it makes still goes through the per-call gates (capability, policy, access snapshot, outside-content guard), and the gated poll is unchanged.
 
 ## Tests
 
 - **scope.rs**: `an_alert_turn_is_offered_its_sources_reads_from_the_owners_own_account`. Start with Bob's account at `users/bob/skills/email/accounts/default/*` and email loaded outside any scope (only `email.setup`), which is the incident's state. A monitor on `email.inbox` runs its turn as Bob. The tools offered to the model, read from the mock LLM's requests, include every `email::READ_TOOLS` and none of the email writes. Before the turn the registry held only `email.setup`.
-- **skill_loads.rs**: a load is tried once per person while remembered and again after; another person's load is their own; a load is remembered only for what it left missing; what is present is never loaded.
-- **turn_loop/tools.rs**: `a_whitelisted_turn_loads_the_tools_it_names_that_a_partial_skill_lacks`: a non-monitor job turn, whitelisting `email.read` and `email.search`, run as Bob from the setup-only state, is offered both. `a_tool_a_load_never_registers_is_not_loaded_for_on_every_turn`: on a Desk config, a turn whitelisting `google` as Bob loads google once; `google.setup`, which never registers on Desk, does not load it again on the next turn; a google tool that load did register going missing loads it again at once.
+- **skill_loads.rs**: a load is tried once per person while remembered and again after; another person's load is their own; a load is remembered only for what it left missing; a slow load of (google, Ann) holds up neither (email, Bob) nor (google, Bob); a second load of the same skill and person waits and is answered by the first; what is present is never loaded.
+- **skill_loader.rs**: `the_tools_a_skill_registers_here_are_what_its_load_registers`, for google, freeagent and browser, on Desk and on a server.
+- **monitor/invoke.rs**: `a_refusal_is_not_remembered_for_the_owners_other_loads`: a gate refusal is in the invoker's memory and not in the shared one.
+- **turn_loop/tools.rs**: `a_whitelisted_turn_loads_the_tools_it_names_that_a_partial_skill_lacks`: a non-monitor job turn, whitelisting `email.read` and `email.search`, run as Bob from the setup-only state, is offered both. `a_tool_this_hub_never_registers_never_has_its_skill_loaded_again`: on a Desk config, a turn whitelisting `google` as Bob loads google once. `google.setup`, which never registers on Desk, does not load it again. A google tool that load did register going missing loads it again at once.
 - **monitor/invoke.rs**: the existing failed-load tests run on the shared memory.
 - **engine.rs**: `an_observations_item_is_given_as_fenced_data`. A realistic `email.inbox` item. Without placeholders, the trigger block has `Item:` with the uid, account, folder and preview, inside the fence. With `{{text}}` inlined, the item lines are still fenced. Either way the subject appears once. An item over the bound keeps `uid`, `account` and `folder`, and leaves out the long preview and the nested parts. Existing prompt tests keep passing unchanged.
 - **desk_crew/tests/monitors.rs**: `an_inbox_alert_reads_the_mail_it_is_about_and_tells_its_gist`, the lifecycle test. It runs the real engine, a real poll and the real Desk delivery. The person's inbox is the existing `Mailbox` fake (`email.inbox`), next to a `MailReader` fake (`email.read`) that fences the body as the tool does. Both are fakes because the adapter's `email.read` only runs over TLS, and a fake IMAP server would need a trusted certificate. Loading from the incident's state is covered by the scope.rs test above, against the real adapter. In this test, an `agent_task` monitor on `email.inbox` (told in Desk) baselines, then fires on a new invoice email. The scripted model calls `email.read` with the `account`, `uid` and `folder` given in the item. A second scripted reply, matched on the body reaching the model, is the gist. Asserted:

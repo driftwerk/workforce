@@ -2366,6 +2366,24 @@ pub fn auto_load_configured_skills(
     }
 }
 
+/// The tool names a built-in adapter can register on a hub configured as
+/// `config`: its static names, less the browser this hub does not run and
+/// the sign-in wizards a Desk hub leaves to `connections.setup`.
+pub(crate) fn skill_tool_names_here(skill: &str, config: &WorkforceConfig) -> Vec<&'static str> {
+    use workforce_skills::adapters;
+    match skill {
+        "browser" if browser_is_the_persons_chrome(config) => {
+            adapters::browser::BrowserSkill::tool_names()
+        }
+        "browser" => adapters::browser_headless::BrowserSkill::tool_names(),
+        "google" | "freeagent" if config.desk.enabled => static_skill_tool_names(skill)
+            .into_iter()
+            .filter(|tool| *tool != format!("{skill}.setup"))
+            .collect(),
+        _ => static_skill_tool_names(skill),
+    }
+}
+
 /// Tool names a built-in adapter registers, sourced from its static
 /// `tool_names()` without loading credentials. Empty for unknown skills.
 pub fn static_skill_tool_names(skill_name: &str) -> Vec<&'static str> {
@@ -4767,34 +4785,42 @@ fn load_browser_tools(tools: &mut Vec<Arc<dyn Tool>>) {
 }
 
 /// Load, as the person in scope, each configured built-in adapter that has a
-/// tool `wanted` names missing from the agent's tools, so a snapshot taken
-/// next (a worker's filtered registry, an exclusive turn's) includes it. A
-/// load only adds to what is there. What a load as that person came to is
-/// remembered with every other load onto the agent ([`SkillLoads`]), so one
-/// that leaves a wanted tool missing (a tool this configuration never
-/// registers, or a person without an account) is not tried again for it on
-/// every turn, while a tool it registered going missing since loads again.
+/// tool `wanted` names, and can register on this hub, missing from the
+/// agent's tools, so a snapshot taken next (a worker's filtered registry, an
+/// exclusive turn's) includes it. A load only adds to what is there. What a
+/// load as that person came to is remembered with every other load onto the
+/// agent ([`SkillLoads`]) and answered before the vault is read, so one that
+/// leaves a wanted tool missing (a person without an account) is not tried
+/// again for it on every turn, while a tool it registered going missing
+/// since loads again.
 ///
 /// [`SkillLoads`]: crate::hub_core::skill_loads::SkillLoads
 pub(crate) fn ensure_adapters_loaded(service: &AgentService, wanted: impl Fn(&str) -> bool) {
     let missing = |skill: &str| -> Vec<String> {
-        static_skill_tool_names(skill)
+        skill_tool_names_here(skill, &service.config)
             .into_iter()
             .filter(|tool| wanted(tool) && !service.tools.has(tool))
             .map(str::to_string)
             .collect()
     };
+    let user = workforce_agent::runner::CURRENT_USER_ID
+        .try_with(String::clone)
+        .unwrap_or_default();
     let lacking: Vec<&'static str> = builtin_skill_catalog()
         .into_iter()
         .map(|meta| meta.name)
-        .filter(|skill| !missing(skill).is_empty())
+        .filter(|skill| {
+            let lacking = missing(skill);
+            !lacking.is_empty()
+                && service
+                    .skill_loads
+                    .remembered(skill, &user, &lacking)
+                    .is_none()
+        })
         .collect();
     let Some(vault) = service.vault.as_ref().filter(|_| !lacking.is_empty()) else {
         return;
     };
-    let user = workforce_agent::runner::CURRENT_USER_ID
-        .try_with(String::clone)
-        .unwrap_or_default();
     let configured = agent_configured_builtin_skills(Some(vault), service.global_vault.as_ref());
     lacking
         .into_iter()
@@ -6569,6 +6595,31 @@ mod tests {
             let names = loaded(skill, &vaults, &WorkforceConfig::default(), &server).tool_names;
             assert!(names.iter().any(|n| n == setup), "{skill}: {names:?}");
             assert!(server.get(setup).is_some(), "{skill}");
+        }
+    }
+
+    /// What a hub is said to register of a skill is what loading it there
+    /// registers: on Desk and on a server, for the skills whose tools differ.
+    #[test]
+    fn the_tools_a_skill_registers_here_are_what_its_load_registers() {
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        for config in [desk(), WorkforceConfig::default()] {
+            for skill in ["google", "freeagent", "browser"] {
+                let names = loaded(skill, &two_of_each(), &config, &ToolRegistry::new()).tool_names;
+                let here = skill_tool_names_here(skill, &config)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                assert_eq!(
+                    sorted(names),
+                    sorted(here),
+                    "{skill} on desk: {}",
+                    config.desk.enabled
+                );
+            }
         }
     }
 

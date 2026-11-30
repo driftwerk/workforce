@@ -150,6 +150,9 @@ pub struct GovernedInvoker {
     /// the agent's tools, so a load that left a tool missing is not tried on
     /// every poll, and two never load one skill at once.
     loads: Arc<SkillLoads>,
+    /// The owners the gauntlet refused a skill to, kept here: a refusal is
+    /// this path's alone, and must not stop their own turns' loads.
+    refusals: SkillLoads,
 }
 
 impl GovernedInvoker {
@@ -167,13 +170,17 @@ impl GovernedInvoker {
             access,
             load,
             loads: Arc::default(),
+            refusals: SkillLoads::default(),
         }
     }
 
-    /// How long what a load came to is answered from memory.
-    pub fn with_load_retry(mut self, after: std::time::Duration) -> Self {
-        self.loads = Arc::new(SkillLoads::remembering_for(after));
-        self
+    /// How long what a load came to, or a refusal, is answered from memory.
+    pub fn with_load_retry(self, after: std::time::Duration) -> Self {
+        Self {
+            loads: Arc::new(SkillLoads::remembering_for(after)),
+            refusals: SkillLoads::remembering_for(after),
+            ..self
+        }
     }
 
     /// The invoker for `service`: its registry, policy, gates and access
@@ -242,12 +249,17 @@ impl GovernedInvoker {
         };
         let user = owner.unwrap_or_default();
         let wanted = vec![tool.to_string()];
-        let settled = match self.loads.remembered(skill, user, &wanted) {
+        let remembered = self
+            .refusals
+            .remembered(skill, user, &wanted)
+            .or_else(|| self.loads.remembered(skill, user, &wanted));
+        let settled = match remembered {
             Some(outcome) => Settled::Remembered(outcome),
             None => match self.admit_enable(skill, owner, actor).await {
                 Ok(()) => self.load_as(skill, user, tool).await,
                 Err(why) => {
-                    self.loads.remember(skill, user, Err(why.clone()), wanted);
+                    self.refusals
+                        .remember(skill, user, Err(why.clone()), wanted);
                     Settled::Tried(Err(why))
                 }
             },
@@ -886,6 +898,33 @@ mod tests {
         );
         assert!(why.contains("system.enable_skill email"), "{why}");
         assert_eq!(loads.len(), 0, "never loaded");
+    }
+
+    /// A refusal on this path is the monitor's alone: the agent's shared
+    /// loads keep no record of it, so the owner's own turns still load the
+    /// skill, while the monitor is not put through the gauntlet each poll.
+    #[tokio::test]
+    async fn a_refusal_is_not_remembered_for_the_owners_other_loads() {
+        let (invoker, loads) = enabling_invoker("alice");
+        let shared = Arc::new(SkillLoads::default());
+        let invoker = invoker.sharing(Arc::clone(&shared));
+        let inbox = ["email.inbox".to_string()];
+        for _ in 0..2 {
+            assert!(invoker
+                .resolve("email.inbox", Some("bob"), "monitor:test")
+                .await
+                .unwrap_err()
+                .contains("bob may not call system.enable_skill"));
+        }
+        assert_eq!(
+            invoker
+                .refusals
+                .remembered("email", "bob", &inbox)
+                .map(|o| o.is_err()),
+            Some(true)
+        );
+        assert_eq!(shared.remembered("email", "bob", &inbox), None);
+        assert_eq!(loads.len(), 0);
     }
 
     /// A skill that loads without the tool (no account) says why, and is

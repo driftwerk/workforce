@@ -793,12 +793,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// A tool a skill never registers in this configuration (`google.setup`
-    /// on Desk) costs one load as the person, not one each turn; a tool that
-    /// load did register, gone since (another person's reload), is loaded
-    /// again.
+    /// A tool a skill never registers on this hub (`google.setup` on Desk)
+    /// never has it loaded again: the skill loads once; a tool that load did
+    /// register, gone since (another person's reload), loads it again.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_tool_a_load_never_registers_is_not_loaded_for_on_every_turn() {
+    async fn a_tool_this_hub_never_registers_never_has_its_skill_loaded_again() {
         let tmp = tempfile::tempdir().unwrap();
         let (service, _server) =
             crate::serve::testing::service_on_mock_llm_with(tmp.path(), |config| {
@@ -836,12 +835,6 @@ pub(crate) mod tests {
         let offered = google(names_of(&turn().await));
         assert!(!offered.is_empty());
         assert!(!service.tools.has("google.setup"), "not on Desk");
-        assert!(matches!(
-            service
-                .skill_loads
-                .remembered("google", "bob", &["google.setup".to_string()]),
-            Some(Ok(_))
-        ));
 
         service.skill_state.mark_unloaded("google");
         assert_eq!(google(names_of(&turn().await)), offered);

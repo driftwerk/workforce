@@ -1,8 +1,10 @@
 //! Loads of a built-in skill onto an agent's tools as one person, one at a
-//! time, and what each came to, remembered for a while so the same load is
-//! not tried on every turn or poll that finds a tool of the skill missing.
+//! time per skill and person, and what each came to, remembered for a while
+//! so the same load is not tried on every turn or poll that finds a tool of
+//! the skill missing.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -24,6 +26,8 @@ pub enum Settled {
     Remembered(Outcome),
 }
 
+type Key = (String, String);
+
 /// What one load came to, when, and the wanted tools it left missing.
 #[derive(Debug)]
 struct Tried {
@@ -35,7 +39,10 @@ struct Tried {
 /// The skill loads one agent's tools have had, by skill and person.
 #[derive(Debug)]
 pub struct SkillLoads {
-    tried: Mutex<HashMap<(String, String), Tried>>,
+    tried: Mutex<HashMap<Key, Tried>>,
+    /// One lock per skill and person, held across a load of it, so only
+    /// callers loading the same skill as the same person wait on each other.
+    loading: Mutex<HashMap<Key, Arc<Mutex<()>>>>,
     remembered_for: Duration,
 }
 
@@ -49,6 +56,7 @@ impl SkillLoads {
     pub fn remembering_for(remembered_for: Duration) -> Self {
         Self {
             tried: Mutex::default(),
+            loading: Mutex::default(),
             remembered_for,
         }
     }
@@ -57,9 +65,9 @@ impl SkillLoads {
     /// every tool in `missing` missing too: loading again would add none.
     pub fn remembered(&self, skill: &str, owner: &str, missing: &[String]) -> Option<Outcome> {
         let mut tried = self.tried.lock();
-        self.forget_stale(&mut tried);
+        tried.retain(|_, done| done.at.elapsed() < self.remembered_for);
         tried
-            .get(&(skill.to_string(), owner.to_string()))
+            .get(&key(skill, owner))
             .filter(|done| missing.iter().all(|tool| done.left.contains(tool)))
             .map(|done| done.outcome.clone())
     }
@@ -68,7 +76,7 @@ impl SkillLoads {
     /// `left` missing.
     pub fn remember(&self, skill: &str, owner: &str, outcome: Outcome, left: Vec<String>) {
         self.tried.lock().insert(
-            (skill.to_string(), owner.to_string()),
+            key(skill, owner),
             Tried {
                 at: Instant::now(),
                 outcome,
@@ -79,8 +87,9 @@ impl SkillLoads {
 
     /// Load `skill` as `owner` with `load` unless no wanted tool is
     /// `missing`, or a remembered load as them left all of those missing too.
-    /// One lock is held across, so two callers never load a skill at once
-    /// and the second finds what the first loaded.
+    /// Loads of one skill as one person run one at a time, and the second
+    /// finds what the first loaded; any other load goes ahead. The wait and
+    /// the load block their thread, never a runtime worker's turn.
     pub fn settle(
         &self,
         skill: &str,
@@ -88,36 +97,40 @@ impl SkillLoads {
         missing: impl Fn() -> Vec<String>,
         load: impl FnOnce() -> Outcome,
     ) -> Settled {
-        if missing().is_empty() {
-            return Settled::Present;
+        let answered = || {
+            let lacking = missing();
+            match lacking.is_empty() {
+                true => Some(Settled::Present),
+                false => self
+                    .remembered(skill, owner, &lacking)
+                    .map(Settled::Remembered),
+            }
+        };
+        if let Some(settled) = answered() {
+            return settled;
         }
-        let mut tried = self.tried.lock();
-        let lacking = missing();
-        if lacking.is_empty() {
-            return Settled::Present;
-        }
-        self.forget_stale(&mut tried);
-        let key = (skill.to_string(), owner.to_string());
-        if let Some(done) = tried
-            .get(&key)
-            .filter(|done| lacking.iter().all(|tool| done.left.contains(tool)))
-        {
-            return Settled::Remembered(done.outcome.clone());
-        }
-        let outcome = load();
-        tried.insert(
-            key,
-            Tried {
-                at: Instant::now(),
-                outcome: outcome.clone(),
-                left: missing(),
-            },
-        );
-        Settled::Tried(outcome)
+        let gate = Arc::clone(self.loading.lock().entry(key(skill, owner)).or_default());
+        blocking(|| {
+            let _loading = gate.lock();
+            answered().unwrap_or_else(|| {
+                let outcome = load();
+                self.remember(skill, owner, outcome.clone(), missing());
+                Settled::Tried(outcome)
+            })
+        })
     }
+}
 
-    fn forget_stale(&self, tried: &mut HashMap<(String, String), Tried>) {
-        tried.retain(|_, done| done.at.elapsed() < self.remembered_for);
+fn key(skill: &str, owner: &str) -> Key {
+    (skill.to_string(), owner.to_string())
+}
+
+/// Run `f`, which blocks, handing a multi-threaded runtime's worker's other
+/// tasks on first.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
     }
 }
 
@@ -195,6 +208,86 @@ mod tests {
             Settled::Tried(Ok(None))
         );
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// A slow load holds up only callers loading the same skill as the
+    /// same person: another skill, or the same skill as someone else, goes
+    /// ahead meanwhile.
+    #[test]
+    fn a_slow_load_holds_up_only_its_own_skill_and_person() {
+        let loads = Arc::new(SkillLoads::default());
+        let (started, release) = (
+            Arc::new(std::sync::Barrier::new(2)),
+            Arc::new(std::sync::Barrier::new(2)),
+        );
+        let slow = {
+            let (loads, started, release) = (
+                Arc::clone(&loads),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            std::thread::spawn(move || {
+                loads.settle("google", "ann", read, || {
+                    started.wait();
+                    release.wait();
+                    Ok(None)
+                })
+            })
+        };
+        started.wait();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        for (skill, owner) in [("email", "bob"), ("google", "bob")] {
+            let (loads, done) = (Arc::clone(&loads), done.clone());
+            std::thread::spawn(move || {
+                done.send(loads.settle(skill, owner, read, || Ok(None)))
+                    .unwrap()
+            });
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                finished.recv_timeout(Duration::from_secs(5)),
+                Ok(Settled::Tried(Ok(None))),
+                "held up by another skill's or person's load"
+            );
+        }
+
+        release.wait();
+        assert_eq!(slow.join().unwrap(), Settled::Tried(Ok(None)));
+    }
+
+    /// A load waiting on the same skill and person finds what the first
+    /// one came to instead of loading again.
+    #[test]
+    fn a_second_load_of_the_same_skill_and_person_waits_and_is_answered() {
+        let loads = Arc::new(SkillLoads::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let first = {
+            let (loads, runs, started) =
+                (Arc::clone(&loads), Arc::clone(&runs), Arc::clone(&started));
+            std::thread::spawn(move || {
+                loads.settle("email", "bob", read, || {
+                    started.wait();
+                    std::thread::sleep(Duration::from_millis(50));
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Err("no account".to_string())
+                })
+            })
+        };
+        started.wait();
+        assert_eq!(
+            loads.settle("email", "bob", read, || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }),
+            Settled::Remembered(Err("no account".into()))
+        );
+        assert_eq!(
+            first.join().unwrap(),
+            Settled::Tried(Err("no account".into()))
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]
