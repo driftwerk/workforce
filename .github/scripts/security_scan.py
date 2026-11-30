@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Scan container images and source trees for known vulnerabilities (Trivy) and end-of-life software (xeol).
+"""Scan container images and source trees for known vulnerabilities (Trivy) and end-of-life software.
+
+End of life is read from endoflife.date for the image's OS and the runtimes it ships (see EOL_PACKAGES), using
+the OS and package versions Trivy reports. A target whose EOL data can't be fetched counts as a failed scan.
 
 Writes a Markdown report and exits 1 when anything needs action: a CRITICAL vulnerability with a fix
 available, or software already past its end-of-life date. HIGH findings and software reaching end of life
@@ -10,11 +13,19 @@ import argparse
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
 TRIVY = "aquasec/trivy:0.69.3"
-XEOL = "noqcks/xeol:v0.10.8"
+EOL_API = "https://endoflife.date/api/v1/products"
+EOL_SOON = datetime.timedelta(days=91)
+# endoflife.date product for each OS family Trivy detects; the release is the version's leading parts.
+EOL_OS = {"debian": ("debian", 1), "ubuntu": ("ubuntu", 2), "alpine": ("alpine", 2)}
+# Runtimes installed as OS packages: package name -> (endoflife.date product, version parts in a release).
+EOL_PACKAGES = {"nodejs": ("nodejs", 1), "python3": ("python", 2)}
 TRIVY_CACHE = os.path.expanduser("~/.cache/trivy")
 DOCKER_SOCKET = ["-v", "/var/run/docker.sock:/var/run/docker.sock"]
 
@@ -26,13 +37,17 @@ def run_json(cmd):
     return json.loads(result.stdout)
 
 
-def trivy(target_args):
+def trivy(target_args, list_packages=False):
     os.makedirs(TRIVY_CACHE, exist_ok=True)
     report = run_json([
         "docker", "run", "--rm", *DOCKER_SOCKET, "-v", f"{TRIVY_CACHE}:/root/.cache/trivy", *target_args[0],
         TRIVY, *target_args[1], "--quiet", "--scanners", "vuln", "--severity", "CRITICAL,HIGH",
-        "--format", "json", *target_args[2],
+        *(["--list-all-pkgs"] if list_packages else []), "--format", "json", *target_args[2],
     ])
+    return report, vulnerabilities(report)
+
+
+def vulnerabilities(report):
     findings = []
     for result in report.get("Results") or []:
         for vuln in result.get("Vulnerabilities") or []:
@@ -48,30 +63,70 @@ def trivy(target_args):
     return sorted(unique.values(), key=lambda f: (f["severity"] != "CRITICAL", f["package"], f["id"]))
 
 
-def xeol(image):
-    report = run_json(["docker", "run", "--rm", *DOCKER_SOCKET, XEOL, "--platform", "linux/amd64", "-q", "-l", "3m", "-o", "json", image])
-    today = datetime.date.today().isoformat()
+def release_of(version, parts):
+    """The endoflife.date release a version belongs to: "24.11.1-1nodesource1" with 1 part is "24"."""
+    numbers = re.match(r"(?:\d+:)?(\d+(?:\.\d+)*)", version or "")
+    if not numbers:
+        raise RuntimeError(f"can't read a version from {version!r}")
+    return ".".join(numbers.group(1).split(".")[:parts])
+
+
+def eol_release(product, release):
+    url = f"{EOL_API}/{product}/releases/{release}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=30) as r:
+            return json.load(r)["result"]
+    except (urllib.error.URLError, OSError, KeyError, ValueError) as e:
+        raise RuntimeError(f"end-of-life lookup {url} failed: {e}") from e
+
+
+def eol_candidates(report):
+    """(product, version, release) for the image's OS and for each runtime package in it."""
     found = []
-    for match in report.get("matches") or []:
-        cycle, artifact = match["Cycle"], match["artifact"]
-        found.append({
-            "product": cycle["ProductName"],
-            "version": artifact.get("version") or cycle["ReleaseCycle"],
-            "eol": cycle["Eol"],
-            "past": cycle["Eol"] <= today,
-        })
+    os_info = (report.get("Metadata") or {}).get("OS") or {}
+    if os_info.get("Family") in EOL_OS:
+        product, parts = EOL_OS[os_info["Family"]]
+        found.append((product, os_info["Name"], release_of(os_info["Name"], parts)))
+    for result in report.get("Results") or []:
+        for pkg in result.get("Packages") or []:
+            if pkg.get("Name") in EOL_PACKAGES:
+                product, parts = EOL_PACKAGES[pkg["Name"]]
+                found.append((product, pkg.get("Version", ""), release_of(pkg.get("Version"), parts)))
+    return sorted(set(found))
+
+
+def end_of_life(report, lookup=eol_release, today=None):
+    today = today or datetime.date.today()
+    found = []
+    for product, version, release in eol_candidates(report):
+        info = lookup(product, release)
+        eol = info.get("eolFrom")
+        if eol is None and not info.get("isEol"):
+            continue  # no end-of-life date announced yet
+        eol_day = datetime.date.fromisoformat(eol) if eol else today
+        if eol_day <= today + EOL_SOON:
+            found.append({"product": product, "version": version, "eol": eol_day.isoformat(), "past": eol_day <= today})
+    # Trivy knows some OS releases endoflife.date doesn't list; its end-of-service-life mark counts as past.
+    os_info = (report.get("Metadata") or {}).get("OS") or {}
+    os_product = EOL_OS.get(os_info.get("Family"), (os_info.get("Family") or "OS",))[0]
+    if os_info.get("EOSL") and not any(e["past"] and e["product"] == os_product for e in found):
+        found.append({"product": os_product, "version": os_info.get("Name", ""), "eol": "an unknown date", "past": True})
     return found
 
 
 def scan_image(image):
-    vulns = trivy(([], ["image", "--platform", "linux/amd64"], [image]))
-    return {"target": image, "vulns": vulns, "eol": xeol(image)}
+    """The image's scan, and the error if its end-of-life check failed (its vulnerabilities are still kept)."""
+    report, vulns = trivy(([], ["image", "--platform", "linux/amd64"], [image]), list_packages=True)
+    try:
+        return {"target": image, "vulns": vulns, "eol": end_of_life(report)}, None
+    except RuntimeError as e:
+        return {"target": image, "vulns": vulns, "eol": []}, str(e)
 
 
 def scan_tree(path):
     mount = os.path.abspath(path)
-    vulns = trivy((["-v", f"{mount}:/src:ro"], ["fs", "--skip-dirs", "**/node_modules,**/target"], ["/src"]))
-    return {"target": f"source: {path}", "vulns": vulns, "eol": []}
+    _, vulns = trivy((["-v", f"{mount}:/src:ro"], ["fs", "--skip-dirs", "**/node_modules,**/target"], ["/src"]))
+    return {"target": f"source: {path}", "vulns": vulns, "eol": []}, None
 
 
 def needs_action(scan):
@@ -130,7 +185,10 @@ def main():
     for target, scan in [(i, scan_image) for i in images] + [(t, scan_tree) for t in args.tree]:
         print(f"scanning {target}", file=sys.stderr)
         try:
-            scans.append(scan(target))
+            result, error = scan(target)
+            scans.append(result)
+            if error:
+                errors.append((target, error))
         except (RuntimeError, json.JSONDecodeError) as e:
             errors.append((target, str(e)))
 
