@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
+use workforce_common::settings::GatewayConfig;
 use workforce_hub::agent_registry::AgentRegistry;
+use workforce_hub::rate_limit::{IdentityActionLimiter, PairingLimits, RateLimitConfig};
+use workforce_hub::trusted_proxy::TrustedProxyConfig;
 use workforce_identity::sqlite::SqliteIdentityStore;
 use workforce_identity::store::IdentityStore;
 use workforce_identity::types::{Identity, IdentityRole};
@@ -23,10 +26,30 @@ struct Hub {
 }
 
 async fn hub_with(config: PairingConfig) -> Hub {
+    hub_from(config, |parts| parts).await
+}
+
+/// A hub behind a proxy on loopback, so each request names its own client
+/// address in `X-Forwarded-For`, with `limits` on pairing.
+async fn hub_behind_proxy(config: PairingConfig, limits: PairingLimits) -> Hub {
+    let trusted_proxies = TrustedProxyConfig::from_gateway(&GatewayConfig {
+        trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+        ..GatewayConfig::default()
+    })
+    .unwrap();
+    hub_from(config, |parts| GatewayParts {
+        pairing_limits: Some(Arc::new(limits)),
+        trusted_proxies,
+        ..parts
+    })
+    .await
+}
+
+async fn hub_from(config: PairingConfig, wire: impl FnOnce(GatewayParts) -> GatewayParts) -> Hub {
     let data = tempfile::tempdir().unwrap();
     let service = agent_service(data.path()).await;
     let identities: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
-    let state = GatewayParts {
+    let state = wire(GatewayParts {
         device_pairing: Some(Arc::new(DevicePairingService::new(
             Arc::new(SqlitePairingStore::in_memory().unwrap()),
             PairingConfig {
@@ -42,7 +65,7 @@ async fn hub_with(config: PairingConfig) -> Hub {
             Arc::clone(&identities),
             std::path::PathBuf::from("/tmp/pair-routes-test-skills"),
         )
-    }
+    })
     .state();
     Hub {
         addr: serve(state).await,
@@ -70,8 +93,23 @@ impl Hub {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        self.call_from(None, bearer, method, path, body).await
+    }
+
+    /// As [`Self::call`], from `client` as the proxy forwards it.
+    async fn call_from(
+        &self,
+        client: Option<&str>,
+        bearer: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut request =
             reqwest::Client::new().request(method, format!("http://{}{path}", self.addr));
+        if let Some(client) = client {
+            request = request.header("x-forwarded-for", client);
+        }
         if let Some(bearer) = bearer {
             request = request.bearer_auth(bearer);
         }
@@ -85,20 +123,44 @@ impl Hub {
 
     /// A device asks for a code, the way Desk and the iPhone do.
     async fn request_code(&self, hint: Option<&str>) -> Value {
-        let (status, body) = self
-            .call(
-                None,
-                Method::POST,
-                "/api/pair/device/request",
-                Some(json!({
-                    "device_name": "Studio Mac",
-                    "device_kind": "desk",
-                    "identity_hint": hint,
-                })),
-            )
-            .await;
+        let (status, body) = self.ask_from(None, hint).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body
+    }
+
+    /// A device at `client` asks for a code.
+    async fn ask_from(&self, client: Option<&str>, hint: Option<&str>) -> (StatusCode, Value) {
+        self.call_from(
+            client,
+            None,
+            Method::POST,
+            "/api/pair/device/request",
+            Some(json!({
+                "device_name": "Studio Mac",
+                "device_kind": "desk",
+                "identity_hint": hint,
+            })),
+        )
+        .await
+    }
+
+    /// The code a device at `client` is given.
+    async fn code_from(&self, client: &str) -> String {
+        let (status, body) = self.ask_from(Some(client), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["code"].as_str().unwrap().to_string()
+    }
+
+    /// A device at `client` polls `code`.
+    async fn poll_from(&self, client: &str, code: &str) -> (StatusCode, Value) {
+        self.call_from(
+            Some(client),
+            None,
+            Method::GET,
+            &format!("/api/pair/device/status/{code}"),
+            None,
+        )
+        .await
     }
 
     async fn approve_self(&self, bearer: &str, code: &str) -> (StatusCode, Value) {
@@ -470,4 +532,149 @@ async fn a_device_revokes_itself_and_nothing_else() {
         StatusCode::UNAUTHORIZED,
         "only a device token unpairs a device"
     );
+}
+
+/// Pairing limits of `requests` codes asked for or guessed, `polls` status
+/// polls and `approvals` approvals, each a minute.
+fn limits(requests: u32, polls: u32, approvals: u32) -> PairingLimits {
+    let per_minute = |max_attempts| RateLimitConfig {
+        max_attempts,
+        window: std::time::Duration::from_secs(60),
+        lockout: std::time::Duration::from_secs(300),
+        exempt_loopback: true,
+    };
+    PairingLimits::new(
+        per_minute(requests),
+        per_minute(polls),
+        IdentityActionLimiter::new(approvals, std::time::Duration::from_secs(60)),
+    )
+}
+
+#[tokio::test]
+async fn one_address_cannot_block_pairing_for_everyone() {
+    let hub = hub_behind_proxy(
+        PairingConfig {
+            max_pending_per_address: 2,
+            ..Default::default()
+        },
+        limits(30, 120, 10),
+    )
+    .await;
+
+    for _ in 0..2 {
+        assert_eq!(
+            hub.ask_from(Some("203.0.113.1"), None).await.0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        hub.ask_from(Some("203.0.113.1"), None).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        hub.ask_from(Some("2001:db8:1:2::7"), None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        hub.ask_from(Some("203.0.113.2"), None).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_full_hub_refuses_new_codes_but_every_waiting_code_still_pairs() {
+    let hub = hub_behind_proxy(
+        PairingConfig {
+            max_pending: 2,
+            ..Default::default()
+        },
+        limits(30, 120, 10),
+    )
+    .await;
+    let (_, person) = hub.person("member@example.com", IdentityRole::Member);
+    let first = hub.code_from("203.0.113.1").await;
+    let second = hub.code_from("203.0.113.2").await;
+
+    assert_eq!(
+        hub.ask_from(Some("203.0.113.3"), None).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        hub.poll_from("203.0.113.2", &second).await.1["status"],
+        "pending"
+    );
+    assert_eq!(hub.approve_self(&person, &first).await.0, StatusCode::OK);
+    let (status, polled) = hub.poll_from("203.0.113.1", &first).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(polled["token"].as_str().unwrap().starts_with("wfp_"));
+    assert_eq!(
+        hub.ask_from(Some("203.0.113.3"), None).await.0,
+        StatusCode::OK,
+        "an approval frees its place"
+    );
+}
+
+#[tokio::test]
+async fn every_code_request_counts_toward_the_limit() {
+    let hub = hub_behind_proxy(PairingConfig::default(), limits(2, 120, 10)).await;
+
+    for _ in 0..2 {
+        assert_eq!(
+            hub.ask_from(Some("203.0.113.1"), None).await.0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        hub.ask_from(Some("203.0.113.1"), None).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        hub.ask_from(Some("203.0.113.2"), None).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn polling_a_code_is_never_spent_from_the_request_limit_but_guessing_is() {
+    let hub = hub_behind_proxy(PairingConfig::default(), limits(3, 120, 10)).await;
+    let code = hub.code_from("203.0.113.1").await;
+
+    for _ in 0..10 {
+        assert_eq!(
+            hub.poll_from("203.0.113.1", &code).await.1["status"],
+            "pending"
+        );
+    }
+    for guess in ["AAAAAAAAAAAA", "BBBBBBBBBBBB"] {
+        assert_eq!(
+            hub.poll_from("203.0.113.1", guess).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        hub.poll_from("203.0.113.1", &code).await.0,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a client that guessed is locked out"
+    );
+    assert_eq!(
+        hub.poll_from("203.0.113.2", &code).await.1["status"],
+        "pending"
+    );
+}
+
+#[tokio::test]
+async fn approvals_are_limited_per_person() {
+    let hub = hub_behind_proxy(PairingConfig::default(), limits(30, 120, 1)).await;
+    let (_, person) = hub.person("member@example.com", IdentityRole::Member);
+    let (_, other) = hub.person("other@example.com", IdentityRole::Member);
+    let first = hub.code_from("203.0.113.1").await;
+    let second = hub.code_from("203.0.113.1").await;
+    let third = hub.code_from("203.0.113.1").await;
+
+    assert_eq!(hub.approve_self(&person, &first).await.0, StatusCode::OK);
+    assert_eq!(
+        hub.approve_self(&person, &second).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(hub.approve_self(&other, &third).await.0, StatusCode::OK);
 }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -242,9 +243,14 @@ pub struct PairingConfig {
     /// Pairing code TTL in seconds (default: 900 = 15 minutes).
     #[serde(default = "default_code_ttl")]
     pub code_ttl_secs: u64,
-    /// Maximum pending pairing requests across all types (default: 50).
+    /// Maximum live pending pairing requests across all types (default: 500).
+    /// Reaching it refuses new requests and never touches waiting ones.
     #[serde(default = "default_max_pending")]
     pub max_pending: usize,
+    /// Maximum live pending device requests one client address may hold
+    /// (default: 5). An IPv6 client is counted by its /64.
+    #[serde(default = "default_max_pending_per_address")]
+    pub max_pending_per_address: usize,
     /// Whether device/API pairing is enabled.
     #[serde(default)]
     pub device_pairing_enabled: bool,
@@ -279,6 +285,7 @@ impl Default for PairingConfig {
             platform_policies: HashMap::new(),
             code_ttl_secs: default_code_ttl(),
             max_pending: default_max_pending(),
+            max_pending_per_address: default_max_pending_per_address(),
             device_pairing_enabled: false,
             node_pairing_enabled: false,
             device_token_ttl_secs: default_device_token_ttl(),
@@ -292,9 +299,76 @@ fn default_code_ttl() -> u64 {
 }
 
 fn default_max_pending() -> usize {
-    50
+    500
+}
+
+fn default_max_pending_per_address() -> usize {
+    5
 }
 
 fn default_device_token_ttl() -> u64 {
     2_592_000 // 30 days
+}
+
+/// What a device sends to ask for a pairing code, and the client address it
+/// asked from. `requester` is `None` for callers no per-address cap applies
+/// to: an admin, the hub itself, or a client on loopback.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceAsk {
+    pub device_name: String,
+    pub scopes: Vec<String>,
+    pub public_key: Option<String>,
+    pub client_id: Option<String>,
+    pub identity_hint: Option<String>,
+    pub device_kind: Option<String>,
+    pub requester: Option<IpAddr>,
+}
+
+/// The caps a new device request is admitted under, counted over live
+/// pending requests only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingCaps {
+    /// Device requests one requester may have waiting.
+    pub per_requester: usize,
+    /// Requests of every kind the hub may have waiting.
+    pub total: usize,
+}
+
+impl From<&PairingConfig> for PendingCaps {
+    fn from(config: &PairingConfig) -> Self {
+        Self {
+            per_requester: config.max_pending_per_address,
+            total: config.max_pending,
+        }
+    }
+}
+
+/// Which cap refused a device a pairing code. Carried in the `eyre::Report`
+/// from [`crate::DevicePairingService::initiate_async`], so a caller can
+/// answer each with its own status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingRefused {
+    /// This client address already has as many codes waiting as it may.
+    RequesterFull,
+    /// The hub already has as many codes waiting as it may.
+    HubFull,
+}
+
+impl std::fmt::Display for PairingRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RequesterFull => "Too many pending pairing requests from this address",
+            Self::HubFull => "Too many pending pairing requests",
+        })
+    }
+}
+
+impl std::error::Error for PairingRefused {}
+
+/// How a requester's address is kept with its pending requests: hashed, so
+/// the store never holds client addresses.
+pub fn requester_key(requester: IpAddr) -> String {
+    blake3::hash(requester.to_string().as_bytes())
+        .to_hex()
+        .to_string()
 }

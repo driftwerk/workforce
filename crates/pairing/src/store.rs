@@ -25,11 +25,22 @@ pub trait PairingStore: Send + Sync {
     fn remove_from_allowlist(&self, platform: &str, sender_id: &str) -> Result<bool>;
     fn list_allowlist(&self, platform: Option<&str>) -> Result<Vec<ChannelAllowlistEntry>>;
     fn expire_stale_requests(&self, cutoff: DateTime<Utc>) -> Result<usize>;
-    fn count_pending(&self) -> Result<usize>;
+    /// Requests of every kind still pending and not yet expired at `now`.
+    fn count_pending(&self, now: DateTime<Utc>) -> Result<usize>;
 
     // -- Device pairing --
 
     fn create_device_request(&self, req: &DevicePairingRequest) -> Result<()>;
+    /// Store `req`, asked for by `requester` (a [`requester_key`]), in one
+    /// atomic step unless that requester already holds `caps.per_requester`
+    /// live pending device requests or the hub holds `caps.total` live pending
+    /// requests of any kind. A refusal changes nothing already stored.
+    fn admit_device_request(
+        &self,
+        req: &DevicePairingRequest,
+        requester: Option<&str>,
+        caps: PendingCaps,
+    ) -> Result<Result<(), PairingRefused>>;
     fn get_device_request_by_code(&self, code: &str) -> Result<Option<DevicePairingRequest>>;
     fn list_pending_device_requests(&self) -> Result<Vec<DevicePairingRequest>>;
     fn update_device_request_status(
@@ -100,6 +111,89 @@ pub enum PairingRequestKind {
     Channel(ChannelPairingRequest),
     Device(DevicePairingRequest),
     Node(NodePairingRequest),
+}
+
+/// How every backend admits a device request: capped per requester and
+/// hub-wide over live pending requests only, and a refusal stores nothing.
+#[cfg(test)]
+pub(crate) fn device_admission_contract(store: &dyn PairingStore) {
+    let now = workforce_postgres::test_support::now_micros();
+    let request = |code: &str, minutes: i64| DevicePairingRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        code: code.to_string(),
+        device_name: code.to_string(),
+        client_id: None,
+        public_key: None,
+        scopes: vec!["chat".to_string()],
+        status: PairingStatus::Pending,
+        created_at: now,
+        expires_at: now + chrono::Duration::minutes(minutes),
+        approved_by: None,
+        approved_at: None,
+        pending_token: None,
+        identity_hint: None,
+        device_kind: None,
+    };
+    let caps = PendingCaps {
+        per_requester: 2,
+        total: 4,
+    };
+    let admit = |code: &str, minutes: i64, requester: Option<&str>| {
+        store
+            .admit_device_request(&request(code, minutes), requester, caps)
+            .unwrap()
+    };
+    let status = |code: &str| {
+        store
+            .get_device_request_by_code(code)
+            .unwrap()
+            .map(|r| r.status)
+    };
+
+    store
+        .create_device_request(&request("STALE001", -1))
+        .unwrap();
+    assert_eq!(admit("STALE002", -1, Some("a")), Ok(()));
+    assert_eq!(admit("A0000001", 5, Some("a")), Ok(()));
+    assert_eq!(admit("A0000002", 5, Some("a")), Ok(()));
+    assert_eq!(
+        admit("A0000003", 5, Some("a")),
+        Err(PairingRefused::RequesterFull)
+    );
+    assert_eq!(status("A0000003"), None, "a refusal stores nothing");
+    assert_eq!(admit("B0000001", 5, Some("b")), Ok(()));
+
+    let first = store
+        .get_device_request_by_code("A0000001")
+        .unwrap()
+        .unwrap();
+    store
+        .update_device_request_status(&first.id, PairingStatus::Rejected, None)
+        .unwrap();
+    assert_eq!(
+        admit("A0000004", 5, Some("a")),
+        Ok(()),
+        "a settled request frees its slot"
+    );
+
+    assert_eq!(admit("C0000001", 5, None), Ok(()));
+    assert_eq!(
+        store.count_pending(now).unwrap(),
+        4,
+        "stale requests aren't counted"
+    );
+    assert_eq!(
+        admit("D0000001", 5, Some("d")),
+        Err(PairingRefused::HubFull)
+    );
+    assert_eq!(admit("E0000001", 5, None), Err(PairingRefused::HubFull));
+    for code in ["A0000002", "A0000004", "B0000001", "C0000001"] {
+        assert_eq!(
+            status(code),
+            Some(PairingStatus::Pending),
+            "{code} still waits"
+        );
+    }
 }
 
 /// What every backend must keep of a device request: the hint and kind the
@@ -310,6 +404,14 @@ impl SqlitePairingStore {
         // Idempotent migration: add device_kind to device_pairing_requests.
         let _ =
             conn.execute_batch("ALTER TABLE device_pairing_requests ADD COLUMN device_kind TEXT;");
+        // Idempotent migration: the hashed client address a device request
+        // came from, which the per-address pending cap counts by.
+        let _ =
+            conn.execute_batch("ALTER TABLE device_pairing_requests ADD COLUMN requester TEXT;");
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_device_requests_requester
+                ON device_pairing_requests(requester, status);",
+        )?;
 
         // Idempotent backfill: rows that pre-date device-token scope
         // enforcement have `scopes = '[]'` and would be denied access by
@@ -340,6 +442,46 @@ fn parse_dt(s: &str) -> DateTime<Utc> {
 
 fn parse_optional_dt(s: Option<String>) -> Option<DateTime<Utc>> {
     s.and_then(|v| v.parse::<DateTime<Utc>>().ok())
+}
+
+fn count_live_pending(conn: &Connection, now: &str) -> Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT
+            (SELECT COUNT(*) FROM channel_pairing_requests WHERE status = 'pending' AND expires_at > ?1) +
+            (SELECT COUNT(*) FROM device_pairing_requests WHERE status = 'pending' AND expires_at > ?1) +
+            (SELECT COUNT(*) FROM node_pairing_requests WHERE status = 'pending' AND expires_at > ?1)",
+        params![now],
+        |row| row.get(0),
+    )?;
+    Ok(count as usize)
+}
+
+fn insert_device_request(
+    conn: &Connection,
+    req: &DevicePairingRequest,
+    requester: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO device_pairing_requests
+            (id, code, device_name, public_key, scopes, status, created_at, expires_at, pending_token, client_id, identity_hint, device_kind, requester)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            req.id,
+            req.code,
+            req.device_name,
+            req.public_key,
+            serde_json::to_string(&req.scopes)?,
+            req.status.as_str(),
+            req.created_at.to_rfc3339(),
+            req.expires_at.to_rfc3339(),
+            req.pending_token,
+            req.client_id,
+            req.identity_hint,
+            req.device_kind,
+            requester,
+        ],
+    )?;
+    Ok(())
 }
 
 impl PairingStore for SqlitePairingStore {
@@ -542,43 +684,39 @@ impl PairingStore for SqlitePairingStore {
         Ok(changed + d + n)
     }
 
-    fn count_pending(&self) -> Result<usize> {
-        let conn = self.lock()?;
-        let count: i64 = conn.query_row(
-            "SELECT
-                (SELECT COUNT(*) FROM channel_pairing_requests WHERE status = 'pending') +
-                (SELECT COUNT(*) FROM device_pairing_requests WHERE status = 'pending') +
-                (SELECT COUNT(*) FROM node_pairing_requests WHERE status = 'pending')",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(count as usize)
+    fn count_pending(&self, now: DateTime<Utc>) -> Result<usize> {
+        count_live_pending(&*self.lock()?, &now.to_rfc3339())
     }
 
     // ---- Device pairing ----
 
     fn create_device_request(&self, req: &DevicePairingRequest) -> Result<()> {
+        insert_device_request(&*self.lock()?, req, None)
+    }
+
+    fn admit_device_request(
+        &self,
+        req: &DevicePairingRequest,
+        requester: Option<&str>,
+        caps: PendingCaps,
+    ) -> Result<Result<(), PairingRefused>> {
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO device_pairing_requests
-                (id, code, device_name, public_key, scopes, status, created_at, expires_at, pending_token, client_id, identity_hint, device_kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                req.id,
-                req.code,
-                req.device_name,
-                req.public_key,
-                serde_json::to_string(&req.scopes)?,
-                req.status.as_str(),
-                req.created_at.to_rfc3339(),
-                req.expires_at.to_rfc3339(),
-                req.pending_token,
-                req.client_id,
-                req.identity_hint,
-                req.device_kind,
-            ],
-        )?;
-        Ok(())
+        let now = req.created_at.to_rfc3339();
+        if let Some(requester) = requester {
+            let held: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM device_pairing_requests
+                 WHERE requester = ?1 AND status = 'pending' AND expires_at > ?2",
+                params![requester, now],
+                |row| row.get(0),
+            )?;
+            if held as usize >= caps.per_requester {
+                return Ok(Err(PairingRefused::RequesterFull));
+            }
+        }
+        if count_live_pending(&conn, &now)? >= caps.total {
+            return Ok(Err(PairingRefused::HubFull));
+        }
+        insert_device_request(&conn, req, requester).map(Ok)
     }
 
     fn get_device_request_by_code(&self, code: &str) -> Result<Option<DevicePairingRequest>> {
@@ -1050,6 +1188,11 @@ mod tests {
     #[test]
     fn device_requests_keep_their_identity_hint_and_kind() {
         device_request_contract(&SqlitePairingStore::in_memory().unwrap());
+    }
+
+    #[test]
+    fn device_requests_are_admitted_under_their_caps() {
+        device_admission_contract(&SqlitePairingStore::in_memory().unwrap());
     }
 
     fn make_channel_request(code: &str, sender_id: &str) -> ChannelPairingRequest {

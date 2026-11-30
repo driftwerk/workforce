@@ -16,8 +16,7 @@
 //!
 //! `[pairing] who_can_connect = "admins"` limits approving to admins.
 
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -42,15 +41,9 @@ fn refused(why: ApproveError) -> Rejection {
     err(why.status(), why.message())
 }
 
-/// Approvals and rejections a person may make: ten in ten minutes is far more
-/// than connecting their own devices needs, and far too few to sweep codes.
-static CONNECT_LIMITER: LazyLock<crate::rate_limit::IdentityActionLimiter> =
-    LazyLock::new(|| crate::rate_limit::IdentityActionLimiter::new(10, Duration::from_secs(600)));
-
-fn connect_rate_limit(identity: &Identity) -> Result<(), Rejection> {
-    CONNECT_LIMITER
-        .check_and_record(&identity.id.to_string())
-        .map_err(|retry_after| {
+fn connect_rate_limit(state: &GatewayState, identity: &Identity) -> Result<(), Rejection> {
+    crate::gateway::pairing_limit(state, |limits| limits.approve(&identity.id.to_string())).map_err(
+        |retry_after| {
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({
@@ -60,7 +53,8 @@ fn connect_rate_limit(identity: &Identity) -> Result<(), Rejection> {
                     "retry_after_secs": retry_after,
                 })),
             )
-        })
+        },
+    )
 }
 
 fn device_pairing(state: &GatewayState) -> Result<&Arc<DevicePairingService>, Rejection> {
@@ -189,7 +183,7 @@ pub async fn approve_self(
     let signed = signed_in_person(&state, &headers).await?;
     let pairing = device_pairing(&state)?;
     may_connect(pairing, signed.is_admin)?;
-    connect_rate_limit(&signed.identity)?;
+    connect_rate_limit(&state, &signed.identity)?;
 
     let id = signed.identity.id.to_string();
     let approval = device_link::approve_and_link(
@@ -223,7 +217,7 @@ pub async fn reject_self(
 ) -> ApiResult<serde_json::Value> {
     let signed = signed_in_person(&state, &headers).await?;
     let pairing = device_pairing(&state)?;
-    connect_rate_limit(&signed.identity)?;
+    connect_rate_limit(&state, &signed.identity)?;
     let code = device_link::normalise_code(&body.code);
     device_link::pending_request(pairing, &code)
         .await
