@@ -65,6 +65,10 @@ pub const WAITS_PREFIX: &str = "Background work is waiting:";
 /// an hour before it is a runaway: with nothing to compare, only a lot is.
 const NEW_WORK_FLOOR: f64 = 3.0;
 
+/// The fewest hours a plan's window must have been used in for the work to
+/// have a usual on it: fewer, and the work is new on that plan.
+const USUAL_MIN_HOURS: u32 = 3;
+
 /// A plan's windows as last read.
 #[derive(Debug, Clone, PartialEq)]
 struct Book {
@@ -174,11 +178,11 @@ type Moved = Vec<(PlanKind, u32, f64)>;
 type CachedRate = (Instant, Option<DateTime<Utc>>, Rate);
 
 /// A runaway stopped: when, until when, and why.
-#[derive(Debug, Clone)]
-struct Stop {
-    at: DateTime<Utc>,
-    until: DateTime<Utc>,
-    why: String,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stop {
+    pub at: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+    pub why: String,
 }
 
 /// The guard's state: what is known of each plan, what each call moved and
@@ -394,8 +398,11 @@ impl PlanGuard {
         if !cfg.enabled {
             return Verdict::Proceed;
         }
-        if let Some(why) = self.stopped(&work.key, allowed.resumed_at, now) {
-            return Verdict::Stopped { why, first: false };
+        if let Some(stop) = self.stopped(&work.key, allowed.resumed_at, now) {
+            return Verdict::Stopped {
+                why: stop.why,
+                first: false,
+            };
         }
         if let Some(held) = login.and_then(|l| self.holds(threshold, l, now)) {
             return Verdict::Waits(waits_why(&held));
@@ -408,32 +415,39 @@ impl PlanGuard {
         .flatten()
         .max();
         let rate = self.rate(work, since, now);
-        if let Some(why) = runaway(cfg, work, &rate, allowed.hourly_limit) {
-            self.stops.lock().insert(
-                work.key.clone(),
-                Stop {
-                    at: now,
-                    until: now + RUNAWAY_HOLD,
-                    why: why.clone(),
-                },
-            );
-            return Verdict::Stopped { why, first: true };
+        match runaway(cfg, work, &rate, allowed.hourly_limit) {
+            Some(why) => Verdict::Stopped {
+                why: self.stop(&work.key, why, now).why,
+                first: true,
+            },
+            None => Verdict::Proceed,
         }
-        Verdict::Proceed
     }
 
-    /// Why `work` is stopped as a runaway now, while it is: until its hold
-    /// lapses, or the person resumes it after it was stopped.
+    /// Stops `key` as a runaway at `now`, for `why`, for [`RUNAWAY_HOLD`]
+    /// unless the person resumes it first.
+    pub fn stop(&self, key: &str, why: String, now: DateTime<Utc>) -> Stop {
+        let stop = Stop {
+            at: now,
+            until: now + RUNAWAY_HOLD,
+            why,
+        };
+        self.stops.lock().insert(key.to_string(), stop.clone());
+        stop
+    }
+
+    /// `work`'s stop as a runaway, while it lasts: until its hold lapses,
+    /// or the person resumes it after it was stopped.
     fn stopped(
         &self,
         key: &str,
         resumed_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
-    ) -> Option<String> {
+    ) -> Option<Stop> {
         let mut stops = self.stops.lock();
         match stops.get(key) {
             Some(stop) if stop.until > now && resumed_at.is_none_or(|r| r < stop.at) => {
-                Some(stop.why.clone())
+                Some(stop.clone())
             }
             Some(_) => {
                 stops.remove(key);
@@ -445,7 +459,22 @@ impl PlanGuard {
 
     /// Whether `key` is stopped as a runaway now.
     pub fn is_stopped(&self, key: &str) -> bool {
-        self.stopped(key, None, Utc::now()).is_some()
+        self.stop_of(key, Utc::now()).is_some()
+    }
+
+    /// `key`'s stop as a runaway at `now`, while it lasts.
+    pub fn stop_of(&self, key: &str, now: DateTime<Utc>) -> Option<Stop> {
+        self.stopped(key, None, now)
+    }
+
+    /// Lets `key` go on if the stop it is under began `at`: an answer to an
+    /// older stop never lets go of a newer one. Whether it did.
+    pub fn release_stop(&self, key: &str, at: DateTime<Utc>) -> bool {
+        let current = self.stop_of(key, Utc::now()).is_some_and(|s| s.at == at);
+        if current {
+            self.release(key);
+        }
+        current
     }
 
     /// Lets `work` go on: the person resumed it. What it did before now is
@@ -593,15 +622,18 @@ fn sums_of(rows: Vec<WorkUseRow>) -> Vec<work_use::WorkUseSum> {
 
 /// One unit of work's last hour against its usual: what it uses in an hour
 /// it runs in, so a job that runs once a day is held to its own run, not to
-/// a day of nothing.
+/// a day of nothing. Its share is of the hour's plan, in the hours it used
+/// that plan: on a plan it has barely used it has no usual yet, however long
+/// it ran on another.
 pub fn rate_from(hour: &[work_use::WorkUseSum], before: &[work_use::WorkUseSum]) -> Rate {
     let longest = |sums: &[work_use::WorkUseSum]| {
         sums.iter()
-            .filter_map(|s| Some((s.row.plan.clone()?, s.row.window_minutes?)))
-            .max_by_key(|(_, minutes)| *minutes)
+            .filter_map(|s| Some((s.row.plan.clone()?, s.row.window_minutes?, s.row.share)))
+            .max_by(|(_, a, a_share), (_, b, b_share)| a.cmp(b).then(a_share.total_cmp(b_share)))
+            .map(|(plan, minutes, _)| (plan, minutes))
     };
     let of = longest(hour).or_else(|| longest(before));
-    let share_of = |sums: &[work_use::WorkUseSum]| -> f64 {
+    let on_plan = |sums: &[work_use::WorkUseSum]| -> (f64, u32) {
         sums.iter()
             .filter(|s| {
                 of.as_ref().is_some_and(|(plan, minutes)| {
@@ -609,13 +641,15 @@ pub fn rate_from(hour: &[work_use::WorkUseSum], before: &[work_use::WorkUseSum])
                         && s.row.window_minutes == Some(*minutes)
                 })
             })
-            .map(|s| s.row.share)
-            .sum()
+            .fold((0.0, 0), |(share, hours), s| {
+                (share + s.row.share, hours.max(s.hours))
+            })
     };
+    let (usual_total, usual_hours) = on_plan(before);
     let turns_of = |sums: &[work_use::WorkUseSum]| -> u64 {
         sums.iter().map(|s| u64::from(s.row.turns)).sum()
     };
-    // The hours it was in use in: those its turns began in, else any.
+    // The hours its turns began in, else any.
     let hours = before
         .iter()
         .filter(|s| s.row.plan.is_none() && s.row.turns > 0)
@@ -624,9 +658,13 @@ pub fn rate_from(hour: &[work_use::WorkUseSum], before: &[work_use::WorkUseSum])
         .or_else(|| before.iter().map(|s| s.hours).max())
         .map_or(0.0, |h| f64::from(h).min(USUAL_HOURS as f64));
     let per_hour = |total: f64| if hours > 0.0 { total / hours } else { 0.0 };
+    let usual_share = match usual_hours.min(USUAL_HOURS as u32) {
+        h if h < USUAL_MIN_HOURS => 0.0,
+        h => usual_total / f64::from(h),
+    };
     Rate {
-        hour_share: share_of(hour),
-        usual_share: per_hour(share_of(before)),
+        hour_share: on_plan(hour).0,
+        usual_share,
         hour_turns: turns_of(hour),
         usual_turns: per_hour(turns_of(before) as f64),
         of: of.and_then(|(plan, minutes)| PlanKind::parse(&plan).map(|p| (p, minutes))),
@@ -706,7 +744,7 @@ pub fn stopped_choices(work: &Work) -> String {
     match work.kind() {
         WorkKind::Job => "Resume it, keep it paused, or raise its limit (say how much of the plan an hour it may use).".into(),
         WorkKind::Monitor => "Turn it back on, keep it off, or change what it watches.".into(),
-        _ => "It goes on by itself in an hour, or when you say so.".into(),
+        _ => "It goes on by itself in an hour.".into(),
     }
 }
 
@@ -1250,6 +1288,137 @@ mod tests {
         assert!(other
             .stopped(&job.key, None, Utc::now() + chrono::Duration::minutes(61))
             .is_none());
+    }
+
+    /// A week of a boss on Claude, 0.4 points and 6 turns an hour, then
+    /// `chatgpt` hours on ChatGPT before the last of 0.5 points, and in the
+    /// last hour `hour_share` of the ChatGPT week.
+    fn switched(boss: &Work, chatgpt: i64, hour_share: f64, now: DateTime<Utc>) -> Vec<WorkUseRow> {
+        let mut rows = Vec::new();
+        for h in 2..=(7 * 24) {
+            let t = now - chrono::Duration::hours(h);
+            let (plan, share) = match h <= chatgpt + 1 {
+                true => ("chatgpt", 0.5),
+                false => ("claude", 0.4),
+            };
+            rows.push(WorkUseRow::share(boss, Some("p"), plan, 10_080, share, t));
+            rows.extend((0..6).map(|_| WorkUseRow::turn(boss, Some("p"), t)));
+        }
+        let t = now - chrono::Duration::minutes(10);
+        rows.push(WorkUseRow::share(
+            boss,
+            Some("p"),
+            "chatgpt",
+            10_080,
+            hour_share,
+            t,
+        ));
+        rows.extend((0..6).map(|_| WorkUseRow::turn(boss, Some("p"), t)));
+        rows
+    }
+
+    #[test]
+    fn a_boss_new_on_a_plan_is_held_to_new_works_floor_not_a_near_zero_usual() {
+        let boss = Work::boss("atlas", "p", "Atlas");
+        let now = at("2026-11-24T17:14:00Z");
+        let rate = rate_of_all(&switched(&boss, 1, 3.5, now), now);
+        assert_eq!(rate.of, Some((PlanKind::Chatgpt, 10_080)));
+        assert_eq!(rate.usual_share, 0.0, "{rate:?}");
+        assert!(runaway(&cfg(), &boss, &rate, None).is_none());
+        let heavy = rate_of_all(&switched(&boss, 1, 9.5, now), now);
+        assert_eq!(
+            runaway(&cfg(), &boss, &heavy, None).unwrap(),
+            "Atlas's own turns used 9.5% of your weekly ChatGPT plan in the last hour. I've paused it."
+        );
+    }
+
+    #[test]
+    fn a_plans_usual_is_over_the_hours_it_was_used_in() {
+        let boss = Work::boss("atlas", "p", "Atlas");
+        let now = at("2026-11-24T17:14:00Z");
+        let rate = rate_of_all(&switched(&boss, 4, 3.5, now), now);
+        assert!((rate.usual_share - 0.5).abs() < 1e-9, "{rate:?}");
+        assert!(runaway(&cfg(), &boss, &rate, None).is_none());
+        let looped = rate_of_all(&switched(&boss, 4, 5.5, now), now);
+        assert!(runaway(&cfg(), &boss, &looped, None)
+            .unwrap()
+            .contains("about 11× its usual"));
+    }
+
+    #[test]
+    fn an_hour_on_two_plans_is_judged_on_the_one_used_most() {
+        let boss = Work::boss("atlas", "p", "Atlas");
+        let now = at("2026-11-24T17:14:00Z");
+        let mut rows = switched(&boss, 0, 0.5, now);
+        rows.push(WorkUseRow::share(
+            &boss,
+            Some("p"),
+            "claude",
+            10_080,
+            0.2,
+            now - chrono::Duration::minutes(50),
+        ));
+        assert_eq!(
+            rate_of_all(&rows, now).of,
+            Some((PlanKind::Chatgpt, 10_080))
+        );
+        rows.push(WorkUseRow::share(
+            &boss,
+            Some("p"),
+            "claude",
+            10_080,
+            0.6,
+            now - chrono::Duration::minutes(40),
+        ));
+        let rate = rate_of_all(&rows, now);
+        assert_eq!(rate.of, Some((PlanKind::Claude, 10_080)));
+        assert!((rate.usual_share - 0.4).abs() < 1e-9, "{rate:?}");
+    }
+
+    #[test]
+    fn a_loop_on_a_plan_new_to_the_work_is_still_a_runaway() {
+        let boss = Work::boss("atlas", "p", "Atlas");
+        let now = at("2026-11-24T17:14:00Z");
+        let mut rows = switched(&boss, 1, 1.0, now);
+        let t = now - chrono::Duration::minutes(5);
+        rows.extend((0..200).map(|_| WorkUseRow::turn(&boss, Some("p"), t)));
+        assert!(runaway(&cfg(), &boss, &rate_of_all(&rows, now), None)
+            .unwrap()
+            .contains("began 206 turns in the last hour, about 34× its usual"));
+    }
+
+    #[test]
+    fn a_stop_is_released_only_by_an_answer_to_it() {
+        let guard = PlanGuard::new();
+        let store: Arc<dyn TelemetryStore> =
+            Arc::new(workforce_common::persistence::SqliteStore::in_memory().unwrap());
+        guard.keep_in(Arc::clone(&store));
+        let boss = Work::boss("atlas", "p", "Atlas");
+        assert_eq!(guard.stop_of(&boss.key, Utc::now()), None);
+        for _ in 0..370 {
+            guard.began(&boss, Some("p"));
+        }
+        let now = Utc::now();
+        assert!(matches!(
+            guard.check(&cfg(), 80.0, &boss, None, now),
+            Verdict::Stopped { first: true, .. }
+        ));
+        let stop = guard.stop_of(&boss.key, now).unwrap();
+        assert_eq!((stop.at, stop.until), (now, now + RUNAWAY_HOLD));
+        assert!(
+            stop.why.starts_with("Atlas's own turns began 370 turns"),
+            "{}",
+            stop.why
+        );
+        assert!(!guard.release_stop(&boss.key, now - chrono::Duration::seconds(1)));
+        assert!(guard.is_stopped(&boss.key), "an older stop's answer");
+        assert!(guard.release_stop(&boss.key, stop.at));
+        assert!(!guard.is_stopped(&boss.key));
+        assert!(!guard.release_stop(&boss.key, stop.at), "already gone");
+        assert_eq!(
+            guard.check(&cfg(), 80.0, &boss, None, Utc::now()),
+            Verdict::Proceed
+        );
     }
 
     #[test]

@@ -79,6 +79,7 @@ pub(crate) mod relayed_work;
 pub(crate) mod remote_asks;
 pub(crate) mod remote_decide;
 mod review;
+mod runaway;
 mod scope;
 pub(crate) mod served;
 pub(crate) mod shared_budget;

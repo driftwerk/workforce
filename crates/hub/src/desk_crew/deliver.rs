@@ -294,7 +294,7 @@ impl CrewHub {
             }
         }
         let progress = Box::pin(workforce_common::work_use::within_opt(
-            work,
+            work.clone(),
             workforce_agent::runner::with_desk(
                 Some(scope),
                 service.process_message_with_progress(
@@ -325,7 +325,14 @@ impl CrewHub {
                 ),
             ),
         ))
-        .await?;
+        .await;
+        let progress = match progress {
+            Ok(progress) => progress,
+            Err(e) => {
+                self.tell_if_stopped(service, work.as_ref()).await;
+                return Err(e);
+            }
+        };
         let session_id = progress.session_id.clone();
         if let Some(asked) = ASKED.try_with(|a| a.take()).ok().flatten() {
             let _ = asked.send(());
@@ -345,6 +352,7 @@ impl CrewHub {
             move |rx| crate::gateway::forward_local_progress(rx, tx, sid, false, mentions, None)
         };
         let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
+        self.tell_if_stopped(service, work.as_ref()).await;
         let acted = match &conducted.ending {
             Ending::Finished(Ok(result)) => result
                 .tool_invocations
@@ -427,7 +435,7 @@ fn plan_admits_on(
 
 impl CrewHub {
     /// Why the plan guard holds the boss's own turn `work` for `owner`, if
-    /// it does. A runaway is told to the person once, in the DM.
+    /// it does. A runaway is asked of the person once, in the DM.
     async fn held_by_plan(
         &self,
         service: &Arc<AgentService>,
@@ -441,29 +449,8 @@ impl CrewHub {
         self.note_wake(service, login, &admitted, chrono::Utc::now());
         match admitted {
             Admission::Waits(why) => Some(why),
-            Admission::Stopped { why, first } => {
-                if first {
-                    let notice = format!("{why} {}", crate::plan_guard::stopped_choices(work));
-                    let dm = DeskTarget::of_turn(
-                        &DeskPlace::Dm { thread: None },
-                        DESK_CHANNEL,
-                        None,
-                        false,
-                    );
-                    if let Err(e) = crate::desk_surface::deliver(
-                        service,
-                        owner,
-                        &dm,
-                        crate::desk_surface::Delivery::text(
-                            workforce_common::channels::desk::DeliveryKind::Notice,
-                            &notice,
-                        ),
-                    )
-                    .await
-                    {
-                        tracing::warn!(error = %e, "Telling the person their boss was stopped failed");
-                    }
-                }
+            Admission::Stopped { why, .. } => {
+                self.tell_stopped(service, work).await;
                 Some(why)
             }
             _ => None,

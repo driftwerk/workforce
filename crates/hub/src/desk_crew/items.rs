@@ -1505,6 +1505,9 @@ impl CrewHub {
         if let Some(said) = self.plan_limit_answer(&closed, answer).await {
             return said.map_err(ItemRefused::Cant);
         }
+        if let Some(said) = self.runaway_answer(&closed, answer) {
+            return Ok(said);
+        }
         if let Some(said) = self.ending_answer(&closed, answer).await {
             return said.map_err(ItemRefused::Cant);
         }
@@ -1957,6 +1960,9 @@ impl CrewHub {
         if let Some(past) = self.limit_ask_past(i).await {
             return past;
         }
+        if let Some(past) = self.runaway_ask_past(i) {
+            return past;
+        }
         // A promise or order ends when it is kept, or lapses.
         if matches!(i.kind, OpenKind::Promise | OpenKind::Order) {
             if let Some(what) = self.kept(i).await {
@@ -2309,6 +2315,7 @@ fn goes_to_boss(item: &OpenItem, answer: &str) -> bool {
         && item.line_message.is_none()
         && super::preferences::overrule_of(item, answer).is_none()
         && !super::plan_limit::answers(item, answer)
+        && !super::runaway::answers(item, answer)
         && super::plan::ending_answered(item, answer).is_none()
 }
 
