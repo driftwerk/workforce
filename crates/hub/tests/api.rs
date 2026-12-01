@@ -86,6 +86,9 @@ mod webhook_routes;
 #[path = "api/slack_routes.rs"]
 mod slack_routes;
 
+#[path = "api/login_routes.rs"]
+mod login_routes;
+
 #[path = "api/lifecycle_routes.rs"]
 mod lifecycle_routes;
 
