@@ -74,6 +74,60 @@ impl PostgresPairingStore {
     }
 }
 
+/// The advisory lock that serialises device-request admission across every
+/// hub sharing the database, so concurrent requests can't overshoot a cap.
+const DEVICE_ADMISSION_LOCK_KEY: i64 = 0x7061_6972_5f61_646d;
+
+async fn count_live_pending(
+    client: &impl tokio_postgres::GenericClient,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let row = client
+        .query_one(
+            "SELECT
+                (SELECT COUNT(*) FROM channel_pairing_requests WHERE status = 'pending' AND expires_at > $1) +
+                (SELECT COUNT(*) FROM device_pairing_requests WHERE status = 'pending' AND expires_at > $1) +
+                (SELECT COUNT(*) FROM node_pairing_requests WHERE status = 'pending' AND expires_at > $1)",
+            &[&now],
+        )
+        .await?;
+    Ok(row.get::<_, i64>(0) as usize)
+}
+
+async fn insert_device_request(
+    client: &impl tokio_postgres::GenericClient,
+    req: &DevicePairingRequest,
+    requester: Option<&str>,
+) -> Result<()> {
+    let scopes = serde_json::to_value(&req.scopes)?;
+    client
+        .execute(
+            "INSERT INTO device_pairing_requests
+                (id, code, device_name, public_key, scopes, status,
+                 created_at, expires_at, pending_token, client_id, identity_hint,
+                 device_kind, requester)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            &[
+                &req.id,
+                &req.code,
+                &req.device_name,
+                &req.public_key,
+                &scopes,
+                &req.status.as_str(),
+                &req.created_at,
+                &req.expires_at,
+                &req.pending_token,
+                &req.client_id,
+                &req.identity_hint,
+                &req.device_kind,
+                &requester,
+            ],
+        )
+        .await
+        .context("insert device_pairing_requests")?;
+    Ok(())
+}
+
 struct EmbeddedPairingMigrations;
 
 #[async_trait::async_trait]
@@ -360,7 +414,7 @@ impl PairingStore for PostgresPairingStore {
                 .await?;
             let d = conn
                 .execute(
-                    "UPDATE device_pairing_requests SET status = 'expired'
+                    "UPDATE device_pairing_requests SET status = 'expired', requester = NULL
                      WHERE status = 'pending' AND expires_at < $1",
                     &[&cutoff],
                 )
@@ -384,53 +438,54 @@ impl PairingStore for PostgresPairingStore {
         })
     }
 
-    fn count_pending(&self) -> Result<usize> {
-        self.block_on(async move {
-            let conn = self.pool.get().await?;
-            let row = conn
-                .query_one(
-                    "SELECT
-                        (SELECT COUNT(*) FROM channel_pairing_requests WHERE status = 'pending') +
-                        (SELECT COUNT(*) FROM device_pairing_requests WHERE status = 'pending') +
-                        (SELECT COUNT(*) FROM node_pairing_requests WHERE status = 'pending')",
-                    &[],
-                )
-                .await?;
-            Ok(row.get::<_, i64>(0) as usize)
-        })
+    fn count_pending(&self, now: DateTime<Utc>) -> Result<usize> {
+        self.block_on(async move { count_live_pending(&**self.pool.get().await?, now).await })
     }
 
     // ---- Device pairing ----
 
     fn create_device_request(&self, req: &DevicePairingRequest) -> Result<()> {
         let req = req.clone();
+        self.block_on(
+            async move { insert_device_request(&**self.pool.get().await?, &req, None).await },
+        )
+    }
+
+    fn admit_device_request(
+        &self,
+        req: &DevicePairingRequest,
+        requester: Option<&str>,
+        caps: PendingCaps,
+    ) -> Result<Result<(), PairingRefused>> {
+        let req = req.clone();
+        let requester = requester.map(str::to_string);
         self.block_on(async move {
-            let conn = self.pool.get().await?;
-            let scopes = serde_json::to_value(&req.scopes)?;
-            conn.execute(
-                "INSERT INTO device_pairing_requests
-                    (id, code, device_name, public_key, scopes, status,
-                     created_at, expires_at, pending_token, client_id, identity_hint,
-                     device_kind)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-                &[
-                    &req.id,
-                    &req.code,
-                    &req.device_name,
-                    &req.public_key,
-                    &scopes,
-                    &req.status.as_str(),
-                    &req.created_at,
-                    &req.expires_at,
-                    &req.pending_token,
-                    &req.client_id,
-                    &req.identity_hint,
-                    &req.device_kind,
-                ],
+            let mut conn = self.pool.get().await?;
+            let tx = conn.transaction().await?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock($1)",
+                &[&DEVICE_ADMISSION_LOCK_KEY],
             )
-            .await
-            .context("insert device_pairing_requests")?;
-            Ok(())
+            .await?;
+            if let Some(requester) = &requester {
+                let held: i64 = tx
+                    .query_one(
+                        "SELECT COUNT(*) FROM device_pairing_requests
+                         WHERE requester = $1 AND status = 'pending' AND expires_at > $2",
+                        &[requester, &req.created_at],
+                    )
+                    .await?
+                    .get(0);
+                if held as usize >= caps.per_requester {
+                    return Ok(Err(PairingRefused::RequesterFull));
+                }
+            }
+            if count_live_pending(&*tx, req.created_at).await? >= caps.total {
+                return Ok(Err(PairingRefused::HubFull));
+            }
+            insert_device_request(&*tx, &req, requester.as_deref()).await?;
+            tx.commit().await?;
+            Ok(Ok(()))
         })
     }
 
@@ -485,7 +540,7 @@ impl PairingStore for PostgresPairingStore {
             };
             conn.execute(
                 "UPDATE device_pairing_requests
-                 SET status = $1, approved_by = $2, approved_at = $3
+                 SET status = $1, approved_by = $2, approved_at = $3, requester = NULL
                  WHERE id = $4",
                 &[&status.as_str(), &approved_by, &approved_at, &id],
             )
@@ -502,7 +557,7 @@ impl PairingStore for PostgresPairingStore {
             let changed = conn
                 .execute(
                     "UPDATE device_pairing_requests
-                     SET status = 'approved', approved_by = $1, approved_at = $2
+                     SET status = 'approved', approved_by = $1, approved_at = $2, requester = NULL
                      WHERE id = $3 AND status = 'pending'",
                     &[&approved_by, &Utc::now(), &id],
                 )
@@ -939,6 +994,44 @@ mod tests {
     async fn parity_device_requests_keep_their_identity_hint_and_kind() {
         with_embedded_pg(|store| async move {
             crate::store::device_request_contract(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parity_device_requests_are_admitted_under_their_caps() {
+        with_embedded_pg(|store| async move {
+            crate::store::device_admission_contract(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parity_device_requests_asked_for_at_once_stay_under_their_caps() {
+        with_embedded_pg(|store| async move {
+            crate::store::concurrent_admission_contract(store).await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parity_settled_device_requests_forget_their_requester() {
+        with_embedded_pg(|store| async move {
+            crate::store::settled_requests_forget_their_requester(store.as_ref(), || {
+                store
+                    .block_on(async {
+                        let conn = store.pool.get().await?;
+                        let row = conn
+                            .query_one(
+                                "SELECT COUNT(*) FROM device_pairing_requests
+                                 WHERE requester IS NOT NULL",
+                                &[],
+                            )
+                            .await?;
+                        Ok(row.get::<_, i64>(0))
+                    })
+                    .unwrap()
+            });
         })
         .await;
     }

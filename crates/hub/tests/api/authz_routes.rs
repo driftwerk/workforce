@@ -951,8 +951,9 @@ impl workforce_pairing::PairingStore for FailingPairingStore {
         fn remove_from_allowlist(&self, platform: &str, sender_id: &str) -> eyre::Result<bool>;
         fn list_allowlist(&self, platform: Option<&str>) -> eyre::Result<Vec<workforce_pairing::ChannelAllowlistEntry>>;
         fn expire_stale_requests(&self, cutoff: chrono::DateTime<chrono::Utc>) -> eyre::Result<usize>;
-        fn count_pending(&self) -> eyre::Result<usize>;
+        fn count_pending(&self, now: chrono::DateTime<chrono::Utc>) -> eyre::Result<usize>;
         fn create_device_request(&self, req: &workforce_pairing::DevicePairingRequest) -> eyre::Result<()>;
+        fn admit_device_request(&self, req: &workforce_pairing::DevicePairingRequest, requester: Option<&str>, caps: workforce_pairing::PendingCaps) -> eyre::Result<Result<(), workforce_pairing::PairingRefused>>;
         fn get_device_request_by_code(&self, code: &str) -> eyre::Result<Option<workforce_pairing::DevicePairingRequest>>;
         fn list_pending_device_requests(&self) -> eyre::Result<Vec<workforce_pairing::DevicePairingRequest>>;
         fn update_device_request_status(&self, id: &str, status: workforce_pairing::PairingStatus, approved_by: Option<&str>) -> eyre::Result<()>;

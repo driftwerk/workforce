@@ -45,6 +45,8 @@ pub struct GatewayParts {
     pub config_path: Option<std::path::PathBuf>,
     pub pictures: Option<Arc<dyn workforce_hub::pictures::PictureStore>>,
     pub sockets: workforce_common::settings::SocketLimitsConfig,
+    pub pairing_limits: Option<Arc<workforce_hub::rate_limit::PairingLimits>>,
+    pub trusted_proxies: workforce_hub::trusted_proxy::TrustedProxyConfig,
 }
 
 impl GatewayParts {
@@ -66,6 +68,8 @@ impl GatewayParts {
             config_path: None,
             pictures: None,
             sockets: Default::default(),
+            pairing_limits: None,
+            trusted_proxies: Default::default(),
         }
     }
 
@@ -111,9 +115,9 @@ impl GatewayParts {
             telemetry_store: self.telemetry_store,
             jwt_config: Some(jwt()),
             rate_limiter: None,
-            pair_rate_limiter: None,
+            pairing_limits: self.pairing_limits,
             action_limiter: None,
-            trusted_proxies: Arc::new(workforce_hub::trusted_proxy::TrustedProxyConfig::default()),
+            trusted_proxies: Arc::new(self.trusted_proxies),
             sockets: Arc::new(workforce_hub::socket_limits::SocketLimits::new(
                 self.sockets,
             )),
