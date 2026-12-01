@@ -73,10 +73,13 @@ struct Delivery {
 
 /// Build the webhook receiver router.
 pub fn router(state: Arc<WebhookState>) -> Router {
-    Router::new()
-        .route("/webhooks/{source}/{event_type}", post(receive_webhook))
-        .route("/webhooks/{source}", post(receive_webhook_generic))
-        .with_state(state)
+    crate::gateway::secured(
+        Router::new()
+            .route("/webhooks/{source}/{event_type}", post(receive_webhook))
+            .route("/webhooks/{source}", post(receive_webhook_generic))
+            .with_state(state),
+        crate::trigger_auth::DELIVERY_BODY_LIMIT,
+    )
 }
 
 /// Receive a webhook with explicit source and event type.

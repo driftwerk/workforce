@@ -34,7 +34,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 use workforce_skills::adapters::browser::{self, ExtensionLink};
 
-use crate::gateway::{authenticate_ws, ws_token, GatewayState};
+use crate::gateway::{ws_token, GatewayState};
+use crate::socket_limits::{admit, bounded, Origin};
 
 /// The protocol's version.
 pub const PROTOCOL: u64 = 1;
@@ -705,11 +706,13 @@ pub fn install(file: PathBuf) -> Arc<Chrome> {
 pub(crate) async fn handler(
     ws: WebSocketUpgrade,
     headers: axum::http::HeaderMap,
+    extensions: axum::http::Extensions,
     state: Arc<GatewayState>,
 ) -> Response {
     let token = ws_token(&headers, None);
-    let caller = match authenticate_ws(&state, &token).await {
-        Ok(c) => c,
+    let origin = Origin::of(&state, &headers, &extensions);
+    let (caller, slot) = match admit(&state, "/ws/desk/chrome", origin, &token).await {
+        Ok(admitted) => admitted,
         Err(refused) => return refused,
     };
     if !crate::desk_floor::holds_the_hub(
@@ -732,10 +735,17 @@ pub(crate) async fn handler(
         )
             .into_response();
     };
-    ws.max_message_size(48 * 1024 * 1024)
-        .on_upgrade(move |socket| chrome.serve(socket))
+    bounded(ws, CHROME_MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            chrome.serve(socket).await
+        })
         .into_response()
 }
+
+/// The largest message Desk's Chrome link takes: a screenshot, which Desk's
+/// Chrome host passes on up to 32 MiB, with room for its base64 and framing.
+const CHROME_MAX_MESSAGE: usize = 48 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests;

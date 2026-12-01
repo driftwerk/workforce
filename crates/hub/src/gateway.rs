@@ -175,6 +175,8 @@ pub struct GatewayState {
     /// limiters believe (`[gateway] trusted_proxies`). Empty, every
     /// request's client is its direct peer.
     pub trusted_proxies: Arc<crate::trusted_proxy::TrustedProxyConfig>,
+    /// The WebSockets open now, held to `[gateway.sockets]`.
+    pub sockets: Arc<crate::socket_limits::SocketLimits>,
     /// Global skills directory for non-agent-scoped skill APIs.
     pub skills_dir: std::path::PathBuf,
     /// The live external skill set for `skills_dir`, which the global skill write APIs refresh.
@@ -1238,15 +1240,25 @@ pub fn router(state: Arc<GatewayState>) -> Router {
     hardened(app)
 }
 
+/// The body limit of every gateway route that sets none of its own.
+pub const GATEWAY_BODY_LIMIT: usize = 1024 * 1024;
+
 /// `routes` with the security headers every response of the gateway carries
 /// (audit F2, 2026-05-15) and its 1 MiB body limit (audit F3), which a route
 /// raises for itself where it takes more.
-pub(crate) fn hardened(routes: Router) -> Router {
+pub fn hardened(routes: Router) -> Router {
+    secured(routes, GATEWAY_BODY_LIMIT)
+}
+
+/// `routes` with the gateway's security headers and a body limit of
+/// `body_limit` bytes, for a router whose every request may carry more than
+/// [`GATEWAY_BODY_LIMIT`].
+pub fn secured(routes: Router, body_limit: usize) -> Router {
     routes
         .layer(axum::middleware::from_fn(
             crate::security::security_headers_middleware,
         ))
-        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(body_limit))
 }
 
 /// Desk's routes beside the gateway's: its hub link, its conversations, and
@@ -1397,13 +1409,61 @@ mod ws_token_tests {
     }
 }
 
+/// Why a WebSocket handshake's token was refused.
+pub(crate) enum WsRefusal {
+    /// No live device token or JWT.
+    Unauthenticated,
+    /// The pairing store could not be read, and no JWT matched.
+    Unavailable,
+    /// The token's person is suspended: its 403.
+    Suspended(axum::response::Response),
+}
+
+impl WsRefusal {
+    /// What the audit log says of it.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Unauthenticated => "invalid or expired token",
+            Self::Unavailable => "authentication backend unavailable",
+            Self::Suspended(_) => "person suspended",
+        }
+    }
+}
+
+impl IntoResponse for WsRefusal {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            // A 401 here would make the iOS client count an auth strike
+            // (three disable reconnection); 503 keeps it on the plain
+            // retry-with-backoff path.
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({
+                    "error": "service_unavailable",
+                    "message": "Authentication backend unavailable — retry shortly."
+                })),
+            )
+                .into_response(),
+            Self::Unauthenticated => (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "unauthorized",
+                    "message": "Authentication required. Provide a valid token (Authorization: Bearer, or ?token=...) or pair your device via /api/pair/device/request."
+                })),
+            )
+                .into_response(),
+            Self::Suspended(refused) => refused,
+        }
+    }
+}
+
 /// Authenticate a WebSocket handshake's `token`: a device pairing token, then
-/// a JWT. The refusal is the response the upgrade is answered with: 403 for a
-/// suspended person, 503 when the pairing store could not be read, else 401.
+/// a JWT. A refusal answers the upgrade with 403 for a suspended person, 503
+/// when the pairing store could not be read, else 401.
 pub(crate) async fn authenticate_ws(
     state: &GatewayState,
     token: &str,
-) -> Result<WsCaller, axum::response::Response> {
+) -> Result<WsCaller, WsRefusal> {
     // The admin token names nobody, so it never opens a WebSocket; it stays
     // valid for REST APIs, MCP and admin endpoints.
     let mut pairing_store_error = false;
@@ -1419,7 +1479,7 @@ pub(crate) async fn authenticate_ws(
                     .as_ref()
                     .and_then(|store| identity_for_device(store.as_ref(), &device.id));
                 if let Some(refused) = suspended_refusal(state, identity_id.as_deref()) {
-                    return Err(refused);
+                    return Err(WsRefusal::Suspended(refused));
                 }
                 return Ok(WsCaller {
                     device_id: Some(device.id),
@@ -1455,7 +1515,7 @@ pub(crate) async fn authenticate_ws(
     if let Some(ref jwt_config) = state.jwt_config {
         if let Ok(claims) = crate::jwt::validate_token(jwt_config, token) {
             if let Some(refused) = suspended_refusal(state, claims.identity_id.as_deref()) {
-                return Err(refused);
+                return Err(WsRefusal::Suspended(refused));
             }
             let identity_id = claims.identity_id.clone();
             let legacy_unscoped = claims.scopes.is_empty();
@@ -1470,34 +1530,12 @@ pub(crate) async fn authenticate_ws(
         }
     }
 
-    if pairing_store_error {
-        // The token wasn't a valid JWT and the pairing store couldn't be
-        // consulted, so its validity is unknown. A 401 here would make the
-        // iOS client count an auth strike (three disable reconnection);
-        // 503 keeps it on the plain retry-with-backoff path.
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({
-                "error": "service_unavailable",
-                "message": "Authentication backend unavailable — retry shortly."
-            })),
-        )
-            .into_response());
-    }
-
-    warn!(
-        token = %crate::token_hint::hint(token),
-        "WebSocket auth failed — invalid or expired token"
-    );
-
-    Err((
-        StatusCode::UNAUTHORIZED,
-        axum::Json(serde_json::json!({
-            "error": "unauthorized",
-            "message": "Authentication required. Provide a valid token (Authorization: Bearer, or ?token=...) or pair your device via /api/pair/device/request."
-        })),
-    )
-        .into_response())
+    // The token wasn't a valid JWT and, with the pairing store unread, its
+    // validity is unknown.
+    Err(match pairing_store_error {
+        true => WsRefusal::Unavailable,
+        false => WsRefusal::Unauthenticated,
+    })
 }
 
 /// WebSocket upgrade handler.
@@ -1506,6 +1544,7 @@ async fn ws_handler(
     headers: axum::http::HeaderMap,
     Query(query): Query<WsQuery>,
     State(state): State<Arc<GatewayState>>,
+    extensions: axum::http::Extensions,
 ) -> impl IntoResponse {
     // The conversation this connection anchors on: iOS when the client names
     // no channel, otherwise the conversational channel it names.
@@ -1524,8 +1563,10 @@ async fn ws_handler(
         workforce_gateway_client::protocol::MediaAccept::from_names(query.accept.as_deref());
     let declared =
         query.desk == Some(1) && workforce_common::channels::is_desk_conversation(&anchor_channel);
-    let caller = match authenticate_ws(&state, &ws_token(&headers, query.token.as_deref())).await {
-        Ok(caller) => caller,
+    let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
+    let token = ws_token(&headers, query.token.as_deref());
+    let (caller, slot) = match crate::socket_limits::admit(&state, "/ws", origin, &token).await {
+        Ok(admitted) => admitted,
         Err(refused) => return refused,
     };
     let agent_id = query.agent_id;
@@ -1552,20 +1593,35 @@ async fn ws_handler(
                 .into_response();
         }
     }
-    ws.on_upgrade(move |socket| {
-        handle_ws(
-            socket,
-            state,
-            anchor_channel,
-            rich,
-            accept,
-            declared,
-            agent_id,
-            caller,
-        )
-    })
-    .into_response()
+    crate::socket_limits::bounded(ws, CHAT_SOCKET_MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            handle_ws(
+                socket,
+                state,
+                anchor_channel,
+                rich,
+                accept,
+                declared,
+                agent_id,
+                caller,
+            )
+            .await
+        })
+        .into_response()
 }
+
+/// The largest message `/ws` takes. The iPhone app sends a chat's pictures
+/// inline, as base64, each compressed toward 350 KiB, and several to a
+/// message; Desk sends its files by artifact id. 16 MiB is also the frame
+/// cap that bounded every one-frame message before.
+const CHAT_SOCKET_MAX_MESSAGE: usize = 16 * 1024 * 1024;
+
+/// The largest message `/ws/agent` takes. A node's tool result is cut at
+/// 1 MiB by its MCP limits, and its tool list is far less; a command's whole
+/// output goes in one `local_exec_result`, which the 16 MiB frame cap
+/// bounded before.
+const NODE_SOCKET_MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 /// Whether the broadcast forwarder should deliver `msg` on a connection.
 ///
@@ -4374,20 +4430,32 @@ fn slow_model_line(model: &str, elapsed_secs: u64) -> String {
 /// `agents` scope, one linked to no one, or one whose person is suspended.
 async fn ws_local_agent_handler(
     ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
     Query(query): Query<WsQuery>,
     State(state): State<Arc<GatewayState>>,
+    extensions: axum::http::Extensions,
 ) -> impl IntoResponse {
+    const SOCKET: &str = "/ws/agent";
     let token = query.token.unwrap_or_default();
-    let refused = |status: StatusCode, error: &str, message: &str| {
-        (
-            status,
-            axum::Json(serde_json::json!({ "error": error, "message": message })),
+    let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
+    let audited = |reason: &str, response: axum::response::Response| {
+        crate::socket_limits::audit_refused(SOCKET, origin, reason, &token);
+        response
+    };
+    let refused = |reason: &str, status: StatusCode, error: &str, message: &str| {
+        audited(
+            reason,
+            (
+                status,
+                axum::Json(serde_json::json!({ "error": error, "message": message })),
+            )
+                .into_response(),
         )
-            .into_response()
     };
 
     if crate::auth::constant_time_token_eq(&token, &state.auth_token) {
         return refused(
+            "gateway token names no one",
             StatusCode::FORBIDDEN,
             "unbound",
             "A local agent acts for one person: connect with a device token paired to them, \
@@ -4396,6 +4464,7 @@ async fn ws_local_agent_handler(
     }
     let Some(ref pairing) = state.device_pairing else {
         return refused(
+            "device pairing not configured",
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "Device pairing is not configured on this hub.",
@@ -4405,6 +4474,7 @@ async fn ws_local_agent_handler(
         match pairing.validate_token_async(token.to_string()).await {
             Ok(Some(device)) => device,
             Ok(None) => return refused(
+                "invalid or expired token",
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
                 "Authentication required. Provide a valid device token (?token=...) or pair your \
@@ -4416,6 +4486,7 @@ async fn ws_local_agent_handler(
                     "Pairing store error during local agent WebSocket auth — failing closed"
                 );
                 return refused(
+                    "authentication backend unavailable",
                     StatusCode::SERVICE_UNAVAILABLE,
                     "service_unavailable",
                     "Authentication backend unavailable — retry shortly.",
@@ -4424,6 +4495,7 @@ async fn ws_local_agent_handler(
         };
     if !crate::jwt::has_scope(&device.scopes, crate::jwt::SCOPE_AGENTS) {
         return refused(
+            "device lacks the agents scope",
             StatusCode::FORBIDDEN,
             "forbidden",
             "This device was paired without the 'agents' scope, which a local agent needs.",
@@ -4435,16 +4507,25 @@ async fn ws_local_agent_handler(
         .and_then(|store| identity_for_device(store.as_ref(), &device.id))
     else {
         return refused(
+            "device linked to no one",
             StatusCode::FORBIDDEN,
             "unbound",
             "This device is linked to no person, so no one's turns could use it. Pair it to a \
              person first.",
         );
     };
-    if let Some(refused) = suspended_refusal(&state, Some(&identity_id)) {
-        return refused;
+    if let Some(suspended) = suspended_refusal(&state, Some(&identity_id)) {
+        return audited("person suspended", suspended);
     }
-    ws.on_upgrade(move |socket| handle_local_agent_ws(socket, state, identity_id))
+    let slot = match state.sockets.place(SOCKET, Some(&identity_id), origin) {
+        Ok(slot) => slot,
+        Err(refused) => return refused.into_response(),
+    };
+    crate::socket_limits::bounded(ws, NODE_SOCKET_MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            handle_local_agent_ws(socket, state, identity_id).await
+        })
         .into_response()
 }
 
@@ -16797,6 +16878,36 @@ mod body_limit_tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_secured_router_keeps_its_own_limit_and_the_headers_beside_a_hardened_one() {
+        let app = super::hardened(Router::new().route("/normal", post(echo))).merge(
+            super::secured(Router::new().route("/large", post(echo)), 4 * 1024 * 1024),
+        );
+        for (path, len, status) in [
+            ("/normal", super::GATEWAY_BODY_LIMIT, StatusCode::OK),
+            (
+                "/normal",
+                super::GATEWAY_BODY_LIMIT + 1,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            ("/large", 4 * 1024 * 1024, StatusCode::OK),
+            ("/large", 4 * 1024 * 1024 + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(Body::from(vec![b'A'; len]))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{path} {len}");
+            assert_eq!(
+                resp.headers()["x-content-type-options"],
+                "nosniff",
+                "{path}"
+            );
+        }
     }
 }
 

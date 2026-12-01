@@ -675,3 +675,18 @@ async fn a_first_save_can_already_report_its_stable_url() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_trigger_takes_a_delivery_up_to_the_limit_and_answers_with_the_security_headers() {
+    let hub =
+        Harness::with_disk_workflows(&[workflow_toml("deployer", "deploy", FIRE_FORGET)]).await;
+    let limit = workforce_hub::trigger_auth::DELIVERY_BODY_LIMIT;
+    let read = hub.post("deploy", "wrong-token", &" ".repeat(limit)).await;
+    assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(read.headers()["x-content-type-options"], "nosniff");
+    let refused = hub
+        .post("deploy", "wrong-token", &" ".repeat(limit + 1))
+        .await;
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(refused.headers().contains_key("content-security-policy"));
+}

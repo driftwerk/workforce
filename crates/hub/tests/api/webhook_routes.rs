@@ -210,3 +210,25 @@ async fn sources_without_a_scheme_or_a_held_secret_are_acknowledged() {
     let signed = Harness::two_github_workflows().await;
     assert_eq!(signed.post("custom", &[], "{}").await, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_delivery_as_large_as_github_sends_is_read_and_answered_with_the_security_headers() {
+    let hub = Harness::two_github_workflows().await;
+    let limit = workforce_hub::trigger_auth::DELIVERY_BODY_LIMIT;
+    assert!(limit >= 25_000_000, "GitHub's largest delivery fits");
+    let deliver = |len: usize| {
+        let request = Request::post("/webhooks/github")
+            .header("x-github-event", "issues")
+            .header("content-type", "application/json")
+            .body(Body::from(vec![b' '; len]))
+            .expect("request");
+        hub.router.clone().oneshot(request)
+    };
+    let read = deliver(limit).await.expect("response");
+    assert_ne!(read.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(read.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(read.headers()["x-frame-options"], "DENY");
+    let refused = deliver(limit + 1).await.expect("response");
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(refused.headers().contains_key("content-security-policy"));
+}

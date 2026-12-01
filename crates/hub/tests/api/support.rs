@@ -44,6 +44,7 @@ pub struct GatewayParts {
     /// The base config file the overlay writes beside.
     pub config_path: Option<std::path::PathBuf>,
     pub pictures: Option<Arc<dyn workforce_hub::pictures::PictureStore>>,
+    pub sockets: workforce_common::settings::SocketLimitsConfig,
 }
 
 impl GatewayParts {
@@ -64,6 +65,7 @@ impl GatewayParts {
             destructive_baseline_active: false,
             config_path: None,
             pictures: None,
+            sockets: Default::default(),
         }
     }
 
@@ -112,6 +114,9 @@ impl GatewayParts {
             pair_rate_limiter: None,
             action_limiter: None,
             trusted_proxies: Arc::new(workforce_hub::trusted_proxy::TrustedProxyConfig::default()),
+            sockets: Arc::new(workforce_hub::socket_limits::SocketLimits::new(
+                self.sockets,
+            )),
             skills_dir: self.skills_dir,
             slack: Default::default(),
             skill_catalog: Arc::new(SkillCatalog::live(

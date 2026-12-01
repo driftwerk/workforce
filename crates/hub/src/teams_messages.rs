@@ -50,9 +50,11 @@ pub struct TeamsRouterState {
 
 /// Build the Teams inbound receiver router.
 pub fn router(state: Arc<TeamsRouterState>) -> Router {
-    Router::new()
-        .route("/api/messages", post(receive_messages))
-        .with_state(state)
+    crate::gateway::hardened(
+        Router::new()
+            .route("/api/messages", post(receive_messages))
+            .with_state(state),
+    )
 }
 
 async fn receive_messages(

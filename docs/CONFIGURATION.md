@@ -680,6 +680,23 @@ client_address_header = "CF-Connecting-IP"
 
 The hub believes the header from anything that reaches it through the load balancer. So the load balancer must accept only traffic that Cloudflare sent for this site; otherwise a client can connect to it directly and choose its own address. Allowing only [Cloudflare's address ranges](https://www.cloudflare.com/ips/) is not enough on its own, because any Cloudflare customer's traffic comes from those ranges too: also have Cloudflare add a secret header that a load balancer rule requires, or use authenticated origin pulls.
 
+#### `[gateway.sockets]` — open WebSockets
+
+```toml
+[gateway.sockets]
+max_per_identity = 256
+max_per_address = 1024
+```
+
+| Field | Type | Default |
+|-------|------|---------|
+| `max_per_identity` | integer ≥ 1 | `256` |
+| `max_per_address` | integer ≥ 1 | `1024` |
+
+The most WebSockets (`/ws`, `/ws/agent`, `/ws/desk`, `/ws/desk/chrome`) one person, and one client address, may hold open at once on one hub process. A handshake past either cap is answered `429`. Desk keeps a socket open for every conversation it has opened, each thread and room included, beside its hub link, its Chrome link and a node, and a person may also use the iPhone app and Desk on other computers; a dropped connection holds its place until the hub notices it is gone. The address cap counts by the client address described above, an IPv6 client by its `/64`, and leaves loopback alone. Each hub instance counts its own sockets.
+
+A handshake refused for its credential is logged at `warn` on `sentinel.audit` with the socket, the client's address and the reason, and only a keyed tag of the token.
+
 ### `[knowledge]` — Codebase Knowledge Engine
 
 ```toml
