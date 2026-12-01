@@ -83,6 +83,7 @@ pub(crate) fn fixture_with(enabled: bool, bind_tokens: bool) -> Fixture {
         password_checks: Default::default(),
         action_limiter: None,
         trusted_proxies: Arc::new(crate::trusted_proxy::TrustedProxyConfig::default()),
+        sockets: Default::default(),
         skills_dir,
         slack: Default::default(),
         skill_catalog: Arc::new(crate::skill_catalog::SkillCatalog::live(

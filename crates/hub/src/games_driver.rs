@@ -345,8 +345,15 @@ pub fn mount(
         manager,
         verifier: Arc::clone(&backend) as Arc<dyn TokenVerifier>,
     });
-    app.nest("/games", workforce_games::router(games_state))
+    app.nest(
+        "/games",
+        crate::gateway::secured(workforce_games::router(games_state), DRAWING_BODY_LIMIT),
+    )
 }
+
+/// The largest request the games take: a drawing, as axum's own default
+/// let one be.
+const DRAWING_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 #[cfg(test)]
 mod rivalry_tests {

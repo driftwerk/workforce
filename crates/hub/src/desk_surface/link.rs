@@ -24,6 +24,7 @@ use workforce_common::channels::desk::{DeskDelivered, DeskSignal};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
+use crate::socket_limits::{admit, bounded, Origin};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct LinkQuery {
@@ -92,12 +93,14 @@ pub(crate) async fn handler(
     headers: axum::http::HeaderMap,
     Query(query): Query<LinkQuery>,
     State(state): State<Arc<GatewayState>>,
+    extensions: axum::http::Extensions,
 ) -> Response {
     // The token the handshake was admitted with, header or query: each ping
     // checks it again, so it must be the same one.
     let token = ws_token(&headers, query.token.as_deref());
-    let caller = match authenticate_ws(&state, &token).await {
-        Ok(caller) => caller,
+    let origin = Origin::of(&state, &headers, &extensions);
+    let (caller, slot) = match admit(&state, "/ws/desk", origin, &token).await {
+        Ok(admitted) => admitted,
         Err(refused) => return refused,
     };
     let Some(identity) = caller.identity_id else {
@@ -122,9 +125,16 @@ pub(crate) async fn handler(
         holds: holds(&state, &identity),
         identity,
     };
-    ws.on_upgrade(move |socket| run(socket, state, listener, token))
+    bounded(ws, LINK_MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            run(socket, state, listener, token).await
+        })
         .into_response()
 }
+
+/// The largest message a hub link takes: its client only pings.
+const LINK_MAX_MESSAGE: usize = 64 * 1024;
 
 /// Whether `identity` holds this hub now.
 fn holds(state: &GatewayState, identity: &str) -> bool {

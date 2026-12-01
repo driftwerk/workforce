@@ -5331,6 +5331,9 @@ rules:
                         &wf_config.gateway,
                     )?,
                 ),
+                sockets: std::sync::Arc::new(workforce_hub::socket_limits::SocketLimits::new(
+                    wf_config.gateway.sockets,
+                )),
                 skills_dir,
                 slack: Arc::clone(&slack_slot),
                 skill_catalog: Arc::new(workforce_hub::skill_catalog::SkillCatalog::live(
@@ -5397,15 +5400,17 @@ rules:
             // same origin as the UI in production deployments where the
             // standalone admin port is not externally exposed. Auth is
             // enforced via the same check_auth used by other gateway routes.
-            let admin_nested = axum::Router::new()
-                .nest(
-                    "/api/admin",
-                    workforce_hub::api::router(hub_state_for_gateway),
-                )
-                .layer(axum::middleware::from_fn_with_state(
-                    Arc::clone(&gateway_state),
-                    workforce_hub::gateway::require_admin_auth,
-                ));
+            let admin_nested = workforce_hub::gateway::hardened(
+                axum::Router::new()
+                    .nest(
+                        "/api/admin",
+                        workforce_hub::api::router(hub_state_for_gateway),
+                    )
+                    .layer(axum::middleware::from_fn_with_state(
+                        Arc::clone(&gateway_state),
+                        workforce_hub::gateway::require_admin_auth,
+                    )),
+            );
 
             // Public OAuth callback for MCP server installs. Mounted
             // on the public gateway so vendors (Linear, Atlassian,
@@ -5421,12 +5426,8 @@ rules:
                 managers: Arc::clone(&mcp_managers_lookup),
                 state_store: Arc::clone(&oauth_state),
             };
-            let mcp_callback_router = axum::Router::new()
-                .route(
-                    workforce_hub::mcp_servers::DEFAULT_CALLBACK_PATH,
-                    axum::routing::get(workforce_hub::mcp_servers::callback::handle),
-                )
-                .with_state(mcp_callback_state);
+            let mcp_callback_router =
+                workforce_hub::mcp_servers::callback::router(mcp_callback_state);
 
             // REST API for the Settings UI's MCP Servers tab.
             // Operates on the hub's default agent. The router itself
@@ -6355,7 +6356,10 @@ rules:
 
             // Run admin API, gateway, and Slack concurrently
             let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
-            let gateway_listener = tokio::net::TcpListener::bind(gateway_addr).await?;
+            let gateway_listener = axum::serve::ListenerExt::tap_io(
+                tokio::net::TcpListener::bind(gateway_addr).await?,
+                workforce_hub::socket_limits::keep_alive,
+            );
 
             // ConnectInfo<SocketAddr> is needed by the gateway's
             // trusted-proxy resolver so it can verify the *direct* peer

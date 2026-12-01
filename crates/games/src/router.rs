@@ -165,13 +165,19 @@ struct WsQuery {
     room: String,
 }
 
+/// The largest message a player sends: a guess, a vote or a word.
+const MAX_MESSAGE: usize = 64 * 1024;
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     Query(query): Query<WsQuery>,
     State(state): State<Arc<GamesState>>,
 ) -> Response {
     match state.verifier.verify(&query.token) {
-        Some(identity) => ws.on_upgrade(move |socket| play(socket, state, query.room, identity)),
+        Some(identity) => ws
+            .max_message_size(MAX_MESSAGE)
+            .max_frame_size(MAX_MESSAGE)
+            .on_upgrade(move |socket| play(socket, state, query.room, identity)),
         None => StatusCode::UNAUTHORIZED.into_response(),
     }
 }

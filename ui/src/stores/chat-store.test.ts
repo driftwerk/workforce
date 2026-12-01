@@ -24,7 +24,7 @@ vi.stubGlobal("WebSocket", FakeWebSocket);
 vi.stubGlobal("window", { location: { protocol: "http:", host: "hub.test" } });
 vi.stubGlobal("sessionStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} });
 
-const { useChatStore } = await import("./chat-store");
+const { useChatStore, inlineAttachments, INLINE_ATTACHMENT_MAX_BYTES } = await import("./chat-store");
 
 /** Deliver server messages, in order, on the page's socket. */
 function server(...messages: Record<string, unknown>[]) {
@@ -110,5 +110,20 @@ describe("connected", () => {
     expect(state.sessionId).toBe("s2");
     expect(state.messages).toEqual([]);
     expect(JSON.stringify(state)).not.toContain("Greet the person warmly.");
+  });
+});
+
+describe("inlineAttachments", () => {
+  const file = (name: string, size: number) => ({ name, size }) as File;
+
+  it("keeps a message's inline files within the budget together, uploading the rest", () => {
+    const half = INLINE_ATTACHMENT_MAX_BYTES / 2;
+    const files = [file("a", half), file("b", half), file("c", 1), file("d", 0)];
+    expect([...inlineAttachments(files)].map((f) => f.name)).toEqual(["a", "b", "d"]);
+  });
+
+  it("uploads a file too large alone and still sends the small ones after it inline", () => {
+    const files = [file("big", INLINE_ATTACHMENT_MAX_BYTES + 1), file("small", 10)];
+    expect([...inlineAttachments(files)].map((f) => f.name)).toEqual(["small"]);
   });
 });

@@ -51,13 +51,16 @@ pub struct TriggerHttpState {
 
 /// Build the HTTP trigger receiver router.
 pub fn router(state: Arc<TriggerHttpState>) -> Router {
-    Router::new()
-        // One wildcard resolves all three forms — minted `/triggers/t.{hex}`,
-        // bare `/triggers/{id}` and owner-namespaced `/triggers/{owner}/{id}`.
-        // A second, more specific route would put the compatibility guarantee
-        // at the mercy of routing precedence.
-        .route("/triggers/{*id}", post(receive_trigger))
-        .with_state(state)
+    crate::gateway::secured(
+        Router::new()
+            // One wildcard resolves all three forms — minted `/triggers/t.{hex}`,
+            // bare `/triggers/{id}` and owner-namespaced `/triggers/{owner}/{id}`.
+            // A second, more specific route would put the compatibility guarantee
+            // at the mercy of routing precedence.
+            .route("/triggers/{*id}", post(receive_trigger))
+            .with_state(state),
+        crate::trigger_auth::DELIVERY_BODY_LIMIT,
+    )
 }
 
 async fn receive_trigger(

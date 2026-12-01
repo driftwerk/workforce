@@ -47,6 +47,15 @@ pub struct CallbackQuery {
     pub error_description: Option<String>,
 }
 
+/// The public callback route, at [`super::DEFAULT_CALLBACK_PATH`].
+pub fn router(state: CallbackState) -> axum::Router {
+    crate::gateway::hardened(
+        axum::Router::new()
+            .route(super::DEFAULT_CALLBACK_PATH, axum::routing::get(handle))
+            .with_state(state),
+    )
+}
+
 /// Axum handler. Mounted as
 /// `GET /api/auth/{provider}/callback` from `serve.rs`.
 pub async fn handle(
@@ -159,4 +168,42 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    struct NoManagers;
+
+    impl ManagerLookup for NoManagers {
+        fn manager_for(&self, _agent_id: &str) -> Option<Arc<McpServerManager>> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn the_callback_page_carries_the_gateway_s_security_headers() {
+        let app = router(CallbackState {
+            managers: Arc::new(NoManagers),
+            state_store: Arc::new(workforce_oauth_client::InMemoryOAuthStateStore::new()),
+        });
+        let page = app
+            .oneshot(
+                Request::get("/api/auth/linear/callback?error=access_denied")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(page.headers()["x-frame-options"], "DENY");
+        assert!(page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'"));
+    }
 }

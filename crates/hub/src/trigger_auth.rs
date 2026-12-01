@@ -36,6 +36,10 @@ type HmacSha256 = Hmac<Sha256>;
 /// per-skill prefixes used by skill credential fields.
 pub const WORKFLOW_VAULT_PREFIX: &str = "workflows/";
 
+/// The largest webhook delivery or trigger request taken: GitHub's, the
+/// largest any sender here makes, is capped at 25 MB.
+pub const DELIVERY_BODY_LIMIT: usize = 25 * 1024 * 1024;
+
 /// Vaults that may hold workflow secrets, most-likely first: the shared global
 /// vault (where the REST API writes) then the agent vault, de-duplicated. A
 /// secret is accepted from whichever vault holds it so operators need not know

@@ -9335,6 +9335,45 @@ pub struct GatewayConfig {
     /// when the direct peer is in `trusted_proxies`.
     #[serde(default)]
     pub client_address_header: Option<String>,
+    /// How many WebSockets one person, and one client address, may hold
+    /// open on this hub process at once.
+    #[serde(default)]
+    pub sockets: SocketLimitsConfig,
+}
+
+/// `[gateway.sockets]`: the most WebSockets open at once on one hub process.
+///
+/// Desk keeps a `/ws` open for every conversation it has opened (each DM,
+/// thread and room), beside its hub link, its Chrome link and a node, and a
+/// person may run it on several computers beside the iPhone app; a dropped
+/// connection still holds its place until the hub notices, so a reconnect
+/// briefly counts twice. Loopback clients are not held to the address cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketLimitsConfig {
+    /// Sockets one person (or a device linked to no one) may hold.
+    #[serde(default = "default_sockets_per_identity")]
+    pub max_per_identity: std::num::NonZeroUsize,
+    /// Sockets one client address may hold, an IPv6 client by its /64: an
+    /// office or a carrier puts many people behind one.
+    #[serde(default = "default_sockets_per_address")]
+    pub max_per_address: std::num::NonZeroUsize,
+}
+
+impl Default for SocketLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_per_identity: default_sockets_per_identity(),
+            max_per_address: default_sockets_per_address(),
+        }
+    }
+}
+
+fn default_sockets_per_identity() -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(256).expect("non-zero")
+}
+
+fn default_sockets_per_address() -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(1024).expect("non-zero")
 }
 
 impl Default for GatewayConfig {
@@ -9348,6 +9387,7 @@ impl Default for GatewayConfig {
             oidc: None,
             trusted_proxies: default_trusted_proxies(),
             client_address_header: None,
+            sockets: SocketLimitsConfig::default(),
         }
     }
 }
@@ -9461,6 +9501,26 @@ mod gateway_forwarding_tests {
         gateway(r#"trusted_proxies = ["::/96", "2001:db8::/32"]"#)
             .validate()
             .expect("plain IPv6 networks validate");
+    }
+
+    #[test]
+    fn socket_caps_default_generously_and_are_read_from_their_own_table() {
+        assert_eq!(gateway("").sockets, super::SocketLimitsConfig::default());
+        assert_eq!(gateway("").sockets.max_per_identity.get(), 256);
+        assert_eq!(gateway("").sockets.max_per_address.get(), 1024);
+        let config = toml::from_str::<WorkforceConfig>(
+            "[gateway.sockets]\nmax_per_identity = 8\nmax_per_address = 40",
+        )
+        .unwrap()
+        .gateway;
+        assert_eq!(config.sockets.max_per_identity.get(), 8);
+        assert_eq!(config.sockets.max_per_address.get(), 40);
+        for zero in ["max_per_identity = 0", "max_per_address = 0"] {
+            assert!(
+                toml::from_str::<GatewayConfig>(&format!("[sockets]\n{zero}")).is_err(),
+                "{zero}"
+            );
+        }
     }
 
     #[test]
