@@ -1368,7 +1368,7 @@ async fn capped_gateway(data: &std::path::Path, per_person: usize) -> (SocketAdd
                 "default".into(),
             ),
             Arc::new(identities),
-            std::path::PathBuf::from("/tmp/ws-cap-test-skills"),
+            data.join("skills"),
         )
     }
     .state();

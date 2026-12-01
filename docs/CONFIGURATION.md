@@ -693,7 +693,7 @@ max_per_address = 1024
 | `max_per_identity` | integer ≥ 1 | `256` |
 | `max_per_address` | integer ≥ 1 | `1024` |
 
-The most WebSockets (`/ws`, `/ws/agent`, `/ws/desk`, `/ws/desk/chrome`) one person, and one client address, may hold open at once on one hub process. A handshake past either cap is answered `429`. Desk keeps a socket open for every conversation it has opened, each thread and room included, beside its hub link, its Chrome link and a node, and a person may also use the iPhone app and Desk on other computers; a dropped connection holds its place until the hub notices it is gone. The address cap counts by the client address described above, an IPv6 client by its `/64`, and leaves loopback alone. Each hub instance counts its own sockets.
+The most WebSockets (`/ws`, `/ws/agent`, `/ws/desk`, `/ws/desk/chrome`) one person, and one client address, may hold open at once on one hub process. A handshake past either cap is answered `429`. Desk keeps a socket open for every conversation it has opened, each thread and room included, beside its hub link, its Chrome link and a node, and a person may also use the iPhone app and Desk on other computers; a dropped connection holds its place until the hub notices it is gone, which it does within about two minutes by probing each silent connection (or as soon as a load balancer in front closes its side). The address cap counts by the client address described above, an IPv6 client by its `/64`, and leaves loopback alone. Each hub instance counts its own sockets.
 
 A handshake refused for its credential is logged at `warn` on `sentinel.audit` with the socket, the client's address and the reason, and only a keyed tag of the token.
 

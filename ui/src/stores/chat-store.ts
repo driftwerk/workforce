@@ -201,9 +201,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
     const agentIdAtSend = get().agentId;
 
-    const large = (attachments ?? []).filter(
-      (f) => f.size > INLINE_ATTACHMENT_MAX_BYTES,
-    );
+    const inline = inlineAttachments(attachments ?? []);
+    const large = (attachments ?? []).filter((f) => !inline.has(f));
     const userMsg: ChatMessage = {
       id: nextId(),
       role: "user",
@@ -252,7 +251,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         attachmentPayload = await Promise.all(
           attachments.map(async (f) => {
-            if (f.size <= INLINE_ATTACHMENT_MAX_BYTES) {
+            if (inline.has(f)) {
               return {
                 filename: f.name,
                 mime_type: f.type || "application/octet-stream",
@@ -672,12 +671,23 @@ export interface WireAttachment {
   artifact_id?: string;
 }
 
-/** Files at or under this ride inline (base64) inside the WS message; larger
- *  ones POST to `/api/sessions/{id}/upload` first and ride by reference.
- *  Inline must stay well under the server's WS message cap (64 MiB) after
- *  base64's 4/3 inflation — and small enough that the persisted session row
- *  stays sane. */
-const INLINE_ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024;
+/** The most a message's files may weigh together and still ride inline
+ *  (base64) inside the WS message; the rest POST to
+ *  `/api/sessions/{id}/upload` first and ride by reference. Inline must stay
+ *  well under the hub's 16 MiB `/ws` message cap after base64's 4/3
+ *  inflation, and small enough that the persisted session row stays sane. */
+export const INLINE_ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024;
+
+/** The files of a message that ride inline: in order, each that still fits
+ *  within {@link INLINE_ATTACHMENT_MAX_BYTES} beside those taken before it. */
+export const inlineAttachments = (files: readonly File[]): Set<File> =>
+  files.reduce(
+    ({ inline, total }, f) =>
+      total + f.size <= INLINE_ATTACHMENT_MAX_BYTES
+        ? { inline: inline.add(f), total: total + f.size }
+        : { inline, total },
+    { inline: new Set<File>(), total: 0 },
+  ).inline;
 
 /** Mirror of the server's per-file cap (`session_handlers::MAX_FILE_UPLOAD_BYTES`).
  *  Checked before uploading so a too-big file fails in milliseconds with a

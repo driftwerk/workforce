@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ConnectInfo;
@@ -25,6 +26,26 @@ use crate::gateway::{authenticate_ws, GatewayState, WsCaller};
 /// frame.
 pub(crate) fn bounded(ws: WebSocketUpgrade, max: usize) -> WebSocketUpgrade {
     ws.max_message_size(max).max_frame_size(max)
+}
+
+/// How long a connection may be silent before the kernel probes its peer.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+/// The wait between probes of a silent peer.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Unanswered probes before the connection is taken for dead.
+const KEEPALIVE_RETRIES: u32 = 4;
+
+/// Has the kernel probe `stream`'s peer once it falls silent, so a client
+/// that vanished without closing (a laptop asleep, a phone off the network)
+/// ends its socket, and gives back its place, within about two minutes.
+pub fn keep_alive(stream: &mut tokio::net::TcpStream) {
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_RETRIES);
+    if let Err(error) = socket2::SockRef::from(&*stream).set_tcp_keepalive(&probes) {
+        warn!(%error, "could not turn on TCP keepalive for a gateway connection");
+    }
 }
 
 /// Where a handshake came from, as the hub's trusted proxies say.
@@ -292,6 +313,18 @@ mod tests {
         assert!(limits.place("/ws", Some("ann"), from("127.0.0.1")).is_err());
         assert!(limits.place("/ws", Some("bob"), from("127.0.0.1")).is_ok());
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_connection_has_its_silent_peer_probed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (accepted, _client) = tokio::join!(listener.accept(), client);
+        let (mut stream, _) = accepted.unwrap();
+        keep_alive(&mut stream);
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.keepalive_time().unwrap(), KEEPALIVE_IDLE);
     }
 
     #[test]

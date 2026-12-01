@@ -1264,7 +1264,7 @@ pub async fn mount(
     knows_sync.start(cancel_sync);
     let app = app.merge(crate::gateway::hardened(knows_routes));
     let native = Arc::clone(&crew.native);
-    let app = app.merge(workforce_desk::router(
+    let app = app.merge(desk_api(workforce_desk::router(
         desk,
         Arc::new(SystemAdmins(Arc::clone(state))),
         Arc::new(voice),
@@ -1291,7 +1291,7 @@ pub async fn mount(
                 }),
         }),
         crew,
-    ));
+    )));
     // On a machine, Desk's native side reaching it by any route is seen,
     // so a Desk that never asks for its sessions' issue calls is known to
     // be older.
@@ -1301,8 +1301,57 @@ pub async fn mount(
     })
 }
 
+/// The largest request Desk's own routes take where one sets no limit of its
+/// own: a session hook's payload, which carries a tool's whole input or
+/// output, as axum's own default let it be.
+const DESK_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Desk's own routes with the gateway's security headers and their body limit.
+fn desk_api(routes: Router) -> Router {
+    crate::gateway::secured(routes, DESK_BODY_LIMIT)
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A Desk route carries the gateway's headers and takes a hook's payload
+    /// up to the limit, and a route's own smaller limit still holds.
+    #[tokio::test]
+    async fn desk_routes_answer_with_the_security_headers_and_keep_their_own_limits() {
+        use axum::body::{Body, Bytes};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = super::desk_api(
+            axum::Router::new()
+                .route("/hook", axum::routing::post(|_: Bytes| async {}))
+                .route(
+                    "/colors",
+                    axum::routing::put(|_: Bytes| async {})
+                        .layer(axum::extract::DefaultBodyLimit::max(4096)),
+                ),
+        );
+        for (method, path, len, status) in [
+            ("POST", "/hook", super::DESK_BODY_LIMIT, StatusCode::OK),
+            (
+                "POST",
+                "/hook",
+                super::DESK_BODY_LIMIT + 1,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            ("PUT", "/colors", 4096, StatusCode::OK),
+            ("PUT", "/colors", 4097, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::from(vec![b' '; len]))
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), status, "{path} {len}");
+            assert_eq!(answer.headers()["x-content-type-options"], "nosniff");
+        }
+    }
 
     /// A session may recall only on a hub Desk said is the person's own
     /// computer, and nothing else marks a machine's.

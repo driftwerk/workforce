@@ -6348,7 +6348,10 @@ rules:
 
             // Run admin API, gateway, and Slack concurrently
             let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
-            let gateway_listener = tokio::net::TcpListener::bind(gateway_addr).await?;
+            let gateway_listener = axum::serve::ListenerExt::tap_io(
+                tokio::net::TcpListener::bind(gateway_addr).await?,
+                workforce_hub::socket_limits::keep_alive,
+            );
 
             // ConnectInfo<SocketAddr> is needed by the gateway's
             // trusted-proxy resolver so it can verify the *direct* peer
