@@ -5148,6 +5148,12 @@ rules:
                 limiter
             };
 
+            // Password sign-in: failures per address and a backoff per
+            // account (see `LoginLimits::default`).
+            let login_limits =
+                std::sync::Arc::new(workforce_hub::rate_limit::LoginLimits::default());
+            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&login_limits));
+
             // Pairing: codes asked for and guessed, status polls, and
             // approvals, each limited (see `PairingLimits::default`).
             let pairing_limits =
@@ -5316,6 +5322,8 @@ rules:
                 telemetry_store: Some(Arc::clone(&hub_state_for_gateway.telemetry_store)),
                 jwt_config,
                 rate_limiter: Some(rate_limiter),
+                login_limits: Some(login_limits),
+                password_checks: Default::default(),
                 pairing_limits: Some(pairing_limits),
                 action_limiter: Some(action_limiter),
                 trusted_proxies: std::sync::Arc::new(

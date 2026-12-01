@@ -79,6 +79,8 @@ pub(crate) fn fixture_with(enabled: bool, bind_tokens: bool) -> Fixture {
         jwt_config: None,
         rate_limiter: None,
         pairing_limits: None,
+        login_limits: None,
+        password_checks: Default::default(),
         action_limiter: None,
         trusted_proxies: Arc::new(crate::trusted_proxy::TrustedProxyConfig::default()),
         skills_dir,

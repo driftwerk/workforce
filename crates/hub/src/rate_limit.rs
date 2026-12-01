@@ -67,8 +67,31 @@ impl CredentialKey {
     pub fn new(ip: IpAddr, email: &str) -> Self {
         Self {
             ip,
-            email: email.trim().to_ascii_lowercase(),
+            email: normalise_email(email),
         }
+    }
+}
+
+fn normalise_email(email: &str) -> String {
+    email.trim().to_ascii_lowercase()
+}
+
+/// The account a password login names, as limits and logs hold it: a keyed
+/// digest of its normalised email, never the email itself, which can't be
+/// matched to an email without the key, and a fixed size however long the
+/// email.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct AccountDigest([u8; 32]);
+
+impl AccountDigest {
+    pub fn of(key: &[u8; 32], email: &str) -> Self {
+        Self(*blake3::keyed_hash(key, normalise_email(email).as_bytes()).as_bytes())
+    }
+}
+
+impl std::fmt::Display for AccountDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
     }
 }
 
@@ -255,6 +278,189 @@ impl IdentityActionLimiter {
 
 pub type SharedActionLimiter = Arc<IdentityActionLimiter>;
 
+/// How a [`Backoff`] grows and forgives.
+#[derive(Debug, Clone)]
+pub struct BackoffConfig {
+    /// The lockout after the first strike.
+    pub first: Duration,
+    /// The longest lockout any number of strikes earns.
+    pub max: Duration,
+    /// One strike is forgiven for each of these that passes after the last.
+    pub forgive_every: Duration,
+}
+
+impl BackoffConfig {
+    /// The lockout `strikes` earn: `first`, doubling with each strike after
+    /// it, never past `max`.
+    fn lockout(&self, strikes: u32) -> Duration {
+        match strikes {
+            0 => Duration::ZERO,
+            n => self
+                .first
+                .saturating_mul(1u32.checked_shl(n - 1).unwrap_or(u32::MAX))
+                .min(self.max),
+        }
+    }
+
+    /// The strikes still standing `since` the last of `strikes`.
+    fn standing(&self, strikes: u32, since: Duration) -> u32 {
+        let forgiven = since.as_nanos() / self.forgive_every.as_nanos().max(1);
+        strikes.saturating_sub(u32::try_from(forgiven).unwrap_or(u32::MAX))
+    }
+
+    /// How long a key holding `strikes`, the last `since` ago, still waits.
+    fn wait(&self, strikes: u32, since: Duration) -> Option<Duration> {
+        self.lockout(strikes)
+            .checked_sub(since)
+            .filter(|wait| !wait.is_zero())
+    }
+}
+
+struct Strikes {
+    count: u32,
+    last: Instant,
+}
+
+/// Exponential backoff keyed on `K`: each failure locks the key out for
+/// twice as long as the one before, up to a ceiling, and strikes are
+/// forgiven as time passes. A refused attempt is no strike, so whoever keeps
+/// failing at every expiry holds the lockout near `forgive_every`, not at
+/// its ceiling.
+pub struct Backoff<K> {
+    config: BackoffConfig,
+    entries: DashMap<K, Strikes>,
+}
+
+impl<K: Clone + Eq + Hash> Backoff<K> {
+    pub fn new(config: BackoffConfig) -> Self {
+        Self {
+            config,
+            entries: DashMap::new(),
+        }
+    }
+
+    /// `Err(retry_after_secs)` while `key` is locked out.
+    pub fn check(&self, key: &K) -> Result<(), u64> {
+        self.entries
+            .get(key)
+            .and_then(|strikes| self.config.wait(strikes.count, strikes.last.elapsed()))
+            .map_or(Ok(()), |wait| {
+                Err(wait.as_secs() + u64::from(wait.subsec_nanos() > 0))
+            })
+    }
+
+    /// One more strike against `key`, after forgiving what time has.
+    pub fn record_failure(&self, key: K) {
+        let now = Instant::now();
+        self.entries
+            .entry(key)
+            .and_modify(|strikes| {
+                strikes.count = self
+                    .config
+                    .standing(strikes.count, now.duration_since(strikes.last))
+                    .saturating_add(1);
+                strikes.last = now;
+            })
+            .or_insert(Strikes {
+                count: 1,
+                last: now,
+            });
+    }
+
+    /// Clear every strike against `key`.
+    pub fn forget(&self, key: &K) {
+        self.entries.remove(key);
+    }
+
+    /// Drop keys with no strike standing and no lockout left.
+    pub fn cleanup(&self) {
+        self.entries.retain(|_key, strikes| {
+            let since = strikes.last.elapsed();
+            self.config.standing(strikes.count, since) > 0
+                || self.config.wait(strikes.count, since).is_some()
+        });
+    }
+}
+
+/// The limits on password sign-in beyond the per-(address, account) one:
+/// failures per client address, which catch one password tried across many
+/// accounts, and a backoff per account from any address. An account skips
+/// both at the addresses it last signed in from, so nobody can lock a person
+/// out of the places they use.
+pub struct LoginLimits {
+    accounts: Backoff<AccountDigest>,
+    addresses: RateLimiter<IpAddr>,
+    known: DashMap<(AccountDigest, IpAddr), Instant>,
+    remember_for: Duration,
+}
+
+impl LoginLimits {
+    pub fn new(
+        accounts: BackoffConfig,
+        addresses: RateLimitConfig,
+        remember_for: Duration,
+    ) -> Self {
+        Self {
+            accounts: Backoff::new(accounts),
+            addresses: RateLimiter::new(addresses),
+            known: DashMap::new(),
+            remember_for,
+        }
+    }
+
+    /// Whether `client` may try a password for `account` now. Where the
+    /// account signed in before, neither limit holds it back: only its own
+    /// password opens that pair, so nobody else at the address can spend it.
+    pub fn check(&self, client: IpAddr, account: &AccountDigest) -> Result<(), u64> {
+        if self.knows(client, account) {
+            return Ok(());
+        }
+        self.addresses.check(&client)?;
+        self.accounts.check(account)
+    }
+
+    /// `client` gave a wrong password, or named no account.
+    pub fn failed(&self, client: IpAddr, account: AccountDigest) {
+        self.addresses.record_failure(client);
+        self.accounts.record_failure(account);
+    }
+
+    /// `client` signed in to `account`.
+    pub fn succeeded(&self, client: IpAddr, account: AccountDigest) {
+        self.accounts.forget(&account);
+        self.known.insert((account, client), Instant::now());
+    }
+
+    fn knows(&self, client: IpAddr, account: &AccountDigest) -> bool {
+        self.known
+            .get(&(account.clone(), client))
+            .is_some_and(|at| at.elapsed() < self.remember_for)
+    }
+}
+
+impl Default for LoginLimits {
+    /// An account's lockout runs from a second to fifteen minutes, one
+    /// strike forgiven every five; an address may fail thirty times in
+    /// fifteen minutes; an account is known where it signed in for thirty
+    /// days.
+    fn default() -> Self {
+        Self::new(
+            BackoffConfig {
+                first: Duration::from_secs(1),
+                max: Duration::from_secs(900),
+                forgive_every: Duration::from_secs(300),
+            },
+            RateLimitConfig {
+                max_attempts: 30,
+                window: Duration::from_secs(900),
+                lockout: Duration::from_secs(900),
+                exempt_loopback: true,
+            },
+            Duration::from_secs(30 * 24 * 3600),
+        )
+    }
+}
+
 /// Every limit on pairing a device, in one place. Per client address: codes
 /// asked for and codes guessed share one budget, and status polls have a
 /// roomier one of their own; per person: approvals and rejections.
@@ -351,6 +557,15 @@ impl<K: RateLimitKey + Send + Sync + 'static> Sweep for RateLimiter<K> {
 impl Sweep for IdentityActionLimiter {
     fn sweep(&self) {
         self.cleanup()
+    }
+}
+
+impl Sweep for LoginLimits {
+    fn sweep(&self) {
+        self.addresses.cleanup();
+        self.accounts.cleanup();
+        self.known
+            .retain(|_key, at| at.elapsed() < self.remember_for);
     }
 }
 
@@ -536,6 +751,198 @@ mod tests {
             Err(retry_after) => assert!(retry_after > 0),
             Ok(()) => panic!("Expected rate limit"),
         }
+    }
+
+    fn backoff_config() -> BackoffConfig {
+        BackoffConfig {
+            first: Duration::from_secs(1),
+            max: Duration::from_secs(900),
+            forgive_every: Duration::from_secs(300),
+        }
+    }
+
+    #[test]
+    fn a_backoff_doubles_from_its_first_lockout_to_its_ceiling() {
+        let config = backoff_config();
+        let lockouts: Vec<u64> = (0..=12).map(|n| config.lockout(n).as_secs()).collect();
+        assert_eq!(
+            lockouts,
+            [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 900, 900]
+        );
+        assert_eq!(config.lockout(u32::MAX), config.max);
+    }
+
+    #[test]
+    fn a_backoff_forgives_a_strike_for_each_quiet_spell() {
+        let config = backoff_config();
+        assert_eq!(config.standing(5, Duration::from_secs(299)), 5);
+        assert_eq!(config.standing(5, Duration::from_secs(600)), 3);
+        assert_eq!(config.standing(5, Duration::from_secs(1_000_000)), 0);
+    }
+
+    #[test]
+    fn whoever_fails_at_every_expiry_holds_an_account_near_its_forgiveness_not_its_ceiling() {
+        let config = backoff_config();
+        let mut strikes = 1;
+        let lockouts: Vec<Duration> = (0..200)
+            .map(|_| {
+                let lockout = config.lockout(strikes);
+                strikes = config.standing(strikes, lockout) + 1;
+                config.lockout(strikes)
+            })
+            .collect();
+        let sustained = lockouts[100..].iter().max().unwrap();
+        assert!(*sustained <= config.forgive_every * 2, "{sustained:?}");
+        assert!(*sustained < config.max, "{sustained:?}");
+    }
+
+    #[test]
+    fn a_backoff_locks_a_key_until_it_is_forgotten() {
+        let backoff = Backoff::new(BackoffConfig {
+            first: Duration::from_secs(3600),
+            ..backoff_config()
+        });
+        assert!(backoff.check(&"a").is_ok());
+        backoff.record_failure("a");
+        assert!(matches!(backoff.check(&"a"), Err(secs) if secs > 0 && secs <= 3600));
+        assert!(backoff.check(&"b").is_ok());
+        backoff.forget(&"a");
+        assert!(backoff.check(&"a").is_ok());
+    }
+
+    #[test]
+    fn a_backoff_sweep_keeps_standing_strikes_and_drops_spent_ones() {
+        let spent = Backoff::new(BackoffConfig {
+            first: Duration::from_millis(1),
+            max: Duration::from_millis(1),
+            forgive_every: Duration::from_millis(1),
+        });
+        spent.record_failure("a");
+        let standing = Backoff::new(backoff_config());
+        standing.record_failure("a");
+
+        std::thread::sleep(Duration::from_millis(5));
+        spent.cleanup();
+        standing.cleanup();
+        assert!(spent.entries.is_empty());
+        assert_eq!(standing.entries.len(), 1);
+    }
+
+    #[test]
+    fn an_account_digest_normalises_its_email_and_never_holds_it() {
+        let digest = account("  Person@Example.COM ");
+        assert_eq!(digest, account("person@example.com"));
+        let shown = digest.to_string();
+        assert_eq!(shown.len(), 64);
+        assert!(shown.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!format!("{digest:?}").contains("example"));
+    }
+
+    fn account(email: &str) -> AccountDigest {
+        AccountDigest::of(&[7; 32], email)
+    }
+
+    fn login_limits(address_failures: u32) -> LoginLimits {
+        LoginLimits::new(
+            BackoffConfig {
+                first: Duration::from_secs(60),
+                ..backoff_config()
+            },
+            RateLimitConfig {
+                max_attempts: address_failures,
+                window: Duration::from_secs(900),
+                lockout: Duration::from_secs(900),
+                exempt_loopback: true,
+            },
+            Duration::from_secs(3600),
+        )
+    }
+
+    #[test]
+    fn one_address_trying_many_accounts_is_locked_out_of_all_of_them() {
+        let limits = login_limits(3);
+        let sprayer: IpAddr = "203.0.113.9".parse().unwrap();
+        for n in 0..3 {
+            let account = account(&format!("person{n}@example.com"));
+            assert!(limits.check(sprayer, &account).is_ok());
+            limits.failed(sprayer, account);
+        }
+        let fresh = account("fresh@example.com");
+        assert!(limits.check(sprayer, &fresh).is_err());
+        assert!(limits
+            .check("203.0.113.10".parse().unwrap(), &fresh)
+            .is_ok());
+    }
+
+    #[test]
+    fn an_account_backs_off_from_every_address_but_the_ones_it_signed_in_from() {
+        let limits = login_limits(30);
+        let home: IpAddr = "198.51.100.4".parse().unwrap();
+        let elsewhere: IpAddr = "203.0.113.9".parse().unwrap();
+        let account = account("member@example.com");
+
+        limits.succeeded(home, account.clone());
+        limits.failed(elsewhere, account.clone());
+        assert!(limits.check(elsewhere, &account).is_err());
+        assert!(limits
+            .check("192.0.2.1".parse().unwrap(), &account)
+            .is_err());
+        assert!(limits.check(home, &account).is_ok());
+
+        limits.succeeded(home, account.clone());
+        assert!(
+            limits.check(elsewhere, &account).is_ok(),
+            "a sign-in clears its strikes"
+        );
+    }
+
+    #[test]
+    fn a_locked_out_address_still_lets_in_whoever_signed_in_there_before() {
+        let limits = login_limits(2);
+        let office: IpAddr = "198.51.100.4".parse().unwrap();
+        let member = account("member@example.com");
+        limits.succeeded(office, member.clone());
+
+        for n in 0..2 {
+            limits.failed(office, account(&format!("person{n}@example.com")));
+        }
+        assert!(limits.check(office, &account("fresh@example.com")).is_err());
+        assert!(limits.check(office, &member).is_ok());
+    }
+
+    #[test]
+    fn an_account_digest_depends_on_its_key() {
+        assert_ne!(
+            AccountDigest::of(&[1; 32], "member@example.com"),
+            AccountDigest::of(&[2; 32], "member@example.com")
+        );
+    }
+
+    #[test]
+    fn sweeping_login_limits_forgets_spent_entries() {
+        let limits = LoginLimits::new(
+            BackoffConfig {
+                first: Duration::from_millis(1),
+                max: Duration::from_millis(1),
+                forgive_every: Duration::from_millis(1),
+            },
+            RateLimitConfig {
+                max_attempts: 10,
+                window: Duration::from_millis(1),
+                lockout: Duration::from_millis(1),
+                exempt_loopback: false,
+            },
+            Duration::from_millis(1),
+        );
+        let client: IpAddr = "203.0.113.9".parse().unwrap();
+        limits.failed(client, account("a@example.com"));
+        limits.succeeded(client, account("b@example.com"));
+
+        std::thread::sleep(Duration::from_millis(5));
+        limits.sweep();
+        assert!(limits.addresses.entries.is_empty());
+        assert!(limits.accounts.entries.is_empty());
+        assert!(limits.known.is_empty());
     }
 
     #[test]

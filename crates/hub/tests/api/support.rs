@@ -46,6 +46,7 @@ pub struct GatewayParts {
     pub pictures: Option<Arc<dyn workforce_hub::pictures::PictureStore>>,
     pub pairing_limits: Option<Arc<workforce_hub::rate_limit::PairingLimits>>,
     pub trusted_proxies: workforce_hub::trusted_proxy::TrustedProxyConfig,
+    pub login_limits: Option<Arc<workforce_hub::rate_limit::LoginLimits>>,
 }
 
 impl GatewayParts {
@@ -68,6 +69,7 @@ impl GatewayParts {
             pictures: None,
             pairing_limits: None,
             trusted_proxies: Default::default(),
+            login_limits: None,
         }
     }
 
@@ -114,6 +116,8 @@ impl GatewayParts {
             jwt_config: Some(jwt()),
             rate_limiter: None,
             pairing_limits: self.pairing_limits,
+            login_limits: self.login_limits,
+            password_checks: Default::default(),
             action_limiter: None,
             trusted_proxies: Arc::new(self.trusted_proxies),
             skills_dir: self.skills_dir,

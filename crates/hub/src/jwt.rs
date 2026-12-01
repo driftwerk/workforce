@@ -272,6 +272,52 @@ pub struct JwtAuthState {
     pub static_token: Option<String>,
     pub device_pairing: Option<Arc<DevicePairingService>>,
     pub identity_store: Option<Arc<dyn IdentityStore>>,
+    pub password_checks: Arc<PasswordChecks>,
+}
+
+/// The argon2 verifications that may run at once, each on a blocking thread.
+/// One past the cap is refused rather than queued: the sign-in limits only
+/// count a check once it has run, so a queue would let one burst of requests
+/// try many passwords before the first failure is recorded.
+pub struct PasswordChecks {
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl PasswordChecks {
+    pub fn new(at_once: usize) -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(at_once)),
+        }
+    }
+
+    /// Whether `password` matches `hash`; 503 while every slot is taken. The
+    /// slot is held by the check itself, so a caller that goes away can't
+    /// free it while argon2 still runs.
+    async fn verify(
+        &self,
+        password: String,
+        hash: String,
+    ) -> Result<bool, (StatusCode, axum::Json<ErrorBody>)> {
+        let slot = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many sign-ins at once. Try again in a moment.",
+            )
+        })?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            workforce_identity::password::verify_password(&password, &hash).unwrap_or(false)
+        })
+        .await
+        .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "Password check failed"))
+    }
+}
+
+impl Default for PasswordChecks {
+    /// One check per core.
+    fn default() -> Self {
+        Self::new(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+    }
 }
 
 pub async fn jwt_auth_middleware(
@@ -379,10 +425,12 @@ fn json_error(status: StatusCode, msg: &str) -> (StatusCode, axum::Json<ErrorBod
     )
 }
 
-/// Dummy hash constant used to prevent timing side-channels when an
-/// email is not found — we still run Argon2 verification so the
-/// response time is indistinguishable from a wrong-password attempt.
-const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$dummyhashvalue";
+/// Verified against when an email has no password, so an unknown email
+/// costs the same argon2 work as a wrong password and its response time
+/// doesn't say which accounts exist. A real argon2id hash of a discarded
+/// random password, made with the parameters every password is hashed with.
+const DUMMY_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$1ZSiPftYFAGt6i/iT5JPBw$hEITlMU2y8tP9PyR4K2/5AKNTeiuwp87XOLfBLcmN1A";
 
 pub async fn login_handler(
     State(state): State<Arc<JwtAuthState>>,
@@ -407,8 +455,7 @@ pub async fn login_handler(
         None => (None, DUMMY_HASH.to_string()),
     };
 
-    let valid =
-        workforce_identity::password::verify_password(&req.password, &hash).unwrap_or(false);
+    let valid = state.password_checks.verify(req.password, hash).await?;
 
     let identity = identity
         .filter(|id| valid && id.password_hash.is_some())
@@ -435,6 +482,30 @@ pub async fn login_handler(
         display_name: identity.display_name,
         role: identity.role,
     }))
+}
+
+/// Say a password was wrong for the account named: at warn on the audit
+/// target and in the access audit, naming the account by its digest and
+/// never the email or password. Attempts the limits hold back aren't said
+/// here, so a flood of them can't flood the audit.
+pub(crate) fn record_failed_login(
+    account: &crate::rate_limit::AccountDigest,
+    client: std::net::IpAddr,
+) {
+    use workforce_memory::access_audit::{emit, AccessAuditEvent, AuditDecision, AuditOperation};
+    tracing::warn!(
+        target: "sentinel.audit",
+        account = %account,
+        client = %client,
+        "Password sign-in failed"
+    );
+    emit(AccessAuditEvent::new(
+        AuditOperation::PasswordSignIn,
+        AuditDecision::Denied,
+        None,
+        None,
+        Some(&format!("account:{account}")),
+    ));
 }
 
 pub async fn refresh_handler(
@@ -833,6 +904,7 @@ mod tests {
             static_token: static_token.map(|s| s.to_string()),
             device_pairing: None,
             identity_store: None,
+            password_checks: Default::default(),
         })
     }
 
@@ -888,6 +960,7 @@ mod tests {
             static_token: None,
             device_pairing: None,
             identity_store: None,
+            password_checks: Default::default(),
         });
         let err = refresh_handler(
             State(state),
@@ -934,6 +1007,7 @@ mod tests {
             static_token: None,
             device_pairing: None,
             identity_store: Some(Arc::new(store)),
+            password_checks: Default::default(),
         })
     }
 
@@ -992,5 +1066,94 @@ mod tests {
         .ok()
         .unwrap_or_else(|| panic!("static token should refresh"));
         assert_eq!(resp.0.token, "admin-static-token");
+    }
+
+    #[test]
+    fn the_dummy_hash_is_a_real_argon2id_hash_made_like_every_password() {
+        use argon2::password_hash::PasswordHash;
+        let dummy = PasswordHash::new(DUMMY_HASH).expect("the dummy hash parses");
+        let live = workforce_identity::password::hash_password("anything").unwrap();
+        let live = PasswordHash::new(&live).unwrap();
+        assert_eq!(dummy.algorithm, live.algorithm);
+        assert_eq!(dummy.version, live.version);
+        assert_eq!(dummy.params, live.params);
+        assert!(matches!(
+            workforce_identity::password::verify_password("guess", DUMMY_HASH),
+            Ok(false)
+        ));
+    }
+
+    fn state_with_password(at_once: usize) -> Arc<JwtAuthState> {
+        let store = SqliteIdentityStore::in_memory().unwrap();
+        store
+            .create(
+                &Identity::new("Member", IdentityRole::Member)
+                    .with_email("member@example.com")
+                    .with_password_hash(
+                        workforce_identity::password::hash_password("right-password").unwrap(),
+                    ),
+            )
+            .unwrap();
+        Arc::new(JwtAuthState {
+            config: test_config(),
+            static_token: None,
+            device_pairing: None,
+            identity_store: Some(Arc::new(store)),
+            password_checks: Arc::new(PasswordChecks::new(at_once)),
+        })
+    }
+
+    fn login(email: &str, password: &str) -> axum::Json<LoginRequest> {
+        axum::Json(LoginRequest {
+            email: email.to_string(),
+            password: password.to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn sign_in_is_refused_at_once_while_every_password_check_is_taken() {
+        let state = state_with_password(0);
+        for email in ["member@example.com", "nobody@example.com"] {
+            let err = login_handler(State(Arc::clone(&state)), login(email, "right-password"))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a full pool refuses"));
+            assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn each_password_check_gives_its_slot_back() {
+        let state = state_with_password(1);
+        for password in ["wrong-password", "right-password"] {
+            let _ = login_handler(
+                State(Arc::clone(&state)),
+                login("member@example.com", password),
+            )
+            .await;
+        }
+        assert!(
+            login_handler(State(state), login("member@example.com", "right-password"))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_failed_sign_in_is_logged_by_account_digest_and_address_only() {
+        let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+        let account = crate::rate_limit::AccountDigest::of(&[7; 32], "Member@Example.com");
+        record_failed_login(&account, "203.0.113.9".parse().unwrap());
+
+        let warned = lines.at("WARN", "Password sign-in failed");
+        assert_eq!(warned.len(), 1, "{}", lines.text());
+        let line = &warned[0];
+        assert!(line.contains("sentinel.audit"), "{line}");
+        assert!(line.contains(&account.to_string()), "{line}");
+        assert!(line.contains("203.0.113.9"), "{line}");
+        assert!(!lines
+            .text()
+            .to_ascii_lowercase()
+            .contains("member@example.com"));
     }
 }
