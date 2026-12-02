@@ -48,14 +48,13 @@ export GOOGLE_API_KEY=...
 
 ### Try a Simple Chat
 
-Test your setup with a one-on-one chat:
+Chat connects to a running hub, so start the service first (see [Running as a Service](#running-as-a-service)). Then pass the gateway URL and token, either as `--gateway` and `--token` flags or through the `WORKFORCE_GATEWAY_URL` and `WORKFORCE_GATEWAY_TOKEN` environment variables:
 
 ```bash
-# With standard Anthropic API (default)
-./target/release/workforce chat
+./target/release/workforce chat --gateway $WORKFORCE_GATEWAY_URL --token $WORKFORCE_GATEWAY_TOKEN
 ```
 
-This starts an interactive session where you can ask questions and get help.
+This starts an interactive session with the `default` agent. Use `--agent <id>` to pick another one.
 
 ## Initialise Your Project
 
