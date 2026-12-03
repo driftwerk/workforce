@@ -1296,14 +1296,14 @@ mod tests {
         assert!(other.exists(), "only Desk's own copies");
     }
 
-    #[test]
-    fn concurrent_writers_lose_nothing() {
+    /// A stand-in CLI saving its counter 40 times under its lock, taken its
+    /// way, `gap` apart, while four Desks trust ten folders each: the
+    /// config then, and each folder's key with whether Desk's change went
+    /// in or was left for the CLI, its lock held all its wait.
+    fn writers(gap: Duration) -> (Value, Vec<(String, bool)>) {
         let home = tempfile::tempdir().unwrap();
         let config = home.path().join(".claude.json");
         fs::write(&config, "{}").unwrap();
-        // A stand-in CLI saving its counter under its lock, taken its way,
-        // while Desk trusts folders: a while between saves, as a CLI has,
-        // never so short that Desk's look at the lock misses each one.
         let cli = {
             let config = config.clone();
             std::thread::spawn(move || {
@@ -1313,7 +1313,7 @@ mod tests {
                         doc["numStartups"] = json!(n);
                         fs::write(&config, doc.to_string()).unwrap();
                     });
-                    std::thread::sleep(LOCK_LOOK * 2);
+                    std::thread::sleep(gap);
                 }
             })
         };
@@ -1321,34 +1321,65 @@ mod tests {
             .map(|i| {
                 let (config, root) = (config.clone(), home.path().to_path_buf());
                 std::thread::spawn(move || {
-                    for j in 0..10 {
-                        let folder = root.join(format!("f{i}-{j}"));
-                        fs::create_dir(&folder).unwrap();
-                        ready_claude(&claude(&config), &chosen(&folder, &root)).unwrap();
-                    }
+                    (0..10)
+                        .map(|j| {
+                            let folder = root.join(format!("f{i}-{j}"));
+                            fs::create_dir(&folder).unwrap();
+                            let went = match ready_claude(&claude(&config), &chosen(&folder, &root))
+                            {
+                                Ok(_) => true,
+                                Err(e) if e.to_string().contains("stayed locked") => false,
+                                Err(e) => panic!("{e:#}"),
+                            };
+                            (real(&folder), went)
+                        })
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
         cli.join().unwrap();
-        for d in desks {
-            d.join().unwrap();
-        }
-        let doc = json_of(&config);
+        let went = desks.into_iter().flat_map(|d| d.join().unwrap()).collect();
+        (json_of(&config), went)
+    }
+
+    #[test]
+    fn concurrent_writers_lose_nothing() {
+        // A while between the CLI's saves, as a CLI has, never so short
+        // that Desk's look at the lock misses each one: every change goes in.
+        let (doc, went) = writers(LOCK_LOOK * 2);
         assert_eq!(
             doc["numStartups"],
             json!(40),
             "every save of the CLI's is kept"
         );
         assert_eq!(doc["hasCompletedOnboarding"], json!(true));
-        for i in 0..4 {
-            for j in 0..10 {
-                let f = real(&home.path().join(format!("f{i}-{j}")));
-                assert_eq!(
-                    doc["projects"][&f]["hasTrustDialogAccepted"],
-                    json!(true),
-                    "{f} is trusted"
-                );
-            }
+        for (f, went) in went {
+            assert!(went, "{f} went in");
+            assert_eq!(
+                doc["projects"][&f]["hasTrustDialogAccepted"],
+                json!(true),
+                "{f} is trusted"
+            );
+        }
+    }
+
+    #[test]
+    fn back_to_back_saves_lose_nothing_of_either() {
+        // The CLI takes its lock again at once: Desk may never see it free
+        // in its wait, and leaves its change for the CLI to ask, but what
+        // either wrote is never lost.
+        let (doc, went) = writers(Duration::ZERO);
+        assert_eq!(
+            doc["numStartups"],
+            json!(40),
+            "every save of the CLI's is kept"
+        );
+        for (f, _) in went.into_iter().filter(|(_, went)| *went) {
+            assert_eq!(
+                doc["projects"][&f]["hasTrustDialogAccepted"],
+                json!(true),
+                "{f} is trusted"
+            );
         }
     }
 
