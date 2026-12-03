@@ -1307,9 +1307,9 @@ struct Inner {
     breakers: Mutex<breaker::BreakerRun>,
     /// Reads the local agents' spend for budgets: the hub's telemetry.
     agent_spend: Mutex<Option<Arc<dyn breaker::AgentSpend>>>,
-    /// Judges where each boss served from a grant acts fully, each time it
-    /// is asked: the hub's crew, from the grant as it is then.
-    served_full: Mutex<Option<Arc<dyn crate::charge::ServedFull>>>,
+    /// Judges where a boss acts fully, each time it is asked: the hub's
+    /// crew ([`crate::charge::FullJudge`]).
+    full_judge: Mutex<Option<Arc<dyn crate::charge::FullJudge>>>,
     /// The person's timezone, which budgets' periods are in.
     budget_tz: Mutex<Option<chrono_tz::Tz>>,
     /// Held while a session's line messages are delivered: one typed in
@@ -2155,7 +2155,7 @@ impl Desk {
             standing_kept: Mutex::new(Some(kept_standing.clone())),
             breakers: Mutex::new(breaker::BreakerRun::default()),
             agent_spend: Mutex::new(None),
-            served_full: Mutex::new(None),
+            full_judge: Mutex::new(None),
             budget_tz: Mutex::new(None),
             line_pump: tokio::sync::Mutex::new(()),
             rush: Default::default(),
@@ -10298,9 +10298,13 @@ mod tests {
                 r.transcript = Some(path);
                 r.account = Some(Uuid::new_v4());
             });
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            first.persisted().await;
             first_cancel.cancel();
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            eventually("the first hub gone", async || {
+                let released = first.0.holder.lock().is_none();
+                (released && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()).then_some(())
+            })
+            .await;
 
             let second = Desk::start(
                 DeskStore::from_pool(pool.clone()),

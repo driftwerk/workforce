@@ -408,11 +408,19 @@ impl Desk {
             .collect())
     }
 
+    /// `plan`'s tickets, what each runs in, and those whose start is under
+    /// way, the last read with the tickets themselves
+    /// ([`crate::store::DeskStore::plan_tickets_starting`]).
     async fn plan_rows(
         &self,
         plan: Uuid,
     ) -> Result<(Vec<Ticket>, HashMap<Uuid, Runs>, HashSet<Uuid>), DeskError> {
-        let tickets = self.0.store.plan_tickets(plan).await.map_err(internal)?;
+        let read = self
+            .0
+            .store
+            .plan_tickets_starting(plan)
+            .await
+            .map_err(internal)?;
         let runs: HashMap<Uuid, Runs> = self
             .0
             .store
@@ -421,17 +429,8 @@ impl Desk {
             .map_err(internal)?
             .into_iter()
             .collect();
-        let ids: HashSet<Uuid> = tickets.iter().map(|t| t.id).collect();
-        let starting = self
-            .0
-            .store
-            .starting()
-            .await
-            .map_err(internal)?
-            .into_iter()
-            .map(|s| s.ticket)
-            .filter(|t| ids.contains(t))
-            .collect();
+        let starting = read.iter().filter(|(_, s)| *s).map(|(t, _)| t.id).collect();
+        let tickets = read.into_iter().map(|(t, _)| t).collect();
         Ok((tickets, runs, starting))
     }
 

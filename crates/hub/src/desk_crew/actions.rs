@@ -22,7 +22,7 @@ use workforce_desk::{AssignTo, ChargedTo, Move, NewSessionFor, Speaker};
 use super::decisions::Done;
 use super::read_only::read_only_in;
 use super::refusal::{Refusal, Refused};
-use super::CrewHub;
+use super::{apart, CrewHub};
 
 /// Why a boss may not deny a request that only reads.
 pub(crate) const READ_NOT_DENIED: &str = "it only reads (CI status, checks, logs, git status or diff), and a hold stops new work, never reading: allow it, or tell the session what to do next with crew.nudge";
@@ -2130,9 +2130,9 @@ impl CrewHub {
                 if by.party.kind != crew::PartyKind::You {
                     return Err("A boss runs a check with crew.machine_run.".into());
                 }
-                let got = self
-                    .machine_run(action, Some(super::machines::Unjudged::Person), by)
-                    .await?;
+                let got =
+                    apart(|| self.machine_run(action, Some(super::machines::Unjudged::Person), by))
+                        .await?;
                 let line = super::machines::ran_line(&got);
                 match got["outcome"].as_str() {
                     // What it said, for the person who ran it.
@@ -2152,7 +2152,7 @@ impl CrewHub {
                 if by.party.kind != crew::PartyKind::You {
                     return Err("Only the person changes an overseer's own settings.".into());
                 }
-                let done = self.change_own_oversight(agent, change).await?;
+                let done = apart(|| self.change_own_oversight(agent, change)).await?;
                 let mut b = by;
                 b.reason = b.reason.or(Some("Approved in Desk.".into()));
                 self.desk.note(b.event(
@@ -2184,13 +2184,12 @@ impl CrewHub {
                 };
                 match (reply_to, order.answers) {
                     (Some(ask), _) => {
-                        let answer = d
-                            .line_answer(*ask, sender, message.clone())
+                        let answer = apart(|| d.line_answer(*ask, sender, message.clone()))
                             .await
                             .map_err(line)?;
                         done.line = Some((answer.id, answer.delivery));
                         let (said, delivery) =
-                            self.nudge_said(&name, "answered", &answer, None).await?;
+                            apart(|| self.nudge_said(&name, "answered", &answer, None)).await?;
                         done.line = Some((answer.id, delivery));
                         Ok(said)
                     }
@@ -2198,8 +2197,8 @@ impl CrewHub {
                     // stale once it asks something else, never sent as a
                     // plain message in its place.
                     (None, Some(turn)) => {
-                        let sent = d
-                            .line_send_with(
+                        let sent = apart(|| {
+                            d.line_send_with(
                                 sender,
                                 workforce_desk::line::Send::Answer {
                                     to: *s,
@@ -2208,7 +2207,8 @@ impl CrewHub {
                                 },
                                 None,
                             )
-                            .await;
+                        })
+                        .await;
                         let (answer, _) = match sent {
                             Err(workforce_desk::LineError::Refused(
                                 workforce_desk::line::Refusal::Passed,
@@ -2221,7 +2221,7 @@ impl CrewHub {
                             sent => sent.map_err(line)?,
                         };
                         let (said, delivery) =
-                            self.nudge_said(&name, "answered", &answer, None).await?;
+                            apart(|| self.nudge_said(&name, "answered", &answer, None)).await?;
                         done.line = Some((answer.id, delivery));
                         Ok(said)
                     }
@@ -2230,8 +2230,8 @@ impl CrewHub {
                     // boss's urgent one, with its next tool call's result.
                     (None, None) => {
                         let urgency = super::urgent::of(order, &sender);
-                        let (told, rushed) = d
-                            .line_send_with(
+                        let (told, rushed) = apart(|| {
+                            d.line_send_with(
                                 sender,
                                 workforce_desk::line::Send::Tell {
                                     to: workforce_desk::line::Target::Session(*s),
@@ -2240,12 +2240,13 @@ impl CrewHub {
                                 },
                                 urgency,
                             )
-                            .await
-                            .map_err(line)?;
+                        })
+                        .await
+                        .map_err(line)?;
                         done.line = Some((told.id, told.delivery));
                         let rushed = rushed.and_then(workforce_desk::line::Rushed::said);
                         let (said, delivery) =
-                            self.nudge_said(&name, "told", &told, rushed).await?;
+                            apart(|| self.nudge_said(&name, "told", &told, rushed)).await?;
                         done.line = Some((told.id, delivery));
                         Ok(said)
                     }
@@ -2257,17 +2258,16 @@ impl CrewHub {
                 options,
                 draft,
             } => {
-                self.escalate(*message, &by, why, options.clone(), draft.clone())
-                    .await?;
+                apart(|| self.escalate(*message, &by, why, options.clone(), draft.clone())).await?;
                 Ok("gave the question to the person".into())
             }
             Action::Nudge {
                 to: Target::Agent(a),
                 message,
                 ..
-            } => self.message_agent(a, message, by, Kind::Nudged).await,
+            } => apart(|| self.message_agent(a, message, by, Kind::Nudged)).await,
             Action::Assign { agent, task } => {
-                self.message_agent(agent, task, by, Kind::Assigned).await
+                apart(|| self.message_agent(agent, task, by, Kind::Assigned)).await
             }
             Action::Approve { session, approval } => {
                 let v = d
@@ -2319,19 +2319,19 @@ impl CrewHub {
                     if !d.may_end(*session, Some(&by)) {
                         return Err(format!("Only the person closes {NOT_ITS}."));
                     }
-                    if let Some(why) = self.close_held(&was, &by.party.id).await {
+                    if let Some(why) = apart(|| self.close_held(&was, &by.party.id)).await {
                         return Err(why);
                     }
-                    self.cancel_to_close(&was, &by).await?;
+                    apart(|| self.cancel_to_close(&was, &by)).await?;
                 }
                 // The person's yes to a suggestion made a while ago: what has
                 // changed since is closed as they said, but removed only
                 // when it still has nothing to lose.
                 let removable = by.party.kind == crew::PartyKind::Manager
-                    || super::closing::nothing_to_lose(&was).await;
+                    || apart(|| super::closing::nothing_to_lose(&was)).await;
                 done.resumable = was.cli_session_id.is_some();
                 let name = was.label().to_string();
-                match d.end(*session, Some(by)).await {
+                match apart(|| d.end(*session, Some(by))).await {
                     Ok(_) => {}
                     // Still stopping: it closes once it has.
                     Err(workforce_desk::DeskError::Conflict(why))
@@ -2359,7 +2359,7 @@ impl CrewHub {
                 }
                 // Gone from Desk as the person's Remove takes it, its
                 // conversation and folder kept: Undo brings it back.
-                match d.remove_closed(*session).await {
+                match apart(|| d.remove_closed(*session)).await {
                     Ok(Some(kept)) => {
                         done.removed = Some(kept);
                         Ok(format!("closed and removed {name}"))
@@ -2377,7 +2377,9 @@ impl CrewHub {
             Action::Interrupt { session } => {
                 let v = match order.only_turn {
                     // For a stand-down not read in time: that turn alone.
-                    Some((row, turn)) => d.interrupt_turn(*session, turn, row, Some(by)).await,
+                    Some((row, turn)) => {
+                        apart(|| d.interrupt_turn(*session, turn, row, Some(by))).await
+                    }
                     None => d.interrupt(*session, Some(by)),
                 }
                 .map_err(plain)?;
@@ -2405,24 +2407,24 @@ impl CrewHub {
                     .map_err(plain)?;
                 Ok(format!("restarted {}", v.label()))
             }
-            Action::StartSession { .. } => self.start_session(action, by, done).await,
-            Action::AssignTicket { .. } => Box::pin(self.assign_ticket(action, by, done)).await,
+            Action::StartSession { .. } => apart(|| self.start_session(action, by, done)).await,
+            Action::AssignTicket { .. } => apart(|| self.assign_ticket(action, by, done)).await,
             Action::MoveTicket {
                 ticket, id, state, ..
             } => {
-                let t = self.ticket_named(ticket, *id, None).await?;
+                let t = apart(|| self.ticket_named(ticket, *id, None)).await?;
                 let mv = Move {
                     state: *state,
                     before: None,
                     after: None,
                 };
-                d.move_ticket(t.ticket.id, mv, &by)
+                apart(|| d.move_ticket(t.ticket.id, mv, &by))
                     .await
                     .map_err(board_plain)?;
                 Ok(format!("moved {ticket} to {}", state.title()))
             }
             Action::ChangeTicket { .. } | Action::CreateTicket { .. } => {
-                self.change_ticket_boxed(action, by).await
+                apart(|| self.change_ticket(action, by)).await
             }
             Action::TakeOn { session } => {
                 // A boss served from a grant here takes it on under its
@@ -2431,7 +2433,7 @@ impl CrewHub {
                     true => self
                         .live_grant_of(&by.party.id, *session)
                         .map(|g| (by.party.clone(), super::served::served_oversight(&g).scope)),
-                    false => self.boss_for(&by).await.map(|(service, o)| {
+                    false => apart(|| self.boss_for(&by)).await.map(|(service, o)| {
                         (
                             Party::manager(service.agent_id.as_str(), &super::name_of(&service)),
                             o.scope,
@@ -2451,17 +2453,16 @@ impl CrewHub {
                     }
                     _ => How::Taken,
                 };
-                let c = d
-                    .take_on(*session, &boss, how, &scope, &by)
+                let c = apart(|| d.take_on(*session, &boss, how, &scope, &by))
                     .await
                     .map_err(charge_plain)?;
                 Ok(format!("took on {}", self.session_name(c.session)))
             }
             Action::Release { session, done } => {
                 let c = if *done {
-                    d.release_done(*session, &by).await
+                    apart(|| d.release_done(*session, &by)).await
                 } else {
-                    d.release(*session, &by).await
+                    apart(|| d.release(*session, &by)).await
                 }
                 .map_err(charge_plain)?;
                 Ok(format!("let {} go", self.session_name(c.session)))
@@ -2477,17 +2478,13 @@ impl CrewHub {
                     return Err("Only the person continues a session in another engine.".into());
                 }
                 let name = self.session_name(*session);
-                let done = d
-                    .handoff(
-                        *session,
-                        &workforce_desk::handoff::Ask {
-                            engine: Some(*engine),
-                            account: *account,
-                            egress_confirmed: true,
-                            ..Default::default()
-                        },
-                        by,
-                    )
+                let ask = workforce_desk::handoff::Ask {
+                    engine: Some(*engine),
+                    account: *account,
+                    egress_confirmed: true,
+                    ..Default::default()
+                };
+                let done = apart(|| d.handoff(*session, &ask, by))
                     .await
                     // Desk's refusals are said whole, as its dialog says them.
                     .map_err(|e| match e {
@@ -2504,8 +2501,7 @@ impl CrewHub {
             Action::SwitchLogin { session, login } => {
                 let name = self.session_name(*session);
                 let login_name = self.login_name(*login);
-                let v = d
-                    .switch_account(*session, Some(*login), Some(by.clone()))
+                let v = apart(|| d.switch_account(*session, Some(*login), Some(by.clone())))
                     .await
                     .map_err(|e| match e {
                         workforce_desk::DeskError::Conflict(why)
@@ -2520,11 +2516,13 @@ impl CrewHub {
                 })
             }
             Action::SetMode { session, mode } => {
-                let set = d.set_mode(*session, *mode, by).await.map_err(|e| match e {
-                    workforce_desk::DeskError::Conflict(why)
-                    | workforce_desk::DeskError::Invalid(why) => why,
-                    e => plain(e),
-                })?;
+                let set = apart(|| d.set_mode(*session, *mode, by))
+                    .await
+                    .map_err(|e| match e {
+                        workforce_desk::DeskError::Conflict(why)
+                        | workforce_desk::DeskError::Invalid(why) => why,
+                        e => plain(e),
+                    })?;
                 let name = set.view.label().to_string();
                 if let Some(why) = &set.not_started {
                     return Ok(format!(
@@ -2986,9 +2984,9 @@ impl CrewHub {
                         .is_some_and(|v| v.origin == Origin::External);
             }
             Action::ChangeTicket { ticket, id, change } => {
-                self.resolve_change_boxed(ticket, id, change, seen).await?;
+                apart(|| self.resolve_change(ticket, id, change, seen)).await?;
             }
-            Action::CreateTicket { new } => self.resolve_new_boxed(new, seen).await?,
+            Action::CreateTicket { new } => apart(|| self.resolve_new(new, seen)).await?,
             _ => {}
         }
         Ok(())

@@ -119,20 +119,35 @@ async fn one_budget_is_counted_across_the_mac_and_every_machine_and_ends_act_ful
         // devbox spends on: $4 + $22 is over $25. Act fully ends on the Mac,
         // and every take after says it isn't in force.
         spent.lock().insert("devbox".into(), 22.0);
-        eventually("over the budget here", async || {
-            (crew.level_now("desk", &o).0 == Level::Act).then_some(())
+        let at = eventually("over the budget here", async || {
+            (crew.level_now("desk", &o).0 == Level::Act).then(|| seen.lock().len())
         })
         .await;
         let (_, why) = crew.level_now("desk", &o);
         assert!(why.unwrap().contains("$28.00 of $25.00"));
-        let n = seen.lock().len();
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert!(
-            seen.lock()[n..]
+        let takes = |m: &str| -> Vec<bool> {
+            seen.lock()[at..]
                 .iter()
-                .all(|c| c.tool != TAKE || c.input["inForce"] == false),
-            "no machine is told Act fully is in force"
-        );
+                .filter(|c| c.tool == TAKE && c.machine == m)
+                .map(|c| c.input["inForce"] == true)
+                .collect()
+        };
+        eventually("each machine told it isn't in force", async || {
+            ["devbox", "atlas"]
+                .iter()
+                .all(|m| takes(m).contains(&false))
+                .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        // A take sent before it ended may still be answered, one per
+        // machine at most; none after says it is in force.
+        for m in ["devbox", "atlas"] {
+            let told = takes(m);
+            let since = told.iter().position(|f| !f).unwrap();
+            assert!(since <= 1, "{m}: {told:?}");
+            assert!(told[since..].iter().all(|f| !f), "{m}: {told:?}");
+        }
         // A late answer from before never lowers what was counted.
         crew.machine_reported("desk", "devbox", "acme", crew.count_from(&o).unwrap(), 1.0)
             .await;

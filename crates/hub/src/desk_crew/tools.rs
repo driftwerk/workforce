@@ -23,7 +23,7 @@ use crate::serve::AgentService;
 
 use super::actions::{Action, Gate, Target};
 use super::watcher::reported;
-use super::CrewHub;
+use super::{apart, CrewHub};
 
 /// Every `crew.*` tool: the ones it has at every level first (its reads,
 /// and what it asks of the person, which is never gated).
@@ -542,7 +542,7 @@ impl CrewTool {
             super::machines::MACHINES | super::machines::FOLDERS => {
                 crew.machine_tool(self.name, b, input).await
             }
-            super::tickets::READ => crew.ticket_tool_boxed(b, input).await,
+            super::tickets::READ => apart(|| crew.ticket_tool(b, input)).await,
             super::items::ASK
             | super::items::CLOSE
             | super::items::OPEN
@@ -1659,7 +1659,7 @@ impl Tool for CrewTool {
             // A ticket of an open plan changes through its plan; any other
             // change is the board's, gated as every action is.
             let through = match self.name == super::tickets::EDIT {
-                true => crew.edit_by_plan_boxed(&bound, &input).await,
+                true => apart(|| crew.edit_by_plan(&bound, &input)).await,
                 false => Ok(None),
             };
             match through {

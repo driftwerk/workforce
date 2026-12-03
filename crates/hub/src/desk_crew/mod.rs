@@ -209,6 +209,8 @@ pub struct CrewHub {
     sent: Mutex<Vec<DateTime<Utc>>>,
     /// Each agent's `[oversight]`, by the config.toml mtime it was read at.
     read: Mutex<HashMap<String, (Option<SystemTime>, Oversight)>>,
+    /// The config.toml mtime each agent's couldn't be read at, said once.
+    unread: Mutex<HashMap<String, Option<SystemTime>>>,
     /// The real money each overseer acting fully has spent today, in
     /// dollars, by agent, as last read ([`Self::read_spent_today`]): what
     /// keys paid for, never the person's plans. Act fully holds only under
@@ -422,6 +424,17 @@ pub struct CrewHub {
 }
 
 static CREWS: Mutex<Vec<Weak<CrewHub>>> = Mutex::new(Vec::new());
+
+/// `make`'s future, made and boxed in a frame of its own: a debug build
+/// gives every future built inline a stack slot of its own size in its
+/// caller's frame, and a crew action's is awaited deep in a turn, and
+/// again when an action hands on to another.
+fn apart<'a, F, T>(make: impl FnOnce() -> F) -> futures::future::BoxFuture<'a, T>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
 
 /// The crew `service` belongs to, if the desk is on for its hub.
 pub(crate) fn for_service(service: &AgentService) -> Option<Arc<CrewHub>> {
@@ -758,11 +771,12 @@ pub(crate) fn counted_from(
     cleared_today(midnight, now, full).unwrap_or(midnight)
 }
 
-/// Desk's judge of where a boss served from a grant acts fully
-/// ([`CrewHub::served_full`]).
-struct ServedJudge(Weak<CrewHub>);
+/// Desk's judge of where a boss acts fully: one served from a grant
+/// ([`CrewHub::served_full`]), and the hub's own as it starts a session
+/// ([`CrewHub::unbound_now`]).
+struct FullJudge(Weak<CrewHub>);
 
-impl workforce_desk::charge::ServedFull for ServedJudge {
+impl workforce_desk::charge::FullJudge for FullJudge {
     fn full_of(&self, boss: &str) -> Option<workforce_desk::charge::FullGrant> {
         self.0.upgrade()?.served_full(boss)
     }
@@ -770,6 +784,11 @@ impl workforce_desk::charge::ServedFull for ServedJudge {
         self.0
             .upgrade()
             .is_some_and(|c| c.served_grant_of(boss, session).is_some())
+    }
+    // No crew (gone at shutdown, or between two): no opinion, so what the
+    // hub last said stands.
+    fn unbound_now(&self, boss: &str) -> bool {
+        self.0.upgrade().is_none_or(|c| c.unbound_now(boss))
     }
 }
 
@@ -783,6 +802,16 @@ fn cleared_today(
     full.budget_cleared_at
         .map(|c| c.min(now))
         .filter(|c| *c > midnight)
+}
+
+/// The `[oversight]` the config.toml in `workspace` says: off when there is
+/// none, and why not when it is empty or can't be read as a config.
+fn oversight_in(workspace: &Path) -> Result<Oversight, String> {
+    match AgentWorkspaceConfig::load_with_text(workspace).map_err(|e| e.to_string())? {
+        None => Ok(Oversight::default()),
+        Some((_, text)) if text.trim().is_empty() => Err("it is empty".into()),
+        Some((config, _)) => config.oversight(),
+    }
 }
 
 fn mtime(workspace: &Path) -> Option<SystemTime> {
@@ -821,6 +850,7 @@ impl CrewHub {
             listed: Mutex::default(),
             sent: Mutex::default(),
             read: Mutex::default(),
+            unread: Mutex::default(),
             spent_today: Mutex::default(),
             #[cfg(test)]
             spent_pinned: Mutex::default(),
@@ -911,10 +941,11 @@ impl CrewHub {
         crew.overseers();
         crew.desk
             .answer_lines_with(&(Arc::clone(&crew) as Arc<dyn Crew>));
-        // Desk asks the crew, each time, where a boss served from a grant
-        // acts fully: from its grant as it is then.
+        // Desk asks the crew, each time, where a boss acts fully: one
+        // served from a grant by its grant as it is then, this hub's own as
+        // a session starts by its settings as they are then.
         crew.desk
-            .served_full_with(Arc::new(ServedJudge(Arc::downgrade(&crew))));
+            .judge_full_with(Arc::new(FullJudge(Arc::downgrade(&crew))));
         // The bosses' picture, as Postgres kept it: numbering goes on.
         let desk = crew.desk.clone();
         let until = cancel.clone();
@@ -964,23 +995,29 @@ impl CrewHub {
         self.state.registry.all_services()
     }
 
-    /// `service`'s `[oversight]` as its config.toml says now; off when it
-    /// says nothing or something the hub can't use.
+    /// `service`'s `[oversight]` as its config.toml says now; off when there
+    /// is none. One that can't be read (empty, half-written, invalid) is
+    /// never kept: what was last read stands until it can be.
     pub(crate) fn oversight_of(&self, service: &AgentService) -> Oversight {
         let at = mtime(&service.workspace);
         let id = service.agent_id.as_str().to_string();
-        if let Some((seen, o)) = self.read.lock().get(&id) {
-            if *seen == at {
-                return o.clone();
+        let kept = self.read.lock().get(&id).cloned();
+        if let Some((_, o)) = kept.as_ref().filter(|(seen, _)| *seen == at) {
+            return o.clone();
+        }
+        match oversight_in(&service.workspace) {
+            Ok(o) => {
+                self.unread.lock().remove(&id);
+                self.read.lock().insert(id, (at, o.clone()));
+                o
+            }
+            Err(why) => {
+                if self.unread.lock().insert(id.clone(), at) != Some(at) {
+                    tracing::warn!(agent = %id, %why, "an agent's config.toml can't be read; its oversight stays as last read");
+                }
+                kept.map(|(_, o)| o).unwrap_or_default()
             }
         }
-        let o = AgentWorkspaceConfig::load(&service.workspace)
-            .ok()
-            .flatten()
-            .and_then(|c| c.oversight().ok())
-            .unwrap_or_default();
-        self.read.lock().insert(id, (at, o.clone()));
-        o
     }
 
     /// The overseers and their settings, one per scope: the agents whose
@@ -1217,6 +1254,19 @@ impl CrewHub {
     /// one served from a grant.
     pub(crate) fn unbound_given(&self, agent: &str, o: &Oversight) -> bool {
         o.unbound() && self.fully(agent, o).is_ok()
+    }
+
+    /// Whether this hub's own boss `agent` is unbound by its settings as
+    /// they are now: its config.toml read again once it changed, whether or
+    /// not Desk was told since ([`Self::overseers`]).
+    pub(crate) fn unbound_now(&self, agent: &str) -> bool {
+        self.services()
+            .into_iter()
+            .find(|s| s.agent_id.as_str() == agent)
+            .is_some_and(|s| {
+                let o = self.oversight_of(&s);
+                o.enabled && self.unbound_given(agent, &o)
+            })
     }
 
     /// Whether the overseer of `o`'s scope is unbound now.

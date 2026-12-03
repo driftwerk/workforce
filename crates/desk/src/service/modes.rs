@@ -148,14 +148,17 @@ impl Desk {
     }
 
     /// Whether `boss` may keep a session in a mode that doesn't ask: it is
-    /// unbound and runs `id`.
+    /// unbound and runs `id`, as the hub said and as its settings say now
+    /// ([`crate::charge::FullJudge::unbound_now`]).
     fn unbound_runs(&self, id: Uuid, boss: &str) -> bool {
+        let judge = self.0.full_judge.lock().clone();
         // A boss served from a grant is never unbound.
         !crate::grant::is_served(boss)
             && self.full_of(boss).unbound
             && self
                 .charge_of(id)
                 .is_some_and(|c| c.live() && c.boss == boss)
+            && judge.is_none_or(|j| j.unbound_now(boss))
     }
 
     /// What `id` starts in now, as Desk keeps its mode: one that doesn't

@@ -792,6 +792,7 @@ impl Desk {
         for &id in ids {
             let state = match self.view(id) {
                 Ok(v) => Some(v.state),
+                Err(_) if self.0.state.lock().forgotten.contains(&id) => None,
                 Err(_) => self
                     .0
                     .store
