@@ -21,7 +21,7 @@ fn default_command_timeout_secs() -> u16 {
 }
 
 /// Configuration for a single email account.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EmailAccountConfig {
     /// IMAP server hostname.
     pub imap_host: String,
@@ -49,6 +49,24 @@ pub struct EmailAccountConfig {
     /// Command timeout in seconds (default: 60).
     #[serde(default = "default_command_timeout_secs")]
     pub command_timeout_secs: u16,
+}
+
+/// Everything but the password, which is never printed.
+impl std::fmt::Debug for EmailAccountConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmailAccountConfig")
+            .field("imap_host", &self.imap_host)
+            .field("imap_port", &self.imap_port)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("display_name", &self.display_name)
+            .field("tls", &self.tls)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("command_timeout_secs", &self.command_timeout_secs)
+            .finish()
+    }
 }
 
 /// Configuration for the email skill (multi-account).
@@ -108,6 +126,31 @@ impl EmailSkillConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_accounts_password_is_never_printed() {
+        let account = EmailAccountConfig {
+            imap_host: "imap.co.example".into(),
+            imap_port: 993,
+            smtp_host: "smtp.co.example".into(),
+            smtp_port: 587,
+            username: "me@co.example".into(),
+            password: "hunter2-secret".into(),
+            display_name: None,
+            tls: true,
+            connect_timeout_secs: 30,
+            command_timeout_secs: 60,
+        };
+        let keyed = HashMap::from([(("work".to_string(), account.clone()), ())]);
+        for printed in [
+            format!("{account:?}"),
+            format!("{account:#?}"),
+            format!("{keyed:?}"),
+        ] {
+            assert!(!printed.contains("hunter2-secret"), "{printed}");
+            assert!(printed.contains("me@co.example"), "{printed}");
+        }
+    }
 
     #[test]
     fn config_deserializes_minimal() {

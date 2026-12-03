@@ -502,6 +502,17 @@ impl ImapClient {
         self.config.imap_port
     }
 
+    /// A client for `config` that has not connected.
+    #[cfg(test)]
+    pub(crate) fn unconnected(config: EmailAccountConfig) -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(config.connect_timeout_secs as u64),
+            command_timeout: Duration::from_secs(config.command_timeout_secs as u64),
+            config,
+            session: None,
+        }
+    }
+
     /// Returns whether this client has an active session.
     pub fn is_connected(&self) -> bool {
         self.session.is_some()

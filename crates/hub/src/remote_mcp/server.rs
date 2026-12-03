@@ -159,22 +159,11 @@ pub fn curated_surface(
 /// its caller's own key, address and identity.
 fn load_offered_adapters(service: &AgentService, identity_id: &str, patterns: &[String]) {
     let everything = patterns.iter().any(|p| p == EXPOSE_ALL);
-    let offered = |skill: &str| {
+    let offered = |tool: &str| {
         // Opt-in only, as at boot.
-        skill != "obscura"
-            && crate::skill_loader::static_skill_tool_names(skill)
-                .iter()
-                .any(|tool| everything || matches_any(tool, patterns))
+        crate::skill_loader::skill_of_tool(tool) != Some("obscura")
+            && (everything || matches_any(tool, patterns))
     };
-    let unloaded = crate::skill_loader::builtin_skill_catalog()
-        .iter()
-        .any(|meta| {
-            offered(meta.name)
-                && !crate::skill_loader::skill_tools_registered(meta.name, &service.tools)
-        });
-    if !unloaded {
-        return;
-    }
     workforce_agent::runner::CURRENT_USER_ID.sync_scope(identity_id.to_string(), || {
         crate::skill_loader::ensure_adapters_loaded(service, offered)
     });

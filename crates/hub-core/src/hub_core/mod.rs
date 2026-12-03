@@ -46,6 +46,7 @@ pub mod roles;
 pub mod schedules;
 pub mod session_citations;
 pub mod skill_builds;
+pub mod skill_loads;
 pub mod skill_state;
 pub mod slot;
 pub mod standing;

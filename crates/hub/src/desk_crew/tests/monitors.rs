@@ -45,7 +45,24 @@ async fn scout_under(
     pool: workforce_postgres::PostgresPool,
     updates: impl FnOnce(&chrono_tz::Tz) -> String,
 ) -> (Arc<AgentService>, Arc<AgentService>, Arc<CrewHub>, Desk) {
-    let (scout, _scout_llm) = agent(dir, "scout", "Acme's invoice 42 is due Friday.").await;
+    let (overseer, scout, crew, d, scout_llm) = scout_and_llm_under(dir, pool, updates).await;
+    std::mem::forget(scout_llm);
+    (overseer, scout, crew, d)
+}
+
+/// [`scout_under`], with Scout's model to script.
+async fn scout_and_llm_under(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+    updates: impl FnOnce(&chrono_tz::Tz) -> String,
+) -> (
+    Arc<AgentService>,
+    Arc<AgentService>,
+    Arc<CrewHub>,
+    Desk,
+    wiremock::MockServer,
+) {
+    let (scout, scout_llm) = agent(dir, "scout", "Acme's invoice 42 is due Friday.").await;
     // The hub's clock, as the crew reads it.
     let updates = updates(&scout.config.user_timezone());
     let oversight = format!(
@@ -54,10 +71,9 @@ async fn scout_under(
     );
     let (overseer, crew, d, _llm) =
         overseeing(dir, pool, "ok", &oversight, &[Arc::clone(&scout)]).await;
-    // Both mocks must outlive the test; leaking them is the simplest way.
-    std::mem::forget(_scout_llm);
+    // The mock must outlive the test; leaking it is the simplest way.
     std::mem::forget(_llm);
-    (overseer, scout, crew, d)
+    (overseer, scout, crew, d, scout_llm)
 }
 
 /// The quiet hours as `HH:MM-HH:MM` from an hour ago to an hour from now, on
@@ -517,6 +533,40 @@ impl workforce_agent::tools::Tool for Mailbox {
     }
 }
 
+/// `email.read` over the bodies of a fake mailbox, fenced as the tool fences
+/// them; the reads it was asked for, kept.
+struct MailReader {
+    bodies: HashMap<u64, &'static str>,
+    reads: parking_lot::Mutex<Vec<Value>>,
+}
+
+#[async_trait::async_trait]
+impl workforce_agent::tools::Tool for MailReader {
+    fn name(&self) -> &str {
+        "email.read"
+    }
+    fn description(&self) -> &str {
+        "Read the full content of an email message by UID"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object", "properties": {"account": {"type": "string"}, "uid": {"type": "integer"},
+               "folder": {"type": "string"}}, "required": ["account", "uid"]})
+    }
+    async fn execute(&self, input: Value) -> eyre::Result<workforce_agent::tools::ToolResult> {
+        self.reads.lock().push(input.clone());
+        let body = input["uid"]
+            .as_u64()
+            .and_then(|uid| self.bodies.get(&uid))
+            .ok_or_else(|| eyre::eyre!("no such message"))?;
+        Ok(workforce_agent::tools::ToolResult::success(
+            json!({"uid": input["uid"], "account": input["account"],
+                   "body_text": workforce_agent::security::external_content::wrap_external_content(
+                       body, "email from billing@acme.com").wrapped_content}),
+            1,
+        ))
+    }
+}
+
 /// Does what the hub's sink does with a Desk delivery, and nothing else.
 struct DeskSink(Arc<AgentService>);
 
@@ -544,6 +594,86 @@ impl crate::monitor::ActionSink for DeskSink {
     }
 }
 
+const INVOICE_EMAILS: &str = r#"
+[monitor]
+id = "invoice-emails"
+name = "Invoice emails"
+[monitor.source]
+tool = "email.inbox"
+input = { account = "default", limit = 20 }
+every_secs = 300
+items = "/messages"
+item_id = "/uid"
+[monitor.condition]
+type = "contains"
+path = "/subject"
+values = ["invoice"]
+[monitor.action]
+surface = "desk"
+"#;
+
+/// The person's invoice emails watched, `action` done on each: the
+/// definitions the monitor is saved in as theirs, the store its polls keep,
+/// and it as they run it.
+async fn invoice_emails(
+    dir: &Path,
+    mpool: workforce_postgres::PostgresPool,
+    action: &str,
+) -> (
+    Arc<crate::monitor::MonitorRuntime>,
+    Arc<workforce_orchestrator::monitor::MonitorStore>,
+    Arc<crate::monitor::runtime::OwnedMonitor>,
+) {
+    let defs = workforce_orchestrator::workflow_store::WorkflowStore::new(mpool.clone())
+        .await
+        .unwrap();
+    let runtime = Arc::new(crate::monitor::MonitorRuntime::new(dir.join("monitors")));
+    runtime.set_store(defs);
+    runtime
+        .save_definition_source(
+            "invoice-emails",
+            &format!("{INVOICE_EMAILS}{action}"),
+            Some(PERSON),
+            workforce_core::access::Visibility::Private,
+            workforce_orchestrator::workflow_store::EditContext::new("agent_tool", Some(PERSON)),
+        )
+        .await
+        .unwrap();
+    let store = Arc::new(
+        workforce_orchestrator::monitor::MonitorStore::new(mpool)
+            .await
+            .unwrap(),
+    );
+    let mon = runtime.get("invoice-emails", Some(PERSON)).await.unwrap();
+    (runtime, store, mon)
+}
+
+/// Scout's engine over `runtime`'s monitors, reading through the governed
+/// path and telling Desk as the hub's sink does, on a hub that runs Desk
+/// when `on_desk`.
+fn scouts_engine(
+    runtime: &Arc<crate::monitor::MonitorRuntime>,
+    store: &Arc<workforce_orchestrator::monitor::MonitorStore>,
+    scout: &Arc<AgentService>,
+    on_desk: bool,
+) -> crate::monitor::MonitorEngine {
+    crate::monitor::MonitorEngine::new(
+        Arc::clone(runtime),
+        Arc::clone(store),
+        Arc::clone(&scout.surface_registry),
+        Arc::new(DeskSink(Arc::clone(scout))),
+        crate::monitor::EngineAgent {
+            id: "scout".into(),
+            name: "Scout".into(),
+            is_default: true,
+        },
+        crate::monitor::MonitorEngineConfig::default().on_desk(on_desk),
+    )
+    .with_invoker(Arc::new(crate::monitor::GovernedInvoker::for_service(
+        Arc::clone(scout),
+    )))
+}
+
 /// "Monitor my emails for invoices and tell me here": the monitor the
 /// guidance shows, saved as the person's, reads their inbox through the
 /// governed path, baselines, then tells them of each new invoice email in
@@ -561,66 +691,14 @@ async fn an_inbox_monitor_tells_the_person_of_each_new_invoice_in_desk() {
                 mailbox.receive(1, "Old News <news@example.com>", "Weekly digest");
                 scout.register_tool(Arc::clone(&mailbox) as Arc<dyn workforce_agent::tools::Tool>);
 
-                let defs =
-                    workforce_orchestrator::workflow_store::WorkflowStore::new(mpool.clone())
-                        .await
-                        .unwrap();
-                let runtime = Arc::new(crate::monitor::MonitorRuntime::new(
-                    dir.path().join("monitors"),
-                ));
-                runtime.set_store(defs);
-                runtime
-                    .save_definition_source(
-                        "invoice-emails",
-                        r#"
-[monitor]
-id = "invoice-emails"
-name = "Invoice emails"
-[monitor.source]
-tool = "email.inbox"
-input = { account = "default", limit = 20 }
-every_secs = 300
-items = "/messages"
-item_id = "/uid"
-[monitor.condition]
-type = "contains"
-path = "/subject"
-values = ["invoice"]
-[monitor.action]
-type = "notify"
-surface = "desk"
-template = "Invoice email from {{json:/sender}}: {{json:/subject}}"
-"#,
-                        Some(PERSON),
-                        workforce_core::access::Visibility::Private,
-                        workforce_orchestrator::workflow_store::EditContext::new(
-                            "agent_tool",
-                            Some(PERSON),
-                        ),
-                    )
-                    .await
-                    .unwrap();
-                let store = Arc::new(
-                    workforce_orchestrator::monitor::MonitorStore::new(mpool)
-                        .await
-                        .unwrap(),
-                );
-                let engine = crate::monitor::MonitorEngine::new(
-                    Arc::clone(&runtime),
-                    Arc::clone(&store),
-                    Arc::clone(&scout.surface_registry),
-                    Arc::new(DeskSink(Arc::clone(&scout))),
-                    crate::monitor::EngineAgent {
-                        id: "scout".into(),
-                        name: "Scout".into(),
-                        is_default: true,
-                    },
-                    crate::monitor::MonitorEngineConfig::default().on_desk(true),
+                let (runtime, store, mon) = invoice_emails(
+                    dir.path(),
+                    mpool,
+                    "type = \"notify\"\n\
+                     template = \"Invoice email from {{json:/sender}}: {{json:/subject}}\"",
                 )
-                .with_invoker(Arc::new(
-                    crate::monitor::GovernedInvoker::for_service(Arc::clone(&scout)),
-                ));
-                let mon = runtime.get("invoice-emails", Some(PERSON)).await.unwrap();
+                .await;
+                let engine = scouts_engine(&runtime, &store, &scout, true);
                 engine.preflight(&mon.def, Some(PERSON)).await.unwrap();
                 let state = || async {
                     store
@@ -655,23 +733,97 @@ template = "Invoice email from {{json:/sender}}: {{json:/subject}}"
                 assert_eq!(told(&scout, DeliveryKind::Monitor).len(), 1);
 
                 // A server hub refuses to save it.
-                let server = crate::monitor::MonitorEngine::new(
-                    Arc::clone(&runtime),
-                    Arc::clone(&store),
-                    Arc::clone(&scout.surface_registry),
-                    Arc::new(DeskSink(Arc::clone(&scout))),
-                    crate::monitor::EngineAgent {
-                        id: "scout".into(),
-                        name: "Scout".into(),
-                        is_default: true,
-                    },
-                    crate::monitor::MonitorEngineConfig::default(),
-                )
-                .with_invoker(Arc::new(
-                    crate::monitor::GovernedInvoker::for_service(Arc::clone(&scout)),
-                ));
+                let server = scouts_engine(&runtime, &store, &scout, false);
                 let refused = server.preflight(&mon.def, Some(PERSON)).await.unwrap_err();
                 assert!(refused.contains("doesn't run Desk"), "{refused}");
+            },
+        )
+        .await;
+    })
+    .await;
+}
+
+/// An alert on the person's inbox: the monitor fires on a new invoice
+/// email, its turn opens that email by the account and uid it was given,
+/// the body reaches the model fenced as outside content, and the person is
+/// told the gist of what the email says, once, in Desk.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inbox_alert_reads_the_mail_it_is_about_and_tells_its_gist() {
+    const BODY: &str = "Invoice 42 for 1,240.00 GBP is due on Friday 4 December.";
+    const GIST: &str = "Acme Billing's invoice 42 for 1,240.00 GBP is due Friday 4 December.";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        with_test_pool(
+            workforce_orchestrator::monitor::MonitorStore::build_pool,
+            |mpool| async move {
+                let dir = tempfile::tempdir().unwrap();
+                let (_overseer, scout, _crew, _d, llm) =
+                    scout_and_llm_under(dir.path(), pool, |_| String::new()).await;
+                let mailbox = Arc::new(Mailbox(parking_lot::Mutex::new(Vec::new())));
+                mailbox.receive(1, "Old News <news@example.com>", "Weekly digest");
+                let reader = Arc::new(MailReader {
+                    bodies: HashMap::from([(2, BODY)]),
+                    reads: parking_lot::Mutex::default(),
+                });
+                scout.register_tool(Arc::clone(&mailbox) as Arc<dyn workforce_agent::tools::Tool>);
+                scout.register_tool(Arc::clone(&reader) as Arc<dyn workforce_agent::tools::Tool>);
+                let (runtime, store, mon) = invoice_emails(
+                    dir.path(),
+                    mpool,
+                    "type = \"agent_task\"\n\
+                     prompt = \"Tell me who this invoice is from, how much it is for and when it is due.\"",
+                )
+                .await;
+                let engine = scouts_engine(&runtime, &store, &scout, true);
+                assert_eq!(engine.poll(&mon, None).await.fired, 0, "the first read baselines");
+                let state = store
+                    .source_states(std::slice::from_ref(&mon.monitor_key()))
+                    .await
+                    .unwrap()
+                    .remove(&mon.monitor_key());
+
+                let subject = "Invoice 42 for November";
+                mailbox.receive(2, "Acme Billing <billing@acme.com>", subject);
+                super::answers_once(
+                    &llm,
+                    subject,
+                    false,
+                    super::tool_call(
+                        &workforce_agent::runner::to_llm_name("email.read"),
+                        json!({"account": "default", "uid": 2, "folder": "INBOX"}),
+                    ),
+                    "tool_calls",
+                )
+                .await;
+                super::answers_once(
+                    &llm,
+                    "1,240.00 GBP is due on Friday",
+                    false,
+                    json!({"role": "assistant", "content": GIST}),
+                    "stop",
+                )
+                .await;
+
+                let fired = engine.poll(&mon, state.as_ref()).await;
+                assert_eq!((fired.error, fired.fired), (None, 1));
+                assert_eq!(
+                    *reader.reads.lock(),
+                    vec![json!({"account": "default", "uid": 2, "folder": "INBOX"})]
+                );
+                let read_back = llm
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+                    .find(|body| body.contains(BODY))
+                    .expect("the body reached the model");
+                assert!(
+                    workforce_agent::security::external_content::fenced_in(&read_back, BODY),
+                    "{read_back}"
+                );
+                let said = told(&scout, DeliveryKind::Monitor);
+                assert_eq!(said.len(), 1);
+                assert_eq!(said[0].content, GIST);
             },
         )
         .await;

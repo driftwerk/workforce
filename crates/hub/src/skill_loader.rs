@@ -30,6 +30,7 @@ use workforce_agent::tools::Tool;
 use workforce_common::settings::WorkforceConfig;
 use workforce_skills::adapters::auth::{address_for, shared_get};
 
+use crate::hub_core::skill_loads::Settled;
 use crate::serve::AgentService;
 use crate::vault::Vault;
 
@@ -2433,6 +2434,24 @@ pub fn auto_load_configured_skills(
     }
 }
 
+/// The tool names a built-in adapter can register on a hub configured as
+/// `config`: its static names, less the browser this hub does not run and
+/// the sign-in wizards a Desk hub leaves to `connections.setup`.
+pub(crate) fn skill_tool_names_here(skill: &str, config: &WorkforceConfig) -> Vec<&'static str> {
+    use workforce_skills::adapters;
+    match skill {
+        "browser" if browser_is_the_persons_chrome(config) => {
+            adapters::browser::BrowserSkill::tool_names()
+        }
+        "browser" => adapters::browser_headless::BrowserSkill::tool_names(),
+        "google" | "freeagent" if config.desk.enabled => static_skill_tool_names(skill)
+            .into_iter()
+            .filter(|tool| *tool != format!("{skill}.setup"))
+            .collect(),
+        _ => static_skill_tool_names(skill),
+    }
+}
+
 /// Tool names a built-in adapter registers, sourced from its static
 /// `tool_names()` without loading credentials. Empty for unknown skills.
 pub fn static_skill_tool_names(skill_name: &str) -> Vec<&'static str> {
@@ -4643,7 +4662,9 @@ fn load_email_from_vault(
         });
     }
 
-    let default_account = selector(store.as_ref(), "email", "skills/email/default_account");
+    // Only a default the agent pins is fixed here: anyone else's is theirs,
+    // resolved when they call, so the hint names no other.
+    let default_account = pinned_default("email");
 
     let context_hint = {
         // Every turn sees this hint: it names only the shared accounts,
@@ -4880,41 +4901,97 @@ fn load_browser_tools(tools: &mut Vec<Arc<dyn Tool>>) {
     }
 }
 
-/// Pre-load the configured built-in adapters `wanted` names into the
-/// shared tool registry, so a snapshot taken from it next (a worker's
-/// filtered registry, an exclusive turn's) includes their tools. Mirrors
-/// the loader path in `system.enable_skill` and is idempotent against the
-/// registry.
-pub(crate) fn ensure_adapters_loaded(service: &AgentService, wanted: impl Fn(&str) -> bool) {
+/// Load `skill` into `service`'s tools from its vaults, within the scope in
+/// force, adding to what is there; what the load said about itself (its
+/// context hint). What every turn reads of the skill stays the agent's: the
+/// load's tools join those already listed, and its hint (one person's view)
+/// replaces the standing one only when it added any.
+pub(crate) fn load_onto(service: &AgentService, skill: &str) -> eyre::Result<Option<String>> {
     let Some(vault) = service.vault.as_ref() else {
+        eyre::bail!("this agent has no vault to load {skill} from");
+    };
+    let loaded = load_skill_from_vault(
+        skill,
+        Arc::clone(vault),
+        service.global_vault.clone(),
+        &service.config,
+        &service.tools,
+    )?;
+    service.skill_state.merge_loaded(
+        skill,
+        &loaded.tool_names,
+        "vault",
+        loaded.context_hint.clone(),
+    );
+    Ok(loaded.context_hint)
+}
+
+/// The tools of `skill` that `wanted` names, it can register on a hub
+/// configured as `config`, and `tools` lacks.
+pub(crate) fn missing_tools(
+    skill: &str,
+    config: &WorkforceConfig,
+    tools: &ToolRegistry,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    skill_tool_names_here(skill, config)
+        .into_iter()
+        .filter(|tool| wanted(tool) && !tools.has(tool))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Load, as the person in scope, each configured built-in adapter that has a
+/// tool `wanted` names, and can register on this hub, missing from the
+/// agent's tools, so a snapshot taken next (a worker's filtered registry, an
+/// exclusive turn's) includes it. A load only adds to what is there. What a
+/// load as that person came to is remembered with every other load onto the
+/// agent ([`SkillLoads`]) and answered before the vault is read, so one that
+/// leaves a wanted tool absent (a person without an account) is not tried
+/// again for it on every turn, while a tool it registered going missing
+/// since loads again.
+///
+/// [`SkillLoads`]: crate::hub_core::skill_loads::SkillLoads
+pub(crate) fn ensure_adapters_loaded(service: &AgentService, wanted: impl Fn(&str) -> bool) {
+    let missing = |skill: &str| missing_tools(skill, &service.config, &service.tools, &wanted);
+    let user = workforce_agent::runner::CURRENT_USER_ID
+        .try_with(String::clone)
+        .unwrap_or_default();
+    let lacking: Vec<&'static str> = builtin_skill_catalog()
+        .into_iter()
+        .map(|meta| meta.name)
+        .filter(|skill| {
+            let lacking = missing(skill);
+            !lacking.is_empty()
+                && service
+                    .skill_loads
+                    .remembered(skill, &user, &lacking)
+                    .is_none()
+        })
+        .collect();
+    let Some(vault) = service.vault.as_ref().filter(|_| !lacking.is_empty()) else {
         return;
     };
-    crate::skill_loader::agent_configured_builtin_skills(
-        Some(vault),
-        service.global_vault.as_ref(),
-    )
-    .into_iter()
-    .filter(|skill| {
-        wanted(skill) && !crate::skill_loader::skill_tools_registered(skill, &service.tools)
-    })
-    .for_each(|skill| {
-        match crate::skill_loader::load_and_track(
-            &skill,
-            Arc::clone(vault),
-            service.global_vault.clone(),
-            &service.config,
-            &service.tools,
-            &service.skill_state,
-            "vault",
-        ) {
-            Ok(result) => info!(
-                skill = %skill,
-                count = result.tool_names.len(),
-                "Pre-loaded configured adapter"
-            ),
-            Err(e) => warn!(skill = %skill, error = %e, "Failed to pre-load adapter"),
-        }
-    });
+    let configured = agent_configured_builtin_skills(Some(vault), service.global_vault.as_ref());
+    lacking
+        .into_iter()
+        .filter(|skill| configured.iter().any(|name| name == skill))
+        .for_each(|skill| {
+            let settled = service.skill_loads.settle(
+                skill,
+                &user,
+                || missing(skill),
+                || missing_tools(skill, &service.config, &service.tools, |_| true),
+                || load_onto(service, skill).map_err(|e| format!("{e:#}")),
+            );
+            match settled {
+                Settled::Tried(Ok(_)) => info!(skill, "Pre-loaded configured adapter"),
+                Settled::Tried(Err(why)) => {
+                    warn!(skill, error = %why, "Failed to pre-load adapter")
+                }
+                Settled::Present | Settled::Remembered(_) => {}
+            }
+        });
 }
 
 #[cfg(test)]
@@ -6738,6 +6815,206 @@ mod tests {
             let names = loaded(skill, &vaults, &WorkforceConfig::default(), &server).tool_names;
             assert!(names.iter().any(|n| n == setup), "{skill}: {names:?}");
             assert!(server.get(setup).is_some(), "{skill}");
+        }
+    }
+
+    /// Email loaded onto the agent's one registry as Bob, with his own
+    /// account, is not his for anyone else: Ann's calls resolve her own
+    /// accounts, and she sees none of his and cannot read from it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_persons_email_load_never_shows_another_their_account() {
+        use workforce_agent::runner::CURRENT_USER_ID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Vault::open(&dir.path().join("agent"), "k").unwrap());
+        let global = Arc::new(Vault::open(&dir.path().join("global"), "k").unwrap());
+        [
+            ("username", "bob@co.example"),
+            ("password", "bobs-pw"),
+            ("imap_host", "127.0.0.1"),
+            ("smtp_host", "127.0.0.1"),
+        ]
+        .into_iter()
+        .for_each(|(key, value)| {
+            agent
+                .set(
+                    &format!("users/bob/skills/email/accounts/work/{key}"),
+                    value,
+                )
+                .unwrap()
+        });
+        let mut config = WorkforceConfig::default();
+        config.hub.data_dir = dir.path().to_string_lossy().into_owned();
+        let registry = ToolRegistry::new();
+        CURRENT_USER_ID
+            .sync_scope("bob".to_string(), || {
+                load_skill_from_vault("email", agent, Some(global), &config, &registry)
+            })
+            .unwrap();
+        let call = |who: &str, tool: &str, input: serde_json::Value| {
+            let tool = registry.get(tool).expect("loaded");
+            CURRENT_USER_ID.scope(who.to_string(), async move {
+                format!("{:?}", tool.execute(input).await)
+            })
+        };
+
+        let bobs = call("bob", "email.accounts", serde_json::json!({})).await;
+        assert!(bobs.contains("bob@co.example"), "{bobs}");
+        for answer in [
+            call("ann", "email.accounts", serde_json::json!({})).await,
+            call(
+                "ann",
+                "email.read",
+                serde_json::json!({ "account": "work", "uid": 1, "folder": "INBOX" }),
+            )
+            .await,
+        ] {
+            assert!(!answer.contains("bob@co.example"), "{answer}");
+            assert!(!answer.contains("bobs-pw"), "{answer}");
+        }
+    }
+
+    /// Each person's call naming no account uses their own default, on the
+    /// one email skill whoever loaded it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_person_s_email_default_is_their_own() {
+        use workforce_agent::runner::CURRENT_USER_ID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Vault::open(&dir.path().join("agent"), "k").unwrap());
+        let global = Arc::new(Vault::open(&dir.path().join("global"), "k").unwrap());
+        for (who, default) in [("bob", "work"), ("ann", "home")] {
+            for account in ["work", "home"] {
+                [
+                    ("username", format!("{who}@{account}.example")),
+                    ("password", "pw".to_string()),
+                    ("imap_host", "127.0.0.1".to_string()),
+                    ("smtp_host", "127.0.0.1".to_string()),
+                ]
+                .into_iter()
+                .for_each(|(key, value)| {
+                    agent
+                        .set(
+                            &format!("users/{who}/skills/email/accounts/{account}/{key}"),
+                            &value,
+                        )
+                        .unwrap()
+                });
+            }
+            agent
+                .set(
+                    &format!("users/{who}/skills/email/default_account"),
+                    default,
+                )
+                .unwrap();
+        }
+        agent.set("skills/email/default_account", "work").unwrap();
+        let mut config = WorkforceConfig::default();
+        config.hub.data_dir = dir.path().to_string_lossy().into_owned();
+        let registry = ToolRegistry::new();
+        CURRENT_USER_ID
+            .sync_scope("bob".to_string(), || {
+                load_skill_from_vault("email", agent, Some(global), &config, &registry)
+            })
+            .unwrap();
+        let accounts = registry.get("email.accounts").expect("loaded");
+        let default_of = |who: &'static str| {
+            let accounts = Arc::clone(&accounts);
+            CURRENT_USER_ID.scope(who.to_string(), async move {
+                let listed = accounts.execute(serde_json::json!({})).await.unwrap();
+                listed.output["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|account| account["default"] == true)
+                    .map(|account| account["account"].as_str().unwrap().to_string())
+            })
+        };
+
+        assert_eq!(default_of("bob").await.as_deref(), Some("work"));
+        assert_eq!(default_of("ann").await.as_deref(), Some("home"));
+    }
+
+    /// Email's hint names as the default only an account the agent pins:
+    /// a shared default is no one's when they have their own.
+    #[test]
+    fn the_email_hint_names_only_a_pinned_default() {
+        use workforce_common::credential_pin::{PinSource, TierPin};
+        struct Pinned;
+        impl PinSource for Pinned {
+            fn pin(&self, _: &str) -> TierPin {
+                TierPin::All
+            }
+            fn default_instance(&self, connector: &str) -> Option<String> {
+                (connector == "email").then(|| "team".to_string())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Vault::open(&dir.path().join("agent"), "k").unwrap());
+        let global = Arc::new(Vault::open(&dir.path().join("global"), "k").unwrap());
+        for account in ["team", "ops"] {
+            for (key, value) in [
+                ("username", format!("{account}@co.example")),
+                ("password", "pw".to_string()),
+                ("imap_host", "127.0.0.1".to_string()),
+                ("smtp_host", "127.0.0.1".to_string()),
+            ] {
+                global
+                    .set(&format!("skills/email/accounts/{account}/{key}"), &value)
+                    .unwrap();
+            }
+        }
+        global.set("skills/email/default_account", "ops").unwrap();
+        let mut config = WorkforceConfig::default();
+        config.hub.data_dir = dir.path().to_string_lossy().into_owned();
+        let hint = |registry: &ToolRegistry| {
+            load_skill_from_vault(
+                "email",
+                Arc::clone(&agent),
+                Some(Arc::clone(&global)),
+                &config,
+                registry,
+            )
+            .unwrap()
+            .context_hint
+            .unwrap()
+        };
+
+        let unpinned = hint(&ToolRegistry::new());
+        assert!(!unpinned.contains("(default)"), "{unpinned}");
+
+        let pinned = ToolRegistry::new();
+        pinned.credential_pins().fill(Arc::new(Pinned));
+        let pinned = hint(&pinned);
+        assert!(
+            pinned.contains("\"team\" = team@co.example (default)"),
+            "{pinned}"
+        );
+        assert!(!pinned.contains("ops@co.example (default)"), "{pinned}");
+    }
+
+    /// What a hub is said to register of a skill is what loading it there
+    /// registers: on Desk and on a server, for the skills whose tools differ.
+    #[test]
+    fn the_tools_a_skill_registers_here_are_what_its_load_registers() {
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        for config in [desk(), WorkforceConfig::default()] {
+            for skill in ["google", "freeagent", "browser"] {
+                let names = loaded(skill, &two_of_each(), &config, &ToolRegistry::new()).tool_names;
+                let here = skill_tool_names_here(skill, &config)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                assert_eq!(
+                    sorted(names),
+                    sorted(here),
+                    "{skill} on desk: {}",
+                    config.desk.enabled
+                );
+            }
         }
     }
 

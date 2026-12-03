@@ -5,10 +5,10 @@ use crate::turn_loop::prompt::{
     format_named_secret_block, VoiceSurface, DICTATED_TURN_NOTE, FOOTER_TOTAL_MAX_BYTES,
 };
 use crate::turn_loop::{
-    adapter_contributes_worker_reads, add_redacted_assistant_message, apply_recall_recency_boost,
-    classify_context_type, code_context_eligible, dedupe_recall_keep_best, digest_turn_admits,
-    footer_segments, format_pinned_memories, format_thread_history, fuse_recall_query,
-    observe_replay_prefix, observe_system_prefix, origin_default_max_rounds, plan_turn_extraction,
+    add_redacted_assistant_message, apply_recall_recency_boost, classify_context_type,
+    code_context_eligible, dedupe_recall_keep_best, digest_turn_admits, footer_segments,
+    format_pinned_memories, format_thread_history, fuse_recall_query, observe_replay_prefix,
+    observe_system_prefix, origin_default_max_rounds, plan_turn_extraction,
     post_answer_reviews_eligible, recall_injection_suppressed, resolve_max_rounds,
     run_as_principal, should_inject_session_intro, voice_mode_directive, without_request_unless,
     GroundingOutcome,
@@ -606,6 +606,15 @@ fn footer_is_empty_when_nothing_fired() {
 
 #[test]
 fn worker_preloads_only_read_only_service_adapters() {
+    let reads = crate::turn_loop::worker::worker_reads();
+    let adapter_contributes_worker_reads = |adapter: &str| {
+        crate::skill_loader::static_skill_tool_names(adapter)
+            .into_iter()
+            .any(&reads)
+    };
+    assert!(workforce_skills::adapters::read_only_adapter_tools()
+        .into_iter()
+        .all(&reads));
     // The read-only service adapters a worker/investigate fan-out needs are
     // pre-loaded into the shared registry before the worker snapshot, since
     // a worker can't `system.enable_skill` them itself. Each must report it

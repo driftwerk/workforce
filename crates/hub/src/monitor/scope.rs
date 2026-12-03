@@ -541,6 +541,75 @@ mod tests {
         }
     }
 
+    fn on_inbox() -> MonitorMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": "inbox",
+            "name": "Inbox watch",
+            "source": { "tool": "email.inbox", "items": "/messages", "item_id": "/uid" },
+            "action": { "type": "agent_task", "prompt": "Summarise it.", "deliver_to": "#ops" },
+        }))
+        .unwrap()
+    }
+
+    /// The incident's state: Bob's own account is in the vault, and email
+    /// was loaded outside anyone's scope, with its setup wizard alone. His
+    /// inbox monitor's turn is offered his mail's reads, and no mail write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_alert_turn_is_offered_its_sources_reads_from_the_owners_own_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, server) = crate::serve::testing::service_on_mock_llm(tmp.path()).await;
+        let vault = service.vault.clone().expect("agent vault");
+        [
+            ("username", "bob@example.com"),
+            ("password", "pw"),
+            ("imap_host", "imap.example.com"),
+            ("smtp_host", "smtp.example.com"),
+        ]
+        .into_iter()
+        .for_each(|(key, value)| {
+            vault
+                .set(
+                    &format!("users/bob/skills/email/accounts/work/{key}"),
+                    value,
+                )
+                .unwrap();
+        });
+        crate::skill_loader::load_and_track(
+            "email",
+            Arc::clone(&vault),
+            service.global_vault.clone(),
+            &service.config,
+            &service.tools,
+            &service.skill_state,
+            "vault",
+        )
+        .unwrap();
+        assert!(
+            service.tools.get("email.read").is_none(),
+            "the incident's state"
+        );
+
+        MonitorTurn::new(&on_inbox(), &posts(), &[])
+            .run(
+                &service,
+                "monitor:inbox:1",
+                "Alert on mail",
+                Some("C1"),
+                Some("bob"),
+            )
+            .await
+            .unwrap();
+
+        let offered = crate::serve::testing::offered_tools(&server).await.concat();
+        let offers = |tool: &str| offered.contains(&workforce_agent::runner::to_llm_name(tool));
+        for tool in workforce_skills::adapters::email::READ_TOOLS {
+            assert!(offers(tool), "{tool} is not offered: {offered:?}");
+        }
+        for tool in workforce_skills::adapters::email::WRITE_TOOLS {
+            assert!(!offers(tool), "{tool} is offered: {offered:?}");
+        }
+    }
+
     #[test]
     fn the_default_set_reads_and_delivers_and_does_nothing_else() {
         let tools = turn_tools(&posts(), &[]);
