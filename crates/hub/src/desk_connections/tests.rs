@@ -153,6 +153,9 @@ struct Github {
     outcome: Mutex<&'static str>,
 }
 
+const CF_GOOD: &str = "cfut_user0token0000000000000000000000000000000000";
+const CF_ACCOUNT: &str = "cfat_account0token000000000000000000000000000000";
+const CF_ACCOUNT_ID: &str = "0123456789abcdef0123456789abcdef";
 const BS_GOOD: &str = "bsk_readonly0000000000000000000";
 const BS_WRITES: &str = "bsk_canwrite0000000000000000000";
 /// Whose a fake provider's token is: `at-<who>`, `rt-<who>`, a rotated
@@ -239,8 +242,55 @@ async fn freeagent_company(h: HeaderMap) -> Response {
     }
 }
 
+fn cloudflare_bearer(h: &HeaderMap) -> Option<&str> {
+    h.get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+fn cloudflare_answer(result: Option<Value>) -> Response {
+    match result {
+        Some(result) => Json(json!({ "success": true, "errors": [], "messages": [], "result": result }))
+            .into_response(),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "success": false, "errors": [{ "code": 1000, "message": "Invalid API Token" }], "messages": [], "result": null })),
+        )
+            .into_response(),
+    }
+}
+
 async fn services(github: Arc<Github>) -> Services {
+    let active = || json!({ "id": "tok-1", "status": "active" });
     let app = Router::new()
+        .route(
+            "/cloudflare/user/tokens/verify",
+            get(move |h: HeaderMap| async move {
+                cloudflare_answer((cloudflare_bearer(&h) == Some(CF_GOOD)).then(active))
+            }),
+        )
+        .route(
+            "/cloudflare/accounts",
+            get(|h: HeaderMap| async move {
+                cloudflare_answer(
+                    matches!(cloudflare_bearer(&h), Some(CF_GOOD | CF_ACCOUNT)).then(|| {
+                        json!([{ "id": CF_ACCOUNT_ID, "name": "Acme Test", "type": "standard" }])
+                    }),
+                )
+            }),
+        )
+        .route(
+            "/cloudflare/accounts/{id}/tokens/verify",
+            get(
+                move |axum::extract::Path(id): axum::extract::Path<String>, h: HeaderMap| async move {
+                    cloudflare_answer(
+                        (cloudflare_bearer(&h) == Some(CF_ACCOUNT) && id == CF_ACCOUNT_ID)
+                            .then(active),
+                    )
+                },
+            ),
+        )
         .route(
             "/banksync/whoami",
             get(|h: HeaderMap| async move {
@@ -371,6 +421,7 @@ async fn services(github: Arc<Github>) -> Services {
         linear_api: base.clone(),
         slack_api: base.clone(),
         datadog_api: Some(base.clone()),
+        cloudflare_api: format!("{base}/cloudflare"),
         bank_api: format!("{base}/banksync"),
         bank_limiter: Default::default(),
         google_auth: format!("{base}/auth"),
@@ -3828,6 +3879,85 @@ mod setups {
             .unwrap();
         assert!(keep.description().contains("stuck"));
     }
+
+    #[tokio::test]
+    async fn a_cloudflare_setup_opens_the_token_page_and_hides_both_token_pages() {
+        use workforce_skills::adapters::browser::keys;
+        setup::register_key_pages();
+        let (_h, s) = setups().await;
+        let allan = caller("allan");
+        s.start(&allan, "cloudflare", Some("Production"), None, false)
+            .await
+            .unwrap();
+        let page = s.browser_page(&allan, "cloudflare").unwrap();
+        assert_eq!(page.origin, "https://dash.cloudflare.com");
+        for at in [
+            "https://dash.cloudflare.com/profile/api-tokens",
+            "https://dash.cloudflare.com/0123456789abcdef0123456789abcdef/api-tokens",
+        ] {
+            assert!(keys::matches(&page, at), "{at}");
+            assert!(keys::is_key_page(at), "{at}");
+        }
+        assert!(!keys::matches(&page, "https://dash.cloudflare.com/profile"));
+        assert!(!keys::is_key_page("https://dash.cloudflare.com/profile"));
+        assert!(keys::shaped(&page, CF_GOOD));
+        assert!(!keys::shaped(&page, "cfut_short"));
+    }
+
+    #[tokio::test]
+    async fn a_cloudflare_account_id_is_kept_only_when_it_is_32_hex() {
+        let (_h, s) = setups().await;
+        let allan = caller("allan");
+        let cf = s
+            .start(&allan, "cloudflare", Some("Production"), None, false)
+            .await
+            .unwrap();
+        for bad in [
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdefa",
+            "0123456789abcdef0123456789abcdeg",
+            "../0123456789abcdef0123456789abc",
+        ] {
+            assert!(s.keep(&allan, &cf.id, "account_id", bad).is_err(), "{bad}");
+        }
+        s.keep(
+            &allan,
+            &cf.id,
+            "account_id",
+            " 0123456789ABCDEF0123456789abcdef ",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_held_cloudflare_token_is_shaped_like_one() {
+        let held = |token: &'static str| async move {
+            let (_h, s) = setups().await;
+            let allan = caller("allan");
+            s.start(&allan, "cloudflare", Some("Production"), None, false)
+                .await
+                .unwrap();
+            s.keep_key(
+                &allan,
+                "cloudflare",
+                None,
+                "https://dash.cloudflare.com",
+                "/profile/api-tokens",
+                Secret::new(token.into()),
+            )
+            .is_ok()
+        };
+        for token in [
+            CF_GOOD,
+            CF_ACCOUNT,
+            "Ab3dEf6hIj9lMn2pQr5tUv8xYz1bCd4fGh7jKl0n",
+        ] {
+            assert!(held(token).await, "{token}");
+        }
+        for token in ["abc", "0123456789abcdef0123456789abcdef01234567"] {
+            assert!(!held(token).await, "{token}");
+        }
+    }
 }
 
 #[test]
@@ -4913,4 +5043,63 @@ async fn the_documents_folder_is_said_only_to_the_hubs_person_and_never_made() {
     .unwrap();
     assert_eq!(body["state"], "not_a_folder");
     assert_eq!(body["exists"], false);
+}
+
+fn cloudflare(token: &str, account_id: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("api_token".to_string(), token.to_string()),
+        ("account_id".to_string(), account_id.to_string()),
+    ])
+}
+
+#[tokio::test]
+async fn a_cloudflare_token_is_checked_and_names_its_account() {
+    let h = hub().await;
+    assert_eq!(
+        h.c.services
+            .check("cloudflare", SARAH, &cloudflare(CF_GOOD, ""))
+            .await,
+        Found::Works {
+            account: "Acme Test".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_bad_cloudflare_token_is_refused_in_cloudflares_words() {
+    let h = hub().await;
+    let found =
+        h.c.services
+            .check(
+                "cloudflare",
+                SARAH,
+                &cloudflare("cfut_not0the0token000000000000000000000000000000", ""),
+            )
+            .await;
+    assert_eq!(
+        found,
+        Found::Refused("Cloudflare says [1000] Invalid API Token".into())
+    );
+    assert!(matches!(
+        h.c.services
+            .check("cloudflare", SARAH, &cloudflare(CF_GOOD, "not-an-id"))
+            .await,
+        Found::Refused(ref why) if why.contains("32 hexadecimal")
+    ));
+}
+
+#[tokio::test]
+async fn an_account_token_is_checked_at_its_account() {
+    let h = hub().await;
+    for account_id in ["", CF_ACCOUNT_ID] {
+        assert_eq!(
+            h.c.services
+                .check("cloudflare", SARAH, &cloudflare(CF_ACCOUNT, account_id))
+                .await,
+            Found::Works {
+                account: "Acme Test".into()
+            },
+            "{account_id}"
+        );
+    }
 }

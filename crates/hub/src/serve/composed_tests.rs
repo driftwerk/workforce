@@ -231,6 +231,8 @@ fn worker_tool_allowlist_excludes_action_and_control_tools() {
         "jira.get_issue",
         "linear.issue_search",
         "metabase.card_query",
+        "cloudflare.zones_list",
+        "cloudflare.analytics_query",
     ] {
         assert!(
             crate::mcp::matches_any(allowed, &patterns),

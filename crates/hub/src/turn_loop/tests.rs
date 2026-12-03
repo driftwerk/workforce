@@ -612,7 +612,13 @@ fn worker_preloads_only_read_only_service_adapters() {
     // contributes worker-usable read tools, or `ensure_worker_adapters_loaded_as`
     // would skip it and leave the worker stranded (driftwerk-prod 2026-06-10).
     for adapter in [
-        "linear", "jira", "datadog", "metabase", "postmark", "sendgrid",
+        "linear",
+        "jira",
+        "datadog",
+        "cloudflare",
+        "metabase",
+        "postmark",
+        "sendgrid",
     ] {
         assert!(
             adapter_contributes_worker_reads(adapter),

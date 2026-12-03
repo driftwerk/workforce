@@ -809,6 +809,69 @@ After adding or changing credentials, call system.enable_skill('datadog') to rel
             default_config_template: "",
         },
         BuiltinSkillMeta {
+            name: "cloudflare",
+            description: "Read Cloudflare zone and account analytics (traffic, cache, status codes, firewall events); read only",
+            required_credentials: &[
+                CredentialMeta {
+                    vault_path: "skills/cloudflare/api_token",
+                    description: "Cloudflare API token (read-only analytics)",
+                    required: true,
+                },
+                CredentialMeta {
+                    vault_path: "skills/cloudflare/account_id",
+                    description: "Cloudflare account ID (32 hex); needed for account-owned tokens and account analytics",
+                    required: false,
+                },
+            ],
+            tool_prefix: "cloudflare",
+            default_scope: CredScope::Either,
+            managed_by: CredManaged::Manual,
+            setup_hint: "\
+By default vault.set stores credentials in the active user's per-user namespace \
+(users/{uid}/...) — every user must add their own token. Pass scope='agent_shared' \
+on the vault.set calls below only when the user has explicitly said the token is \
+shared across every user of this agent.\n\
+\n\
+On Desk, prefer connections.setup {service: 'cloudflare'}: it makes the token in the \
+person's browser and keeps it.\n\
+\n\
+WARNING: If Cloudflare is already loaded, do NOT overwrite existing credentials.\n\
+Use the multi-account pattern below to add new accounts alongside existing ones.\n\
+\n\
+Recommended (supports multiple accounts):\n\
+  vault.set('skills/cloudflare/accounts/<name>/api_token',  '<token>')\n\
+  vault.set('skills/cloudflare/accounts/<name>/account_id', '<32-hex account id>')   -- optional\n\
+  vault.set('skills/cloudflare/default_account', '<default-name>', scope='agent_specific')  -- only with several accounts\n\
+\n\
+Single account only:\n\
+  vault.set('skills/cloudflare/api_token',  '<token>')\n\
+  vault.set('skills/cloudflare/account_id', '<32-hex account id>')   -- optional\n\
+\n\
+Make the token at https://dash.cloudflare.com/profile/api-tokens: Create Token > \
+Create Custom Token, with Zone > Zone > Read, Zone > Analytics > Read and \
+Account > Account Analytics > Read. An account-owned token, or account analytics, \
+needs the account ID (the 32-character id in the dashboard URL).\n\
+Every tool only reads.\n\
+After adding or changing credentials, call system.enable_skill('cloudflare') to reload.",
+            workspace_vault_prefix: "skills/cloudflare/accounts/",
+            workspace_credentials: &[
+                WorkspaceCredentialMeta {
+                    key: "api_token",
+                    description: "Cloudflare API token",
+                    required: true,
+                    addable: true,
+                },
+                WorkspaceCredentialMeta {
+                    key: "account_id",
+                    description: "Cloudflare account ID (32 hex)",
+                    required: false,
+                    addable: true,
+                },
+            ],
+            supports_config: false,
+            default_config_template: "",
+        },
+        BuiltinSkillMeta {
             name: "bank",
             description: "Read the person's own bank accounts (balances and transactions) through BankSync, read only",
             required_credentials: &[
@@ -1826,6 +1889,11 @@ const DEFAULT_SELECTORS: &[(&str, &str, &str)] = &[
         "Default account name",
     ),
     (
+        "cloudflare",
+        "skills/cloudflare/default_account",
+        "Default account name",
+    ),
+    (
         "metabase",
         "skills/metabase/default_instance",
         "Default instance name",
@@ -2375,6 +2443,7 @@ pub fn static_skill_tool_names(skill_name: &str) -> Vec<&'static str> {
         "linear" => adapters::linear::LinearSkill::tool_names(),
         "jira" => adapters::jira::JiraSkill::tool_names(),
         "datadog" => adapters::datadog::DatadogSkill::tool_names(),
+        "cloudflare" => adapters::cloudflare::CloudflareSkill::tool_names(),
         "bank" => adapters::bank::BankSkill::tool_names(),
         "metabase" => adapters::metabase::MetabaseSkill::tool_names(),
         "xero" => adapters::xero::XeroSkill::tool_names(),
@@ -2435,6 +2504,7 @@ pub fn load_skill_from_vault(
         "linear" => load_linear_from_vault(vault, global_vault, config, registry),
         "jira" => load_jira_from_vault(vault, global_vault, config, registry),
         "datadog" => load_datadog_from_vault(vault, global_vault, config, registry),
+        "cloudflare" => load_cloudflare_from_vault(vault, global_vault, registry),
         "bank" => load_bank_from_vault(vault, global_vault, registry),
         "metabase" => load_metabase_from_vault(vault, global_vault, registry),
         "xero" => load_xero_from_vault(vault, global_vault, config, registry),
@@ -3284,6 +3354,51 @@ fn load_datadog_from_vault(
     }
     info!(
         skill = "datadog",
+        count = names.len(),
+        "Loaded skill from vault"
+    );
+    Ok(SkillLoadResult {
+        tool_names: names,
+        context_hint,
+    })
+}
+
+fn load_cloudflare_from_vault(
+    vault: Arc<Vault>,
+    global_vault: Option<Arc<Vault>>,
+    registry: &ToolRegistry,
+) -> eyre::Result<SkillLoadResult> {
+    use workforce_skills::adapters::cloudflare::{client, CloudflareSkill, DEFAULT_ACCOUNT};
+    const HINT: &str = "Cloudflare: read-only analytics. Find a zone's id with cloudflare.zones_list {name}, then query it with cloudflare.analytics_query; its description has ready query shapes.";
+    let store = layered_user_store(vault, global_vault);
+    let paths = CloudflareSkill::instance_paths();
+    if paths.names(store.as_ref()).is_empty() {
+        eyre::bail!(
+            "No Cloudflare API token. Set skills/cloudflare/api_token (or skills/cloudflare/accounts/<name>/api_token), or on Desk use connections.setup {{service: 'cloudflare'}}."
+        );
+    }
+    let selector = selector(store.as_ref(), "cloudflare", DEFAULT_ACCOUNT);
+    let context_hint = shared_hint(
+        store.as_ref(),
+        &paths,
+        DEFAULT_ACCOUNT,
+        "Cloudflare accounts",
+        "Use the `account` parameter on Cloudflare tools to select one.",
+        Some(HINT.into()),
+    );
+    let skill = CloudflareSkill::with_store(store, selector, client::API);
+    registry.set_instance_source("cloudflare", skill.instance_source());
+    let names: Vec<String> = skill
+        .tools()
+        .into_iter()
+        .map(|tool| {
+            let name = tool.name().to_string();
+            registry.register(tool);
+            name
+        })
+        .collect();
+    info!(
+        skill = "cloudflare",
         count = names.len(),
         "Loaded skill from vault"
     );
@@ -5089,6 +5204,7 @@ mod tests {
             ("linear", "workspaces"),
             ("github", "workspaces"),
             ("datadog", "accounts"),
+            ("cloudflare", "accounts"),
             ("bank", "workspaces"),
             ("metabase", "instances"),
             ("postmark", "workspaces"),
@@ -5712,6 +5828,90 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cloudflare_loads_from_the_agent_tier_alone() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use workforce_skills::adapters::cloudflare::CloudflareSkill;
+        const TOKEN: &str = "cfut_example0000000000000000000000000000000";
+        let agent = new_test_vault();
+        let global = new_test_vault();
+        agent.set("skills/cloudflare/api_token", TOKEN).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user/tokens/verify"))
+            .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "errors": [],
+                "result": { "id": "tok-1", "status": "active" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let verified = CloudflareSkill::with_store(
+            layered_user_store(Arc::clone(&agent), Some(Arc::clone(&global))),
+            None,
+            &server.uri(),
+        )
+        .tools()
+        .into_iter()
+        .find(|t| t.name() == "cloudflare.token_verify")
+        .unwrap()
+        .execute(serde_json::json!({}))
+        .await
+        .unwrap();
+        assert!(verified.success, "{:?}", verified.error);
+        assert!(agent_configured_builtin_skills(Some(&agent), Some(&global))
+            .iter()
+            .any(|s| s == "cloudflare"));
+        let registry = ToolRegistry::new();
+        let loaded = load_skill_from_vault(
+            "cloudflare",
+            agent,
+            Some(global),
+            &WorkforceConfig::default(),
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(loaded.tool_names, CloudflareSkill::tool_names());
+        assert!(!registry.skill_variants().contains_key("cloudflare"));
+        let missing = registry
+            .get("cloudflare.token_verify")
+            .unwrap()
+            .execute(serde_json::json!({ "account": "nope" }))
+            .await
+            .unwrap();
+        let error = missing.error.unwrap_or_default();
+        assert!(error.contains("default"), "{error}");
+    }
+
+    #[test]
+    fn cloudflare_with_no_token_anywhere_is_not_configured_and_does_not_load() {
+        let agent = new_test_vault();
+        let global = new_test_vault();
+        assert!(
+            !agent_configured_builtin_skills(Some(&agent), Some(&global))
+                .iter()
+                .any(|s| s == "cloudflare")
+        );
+        agent
+            .set(
+                "skills/cloudflare/account_id",
+                "0123456789abcdef0123456789abcdef",
+            )
+            .unwrap();
+        let error = load_skill_from_vault(
+            "cloudflare",
+            agent,
+            Some(global),
+            &WorkforceConfig::default(),
+            &ToolRegistry::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("api_token"), "{error}");
+    }
+
     #[test]
     fn static_skill_tool_names_returns_known_adapter_lists() {
         // Spot-check: each built-in adapter the `/cc` MCP wiring relies on
@@ -5720,6 +5920,7 @@ mod tests {
             ("linear", "linear."),
             ("jira", "jira."),
             ("datadog", "datadog."),
+            ("cloudflare", "cloudflare."),
             ("bank", "bank."),
             ("metabase", "metabase."),
             ("xero", "xero."),

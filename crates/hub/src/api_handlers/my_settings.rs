@@ -51,6 +51,7 @@ pub(crate) fn enforce_action_rate_limit(
 const ALLOWED_PREFIXES: &[&str] = &[
     SubscriptionKind::Claude.vault_key(),
     SubscriptionKind::ChatGpt.vault_key(),
+    "skills/cloudflare/",
     "skills/datadog/",
     "skills/email/accounts/",
     "skills/freeagent/workspaces/",
@@ -100,6 +101,7 @@ fn is_member_writable(path: &str) -> bool {
 /// to when no workspace is configured. Drives [`get_integrations`].
 const SCOPE_PROBES: &[(&str, &str)] = &[
     ("bank", "skills/bank/api_key"),
+    ("cloudflare", "skills/cloudflare/api_token"),
     ("datadog", "skills/datadog/api_key"),
     ("email", "skills/email/accounts/default/username"),
     (
