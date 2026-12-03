@@ -1,0 +1,15 @@
+[monitor]
+id = "cloudflare-security-example-com"
+name = "Cloudflare security: example.com"
+description = "Unusual firewall activity on example.com."
+[monitor.source]
+tool = "cloudflare.security_events"
+input = { zone = "<zone id from cloudflare.zones_list>", minutes = 15 }
+every_secs = 900
+items = "/findings"
+item_id = "/id"
+text = "/summary"
+[monitor.action]
+type = "notify"
+target = "@<their user id>"
+template = "Cloudflare, example.com: {{text}}"

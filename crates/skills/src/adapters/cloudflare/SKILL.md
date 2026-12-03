@@ -1,11 +1,12 @@
 # Cloudflare analytics (read only)
 
-Four tools over Cloudflare's GraphQL Analytics API. None can change anything.
+Five tools over Cloudflare's GraphQL Analytics API. None can change anything.
 
 ## Flow
 1. `cloudflare.zones_list {name: "example.com"}`: the zone's `id` is its `zoneTag`. Never guess one.
 2. `cloudflare.analytics_query` with `$zoneTag`, or `$accountTag` (filled from the connection's account_id when set, else an id from `cloudflare.accounts_list`).
 3. Unsure of a dataset's limits? Query its `settings` node first.
+4. Watching for attacks: `cloudflare.security_events` (its description has the monitor recipe).
 
 ## Time and limits
 - `date_geq`/`date_leq` (`$since: Date`, YYYY-MM-DD) on `…1dGroups`; `datetime_geq`/`datetime_lt` (`$since: Time`, RFC 3339) on `…1hGroups` and adaptive datasets.

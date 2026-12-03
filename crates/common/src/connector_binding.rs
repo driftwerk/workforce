@@ -481,6 +481,7 @@ const NAMED: &[(&str, bool)] = &[
     ("bank.balances", true),
     ("bank.transactions", true),
     ("cloudflare.token_verify", true),
+    ("cloudflare.security_events", true),
     ("linear.workspaces", true),
     ("linear.viewer", true),
     ("linear.upload_read", true),
@@ -600,6 +601,7 @@ mod tests {
             "cloudflare.accounts_list",
             "cloudflare.zones_list",
             "cloudflare.analytics_query",
+            "cloudflare.security_events",
         ] {
             assert!(is_read(read), "{read} reads");
         }

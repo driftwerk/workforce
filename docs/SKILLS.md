@@ -227,13 +227,13 @@ See [DATADOG.md](DATADOG.md) for the full guide: time-range parsing, pagination,
 
 #### Cloudflare
 
-Read Cloudflare zone and account analytics (traffic, cache, status codes, firewall events) over the GraphQL Analytics API, across several Cloudflare accounts. Nothing at Cloudflare can change.
+Read Cloudflare zone and account analytics (traffic, cache, status codes, firewall events) over the GraphQL Analytics API, across several Cloudflare accounts, and watch a zone for attacks with a monitor. Nothing at Cloudflare can change.
 
 | Field | Value |
 |-------|-------|
 | Skill name | `cloudflare` |
 | Tool prefix | `cloudflare.*` |
-| Tools loaded | 4 |
+| Tools loaded | 5 |
 | Required credentials | `skills/cloudflare/api_token` (`skills/cloudflare/account_id` optional) |
 | Multi-tenant | Yes — named accounts selected via an `account` tool parameter |
 | Auth | `Authorization: Bearer` API token (user-owned `cfut_…` or account-owned `cfat_…`) |
@@ -263,7 +263,7 @@ Make the token at https://dash.cloudflare.com/profile/api-tokens (Create Token �
 
 An account-owned token, or account analytics, needs the account ID (the 32-character id in the dashboard URL). When an account token sees exactly one account, the adapter finds it itself.
 
-**Tools (4):**
+**Tools (5):**
 
 | Tool | Description |
 |------|-------------|
@@ -271,6 +271,7 @@ An account-owned token, or account analytics, needs the account ID (the 32-chara
 | `cloudflare.accounts_list` | Accounts the token can see (id, name, type) |
 | `cloudflare.zones_list` | Zones and their 32-character ids; `name` resolves one domain to its `zoneTag` |
 | `cloudflare.analytics_query` | A read-only GraphQL Analytics query; its description carries ready query shapes |
+| `cloudflare.security_events` | A zone's unusual firewall activity in the last whole window (spikes, new rules firing, one IP or network hammering) as findings with stable ids, built for a source monitor to poll; its description carries the monitor recipe |
 
 See [the Cloudflare adapter page](../end-user-docs/adapters/cloudflare.mdx) for configuration, example prompts and troubleshooting.
 

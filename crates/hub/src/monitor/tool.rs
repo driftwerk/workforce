@@ -958,6 +958,62 @@ template = "saw: {{text}}"
         assert_eq!(bad.output["valid"], serde_json::json!(false));
     }
 
+    #[test]
+    fn the_cloudflare_security_recipe_is_a_source_monitor_that_alerts_once_per_finding() {
+        use workforce_orchestrator::monitor::{observe, CompiledCondition, ObservedState};
+        use workforce_skills::adapters::cloudflare::MONITOR_RECIPE;
+
+        let validated = handle_validate(
+            serde_json::from_value(input("validate", None, Some(MONITOR_RECIPE), None)).unwrap(),
+            Instant::now(),
+        );
+        assert_eq!(
+            validated.output["valid"],
+            serde_json::json!(true),
+            "{}",
+            validated.output
+        );
+        let def = MonitorDefinition::from_toml(MONITOR_RECIPE).unwrap();
+        let source = def.monitor.source().unwrap();
+        assert_eq!(source.tool, "cloudflare.security_events");
+        let condition = CompiledCondition::compile(&def.monitor.condition().unwrap()).unwrap();
+        let finding = |id: &str, events: u64| serde_json::json!({ "id": id, "events": events, "summary": format!("{id}: {events} requests") });
+        let poll = |findings: Vec<serde_json::Value>, previous: Option<&ObservedState>| {
+            let output = serde_json::json!({ "zone": "00112233445566778899aabbccddeeff", "findings": findings });
+            observe(source, &condition, &output, previous, Utc::now(), 100).unwrap()
+        };
+        let fired = |outcome: &workforce_orchestrator::monitor::Outcome| {
+            outcome
+                .fires
+                .iter()
+                .map(|fire| (fire.key.clone(), fire.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        let rule = "rule:passed:firewallmanaged:6179ae15";
+        let ip = "ip:passed:203.0.113.9";
+
+        let first = poll(vec![finding(rule, 45)], None);
+        assert!(first.fires.is_empty());
+        let second = poll(
+            vec![finding(rule, 90), finding(ip, 140)],
+            Some(&first.state),
+        );
+        assert_eq!(
+            fired(&second),
+            vec![(ip.to_string(), format!("{ip}: 140 requests"))]
+        );
+        let third = poll(vec![finding(rule, 90)], Some(&second.state));
+        assert!(third.fires.is_empty());
+        let fourth = poll(
+            vec![finding(rule, 90), finding(ip, 150)],
+            Some(&third.state),
+        );
+        assert_eq!(
+            fired(&fourth),
+            vec![(ip.to_string(), format!("{ip}: 150 requests"))]
+        );
+    }
+
     #[tokio::test]
     async fn save_get_set_enabled_delete_round_trip() {
         let dir = std::env::temp_dir().join(format!("montool-{}", uuid::Uuid::new_v4()));
