@@ -225,6 +225,8 @@ pub struct CrewHub {
     tooled: Mutex<HashMap<String, (Scope, String)>>,
     /// Ask the sync loop to look again now (a config was saved).
     poke: tokio::sync::Notify,
+    /// Whether the sync loop has set the bosses' tools yet ([`Self::synced`]).
+    synced: tokio::sync::watch::Sender<bool>,
     /// The plain turn ends its Act fully boss's fast call handed to its
     /// full turn (`idle`), by session and prompt count: the work turn and
     /// check-in paths take them as any other turn's end ([`Self::rework`]).
@@ -363,6 +365,9 @@ pub struct CrewHub {
     /// Whether the plans' machine sessions were read since the hub started:
     /// until then no plan grant is said ([`machine_grants`]).
     plans_watched: std::sync::atomic::AtomicBool,
+    /// How many passes read the plans' machine sessions.
+    #[cfg(test)]
+    plans_passes: std::sync::atomic::AtomicU64,
     /// Since when Desk has asked for machines' Ungrouped grants, and when
     /// it last did: it carries them.
     ungrouped_asked: Mutex<Option<machine_grants::Asked>>,
@@ -721,6 +726,10 @@ pub(crate) fn fully_given(
 
 /// Why Act fully isn't in force for a moment, at a start: today's spend
 /// isn't read yet.
+/// How long a boss's turn waits for its tools to be first set before it
+/// goes on without them.
+const SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) const FULL_SPEND_UNREAD: &str =
     "Act fully waits until today's spend is read, so it acts within Desk for now.";
 
@@ -829,6 +838,7 @@ impl CrewHub {
             machine_spent: Mutex::default(),
             tooled: Mutex::default(),
             poke: tokio::sync::Notify::new(),
+            synced: tokio::sync::watch::channel(false).0,
             to_work: Mutex::default(),
             rework: tokio::sync::broadcast::channel(64).0,
             refused_steps: Mutex::default(),
@@ -879,6 +889,8 @@ impl CrewHub {
             machine_seen: Mutex::default(),
             machine_plans: Mutex::default(),
             plans_watched: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            plans_passes: std::sync::atomic::AtomicU64::new(0),
             ungrouped_asked: Mutex::default(),
             main_missing: Mutex::default(),
             machine_known: Mutex::default(),
@@ -1140,6 +1152,19 @@ impl CrewHub {
     /// why not in plain words: it chose Act fully, named repositories and a
     /// daily budget, and today's spend in its scope has been read and is
     /// under that budget. Short of any of it, it acts within Desk.
+    /// Returns once the sync loop has first set the bosses' tools, or
+    /// after [`SYNC_WAIT`]: a boss's turn never runs before its tools are
+    /// there.
+    pub(crate) async fn synced(&self) {
+        let mut first = self.synced.subscribe();
+        if tokio::time::timeout(SYNC_WAIT, first.wait_for(|set| *set))
+            .await
+            .is_err()
+        {
+            tracing::warn!("the bosses' tools weren't set in time; a turn goes on without waiting");
+        }
+    }
+
     pub(crate) fn fully<'o>(
         &self,
         agent: &str,

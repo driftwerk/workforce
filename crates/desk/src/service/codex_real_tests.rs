@@ -362,21 +362,55 @@ async fn the_real_codex_asks_desk_and_runs_what_it_allowed() {
     .await;
 }
 
-/// Waits, on `seen` (taken before its turn was asked), for `id`'s turn to
-/// be at work and then over: what it asks to run past its sandbox is
-/// allowed as it asks.
-async fn turn_over(d: &Desk, id: uuid::Uuid, seen: &mut broadcast::Receiver<DeskEvent>) {
+/// Desk's events from `since` on: a turn asked after it is followed on
+/// them ([`turn_over`]).
+struct Watch {
+    seen: broadcast::Receiver<DeskEvent>,
+    since: chrono::DateTime<chrono::Utc>,
+}
+
+fn watch(d: &Desk) -> Watch {
+    Watch {
+        seen: d.events(),
+        since: chrono::Utc::now(),
+    }
+}
+
+/// Whether `id` came to the state it is in at or after `since`.
+fn moved_since(d: &Desk, id: uuid::Uuid, since: chrono::DateTime<chrono::Utc>) -> bool {
+    d.state_since(id).is_some_and(|at| at >= since)
+}
+
+/// What a turn asking to run past its sandbox gets.
+#[derive(Clone, Copy)]
+enum Asks {
+    Allowed,
+    Never,
+}
+
+/// Waits, on `w` (taken before its turn was asked), for `id`'s turn to be
+/// at work and then over, its asks answered as `asks` says.
+async fn turn_over(d: &Desk, id: uuid::Uuid, w: &mut Watch, asks: Asks) {
     let over = async {
         let mut working = false;
         loop {
-            let v = match seen.recv().await {
+            let v = match w.seen.recv().await {
                 Ok(DeskEvent::Session { session }) if session.id == id => *session,
                 Ok(_) => continue,
-                Err(RecvError::Lagged(_)) => d.view(id).unwrap(),
+                // Its states missed: one it came to since is its turn's.
+                Err(RecvError::Lagged(_)) => {
+                    working |= moved_since(d, id, w.since);
+                    d.view(id).unwrap()
+                }
                 Err(RecvError::Closed) => panic!("Desk ended"),
             };
             if let Some(p) = v.pending.as_ref().filter(|p| p.answerable) {
-                let _ = d.decide(id, p.id, Decision::Allow, Some(By::you()));
+                match asks {
+                    Asks::Allowed => {
+                        let _ = d.decide(id, p.id, Decision::Allow, Some(By::you()));
+                    }
+                    Asks::Never => panic!("it asked: {p:?}"),
+                }
             }
             working |= matches!(v.state, SessionState::Working | SessionState::Blocked);
             if working && over(&v) {
@@ -393,12 +427,12 @@ async fn turn_over(d: &Desk, id: uuid::Uuid, seen: &mut broadcast::Receiver<Desk
 /// waits for the turn it starts to end.
 async fn typed(d: &Desk, id: uuid::Uuid, text: &str) {
     let pty = d.0.state.lock().live[&id].pty.clone();
-    let mut seen = d.events();
+    let mut w = watch(d);
     pty.write(text.as_bytes()).unwrap();
     // Apart from the words, so its TUI reads Enter as a send, not a paste.
     tokio::time::sleep(Duration::from_millis(800)).await;
     pty.write(b"\r").unwrap();
-    turn_over(d, id, &mut seen).await;
+    turn_over(d, id, &mut w, Asks::Never).await;
 }
 
 /// What its rollout says its last turn ran in.
@@ -442,12 +476,13 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
         let (d, work, heard) = on_real_codex(pool, &dir, bin).await;
         let mut new = codex_session(&work, true);
         new.prompt = Some("say hello".into());
-        let mut seen = d.events();
+        let mut w = watch(&d);
         let s = d.create(new, None).await.unwrap();
-        turn_over(&d, s.id, &mut seen).await;
-        let up = |d: &Desk| {
+        turn_over(&d, s.id, &mut w, Asks::Never).await;
+        // Up again since `since`, between turns.
+        let up = |d: &Desk, since| {
             let v = d.view(s.id).unwrap();
-            v.live && over(&v)
+            v.live && over(&v) && moved_since(d, s.id, since)
         };
         let said = async |what: &str| {
             d.activity(crate::crew::Filter::All, None, 200)
@@ -459,7 +494,7 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
                 .count()
         };
         const AGAIN: &str = "again in place in the permissions it now runs in";
-        let again_in_place = async |before: usize| {
+        let again_in_place = async |before: usize, since| {
             let end = tokio::time::Instant::now() + Duration::from_secs(60);
             while said(AGAIN).await == before {
                 assert!(
@@ -468,7 +503,7 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            until("it runs again", Duration::from_secs(60), || up(&d)).await;
+            until("it runs again", Duration::from_secs(60), || up(&d, since)).await;
         };
         typed(&d, s.id, "say ok").await;
         ran_in(&d, s.id, "auto_review");
@@ -479,7 +514,7 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
         );
 
         // Taken on between turns: its boss's, every escalation asked.
-        let before = said(AGAIN).await;
+        let (before, since) = (said(AGAIN).await, chrono::Utc::now());
         d.take_on(
             s.id,
             &crate::crew::Party::manager("crew", "Crew"),
@@ -489,16 +524,16 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
         )
         .await
         .unwrap();
-        again_in_place(before).await;
+        again_in_place(before, since).await;
         typed(&d, s.id, "say ok").await;
         ran_in(&d, s.id, "user");
 
         // Released: Approve for me's again.
-        let before = said(AGAIN).await;
+        let (before, since) = (said(AGAIN).await, chrono::Utc::now());
         d.release(s.id, &By::manager("crew", "Crew", "it's done"))
             .await
             .unwrap();
-        again_in_place(before).await;
+        again_in_place(before, since).await;
         typed(&d, s.id, "say ok").await;
         ran_in(&d, s.id, "auto_review");
 
@@ -509,8 +544,9 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
             !d.view(s.id).unwrap().live
         })
         .await;
+        let since = chrono::Utc::now();
         assert_eq!(d.restore(&[s.id], Some(By::you())).await.len(), 1);
-        until("it runs again", Duration::from_secs(60), || up(&d)).await;
+        until("it runs again", Duration::from_secs(60), || up(&d, since)).await;
         typed(&d, s.id, "say ok").await;
         assert!(heard
             .lock()
@@ -529,8 +565,9 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
         .await;
         let kept = d.remove_closed(s.id).await.unwrap().expect("kept");
         d.restore_removed(&kept).await.unwrap();
+        let since = chrono::Utc::now();
         d.resume(s.id, None, Some(By::you())).await.unwrap();
-        until("it runs again", Duration::from_secs(60), || up(&d)).await;
+        until("it runs again", Duration::from_secs(60), || up(&d, since)).await;
         typed(&d, s.id, "say ok").await;
         assert!(heard
             .lock()
@@ -648,10 +685,10 @@ async fn the_real_codex_is_seen_inside_and_its_failed_turn_says_how() {
         let (d, work, _) = on_real_codex(pool, &dir, bin).await;
         let mut new = codex_session(&work, false);
         new.prompt = Some("look inside".into());
-        let mut seen = d.events();
+        let mut w = watch(&d);
         let s = d.create(new, None).await.unwrap();
         // Where its sandbox can't run it, Codex asks to run it outside.
-        turn_over(&d, s.id, &mut seen).await;
+        turn_over(&d, s.id, &mut w, Asks::Allowed).await;
         let page = d.transcript_page(s.id, Default::default()).await.unwrap();
         let turn = page.exchanges.first().expect("its turn").to_string();
         for said in ["look inside", "echo seen-inside", "done"] {

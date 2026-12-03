@@ -227,16 +227,27 @@ pub(crate) fn order_properties(with_job: bool, urgent: bool) -> Value {
     p
 }
 
+/// How long a send is let run before a look takes it as hung and settles
+/// it as any other left being sent.
+const SEND_HUNG: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Each send under way: how many hold it, since when.
+type Holds = Arc<Mutex<HashMap<Uuid, (usize, std::time::Instant)>>>;
+
 /// The assignments this hub is sending now: what a look settles as left
 /// being sent ([`workforce_desk::DeskStore::assignments_reconcile`]) is
-/// never one of them, however long its send takes.
+/// never one of them, unless its send has run past [`SEND_HUNG`].
 #[derive(Default)]
-pub(super) struct Sending(Arc<Mutex<HashSet<Uuid>>>);
+pub(super) struct Sending(Holds);
 
 impl Sending {
-    /// `id` is being sent until what this gives is dropped.
+    /// `id` is being sent until every hold this gives of it is dropped.
     fn hold(&self, id: Uuid) -> Sends {
-        self.0.lock().insert(id);
+        self.0
+            .lock()
+            .entry(id)
+            .and_modify(|(n, _)| *n += 1)
+            .or_insert((1, std::time::Instant::now()));
         Sends {
             id,
             of: Arc::clone(&self.0),
@@ -244,19 +255,30 @@ impl Sending {
     }
 
     fn now(&self) -> Vec<Uuid> {
-        self.0.lock().iter().copied().collect()
+        self.0
+            .lock()
+            .iter()
+            .filter(|(_, (_, since))| since.elapsed() < SEND_HUNG)
+            .map(|(id, _)| *id)
+            .collect()
     }
 }
 
-/// One assignment of [`Sending`], let go however its send ends.
+/// One hold of an assignment of [`Sending`], let go however its send ends.
 pub(super) struct Sends {
     id: Uuid,
-    of: Arc<Mutex<HashSet<Uuid>>>,
+    of: Holds,
 }
 
 impl Drop for Sends {
     fn drop(&mut self) {
-        self.of.lock().remove(&self.id);
+        if let std::collections::hash_map::Entry::Occupied(mut held) = self.of.lock().entry(self.id)
+        {
+            held.get_mut().0 -= 1;
+            if held.get().0 == 0 {
+                held.remove();
+            }
+        }
     }
 }
 
@@ -1326,6 +1348,7 @@ impl CrewHub {
     /// picture as it was when it was held; if the picture moved, the boss
     /// decides again. One relayed to a machine is relayed now.
     pub(super) async fn release_held(self: &Arc<Self>, id: Uuid, answer: Option<String>) {
+        let _sends = self.sending.hold(id);
         let store = self.desk.store();
         let Ok(Some(a)) = store.assignment_release(id, answer.as_deref()).await else {
             return;

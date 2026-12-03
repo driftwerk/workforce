@@ -96,6 +96,19 @@ impl DeskStore {
         Ok(())
     }
 
+    /// Takes back that Desk is done with `session`'s review: what kept it
+    /// from closing it is to pass, so it is looked at again.
+    pub async fn pr_review_unsettle(&self, session: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE pr_review_sessions SET settled_at = NULL WHERE session_id = $1",
+                &[&session],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// The review sessions `boss` started at a head that Desk isn't done
     /// with yet.
     pub async fn pr_reviews_unsettled(&self, boss: &str) -> Result<Vec<ReviewLink>> {

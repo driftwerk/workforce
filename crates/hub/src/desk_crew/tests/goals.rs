@@ -964,13 +964,13 @@ async fn a_dropped_goal_ticket_waits_for_the_person() {
 }
 
 /// Waits for a pass of the plans' loop to read the plans' machine
-/// sessions again: what it keeps of them is what they are now, and a pass
-/// that read them before is over.
+/// sessions again, from its start: the pass under way may have read them
+/// before, so two more.
 async fn plans_read_again(crew: &CrewHub) {
     use std::sync::atomic::Ordering;
-    crew.plans_watched.store(false, Ordering::Release);
+    let from = crew.plans_passes.load(Ordering::Acquire);
     eventually("the plans' machine sessions read again", async || {
-        crew.plans_watched.load(Ordering::Acquire).then_some(())
+        (crew.plans_passes.load(Ordering::Acquire) >= from + 2).then_some(())
     })
     .await;
 }

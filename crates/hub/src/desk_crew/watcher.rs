@@ -1542,6 +1542,7 @@ pub(super) fn finished_session(event: &Event) -> Option<uuid::Uuid> {
 pub(super) async fn sync_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
     loop {
         crew.sync().await;
+        crew.synced.send_replace(true);
         tokio::select! {
             () = cancel.cancelled() => return,
             () = crew.poke.notified() => {}

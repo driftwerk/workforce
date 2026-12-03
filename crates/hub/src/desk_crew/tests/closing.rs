@@ -431,10 +431,7 @@ async fn asked_to_close_a_boss_ends_what_it_let_go_as_done_and_never_what_it_no_
         let clean = base.join("acme-web");
         repo(&clean, "git@github.com:acme/acme-web.git");
         let by_boss = By::manager("desk", &boss.name, "Its work is done.");
-        let release = eventually("the overseer's tools", async || {
-            overseer.tools.get("crew.release")
-        })
-        .await;
+        let release = overseer.tools.get("crew.release").unwrap();
         let mut done = Vec::new();
         for (name, how) in [("started", How::Started), ("handed", How::Handed)] {
             let s = finished(&d, &crew, &base, &clean, name, &boss, how).await;

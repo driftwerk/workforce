@@ -2285,6 +2285,9 @@ impl CrewHub {
         }
         self.plans_watched
             .store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(test)]
+        self.plans_passes
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         for (machine, sessions) in on {
             {
                 let mut read = self.machine_read.lock();

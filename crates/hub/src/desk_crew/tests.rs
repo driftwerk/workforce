@@ -1017,6 +1017,7 @@ async fn overseeing_on(
     all.extend(crew_agents.iter().cloned());
     let state = hub(&all);
     let crew = CrewHub::start(state, d.clone(), timing, CancellationToken::new());
+    crew.synced().await;
     let dm = overseer
         .sessions
         .get_or_create(DESK_CHANNEL, PERSON, "desk")
