@@ -1,5 +1,6 @@
 pub mod client;
 pub mod graphql;
+pub mod security;
 pub mod tools;
 
 use std::sync::Arc;
@@ -15,12 +16,16 @@ pub const READ_TOOLS: &[&str] = &[
     "cloudflare.accounts_list",
     "cloudflare.zones_list",
     "cloudflare.analytics_query",
+    "cloudflare.security_events",
 ];
 
 pub const WRITE_TOOLS: &[&str] = &[];
 
-/// What visitors to a zone wrote (paths, user agents, referers) reaches the model here.
-pub const OUTSIDE_READS: &[&str] = &["cloudflare.analytics_query"];
+/// Text nobody vouches for reaches the model here: what visitors sent (paths, user agents,
+/// referers), rule descriptions and network names.
+pub const OUTSIDE_READS: &[&str] = &["cloudflare.analytics_query", "cloudflare.security_events"];
+
+pub const MONITOR_RECIPE: &str = include_str!("monitor.toml");
 
 pub const DEFAULT_ACCOUNT: &str = "skills/cloudflare/default_account";
 

@@ -233,13 +233,14 @@ mod read_only_adapter_tools_tests {
 #[cfg(all(test, feature = "cloudflare"))]
 mod cloudflare_reads_tests {
     #[test]
-    fn cloudflare_reads_are_worker_safe_and_only_analytics_is_outside_content() {
+    fn cloudflare_reads_are_worker_safe_and_analytics_and_security_are_outside_content() {
         let reads = super::read_only_adapter_tools();
         assert!(super::cloudflare::READ_TOOLS
             .iter()
             .all(|tool| reads.contains(tool)));
         let outside = super::outside_reads();
         assert!(outside.iter().any(|t| t == "cloudflare.analytics_query"));
+        assert!(outside.iter().any(|t| t == "cloudflare.security_events"));
         assert!(!outside.iter().any(|t| t == "cloudflare.zones_list"));
     }
 }

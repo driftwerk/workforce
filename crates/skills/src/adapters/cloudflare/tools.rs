@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use serde_json::{json, Map, Value};
 use tracing::warn;
 use workforce_agent::security::external_content::wrap_external_content;
@@ -12,7 +13,7 @@ use super::client::{
     MAX_PER_PAGE, MIN_PER_PAGE,
 };
 use super::graphql::{self, Answer};
-use super::OUTSIDE_READS;
+use super::{security, OUTSIDE_READS};
 use crate::adapters::utils::{
     coerce_to_u64, unknown_instance, LiveInstances, LIVE_INSTANCE_DESCRIPTION,
 };
@@ -27,6 +28,14 @@ const ANALYTICS_QUERY: &str = concat!(
     "\n\n",
     include_str!("SKILL.md"),
 );
+const SECURITY_EVENTS: &str = concat!(
+    "Watch a zone for unusual Cloudflare firewall activity: spikes, new rules firing, one IP or network hammering. Built for a monitor to poll.",
+    "\n\n",
+    include_str!("SECURITY.md"),
+    "\n```toml\n",
+    include_str!("monitor.toml"),
+    "```\n",
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -34,6 +43,7 @@ pub enum Op {
     AccountsList,
     ZonesList,
     AnalyticsQuery,
+    SecurityEvents,
 }
 
 enum Reply {
@@ -42,11 +52,12 @@ enum Reply {
 }
 
 impl Op {
-    pub const ALL: [Op; 4] = [
+    pub const ALL: [Op; 5] = [
         Op::TokenVerify,
         Op::AccountsList,
         Op::ZonesList,
         Op::AnalyticsQuery,
+        Op::SecurityEvents,
     ];
 
     pub fn name(self) -> &'static str {
@@ -55,6 +66,7 @@ impl Op {
             Op::AccountsList => "cloudflare.accounts_list",
             Op::ZonesList => "cloudflare.zones_list",
             Op::AnalyticsQuery => "cloudflare.analytics_query",
+            Op::SecurityEvents => "cloudflare.security_events",
         }
     }
 
@@ -64,6 +76,7 @@ impl Op {
             Op::AccountsList => ACCOUNTS_LIST,
             Op::ZonesList => ZONES_LIST,
             Op::AnalyticsQuery => ANALYTICS_QUERY,
+            Op::SecurityEvents => SECURITY_EVENTS,
         }
     }
 
@@ -107,12 +120,27 @@ impl Op {
                     json!({ "type": "object", "description": "e.g. {\"zoneTag\": \"<id from zones_list>\", \"since\": \"2026-12-01\", \"until\": \"2026-12-03\"}. accountTag is filled from the connection when the query declares $accountTag" }),
                 ),
             ],
+            Op::SecurityEvents => vec![
+                (
+                    "zone",
+                    json!({ "type": "string", "description": "The zone's 32-character id from cloudflare.zones_list, or its domain" }),
+                ),
+                (
+                    "minutes",
+                    json!({ "type": "integer", "enum": [5, 15, 60], "description": "The window; default 15" }),
+                ),
+                (
+                    "sensitivity",
+                    json!({ "type": "string", "enum": ["low", "medium", "high"], "description": "Default medium" }),
+                ),
+            ],
         }
     }
 
     fn required(self) -> &'static [&'static str] {
         match self {
             Op::AnalyticsQuery => &["query"],
+            Op::SecurityEvents => &["zone"],
             Op::TokenVerify | Op::AccountsList | Op::ZonesList => &[],
         }
     }
@@ -130,23 +158,22 @@ impl Op {
                 }))
             }
             Op::ZonesList => {
-                let name = text(&input, "name").map(|n| n.trim_end_matches('.').to_lowercase());
-                let account = text(&input, "account_id")
-                    .map(account_tag)
-                    .transpose()?
-                    .or_else(|| session.account_id().map(str::to_string));
+                let name = text(&input, "name").map(domain);
                 let query: Vec<(&str, String)> = paged(&input)
                     .into_iter()
-                    .chain(name.clone().map(|n| ("name", n)))
-                    .chain(account.map(|id| ("account.id", id)))
+                    .chain(zone_filters(
+                        &session,
+                        name.as_deref(),
+                        text(&input, "account_id"),
+                    )?)
                     .chain(text(&input, "status").map(|s| ("status", s.to_string())))
                     .collect();
                 let page = session.list("/zones", &query).await?;
                 Ok(listed("zones", &page, slim_zone, || {
-                    match name {
-                    Some(name) => format!("No zone named {name} that this token can read: check the spelling, and that the token has Zone › Zone › Read on it"),
-                    None => "This token can read no zones: it needs Zone › Zone › Read".to_string(),
-                }
+                    name.as_deref().map_or_else(
+                        || "This token can read no zones: it needs Zone › Zone › Read".to_string(),
+                        no_zone_named,
+                    )
                 }))
             }
             Op::AnalyticsQuery => {
@@ -159,6 +186,9 @@ impl Op {
                     Answer::Nothing(message) => Reply::Nothing(message.to_string()),
                 })
             }
+            Op::SecurityEvents => security::run(&session, &input, Utc::now())
+                .await
+                .map(Reply::Found),
         }
     }
 }
@@ -263,8 +293,32 @@ fn result(op: Op, outcome: Result<Reply, CloudflareError>, started: Instant) -> 
     }
 }
 
-fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input[key].as_str().map(str::trim).filter(|v| !v.is_empty())
+}
+
+pub(super) fn domain(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_lowercase()
+}
+
+pub(super) fn zone_filters(
+    session: &Session,
+    name: Option<&str>,
+    account: Option<&str>,
+) -> Result<Vec<(&'static str, String)>, CloudflareError> {
+    let account = account
+        .map(account_tag)
+        .transpose()?
+        .or_else(|| session.account_id().map(str::to_string));
+    Ok(name
+        .map(|name| ("name", name.to_string()))
+        .into_iter()
+        .chain(account.map(|id| ("account.id", id)))
+        .collect())
+}
+
+pub(super) fn no_zone_named(name: &str) -> String {
+    format!("No zone named {name} that this token can read: check the spelling, and that the token has Zone › Zone › Read on it")
 }
 
 fn paged(input: &Value) -> Vec<(&'static str, String)> {

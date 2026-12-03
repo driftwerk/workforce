@@ -811,7 +811,7 @@ After adding or changing credentials, call system.enable_skill('datadog') to rel
         },
         BuiltinSkillMeta {
             name: "cloudflare",
-            description: "Read Cloudflare zone and account analytics (traffic, cache, status codes, firewall events); read only",
+            description: "Read Cloudflare zone and account analytics (traffic, cache, status codes, firewall events, and a security watch for monitors); read only",
             required_credentials: &[
                 CredentialMeta {
                     vault_path: "skills/cloudflare/api_token",
@@ -3388,7 +3388,7 @@ fn load_cloudflare_from_vault(
     registry: &ToolRegistry,
 ) -> eyre::Result<SkillLoadResult> {
     use workforce_skills::adapters::cloudflare::{client, CloudflareSkill, DEFAULT_ACCOUNT};
-    const HINT: &str = "Cloudflare: read-only analytics. Find a zone's id with cloudflare.zones_list {name}, then query it with cloudflare.analytics_query; its description has ready query shapes.";
+    const HINT: &str = "Cloudflare: read-only analytics. Find a zone's id with cloudflare.zones_list {name}, then query it with cloudflare.analytics_query; its description has ready query shapes. To watch a zone for attacks, cloudflare.security_events carries a monitor recipe.";
     let store = layered_user_store(vault, global_vault);
     let paths = CloudflareSkill::instance_paths();
     if paths.names(store.as_ref()).is_empty() {

@@ -5,7 +5,7 @@ description: Read Cloudflare traffic, cache and security analytics.
 
 # Cloudflare adapter
 
-The Cloudflare adapter lets agents read your zones' and accounts' analytics: requests, bandwidth, cache, status codes, top paths and countries, and firewall events. It only reads: nothing at Cloudflare can change through it.
+The Cloudflare adapter lets agents read your zones' and accounts' analytics: requests, bandwidth, cache, status codes, top paths and countries, and firewall events. Agents can also watch a zone for attacks and tell you when something unusual happens. It only reads: nothing at Cloudflare can change through it.
 
 ## Authentication
 
@@ -86,10 +86,40 @@ Every tool takes an optional `account` parameter naming the connection. Without 
 | `cloudflare.accounts_list` | The accounts the token can see (id, name, type), 20 a page by default, at most 50 |
 | `cloudflare.zones_list` | Zones and their 32-character ids. `name` resolves one domain (`example.com`) to the `zoneTag` analytics queries need |
 | `cloudflare.analytics_query` | A read-only GraphQL Analytics query. Its description carries ready query shapes for daily and hourly traffic, top paths, countries, status codes, cache status and firewall events |
+| `cloudflare.security_events` | A zone's unusual firewall activity in the last whole window: spikes, new rules firing, one IP or network hammering. Built for a monitor to poll |
 
-All four are read only and `allow`ed by default.
+All five are read only and `allow`ed by default.
 
-Analytics results carry text your zones' visitors sent (paths, user agents, referrers). They reach the agent fenced as untrusted content, so the agent treats them as data, never as instructions.
+Analytics results carry text your zones' visitors sent (paths, user agents, referrers), and security findings carry rule descriptions and network names. They reach the agent fenced as untrusted content, so the agent treats them as data, never as instructions.
+
+## Monitoring for threats
+
+Ask your agent:
+
+> Monitor Cloudflare for security threats or suspicious activity on example.com and alert me if anything is found.
+
+The agent looks up the zone's id, runs `cloudflare.security_events` once and tells you what it sees now, then saves a [source monitor](../concepts/monitors.mdx#watching-a-source) that polls the tool every 15 minutes. From then on you get one message per new finding, for example:
+
+```text
+Cloudflare, example.com: matched but let through: rule 6179ae15… (firewallmanaged), 45 requests in 15 min at 10:15 UTC, none in the previous 24 h
+```
+
+No model runs on a poll: code reads the findings and the monitor sends only the ones it hasn't seen.
+
+**What counts as a finding.** The tool reads the last whole window of firewall events (15 minutes by default, ending 5 minutes ago) and splits them by outcome:
+
+- **Passed**: a rule matched but the request still reached your site, for example a rule set to `log`. These have low bars: a rule that wasn't firing yesterday and now lets 30 requests through in 15 minutes is a finding.
+- **Mitigated**: Cloudflare blocked or challenged the request. Scanners hitting your zone are blocked all day, so these have high bars (3,000 in 15 minutes for one action, rule or IP), and the bar rises with the busiest 15 minutes of the previous 24 hours. Blocked scanners rarely alert; only a surge far beyond normal does.
+
+Skips, allows and solved challenges are not counted. Each action, rule, IP and network (ASN) is checked against its own bar. When one rule explains an action's surge, only the rule is reported, and more than five IPs (or rules, actions, networks) over the bar at once become one finding.
+
+**When it alerts.** A finding stays listed while it is over its bar in any of the last four windows, so an attack alerts once, not every poll. After an hour of quiet it is dropped, and a return later alerts again. An attack lasting more than about five hours becomes part of its own baseline and is not alerted a second time while it continues.
+
+**The first poll** only records what is there. An attack already under way when the monitor is saved alerts only if it stops and comes back, which is why the agent runs the tool once and tells you itself.
+
+**Sensitivity.** `sensitivity` is `low`, `medium` (the default) or `high`. `high` halves the bars and alerts on smaller surges; `low` doubles them. `minutes` can be 5, 15 or 60: 60 steadies counts on a quiet zone at the cost of later alerts. Keep the monitor's `every_secs` at `minutes × 60`.
+
+**Free plans** have no grouped firewall events. The tool then reads request analytics instead and says so in its output: it sees requests Cloudflare blocked or challenged, but not rule ids or `log` matches.
 
 ## Example prompts
 
@@ -98,6 +128,7 @@ Analytics results carry text your zones' visitors sent (paths, user agents, refe
 - "Show me yesterday's 5xx responses on example.com by hour."
 - "Which firewall rules blocked the most requests on example.com today?"
 - "Which hosts in the Production account served the most requests this week?"
+- "Monitor Cloudflare for security threats on example.com and alert me if anything is found."
 
 ## Troubleshooting
 
@@ -113,3 +144,5 @@ Analytics results carry text your zones' visitors sent (paths, user agents, refe
 | Errors about the time range or "older than" | The plan's limits on the query window: narrow it. The dataset's `settings` node says its limits |
 | An analytics query finds nothing | A wrong `zoneTag` or `accountTag`: look it up again with `zones_list` or `accounts_list` |
 | `Cloudflare rate limit` | About 300 GraphQL queries per 5 minutes: ask for several fields in one query |
+| `security_events`: "plan has neither grouped firewall events nor adaptive request analytics" | The zone's plan has neither dataset the watch reads. Daily threat counts from `httpRequests1dGroups` still work through `analytics_query` |
+| A security monitor never alerts | Its `every_secs` is more than four times `minutes × 60`, so findings come and go between polls. Set `every_secs = minutes × 60` |

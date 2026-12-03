@@ -279,6 +279,7 @@ mod tests {
         "cloudflare.accounts_list",
         "cloudflare.zones_list",
         "cloudflare.analytics_query",
+        "cloudflare.security_events",
         "metabase.card_list",
         "metabase.card_get",
         "metabase.card_query",
