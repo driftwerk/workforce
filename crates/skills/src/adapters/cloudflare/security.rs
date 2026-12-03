@@ -30,6 +30,9 @@ const BENIGN: &[&str] = &[
     "managed_challenge_non_interactive_solved",
     "managed_challenge_interactive_solved",
     "managed_challenge_bypassed",
+    "precursor_interstitial_page_solved",
+    "precursor_interstitial_page_bypassed",
+    "precursor_interstitial_page_issuance_withheld",
 ];
 const MITIGATED: &[&str] = &[
     "block",
@@ -42,6 +45,7 @@ const MITIGATED: &[&str] = &[
     "challenge_failed",
     "jschallenge_failed",
     "managed_challenge_failed",
+    "precursor_interstitial_page_issued",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,8 +164,8 @@ enum Outcome {
 impl Outcome {
     fn of(action: &str) -> Option<Self> {
         match action {
-            benign if BENIGN.contains(&benign) => None,
-            mitigated if MITIGATED.contains(&mitigated) => Some(Self::Mitigated),
+            benign if spelled(BENIGN, benign) => None,
+            mitigated if spelled(MITIGATED, mitigated) => Some(Self::Mitigated),
             _ => Some(Self::Passed),
         }
     }
@@ -177,10 +181,20 @@ impl Outcome {
         match self {
             Self::Passed if action == "log" => "matched but let through".to_string(),
             Self::Passed => format!("let through ({action})"),
-            Self::Mitigated if action.contains("challenge") => "challenged".to_string(),
+            Self::Mitigated if action.contains("challenge") || action.contains("interstitial") => {
+                "challenged".to_string()
+            }
             Self::Mitigated => "blocked".to_string(),
         }
     }
+}
+
+fn spelled(names: &[&str], action: &str) -> bool {
+    names.iter().any(|name| bare(name).eq(bare(action)))
+}
+
+fn bare(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.chars().filter(|&c| c != '_')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,14 +499,16 @@ async fn resolve(session: &Session, zone: &Zone) -> Result<Resolved, CloudflareE
         .list("/zones", &zone_filters(session, Some(name), None)?)
         .await?;
     match page.result.as_slice() {
-        [one] => account_tag(one["id"].as_str().unwrap_or_default()).map(|tag| Resolved {
-            tag,
-            name: Some(name.clone()),
-        }),
+        [one] => account_tag(one["id"].as_str().unwrap_or_default())
+            .map(|tag| Resolved {
+                tag,
+                name: Some(name.clone()),
+            })
+            .map_err(|_| Failed(format!("Cloudflare listed {name} without a zone id"))),
         [] => Err(Invalid(no_zone_named(name))),
-        many => Err(Invalid(format!(
+        _ => Err(Invalid(format!(
             "{} zones this token can read are named {name}: pass the id of the one to watch, from cloudflare.zones_list",
-            many.len()
+            page.total_count
         ))),
     }
 }
@@ -611,15 +627,12 @@ fn keyed(kind: Kind, dataset: &Dataset, bucket: Bucket, row: &Row) -> Option<Key
     let named = |name: &str| dim(name).filter(|value| !value.is_empty());
     let raw_action = dim(dataset.action).unwrap_or_default().to_lowercase();
     let outcome = dataset.outcome(&raw_action)?;
-    let raw_source = dim(dataset.source);
-    if raw_source
-        .as_deref()
-        .is_some_and(|source| dataset.quiet.contains(&source))
-    {
+    let raw_source = dim(dataset.source).unwrap_or_default().to_lowercase();
+    if dataset.quiet.contains(&raw_source.as_str()) {
         return None;
     }
     let action = token(&raw_action);
-    let source = token(&raw_source.unwrap_or_default());
+    let source = token(&raw_source);
     let subject = match kind {
         Kind::Action => Some(Subject::Action {
             action: action.clone(),
@@ -683,7 +696,7 @@ fn number(raw: &str) -> String {
 }
 
 fn hashed(raw: &str) -> String {
-    Sha256::digest(raw.as_bytes())
+    Sha256::digest(raw.to_lowercase().as_bytes())
         .iter()
         .take(8)
         .fold("h".to_string(), |hex, b| format!("{hex}{b:02x}"))

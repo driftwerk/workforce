@@ -339,6 +339,34 @@ fn every_action_has_one_outcome_and_unknown_ones_pass() {
 }
 
 #[test]
+fn an_action_is_classified_however_its_underscores_are_spelled() {
+    for (snake, bare) in [
+        ("challenge_solved", "challengesolved"),
+        (
+            "managed_challenge_non_interactive_solved",
+            "managedchallengenoninteractivesolved",
+        ),
+        ("connection_close", "connectionclose"),
+        (
+            "precursor_interstitial_page_issued",
+            "precursorinterstitialpageissued",
+        ),
+    ] {
+        assert_eq!(Outcome::of(snake), Outcome::of(bare), "{bare}");
+    }
+    assert_eq!(Outcome::of("challengesolved"), None);
+    assert_eq!(Outcome::of("precursorinterstitialpagesolved"), None);
+    assert_eq!(
+        Outcome::of("precursorinterstitialpageissued"),
+        Some(Outcome::Mitigated)
+    );
+    assert_eq!(
+        Outcome::Mitigated.verb("precursor_interstitial_page_issued"),
+        "challenged"
+    );
+}
+
+#[test]
 fn the_bar_is_the_floor_or_the_factor_times_the_usual_level() {
     let medium =
         |kind, outcome, usual| bar(kind, outcome, Sensitivity::Medium, Bucket::Fifteen, usual);
@@ -1179,6 +1207,11 @@ fn request_analytics_drop_quiet_actions_and_sources() {
             vec![
                 request("203.0.113.1", "unknown", "", 90_000),
                 request("203.0.113.2", "none", "unknown", 90_000),
+                request("203.0.113.4", "none", "UNKNOWN", 90_000),
+                grouped_row(
+                    90_000,
+                    json!({ "clientIP": "203.0.113.5", "securityAction": "none", "securitySource": null, "datetimeFifteenMinutes": held_at(3) }),
+                ),
                 request("203.0.113.3", "block", "waf", 3_000),
             ],
         )],

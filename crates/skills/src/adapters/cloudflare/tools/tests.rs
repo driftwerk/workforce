@@ -699,6 +699,25 @@ async fn a_domain_two_zones_share_must_be_given_by_id() {
 }
 
 #[tokio::test]
+async fn a_zone_listed_without_a_usable_id_fails_naming_the_zone() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/zones"))
+        .respond_with(listing(json!([{ "id": "not-an-id" }]), 1, 1, 1))
+        .mount(&server)
+        .await;
+    let ran = flat(&server, "cloudflare.security_events")
+        .execute(json!({ "zone": "example.com" }))
+        .await
+        .unwrap();
+    assert!(!ran.success);
+    assert_eq!(
+        ran.error.unwrap(),
+        "Cloudflare listed example.com without a zone id"
+    );
+}
+
+#[tokio::test]
 async fn a_rate_limit_is_not_mistaken_for_a_plan_without_the_dataset() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
