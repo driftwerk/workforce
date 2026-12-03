@@ -222,26 +222,26 @@ impl ImapConnector {
         })
     }
 
-    /// Takes back what [`ImapConnector::lend`] lent, keeping a client made
-    /// for the account meanwhile over the lent one.
+    /// Takes back what [`ImapConnector::lend`] lent. Its session is kept
+    /// while its config is still what the account resolves to; one lent
+    /// before the account changed (a password rotated while it was out) is
+    /// logged out instead, never putting out a session made for the new one.
     pub fn restore(&mut self, lent: Lent) {
-        if let Some(client) = lent.client {
-            self.keep(lent.key, client);
+        let Some(client) = lent.client else {
+            return;
+        };
+        match self.resolve_config(&lent.key.0) == Some(lent.key.1.clone()) {
+            true => self.keep(lent.key, client),
+            false => disconnect(client),
         }
     }
 
     /// Keep `client` for `key`, unless one is kept for it already (then
-    /// `client` is logged out). Sessions kept for an older config of the
-    /// same mailbox (one account name, username and server: a rotated
-    /// password, a changed port) are logged out and forgotten, as are lanes
-    /// no call holds.
+    /// `client` is logged out). Sessions kept for another config of the
+    /// same mailbox (a rotated password, a changed port) are logged out and
+    /// forgotten, as are their lanes no call holds.
     fn keep(&mut self, key: ClientKey, client: ImapClient) {
-        let older = |(name, config): &ClientKey| {
-            name == &key.0
-                && config != &key.1
-                && config.username == key.1.username
-                && config.imap_host == key.1.imap_host
-        };
+        let older = |kept: &ClientKey| other_config_of(kept, &key);
         let stale: Vec<ClientKey> = self.clients.keys().filter(|k| older(k)).cloned().collect();
         stale
             .iter()
@@ -300,6 +300,15 @@ impl ImapConnector {
             .iter()
             .any(|((n, _), c)| n == name && c.is_connected())
     }
+}
+
+/// Whether `kept` is for another config of `key`'s mailbox: the same
+/// account name, username and server, with other credentials or settings.
+fn other_config_of((name, config): &ClientKey, key: &ClientKey) -> bool {
+    name == &key.0
+        && config != &key.1
+        && config.username == key.1.username
+        && config.imap_host == key.1.imap_host
 }
 
 /// Log a session no longer kept out of its server, off the caller's path.
@@ -505,6 +514,38 @@ mod tests {
         assert!(
             !connector.turns.contains_key(&("work".into(), old)),
             "the old config's lane is gone"
+        );
+    }
+
+    /// A session lent under a password rotated while it was out is logged
+    /// out when it comes back, and the one made since under the new
+    /// password is kept.
+    #[tokio::test]
+    async fn a_session_lent_before_a_rotation_never_puts_out_the_new_one() {
+        let (old, new) = (resolved("old-pw"), resolved("new-pw"));
+        let connector = holding(on_work("old-pw"), &old);
+        let lent = ImapConnector::lend(&connector, "work").await.unwrap();
+        assert!(lent.client.is_some(), "the old session");
+        {
+            let mut connector = connector.lock().await;
+            connector.store = Some(on_work("new-pw"));
+            connector.keep(
+                ("work".into(), new.clone()),
+                ImapClient::unconnected(new.clone()),
+            );
+        }
+
+        connector.lock().await.restore(lent);
+
+        assert_eq!(
+            connector
+                .lock()
+                .await
+                .clients
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![("work".to_string(), new)]
         );
     }
 
