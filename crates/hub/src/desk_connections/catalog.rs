@@ -256,6 +256,21 @@ const DATADOG_FIELDS: &[Field] = &[
     ),
     optional(plain("site", "Site", "us1", "skills/datadog/site", "site")),
 ];
+const CLOUDFLARE_FIELDS: &[Field] = &[
+    secret(
+        "api_token",
+        "API token",
+        "skills/cloudflare/api_token",
+        "api_token",
+    ),
+    optional(plain(
+        "account_id",
+        "Account ID",
+        "32-character id from the dashboard URL",
+        "skills/cloudflare/account_id",
+        "account_id",
+    )),
+];
 const METABASE_FIELDS: &[Field] = &[
     plain(
         "site_url",
@@ -285,6 +300,10 @@ const DATADOG_HELD: &[&str] = &[
     "skills/datadog/api_key",
     "skills/datadog/app_key",
     "skills/datadog/site",
+];
+const CLOUDFLARE_HELD: &[&str] = &[
+    "skills/cloudflare/api_token",
+    "skills/cloudflare/account_id",
 ];
 const BANK_FIELDS: &[Field] = &[
     secret(
@@ -481,6 +500,24 @@ pub const CATALOG: &[Connector] = &[
         extras: &[("skills/datadog/base_url", "base_url")],
         renewal: None,
         reads_only: false,
+    },
+    Connector {
+        id: "cloudflare",
+        name: "Cloudflare",
+        about: "Traffic, cache and security analytics for your zones. Read only: nothing at Cloudflare can change.",
+        sign_in: SignIn::Fields,
+        fields: CLOUDFLARE_FIELDS,
+        shared: false,
+        held: CLOUDFLARE_HELD,
+        primary: "skills/cloudflare/api_token",
+        prefix: Some("skills/cloudflare/accounts/"),
+        subs: &["api_token", "account_id"],
+        primary_sub: "api_token",
+        site: None,
+        name_hint: "Production",
+        extras: &[],
+        renewal: None,
+        reads_only: true,
     },
     Connector {
         id: "metabase",
