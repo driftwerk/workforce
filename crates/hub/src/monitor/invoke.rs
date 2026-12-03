@@ -23,9 +23,9 @@
 //! `system.enable_skill` does not matter: who may enable a skill is what the
 //! gauntlet scores, and the owner's call is scored either way.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::hub_core::skill_loads::{Settled, SkillLoads};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_AUTOMATED_ORIGIN};
@@ -33,6 +33,7 @@ use workforce_agent::tools::access::ToolAccessSnapshot;
 use workforce_agent::tools::dispatch::{execute_gated, unattended_refusal, GateOutcome, ToolGates};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_common::session::TurnPrincipal;
+use workforce_common::settings::WorkforceConfig;
 use workforce_policy::engine::PolicyEngine;
 use workforce_wasm_runtime::manifest::is_denied_tool;
 
@@ -41,11 +42,6 @@ const MONITOR_ORIGIN: &str = "monitor";
 
 /// How a monitor's missing tool is loaded: the agent's own path to it.
 const ENABLE_SKILL: &str = "system.enable_skill";
-
-/// How long a load that left a tool missing is answered from memory: what
-/// fixes it (an account added to the vault, a capability granted) may
-/// register nothing, so it is tried again after this.
-const FAILED_LOAD_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Loads a built-in skill into the agent's registry within the scope in
 /// force, adding to what is there; what the load said about itself (its
@@ -151,15 +147,16 @@ pub struct GovernedInvoker {
     gates: GatesFn,
     access: AccessFn,
     load: Option<SkillLoad>,
-    /// The loads that left a tool missing, by (skill, owner): when, and why.
-    /// Until `load_retry` has passed the same load is answered from here, so
-    /// a monitor missing its tool does not load the skill on every poll.
-    /// Held across a load, so two monitors never load one skill at once.
-    failed_loads: tokio::sync::Mutex<FailedLoads>,
-    load_retry: std::time::Duration,
+    /// What loads as each owner came to, shared with every other load onto
+    /// the agent's tools, so a load that left a tool missing is not tried on
+    /// every poll, and two never load one skill at once.
+    loads: Arc<SkillLoads>,
+    /// The owners the gauntlet refused a skill to, kept here: a refusal is
+    /// this path's alone, and must not stop their own turns' loads.
+    refusals: SkillLoads,
+    /// The hub's config: which of a skill's tools it registers.
+    config: Arc<WorkforceConfig>,
 }
-
-type FailedLoads = HashMap<(String, Option<String>), (std::time::Instant, String)>;
 
 impl GovernedInvoker {
     pub fn new(
@@ -175,15 +172,20 @@ impl GovernedInvoker {
             gates,
             access,
             load,
-            failed_loads: tokio::sync::Mutex::default(),
-            load_retry: FAILED_LOAD_RETRY,
+            loads: Arc::default(),
+            refusals: SkillLoads::default(),
+            config: Arc::default(),
         }
     }
 
-    /// How long a failed load is answered from memory.
-    pub fn with_load_retry(mut self, after: std::time::Duration) -> Self {
-        self.load_retry = after;
-        self
+    /// How long what a load came to, or a refusal, is answered from memory.
+    #[cfg(test)]
+    fn with_load_retry(self, after: std::time::Duration) -> Self {
+        Self {
+            loads: Arc::new(SkillLoads::remembering_for(after)),
+            refusals: SkillLoads::remembering_for(after),
+            ..self
+        }
     }
 
     /// The invoker for `service`: its registry, policy, gates and access
@@ -192,36 +194,30 @@ impl GovernedInvoker {
     pub fn for_service(service: Arc<crate::serve::AgentService>) -> Self {
         let gates = Arc::clone(&service);
         let access = Arc::clone(&service);
-        let load: SkillLoad = Arc::new(move |skill: &str| {
-            let Some(vault) = service.vault.as_ref() else {
-                eyre::bail!("this agent has no vault to load {skill} from");
-            };
-            let loaded = crate::skill_loader::load_skill_from_vault(
-                skill,
-                Arc::clone(vault),
-                service.global_vault.clone(),
-                &service.config,
-                &service.tools,
-            )?;
-            // What every turn reads of the skill stays the agent's: this
-            // load adds its tools to those already listed, and its hint (one
-            // owner's view) replaces the standing one only when it added any.
-            service.skill_state.merge_loaded(
-                skill,
-                &loaded.tool_names,
-                "vault",
-                loaded.context_hint.clone(),
-            );
-            Ok(loaded.context_hint)
-        });
-        Self::new(
+        let (loads, config) = (
+            Arc::clone(&service.skill_loads),
+            Arc::clone(&service.config),
+        );
+        let load: SkillLoad =
+            Arc::new(move |skill: &str| crate::skill_loader::load_onto(&service, skill));
+        let invoker = Self::new(
             Arc::clone(&gates.tools),
             Arc::clone(&gates.policy),
             Arc::new(move || gates.tool_gates(crate::desk_surface::allows())),
             // A monitor is no program: the board sync's byte readers are off it.
             Arc::new(move || access.tool_access_snapshot().for_a_turn()),
             Some(load),
-        )
+        );
+        Self {
+            config,
+            ..invoker.sharing(loads)
+        }
+    }
+
+    /// This invoker, remembering its loads in `loads` with every other load
+    /// onto the agent's tools.
+    fn sharing(self, loads: Arc<SkillLoads>) -> Self {
+        Self { loads, ..self }
     }
 
     /// The agent's `tool`, loading the skill that names it as `owner` when
@@ -242,54 +238,54 @@ impl GovernedInvoker {
                  one (system.list_tools lists the tools it has)"
             ));
         };
-        let key = (skill.to_string(), owner.map(str::to_string));
-        let mut failed = self.failed_loads.lock().await;
-        // Another monitor's load may have brought it while this one waited.
-        if self.tools.get(tool).is_some() {
-            failed.remove(&key);
-            return Ok(Resolved::Loaded);
-        }
-        failed.retain(|_, (at, _)| at.elapsed() < self.load_retry);
-        if let Some((_, why)) = failed.get(&key) {
-            return Err(why.clone());
-        }
+        let user = owner.unwrap_or_default();
+        let wanted = vec![tool.to_string()];
+        let remembered = self
+            .refusals
+            .remembered(skill, user, &wanted)
+            .or_else(|| self.loads.remembered(skill, user, &wanted));
+        let settled = match remembered {
+            Some(outcome) => Settled::Remembered(outcome),
+            None => match self.admit_enable(skill, owner, actor).await {
+                Ok(()) => self.load_as(skill, user, tool).await,
+                Err(why) => {
+                    self.refusals
+                        .remember(skill, user, Err(why.clone()), wanted);
+                    Settled::Tried(Err(why))
+                }
+            },
+        };
         let who = owner.map_or_else(|| "the hub".to_string(), |o| format!("user {o}"));
-        let result = match self.enable(skill, owner, actor).await {
-            Ok(_) if self.tools.get(tool).is_some() => {
-                tracing::info!(%agent, tool, skill, owner = owner.unwrap_or(""), "enabled a skill for a monitor's tool");
+        let present = || self.tools.get(tool).is_some();
+        match settled {
+            Settled::Tried(Ok(_)) if present() => {
+                tracing::info!(%agent, tool, skill, owner = user, "enabled a skill for a monitor's tool");
                 Ok(Resolved::Enabled {
                     skill: skill.to_string(),
                 })
             }
-            Ok(hint) => Err(format!(
+            Settled::Present => Ok(Resolved::Loaded),
+            _ if present() => Ok(Resolved::Loaded),
+            Settled::Tried(Ok(hint)) | Settled::Remembered(Ok(hint)) => Err(format!(
                 "{tool} isn't loaded for agent '{agent}': enabling the {skill} skill as {who} \
                  didn't add it{}",
                 hint.map(|h| format!(" ({})", h.trim())).unwrap_or_default()
             )),
-            Err(why) => Err(format!(
+            Settled::Tried(Err(why)) | Settled::Remembered(Err(why)) => Err(format!(
                 "{tool} isn't loaded for agent '{agent}', and enabling the {skill} skill as {who} \
                  failed: {why}. Fix: enable it from a turn that may (system.enable_skill {skill})"
             )),
-        };
-        if let Err(why) = &result {
-            failed.insert(key, (std::time::Instant::now(), why.clone()));
         }
-        result
     }
 
-    /// Enable `skill` for the agent as `owner`: the `system.enable_skill`
-    /// call that would do it goes through the gauntlet as theirs would, and
-    /// the skill is then loaded within their scope, adding to what the agent
-    /// has. What the load said about itself, or why it was refused or failed.
-    async fn enable(
+    /// Whether `owner` may enable `skill`: the `system.enable_skill` call
+    /// that would do it, put through the gauntlet as theirs would be.
+    async fn admit_enable(
         &self,
         skill: &str,
         owner: Option<&str>,
         actor: &str,
-    ) -> Result<Option<String>, String> {
-        let Some(load) = self.load.clone() else {
-            return Err("this agent loads no skills".to_string());
-        };
+    ) -> Result<(), String> {
         let principal = TurnPrincipal {
             run_as: owner.map(str::to_string),
             bill_to: None,
@@ -299,16 +295,44 @@ impl GovernedInvoker {
             self.admit(actor, ENABLE_SKILL, json!({ "skill": skill })),
         )
         .await
-        .map_err(|e| e.message().to_string())?;
-        let (skill, user) = (skill.to_string(), owner.unwrap_or_default().to_string());
+        .map(|_| ())
+        .map_err(|e| e.message().to_string())
+    }
+
+    /// Load `skill` within `user`'s scope, adding to what the agent has,
+    /// unless `tool` is there by then or a load as them is remembered.
+    async fn load_as(&self, skill: &str, user: &str, tool: &str) -> Settled {
+        let Some(load) = self.load.clone() else {
+            return Settled::Tried(Err("this agent loads no skills".to_string()));
+        };
+        let (loads, tools, config) = (
+            Arc::clone(&self.loads),
+            Arc::clone(&self.tools),
+            Arc::clone(&self.config),
+        );
+        let (skill, user, tool) = (skill.to_string(), user.to_string(), tool.to_string());
         // A load reads the vault synchronously: off the async workers, in
         // the owner's scope as the loader reads it.
         tokio::task::spawn_blocking(move || {
-            workforce_agent::runner::CURRENT_USER_ID.sync_scope(user, || load(&skill))
+            loads.settle(
+                &skill,
+                &user,
+                || {
+                    Some(tool.clone())
+                        .filter(|tool| tools.get(tool).is_none())
+                        .into_iter()
+                        .collect()
+                },
+                || crate::skill_loader::missing_tools(&skill, &config, &tools, |_| true),
+                || {
+                    workforce_agent::runner::CURRENT_USER_ID
+                        .sync_scope(user.clone(), || load(&skill))
+                        .map_err(|e| format!("{e:#}"))
+                },
+            )
         })
         .await
-        .map_err(|e| format!("the load stopped: {e}"))?
-        .map_err(|e| format!("{e:#}"))
+        .unwrap_or_else(|e| Settled::Tried(Err(format!("the load stopped: {e}"))))
     }
 
     /// Put a call to `tool` through the gauntlet without running it: the
@@ -870,6 +894,33 @@ mod tests {
         );
         assert!(why.contains("system.enable_skill email"), "{why}");
         assert_eq!(loads.len(), 0, "never loaded");
+    }
+
+    /// A refusal on this path is the monitor's alone: the agent's shared
+    /// loads keep no record of it, so the owner's own turns still load the
+    /// skill, while the monitor is not put through the gauntlet each poll.
+    #[tokio::test]
+    async fn a_refusal_is_not_remembered_for_the_owners_other_loads() {
+        let (invoker, loads) = enabling_invoker("alice");
+        let shared = Arc::new(SkillLoads::default());
+        let invoker = invoker.sharing(Arc::clone(&shared));
+        let inbox = ["email.inbox".to_string()];
+        for _ in 0..2 {
+            assert!(invoker
+                .resolve("email.inbox", Some("bob"), "monitor:test")
+                .await
+                .unwrap_err()
+                .contains("bob may not call system.enable_skill"));
+        }
+        assert_eq!(
+            invoker
+                .refusals
+                .remembered("email", "bob", &inbox)
+                .map(|o| o.is_err()),
+            Some(true)
+        );
+        assert_eq!(shared.remembered("email", "bob", &inbox), None);
+        assert_eq!(loads.len(), 0);
     }
 
     /// A skill that loads without the tool (no account) says why, and is

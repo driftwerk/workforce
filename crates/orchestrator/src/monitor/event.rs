@@ -126,9 +126,18 @@ impl MonitorEvent {
     /// Whether `template` puts in what the event said: its `text` or
     /// `value`.
     pub fn inlines_body(template: &str) -> bool {
+        Self::inlines(template, &["text", "value"])
+    }
+
+    /// Whether `template` puts in the event's `text`.
+    pub fn inlines_text(template: &str) -> bool {
+        Self::inlines(template, &["text"])
+    }
+
+    fn inlines(template: &str, names: &[&str]) -> bool {
         placeholder()
             .captures_iter(template)
-            .any(|captures| matches!(&captures[1], "text" | "value"))
+            .any(|captures| names.contains(&&captures[1]))
     }
 
     fn placeholder_value(&self, name: &str, payload: &Value) -> String {

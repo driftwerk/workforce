@@ -369,11 +369,7 @@ fn endpoint_of(frame: &Frame, turn: &Arc<McpTurn>, ends: CancellationToken) -> M
 fn patterned(service: &AgentService, principal: &str, patterns: Arc<[String]>) -> Surface {
     let admits = pattern_filter(patterns);
     workforce_agent::runner::CURRENT_USER_ID.sync_scope(principal.to_string(), || {
-        crate::skill_loader::ensure_adapters_loaded(service, |skill| {
-            crate::skill_loader::static_skill_tool_names(skill)
-                .iter()
-                .any(|tool| admits(tool))
-        })
+        crate::skill_loader::ensure_adapters_loaded(service, |tool| admits(tool))
     });
     Surface::Live {
         source: Arc::clone(&service.tools),

@@ -835,6 +835,7 @@ pub(super) async fn build_inner(
         workspace,
         skills_dir: config.skills.resolved_skills_dir(&config.hub.data_dir),
         skill_state,
+        skill_loads: Arc::default(),
         active_model,
         vault: vault.clone(),
         global_vault: global_vault.clone(),

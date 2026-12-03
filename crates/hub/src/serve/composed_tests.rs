@@ -1688,26 +1688,6 @@ async fn an_evals_turn_leaves_the_lesson_statistics_as_they_were() {
     assert!(chatted.metadata.get("injected_lessons").is_some());
 }
 
-/// The tool names each agent-turn request to `server` offered; requests
-/// made outside a turn, which offer no tools, are left out.
-async fn offered_tools(server: &wiremock::MockServer) -> Vec<Vec<String>> {
-    server
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|request| {
-            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-            body["tools"].as_array().map(|tools| {
-                tools
-                    .iter()
-                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
-                    .collect()
-            })
-        })
-        .collect()
-}
-
 #[tokio::test]
 async fn a_pinned_job_whose_tool_list_is_lifted_is_offered_every_tool_in_the_session_it_kept() {
     use crate::scheduler::{JobEdit, JobPayload, Schedule, SessionMode};
