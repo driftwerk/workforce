@@ -23,7 +23,7 @@ pub(crate) fn curation_tool_patterns() -> Vec<String> {
 /// may use ([`read_only_adapter_tools`]): what
 /// [`ensure_worker_adapters_loaded_as`] loads before a worker's registry is
 /// snapshotted, since a worker cannot `system.enable_skill` them itself.
-/// Keyed on that set (linear/jira/datadog/metabase/postmark/sendgrid), not
+/// Keyed on that set (linear/jira/datadog/cloudflare/metabase/postmark/sendgrid), not
 /// the whole worker allowlist: heavyweight tools the worker patterns also
 /// permit (e.g. `browser.*`) stay deferred.
 ///

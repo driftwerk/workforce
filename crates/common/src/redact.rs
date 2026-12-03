@@ -115,6 +115,7 @@ static LABELLED_PATTERNS: Lazy<Vec<LabelledPattern>> = Lazy::new(|| {
         ("NOTION_LEGACY_TOKEN", r"secret_[a-zA-Z0-9]{43}"),
         ("HUBSPOT_PAT", r"pat-(?:na1|eu1)-[a-f0-9-]{36}"),
         ("DATADOG_APP_KEY", r"ddapp_[a-zA-Z0-9]{20,}"),
+        ("CLOUDFLARE_API_TOKEN", r"\bcf(?:ut|at)_[A-Za-z0-9_-]{32,}"),
         ("POSTHOG_PERSONAL_API_KEY", r"phx_[A-Za-z0-9]{32,}"),
         ("SENDGRID_KEY", r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}"),
         ("SENTRY_USER_TOKEN", r"sntryu_[a-zA-Z0-9_]{60,}"),
@@ -1152,6 +1153,10 @@ mod tests {
             (
                 "DATADOG_APP_KEY",
                 concat!("ddap", "p_abcdef0123456789abcdef0123456789abcdef01"),
+            ),
+            (
+                "CLOUDFLARE_API_TOKEN",
+                concat!("cfu", "t_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789_-abcdEF"),
             ),
             (
                 "SENDGRID_KEY",
