@@ -1153,11 +1153,11 @@ impl CrewTool {
         };
         let (relayed, inside) =
             futures::join!(crew.relay(machine, &g, name, sent, agent, &ceiling), inside);
-        if let Some(a) = assigned.map(|a| a.id) {
+        if let Some(a) = &assigned {
             let ok = relayed
                 .as_ref()
                 .is_ok_and(|r| r.status == super::served::ServedStatus::Ok);
-            crew.assign_relayed_done(a, ok).await;
+            crew.assign_relayed_done(a.id, ok).await;
         }
         let answered = match relayed {
             Ok(a) => {

@@ -896,7 +896,16 @@ impl CrewHub {
                 }
             };
             let key = plan.as_ref().map_or("A review", |(_, k)| k.as_str());
-            match self.record_of(service, boss, r.id).await {
+            let recorded = self.record_of(service, boss, r.id).await;
+            // Moved on while it was read (a turn begun): read once it rests again.
+            if self
+                .desk
+                .view(r.id)
+                .is_ok_and(|now| now.updated_at != r.updated_at)
+            {
+                continue;
+            }
+            match recorded {
                 Ok((done, said)) => {
                     self.settle_review(r.id).await;
                     match (done.clean, &plan, l.for_session) {

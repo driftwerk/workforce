@@ -673,12 +673,15 @@ async fn a_plan_of_two(
     (overseer, crew, d, llm, first)
 }
 
-/// The review session Desk started of `acme/web#7` at `head`.
+/// The review session Desk started of `acme/web#7` at `head`, once it is
+/// linked: it is listed as it starts, just before.
 async fn reviewed_by_desk(d: &Desk, head: &str) -> SessionView {
     let r = eventually("Desk to start its review", async || {
-        d.list()
+        let r = d
+            .list()
             .into_iter()
-            .find(|v| v.goal.starts_with("Review acme/web#7") && v.goal.contains(&head[..7]))
+            .find(|v| v.goal.starts_with("Review acme/web#7") && v.goal.contains(&head[..7]))?;
+        d.store().pr_review_of(r.id).await.ok()?.map(|_| r)
     })
     .await;
     assert_eq!(r.name, "Review DES-1");

@@ -10,6 +10,7 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::response::IntoResponse;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
 use workforce_postgres::test_support::with_test_pool;
 
@@ -17,7 +18,7 @@ use super::codex_asks_tests::codex_session;
 use super::tests::options;
 use super::Desk;
 use crate::crew::By;
-use crate::model::{Decision, Engine, SessionState};
+use crate::model::{Decision, DeskEvent, Engine, SessionState};
 use crate::store::{build_pool, DeskStore};
 
 /// The CLI under test: none where it isn't given and needn't be.
@@ -215,10 +216,15 @@ async fn on_real_codex_on(
     (d, work, heard)
 }
 
-/// Whether `id`'s turn is over: nothing it waits on, not at work.
+/// Whether the turn of the session `v` shows is over: done with it, and
+/// nothing it waits on.
+fn over(v: &crate::model::SessionView) -> bool {
+    v.pending.is_none() && matches!(v.state, SessionState::Done | SessionState::Idle)
+}
+
+/// Whether `id`'s turn is over ([`over`]).
 fn ended(d: &Desk, id: uuid::Uuid) -> bool {
-    let v = d.view(id).unwrap();
-    v.pending.is_none() && !matches!(v.state, SessionState::Working | SessionState::Blocked)
+    over(&d.view(id).unwrap())
 }
 
 /// The real Codex asks Desk to go past its sandbox: it shows Blocked with
@@ -356,25 +362,43 @@ async fn the_real_codex_asks_desk_and_runs_what_it_allowed() {
     .await;
 }
 
+/// Waits, on `seen` (taken before its turn was asked), for `id`'s turn to
+/// be at work and then over: what it asks to run past its sandbox is
+/// allowed as it asks.
+async fn turn_over(d: &Desk, id: uuid::Uuid, seen: &mut broadcast::Receiver<DeskEvent>) {
+    let over = async {
+        let mut working = false;
+        loop {
+            let v = match seen.recv().await {
+                Ok(DeskEvent::Session { session }) if session.id == id => *session,
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => d.view(id).unwrap(),
+                Err(RecvError::Closed) => panic!("Desk ended"),
+            };
+            if let Some(p) = v.pending.as_ref().filter(|p| p.answerable) {
+                let _ = d.decide(id, p.id, Decision::Allow, Some(By::you()));
+            }
+            working |= matches!(v.state, SessionState::Working | SessionState::Blocked);
+            if working && over(&v) {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), over)
+        .await
+        .expect("not in time: its turn's end");
+}
+
 /// Types `text` into `id`'s terminal and sends it, as the person would, and
 /// waits for the turn it starts to end.
-async fn typed(d: &Desk, id: uuid::Uuid, heard: &Heard, text: &str) {
+async fn typed(d: &Desk, id: uuid::Uuid, text: &str) {
     let pty = d.0.state.lock().live[&id].pty.clone();
-    let asked = heard.lock().len();
+    let mut seen = d.events();
     pty.write(text.as_bytes()).unwrap();
     // Apart from the words, so its TUI reads Enter as a send, not a paste.
     tokio::time::sleep(Duration::from_millis(800)).await;
     pty.write(b"\r").unwrap();
-    until("its typed turn", Duration::from_secs(60), || {
-        heard.lock()[asked..]
-            .iter()
-            .any(|b| b.to_string().contains(text))
-    })
-    .await;
-    until("its typed turn's end", Duration::from_secs(60), || {
-        ended(d, id)
-    })
-    .await;
+    turn_over(d, id, &mut seen).await;
 }
 
 /// What its rollout says its last turn ran in.
@@ -416,17 +440,14 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().canonicalize().unwrap();
         let (d, work, heard) = on_real_codex(pool, &dir, bin).await;
-        let heard = &heard;
         let mut new = codex_session(&work, true);
         new.prompt = Some("say hello".into());
+        let mut seen = d.events();
         let s = d.create(new, None).await.unwrap();
-        until("its first turn", Duration::from_secs(60), || {
-            !heard.lock().is_empty() && ended(&d, s.id)
-        })
-        .await;
+        turn_over(&d, s.id, &mut seen).await;
         let up = |d: &Desk| {
             let v = d.view(s.id).unwrap();
-            v.live && v.state == SessionState::Idle
+            v.live && over(&v)
         };
         let said = async |what: &str| {
             d.activity(crate::crew::Filter::All, None, 200)
@@ -449,7 +470,7 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
             }
             until("it runs again", Duration::from_secs(60), || up(&d)).await;
         };
-        typed(&d, s.id, heard, "say ok").await;
+        typed(&d, s.id, "say ok").await;
         ran_in(&d, s.id, "auto_review");
         assert_eq!(
             d.view(s.id).unwrap().network,
@@ -469,7 +490,7 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
         .await
         .unwrap();
         again_in_place(before).await;
-        typed(&d, s.id, heard, "say ok").await;
+        typed(&d, s.id, "say ok").await;
         ran_in(&d, s.id, "user");
 
         // Released: Approve for me's again.
@@ -478,7 +499,7 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
             .await
             .unwrap();
         again_in_place(before).await;
-        typed(&d, s.id, heard, "say ok").await;
+        typed(&d, s.id, "say ok").await;
         ran_in(&d, s.id, "auto_review");
 
         // Restored, as after Desk's restart: the same thread and the same.
@@ -490,7 +511,7 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
         .await;
         assert_eq!(d.restore(&[s.id], Some(By::you())).await.len(), 1);
         until("it runs again", Duration::from_secs(60), || up(&d)).await;
-        typed(&d, s.id, heard, "say ok").await;
+        typed(&d, s.id, "say ok").await;
         assert!(heard
             .lock()
             .last()
@@ -510,7 +531,7 @@ async fn the_real_codex_runs_each_typed_turn_in_what_desk_set() {
         d.restore_removed(&kept).await.unwrap();
         d.resume(s.id, None, Some(By::you())).await.unwrap();
         until("it runs again", Duration::from_secs(60), || up(&d)).await;
-        typed(&d, s.id, heard, "say ok").await;
+        typed(&d, s.id, "say ok").await;
         assert!(heard
             .lock()
             .last()
@@ -624,26 +645,21 @@ async fn the_real_codex_is_seen_inside_and_its_failed_turn_says_how() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().canonicalize().unwrap();
-        let (d, work, heard) = on_real_codex(pool, &dir, bin).await;
+        let (d, work, _) = on_real_codex(pool, &dir, bin).await;
         let mut new = codex_session(&work, false);
         new.prompt = Some("look inside".into());
+        let mut seen = d.events();
         let s = d.create(new, None).await.unwrap();
         // Where its sandbox can't run it, Codex asks to run it outside.
-        until("its turn's end", Duration::from_secs(60), || {
-            if let Some(p) = d.view(s.id).unwrap().pending.filter(|p| p.answerable) {
-                let _ = d.decide(s.id, p.id, Decision::Allow, Some(By::you()));
-            }
-            !heard.lock().is_empty() && ended(&d, s.id)
-        })
-        .await;
+        turn_over(&d, s.id, &mut seen).await;
         let page = d.transcript_page(s.id, Default::default()).await.unwrap();
         let turn = page.exchanges.first().expect("its turn").to_string();
-        for seen in ["look inside", "echo seen-inside", "done"] {
-            assert!(turn.contains(seen), "{seen}: {turn}");
+        for said in ["look inside", "echo seen-inside", "done"] {
+            assert!(turn.contains(said), "{said}: {turn}");
         }
         assert_eq!(d.view(s.id).unwrap().failure, None);
 
-        typed(&d, s.id, &heard, "hit the limit").await;
+        typed(&d, s.id, "hit the limit").await;
         until("its failure", Duration::from_secs(10), || {
             d.view(s.id).unwrap().failure.is_some()
         })
@@ -656,7 +672,7 @@ async fn the_real_codex_is_seen_inside_and_its_failed_turn_says_how() {
             Some("It stopped on its plan's usage limit")
         );
 
-        typed(&d, s.id, &heard, "say ok").await;
+        typed(&d, s.id, "say ok").await;
         assert_eq!(d.view(s.id).unwrap().failure, None);
     })
     .await;

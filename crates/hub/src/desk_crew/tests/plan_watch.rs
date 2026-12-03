@@ -682,15 +682,23 @@ async fn a_ticket_stuck_on_its_build_is_said_once_and_its_turn_told_once(shape: 
         .await;
         assert!(said[0].contains(told), "{said:?}");
         assert!(said[0].contains(shape.stall()), "{said:?}");
+        let woken = async || -> (Vec<String>, Vec<String>) {
+            woken_by(&llm, &plan_line)
+                .await
+                .into_iter()
+                .partition(|l| l.contains(told))
+        };
+        eventually("its turn told and the watcher's line", async || {
+            let (plan, watcher) = woken().await;
+            (!plan.is_empty() && !watcher.is_empty()).then_some(())
+        })
+        .await;
         for _ in 0..8 {
             d.sight_pass().await;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(stalls().len(), 1, "said once");
-        let (plan, watcher): (Vec<String>, Vec<String>) = woken_by(&llm, &plan_line)
-            .await
-            .into_iter()
-            .partition(|l| l.contains(told));
+        let (plan, watcher) = woken().await;
         assert_eq!(plan.len(), 1, "its turn told once: {plan:?}");
         assert_eq!(watcher.len(), 1, "the watcher's line once: {watcher:?}");
         looked_inside_never_asked(&llm, &d, s).await;

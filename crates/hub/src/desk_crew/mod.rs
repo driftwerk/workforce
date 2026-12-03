@@ -300,6 +300,8 @@ pub struct CrewHub {
     /// What is known inside the sessions on the person's machines
     /// ([`inside`]).
     machine_sight: Mutex<inside::MachineSight>,
+    /// The assignments this hub is sending now ([`assignments::Sending`]).
+    sending: assignments::Sending,
     /// How long a finished session rests before it is closed
     /// ([`closing::SETTLE`]; a test's own).
     close_settle: Mutex<chrono::Duration>,
@@ -853,6 +855,7 @@ impl CrewHub {
             github_seen: Mutex::default(),
             workspaces: Mutex::default(),
             machine_sight: Mutex::default(),
+            sending: assignments::Sending::default(),
             close_settle: Mutex::new(closing::SETTLE),
             closing_now: tokio::sync::Mutex::new(()),
             dm_typing: Mutex::default(),

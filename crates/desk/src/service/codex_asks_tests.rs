@@ -812,6 +812,7 @@ async fn a_codex_session_that_comes_up_late_is_up_and_its_failure_behind_it() {
         )
         .await
         .unwrap();
+        d.0.state.lock().codex_start_watch = Some(Duration::from_secs(3));
         let server = serve(dir.path());
         let s = d
             .create(codex_session(dir.path(), false), None)

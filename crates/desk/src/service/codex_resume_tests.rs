@@ -498,6 +498,7 @@ async fn a_resumed_codex_session_is_up_only_once_its_tui_is_on_its_screen() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().canonicalize().unwrap();
         let (d, s) = started(pool, &dir).await;
+        d.0.state.lock().codex_start_watch = Some(Duration::from_secs(3));
         let ok = json!({"thread": {"id": "t1"}});
         let resume =
             move |d: Desk| async move { d.resume(s.id, None, Some(By::you())).await.map(drop) };
@@ -872,18 +873,21 @@ async fn a_codex_session_with_no_turn_yet_is_started_afresh_once_it_is_up() {
         until(|| d.view(s.id).unwrap().live).await;
         let v = d.view(s.id).unwrap();
         assert!(v.failure.is_none() && v.exited.is_none(), "{v:?}");
-        let said: Vec<String> = d
-            .activity(crate::crew::Filter::All, None, 50)
-            .await
-            .unwrap()
-            .events
-            .into_iter()
-            .map(|e| e.text)
-            .collect();
-        assert!(
-            said.iter().any(|t| t.contains("Started it afresh")),
-            "{said:?}"
-        );
+        // Said once its line is written, a moment after it runs.
+        let said = super::tests::eventually("its start afresh said", async || {
+            let said: Vec<String> = d
+                .activity(crate::crew::Filter::All, None, 50)
+                .await
+                .unwrap()
+                .events
+                .into_iter()
+                .map(|e| e.text)
+                .collect();
+            said.iter()
+                .any(|t| t.contains("Started it afresh"))
+                .then_some(said)
+        })
+        .await;
         assert!(
             !said.iter().any(|t| t.contains("didn't resume")),
             "no failure said of it: {said:?}"
