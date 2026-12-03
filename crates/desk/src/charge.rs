@@ -299,7 +299,8 @@ pub trait FullJudge: Send + Sync {
     fn holds(&self, boss: &str, session: uuid::Uuid) -> bool;
     /// Whether the hub's own boss `boss` is unbound by its settings now:
     /// one lowered, or whose budget is spent, since the hub last said
-    /// ([`crate::Desk::set_full`]) no longer is.
+    /// ([`crate::Desk::set_full`]) no longer is. True when it can't say,
+    /// so what the hub last said stands.
     fn unbound_now(&self, boss: &str) -> bool;
 }
 

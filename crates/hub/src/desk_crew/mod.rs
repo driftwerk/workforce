@@ -209,6 +209,8 @@ pub struct CrewHub {
     sent: Mutex<Vec<DateTime<Utc>>>,
     /// Each agent's `[oversight]`, by the config.toml mtime it was read at.
     read: Mutex<HashMap<String, (Option<SystemTime>, Oversight)>>,
+    /// The config.toml mtime each agent's couldn't be read at, said once.
+    unread: Mutex<HashMap<String, Option<SystemTime>>>,
     /// The real money each overseer acting fully has spent today, in
     /// dollars, by agent, as last read ([`Self::read_spent_today`]): what
     /// keys paid for, never the person's plans. Act fully holds only under
@@ -783,8 +785,10 @@ impl workforce_desk::charge::FullJudge for FullJudge {
             .upgrade()
             .is_some_and(|c| c.served_grant_of(boss, session).is_some())
     }
+    // No crew (gone at shutdown, or between two): no opinion, so what the
+    // hub last said stands.
     fn unbound_now(&self, boss: &str) -> bool {
-        self.0.upgrade().is_some_and(|c| c.unbound_now(boss))
+        self.0.upgrade().is_none_or(|c| c.unbound_now(boss))
     }
 }
 
@@ -798,6 +802,16 @@ fn cleared_today(
     full.budget_cleared_at
         .map(|c| c.min(now))
         .filter(|c| *c > midnight)
+}
+
+/// The `[oversight]` the config.toml in `workspace` says: off when there is
+/// none, and why not when it is empty or can't be read as a config.
+fn oversight_in(workspace: &Path) -> Result<Oversight, String> {
+    match AgentWorkspaceConfig::load_with_text(workspace).map_err(|e| e.to_string())? {
+        None => Ok(Oversight::default()),
+        Some((_, text)) if text.trim().is_empty() => Err("it is empty".into()),
+        Some((config, _)) => config.oversight(),
+    }
 }
 
 fn mtime(workspace: &Path) -> Option<SystemTime> {
@@ -836,6 +850,7 @@ impl CrewHub {
             listed: Mutex::default(),
             sent: Mutex::default(),
             read: Mutex::default(),
+            unread: Mutex::default(),
             spent_today: Mutex::default(),
             #[cfg(test)]
             spent_pinned: Mutex::default(),
@@ -980,23 +995,29 @@ impl CrewHub {
         self.state.registry.all_services()
     }
 
-    /// `service`'s `[oversight]` as its config.toml says now; off when it
-    /// says nothing or something the hub can't use.
+    /// `service`'s `[oversight]` as its config.toml says now; off when there
+    /// is none. One that can't be read (empty, half-written, invalid) is
+    /// never kept: what was last read stands until it can be.
     pub(crate) fn oversight_of(&self, service: &AgentService) -> Oversight {
         let at = mtime(&service.workspace);
         let id = service.agent_id.as_str().to_string();
-        if let Some((seen, o)) = self.read.lock().get(&id) {
-            if *seen == at {
-                return o.clone();
+        let kept = self.read.lock().get(&id).cloned();
+        if let Some((_, o)) = kept.as_ref().filter(|(seen, _)| *seen == at) {
+            return o.clone();
+        }
+        match oversight_in(&service.workspace) {
+            Ok(o) => {
+                self.unread.lock().remove(&id);
+                self.read.lock().insert(id, (at, o.clone()));
+                o
+            }
+            Err(why) => {
+                if self.unread.lock().insert(id.clone(), at) != Some(at) {
+                    tracing::warn!(agent = %id, %why, "an agent's config.toml can't be read; its oversight stays as last read");
+                }
+                kept.map(|(_, o)| o).unwrap_or_default()
             }
         }
-        let o = AgentWorkspaceConfig::load(&service.workspace)
-            .ok()
-            .flatten()
-            .and_then(|c| c.oversight().ok())
-            .unwrap_or_default();
-        self.read.lock().insert(id, (at, o.clone()));
-        o
     }
 
     /// The overseers and their settings, one per scope: the agents whose

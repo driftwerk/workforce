@@ -744,6 +744,41 @@ async fn a_session_resumed_as_its_boss_is_lowered_starts_in_its_own_mode() {
     .await;
 }
 
+/// A config.toml that can't be read (empty, half-written) never lowers an
+/// unbound boss, and the next one that can is read, even at the same
+/// mtime. With no crew to ask, Desk keeps what the hub last said.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_config_keeps_the_boss_as_last_read_until_the_next_good_one() {
+    use workforce_desk::charge::FullJudge as _;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, _d, _llm) = overseeing(&base, pool, "ok", UNBOUND, &[]).await;
+        assert!(crew.unbound_now("desk"));
+        let path = overseer.workspace.join("config.toml");
+        for unreadable in ["", "[oversight\nlevel = \"act\""] {
+            std::fs::write(&path, unreadable).unwrap();
+            assert!(crew.unbound_now("desk"), "{unreadable:?}");
+        }
+        let at = std::fs::metadata(&path).unwrap().modified().unwrap();
+        write_config(
+            &overseer,
+            &UNBOUND.replace("level = \"full\"", "level = \"act\""),
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        assert!(!crew.unbound_now("desk"), "read at the same mtime");
+
+        let gone = super::super::FullJudge(std::sync::Weak::new());
+        assert!(gone.unbound_now("desk"), "no crew: no opinion");
+    })
+    .await;
+}
+
 /// A session running in auto mode, which an unbound boss set, mid-turn:
 /// when the boss stops being unbound over it, every boss action on it but
 /// stopping it waits, and once its turn ends Desk starts it again in place
