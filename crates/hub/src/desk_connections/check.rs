@@ -29,6 +29,7 @@ pub struct Services {
     pub slack_api: String,
     /// `None`: `https://api.{site}`.
     pub datadog_api: Option<String>,
+    pub cloudflare_api: String,
     pub bank_api: String,
     /// BankSync's per-person limit, which a check spends: the process's one
     /// outside tests.
@@ -61,6 +62,7 @@ impl Services {
             linear_api: "https://api.linear.app".into(),
             slack_api: "https://slack.com/api".into(),
             datadog_api: None,
+            cloudflare_api: workforce_skills::adapters::cloudflare::client::API.into(),
             bank_api: workforce_skills::adapters::bank::banksync::API.into(),
             bank_limiter: workforce_skills::adapters::bank::banksync::Limiter::shared(),
             google_auth: workforce_skills::adapters::google::oauth::AUTH_URL.into(),
@@ -77,6 +79,10 @@ type Fields = BTreeMap<String, String>;
 
 fn field<'a>(fields: &'a Fields, name: &str) -> &'a str {
     fields.get(name).map(String::as_str).unwrap_or_default()
+}
+
+fn opt<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
+    fields.get(name).map(|v| v.trim()).filter(|v| !v.is_empty())
 }
 
 /// `site` as an address: `acme.atlassian.net` is `https://acme.atlassian.net`;
@@ -169,6 +175,29 @@ fn refused_or_failed(name: &str, status: reqwest::StatusCode, body: &str, key: &
             said(body)
         )),
     }
+}
+
+fn cloudflare_account(
+    account_id: Option<&str>,
+    accounts: Option<workforce_skills::adapters::cloudflare::client::Page>,
+) -> String {
+    let named = |a: &Value| {
+        a["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+    };
+    accounts
+        .and_then(|page| match (account_id, page.result.as_slice()) {
+            (Some(id), all) => all
+                .iter()
+                .find(|a| a["id"].as_str() == Some(id))
+                .and_then(named),
+            (None, [one]) => named(one),
+            (None, []) => None,
+            (None, _) => Some(format!("{} Cloudflare accounts", page.total_count)),
+        })
+        .unwrap_or_else(|| "Cloudflare".to_string())
 }
 
 /// What a bank whose approval BankSync says lapsed is told: renewed there,
@@ -314,9 +343,35 @@ impl Services {
                 }
             }
             "email" => check_mailbox(f).await,
+            "cloudflare" => self.cloudflare(f).await,
             "bank" => self.bank(person, f).await,
             other => Found::Failed(format!("{other} can't be tested")),
         })
+    }
+
+    async fn cloudflare(&self, f: &Fields) -> Found {
+        use workforce_skills::adapters::cloudflare::client::{
+            CloudflareError, Session, MAX_PER_PAGE,
+        };
+        let checked = async {
+            let session = Session::new(
+                self.http.clone(),
+                &self.cloudflare_api,
+                field(f, "api_token"),
+                opt(f, "account_id"),
+            )?;
+            session.verify().await?;
+            let accounts = session
+                .list("/accounts", &[("per_page", MAX_PER_PAGE.to_string())])
+                .await;
+            Ok::<_, CloudflareError>(cloudflare_account(session.account_id(), accounts.ok()))
+        };
+        match checked.await {
+            Ok(account) => Found::Works { account },
+            Err(CloudflareError::Refused(m)) => Found::Refused(format!("Cloudflare says {m}")),
+            Err(CloudflareError::Invalid(m)) => Found::Refused(m),
+            Err(e) => Found::Failed(e.to_string()),
+        }
     }
 
     /// Whether a BankSync key only reads, and the bank it names is connected
