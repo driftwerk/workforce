@@ -792,8 +792,9 @@ async fn chrome_socket(
     State(r): S,
     ws: axum::extract::ws::WebSocketUpgrade,
     h: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Response {
-    crate::desk_chrome::handler(ws, h, Arc::clone(&r.state)).await
+    crate::desk_chrome::handler(ws, h, extensions, Arc::clone(&r.state)).await
 }
 
 async fn get_settings(State(r): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Response {

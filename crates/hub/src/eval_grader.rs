@@ -353,13 +353,16 @@ pub(crate) async fn grade_answer(
         ..SessionContext::capture()
     }
     .scope(Box::pin(async {
-        if let Some(reason) = service.admit_turn_or_deny(Some(person), None).await {
-            return (GradeOutcome::Refused { reason }, None);
-        }
         let model = request.model.as_deref().map(|spec| {
             let tier_key = service.tier_key.read().clone();
             service.tier_registry().resolve_model(spec, &tier_key)
         });
+        if let Some(reason) = service
+            .admit_turn_or_deny(Some(person), None, model.as_deref())
+            .await
+        {
+            return (GradeOutcome::Refused { reason }, None);
+        }
         let tool_loop = MeteredLoop {
             inner: crate::agent_turn::tool_loop::tool_loop(service, model.as_deref()).await,
             service: Arc::clone(service),

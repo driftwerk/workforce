@@ -442,7 +442,18 @@ For example:
 - **Linear**: Settings > Webhooks > URL: `https://host:8091/webhooks/linear`
 - **GitHub**: Repo > Settings > Webhooks > URL: `https://host:8091/webhooks/github`
 
-Signature verification is supported for GitHub (`X-Hub-Signature-256`) and Linear (`Linear-Signature`).
+Signature verification is supported for GitHub (`X-Hub-Signature-256`), Linear (`Linear-Signature`) and HubSpot (`X-HubSpot-Signature-v3`, which needs `[hub].public_url`).
+
+Deliveries are verified before any work starts. For these sources the operator holds a secret when a system workflow's webhook trigger for the source declares one that resolves in the vault (an empty value does not count), or when the source's own key `workflows/<source>/webhook` (marker `[[vault:<source>/webhook]]`) is set. A member's own workflow trigger secret only lets deliveries start that workflow:
+
+- A delivery whose signature matches none of the held secrets, for a source the operator holds a secret for, is refused with `401` and logged at warn with the source and the client address (the `X-Forwarded-For` client when the connection comes from a trusted proxy).
+- A verified delivery is acknowledged with `200` and starts only the workflows whose trigger secret signed it.
+- A GitHub `push` re-indexes the knowledge base only when its delivery verified under a secret the operator holds. With none held, pushes are acknowledged, re-index nothing, and log a warning naming the vault key to set.
+- Sources without a signing scheme, and deliveries that verify under no held secret, are acknowledged with `200` and start nothing.
+
+At most 64 verified deliveries are dispatched at once; past that the hub answers `503`. Linear and HubSpot retry a `503`; GitHub does not, so redeliver a refused GitHub delivery from the hook's Recent Deliveries. Linear retries a `401` too and may disable a hook that keeps failing, so set the hook's signing secret in the hub before pointing a Linear hook at it.
+
+Neither GitHub nor Linear signs a timestamp the hub checks, so a captured signed delivery can be replayed; serve the hub over TLS only.
 
 ## Slack Thread Control
 

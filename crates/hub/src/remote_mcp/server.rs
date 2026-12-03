@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -35,6 +35,8 @@ use super::help::help_tools;
 use super::skill_tools::skill_tools;
 use super::stream;
 
+/// The largest JSON-RPC request taken: a tool call's arguments, which may
+/// carry a file's text.
 const BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 /// Outputs above this are staged and replaced with a retrievable handle
 /// (when the surface can retrieve it) rather than returned inline.
@@ -174,7 +176,7 @@ fn load_offered_adapters(service: &AgentService, identity_id: &str, patterns: &[
 pub const DEFAULT_NOT_ADMITTED: &str = "this hub's default agent does not admit you; connect to /mcp/agents/{agent_id} for an agent you can use";
 
 pub fn router(remote: Arc<RemoteMcpState>) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route(
             "/mcp",
             post(serve_default)
@@ -188,8 +190,8 @@ pub fn router(remote: Arc<RemoteMcpState>) -> Router {
                 .get(method_not_allowed)
                 .delete(session_closed),
         )
-        .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
-        .with_state(remote)
+        .with_state(remote);
+    crate::gateway::secured(routes, BODY_LIMIT_BYTES)
 }
 
 /// `GET /mcp/agents`: the agents the token's person may reach here, each
@@ -759,6 +761,26 @@ mod tests {
         let resp = app.oneshot(request("POST", "/mcp", None)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(resp.headers().get("www-authenticate").unwrap(), "Bearer");
+    }
+
+    #[tokio::test]
+    async fn every_answer_carries_the_security_headers_and_a_body_past_the_limit_is_refused() {
+        let fx = fixture(true);
+        let app = router(RemoteMcpState::new(Arc::clone(&fx.state)));
+        let post = |len: usize| {
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .body(Body::from(vec![b' '; len]))
+                .unwrap()
+        };
+        let within = app.clone().oneshot(post(BODY_LIMIT_BYTES)).await.unwrap();
+        assert_eq!(within.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(within.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(within.headers()["x-frame-options"], "DENY");
+        let past = app.oneshot(post(BODY_LIMIT_BYTES + 1)).await.unwrap();
+        assert_eq!(past.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(past.headers().contains_key("content-security-policy"));
     }
 
     #[tokio::test]

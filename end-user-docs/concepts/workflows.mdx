@@ -115,6 +115,8 @@ secret = "[[vault:linear/webhook]]" # Vault key workflows/linear/webhook
 # The webhook payload becomes the workflow's trigger payload.
 ```
 
+A delivery that is not signed with a secret the hub holds starts nothing, and once the operator holds a secret for its source it is refused with `401`; a verified one starts only the workflows whose secret signed it. To have GitHub pushes re-index the knowledge base without a workflow, store the GitHub webhook secret under the vault key `workflows/github/webhook`.
+
 ### Adding an HTTP Trigger
 You can expose a workflow as an HTTP endpoint. Requests must include authentication (Bearer token, HMAC, or OIDC).
 
@@ -140,11 +142,13 @@ The older addresses keep answering indefinitely, so nothing you configured befor
 
 The minted path belongs to the workflow's `id` and the trigger's `id` — not to the workflow's display `name`. Change either id and you have a different trigger: the hub mints it a fresh path and the old one stops answering, so plan to repoint your callers. Setting the ids back brings the old path back, and deleting a workflow and recreating it yourself also revives its path. The owner-derived address does not include the workflow id, so a change of workflow id leaves that one answering.
 
+An unknown trigger path and a refused credential both answer `401`, so the response never reveals which paths exist.
+
 Trigger ids must be unique across all system definitions, and across each member's own workflows. A collision disables the owner-derived address for both workflows; each keeps its minted one.
 
 Authentication modes for HTTP triggers include:
 - **Bearer token**: `mode = "bearer"`, `token = "[[vault:...]]"`
-- **HMAC**: `mode = "hmac"`, `secret = "[[vault:...]]"`
+- **HMAC**: `mode = "hmac"`, `secret = "[[vault:...]]"`; the caller sends `X-Signature-256: sha256=<hex>` over the body. Add `max_age_secs = 300` for a replay window: the signature then covers `{timestamp}.{body}`, and the `X-Signature-Timestamp` header (unix seconds) must be within that many seconds of the hub's clock.
 - **OIDC**: `mode = "oidc"`, `issuer`, `audience`, `allowed_principals`
 
 ## Starting and Managing Workflows

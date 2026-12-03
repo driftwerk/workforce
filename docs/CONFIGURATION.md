@@ -626,11 +626,17 @@ the next) and goes on by itself once a newer reading is under it or the
 window resets.
 
 A runaway is judged against what the work uses in an hour it runs in, so a
-job that runs once a day is held to its own run. Work with no history yet is
-a runaway only past three times `runaway_min_percent` in an hour, or three
-times `runaway_turns_per_hour` turns. A runaway job or monitor is turned off and
-its owner told once, in words, with what it used and how that compares to
-its usual; turning it back on resumes it, and the scheduler's
+job that runs once a day is held to its own run. Its share is of the plan the
+hour ran on, over the hours it ran on that plan. Work that ran more on other
+plans and on this one in fewer than three hours of the week before (a boss
+just switched from Claude to ChatGPT) has no usual on it yet; work that only
+runs on one plan, however rarely (a weekly job), keeps its own. Work with no
+usual is a runaway only past three times `runaway_min_percent` in an hour, or
+three times `runaway_turns_per_hour` turns where it has no usual turns either. A runaway
+job or monitor is turned off and its owner told once, in words, with what it
+used and how that compares to its usual; a boss's own turns are stopped for
+an hour and its person asked at once, in the DM, whether to resume them now.
+Turning a job or monitor back on resumes it, and the scheduler's
 `plan_limit_percent_per_hour` (asked of the person) sets the share an hour
 it may use instead. The run caps apply to job runs on a plan only, and never
 raise a job's own rounds; a job keeping its own session is bound by its
@@ -646,6 +652,8 @@ no reading yet, nothing waits.
 listen = "0.0.0.0:8091"
 # auth_token = "your-token"  # Or WORKFORCE_GATEWAY_TOKEN env var
 cors = true
+# trusted_proxies = ["10.0.0.0/8"]
+# client_address_header = "CF-Connecting-IP"
 ```
 
 | Field | Type | Default | Env Override |
@@ -653,6 +661,41 @@ cors = true
 | `listen` | String | `"0.0.0.0:8091"` | — |
 | `auth_token` | Option\<String\> | None (auto-generated) | `WORKFORCE_GATEWAY_TOKEN` |
 | `cors` | bool | `true` | — |
+| `trusted_proxies` | Vec\<CIDR or IP\> | `["10.0.0.0/8"]` | — |
+| `client_address_header` | Option\<String\> | None | — |
+
+#### Client addresses behind proxies
+
+Login, pairing and other per-address limits key on the client's address. When the connection comes from one of `trusted_proxies`, the hub reads `X-Forwarded-For` from right to left, skips every trusted proxy, and takes the first other address as the client. A client cannot get past this by sending its own `X-Forwarded-For`, because a proxy that appends puts the real address to the right of anything the client sent. A connection from anywhere else is its own client, whatever headers it sends. A forwarded loopback address is never believed, since the limits leave loopback alone, and an IPv6 client is limited by its whole `/64`. Setting `trusted_proxies` replaces the default list. A `/0` is refused, because it would let every client choose its own address.
+
+`client_address_header` names a header that a trusted proxy fills in with the client's address on its own, such as Cloudflare's `CF-Connecting-IP`. The hub reads it before `X-Forwarded-For`, but only when the connection comes from a trusted proxy. If the header is missing, repeated or not an address, the hub falls back to `X-Forwarded-For`.
+
+A reverse proxy on a `10.x` gateway that sets `X-Forwarded-For` to the client works with the defaults; naming the proxy's own address instead of the whole `10.0.0.0/8` keeps other machines on that network from choosing their address. A hub reached directly on a `10.x` office or home network, with no proxy in front, should set `trusted_proxies = []`. For Cloudflare in front of an AWS load balancer in a `172.31.0.0/16` VPC:
+
+```toml
+[gateway]
+trusted_proxies = ["172.31.0.0/16"]
+client_address_header = "CF-Connecting-IP"
+```
+
+The hub believes the header from anything that reaches it through the load balancer. So the load balancer must accept only traffic that Cloudflare sent for this site; otherwise a client can connect to it directly and choose its own address. Allowing only [Cloudflare's address ranges](https://www.cloudflare.com/ips/) is not enough on its own, because any Cloudflare customer's traffic comes from those ranges too: also have Cloudflare add a secret header that a load balancer rule requires, or use authenticated origin pulls.
+
+#### `[gateway.sockets]` — open WebSockets
+
+```toml
+[gateway.sockets]
+max_per_identity = 256
+max_per_address = 1024
+```
+
+| Field | Type | Default |
+|-------|------|---------|
+| `max_per_identity` | integer ≥ 1 | `256` |
+| `max_per_address` | integer ≥ 1 | `1024` |
+
+The most WebSockets (`/ws`, `/ws/agent`, `/ws/desk`, `/ws/desk/chrome`) one person, and one client address, may hold open at once on one hub process. A handshake past either cap is answered `429`. Desk keeps a socket open for every conversation it has opened, each thread and room included, beside its hub link, its Chrome link and a node, and a person may also use the iPhone app and Desk on other computers; a dropped connection holds its place until the hub notices it is gone, which it does within about two minutes by probing each silent connection (or as soon as a load balancer in front closes its side). The address cap counts by the client address described above, an IPv6 client by its `/64`, and leaves loopback alone. Each hub instance counts its own sockets.
+
+A handshake refused for its credential is logged at `warn` on `sentinel.audit` with the socket, the client's address and the reason, and only a keyed tag of the token.
 
 ### `[knowledge]` — Codebase Knowledge Engine
 

@@ -14,6 +14,7 @@ use workforce_identity::types::{Identity, IdentityStatus};
 
 use crate::authz::Principal;
 use crate::gateway::GatewayState;
+use crate::log_throttle::LogThrottle;
 
 use workforce_identity::remote_mcp_token::TokenScope;
 
@@ -22,6 +23,29 @@ use super::tokens::minted_by_device;
 /// `last_used_at` is refreshed at most this often, so a busy client does not
 /// turn every call into a store write.
 const LAST_USED_REFRESH: Duration = Duration::minutes(5);
+
+/// Refused bearer tokens are logged at most once per ten seconds, so a flood
+/// of guesses cannot fill the log.
+static REFUSED_TOKENS: LogThrottle = LogThrottle::new(std::time::Duration::from_secs(10));
+
+/// Logs, through `throttle`, a `presented` token refused for `reason`, by
+/// its [`crate::token_hint`] alone.
+fn log_refused(throttle: &LogThrottle, presented: &str, reason: &str) {
+    if let Some(held) = throttle.admit(std::time::Instant::now()) {
+        warn!(
+            target: "sentinel.audit",
+            credential = %crate::token_hint::hint(presented),
+            reason,
+            held,
+            "remote MCP refused a bearer token"
+        );
+    }
+}
+
+fn refused(presented: &str, reason: &str) -> AuthError {
+    log_refused(&REFUSED_TOKENS, presented, reason);
+    AuthError::Unauthenticated
+}
 
 /// The user a remote MCP request acts as, resolved live on every request so a
 /// suspension or role change takes effect on the next call.
@@ -92,8 +116,10 @@ pub fn authenticate(state: &GatewayState, headers: &HeaderMap) -> Result<RemoteC
             warn!(error = %e, "remote MCP token lookup failed — failing closed");
             AuthError::Unavailable
         })?
-        .filter(|t| t.is_live(now))
-        .ok_or(AuthError::Unauthenticated)?;
+        .ok_or_else(|| refused(presented, "unknown token"))?;
+    if !token.is_live(now) {
+        return Err(refused(presented, "expired or revoked token"));
+    }
     if token.scope() != Some(TokenScope::RemoteMcp) {
         return Err(AuthError::OutOfScope);
     }
@@ -216,6 +242,48 @@ mod tests {
         let identity = Identity::new("Someone", role);
         fx.identities.create(&identity).unwrap();
         identity
+    }
+
+    #[test]
+    fn a_refused_token_is_logged_by_hint_once_per_window() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let secret = "wfr_QzJxKvWqXjZkQvXzJqWxKzVqJxQzKvWy";
+        let throttle = LogThrottle::new(std::time::Duration::from_secs(3600));
+        tracing::subscriber::with_default(subscriber, || {
+            (0..50).for_each(|_| log_refused(&throttle, secret, "unknown token"));
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.matches("remote MCP refused a bearer token").count(),
+            1,
+            "{log}"
+        );
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("sentinel.audit"), "{log}");
+        assert!(log.contains("unknown token"), "{log}");
+        assert!(log.contains("API token #"), "{log}");
+        let body = &secret["wfr_".len()..];
+        assert!(
+            (0..=body.len() - 4).all(|at| !log.contains(&body[at..at + 4])),
+            "no part of the token: {log}"
+        );
     }
 
     #[test]

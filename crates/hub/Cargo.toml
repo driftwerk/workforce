@@ -66,6 +66,7 @@ vellev-client = { workspace = true }
 vellev-core = { workspace = true }
 workforce-vellev = { workspace = true }
 libc = "0.2"
+socket2 = { version = "0.5", features = ["all"] }
 reqwest = { version = "0.12", features = ["json"] }
 # The engine's uplink to a boss hub (`desk_uplink`), on rustls with the
 # system's roots, as the hub's own clients.
@@ -92,7 +93,7 @@ glob = "0.3"
 ignore = { workspace = true }
 regex = "1.10"
 once_cell = { workspace = true }
-ipnetwork = "0.20"
+ipnetwork = { workspace = true }
 rust-embed = { version = "8", features = ["interpolate-folder-path", "include-exclude"] }
 mime_guess = "2"
 

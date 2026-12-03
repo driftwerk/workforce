@@ -1,20 +1,33 @@
 //! Primitives shared by the webhook receiver and the HTTP trigger handler:
 //! vault-secret resolution, constant-time secret comparison, HMAC-SHA256
-//! verification, and dot-path payload matching. Keeping them here means the
-//! two trigger paths share one implementation rather than duplicating it.
+//! verification, dot-path payload matching and the caller's address for
+//! audit lines. Keeping them here means the two trigger paths share one
+//! implementation rather than duplicating it.
 
+use std::convert::Infallible;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::request::Parts;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use workforce_common::secret_policy::{shared_key_permitted, WORKFLOW_SHARED_SECRET_PREFIX};
 use workforce_common::settings::SecretStore;
+use workforce_common::vault_scope::parse_exact_marker_key;
+use workforce_orchestrator::workflow::definition::{
+    TriggerAuth, TriggerDefinition, WorkflowDefinition,
+};
 use workforce_skills::adapters::credential_resolver::resolve_vault_refs;
 
 use crate::serve::AgentService;
+use crate::trusted_proxy::TrustedProxyConfig;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -22,6 +35,10 @@ type HmacSha256 = Hmac<Sha256>;
 /// A `[[vault:<key>]]` marker resolves to `workflows/<key>`, mirroring the
 /// per-skill prefixes used by skill credential fields.
 pub const WORKFLOW_VAULT_PREFIX: &str = "workflows/";
+
+/// The largest webhook delivery or trigger request taken: GitHub's, the
+/// largest any sender here makes, is capped at 25 MB.
+pub const DELIVERY_BODY_LIMIT: usize = 25 * 1024 * 1024;
 
 /// Vaults that may hold workflow secrets, most-likely first: the shared global
 /// vault (where the REST API writes) then the agent vault, de-duplicated. A
@@ -41,25 +58,160 @@ pub fn trigger_secret_stores(service: &AgentService) -> Vec<Arc<dyn SecretStore>
     stores
 }
 
-/// Resolve `marker` (a `[[vault:<key>]]` reference) against each store in turn
-/// and return whether any resolved cleartext satisfies `predicate`. Fails
-/// closed: an empty store list, an unresolvable marker, or a failing predicate
-/// all yield `false`. The predicate carries the actual comparison so this works
-/// for both signature verification and constant-time secret equality.
+/// Resolve `marker` (a `[[vault:<key>]]` reference) as a workflow owned by
+/// `owner` (`None` = system) may read it, and return whether any resolved
+/// cleartext satisfies `predicate`. Fails closed: an empty store list, an
+/// unresolvable marker, or a failing predicate all yield `false`. The predicate
+/// carries the actual comparison so this works for both signature verification
+/// and constant-time secret equality.
 pub fn any_vault_secret_satisfies(
     stores: &[Arc<dyn SecretStore>],
+    owner: Option<&str>,
     marker: &str,
     predicate: impl Fn(&str) -> bool,
 ) -> bool {
-    stores.iter().any(|store| {
-        resolve_vault_refs(marker, store, WORKFLOW_VAULT_PREFIX)
-            .is_ok_and(|secret| predicate(&secret))
-    })
+    vault_secrets(stores, owner, marker).any(|secret| predicate(&secret))
 }
 
-/// Constant-time equality of two secrets.
+/// The cleartext `marker` resolves to, in each namespace a workflow owned by
+/// `owner` may read ([`secret_prefixes`]) and each store that holds it, in
+/// that order. An empty value is no secret, since anyone could sign with it or
+/// present it, so it is skipped. Empty when nothing it may read resolves it.
+pub fn vault_secrets<'a>(
+    stores: &'a [Arc<dyn SecretStore>],
+    owner: Option<&str>,
+    marker: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    secret_prefixes(owner, marker)
+        .into_iter()
+        .flat_map(move |prefix| {
+            stores
+                .iter()
+                .filter_map(move |store| resolve_vault_refs(marker, store, &prefix).ok())
+        })
+        .filter(|secret| !secret.is_empty())
+}
+
+/// The vault namespaces a workflow owned by `owner` resolves its trigger
+/// secret `marker` under, following the workflow secret rules: a system
+/// workflow reads the shared `workflows/`; a member's reads their own
+/// `users/{owner}/workflows/`, and the shared one only for a single key
+/// inside the operator-curated namespace.
+fn secret_prefixes(owner: Option<&str>, marker: &str) -> Vec<String> {
+    let curated = owner.map(|_| WORKFLOW_SHARED_SECRET_PREFIX);
+    let shared = parse_exact_marker_key(marker)
+        .map_or(curated.is_none(), |key| shared_key_permitted(curated, key));
+    owner
+        .map(|owner| format!("users/{owner}/{WORKFLOW_VAULT_PREFIX}"))
+        .into_iter()
+        .chain(shared.then(|| WORKFLOW_VAULT_PREFIX.to_string()))
+        .collect()
+}
+
+/// The vault-backed secret a trigger authenticates its callers with: a
+/// webhook's signing secret, an HTTP trigger's bearer token or HMAC secret.
+/// Schedules and OIDC triggers carry none.
+pub fn trigger_secret_marker(trigger: &TriggerDefinition) -> Option<&str> {
+    match trigger {
+        TriggerDefinition::Webhook { secret, .. } => secret.as_deref(),
+        TriggerDefinition::Http { auth, .. } => match auth {
+            TriggerAuth::Bearer { token } => Some(token),
+            TriggerAuth::Hmac { secret, .. } => Some(secret),
+            TriggerAuth::Oidc(_) => None,
+        },
+        TriggerDefinition::Schedule { .. } => None,
+    }
+}
+
+/// A trigger whose secret resolves nowhere its workflow's owner may read, so
+/// it authenticates no caller.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnreadableTriggerSecret<'a> {
+    /// The trigger as an operator finds it in the definition: its position
+    /// and what it listens for.
+    pub trigger: String,
+    pub marker: &'a str,
+}
+
+/// The trigger secrets of `def` that resolve nowhere a workflow owned by
+/// `owner` may read. Only the owner's own scope is consulted, so the answer
+/// never says whether the key exists anywhere else.
+pub fn unreadable_trigger_secrets<'a>(
+    stores: &[Arc<dyn SecretStore>],
+    owner: &str,
+    def: &'a WorkflowDefinition,
+) -> Vec<UnreadableTriggerSecret<'a>> {
+    def.triggers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, trigger)| {
+            trigger_secret_marker(trigger)
+                .filter(|marker| vault_secrets(stores, Some(owner), marker).next().is_none())
+                .map(|marker| UnreadableTriggerSecret {
+                    trigger: trigger_label(index, trigger),
+                    marker,
+                })
+        })
+        .collect()
+}
+
+/// `#2 webhook github push`, `#1 http deploy`: a trigger's 1-based position
+/// in its definition and what it listens for.
+fn trigger_label(index: usize, trigger: &TriggerDefinition) -> String {
+    let position = index + 1;
+    match trigger {
+        TriggerDefinition::Webhook {
+            source, event_type, ..
+        } => format!("#{position} webhook {source} {event_type}"),
+        TriggerDefinition::Http { id, .. } => format!("#{position} http {id}"),
+        TriggerDefinition::Schedule { cron, .. } => format!("#{position} schedule {cron}"),
+    }
+}
+
+/// Where a request came from, for audit lines: the connection peer and, when
+/// that peer is a trusted proxy (the gateway's `Arc<TrustedProxyConfig>`,
+/// layered on as an extension), the client it forwards for. Unknown when the
+/// server was not started with connect info.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerAddr {
+    peer: Option<SocketAddr>,
+    client: Option<IpAddr>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        let client = peer
+            .and(parts.extensions.get::<Arc<TrustedProxyConfig>>())
+            .map(|trusted| trusted.client_ip(peer, &parts.headers));
+        Ok(Self { peer, client })
+    }
+}
+
+impl fmt::Display for PeerAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.client, self.peer) {
+            (Some(client), Some(peer)) if client != peer.ip().to_canonical() => {
+                write!(f, "{client} via {peer}")
+            }
+            (_, Some(peer)) => peer.fmt(f),
+            (_, None) => f.write_str("unknown"),
+        }
+    }
+}
+
+/// Constant-time equality of two secrets. Both sides are hashed first so the
+/// comparison does not end early on a length mismatch and reveal the
+/// secret's length.
 pub fn secrets_match(presented: &str, expected: &str) -> bool {
-    presented.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1
+    Sha256::digest(presented)
+        .ct_eq(&Sha256::digest(expected))
+        .into()
 }
 
 /// Constant-time check of an `sha256=<hex>` HMAC-SHA256 header over `body`.
@@ -144,12 +296,251 @@ mod tests {
         hex::encode(mac.finalize().into_bytes())
     }
 
+    #[derive(Default)]
+    struct MapStore(HashMap<String, String>);
+
+    impl SecretStore for MapStore {
+        fn get(&self, path: &str) -> Option<String> {
+            self.0.get(path).cloned()
+        }
+        fn set(&self, _: &str, _: &str) -> eyre::Result<()> {
+            unreachable!("tests do not write")
+        }
+        fn delete(&self, _: &str) -> eyre::Result<bool> {
+            unreachable!("tests do not delete")
+        }
+        fn list(&self, _: Option<&str>) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn store(entries: &[(&str, &str)]) -> Arc<dyn SecretStore> {
+        Arc::new(MapStore(
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn vault_secrets_yields_each_resolving_store_in_order() {
+        let stores = [
+            store(&[("workflows/hook", "first")]),
+            store(&[]),
+            store(&[("workflows/hook", "second")]),
+        ];
+        assert_eq!(
+            vault_secrets(&stores, None, "[[vault:hook]]").collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(vault_secrets(&stores, None, "[[vault:absent]]").count(), 0);
+        assert_eq!(
+            vault_secrets(
+                &[store(&[("workflows/blank", "")])],
+                None,
+                "[[vault:blank]]"
+            )
+            .count(),
+            0
+        );
+        assert_eq!(vault_secrets(&[], None, "[[vault:hook]]").count(), 0);
+        assert!(any_vault_secret_satisfies(
+            &stores,
+            None,
+            "[[vault:hook]]",
+            |s| s == "second"
+        ));
+        assert!(!any_vault_secret_satisfies(
+            &stores,
+            None,
+            "[[vault:hook]]",
+            |s| s == "third"
+        ));
+    }
+
+    #[test]
+    fn a_members_marker_resolves_in_their_own_keys_and_the_curated_shared_ones() {
+        let stores = [
+            store(&[
+                ("workflows/github/pr", "operator"),
+                ("users/alice/workflows/github/pr", "alice"),
+                ("users/bob/workflows/github/bob-only", "bob"),
+                ("workflows/workflow_shared/hook", "curated"),
+            ]),
+            store(&[("users/alice/workflows/github/pr", "alice-agent")]),
+        ];
+        let resolved = |owner, marker| vault_secrets(&stores, owner, marker).collect::<Vec<_>>();
+
+        assert_eq!(
+            resolved(Some("alice"), "[[vault:github/pr]]"),
+            ["alice", "alice-agent"]
+        );
+        assert!(resolved(Some("carol"), "[[vault:github/pr]]").is_empty());
+        assert!(resolved(Some("alice"), "[[vault:github/bob-only]]").is_empty());
+        assert_eq!(
+            resolved(Some("alice"), "[[vault:workflow_shared/hook]]"),
+            ["curated"]
+        );
+        assert_eq!(resolved(None, "[[vault:github/pr]]"), ["operator"]);
+        assert_eq!(
+            resolved(None, "[[vault:workflow_shared/hook]]"),
+            ["curated"]
+        );
+    }
+
+    #[test]
+    fn a_member_cannot_reach_shared_keys_by_splicing_markers() {
+        let stores = [store(&[
+            ("workflows/workflow_shared/hook", "curated"),
+            ("workflows/github/pr", "operator"),
+        ])];
+        assert_eq!(
+            vault_secrets(
+                &stores,
+                Some("alice"),
+                "[[vault:workflow_shared/hook]][[vault:github/pr]]"
+            )
+            .count(),
+            0
+        );
+        assert_eq!(
+            vault_secrets(&stores, Some("alice"), "[[vault:../github/pr]]").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn trigger_secret_marker_names_each_vault_backed_secret() {
+        let http = |auth| TriggerDefinition::Http {
+            id: "deploy".to_string(),
+            match_rules: HashMap::new(),
+            auth,
+            response: Default::default(),
+        };
+        assert_eq!(
+            trigger_secret_marker(&http(TriggerAuth::Bearer {
+                token: "[[vault:t]]".to_string()
+            })),
+            Some("[[vault:t]]")
+        );
+        assert_eq!(
+            trigger_secret_marker(&http(TriggerAuth::Hmac {
+                secret: "[[vault:h]]".to_string(),
+                max_age_secs: None,
+            })),
+            Some("[[vault:h]]")
+        );
+        assert_eq!(
+            trigger_secret_marker(&TriggerDefinition::Webhook {
+                source: "github".to_string(),
+                event_type: "push".to_string(),
+                match_rules: HashMap::new(),
+                secret: Some("[[vault:w]]".to_string()),
+            }),
+            Some("[[vault:w]]")
+        );
+        assert_eq!(
+            trigger_secret_marker(&TriggerDefinition::Schedule {
+                cron: "0 0 * * *".to_string(),
+                tz: None,
+                run_as: None,
+                payload: serde_json::Value::Null,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn unreadable_trigger_secrets_name_markers_outside_the_owners_scope() {
+        let def = WorkflowDefinition::from_toml(
+            "[workflow]\nid = \"wf\"\nname = \"wf\"\n\n\
+             [[trigger]]\ntype = \"webhook\"\nsource = \"github\"\n\
+             event_type = \"push\"\nsecret = \"[[vault:github/pr]]\"\n\n\
+             [[trigger]]\ntype = \"http\"\nid = \"deploy\"\n\
+             [trigger.auth]\nmode = \"bearer\"\ntoken = \"[[vault:deploy/token]]\"\n\n\
+             [[step]]\nid = \"only\"\nname = \"Only\"\ntask = \"noop\"\nexit = true\n",
+        )
+        .unwrap();
+        let stores = [store(&[
+            ("workflows/github/pr", "operator"),
+            ("users/alice/workflows/deploy/token", "alice"),
+        ])];
+
+        let unreadable = |owner| {
+            unreadable_trigger_secrets(&stores, owner, &def)
+                .into_iter()
+                .map(|u| (u.trigger, u.marker))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            unreadable("alice"),
+            [("#1 webhook github push".to_string(), "[[vault:github/pr]]")]
+        );
+        assert_eq!(
+            unreadable("bob"),
+            [
+                ("#1 webhook github push".to_string(), "[[vault:github/pr]]"),
+                ("#2 http deploy".to_string(), "[[vault:deploy/token]]"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_addr_reads_connect_info_and_tolerates_its_absence() {
+        let addr: SocketAddr = "203.0.113.7:4431".parse().unwrap();
+        let mut request = axum::http::Request::new(());
+        request.extensions_mut().insert(ConnectInfo(addr));
+        let (mut parts, ()) = request.into_parts();
+        let peer = PeerAddr::from_request_parts(&mut parts, &()).await.unwrap();
+        assert_eq!(peer.to_string(), "203.0.113.7:4431");
+
+        let (mut bare, ()) = axum::http::Request::new(()).into_parts();
+        let unknown = PeerAddr::from_request_parts(&mut bare, &()).await.unwrap();
+        assert_eq!(unknown.to_string(), "unknown");
+    }
+
+    async fn forwarded_peer(peer: &str, trusted: &[&str]) -> String {
+        let peer: SocketAddr = peer.parse().unwrap();
+        let config = TrustedProxyConfig::from_gateway(&workforce_common::settings::GatewayConfig {
+            trusted_proxies: trusted.iter().map(|net| net.parse().unwrap()).collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut request = axum::http::Request::builder()
+            .header("x-forwarded-for", "198.51.100.4, 10.0.0.9")
+            .body(())
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request.extensions_mut().insert(Arc::new(config));
+        let (mut parts, ()) = request.into_parts();
+        PeerAddr::from_request_parts(&mut parts, &())
+            .await
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn peer_addr_names_the_forwarded_client_only_behind_a_trusted_proxy() {
+        assert_eq!(
+            forwarded_peer("10.0.0.5:443", &["10.0.0.0/8"]).await,
+            "198.51.100.4 via 10.0.0.5:443"
+        );
+        assert_eq!(
+            forwarded_peer("203.0.113.7:4431", &["10.0.0.0/8"]).await,
+            "203.0.113.7:4431"
+        );
+        assert_eq!(forwarded_peer("10.0.0.5:443", &[]).await, "10.0.0.5:443");
+    }
+
     #[test]
     fn secrets_match_is_exact() {
         assert!(secrets_match("topsecret", "topsecret"));
         assert!(!secrets_match("topsecret", "topsecre"));
         assert!(!secrets_match("topsecret", "Topsecret"));
         assert!(!secrets_match("", "x"));
+        assert!(!secrets_match("x", ""));
     }
 
     #[test]

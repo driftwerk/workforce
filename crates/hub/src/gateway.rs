@@ -159,24 +159,26 @@ pub struct GatewayState {
     /// they verify no user-supplied password.
     pub rate_limiter:
         Option<crate::rate_limit::SharedRateLimiter<crate::rate_limit::CredentialKey>>,
-    /// Rate limiter for the unauthenticated pairing endpoints
-    /// (`/api/pair/device/request`, `/api/pair/device/status/{code}`).
-    /// Looser threshold (e.g. 30/min) because legitimate clients poll
-    /// repeatedly during the approval window, but still tight enough to
-    /// make pairing-code brute force computationally infeasible alongside
-    /// the 12-char code length (~59 bits).
-    pub pair_rate_limiter: Option<crate::rate_limit::SharedRateLimiter<std::net::IpAddr>>,
+    /// The limits on pairing a device: codes asked for, guessed and polled per
+    /// client address, and approvals per person. `None` skips them — test
+    /// harnesses can omit it.
+    pub pairing_limits: Option<Arc<crate::rate_limit::PairingLimits>>,
+    /// Password sign-in failures per client address and a backoff per
+    /// account. `None` skips them — test harnesses can omit it.
+    pub login_limits: Option<Arc<crate::rate_limit::LoginLimits>>,
+    /// The argon2 verifications password sign-in may run at once.
+    pub password_checks: Arc<crate::jwt::PasswordChecks>,
     /// Per-identity limiter for expensive authenticated operations: chat
     /// (LLM cost), session mutations, agent CRUD, vault writes. Keyed on
     /// identity_id (falls back to device_id). Closes audit finding F4
     /// (2026-05-15). `None` skips the check — test harnesses can omit it.
     pub action_limiter: Option<crate::rate_limit::SharedActionLimiter>,
-    /// CIDR allowlist of trusted reverse proxies. The hub trusts the
-    /// `X-Forwarded-For` header only when this list is non-empty. With
-    /// an empty allowlist all rate-limiter keying falls back to a
-    /// single loopback bucket — safer-but-conservative default for
-    /// embedded test harnesses. Closes audit finding F12 (2026-05-15).
+    /// The reverse proxies whose forwarded client address the per-IP
+    /// limiters believe (`[gateway] trusted_proxies`). Empty, every
+    /// request's client is its direct peer.
     pub trusted_proxies: Arc<crate::trusted_proxy::TrustedProxyConfig>,
+    /// The WebSockets open now, held to `[gateway.sockets]`.
+    pub sockets: Arc<crate::socket_limits::SocketLimits>,
     /// Global skills directory for non-agent-scoped skill APIs.
     pub skills_dir: std::path::PathBuf,
     /// The live external skill set for `skills_dir`, which the global skill write APIs refresh.
@@ -1240,15 +1242,25 @@ pub fn router(state: Arc<GatewayState>) -> Router {
     hardened(app)
 }
 
+/// The body limit of every gateway route that sets none of its own.
+pub const GATEWAY_BODY_LIMIT: usize = 1024 * 1024;
+
 /// `routes` with the security headers every response of the gateway carries
 /// (audit F2, 2026-05-15) and its 1 MiB body limit (audit F3), which a route
 /// raises for itself where it takes more.
-pub(crate) fn hardened(routes: Router) -> Router {
+pub fn hardened(routes: Router) -> Router {
+    secured(routes, GATEWAY_BODY_LIMIT)
+}
+
+/// `routes` with the gateway's security headers and a body limit of
+/// `body_limit` bytes, for a router whose every request may carry more than
+/// [`GATEWAY_BODY_LIMIT`].
+pub fn secured(routes: Router, body_limit: usize) -> Router {
     routes
         .layer(axum::middleware::from_fn(
             crate::security::security_headers_middleware,
         ))
-        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(body_limit))
 }
 
 /// Desk's routes beside the gateway's: its hub link, its conversations, and
@@ -1399,13 +1411,61 @@ mod ws_token_tests {
     }
 }
 
+/// Why a WebSocket handshake's token was refused.
+pub(crate) enum WsRefusal {
+    /// No live device token or JWT.
+    Unauthenticated,
+    /// The pairing store could not be read, and no JWT matched.
+    Unavailable,
+    /// The token's person is suspended: its 403.
+    Suspended(axum::response::Response),
+}
+
+impl WsRefusal {
+    /// What the audit log says of it.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Unauthenticated => "invalid or expired token",
+            Self::Unavailable => "authentication backend unavailable",
+            Self::Suspended(_) => "person suspended",
+        }
+    }
+}
+
+impl IntoResponse for WsRefusal {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            // A 401 here would make the iOS client count an auth strike
+            // (three disable reconnection); 503 keeps it on the plain
+            // retry-with-backoff path.
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({
+                    "error": "service_unavailable",
+                    "message": "Authentication backend unavailable — retry shortly."
+                })),
+            )
+                .into_response(),
+            Self::Unauthenticated => (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "unauthorized",
+                    "message": "Authentication required. Provide a valid token (Authorization: Bearer, or ?token=...) or pair your device via /api/pair/device/request."
+                })),
+            )
+                .into_response(),
+            Self::Suspended(refused) => refused,
+        }
+    }
+}
+
 /// Authenticate a WebSocket handshake's `token`: a device pairing token, then
-/// a JWT. The refusal is the response the upgrade is answered with: 403 for a
-/// suspended person, 503 when the pairing store could not be read, else 401.
+/// a JWT. A refusal answers the upgrade with 403 for a suspended person, 503
+/// when the pairing store could not be read, else 401.
 pub(crate) async fn authenticate_ws(
     state: &GatewayState,
     token: &str,
-) -> Result<WsCaller, axum::response::Response> {
+) -> Result<WsCaller, WsRefusal> {
     // The admin token names nobody, so it never opens a WebSocket; it stays
     // valid for REST APIs, MCP and admin endpoints.
     let mut pairing_store_error = false;
@@ -1421,7 +1481,7 @@ pub(crate) async fn authenticate_ws(
                     .as_ref()
                     .and_then(|store| identity_for_device(store.as_ref(), &device.id));
                 if let Some(refused) = suspended_refusal(state, identity_id.as_deref()) {
-                    return Err(refused);
+                    return Err(WsRefusal::Suspended(refused));
                 }
                 return Ok(WsCaller {
                     device_id: Some(device.id),
@@ -1457,7 +1517,7 @@ pub(crate) async fn authenticate_ws(
     if let Some(ref jwt_config) = state.jwt_config {
         if let Ok(claims) = crate::jwt::validate_token(jwt_config, token) {
             if let Some(refused) = suspended_refusal(state, claims.identity_id.as_deref()) {
-                return Err(refused);
+                return Err(WsRefusal::Suspended(refused));
             }
             let identity_id = claims.identity_id.clone();
             let legacy_unscoped = claims.scopes.is_empty();
@@ -1472,34 +1532,12 @@ pub(crate) async fn authenticate_ws(
         }
     }
 
-    if pairing_store_error {
-        // The token wasn't a valid JWT and the pairing store couldn't be
-        // consulted, so its validity is unknown. A 401 here would make the
-        // iOS client count an auth strike (three disable reconnection);
-        // 503 keeps it on the plain retry-with-backoff path.
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({
-                "error": "service_unavailable",
-                "message": "Authentication backend unavailable — retry shortly."
-            })),
-        )
-            .into_response());
-    }
-
-    warn!(
-        token = %crate::token_hint::hint(token),
-        "WebSocket auth failed — invalid or expired token"
-    );
-
-    Err((
-        StatusCode::UNAUTHORIZED,
-        axum::Json(serde_json::json!({
-            "error": "unauthorized",
-            "message": "Authentication required. Provide a valid token (Authorization: Bearer, or ?token=...) or pair your device via /api/pair/device/request."
-        })),
-    )
-        .into_response())
+    // The token wasn't a valid JWT and, with the pairing store unread, its
+    // validity is unknown.
+    Err(match pairing_store_error {
+        true => WsRefusal::Unavailable,
+        false => WsRefusal::Unauthenticated,
+    })
 }
 
 /// WebSocket upgrade handler.
@@ -1508,6 +1546,7 @@ async fn ws_handler(
     headers: axum::http::HeaderMap,
     Query(query): Query<WsQuery>,
     State(state): State<Arc<GatewayState>>,
+    extensions: axum::http::Extensions,
 ) -> impl IntoResponse {
     // The conversation this connection anchors on: iOS when the client names
     // no channel, otherwise the conversational channel it names.
@@ -1526,8 +1565,10 @@ async fn ws_handler(
         workforce_gateway_client::protocol::MediaAccept::from_names(query.accept.as_deref());
     let declared =
         query.desk == Some(1) && workforce_common::channels::is_desk_conversation(&anchor_channel);
-    let caller = match authenticate_ws(&state, &ws_token(&headers, query.token.as_deref())).await {
-        Ok(caller) => caller,
+    let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
+    let token = ws_token(&headers, query.token.as_deref());
+    let (caller, slot) = match crate::socket_limits::admit(&state, "/ws", origin, &token).await {
+        Ok(admitted) => admitted,
         Err(refused) => return refused,
     };
     let agent_id = query.agent_id;
@@ -1554,20 +1595,35 @@ async fn ws_handler(
                 .into_response();
         }
     }
-    ws.on_upgrade(move |socket| {
-        handle_ws(
-            socket,
-            state,
-            anchor_channel,
-            rich,
-            accept,
-            declared,
-            agent_id,
-            caller,
-        )
-    })
-    .into_response()
+    crate::socket_limits::bounded(ws, CHAT_SOCKET_MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            handle_ws(
+                socket,
+                state,
+                anchor_channel,
+                rich,
+                accept,
+                declared,
+                agent_id,
+                caller,
+            )
+            .await
+        })
+        .into_response()
 }
+
+/// The largest message `/ws` takes. The iPhone app sends a chat's pictures
+/// inline, as base64, each compressed toward 350 KiB, and several to a
+/// message; Desk sends its files by artifact id. 16 MiB is also the frame
+/// cap that bounded every one-frame message before.
+const CHAT_SOCKET_MAX_MESSAGE: usize = 16 * 1024 * 1024;
+
+/// The largest message `/ws/agent` takes. A node's tool result is cut at
+/// 1 MiB by its MCP limits, and its tool list is far less; a command's whole
+/// output goes in one `local_exec_result`, which the 16 MiB frame cap
+/// bounded before.
+const NODE_SOCKET_MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 /// Whether the broadcast forwarder should deliver `msg` on a connection.
 ///
@@ -4376,20 +4432,32 @@ fn slow_model_line(model: &str, elapsed_secs: u64) -> String {
 /// `agents` scope, one linked to no one, or one whose person is suspended.
 async fn ws_local_agent_handler(
     ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
     Query(query): Query<WsQuery>,
     State(state): State<Arc<GatewayState>>,
+    extensions: axum::http::Extensions,
 ) -> impl IntoResponse {
+    const SOCKET: &str = "/ws/agent";
     let token = query.token.unwrap_or_default();
-    let refused = |status: StatusCode, error: &str, message: &str| {
-        (
-            status,
-            axum::Json(serde_json::json!({ "error": error, "message": message })),
+    let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
+    let audited = |reason: &str, response: axum::response::Response| {
+        crate::socket_limits::audit_refused(SOCKET, origin, reason, &token);
+        response
+    };
+    let refused = |reason: &str, status: StatusCode, error: &str, message: &str| {
+        audited(
+            reason,
+            (
+                status,
+                axum::Json(serde_json::json!({ "error": error, "message": message })),
+            )
+                .into_response(),
         )
-            .into_response()
     };
 
     if crate::auth::constant_time_token_eq(&token, &state.auth_token) {
         return refused(
+            "gateway token names no one",
             StatusCode::FORBIDDEN,
             "unbound",
             "A local agent acts for one person: connect with a device token paired to them, \
@@ -4398,6 +4466,7 @@ async fn ws_local_agent_handler(
     }
     let Some(ref pairing) = state.device_pairing else {
         return refused(
+            "device pairing not configured",
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "Device pairing is not configured on this hub.",
@@ -4407,6 +4476,7 @@ async fn ws_local_agent_handler(
         match pairing.validate_token_async(token.to_string()).await {
             Ok(Some(device)) => device,
             Ok(None) => return refused(
+                "invalid or expired token",
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
                 "Authentication required. Provide a valid device token (?token=...) or pair your \
@@ -4418,6 +4488,7 @@ async fn ws_local_agent_handler(
                     "Pairing store error during local agent WebSocket auth — failing closed"
                 );
                 return refused(
+                    "authentication backend unavailable",
                     StatusCode::SERVICE_UNAVAILABLE,
                     "service_unavailable",
                     "Authentication backend unavailable — retry shortly.",
@@ -4426,6 +4497,7 @@ async fn ws_local_agent_handler(
         };
     if !crate::jwt::has_scope(&device.scopes, crate::jwt::SCOPE_AGENTS) {
         return refused(
+            "device lacks the agents scope",
             StatusCode::FORBIDDEN,
             "forbidden",
             "This device was paired without the 'agents' scope, which a local agent needs.",
@@ -4437,16 +4509,25 @@ async fn ws_local_agent_handler(
         .and_then(|store| identity_for_device(store.as_ref(), &device.id))
     else {
         return refused(
+            "device linked to no one",
             StatusCode::FORBIDDEN,
             "unbound",
             "This device is linked to no person, so no one's turns could use it. Pair it to a \
              person first.",
         );
     };
-    if let Some(refused) = suspended_refusal(&state, Some(&identity_id)) {
-        return refused;
+    if let Some(suspended) = suspended_refusal(&state, Some(&identity_id)) {
+        return audited("person suspended", suspended);
     }
-    ws.on_upgrade(move |socket| handle_local_agent_ws(socket, state, identity_id))
+    let slot = match state.sockets.place(SOCKET, Some(&identity_id), origin) {
+        Ok(slot) => slot,
+        Err(refused) => return refused.into_response(),
+    };
+    crate::socket_limits::bounded(ws, NODE_SOCKET_MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            handle_local_agent_ws(socket, state, identity_id).await
+        })
         .into_response()
 }
 
@@ -8720,46 +8801,104 @@ async fn pair_device_request_unauthenticated(
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<InitiateDeviceRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    if check_rate_limit(
-        state.pair_rate_limiter.as_ref(),
-        &client_ip(&state.trusted_proxies, &headers, Some(peer)),
-    )
-    .is_err()
-    {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
-    let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let identity_hint = normalise_identity_hint(req.identity_hint);
-    let device_kind = match resolve_device_kind(req.device_kind.as_deref()) {
-        Ok(kind) => kind,
-        Err(status) => return Err(status),
-    };
-    match pairing
-        .initiate_async(
-            req.device_name.clone(),
-            crate::jwt::device_scopes(),
-            req.public_key,
-            req.client_id,
-            identity_hint,
-            device_kind,
-        )
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
+    let client = state.trusted_proxies.limit_key(Some(peer), &headers);
+    pairing_limit(&state, |limits| limits.ask(client)).map_err(rate_limited_response)?;
+    issue_device_code(&state, &headers, client, req)
         .await
-    {
-        Ok(pairing_req) => Ok(Json(serde_json::json!({
-            "code": pairing_req.code,
-            "device_name": pairing_req.device_name,
-            "approve_url": pair_approve_url(&state, &headers, &pairing_req.code),
-            "expires_at": pairing_req.expires_at.to_rfc3339(),
-            // What the device calls this workspace: only what the hub
-            // says of itself, before anyone signed in.
-            "name": published_name(&state),
-        }))),
-        Err(e) => {
-            tracing::warn!("Device pairing initiation failed: {e}");
-            Err(StatusCode::BAD_REQUEST)
+        .map_err(IntoResponse::into_response)
+}
+
+/// A code for the device at `client`, capped by its address unless it is on
+/// loopback.
+async fn issue_device_code(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    client: std::net::IpAddr,
+    req: InitiateDeviceRequest,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let requester = (!client.is_loopback()).then(|| requester_key(state, client));
+    let pairing_req = pairing
+        .initiate_async(device_ask(req, requester, false)?)
+        .await
+        .map_err(|e| initiate_refused(&e))?;
+    Ok(Json(serde_json::json!({
+        "code": pairing_req.code,
+        "device_name": pairing_req.device_name,
+        "approve_url": pair_approve_url(state, headers, &pairing_req.code),
+        "expires_at": pairing_req.expires_at.to_rfc3339(),
+        // What the device calls this workspace: only what the hub
+        // says of itself, before anyone signed in.
+        "name": published_name(state),
+    })))
+}
+
+/// The key the per-address pending cap counts `client` by, so the store never
+/// holds the address.
+fn requester_key(state: &GatewayState, client: std::net::IpAddr) -> String {
+    blake3::keyed_hash(
+        &digest_key(state, "workforce pairing requester v1"),
+        client.to_string().as_bytes(),
+    )
+    .to_hex()
+    .to_string()
+}
+
+/// The key for `purpose`'s digests of what callers send, derived from the
+/// hub's signing secret, which every replica shares: a digest can't be matched
+/// to what it was made from without the secret.
+pub(crate) fn digest_key(state: &GatewayState, purpose: &str) -> [u8; 32] {
+    let secret = state
+        .jwt_config
+        .as_ref()
+        .map_or(&[][..], |jwt| jwt.secret.as_bytes());
+    blake3::derive_key(purpose, secret)
+}
+
+/// What a device asked for, from `requester` when a per-address cap applies.
+fn device_ask(
+    req: InitiateDeviceRequest,
+    requester: Option<String>,
+    by_admin: bool,
+) -> Result<workforce_pairing::DeviceAsk, StatusCode> {
+    Ok(workforce_pairing::DeviceAsk {
+        device_kind: resolve_device_kind(req.device_kind.as_deref())?,
+        device_name: req.device_name,
+        scopes: crate::jwt::device_scopes(),
+        public_key: req.public_key,
+        client_id: req.client_id,
+        identity_hint: normalise_identity_hint(req.identity_hint),
+        requester,
+        by_admin,
+    })
+}
+
+/// The answer to a device refused a code: 429 when its address has as many
+/// waiting as it may, 503 when the hub has, 400 otherwise.
+fn initiate_refused(e: &eyre::Report) -> StatusCode {
+    match e.downcast_ref::<workforce_pairing::PairingRefused>() {
+        Some(workforce_pairing::PairingRefused::RequesterFull) => {
+            debug!("Device pairing refused: {e}");
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        Some(workforce_pairing::PairingRefused::HubFull) => {
+            warn!("Device pairing refused: {e}");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        None => {
+            warn!("Device pairing initiation failed: {e}");
+            StatusCode::BAD_REQUEST
         }
     }
+}
+
+/// `limit` applied to the hub's pairing limits; always allowed without them.
+pub(crate) fn pairing_limit(
+    state: &GatewayState,
+    limit: impl FnOnce(&crate::rate_limit::PairingLimits) -> Result<(), u64>,
+) -> Result<(), u64> {
+    state.pairing_limits.as_deref().map_or(Ok(()), limit)
 }
 
 /// The longest name a workspace gives itself; longer is cut.
@@ -8943,15 +9082,22 @@ async fn pair_device_status(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    if check_rate_limit(
-        state.pair_rate_limiter.as_ref(),
-        &client_ip(&state.trusted_proxies, &headers, Some(peer)),
-    )
-    .is_err()
-    {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
+    let client = state.trusted_proxies.limit_key(Some(peer), &headers);
+    pairing_limit(&state, |limits| limits.poll(client)).map_err(rate_limited_response)?;
+    let status = device_status(&state, code).await;
+    if let (Err(StatusCode::NOT_FOUND), Some(limits)) = (&status, state.pairing_limits.as_deref()) {
+        limits.miss(client);
     }
+    status.map_err(IntoResponse::into_response)
+}
+
+/// Where the request for `code` stands; 404 for a code that doesn't exist or
+/// has expired alike.
+async fn device_status(
+    state: &GatewayState,
+    code: String,
+) -> Result<Json<serde_json::Value>, StatusCode> {
     let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
 
     let req = pairing
@@ -9001,13 +9147,13 @@ async fn pair_device_status(
                     "status": "approved",
                     "token": token,
                     "scopes": req.scopes,
-                    "identity": approved_identity(&state, pairing, &req).await,
+                    "identity": approved_identity(state, pairing, &req).await,
                 })))
             } else {
                 // Token already retrieved
                 Ok(Json(serde_json::json!({
                     "status": "approved",
-                    "identity": approved_identity(&state, pairing, &req).await,
+                    "identity": approved_identity(state, pairing, &req).await,
                 })))
             }
         }
@@ -9034,32 +9180,15 @@ async fn pair_initiate_device(
     )
     .await?;
     let pairing = state.device_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let identity_hint = normalise_identity_hint(req.identity_hint);
-    let device_kind = match resolve_device_kind(req.device_kind.as_deref()) {
-        Ok(kind) => kind,
-        Err(status) => return Err(status),
-    };
-    match pairing
-        .initiate_async(
-            req.device_name.clone(),
-            crate::jwt::device_scopes(),
-            req.public_key,
-            req.client_id,
-            identity_hint,
-            device_kind,
-        )
+    let pairing_req = pairing
+        .initiate_async(device_ask(req, None, true)?)
         .await
-    {
-        Ok(pairing_req) => Ok(Json(serde_json::json!({
-            "code": pairing_req.code,
-            "device_name": pairing_req.device_name,
-            "expires_at": pairing_req.expires_at.to_rfc3339(),
-        }))),
-        Err(e) => {
-            warn!("Device pairing initiation failed: {e}");
-            Err(StatusCode::BAD_REQUEST)
-        }
-    }
+        .map_err(|e| initiate_refused(&e))?;
+    Ok(Json(serde_json::json!({
+        "code": pairing_req.code,
+        "device_name": pairing_req.device_name,
+        "expires_at": pairing_req.expires_at.to_rfc3339(),
+    })))
 }
 
 /// List paired devices.
@@ -14378,21 +14507,6 @@ async fn config_overlay_clear(
 
 // ── Auth login/refresh (DW-466) ─────────────────────────────────────────────
 
-/// Extract the client IP for rate-limiter keying. Honours
-/// `X-Forwarded-For` only when the direct connection peer is in
-/// `trusted` (audit F12, 2026-05-15). Without a configured allowlist
-/// or a known peer, falls back to loopback so all unverified traffic
-/// shares one rate-limit bucket.
-fn client_ip(
-    trusted: &crate::trusted_proxy::TrustedProxyConfig,
-    headers: &axum::http::HeaderMap,
-    peer: Option<std::net::SocketAddr>,
-) -> std::net::IpAddr {
-    let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    let connect_info = peer.map(axum::extract::ConnectInfo);
-    crate::trusted_proxy::extract_client_ip(&connect_info, xff, trusted)
-}
-
 /// Identity key used by the per-caller action limiter. Prefers
 /// `identity_id` → `device_id` → a single `admin` bucket for the
 /// static-token path. Returns `None` for unauthenticated callers so
@@ -14487,9 +14601,20 @@ async fn auth_login(
     State(state): State<Arc<GatewayState>>,
     axum::Json(req): axum::Json<crate::jwt::LoginRequest>,
 ) -> Result<Json<crate::jwt::LoginResponse>, (StatusCode, Json<crate::jwt::ErrorBody>)> {
-    let ip = client_ip(&state.trusted_proxies, &headers, Some(peer));
-    let key = crate::rate_limit::CredentialKey::new(ip, &req.email);
-    if let Err(retry_after) = check_rate_limit(state.rate_limiter.as_ref(), &key) {
+    let client = state.trusted_proxies.limit_key(Some(peer), &headers);
+    let key = crate::rate_limit::CredentialKey::new(client, &req.email);
+    let account = crate::rate_limit::AccountDigest::of(
+        &digest_key(&state, "workforce sign-in account v1"),
+        &req.email,
+    );
+    let limited = check_rate_limit(state.rate_limiter.as_ref(), &key).and_then(|()| {
+        state
+            .login_limits
+            .as_deref()
+            .map_or(Ok(()), |limits| limits.check(client, &account))
+    });
+    if let Err(retry_after) = limited {
+        debug!(account = %account, "Password sign-in held back by its limits");
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(crate::jwt::ErrorBody {
@@ -14511,13 +14636,26 @@ async fn auth_login(
         static_token: Some(state.auth_token.clone()),
         device_pairing: state.device_pairing.clone(),
         identity_store: state.identity_store.clone(),
+        password_checks: Arc::clone(&state.password_checks),
     });
     let result = crate::jwt::login_handler(State(auth_state), axum::Json(req)).await;
 
-    if matches!(&result, Err((status, _)) if *status == StatusCode::UNAUTHORIZED) {
-        if let Some(ref limiter) = state.rate_limiter {
-            limiter.record_failure(key);
+    match &result {
+        Ok(_) => {
+            if let Some(limits) = &state.login_limits {
+                limits.succeeded(client, account);
+            }
         }
+        Err((StatusCode::UNAUTHORIZED, _)) => {
+            if let Some(limiter) = &state.rate_limiter {
+                limiter.record_failure(key);
+            }
+            if let Some(limits) = &state.login_limits {
+                limits.failed(client, account.clone());
+            }
+            crate::jwt::record_failed_login(&account, client);
+        }
+        Err(_) => {}
     }
 
     result
@@ -14540,6 +14678,7 @@ async fn auth_refresh(
         static_token: Some(state.auth_token.clone()),
         device_pairing: state.device_pairing.clone(),
         identity_store: state.identity_store.clone(),
+        password_checks: Arc::clone(&state.password_checks),
     });
     crate::jwt::refresh_handler(State(auth_state), request).await
 }
@@ -16737,69 +16876,6 @@ mod livez_tests {
 }
 
 #[cfg(test)]
-mod client_ip_tests {
-    //! F12 (2026-05-15): client_ip honours XFF only when the direct
-    //! connection peer is a configured trusted proxy. Without a known
-    //! peer or with the empty allowlist, falls back to loopback so all
-    //! unverified traffic shares one rate-limit bucket.
-    use super::*;
-    use crate::trusted_proxy::TrustedProxyConfig;
-    use std::net::{IpAddr, SocketAddr};
-
-    fn headers_with_xff(xff: &str) -> axum::http::HeaderMap {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert("x-forwarded-for", xff.parse().unwrap());
-        h
-    }
-
-    fn peer(addr: &str) -> SocketAddr {
-        format!("{addr}:1234").parse().unwrap()
-    }
-
-    #[test]
-    fn empty_allowlist_ignores_xff() {
-        let cfg = TrustedProxyConfig::default();
-        let headers = headers_with_xff("203.0.113.7");
-        let ip = client_ip(&cfg, &headers, Some(peer("10.0.0.1")));
-        assert_eq!(ip, "10.0.0.1".parse::<IpAddr>().unwrap());
-    }
-
-    #[test]
-    fn trusted_peer_honours_leftmost_xff() {
-        let cfg = TrustedProxyConfig::from_strings(&["10.0.0.0/8".to_string()]).unwrap();
-        let headers = headers_with_xff("203.0.113.7, 10.20.0.5");
-        let ip = client_ip(&cfg, &headers, Some(peer("10.20.0.5")));
-        assert_eq!(ip, "203.0.113.7".parse::<IpAddr>().unwrap());
-    }
-
-    #[test]
-    fn untrusted_peer_ignores_xff() {
-        // Attacker claim: "I'm 10.0.0.1 forwarding for 1.2.3.4". Actual
-        // peer is 198.51.100.5 (not in 10.0.0.0/8) → spoofed XFF dropped.
-        let cfg = TrustedProxyConfig::from_strings(&["10.0.0.0/8".to_string()]).unwrap();
-        let headers = headers_with_xff("1.2.3.4");
-        let ip = client_ip(&cfg, &headers, Some(peer("198.51.100.5")));
-        assert_eq!(ip, "198.51.100.5".parse::<IpAddr>().unwrap());
-    }
-
-    #[test]
-    fn missing_peer_falls_back_to_loopback() {
-        let cfg = TrustedProxyConfig::from_strings(&["10.0.0.0/8".to_string()]).unwrap();
-        let headers = headers_with_xff("203.0.113.7");
-        let ip = client_ip(&cfg, &headers, None);
-        assert_eq!(ip, IpAddr::from([127, 0, 0, 1]));
-    }
-
-    #[test]
-    fn malformed_xff_falls_back_to_peer() {
-        let cfg = TrustedProxyConfig::from_strings(&["10.0.0.0/8".to_string()]).unwrap();
-        let headers = headers_with_xff("not-an-ip");
-        let ip = client_ip(&cfg, &headers, Some(peer("10.20.0.5")));
-        assert_eq!(ip, "10.20.0.5".parse::<IpAddr>().unwrap());
-    }
-}
-
-#[cfg(test)]
 mod body_limit_tests {
     //! F3 (2026-05-15): router-level body-size cap. A 2 MB POST should be
     //! rejected by the tower layer before it ever reaches a handler.
@@ -16877,6 +16953,36 @@ mod body_limit_tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_secured_router_keeps_its_own_limit_and_the_headers_beside_a_hardened_one() {
+        let app = super::hardened(Router::new().route("/normal", post(echo))).merge(
+            super::secured(Router::new().route("/large", post(echo)), 4 * 1024 * 1024),
+        );
+        for (path, len, status) in [
+            ("/normal", super::GATEWAY_BODY_LIMIT, StatusCode::OK),
+            (
+                "/normal",
+                super::GATEWAY_BODY_LIMIT + 1,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            ("/large", 4 * 1024 * 1024, StatusCode::OK),
+            ("/large", 4 * 1024 * 1024 + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(Body::from(vec![b'A'; len]))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{path} {len}");
+            assert_eq!(
+                resp.headers()["x-content-type-options"],
+                "nosniff",
+                "{path}"
+            );
+        }
     }
 }
 

@@ -9325,6 +9325,55 @@ pub struct GatewayConfig {
     /// Optional OIDC / OAuth2 identity provider for SSO login (e.g. Keycloak).
     #[serde(default)]
     pub oidc: Option<OidcConfig>,
+    /// Reverse proxies (single IPs or CIDR blocks) whose forwarded client
+    /// address the hub believes. `X-Forwarded-For` is read right to left and
+    /// the first hop outside this list is the client. A `/0` is refused.
+    #[serde(default = "default_trusted_proxies")]
+    pub trusted_proxies: Vec<ipnetwork::IpNetwork>,
+    /// A header a trusted proxy sets to the client's address on its own
+    /// (e.g. `CF-Connecting-IP`), read before `X-Forwarded-For` and only
+    /// when the direct peer is in `trusted_proxies`.
+    #[serde(default)]
+    pub client_address_header: Option<String>,
+    /// How many WebSockets one person, and one client address, may hold
+    /// open on this hub process at once.
+    #[serde(default)]
+    pub sockets: SocketLimitsConfig,
+}
+
+/// `[gateway.sockets]`: the most WebSockets open at once on one hub process.
+///
+/// Desk keeps a `/ws` open for every conversation it has opened (each DM,
+/// thread and room), beside its hub link, its Chrome link and a node, and a
+/// person may run it on several computers beside the iPhone app; a dropped
+/// connection still holds its place until the hub notices, so a reconnect
+/// briefly counts twice. Loopback clients are not held to the address cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketLimitsConfig {
+    /// Sockets one person (or a device linked to no one) may hold.
+    #[serde(default = "default_sockets_per_identity")]
+    pub max_per_identity: std::num::NonZeroUsize,
+    /// Sockets one client address may hold, an IPv6 client by its /64: an
+    /// office or a carrier puts many people behind one.
+    #[serde(default = "default_sockets_per_address")]
+    pub max_per_address: std::num::NonZeroUsize,
+}
+
+impl Default for SocketLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_per_identity: default_sockets_per_identity(),
+            max_per_address: default_sockets_per_address(),
+        }
+    }
+}
+
+fn default_sockets_per_identity() -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(256).expect("non-zero")
+}
+
+fn default_sockets_per_address() -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(1024).expect("non-zero")
 }
 
 impl Default for GatewayConfig {
@@ -9336,6 +9385,156 @@ impl Default for GatewayConfig {
             cors: true,
             cors_allowed_origins: Vec::new(),
             oidc: None,
+            trusted_proxies: default_trusted_proxies(),
+            client_address_header: None,
+            sockets: SocketLimitsConfig::default(),
+        }
+    }
+}
+
+impl GatewayConfig {
+    /// Refuses a forwarding setting that would let any client pick its own
+    /// address, or that could never match a peer, saying so in plain words.
+    pub fn validate(&self) -> eyre::Result<()> {
+        self.client_address_header_name().map(drop)
+    }
+
+    /// `client_address_header` as a header name, when one is set, once the
+    /// forwarding settings are known to be safe.
+    pub fn client_address_header_name(&self) -> eyre::Result<Option<http::HeaderName>> {
+        if let Some(all) = self.trusted_proxies.iter().find(|net| net.prefix() == 0) {
+            eyre::bail!(
+                "[gateway] trusted_proxies must not hold {all}: a /0 trusts every peer's \
+                 forwarded address, so any client could choose its own."
+            );
+        }
+        if let Some(mapped) = self.trusted_proxies.iter().find(|net| match net {
+            ipnetwork::IpNetwork::V6(v6) => v6.prefix() >= 96 && v6.ip().to_ipv4_mapped().is_some(),
+            ipnetwork::IpNetwork::V4(_) => false,
+        }) {
+            eyre::bail!(
+                "[gateway] trusted_proxies entry {mapped} is an IPv4 address written as IPv6; \
+                 write it as IPv4, the way the hub sees its peers."
+            );
+        }
+        self.client_address_header
+            .as_deref()
+            .map(|name| {
+                http::HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| {
+                    eyre::eyre!(
+                        "[gateway] client_address_header {name:?} is not an HTTP header name."
+                    )
+                })
+            })
+            .transpose()
+    }
+}
+
+#[cfg(test)]
+mod gateway_forwarding_tests {
+    use super::{GatewayConfig, WorkforceConfig};
+
+    fn gateway(toml: &str) -> GatewayConfig {
+        toml::from_str(toml).expect("gateway table parses")
+    }
+
+    #[test]
+    fn an_install_without_settings_trusts_the_private_ten_network_and_no_header() {
+        for config in [
+            gateway(""),
+            GatewayConfig::default(),
+            toml::from_str::<WorkforceConfig>("")
+                .expect("empty config parses")
+                .gateway,
+        ] {
+            assert_eq!(config.trusted_proxies, vec!["10.0.0.0/8".parse().unwrap()]);
+            assert_eq!(config.client_address_header, None);
+            config.validate().expect("the default validates");
+        }
+    }
+
+    #[test]
+    fn proxies_and_a_client_address_header_are_read_from_the_gateway_table() {
+        let config = gateway(
+            r#"
+            trusted_proxies = ["172.31.0.0/16", "10.0.0.7", "fd00::/8"]
+            client_address_header = "CF-Connecting-IP"
+            "#,
+        );
+        assert_eq!(
+            config.trusted_proxies,
+            ["172.31.0.0/16", "10.0.0.7/32", "fd00::/8"].map(|n| n.parse().unwrap())
+        );
+        assert_eq!(
+            config.client_address_header_name().unwrap(),
+            Some(http::HeaderName::from_static("cf-connecting-ip"))
+        );
+        config
+            .validate()
+            .expect("a narrow list and a header validate");
+    }
+
+    #[test]
+    fn a_network_that_trusts_every_peer_is_refused() {
+        for all in ["0.0.0.0/0", "::/0", "203.0.113.9/0"] {
+            let err = gateway(&format!("trusted_proxies = [\"10.0.0.0/8\", \"{all}\"]"))
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("/0"), "{all}: {err}");
+        }
+        assert!(
+            toml::from_str::<WorkforceConfig>("[gateway]\ntrusted_proxies = [\"0.0.0.0/0\"]")
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_ipv4_proxy_written_as_ipv6_is_refused() {
+        let err = gateway(r#"trusted_proxies = ["::ffff:10.0.0.0/104"]"#)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("write it as IPv4"), "{err}");
+        gateway(r#"trusted_proxies = ["::/96", "2001:db8::/32"]"#)
+            .validate()
+            .expect("plain IPv6 networks validate");
+    }
+
+    #[test]
+    fn socket_caps_default_generously_and_are_read_from_their_own_table() {
+        assert_eq!(gateway("").sockets, super::SocketLimitsConfig::default());
+        assert_eq!(gateway("").sockets.max_per_identity.get(), 256);
+        assert_eq!(gateway("").sockets.max_per_address.get(), 1024);
+        let config = toml::from_str::<WorkforceConfig>(
+            "[gateway.sockets]\nmax_per_identity = 8\nmax_per_address = 40",
+        )
+        .unwrap()
+        .gateway;
+        assert_eq!(config.sockets.max_per_identity.get(), 8);
+        assert_eq!(config.sockets.max_per_address.get(), 40);
+        for zero in ["max_per_identity = 0", "max_per_address = 0"] {
+            assert!(
+                toml::from_str::<GatewayConfig>(&format!("[sockets]\n{zero}")).is_err(),
+                "{zero}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unparseable_proxy_or_header_name_is_refused() {
+        assert!(toml::from_str::<GatewayConfig>(r#"trusted_proxies = ["10.0.0.0/33"]"#).is_err());
+        assert!(
+            toml::from_str::<GatewayConfig>(r#"trusted_proxies = ["proxy.internal"]"#).is_err()
+        );
+        for bad in ["", "CF Connecting IP", "x-client:ip"] {
+            let config = GatewayConfig {
+                client_address_header: Some(bad.to_string()),
+                ..GatewayConfig::default()
+            };
+            assert!(config.validate().is_err(), "{bad:?}");
         }
     }
 }
@@ -11794,6 +11993,13 @@ fn default_gateway_listen() -> String {
     "0.0.0.0:8091".to_string()
 }
 
+fn default_trusted_proxies() -> Vec<ipnetwork::IpNetwork> {
+    vec![ipnetwork::IpNetwork::V4(
+        ipnetwork::Ipv4Network::new(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)
+            .expect("10.0.0.0/8 is a valid network"),
+    )]
+}
+
 /// Stores whose `backend` defaults to `"postgres"` when `[postgres] enabled = true`.
 const POSTGRES_DEFAULT_STORES: &[&str] = &["telemetry", "identity", "pairing_store", "codegraph"];
 
@@ -12286,6 +12492,7 @@ impl WorkforceConfig {
     pub fn validate(&self) -> eyre::Result<()> {
         self.desk.memory.validate()?;
         self.desk.bosses.validate()?;
+        self.gateway.validate()?;
         if self.nats.url.as_deref().is_some_and(str::is_empty) {
             return Err(eyre::eyre!("NATS URL cannot be empty"));
         }

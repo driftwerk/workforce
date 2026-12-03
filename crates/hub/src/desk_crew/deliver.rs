@@ -294,7 +294,7 @@ impl CrewHub {
             }
         }
         let progress = Box::pin(workforce_common::work_use::within_opt(
-            work,
+            work.clone(),
             workforce_agent::runner::with_desk(
                 Some(scope),
                 service.process_message_with_progress(
@@ -325,7 +325,14 @@ impl CrewHub {
                 ),
             ),
         ))
-        .await?;
+        .await;
+        let progress = match progress {
+            Ok(progress) => progress,
+            Err(e) => {
+                self.tell_if_stopped(service, work.as_ref()).await;
+                return Err(e);
+            }
+        };
         let session_id = progress.session_id.clone();
         if let Some(asked) = ASKED.try_with(|a| a.take()).ok().flatten() {
             let _ = asked.send(());
@@ -345,6 +352,7 @@ impl CrewHub {
             move |rx| crate::gateway::forward_local_progress(rx, tx, sid, false, mentions, None)
         };
         let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
+        self.tell_if_stopped(service, work.as_ref()).await;
         let acted = match &conducted.ending {
             Ending::Finished(Ok(result)) => result
                 .tool_invocations
@@ -427,7 +435,7 @@ fn plan_admits_on(
 
 impl CrewHub {
     /// Why the plan guard holds the boss's own turn `work` for `owner`, if
-    /// it does. A runaway is told to the person once, in the DM.
+    /// it does. A runaway is asked of the person once, in the DM.
     async fn held_by_plan(
         &self,
         service: &Arc<AgentService>,
@@ -441,29 +449,8 @@ impl CrewHub {
         self.note_wake(service, login, &admitted, chrono::Utc::now());
         match admitted {
             Admission::Waits(why) => Some(why),
-            Admission::Stopped { why, first } => {
-                if first {
-                    let notice = format!("{why} {}", crate::plan_guard::stopped_choices(work));
-                    let dm = DeskTarget::of_turn(
-                        &DeskPlace::Dm { thread: None },
-                        DESK_CHANNEL,
-                        None,
-                        false,
-                    );
-                    if let Err(e) = crate::desk_surface::deliver(
-                        service,
-                        owner,
-                        &dm,
-                        crate::desk_surface::Delivery::text(
-                            workforce_common::channels::desk::DeliveryKind::Notice,
-                            &notice,
-                        ),
-                    )
-                    .await
-                    {
-                        tracing::warn!(error = %e, "Telling the person their boss was stopped failed");
-                    }
-                }
+            Admission::Stopped { why, .. } => {
+                self.tell_stopped(service, work).await;
                 Some(why)
             }
             _ => None,
@@ -731,6 +718,37 @@ mod tests {
         waits_on(
             &notices_turn(&service, &owner, None, Some(CLAUDE)).await,
             "Claude",
+        );
+    }
+
+    /// A turn admitted for the model it names is judged, and its turn
+    /// counted, on that model's plan, never the agent's default's.
+    #[tokio::test]
+    async fn a_turn_admitted_on_a_model_is_judged_on_that_models_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        // Claude nearly used up; the agent's default is on ChatGPT.
+        let (service, owner, _server) = boss_with_plans(dir.path(), 95.0, 10.0).await;
+        let work = Work::boss(service.agent_id.as_str(), &owner, "Desk");
+        let admit = |model: Option<&'static str>| {
+            let (service, owner, work) =
+                (std::sync::Arc::clone(&service), owner.clone(), work.clone());
+            async move {
+                crate::user_config::billed_to(
+                    owner.parse().ok(),
+                    workforce_common::work_use::within(
+                        work,
+                        service.admit_turn_or_deny(Some(&owner), None, model),
+                    ),
+                )
+                .await
+            }
+        };
+        assert_eq!(admit(None).await, None, "on its ChatGPT default");
+        assert!(
+            admit(Some(CLAUDE))
+                .await
+                .is_some_and(|why| why.contains("your weekly Claude plan is at")),
+            "on Claude"
         );
     }
 

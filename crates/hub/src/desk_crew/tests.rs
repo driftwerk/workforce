@@ -74,27 +74,13 @@ async fn agent_configured(
         configure(c);
     })
     .await;
-    let chunk = |body: Value| format!("data: {body}\n\n");
     for (marker, tool) in calls {
         calls_tool_once(&server, marker, tool, json!({})).await;
     }
-    let sse = [
-        chunk(json!({"id": "c1", "object": "chat.completion.chunk", "model": "mock",
-            "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": null}]})),
-        chunk(json!({"id": "c1", "object": "chat.completion.chunk", "model": "mock",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})),
-        "data: [DONE]\n\n".to_string(),
-    ]
-    .concat();
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_partial_json(json!({"stream": true})))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(sse),
-        )
+        .respond_with(streamed(reply))
         .with_priority(2)
         .mount(&server)
         .await;
@@ -111,6 +97,41 @@ async fn agent_configured(
     let service = AgentService::from_config(config, None).await.unwrap();
     std::fs::create_dir_all(&service.workspace).unwrap();
     (service, server)
+}
+
+/// The mock model's streamed answer `message`, ending for `finish`.
+fn streamed_message(message: Value, finish: &str) -> wiremock::ResponseTemplate {
+    let chunk = |body: Value| format!("data: {body}\n\n");
+    wiremock::ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(
+            [
+                chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                    "choices": [{"index": 0, "delta": message, "finish_reason": null}]})),
+                chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})),
+                "data: [DONE]\n\n".to_string(),
+            ]
+            .concat(),
+        )
+}
+
+/// The mock model's streamed answer `reply`.
+fn streamed(reply: &str) -> wiremock::ResponseTemplate {
+    streamed_message(json!({"role": "assistant", "content": reply}), "stop")
+}
+
+/// The mock model answers each request carrying `marker` `after` it came.
+pub(super) async fn answers_after(server: &wiremock::MockServer, marker: &str, after: Duration) {
+    use wiremock::matchers::{body_string_contains, method, path};
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains(marker))
+        .respond_with(streamed("ok").set_delay(after))
+        .with_priority(1)
+        .mount(server)
+        .await;
 }
 
 /// The mock model answers the first streamed request carrying `marker` with
@@ -148,31 +169,14 @@ async fn answers_once(
 ) {
     use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
     use wiremock::{Mock, ResponseTemplate};
-    let usage = json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
-    let answer =
-        match stream {
-            true => {
-                let chunk = |body: Value| format!("data: {body}\n\n");
-                ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(
-                    [
-                        chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
-                            "choices": [{"index": 0, "delta": message, "finish_reason": null}]})),
-                        chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-                            "usage": usage})),
-                        "data: [DONE]\n\n".to_string(),
-                    ]
-                    .concat(),
-                )
-            }
-            false => ResponseTemplate::new(200).set_body_json(json!({
-                "id": "c0", "object": "chat.completion", "model": "mock",
-                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-                "usage": usage
-            })),
-        };
+    let answer = match stream {
+        true => streamed_message(message, finish),
+        false => ResponseTemplate::new(200).set_body_json(json!({
+            "id": "c0", "object": "chat.completion", "model": "mock",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        })),
+    };
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_string_contains(marker))
@@ -2274,6 +2278,7 @@ mod relayed_work;
 mod shared_budget;
 
 mod renamed;
+mod runaways;
 
 /// A boss still among the hub's agents whose config fails to read for a
 /// moment keeps the sessions it runs; one that stays no overseer lets them

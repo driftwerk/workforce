@@ -653,6 +653,12 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     (
         "pairing",
         "device_pairing_requests",
+        "requester",
+        NotPersonal("a keyed digest of the client address, held only while the request waits"),
+    ),
+    (
+        "pairing",
+        "device_pairing_requests",
         "approved_by",
         By(C::AuditRecords),
     ),

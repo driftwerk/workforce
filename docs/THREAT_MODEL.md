@@ -104,6 +104,11 @@ Each guarantee links to the test or audit-log query that verifies it.
 - Team membership at gate time: `CascadePermissionGate` resolves the calling user's `team_ids` from the `TeamStore` and caches the result per-user with a 60-second TTL — Team-scope rules apply at the runner gate the same way Agent and User rules do. Cache miss / TeamStore failure falls back to an empty `team_ids` rather than upgrading to Deny, since the cascade is itself an additive restriction over PolicyEngine (`crates/hub/src/permissions_writer.rs`).
 - **Verified by:** `crates/permissions/src/cascade.rs::tests::*`, `crates/permissions/tests/concurrent_evaluator.rs` (parallel decisions never swap users), `crates/agent-runtime/src/runner.rs::tests::cascade_*` (combiner matrix) + `runner::tests::apply_cascade_*` (wrapper paths), and the unit tests in `crates/hub/src/api_handlers/permissions.rs`, `crates/hub/src/knowledge/access_guard.rs`, and `crates/hub/src/permissions_writer.rs::tests::team_lookup_*`.
 
+### 4.9 A client cannot choose the address its per-IP limits key on
+
+- Forwarded addresses are read only from a direct peer in `[gateway] trusted_proxies`. `X-Forwarded-For` is walked right to left past trusted hops, so a client-sent leftmost entry never wins. A `/0` entry is refused at config load. A configured `client_address_header` is likewise read only from a trusted peer. A forwarded loopback or unspecified address is never believed, so a forged one cannot reach the limiters' loopback exemption, and IPv6 clients are limited per `/64` so one client cannot spread its attempts across its own addresses.
+- **Verified by:** `crates/hub/src/trusted_proxy.rs::tests::*`, `crates/common/src/settings.rs::gateway_forwarding_tests::*`.
+
 ## 5. Operator responsibilities (out of scope for code)
 
 These are properties workforce **does not** enforce; the operator must.
@@ -114,6 +119,7 @@ These are properties workforce **does not** enforce; the operator must.
 - **Identity provisioning.** The operator chooses how identities are created (manual, OIDC auto-provision, paired-device). Workforce trusts whatever the chosen provider asserts.
 - **External MCP credentials.** When the operator configures *one* shared OAuth/PAT per external MCP server, every workforce user inherits that credential's blast radius. Per-user credentials must be configured under `users/{identity_id}/...` in the vault.
 - **Backups.** Postgres + SQLite + Weaviate. Backup encryption is the operator's choice.
+- **Trusted proxies.** Every network in `[gateway] trusted_proxies` may say who the client is. A proxy reachable from the internet, such as a cloud load balancer used with `client_address_header`, must accept only traffic the CDN sent for this site (a secret header or authenticated origin pulls, not just the CDN's address ranges).
 
 ## 6. Explicitly out of scope
 

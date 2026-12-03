@@ -51,18 +51,20 @@ pub struct ApiState {
 /// to unauthenticated callers.
 pub fn router(state: ApiState) -> Router {
     let gateway = Arc::clone(&state.gateway);
-    Router::new()
-        .route("/api/mcp/servers", get(list_servers).post(install_server))
-        .route("/api/mcp/credential-catalog", get(credential_catalog))
-        .route("/api/mcp/presets", get(list_presets))
-        .route("/api/mcp/servers/{id}", delete(uninstall_server))
-        .route("/api/mcp/servers/{id}/refresh", post(refresh_server))
-        .route("/api/mcp/servers/{id}/authorize", post(start_authorize))
-        .with_state(state)
-        .layer(axum::middleware::from_fn_with_state(
-            gateway,
-            require_admin_auth,
-        ))
+    crate::gateway::hardened(
+        Router::new()
+            .route("/api/mcp/servers", get(list_servers).post(install_server))
+            .route("/api/mcp/credential-catalog", get(credential_catalog))
+            .route("/api/mcp/presets", get(list_presets))
+            .route("/api/mcp/servers/{id}", delete(uninstall_server))
+            .route("/api/mcp/servers/{id}/refresh", post(refresh_server))
+            .route("/api/mcp/servers/{id}/authorize", post(start_authorize))
+            .with_state(state)
+            .layer(axum::middleware::from_fn_with_state(
+                gateway,
+                require_admin_auth,
+            )),
+    )
 }
 
 // ── Handlers ───────────────────────────────────────────────────

@@ -5148,25 +5148,17 @@ rules:
                 limiter
             };
 
-            // Unauthenticated pairing endpoints (request + status polling)
-            // need a looser threshold than login: legitimate clients poll
-            // repeatedly during the approval window. 30/min/IP is well
-            // above legit traffic and far below what brute force needs
-            // alongside the 12-char pairing code (~59 bits).
-            let pair_rate_limiter = {
-                let limiter = std::sync::Arc::new(workforce_hub::rate_limit::RateLimiter::<
-                    std::net::IpAddr,
-                >::new(
-                    workforce_hub::rate_limit::RateLimitConfig {
-                        max_attempts: 30,
-                        window: std::time::Duration::from_secs(60),
-                        lockout: std::time::Duration::from_secs(300),
-                        exempt_loopback: true,
-                    },
-                ));
-                workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&limiter));
-                limiter
-            };
+            // Password sign-in: failures per address and a backoff per
+            // account (see `LoginLimits::default`).
+            let login_limits =
+                std::sync::Arc::new(workforce_hub::rate_limit::LoginLimits::default());
+            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&login_limits));
+
+            // Pairing: codes asked for and guessed, status polls, and
+            // approvals, each limited (see `PairingLimits::default`).
+            let pairing_limits =
+                std::sync::Arc::new(workforce_hub::rate_limit::PairingLimits::default());
+            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&pairing_limits));
 
             // Per-identity action limiter for expensive authenticated
             // operations (chat, vault writes, session mutations, agent
@@ -5179,14 +5171,7 @@ rules:
                         120,
                         std::time::Duration::from_secs(60),
                     ));
-                let cleanup = std::sync::Arc::clone(&limiter);
-                tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                    loop {
-                        interval.tick().await;
-                        cleanup.cleanup();
-                    }
-                });
+                workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&limiter));
                 limiter
             };
 
@@ -5337,18 +5322,18 @@ rules:
                 telemetry_store: Some(Arc::clone(&hub_state_for_gateway.telemetry_store)),
                 jwt_config,
                 rate_limiter: Some(rate_limiter),
-                pair_rate_limiter: Some(pair_rate_limiter),
+                login_limits: Some(login_limits),
+                password_checks: Default::default(),
+                pairing_limits: Some(pairing_limits),
                 action_limiter: Some(action_limiter),
-                // F12 (2026-05-15): trust X-Forwarded-For from the
-                // docker-swarm overlay network. Operators deploying
-                // outside swarm can override via config; the empty
-                // default (test harnesses) disables XFF trust entirely.
                 trusted_proxies: std::sync::Arc::new(
-                    workforce_hub::trusted_proxy::TrustedProxyConfig::from_strings(&[
-                        "10.0.0.0/8".to_string()
-                    ])
-                    .expect("static CIDR parses"),
+                    workforce_hub::trusted_proxy::TrustedProxyConfig::from_gateway(
+                        &wf_config.gateway,
+                    )?,
                 ),
+                sockets: std::sync::Arc::new(workforce_hub::socket_limits::SocketLimits::new(
+                    wf_config.gateway.sockets,
+                )),
                 skills_dir,
                 slack: Arc::clone(&slack_slot),
                 skill_catalog: Arc::new(workforce_hub::skill_catalog::SkillCatalog::live(
@@ -5415,15 +5400,17 @@ rules:
             // same origin as the UI in production deployments where the
             // standalone admin port is not externally exposed. Auth is
             // enforced via the same check_auth used by other gateway routes.
-            let admin_nested = axum::Router::new()
-                .nest(
-                    "/api/admin",
-                    workforce_hub::api::router(hub_state_for_gateway),
-                )
-                .layer(axum::middleware::from_fn_with_state(
-                    Arc::clone(&gateway_state),
-                    workforce_hub::gateway::require_admin_auth,
-                ));
+            let admin_nested = workforce_hub::gateway::hardened(
+                axum::Router::new()
+                    .nest(
+                        "/api/admin",
+                        workforce_hub::api::router(hub_state_for_gateway),
+                    )
+                    .layer(axum::middleware::from_fn_with_state(
+                        Arc::clone(&gateway_state),
+                        workforce_hub::gateway::require_admin_auth,
+                    )),
+            );
 
             // Public OAuth callback for MCP server installs. Mounted
             // on the public gateway so vendors (Linear, Atlassian,
@@ -5439,12 +5426,8 @@ rules:
                 managers: Arc::clone(&mcp_managers_lookup),
                 state_store: Arc::clone(&oauth_state),
             };
-            let mcp_callback_router = axum::Router::new()
-                .route(
-                    workforce_hub::mcp_servers::DEFAULT_CALLBACK_PATH,
-                    axum::routing::get(workforce_hub::mcp_servers::callback::handle),
-                )
-                .with_state(mcp_callback_state);
+            let mcp_callback_router =
+                workforce_hub::mcp_servers::callback::router(mcp_callback_state);
 
             // REST API for the Settings UI's MCP Servers tab.
             // Operates on the hub's default agent. The router itself
@@ -5465,8 +5448,11 @@ rules:
 
             workforce_hub::desk_attachments::configure(&wf_config.desk);
             let gateway_app = workforce_hub::gateway::router(gateway_state.clone())
-                .merge(webhook_router)
-                .merge(trigger_router)
+                .merge(
+                    webhook_router
+                        .merge(trigger_router)
+                        .layer(axum::Extension(Arc::clone(&gateway_state.trusted_proxies))),
+                )
                 .merge(admin_nested)
                 .merge(mcp_callback_router)
                 .merge(mcp_api_router)
@@ -6370,7 +6356,10 @@ rules:
 
             // Run admin API, gateway, and Slack concurrently
             let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
-            let gateway_listener = tokio::net::TcpListener::bind(gateway_addr).await?;
+            let gateway_listener = axum::serve::ListenerExt::tap_io(
+                tokio::net::TcpListener::bind(gateway_addr).await?,
+                workforce_hub::socket_limits::keep_alive,
+            );
 
             // ConnectInfo<SocketAddr> is needed by the gateway's
             // trusted-proxy resolver so it can verify the *direct* peer
@@ -8795,6 +8784,7 @@ rules:
                 }
                 println!("  Code TTL:         {}s", config.code_ttl_secs);
                 println!("  Max pending:      {}", config.max_pending);
+                println!("  Per address:      {}", config.max_pending_per_address);
                 println!(
                     "  Device pairing:   {}",
                     if config.device_pairing_enabled {
@@ -8872,7 +8862,7 @@ rules:
                             }
                         }
 
-                        let total = store.count_pending()?;
+                        let total = store.count_pending(chrono::Utc::now())?;
                         if total == 0 {
                             println!("{} No pending pairing requests", style("✓").green());
                         }

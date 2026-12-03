@@ -1043,10 +1043,19 @@ async fn dismiss_restore(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The largest message one of Desk's sockets takes, in one frame: a paste
+/// into a terminal or a voice event, with room to spare.
+const SOCKET_MAX_MESSAGE: usize = 16 * 1024 * 1024;
+
+fn bounded(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+    ws.max_message_size(SOCKET_MAX_MESSAGE)
+        .max_frame_size(SOCKET_MAX_MESSAGE)
+}
+
 async fn events(State(s): S, h: HeaderMap, Query(q): Q, ws: WebSocketUpgrade) -> Response {
     guarded!(s, h, q);
     let desk = s.desk.clone();
-    ws.on_upgrade(move |socket| stream_events(socket, desk))
+    bounded(ws).on_upgrade(move |socket| stream_events(socket, desk))
 }
 
 async fn stream_events(socket: WebSocket, desk: Desk) {
@@ -1087,7 +1096,7 @@ async fn pty(
 ) -> Response {
     guarded!(s, h, q);
     match s.desk.attach(id) {
-        Ok(pty) => ws.on_upgrade(move |socket| stream_pty(socket, pty, "session", id)),
+        Ok(pty) => bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "session", id)),
         Err(e) => e.into_response(),
     }
 }
@@ -1346,7 +1355,7 @@ async fn terminal_pty(
 ) -> Response {
     guarded!(s, h, q);
     match s.desk.attach_terminal(id) {
-        Ok(pty) => ws.on_upgrade(move |socket| stream_pty(socket, pty, "terminal", id)),
+        Ok(pty) => bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "terminal", id)),
         Err(e) => e.into_response(),
     }
 }
@@ -2395,7 +2404,7 @@ async fn voice_relay(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let realtime = Arc::clone(&s.realtime);
-    ws.on_upgrade(move |socket| async move { realtime.relay(socket).await })
+    bounded(ws).on_upgrade(move |socket| async move { realtime.relay(socket).await })
 }
 
 impl IntoResponse for SpeakError {

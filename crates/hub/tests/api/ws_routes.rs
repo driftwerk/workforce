@@ -1345,3 +1345,117 @@ async fn a_follow_up_taken_into_the_running_turn_is_named_by_its_turn() {
     let frames = frames_until(&mut desk, "injected").await;
     assert_eq!(frames.last().unwrap()["turn_ref"], "ref-b", "{frames:?}");
 }
+
+/// A gateway serving one agent whose people may each hold `per_person`
+/// sockets, and a signed-in person's token for it.
+async fn capped_gateway(data: &std::path::Path, per_person: usize) -> (SocketAddr, String) {
+    let identities = SqliteIdentityStore::in_memory().unwrap();
+    let person = workforce_identity::types::Identity::new(
+        "Person",
+        workforce_identity::types::IdentityRole::Member,
+    );
+    identities.create(&person).unwrap();
+    let state = GatewayParts {
+        sockets: workforce_common::settings::SocketLimitsConfig {
+            max_per_identity: std::num::NonZeroUsize::new(per_person).unwrap(),
+            ..Default::default()
+        },
+        ..GatewayParts::new(
+            AgentRegistry::from_parts(
+                [("default".to_string(), agent_service(data).await)]
+                    .into_iter()
+                    .collect(),
+                "default".into(),
+            ),
+            Arc::new(identities),
+            data.join("skills"),
+        )
+    }
+    .state();
+    (serve(state).await, crate::support::token_for(&person))
+}
+
+/// A `/ws` socket on `channel` that the hub has said it connected.
+async fn connected(addr: SocketAddr, token: &str, channel: &str) -> Result<Socket, u16> {
+    match tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws?token={token}&channel={channel}"
+    ))
+    .await
+    {
+        Ok((mut socket, _)) => {
+            let frame = socket.next().await.unwrap().unwrap();
+            let hello: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(hello["type"], "connected", "{hello}");
+            Ok(socket)
+        }
+        Err(tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_person_at_their_socket_cap_is_refused_another_until_one_closes() {
+    let data = tempfile::tempdir().unwrap();
+    let (addr, token) = capped_gateway(data.path(), 2).await;
+
+    let desk = connected(addr, &token, "desk").await.expect("first socket");
+    let _room = connected(addr, &token, "desk:release")
+        .await
+        .expect("second socket");
+    assert_eq!(
+        connected(addr, &token, "desk:roadmap").await.err(),
+        Some(429),
+        "a third is one too many"
+    );
+
+    drop(desk);
+    let reopened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match connected(addr, &token, "desk:roadmap").await {
+                Ok(socket) => break socket,
+                Err(status) => {
+                    assert_eq!(status, 429);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(reopened.is_ok(), "a closed socket gives its place back");
+}
+
+#[tokio::test]
+async fn a_message_past_the_chat_sockets_limit_closes_it_and_one_within_is_read() {
+    use futures::SinkExt;
+    let data = tempfile::tempdir().unwrap();
+    let (addr, token) = capped_gateway(data.path(), 4).await;
+    let mut socket = connected(addr, &token, "desk").await.expect("a socket");
+
+    let within = json!({ "type": "ping", "content": "x".repeat(8 * 1024 * 1024) });
+    socket
+        .send(tungstenite::Message::text(within.to_string()))
+        .await
+        .unwrap();
+    let pong = loop {
+        let frame = socket.next().await.expect("a frame").expect("readable");
+        let message: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        if message["type"] == "pong" {
+            break message;
+        }
+    };
+    assert_eq!(pong["type"], "pong");
+
+    let _ = socket
+        .send(tungstenite::Message::text("x".repeat(16 * 1024 * 1024 + 1)))
+        .await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match socket.next().await {
+                None | Some(Err(_)) | Some(Ok(tungstenite::Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the hub closes a socket sent too much");
+}

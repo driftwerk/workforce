@@ -102,10 +102,36 @@ async fn a_refused_token_is_logged_by_kind_and_tag_never_by_any_part_of_it() {
     let socket = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={secret}")).await;
     assert!(socket.is_err(), "the handshake is refused");
     let after_ws = captured.text();
-    assert!(
-        after_ws.contains("WebSocket auth failed"),
-        "the socket refusal is logged: {after_ws}"
-    );
+    let refusal = after_ws
+        .lines()
+        .find(|line| line.contains("WebSocket auth failed"))
+        .unwrap_or_else(|| panic!("the socket refusal is logged: {after_ws}"));
+    for said in [
+        "WARN",
+        "sentinel.audit",
+        "socket=\"/ws\"",
+        "client=127.0.0.1",
+        "invalid or expired token",
+    ] {
+        assert!(refusal.contains(said), "{said}: {refusal}");
+    }
+
+    // A node's socket.
+    let node =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/agent?token={secret}")).await;
+    assert!(node.is_err(), "the node's handshake is refused");
+    let after_node = captured.text();
+    let refusal = after_node
+        .lines()
+        .find(|line| line.contains("socket=\"/ws/agent\""))
+        .unwrap_or_else(|| panic!("the node refusal is logged: {after_node}"));
+    for said in [
+        "sentinel.audit",
+        "client=127.0.0.1",
+        "invalid or expired token",
+    ] {
+        assert!(refusal.contains(said), "{said}: {refusal}");
+    }
 
     let log = captured.text();
     assert_eq!(leaked(&log, secret), Vec::<String>::new(), "{log}");

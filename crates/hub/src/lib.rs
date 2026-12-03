@@ -202,6 +202,7 @@ pub mod local_agent_tool;
 pub mod local_routing;
 #[cfg(test)]
 pub(crate) mod log_testing;
+pub mod log_throttle;
 pub mod logs_tool;
 pub mod mcp;
 pub mod mcp_gate;
@@ -322,6 +323,7 @@ pub(crate) mod slack_held;
 pub mod slack_manager;
 pub mod slack_onboarding;
 pub mod slack_tool;
+pub mod socket_limits;
 pub mod sqlite_memory_move;
 pub(crate) use hub_core::standing;
 pub mod state;

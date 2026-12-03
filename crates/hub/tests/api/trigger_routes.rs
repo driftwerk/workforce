@@ -29,6 +29,8 @@ use workforce_orchestrator::workflow_store::{
 
 const TRIGGER_TOKEN: &str = "a-trigger-bearer-token";
 const VAULT_KEY: &str = "workflows/trigger-token";
+/// Where a member-owned workflow reads the same marker: its owner's own key.
+const MEMBER_VAULT_KEY: &str = "users/alice/workflows/trigger-token";
 /// The default response mode is SSE; the cases that assert on a started
 /// instance want the `202` one.
 const FIRE_FORGET: &str = "response = \"fire_forget\"\n";
@@ -107,16 +109,33 @@ impl Harness {
         }
     }
 
+    fn vault(&self) -> &workforce_hub::vault::Vault {
+        self.service.vault.as_deref().expect("vault")
+    }
+
     async fn post(&self, path: &str, token: &str, body: &str) -> axum::response::Response {
+        self.post_with(path, &[("authorization", &format!("Bearer {token}"))], body)
+            .await
+    }
+
+    async fn post_with(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> axum::response::Response {
+        let request = headers
+            .iter()
+            .fold(
+                Request::post(format!("/triggers/{path}")),
+                |request, (name, value)| request.header(*name, *value),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
         self.router
             .clone()
-            .oneshot(
-                Request::post(format!("/triggers/{path}"))
-                    .header("authorization", format!("Bearer {token}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .expect("request"),
-            )
+            .oneshot(request)
             .await
             .expect("response")
     }
@@ -168,33 +187,161 @@ async fn a_legacy_system_url_still_resolves_after_the_change() {
     assert_eq!(hub.started_workflow(response).await, "deployer");
 }
 
+/// Status and body of a response, the whole of what a caller can tell apart.
+async fn answer(response: axum::response::Response) -> (StatusCode, axum::body::Bytes) {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, body)
+}
+
+/// An outsider must not be able to find trigger paths: an unknown path and a
+/// refused credential answer identically.
 #[tokio::test]
-async fn an_unknown_path_is_404_and_a_bad_token_is_401() {
+async fn an_unknown_path_answers_exactly_as_a_bad_token_does() {
     let hub =
         Harness::with_disk_workflows(&[workflow_toml("deployer", "deploy", FIRE_FORGET)]).await;
 
-    assert_eq!(
-        hub.post("nothing-here", TRIGGER_TOKEN, "{}").await.status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        hub.post("deploy", "wrong-token", "{}").await.status(),
-        StatusCode::UNAUTHORIZED
-    );
+    let unknown = answer(hub.post("nothing-here", TRIGGER_TOKEN, "{}").await).await;
+    let refused = answer(hub.post("deploy", "wrong-token", "{}").await).await;
+
+    assert_eq!(unknown.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(unknown, refused);
 }
 
 /// A minted-looking path that was never minted must fail closed, not fall
 /// through to a lookup of whatever follows the prefix.
 #[tokio::test]
-async fn an_unknown_stable_shaped_path_is_404() {
+async fn an_unknown_stable_shaped_path_is_refused() {
     let hub =
         Harness::with_disk_workflows(&[workflow_toml("deployer", "deploy", FIRE_FORGET)]).await;
 
     for path in [mint_trigger_path().as_str(), "t.deploy"] {
         assert_eq!(
             hub.post(path, TRIGGER_TOKEN, "{}").await.status(),
-            StatusCode::NOT_FOUND,
+            StatusCode::UNAUTHORIZED,
             "{path} was never minted"
+        );
+    }
+}
+
+/// A blank vault value is no secret: neither an empty bearer token nor an
+/// HMAC under the empty key may fire the trigger.
+#[tokio::test]
+async fn a_blank_secret_admits_no_one() {
+    let hub = Harness::with_disk_workflows(&[
+        workflow_toml("deployer", "deploy", FIRE_FORGET),
+        hmac_workflow_toml("signed", ""),
+    ])
+    .await;
+    let vault = hub.service.vault.as_ref().expect("vault");
+    vault.set(VAULT_KEY, "").expect("blank the token");
+    vault
+        .set("workflows/trigger-hmac", "")
+        .expect("blank the key");
+
+    assert_eq!(
+        hub.post_with("deploy", &[("authorization", "Bearer ")], "{}")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let signature = {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"").expect("key");
+        mac.update(b"{}");
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    };
+    assert_eq!(
+        hub.post_with("signed", &[("x-signature-256", &signature)], "{}")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+const HMAC_KEY: &str = "a-trigger-hmac-key";
+
+/// A workflow with one HMAC trigger whose `[trigger.auth]` adds `window`.
+fn hmac_workflow_toml(trigger_id: &str, window: &str) -> String {
+    format!(
+        "[workflow]\nid = \"{trigger_id}-wf\"\nname = \"{trigger_id}\"\n\n\
+         [[trigger]]\ntype = \"http\"\nid = \"{trigger_id}\"\n{FIRE_FORGET}\
+         [trigger.auth]\nmode = \"hmac\"\nsecret = \"[[vault:trigger-hmac]]\"\n{window}\n\
+         [[step]]\nid = \"say\"\nname = \"Say\"\ntask = \"\"\n\
+         report = \"started\"\nreport_render = \"template\"\nexit = true\n"
+    )
+}
+
+fn hmac_signature(message: &[u8]) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(HMAC_KEY.as_bytes()).expect("key");
+    mac.update(message);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+#[tokio::test]
+async fn hmac_triggers_keep_body_signatures_and_may_opt_into_a_replay_window() {
+    let hub = Harness::with_disk_workflows(&[
+        hmac_workflow_toml("legacy", ""),
+        hmac_workflow_toml("windowed", "max_age_secs = 300"),
+    ])
+    .await;
+    hub.service
+        .vault
+        .as_ref()
+        .expect("vault")
+        .set("workflows/trigger-hmac", HMAC_KEY)
+        .expect("seed the hmac key");
+    let body = r#"{"action":"deploy"}"#;
+    let body_signature = hmac_signature(body.as_bytes());
+    let now = chrono::Utc::now().timestamp();
+    let stamped = |sent: i64| {
+        let timestamp = sent.to_string();
+        let signature = hmac_signature(format!("{timestamp}.{body}").as_bytes());
+        (timestamp, signature)
+    };
+
+    assert_eq!(
+        hub.post_with("legacy", &[("x-signature-256", &body_signature)], body)
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+
+    let (fresh_ts, fresh_sig) = stamped(now);
+    assert_eq!(
+        hub.post_with(
+            "windowed",
+            &[
+                ("x-signature-256", &fresh_sig),
+                ("x-signature-timestamp", &fresh_ts)
+            ],
+            body
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+
+    let (stale_ts, stale_sig) = stamped(now - 3600);
+    let refused = [
+        vec![("x-signature-256", body_signature.as_str())],
+        vec![
+            ("x-signature-256", body_signature.as_str()),
+            ("x-signature-timestamp", fresh_ts.as_str()),
+        ],
+        vec![
+            ("x-signature-256", stale_sig.as_str()),
+            ("x-signature-timestamp", stale_ts.as_str()),
+        ],
+    ];
+    for headers in refused {
+        assert_eq!(
+            hub.post_with("windowed", &headers, body).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "{headers:?}"
         );
     }
 }
@@ -247,6 +394,9 @@ where
         WorkflowStore::build_pool,
         |pool| async move {
             let hub = Harness::with_disk_workflows(&[]).await;
+            hub.vault()
+                .set(MEMBER_VAULT_KEY, TRIGGER_TOKEN)
+                .expect("seed the member's own trigger secret");
             let store = WorkflowStore::new(pool.clone()).await.expect("store");
             save_member_workflow(&store, &workflow_toml("deployer", "deploy", FIRE_FORGET)).await;
             hub.runtime.set_store(Arc::clone(&store));
@@ -321,11 +471,61 @@ async fn both_forms_carry_the_same_authentication() {
     .await;
 }
 
+/// A member's trigger reads its owner's own key, never the shared one an
+/// operator holds under the same marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_trigger_never_authenticates_with_a_shared_secret() {
+    with_member_workflow(|hub, _store, _pool, key| async move {
+        hub.vault()
+            .delete(MEMBER_VAULT_KEY)
+            .expect("drop the member's own key");
+        let stable = hub.stable_path(&key).await;
+
+        for path in [stable.as_str(), "alice/deploy"] {
+            assert_eq!(
+                hub.post(path, TRIGGER_TOKEN, "{}").await.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} must not accept the operator's shared token"
+            );
+        }
+    })
+    .await;
+}
+
+/// Saving a member's workflow refuses a trigger secret its owner cannot read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_save_naming_a_shared_secret_is_refused() {
+    with_member_workflow(|hub, _store, _pool, _key| async move {
+        hub.vault()
+            .delete(MEMBER_VAULT_KEY)
+            .expect("drop the member's own key");
+        let refused = hub
+            .runtime
+            .save_definition_source(
+                "notifier",
+                &workflow_toml("notifier", "notify", FIRE_FORGET),
+                Some("alice"),
+                Visibility::Private,
+                RunAsWrite::Unchanged,
+                EditContext::new("agent_tool", Some("alice")),
+            )
+            .await
+            .expect_err("the shared token is not alice's to name");
+
+        assert!(
+            format!("{refused:#}").contains("[[vault:trigger-token]]"),
+            "{refused:#}"
+        );
+        assert!(hub.runtime.trigger_urls("alice/notifier").await.is_empty());
+    })
+    .await;
+}
+
 /// Resolution needs a loaded definition as well as a row, so a deleted
 /// definition's address stops answering — and the row waits, so its owner
 /// recreating it brings the same address back.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stable_url_404s_once_its_definition_is_deleted() {
+async fn a_stable_url_is_refused_once_its_definition_is_deleted() {
     with_member_workflow(|hub, store, _pool, key| async move {
         let stable = hub.stable_path(&key).await;
 
@@ -342,7 +542,7 @@ async fn a_stable_url_404s_once_its_definition_is_deleted() {
 
         assert_eq!(
             hub.post(&stable, TRIGGER_TOKEN, "{}").await.status(),
-            StatusCode::NOT_FOUND
+            StatusCode::UNAUTHORIZED
         );
 
         save_member_workflow(&store, &workflow_toml("deployer", "deploy", FIRE_FORGET)).await;
@@ -474,4 +674,19 @@ async fn a_first_save_can_already_report_its_stable_url() {
             .contains("/triggers/t."));
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_trigger_takes_a_delivery_up_to_the_limit_and_answers_with_the_security_headers() {
+    let hub =
+        Harness::with_disk_workflows(&[workflow_toml("deployer", "deploy", FIRE_FORGET)]).await;
+    let limit = workforce_hub::trigger_auth::DELIVERY_BODY_LIMIT;
+    let read = hub.post("deploy", "wrong-token", &" ".repeat(limit)).await;
+    assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(read.headers()["x-content-type-options"], "nosniff");
+    let refused = hub
+        .post("deploy", "wrong-token", &" ".repeat(limit + 1))
+        .await;
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(refused.headers().contains_key("content-security-policy"));
 }

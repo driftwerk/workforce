@@ -817,6 +817,11 @@ pub enum TriggerAuth {
     Hmac {
         /// `[[vault:<key>]]` marker resolved against the `workflows/` namespace.
         secret: String,
+        /// Replay window: when set, the signature covers `{timestamp}.{body}`
+        /// and the `X-Signature-Timestamp` header (unix seconds) must lie
+        /// within this many seconds of the hub's clock.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_age_secs: Option<u64>,
     },
     /// JWT verified against the issuer's JWKS; identity-aware.
     Oidc(OidcTriggerAuth),
@@ -901,6 +906,8 @@ struct AuthRaw {
     #[serde(default)]
     secret: Option<String>,
     #[serde(default)]
+    max_age_secs: Option<u64>,
+    #[serde(default)]
     issuer: Option<String>,
     #[serde(default)]
     audience: Option<String>,
@@ -913,15 +920,26 @@ struct AuthRaw {
 }
 
 fn build_trigger_auth(raw: AuthRaw) -> Result<TriggerAuth, String> {
+    if raw.max_age_secs.is_some() && raw.mode.as_deref() != Some("hmac") {
+        return Err("max_age_secs is only valid for auth mode 'hmac'".to_string());
+    }
     match raw.mode.as_deref() {
         None | Some("bearer") => raw
             .token
             .map(|token| TriggerAuth::Bearer { token })
             .ok_or_else(|| "auth mode 'bearer' requires a token".to_string()),
-        Some("hmac") => raw
-            .secret
-            .map(|secret| TriggerAuth::Hmac { secret })
-            .ok_or_else(|| "auth mode 'hmac' requires a secret".to_string()),
+        Some("hmac") => {
+            let secret = raw
+                .secret
+                .ok_or_else(|| "auth mode 'hmac' requires a secret".to_string())?;
+            match raw.max_age_secs {
+                Some(0) => Err("max_age_secs must be at least 1".to_string()),
+                max_age_secs => Ok(TriggerAuth::Hmac {
+                    secret,
+                    max_age_secs,
+                }),
+            }
+        }
         Some("oidc") => {
             let issuer = raw
                 .issuer
@@ -1152,6 +1170,13 @@ impl WorkflowDefinition {
 
     /// Validate the workflow definition for consistency.
     pub fn validate(&self) -> Result<()> {
+        if self.workflow.id.contains('/') {
+            return Err(eyre::eyre!(
+                "Workflow id '{}' contains '/': give a bare id — a member's workflows are \
+                 addressed as `<owner>/<id>`, so a '/' would read as an owner",
+                self.workflow.id
+            ));
+        }
         if let Some(template) = &self.workflow.failure_report {
             super::report::check(template).map_err(|e| {
                 eyre::eyre!(
@@ -3120,6 +3145,15 @@ task = "Close the ticket."
     }
 
     #[test]
+    fn an_id_with_a_slash_is_refused_since_it_would_read_as_an_owner() {
+        let err = WorkflowDefinition::from_toml(
+            &MINIMAL_WORKFLOW.replace("id = \"test\"", "id = \"alice/test\""),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("bare id"), "{err:#}");
+    }
+
+    #[test]
     fn parse_branching() {
         let def = WorkflowDefinition::from_toml(BRANCHING_WORKFLOW).unwrap();
         assert_eq!(def.steps[0].branches.len(), 2);
@@ -4166,7 +4200,8 @@ secret = "[[vault:sig/secret]]"
                 assert_eq!(
                     *auth,
                     TriggerAuth::Hmac {
-                        secret: "[[vault:sig/secret]]".to_string()
+                        secret: "[[vault:sig/secret]]".to_string(),
+                        max_age_secs: None,
                     }
                 );
             }
@@ -4251,6 +4286,49 @@ id = "bad"
 mode = "bearer"
 "#;
         assert!(WorkflowDefinition::from_toml(toml).is_err());
+    }
+
+    fn http_auth(auth: &str) -> eyre::Result<TriggerAuth> {
+        let toml = format!(
+            "[workflow]\nid = \"ht\"\nname = \"HTTP Workflow\"\n\n\
+             [[step]]\nid = \"s1\"\nname = \"Step\"\ntask = \"Do.\"\n\n\
+             [[trigger]]\ntype = \"http\"\nid = \"signed\"\n[trigger.auth]\n{auth}"
+        );
+        match WorkflowDefinition::from_toml(&toml)?.triggers.remove(0) {
+            TriggerDefinition::Http { auth, .. } => Ok(auth),
+            other => panic!("expected Http variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn http_trigger_hmac_replay_window_is_optional_and_hmac_only() {
+        let windowed =
+            http_auth("mode = \"hmac\"\nsecret = \"[[vault:sig/secret]]\"\nmax_age_secs = 300\n")
+                .unwrap();
+        assert_eq!(
+            windowed,
+            TriggerAuth::Hmac {
+                secret: "[[vault:sig/secret]]".to_string(),
+                max_age_secs: Some(300),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&windowed).unwrap(),
+            serde_json::json!({"mode": "hmac", "secret": "[[vault:sig/secret]]", "max_age_secs": 300})
+        );
+
+        let legacy = http_auth("mode = \"hmac\"\nsecret = \"[[vault:sig/secret]]\"\n").unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({"mode": "hmac", "secret": "[[vault:sig/secret]]"})
+        );
+
+        let zero = http_auth("mode = \"hmac\"\nsecret = \"[[vault:s]]\"\nmax_age_secs = 0\n");
+        assert!(format!("{:#}", zero.unwrap_err()).contains("max_age_secs"));
+        let bearer = http_auth("mode = \"bearer\"\ntoken = \"[[vault:t]]\"\nmax_age_secs = 60\n");
+        assert!(format!("{:#}", bearer.unwrap_err()).contains("only valid for auth mode 'hmac'"));
+        let defaulted = http_auth("token = \"[[vault:t]]\"\nmax_age_secs = 60\n");
+        assert!(defaulted.is_err());
     }
 
     #[test]

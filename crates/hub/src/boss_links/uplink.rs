@@ -691,15 +691,7 @@ pub(crate) async fn handler(
     };
     // The client's address as the hub's trusted proxies say it, never a
     // proxy's own.
-    let peer = extensions
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .cloned();
-    let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    let address = Some(crate::trusted_proxy::extract_client_ip(
-        &peer,
-        xff,
-        &state.trusted_proxies,
-    ));
+    let address = Some(crate::socket_limits::Origin::of(&state, &headers, &extensions).key);
     let Some(place) = state.uplinks.unproved(first.token.id, address) else {
         audit(
             &state,

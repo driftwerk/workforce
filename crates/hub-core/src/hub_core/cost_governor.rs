@@ -33,7 +33,7 @@ use workforce_core::budget::{self, Budget, Period, Standing, Unit};
 
 use crate::hub_core::budget_overrides::{BudgetOverride, BudgetOverrideStore, OverrideScope};
 use crate::hub_core::logins::resolve::Login;
-use crate::hub_core::plan_guard::{Held, PlanGuard};
+use crate::hub_core::plan_guard::{plan_of, Held, PlanGuard};
 
 const SPEND_CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -401,7 +401,8 @@ impl CostGovernor {
         let admitted = self.admit(agent_id, identity, false, on);
         if matches!(admitted, Admission::Proceed | Admission::Warn(_)) {
             if let Some(work) = workforce_common::work_use::current() {
-                self.plan_guard.began(&work, identity);
+                self.plan_guard
+                    .began(&work, identity, on.login.map(|l| plan_of(l.kind)));
             }
         }
         admitted

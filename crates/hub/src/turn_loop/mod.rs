@@ -304,8 +304,9 @@ impl TurnHost for TurnLoop {
         service: &AgentService,
         identity: Option<&str>,
         channel_id: Option<&str>,
+        model: Option<&str>,
     ) -> Option<String> {
-        admit_turn_or_deny(service, identity, channel_id, None).await
+        admit_turn_or_deny(service, identity, channel_id, model).await
     }
 }
 
