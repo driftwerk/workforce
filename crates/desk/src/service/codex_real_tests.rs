@@ -697,13 +697,16 @@ async fn the_real_codex_is_seen_inside_and_its_failed_turn_says_how() {
         assert_eq!(d.view(s.id).unwrap().failure, None);
 
         typed(&d, s.id, "hit the limit").await;
-        until("its failure", Duration::from_secs(10), || {
-            d.view(s.id).unwrap().failure.is_some()
+        // Its status says it failed before its turn's end says why.
+        until("its limit", Duration::from_secs(10), || {
+            d.view(s.id)
+                .unwrap()
+                .failure
+                .is_some_and(|f| f.limit().is_some())
         })
         .await;
         let v = d.view(s.id).unwrap();
         assert_eq!(v.state, SessionState::Done);
-        assert!(v.failure.unwrap().limit().is_some());
         assert_eq!(
             v.failed.as_deref(),
             Some("It stopped on its plan's usage limit")
