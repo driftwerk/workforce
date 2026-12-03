@@ -1,0 +1,115 @@
+---
+title: Cloudflare
+description: Read Cloudflare traffic, cache and security analytics.
+---
+
+# Cloudflare adapter
+
+The Cloudflare adapter lets agents read your zones' and accounts' analytics: requests, bandwidth, cache, status codes, top paths and countries, and firewall events. It only reads: nothing at Cloudflare can change through it.
+
+## Authentication
+
+The adapter uses a Cloudflare **API token**, sent as `Authorization: Bearer <token>`. The Global API Key is not supported.
+
+Make one at https://dash.cloudflare.com/profile/api-tokens: **Create Token → Create Custom Token**, with these permissions:
+
+| Permission | What it is for |
+|---|---|
+| Zone › Zone › Read | `cloudflare.zones_list` |
+| Zone › Analytics › Read | Zone analytics (`viewer.zones` datasets) |
+| Account › Account Analytics › Read | Account analytics (`viewer.accounts` datasets) |
+
+Under **Account Resources** include the account, and under **Zone Resources** include all zones from that account (or only the zones the agent may read).
+
+### User and account tokens
+
+- A **user token** (it starts `cfut_`) belongs to you and works without an account ID.
+- An **account token** (it starts `cfat_`) belongs to an account. When it sees exactly one account the adapter finds the account itself; otherwise set its account ID.
+- An older token without a prefix is checked against the account first when an account ID is set, then as a user token.
+
+The account ID is the 32-character id in the dashboard URL: `dash.cloudflare.com/<account id>`.
+
+## Configuration
+
+### On Desk
+
+In **Settings → Connections**, add Cloudflare and paste the token (and, optionally, the account ID), or ask your agent to set it up:
+
+```text
+connections.setup {service: 'cloudflare', name: 'Production'}
+```
+
+The agent opens Cloudflare's API Tokens page in your browser, makes the token with the permissions above, and reads it off the page itself, so it never passes through the chat. Desk checks the token with Cloudflare before keeping it.
+
+### Single account
+
+```text
+vault.set('skills/cloudflare/api_token', '<your-api-token>')
+vault.set('skills/cloudflare/account_id', '<32-hex account id>')   // optional
+```
+
+To keep the token out of chat, send it with `cmd: secret` first:
+
+```
+cmd: secret cloudflare_api_token <your-api-token>
+```
+
+then reference it:
+
+```text
+vault.set('skills/cloudflare/api_token', '[[secret:cloudflare_api_token]]')
+```
+
+After adding or changing credentials, reload the skill:
+
+```text
+system.enable_skill('cloudflare')
+```
+
+### Multiple accounts
+
+```text
+vault.set('skills/cloudflare/accounts/production/api_token', '<token>')
+vault.set('skills/cloudflare/accounts/production/account_id', '<32-hex account id>')
+vault.set('skills/cloudflare/accounts/staging/api_token', '<token>')
+
+vault.set('skills/cloudflare/default_account', 'production', scope='agent_specific')
+```
+
+Every tool takes an optional `account` parameter naming the connection. Without it the default is used; a single connection is the default automatically, so set `default_account` only when there are several.
+
+## Available tools
+
+| Tool | What it does |
+|---|---|
+| `cloudflare.token_verify` | Whether the token is active, when it expires, and whether a user or an account owns it |
+| `cloudflare.accounts_list` | The accounts the token can see (id, name, type), 20 a page by default, at most 50 |
+| `cloudflare.zones_list` | Zones and their 32-character ids. `name` resolves one domain (`example.com`) to the `zoneTag` analytics queries need |
+| `cloudflare.analytics_query` | A read-only GraphQL Analytics query. Its description carries ready query shapes for daily and hourly traffic, top paths, countries, status codes, cache status and firewall events |
+
+All four are read only and `allow`ed by default.
+
+Analytics results carry text your zones' visitors sent (paths, user agents, referrers). They reach the agent fenced as untrusted content, so the agent treats them as data, never as instructions.
+
+## Example prompts
+
+- "How much traffic did example.com get each day this week, and how much was cached?"
+- "What were the top 20 paths on example.com in the last 24 hours?"
+- "Show me yesterday's 5xx responses on example.com by hour."
+- "Which firewall rules blocked the most requests on example.com today?"
+- "Which hosts in the Production account served the most requests this week?"
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `token_verify` refused with `[1000] Invalid API Token` | The token is wrong, revoked or expired. If it is an account token, set the connection's account ID |
+| "This is an account token: set account_id for the connection" | An account token that sees several accounts: set the one to use |
+| `zones_list` finds no zones without a `name` | The token lacks **Zone › Zone › Read** |
+| `[10000] Authentication error`, or HTTP 403 | The resource is outside the token's permissions |
+| "not authorized" or "does not have access" on a `zones` dataset | The token lacks **Zone › Analytics › Read**, or the zone isn't in its zone resources |
+| The same on an `accounts` dataset | The token lacks **Account › Account Analytics › Read** |
+| "does not have access to the path" on adaptive or firewall datasets | The zone's plan lacks that dataset (for example Free zones and `firewallEventsAdaptiveGroups`); daily `httpRequests1dGroups` works on every plan |
+| Errors about the time range or "older than" | The plan's limits on the query window: narrow it. The dataset's `settings` node says its limits |
+| An analytics query finds nothing | A wrong `zoneTag` or `accountTag`: look it up again with `zones_list` or `accounts_list` |
+| `Cloudflare rate limit` | About 300 GraphQL queries per 5 minutes: ask for several fields in one query |

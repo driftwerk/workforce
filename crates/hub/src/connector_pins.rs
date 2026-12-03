@@ -218,6 +218,7 @@ fn primary(connector: &str) -> Option<&'static str> {
         "linear" => "skills/linear/api_key",
         "slack" => "slack.bot_token",
         "datadog" => "skills/datadog/api_key",
+        "cloudflare" => "skills/cloudflare/api_token",
         "metabase" => "skills/metabase/api_key",
         "bank" => "skills/bank/api_key",
         "freeagent" => "skills/freeagent/workspaces/default/refresh_token",

@@ -275,7 +275,16 @@ const ADDRESS_FIELDS: &[(&str, &[&str])] = &[
 /// The connectors Desk's Connections keeps, whose paths the agent vault
 /// tools never rename, copy or move there.
 const CONNECTION_CONNECTORS: &[&str] = &[
-    "github", "google", "email", "jira", "linear", "slack", "datadog", "metabase", "bank",
+    "github",
+    "google",
+    "email",
+    "jira",
+    "linear",
+    "slack",
+    "datadog",
+    "cloudflare",
+    "metabase",
+    "bank",
 ];
 
 /// `path` below `skills/`, however its case, slashes or `.` segments are
@@ -735,6 +744,7 @@ mod tests {
             "skills/linear/workspaces/acme/api_key",
             "skills/jira/workspaces/acme/nested/site",
             "skills/postmark/workspaces/acme/base_url",
+            "skills/cloudflare/accounts/prod/account_id",
         ] {
             assert!(!is_connection_address(path), "{path}");
             assert_eq!(agent_can_write(path, Some("sam"), true), Ok(()), "{path}");
@@ -814,6 +824,7 @@ mod tests {
             "users/sam/skills/github/workspaces/acme/token",
             "Skills//Linear/./api_key",
             "skills/datadog/accounts/prod/api_key",
+            "skills/cloudflare/accounts/prod/api_token",
             "skills/metabase/instances/acme/api_key",
             "users/sam/skills/email/accounts/work/password",
             "skills/google/workspaces/acme/refresh_token",
