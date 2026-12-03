@@ -33,6 +33,7 @@ use workforce_agent::tools::access::ToolAccessSnapshot;
 use workforce_agent::tools::dispatch::{execute_gated, unattended_refusal, GateOutcome, ToolGates};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_common::session::TurnPrincipal;
+use workforce_common::settings::WorkforceConfig;
 use workforce_policy::engine::PolicyEngine;
 use workforce_wasm_runtime::manifest::is_denied_tool;
 
@@ -153,6 +154,8 @@ pub struct GovernedInvoker {
     /// The owners the gauntlet refused a skill to, kept here: a refusal is
     /// this path's alone, and must not stop their own turns' loads.
     refusals: SkillLoads,
+    /// The hub's config: which of a skill's tools it registers.
+    config: Arc<WorkforceConfig>,
 }
 
 impl GovernedInvoker {
@@ -171,6 +174,7 @@ impl GovernedInvoker {
             load,
             loads: Arc::default(),
             refusals: SkillLoads::default(),
+            config: Arc::default(),
         }
     }
 
@@ -190,18 +194,24 @@ impl GovernedInvoker {
     pub fn for_service(service: Arc<crate::serve::AgentService>) -> Self {
         let gates = Arc::clone(&service);
         let access = Arc::clone(&service);
-        let loads = Arc::clone(&service.skill_loads);
+        let (loads, config) = (
+            Arc::clone(&service.skill_loads),
+            Arc::clone(&service.config),
+        );
         let load: SkillLoad =
             Arc::new(move |skill: &str| crate::skill_loader::load_onto(&service, skill));
-        Self::new(
+        let invoker = Self::new(
             Arc::clone(&gates.tools),
             Arc::clone(&gates.policy),
             Arc::new(move || gates.tool_gates(crate::desk_surface::allows())),
             // A monitor is no program: the board sync's byte readers are off it.
             Arc::new(move || access.tool_access_snapshot().for_a_turn()),
             Some(load),
-        )
-        .sharing(loads)
+        );
+        Self {
+            config,
+            ..invoker.sharing(loads)
+        }
     }
 
     /// This invoker, remembering its loads in `loads` with every other load
@@ -295,7 +305,11 @@ impl GovernedInvoker {
         let Some(load) = self.load.clone() else {
             return Settled::Tried(Err("this agent loads no skills".to_string()));
         };
-        let (loads, tools) = (Arc::clone(&self.loads), Arc::clone(&self.tools));
+        let (loads, tools, config) = (
+            Arc::clone(&self.loads),
+            Arc::clone(&self.tools),
+            Arc::clone(&self.config),
+        );
         let (skill, user, tool) = (skill.to_string(), user.to_string(), tool.to_string());
         // A load reads the vault synchronously: off the async workers, in
         // the owner's scope as the loader reads it.
@@ -309,13 +323,7 @@ impl GovernedInvoker {
                         .into_iter()
                         .collect()
                 },
-                || {
-                    crate::skill_loader::static_skill_tool_names(&skill)
-                        .into_iter()
-                        .filter(|tool| tools.get(tool).is_none())
-                        .map(str::to_string)
-                        .collect()
-                },
+                || crate::skill_loader::missing_tools(&skill, &config, &tools, |_| true),
                 || {
                     workforce_agent::runner::CURRENT_USER_ID
                         .sync_scope(user.clone(), || load(&skill))

@@ -27,19 +27,28 @@ use super::error::EmailError;
 /// dropped and a new one is established.
 pub struct ImapConnector {
     configs: HashMap<String, EmailAccountConfig>,
-    /// Active clients keyed by (account_name, username) for multi-user support.
-    clients: HashMap<(String, String), ImapClient>,
+    /// Active clients by account name and the exact config they were made
+    /// for: two people's accounts of one name and username, with other
+    /// credentials, each get their own session.
+    clients: HashMap<ClientKey, ImapClient>,
     /// Each client's turn to be lent out, by the same key.
-    turns: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
-    default_account: String,
+    turns: HashMap<ClientKey, Arc<tokio::sync::Mutex<()>>>,
+    /// The account a call naming none uses, when this connector was given
+    /// one (a static config's, or an agent's pinned connection).
+    default_account: Option<String>,
     store: Option<Arc<dyn SecretStore>>,
 }
+
+type ClientKey = (String, EmailAccountConfig);
+
+/// Where a person's (or, beneath theirs, the shared) default account is kept.
+const DEFAULT_ACCOUNT_PATH: &str = "skills/email/default_account";
 
 /// One account's client, lent out of its connector for a call that holds it
 /// long, so the connector serves every other account meanwhile. It is the
 /// account's turn while lent: [`ImapConnector::restore`] gives both back.
 pub struct Lent {
-    key: (String, String),
+    key: ClientKey,
     pub config: EmailAccountConfig,
     client: Option<ImapClient>,
     _turn: tokio::sync::OwnedMutexGuard<()>,
@@ -61,17 +70,16 @@ impl Lent {
 
 impl ImapConnector {
     pub fn new(config: &EmailSkillConfig) -> Self {
-        let default_account = config.default_account_name();
         info!(
             accounts = config.accounts.len(),
-            default = %default_account,
+            default = %config.default_account_name(),
             "ImapConnector created (connections are lazy)"
         );
         Self {
             configs: config.accounts.clone(),
             clients: HashMap::new(),
             turns: HashMap::new(),
-            default_account,
+            default_account: config.default_account.clone(),
             store: None,
         }
     }
@@ -162,19 +170,19 @@ impl ImapConnector {
     /// re-resolved from the store (if available) on each call to support
     /// per-user credential switching.
     pub async fn get(&mut self, account: Option<&str>) -> Result<&mut ImapClient, EmailError> {
-        let name = account.unwrap_or(&self.default_account).to_string();
+        let name = account.map_or_else(|| self.default_account(), str::to_string);
 
         let config = self
             .resolve_config(&name)
             .ok_or_else(|| EmailError::AccountNotFound { name: name.clone() })?;
 
-        let cache_key = (name, config.username.clone());
+        let cache_key = (name, config);
 
         match self.clients.get_mut(&cache_key) {
-            Some(client) if client.serves(&config) => client.ensure_connected().await?,
-            _ => {
-                debug!(account = %cache_key.0, user = %cache_key.1, "Connecting to IMAP account");
-                let client = ImapClient::connect(config).await?;
+            Some(client) => client.ensure_connected().await?,
+            None => {
+                debug!(account = %cache_key.0, user = %cache_key.1.username, "Connecting to IMAP account");
+                let client = ImapClient::connect(cache_key.1.clone()).await?;
                 self.clients.insert(cache_key.clone(), client);
             }
         }
@@ -197,17 +205,12 @@ impl ImapConnector {
                     .ok_or_else(|| EmailError::AccountNotFound {
                         name: account.to_string(),
                     })?;
-            let key = (account.to_string(), config.username.clone());
+            let key = (account.to_string(), config.clone());
             let turn = Arc::clone(connector.turns.entry(key.clone()).or_default());
             (key, config, turn)
         };
         let turn = turn.lock_owned().await;
-        let client = connector
-            .lock()
-            .await
-            .clients
-            .remove(&key)
-            .filter(|client| client.serves(&config));
+        let client = connector.lock().await.clients.remove(&key);
         Ok(Lent {
             key,
             config,
@@ -219,8 +222,14 @@ impl ImapConnector {
     /// Takes back what [`ImapConnector::lend`] lent, keeping a client made
     /// for the account meanwhile over the lent one.
     pub fn restore(&mut self, lent: Lent) {
-        if let Some(client) = lent.client {
-            self.clients.entry(lent.key).or_insert(client);
+        let Some(client) = lent.client else {
+            return;
+        };
+        match self.clients.entry(lent.key) {
+            std::collections::hash_map::Entry::Vacant(free) => {
+                free.insert(client);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => disconnect(client),
         }
     }
 
@@ -229,9 +238,18 @@ impl ImapConnector {
         self.configs.keys().map(|s| s.as_str()).collect()
     }
 
-    /// Returns the default account name.
-    pub fn default_account(&self) -> &str {
-        &self.default_account
+    /// The account a call naming none uses: the one this connector was
+    /// given, else, resolved for the caller as their accounts are, their own
+    /// default (over the shared one), else `default`.
+    pub fn default_account(&self) -> String {
+        self.default_account
+            .clone()
+            .or_else(|| {
+                self.store
+                    .as_ref()
+                    .and_then(|store| store.get(DEFAULT_ACCOUNT_PATH))
+            })
+            .unwrap_or_else(|| "default".to_string())
     }
 
     /// Returns the number of configured accounts.
@@ -246,8 +264,8 @@ impl ImapConnector {
 
     /// Disconnect all active sessions gracefully.
     pub async fn disconnect_all(&mut self) {
-        for ((account, user), mut client) in self.clients.drain() {
-            debug!(account = %account, user = %user, "Disconnecting IMAP client");
+        for ((account, config), mut client) in self.clients.drain() {
+            debug!(account = %account, user = %config.username, "Disconnecting IMAP client");
             client.disconnect().await;
         }
     }
@@ -257,6 +275,13 @@ impl ImapConnector {
         self.clients
             .iter()
             .any(|((n, _), c)| n == name && c.is_connected())
+    }
+}
+
+/// Log a session no longer kept out of its server, off the caller's path.
+fn disconnect(mut client: ImapClient) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move { client.disconnect().await });
     }
 }
 
@@ -374,39 +399,98 @@ mod tests {
     }
 
     /// Two people's accounts of one name and username, on one shared agent,
-    /// are told apart by everything else they resolve to: a session made for
-    /// one is never lent to the other, whose own credentials connect anew.
+    /// with other credentials, each keep their own session and lane: one's
+    /// session is never lent to the other, nor put out by the other's, and
+    /// neither waits on the other's call.
     #[tokio::test]
-    async fn a_session_is_lent_only_to_the_account_it_was_made_for() {
+    async fn people_sharing_an_account_name_and_username_keep_their_own_sessions() {
         use crate::adapters::test_support::InMem;
 
         let account = |password: &str| {
-            InMem::from(&[
+            let store: Arc<dyn SecretStore> = InMem::from(&[
                 ("skills/email/accounts/work/username", "bob@co.com"),
                 ("skills/email/accounts/work/password", password),
                 ("skills/email/accounts/work/imap_host", "imap.co.com"),
-            ])
+            ]);
+            store
         };
-        let bobs = ImapConnector::with_store(&test_skill_config(), account("bobs-pw"))
-            .resolve_account_config("work")
-            .expect("bob's account");
-        let session = |store: Arc<dyn SecretStore>| {
+        let resolved = |password| {
+            ImapConnector::with_store(&test_skill_config(), account(password))
+                .resolve_account_config("work")
+                .expect("the account")
+        };
+        let (bobs, guess) = (resolved("bobs-pw"), resolved("a-guess"));
+        let connector = |store| {
             let mut connector = ImapConnector::with_store(&test_skill_config(), store);
             connector.clients.insert(
-                ("work".into(), "bob@co.com".into()),
+                ("work".into(), bobs.clone()),
                 ImapClient::unconnected(bobs.clone()),
             );
             tokio::sync::Mutex::new(connector)
         };
 
-        let guessed = session(account("a-guess"));
+        let guessed = connector(account("a-guess"));
         let lent = ImapConnector::lend(&guessed, "work").await.unwrap();
-        assert!(lent.client.is_none(), "bob's session served to a guess");
-        assert_eq!(lent.config.password, "a-guess");
+        assert!(lent.client.is_none(), "bob's session lent to a guess");
+        assert_eq!(lent.config, guess);
+        guessed.lock().await.restore(lent);
+        assert!(
+            guessed
+                .lock()
+                .await
+                .clients
+                .contains_key(&("work".into(), bobs.clone())),
+            "bob's session kept"
+        );
 
-        let his = session(account("bobs-pw"));
-        let lent = ImapConnector::lend(&his, "work").await.unwrap();
-        assert!(lent.client.is_some_and(|client| client.serves(&bobs)));
+        let his = connector(account("bobs-pw"));
+        let held = ImapConnector::lend(&his, "work").await.unwrap();
+        assert!(held.client.is_some(), "his own session");
+        his.lock().await.clients.insert(
+            ("work".into(), guess.clone()),
+            ImapClient::unconnected(guess.clone()),
+        );
+        his.lock().await.store = Some(account("a-guess"));
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            ImapConnector::lend(&his, "work"),
+        )
+        .await
+        .expect("another's lane isn't held up")
+        .unwrap();
+        assert!(other.client.is_some(), "the other's own session");
+        his.lock().await.restore(held);
+        his.lock().await.restore(other);
+        assert_eq!(his.lock().await.connected_count(), 2);
+    }
+
+    /// A store-backed connector's default account is the caller's own,
+    /// resolved when they call, unless the connector was given one.
+    #[test]
+    fn the_default_account_is_the_callers_own_unless_one_was_given() {
+        use crate::adapters::test_support::InMem;
+
+        let unpinned = EmailSkillConfig {
+            accounts: HashMap::new(),
+            default_account: None,
+        };
+        let theirs = |default: &str| {
+            let store: Arc<dyn SecretStore> = InMem::from(&[(DEFAULT_ACCOUNT_PATH, default)]);
+            store
+        };
+        assert_eq!(
+            ImapConnector::with_store(&unpinned, theirs("home")).default_account(),
+            "home"
+        );
+        assert_eq!(
+            ImapConnector::with_store(&unpinned, InMem::from(&[])).default_account(),
+            "default"
+        );
+        assert_eq!(
+            ImapConnector::with_store(&test_skill_config(), theirs("home")).default_account(),
+            "work",
+            "a given default stands"
+        );
     }
 
     #[test]

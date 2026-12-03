@@ -4578,9 +4578,11 @@ fn load_email_from_vault(
     };
 
     let acct_count = accounts.len();
+    // Only a default the agent pins is fixed here: anyone else's is theirs,
+    // resolved when they call.
     let skill_config = workforce_skills::adapters::email::EmailSkillConfig {
         accounts,
-        default_account,
+        default_account: pinned_default("email"),
     };
 
     let workspace = std::path::PathBuf::from(&config.hub.data_dir)
@@ -6669,6 +6671,67 @@ mod tests {
             assert!(!answer.contains("bob@co.example"), "{answer}");
             assert!(!answer.contains("bobs-pw"), "{answer}");
         }
+    }
+
+    /// Each person's call naming no account uses their own default, on the
+    /// one email skill whoever loaded it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_person_s_email_default_is_their_own() {
+        use workforce_agent::runner::CURRENT_USER_ID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Vault::open(&dir.path().join("agent"), "k").unwrap());
+        let global = Arc::new(Vault::open(&dir.path().join("global"), "k").unwrap());
+        for (who, default) in [("bob", "work"), ("ann", "home")] {
+            for account in ["work", "home"] {
+                [
+                    ("username", format!("{who}@{account}.example")),
+                    ("password", "pw".to_string()),
+                    ("imap_host", "127.0.0.1".to_string()),
+                    ("smtp_host", "127.0.0.1".to_string()),
+                ]
+                .into_iter()
+                .for_each(|(key, value)| {
+                    agent
+                        .set(
+                            &format!("users/{who}/skills/email/accounts/{account}/{key}"),
+                            &value,
+                        )
+                        .unwrap()
+                });
+            }
+            agent
+                .set(
+                    &format!("users/{who}/skills/email/default_account"),
+                    default,
+                )
+                .unwrap();
+        }
+        agent.set("skills/email/default_account", "work").unwrap();
+        let mut config = WorkforceConfig::default();
+        config.hub.data_dir = dir.path().to_string_lossy().into_owned();
+        let registry = ToolRegistry::new();
+        CURRENT_USER_ID
+            .sync_scope("bob".to_string(), || {
+                load_skill_from_vault("email", agent, Some(global), &config, &registry)
+            })
+            .unwrap();
+        let accounts = registry.get("email.accounts").expect("loaded");
+        let default_of = |who: &'static str| {
+            let accounts = Arc::clone(&accounts);
+            CURRENT_USER_ID.scope(who.to_string(), async move {
+                let listed = accounts.execute(serde_json::json!({})).await.unwrap();
+                listed.output["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|account| account["default"] == true)
+                    .map(|account| account["account"].as_str().unwrap().to_string())
+            })
+        };
+
+        assert_eq!(default_of("bob").await.as_deref(), Some("work"));
+        assert_eq!(default_of("ann").await.as_deref(), Some("home"));
     }
 
     /// What a hub is said to register of a skill is what loading it there

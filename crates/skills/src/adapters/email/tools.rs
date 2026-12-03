@@ -401,7 +401,7 @@ impl Tool for EmailAccountsTool {
 
         let mut connector = self.connector.lock().await;
         let account_names = connector.resolve_account_names();
-        let default_account = connector.default_account().to_string();
+        let default_account = connector.default_account();
 
         let mut accounts = Vec::new();
 
@@ -648,7 +648,7 @@ pub(super) async fn only_reads(
 ) -> Option<String> {
     let (names, default) = {
         let c = connector.lock().await;
-        (c.resolve_account_names(), c.default_account().to_string())
+        (c.resolve_account_names(), c.default_account())
     };
     read_only_account(&names, &default, input)
 }
@@ -2147,8 +2147,7 @@ impl Tool for EmailSendTool {
         let mut connector = self.connector.lock().await;
         let account_name = input["account"]
             .as_str()
-            .unwrap_or(connector.default_account());
-        let account_name = account_name.to_string();
+            .map_or_else(|| connector.default_account(), str::to_string);
 
         let config = match connector.resolve_account_config(&account_name) {
             Some(c) => c.clone(),
@@ -2541,8 +2540,7 @@ impl Tool for EmailDraftTool {
         let mut connector = self.connector.lock().await;
         let account_name = input["account"]
             .as_str()
-            .unwrap_or(connector.default_account())
-            .to_string();
+            .map_or_else(|| connector.default_account(), str::to_string);
 
         let config = match connector.resolve_account_config(&account_name) {
             Some(c) => c.clone(),

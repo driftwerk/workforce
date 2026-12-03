@@ -21,7 +21,7 @@ fn default_command_timeout_secs() -> u16 {
 }
 
 /// Configuration for a single email account.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EmailAccountConfig {
     /// IMAP server hostname.
     pub imap_host: String,

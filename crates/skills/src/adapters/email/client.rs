@@ -502,13 +502,6 @@ impl ImapClient {
         self.config.imap_port
     }
 
-    /// Whether this client was made for exactly `config`: an account of the
-    /// same name and username may be another person's, with other
-    /// credentials, and must never be served this one's session.
-    pub fn serves(&self, config: &EmailAccountConfig) -> bool {
-        &self.config == config
-    }
-
     /// A client for `config` that has not connected.
     #[cfg(test)]
     pub(crate) fn unconnected(config: EmailAccountConfig) -> Self {
