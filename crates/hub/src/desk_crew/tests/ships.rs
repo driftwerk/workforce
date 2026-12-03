@@ -290,6 +290,7 @@ async fn a_pull_request_reviewed_clean_at_its_head_is_recorded_and_merged_at_tha
                 head_sha: Some(head.clone()),
                 for_session: Some(web.id),
                 settled: false,
+                recorded: false,
             }),
             "linked to the session whose branch it is"
         );
@@ -778,6 +779,7 @@ async fn a_green_pull_request_is_reviewed_by_desk_merged_by_the_boss_and_the_nex
                 head_sha: Some(head.clone()),
                 for_session: Some(first.id),
                 settled: false,
+                recorded: false,
             })
         );
         assert_eq!(

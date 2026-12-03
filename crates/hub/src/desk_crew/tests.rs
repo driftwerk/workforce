@@ -1017,7 +1017,7 @@ async fn overseeing_on(
     all.extend(crew_agents.iter().cloned());
     let state = hub(&all);
     let crew = CrewHub::start(state, d.clone(), timing, CancellationToken::new());
-    crew.synced().await;
+    crew.tooled(&overseer).await;
     let dm = overseer
         .sessions
         .get_or_create(DESK_CHANNEL, PERSON, "desk")
@@ -4939,6 +4939,45 @@ async fn the_overseer_starts_real_sessions_it_runs_up_to_its_limit() {
             crew.perform(&start(7), by).await.unwrap_err(),
             "Desk can't start Gemini CLI sessions yet."
         );
+    })
+    .await;
+}
+
+/// A boss a config save adds after the first sync takes no turn before its
+/// tools are set: its turn asks for the sync it waits on, with no tick due.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_a_save_adds_has_its_tools_in_its_first_turn() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let hourly = Timing {
+            tick: Duration::from_secs(3600),
+            ..FAST
+        };
+        let (overseer, crew, _d, llm) = overseeing_on(dir.path(), d, "ok", "", &[], hourly).await;
+        assert!(!overseer.tools.has("crew.inside"));
+        write_config(&overseer, "[oversight]\nenabled = true\n");
+        crew.run_turn(
+            &overseer,
+            PERSON,
+            DESK_CHANNEL,
+            "How is it going?",
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let offered: Vec<String> = llm
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+            .flat_map(|b| b["tools"].as_array().cloned().unwrap_or_default())
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(offered.iter().any(|t| t == "crew_inside"), "{offered:?}");
     })
     .await;
 }

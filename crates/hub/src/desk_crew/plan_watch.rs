@@ -896,16 +896,23 @@ impl CrewHub {
                 }
             };
             let key = plan.as_ref().map_or("A review", |(_, k)| k.as_str());
-            let recorded = format!("recorded:{}", r.id);
             // Recorded, its close refused: only its close is left.
-            if self.plan_watch.lock().done.contains(&recorded) {
+            if l.recorded {
                 self.close_settled(service, o, &r, &l.pr, head).await;
                 continue;
             }
             match self.record_of(service, boss, r.id).await {
                 Ok((done, said)) => {
-                    self.plan_watch.lock().done.insert(recorded);
+                    // Its plan is told once, whatever restarts come between.
+                    let first = match self.desk.store().pr_review_recorded(r.id).await {
+                        Ok(first) => first,
+                        Err(e) => {
+                            tracing::info!(session = %r.id, error = %e, "a recorded review's plan is told next look");
+                            continue;
+                        }
+                    };
                     match (done.clean, &plan, l.for_session) {
+                        _ if !first => {}
                         (true, Some((id, key)), _) if full => {
                             let draft = self
                                 .pull(
@@ -1025,7 +1032,8 @@ impl CrewHub {
 
     /// Gives ticket `key`'s session `work` the changes its review of `pr` at
     /// `head` asked for (`said`, its reviewer's final reply), as its boss,
-    /// and tells plan `id`'s turn: once a head.
+    /// and tells plan `id`'s turn: once a review, as its link keeps it
+    /// ([`workforce_desk::store::DeskStore::pr_review_recorded`]).
     #[allow(clippy::too_many_arguments)]
     async fn changes_asked(
         &self,
@@ -1038,14 +1046,6 @@ impl CrewHub {
         head: &str,
         said: &str,
     ) {
-        if !self
-            .plan_watch
-            .lock()
-            .done
-            .insert(format!("changes:{}:{head}", review::named(pr)))
-        {
-            return;
-        }
         let action = Action::Nudge {
             to: Target::Session(work),
             message: review::changes_message(pr, head, said),

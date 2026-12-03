@@ -225,8 +225,8 @@ pub struct CrewHub {
     tooled: Mutex<HashMap<String, (Scope, String)>>,
     /// Ask the sync loop to look again now (a config was saved).
     poke: tokio::sync::Notify,
-    /// Whether the sync loop has set the bosses' tools yet ([`Self::synced`]).
-    synced: tokio::sync::watch::Sender<bool>,
+    /// How many syncs have run ([`Self::tooled`]).
+    synced: tokio::sync::watch::Sender<u64>,
     /// The plain turn ends its Act fully boss's fast call handed to its
     /// full turn (`idle`), by session and prompt count: the work turn and
     /// check-in paths take them as any other turn's end ([`Self::rework`]).
@@ -724,12 +724,12 @@ pub(crate) fn fully_given(
     }
 }
 
-/// Why Act fully isn't in force for a moment, at a start: today's spend
-/// isn't read yet.
-/// How long a boss's turn waits for its tools to be first set before it
-/// goes on without them.
+/// How long a boss's turn waits for a sync to set its tools before it goes
+/// on without them.
 const SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Why Act fully isn't in force for a moment, at a start: today's spend
+/// isn't read yet.
 pub(crate) const FULL_SPEND_UNREAD: &str =
     "Act fully waits until today's spend is read, so it acts within Desk for now.";
 
@@ -838,7 +838,7 @@ impl CrewHub {
             machine_spent: Mutex::default(),
             tooled: Mutex::default(),
             poke: tokio::sync::Notify::new(),
-            synced: tokio::sync::watch::channel(false).0,
+            synced: tokio::sync::watch::channel(0).0,
             to_work: Mutex::default(),
             rework: tokio::sync::broadcast::channel(64).0,
             refused_steps: Mutex::default(),
@@ -1148,23 +1148,42 @@ impl CrewHub {
         list
     }
 
+    /// Returns once a sync ([`Self::sync`]) has set `service`'s tools as
+    /// its settings say: at once when it has, otherwise once the syncs it
+    /// asks for have (one begun after it asked, as one under way may have
+    /// read its settings before a save), or after [`SYNC_WAIT`]. A boss's
+    /// turn never runs before its tools are there, a boss a config save
+    /// just added too.
+    pub(crate) async fn tooled(&self, service: &AgentService) {
+        let id = service.agent_id.as_str();
+        let set = || !self.oversight_of(service).enabled || self.tooled.lock().contains_key(id);
+        let mut synced = self.synced.subscribe();
+        let from = *synced.borrow_and_update();
+        if from > 0 && set() {
+            return;
+        }
+        let waited = tokio::time::timeout(SYNC_WAIT, async {
+            loop {
+                self.poke.notify_one();
+                if synced.changed().await.is_err() {
+                    return;
+                }
+                let n = *synced.borrow_and_update();
+                if n >= from + 2 || set() {
+                    return;
+                }
+            }
+        })
+        .await;
+        if waited.is_err() {
+            tracing::warn!(agent_id = %id, "a boss's tools weren't set in time; its turn goes on without waiting");
+        }
+    }
+
     /// Whether the overseer `agent`, with settings `o`, acts fully now, or
     /// why not in plain words: it chose Act fully, named repositories and a
     /// daily budget, and today's spend in its scope has been read and is
     /// under that budget. Short of any of it, it acts within Desk.
-    /// Returns once the sync loop has first set the bosses' tools, or
-    /// after [`SYNC_WAIT`]: a boss's turn never runs before its tools are
-    /// there.
-    pub(crate) async fn synced(&self) {
-        let mut first = self.synced.subscribe();
-        if tokio::time::timeout(SYNC_WAIT, first.wait_for(|set| *set))
-            .await
-            .is_err()
-        {
-            tracing::warn!("the bosses' tools weren't set in time; a turn goes on without waiting");
-        }
-    }
-
     pub(crate) fn fully<'o>(
         &self,
         agent: &str,

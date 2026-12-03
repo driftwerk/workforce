@@ -1904,6 +1904,9 @@ pub struct ReviewLink {
     /// Desk is done with it: its verdict recorded, or nothing left to
     /// record ([`crate::store::DeskStore::pr_review_settle`]).
     pub settled: bool,
+    /// Its verdict was recorded and its plan told
+    /// ([`crate::store::DeskStore::pr_review_recorded`]).
+    pub recorded: bool,
 }
 
 /// The worktree a review of `pr` at `head` reads it in, under its
