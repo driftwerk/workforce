@@ -183,7 +183,7 @@ impl ImapConnector {
             None => {
                 debug!(account = %cache_key.0, user = %cache_key.1.username, "Connecting to IMAP account");
                 let client = ImapClient::connect(cache_key.1.clone()).await?;
-                self.clients.insert(cache_key.clone(), client);
+                self.keep(cache_key.clone(), client);
             }
         }
 
@@ -206,6 +206,9 @@ impl ImapConnector {
                         name: account.to_string(),
                     })?;
             let key = (account.to_string(), config.clone());
+            connector
+                .turns
+                .retain(|_, turn| Arc::strong_count(turn) > 1);
             let turn = Arc::clone(connector.turns.entry(key.clone()).or_default());
             (key, config, turn)
         };
@@ -222,10 +225,31 @@ impl ImapConnector {
     /// Takes back what [`ImapConnector::lend`] lent, keeping a client made
     /// for the account meanwhile over the lent one.
     pub fn restore(&mut self, lent: Lent) {
-        let Some(client) = lent.client else {
-            return;
+        if let Some(client) = lent.client {
+            self.keep(lent.key, client);
+        }
+    }
+
+    /// Keep `client` for `key`, unless one is kept for it already (then
+    /// `client` is logged out). Sessions kept for an older config of the
+    /// same mailbox (one account name, username and server: a rotated
+    /// password, a changed port) are logged out and forgotten, as are lanes
+    /// no call holds.
+    fn keep(&mut self, key: ClientKey, client: ImapClient) {
+        let older = |(name, config): &ClientKey| {
+            name == &key.0
+                && config != &key.1
+                && config.username == key.1.username
+                && config.imap_host == key.1.imap_host
         };
-        match self.clients.entry(lent.key) {
+        let stale: Vec<ClientKey> = self.clients.keys().filter(|k| older(k)).cloned().collect();
+        stale
+            .iter()
+            .filter_map(|k| self.clients.remove(k))
+            .for_each(disconnect);
+        self.turns
+            .retain(|k, turn| !older(k) || Arc::strong_count(turn) > 1);
+        match self.clients.entry(key) {
             std::collections::hash_map::Entry::Vacant(free) => {
                 free.insert(client);
             }
@@ -398,70 +422,90 @@ mod tests {
         ));
     }
 
-    /// Two people's accounts of one name and username, on one shared agent,
-    /// with other credentials, each keep their own session and lane: one's
-    /// session is never lent to the other, nor put out by the other's, and
-    /// neither waits on the other's call.
+    fn on_work(password: &str) -> Arc<dyn SecretStore> {
+        crate::adapters::test_support::InMem::from(&[
+            ("skills/email/accounts/work/username", "bob@co.com"),
+            ("skills/email/accounts/work/password", password),
+            ("skills/email/accounts/work/imap_host", "imap.co.com"),
+        ])
+    }
+
+    fn resolved(password: &str) -> EmailAccountConfig {
+        ImapConnector::with_store(&test_skill_config(), on_work(password))
+            .resolve_account_config("work")
+            .expect("the account")
+    }
+
+    /// A connector reading `store`, holding a session for `kept`.
+    fn holding(
+        store: Arc<dyn SecretStore>,
+        kept: &EmailAccountConfig,
+    ) -> tokio::sync::Mutex<ImapConnector> {
+        let mut connector = ImapConnector::with_store(&test_skill_config(), store);
+        connector.clients.insert(
+            ("work".into(), kept.clone()),
+            ImapClient::unconnected(kept.clone()),
+        );
+        tokio::sync::Mutex::new(connector)
+    }
+
+    /// A session is lent only for the exact config it was made for: a vault
+    /// naming the same account and username with other credentials is lent
+    /// none, and connects for itself; the session stays, and its lane is
+    /// that config's own.
     #[tokio::test]
-    async fn people_sharing_an_account_name_and_username_keep_their_own_sessions() {
-        use crate::adapters::test_support::InMem;
-
-        let account = |password: &str| {
-            let store: Arc<dyn SecretStore> = InMem::from(&[
-                ("skills/email/accounts/work/username", "bob@co.com"),
-                ("skills/email/accounts/work/password", password),
-                ("skills/email/accounts/work/imap_host", "imap.co.com"),
-            ]);
-            store
-        };
-        let resolved = |password| {
-            ImapConnector::with_store(&test_skill_config(), account(password))
-                .resolve_account_config("work")
-                .expect("the account")
-        };
+    async fn a_session_is_lent_only_for_the_config_it_was_made_for() {
         let (bobs, guess) = (resolved("bobs-pw"), resolved("a-guess"));
-        let connector = |store| {
-            let mut connector = ImapConnector::with_store(&test_skill_config(), store);
-            connector.clients.insert(
-                ("work".into(), bobs.clone()),
-                ImapClient::unconnected(bobs.clone()),
-            );
-            tokio::sync::Mutex::new(connector)
-        };
 
-        let guessed = connector(account("a-guess"));
+        let guessed = holding(on_work("a-guess"), &bobs);
         let lent = ImapConnector::lend(&guessed, "work").await.unwrap();
         assert!(lent.client.is_none(), "bob's session lent to a guess");
         assert_eq!(lent.config, guess);
         guessed.lock().await.restore(lent);
-        assert!(
-            guessed
-                .lock()
-                .await
-                .clients
-                .contains_key(&("work".into(), bobs.clone())),
-            "bob's session kept"
-        );
+        assert!(guessed
+            .lock()
+            .await
+            .clients
+            .contains_key(&("work".into(), bobs.clone())));
 
-        let his = connector(account("bobs-pw"));
+        let his = holding(on_work("bobs-pw"), &bobs);
         let held = ImapConnector::lend(&his, "work").await.unwrap();
         assert!(held.client.is_some(), "his own session");
-        his.lock().await.clients.insert(
-            ("work".into(), guess.clone()),
-            ImapClient::unconnected(guess.clone()),
-        );
-        his.lock().await.store = Some(account("a-guess"));
-        let other = tokio::time::timeout(
+        his.lock().await.store = Some(on_work("a-guess"));
+        tokio::time::timeout(
             std::time::Duration::from_secs(1),
             ImapConnector::lend(&his, "work"),
         )
         .await
-        .expect("another's lane isn't held up")
+        .expect("another config's lane isn't held up")
         .unwrap();
-        assert!(other.client.is_some(), "the other's own session");
-        his.lock().await.restore(held);
-        his.lock().await.restore(other);
-        assert_eq!(his.lock().await.connected_count(), 2);
+    }
+
+    /// A rotated password's new session replaces the old one's: the old is
+    /// forgotten (and logged out), its idle lane with it.
+    #[tokio::test]
+    async fn a_rotated_password_s_session_replaces_the_old_one() {
+        let (old, new) = (resolved("old-pw"), resolved("new-pw"));
+        let connector = holding(on_work("old-pw"), &old);
+        let lent = ImapConnector::lend(&connector, "work").await.unwrap();
+        assert!(lent.client.is_some(), "the old session");
+        connector.lock().await.restore(lent);
+        connector.lock().await.store = Some(on_work("new-pw"));
+
+        let mut lent = ImapConnector::lend(&connector, "work").await.unwrap();
+        assert!(lent.client.is_none());
+        lent.client = Some(ImapClient::unconnected(new.clone()));
+        connector.lock().await.restore(lent);
+
+        let connector = connector.lock().await;
+        assert_eq!(
+            connector.clients.keys().cloned().collect::<Vec<_>>(),
+            vec![("work".to_string(), new.clone())]
+        );
+        assert!(
+            !connector.turns.contains_key(&("work".into(), old)),
+            "the old config's lane is gone"
+        );
     }
 
     /// A store-backed connector's default account is the caller's own,

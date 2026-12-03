@@ -4547,7 +4547,9 @@ fn load_email_from_vault(
         });
     }
 
-    let default_account = selector(store.as_ref(), "email", "skills/email/default_account");
+    // Only a default the agent pins is fixed here: anyone else's is theirs,
+    // resolved when they call, so the hint names no other.
+    let default_account = pinned_default("email");
 
     let context_hint = {
         // Every turn sees this hint: it names only the shared accounts,
@@ -4578,11 +4580,9 @@ fn load_email_from_vault(
     };
 
     let acct_count = accounts.len();
-    // Only a default the agent pins is fixed here: anyone else's is theirs,
-    // resolved when they call.
     let skill_config = workforce_skills::adapters::email::EmailSkillConfig {
         accounts,
-        default_account: pinned_default("email"),
+        default_account,
     };
 
     let workspace = std::path::PathBuf::from(&config.hub.data_dir)
@@ -6732,6 +6732,64 @@ mod tests {
 
         assert_eq!(default_of("bob").await.as_deref(), Some("work"));
         assert_eq!(default_of("ann").await.as_deref(), Some("home"));
+    }
+
+    /// Email's hint names as the default only an account the agent pins:
+    /// a shared default is no one's when they have their own.
+    #[test]
+    fn the_email_hint_names_only_a_pinned_default() {
+        use workforce_common::credential_pin::{PinSource, TierPin};
+        struct Pinned;
+        impl PinSource for Pinned {
+            fn pin(&self, _: &str) -> TierPin {
+                TierPin::All
+            }
+            fn default_instance(&self, connector: &str) -> Option<String> {
+                (connector == "email").then(|| "team".to_string())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Vault::open(&dir.path().join("agent"), "k").unwrap());
+        let global = Arc::new(Vault::open(&dir.path().join("global"), "k").unwrap());
+        for account in ["team", "ops"] {
+            for (key, value) in [
+                ("username", format!("{account}@co.example")),
+                ("password", "pw".to_string()),
+                ("imap_host", "127.0.0.1".to_string()),
+                ("smtp_host", "127.0.0.1".to_string()),
+            ] {
+                global
+                    .set(&format!("skills/email/accounts/{account}/{key}"), &value)
+                    .unwrap();
+            }
+        }
+        global.set("skills/email/default_account", "ops").unwrap();
+        let mut config = WorkforceConfig::default();
+        config.hub.data_dir = dir.path().to_string_lossy().into_owned();
+        let hint = |registry: &ToolRegistry| {
+            load_skill_from_vault(
+                "email",
+                Arc::clone(&agent),
+                Some(Arc::clone(&global)),
+                &config,
+                registry,
+            )
+            .unwrap()
+            .context_hint
+            .unwrap()
+        };
+
+        let unpinned = hint(&ToolRegistry::new());
+        assert!(!unpinned.contains("(default)"), "{unpinned}");
+
+        let pinned = ToolRegistry::new();
+        pinned.credential_pins().fill(Arc::new(Pinned));
+        let pinned = hint(&pinned);
+        assert!(
+            pinned.contains("\"team\" = team@co.example (default)"),
+            "{pinned}"
+        );
+        assert!(!pinned.contains("ops@co.example (default)"), "{pinned}");
     }
 
     /// What a hub is said to register of a skill is what loading it there
