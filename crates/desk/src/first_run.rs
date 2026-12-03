@@ -497,6 +497,8 @@ fn settle_codex(doc: &mut toml_edit::DocumentMut, key: &str, may: &MayTrust) -> 
 /// How long a change waits for the file's lock before leaving the file
 /// alone.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How often a held lock is looked at again while it is waited for.
+const LOCK_LOOK: Duration = Duration::from_millis(25);
 /// A lock untouched for this long is left over: the CLI's lockfile renews
 /// its own every 5 s and gives one up after 10 s.
 const LOCK_STALE: Duration = Duration::from_secs(20);
@@ -730,7 +732,7 @@ impl Lock {
                         tracing::warn!(lock = %path.display(), "a CLI's config stayed locked; Desk left it alone");
                         return None;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    std::thread::sleep(LOCK_LOOK);
                 }
                 Err(e) => {
                     tracing::warn!(lock = %path.display(), error = %e, "couldn't lock a CLI's config; Desk left it alone");
@@ -1300,7 +1302,8 @@ mod tests {
         let config = home.path().join(".claude.json");
         fs::write(&config, "{}").unwrap();
         // A stand-in CLI saving its counter under its lock, taken its way,
-        // while Desk trusts folders.
+        // while Desk trusts folders: a while between saves, as a CLI has,
+        // never so short that Desk's look at the lock misses each one.
         let cli = {
             let config = config.clone();
             std::thread::spawn(move || {
@@ -1310,6 +1313,7 @@ mod tests {
                         doc["numStartups"] = json!(n);
                         fs::write(&config, doc.to_string()).unwrap();
                     });
+                    std::thread::sleep(LOCK_LOOK * 2);
                 }
             })
         };
