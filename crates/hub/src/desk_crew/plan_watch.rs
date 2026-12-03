@@ -1043,6 +1043,15 @@ impl CrewHub {
         head: &str,
         said: &str,
     ) {
+        // Once a hub run too, should keeping it told fail.
+        if !self
+            .plan_watch
+            .lock()
+            .done
+            .insert(format!("changes:{work}:{head}"))
+        {
+            return;
+        }
         let action = Action::Nudge {
             to: Target::Session(work),
             message: review::changes_message(pr, head, said),

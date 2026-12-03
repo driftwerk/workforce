@@ -998,23 +998,13 @@ impl CrewHub {
         o
     }
 
-    /// The overseers and their settings, one per scope: the agents whose
-    /// config says so (the most recently written in a scope, should two),
-    /// a boss's group being one of the sidebar's. The main overseer first,
-    /// then the groups' bosses by group. Desk is told, so its own rules keep
-    /// to the same scopes.
-    pub(crate) fn overseers(&self) -> Vec<(Arc<AgentService>, Oversight)> {
+    /// The overseers and their settings, one per scope, as their configs
+    /// say now: the agents whose config says so (the most recently written
+    /// in a scope, should two), a boss's group being one of the sidebar's;
+    /// the main overseer first, then the groups' bosses by group. Nothing
+    /// is told ([`Self::overseers`] tells Desk).
+    fn overseeing(&self) -> Vec<(Arc<AgentService>, Oversight)> {
         let mut by_scope: HashMap<Scope, (Arc<AgentService>, Oversight)> = HashMap::new();
-        // Every group any agent's config names for a boss is a boundary,
-        // whether that config loads, is on, or its agent serves: it stays
-        // one until the person takes the boss off it.
-        // In force at once; kept for the next start behind it. One the
-        // person opened as the configs were read stays open.
-        let read = Utc::now();
-        if self.desk.bound_groups_read(self.named_on_disk(None), read) {
-            let desk = self.desk.clone();
-            tokio::spawn(async move { desk.keep_boundaries().await });
-        }
         for s in self.services() {
             // A `/` is how a boss served from a grant is known
             // (`<hub>/<agent>`): no agent of this hub is ever taken for one,
@@ -1040,6 +1030,23 @@ impl CrewHub {
         }
         let mut list: Vec<(Arc<AgentService>, Oversight)> = by_scope.into_values().collect();
         list.sort_by(|(_, a), (_, b)| a.scope.group().cmp(&b.scope.group()));
+        list
+    }
+
+    /// The overseers and their settings ([`Self::overseeing`]), Desk told
+    /// of them, so its own rules keep to the same scopes.
+    pub(crate) fn overseers(&self) -> Vec<(Arc<AgentService>, Oversight)> {
+        // Every group any agent's config names for a boss is a boundary,
+        // whether that config loads, is on, or its agent serves: it stays
+        // one until the person takes the boss off it.
+        // In force at once; kept for the next start behind it. One the
+        // person opened as the configs were read stays open.
+        let read = Utc::now();
+        if self.desk.bound_groups_read(self.named_on_disk(None), read) {
+            let desk = self.desk.clone();
+            tokio::spawn(async move { desk.keep_boundaries().await });
+        }
+        let list = self.overseeing();
         // The level each runs at: Act fully only while it is in force.
         let level = |s: &AgentService, o: &Oversight| match o.level {
             Level::Full if self.fully(s.agent_id.as_str(), o).is_err() => Level::Act,
@@ -1149,7 +1156,7 @@ impl CrewHub {
     }
 
     /// Returns once a sync ([`Self::sync`]) has set `service`'s tools as
-    /// its settings say, when it is an overseer now ([`Self::overseers`]):
+    /// its settings say, when it is an overseer now ([`Self::overseeing`]):
     /// at once when they are set at its scope and level, otherwise once the
     /// syncs it asks for have (one begun after it asked, as one under way
     /// may have read its settings before a save), or after [`SYNC_WAIT`].
@@ -1159,7 +1166,7 @@ impl CrewHub {
     pub(crate) async fn tooled(&self, service: &AgentService) {
         let id = service.agent_id.as_str();
         let set = || {
-            self.overseers()
+            self.overseeing()
                 .into_iter()
                 .find(|(s, _)| s.agent_id == service.agent_id)
                 .is_none_or(|(_, o)| {
