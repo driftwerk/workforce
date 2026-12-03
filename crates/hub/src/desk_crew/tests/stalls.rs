@@ -1498,22 +1498,27 @@ async fn a_build_that_keeps_printing_is_never_said_stalled_whatever_else_says_it
         append(&output, "   Compiling workforce-hub v0.1.0\n");
         d.sight_pass().await;
         append(&reviewer, "waiting for the reviewer's approval\n");
-        let printing = tokio::spawn(async move {
-            for n in 1.. {
-                append(&output, &format!("test step {n} ... ok\n"));
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        });
-        looked_until_woken(&d, &llm, "— what Desk sees: ").await;
-        for _ in 0..15 {
+        // It prints before each of Desk's looks: what Desk reads of it has
+        // always grown since the last.
+        let step = std::sync::atomic::AtomicU32::new(0);
+        let printed = async || {
+            let n = step.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            append(&output, &format!("test step {n} ... ok\n"));
             d.sight_pass().await;
+        };
+        eventually("the boss woken by what Desk sees", async || {
+            printed().await;
+            (!woken_by(&llm, "— what Desk sees: ").await.is_empty()).then_some(())
+        })
+        .await;
+        for _ in 0..15 {
+            printed().await;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let stalled = woken_by(&llm, "Look inside (crew.inside)").await;
         assert!(stalled.is_empty(), "{stalled:?}");
         let quiet = woken_by(&llm, "— what Desk sees: ").await;
         assert_eq!(quiet.len(), 1, "once a quiet spell: {quiet:?}");
-        printing.abort();
         builds_stop(&base);
     })
     .await;

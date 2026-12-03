@@ -457,43 +457,12 @@ async fn a_charge_starts_codex_again_in_place_only_when_what_it_runs_in_changes(
     .await;
 }
 
-/// What the session's warnings said, as the test's runtime runs it.
-#[derive(Clone, Default)]
-struct Said(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Said {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Said {
-    fn has(&self, what: &str) -> bool {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).contains(what)
-    }
-}
-
 /// A resumed session is up once its TUI is on its screen, never on
 /// Desk's own resume of its thread: one that never draws stays starting,
 /// and is said so; one that never starts is never up.
 #[tokio::test]
 async fn a_resumed_codex_session_is_up_only_once_its_tui_is_on_its_screen() {
-    let said = Said::default();
-    let _said = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer({
-                let said = said.clone();
-                move || said.clone()
-            })
-            .finish(),
-    );
+    let (said, _logging) = crate::testing::Captured::on_this_thread();
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().canonicalize().unwrap();
@@ -521,7 +490,7 @@ async fn a_resumed_codex_session_is_up_only_once_its_tui_is_on_its_screen() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(state(), SessionState::Starting);
         assert!(d.view(s.id).unwrap().live);
-        until(|| said.has("a Codex session is still starting")).await;
+        until(|| said.text().contains("a Codex session is still starting")).await;
         until(|| state() == SessionState::Done).await;
         let v = d.view(s.id).unwrap();
         assert!(v.live);

@@ -125,7 +125,26 @@ async fn one_budget_is_counted_across_the_mac_and_every_machine_and_ends_act_ful
         .await;
         let (_, why) = crew.level_now("desk", &o);
         assert!(why.unwrap().contains("$28.00 of $25.00"));
-        let n = seen.lock().len();
+        // A take sent before it ended may still be answered: from each
+        // machine's first take since, none says it is in force.
+        let n = eventually("each machine told it isn't in force", async || {
+            let seen = seen.lock();
+            let told = |m: &str| {
+                seen.iter()
+                    .rposition(|c| c.tool == TAKE && c.machine == m && c.input["inForce"] == true)
+                    .map_or(0, |i| i + 1)
+            };
+            let after = told("devbox").max(told("atlas"));
+            ["devbox", "atlas"]
+                .iter()
+                .all(|m| {
+                    seen[after..]
+                        .iter()
+                        .any(|c| c.tool == TAKE && c.machine == *m)
+                })
+                .then_some(after)
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert!(
             seen.lock()[n..]

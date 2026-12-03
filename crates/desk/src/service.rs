@@ -10298,9 +10298,12 @@ mod tests {
                 r.transcript = Some(path);
                 r.account = Some(Uuid::new_v4());
             });
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            first.persisted().await;
             first_cancel.cancel();
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            eventually("the first hub gone", async || {
+                std::net::TcpListener::bind(("127.0.0.1", port)).ok().map(drop)
+            })
+            .await;
 
             let second = Desk::start(
                 DeskStore::from_pool(pool.clone()),

@@ -408,10 +408,15 @@ impl Desk {
             .collect())
     }
 
+    /// `plan`'s tickets, what each runs in, and those whose start is under
+    /// way. Its starts are read first: a start ends only once its ticket
+    /// is on its session, so one that ends between the two reads is seen on
+    /// its ticket, never missed by both.
     async fn plan_rows(
         &self,
         plan: Uuid,
     ) -> Result<(Vec<Ticket>, HashMap<Uuid, Runs>, HashSet<Uuid>), DeskError> {
+        let starts = self.0.store.starting().await.map_err(internal)?;
         let tickets = self.0.store.plan_tickets(plan).await.map_err(internal)?;
         let runs: HashMap<Uuid, Runs> = self
             .0
@@ -422,12 +427,7 @@ impl Desk {
             .into_iter()
             .collect();
         let ids: HashSet<Uuid> = tickets.iter().map(|t| t.id).collect();
-        let starting = self
-            .0
-            .store
-            .starting()
-            .await
-            .map_err(internal)?
+        let starting = starts
             .into_iter()
             .map(|s| s.ticket)
             .filter(|t| ids.contains(t))

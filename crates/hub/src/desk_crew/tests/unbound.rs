@@ -665,7 +665,10 @@ async fn a_kept_auto_mode_ends_with_unbound_and_with_the_persons_resume() {
             (!crew.unbound(&o)).then_some(())
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        eventually("Desk to know it no longer acts anywhere", async || {
+            (!d.acts_fully_in(api, "desk")).then_some(())
+        })
+        .await;
         stopped(&d, api).await;
         let before = starts_of(&base, api);
         d.resume(api, None, None).await.unwrap();
