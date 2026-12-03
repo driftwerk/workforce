@@ -1149,14 +1149,23 @@ impl CrewHub {
     }
 
     /// Returns once a sync ([`Self::sync`]) has set `service`'s tools as
-    /// its settings say: at once when it has, otherwise once the syncs it
-    /// asks for have (one begun after it asked, as one under way may have
-    /// read its settings before a save), or after [`SYNC_WAIT`]. A boss's
-    /// turn never runs before its tools are there, a boss a config save
-    /// just added too.
+    /// its settings say, when it is an overseer now ([`Self::overseers`]):
+    /// at once when they are set at its scope and level, otherwise once the
+    /// syncs it asks for have (one begun after it asked, as one under way
+    /// may have read its settings before a save), or after [`SYNC_WAIT`].
+    /// A boss's turn never runs before its tools are there, a boss a config
+    /// save just added or changed too; one that oversees nothing never
+    /// waits once the first sync has run.
     pub(crate) async fn tooled(&self, service: &AgentService) {
         let id = service.agent_id.as_str();
-        let set = || !self.oversight_of(service).enabled || self.tooled.lock().contains_key(id);
+        let set = || {
+            self.overseers()
+                .into_iter()
+                .find(|(s, _)| s.agent_id == service.agent_id)
+                .is_none_or(|(_, o)| {
+                    self.tooled.lock().get(id) == Some(&(o.scope, o.level.as_str().to_string()))
+                })
+        };
         let mut synced = self.synced.subscribe();
         let from = *synced.borrow_and_update();
         if from > 0 && set() {

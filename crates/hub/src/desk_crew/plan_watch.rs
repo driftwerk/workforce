@@ -903,16 +903,7 @@ impl CrewHub {
             }
             match self.record_of(service, boss, r.id).await {
                 Ok((done, said)) => {
-                    // Its plan is told once, whatever restarts come between.
-                    let first = match self.desk.store().pr_review_recorded(r.id).await {
-                        Ok(first) => first,
-                        Err(e) => {
-                            tracing::info!(session = %r.id, error = %e, "a recorded review's plan is told next look");
-                            continue;
-                        }
-                    };
                     match (done.clean, &plan, l.for_session) {
-                        _ if !first => {}
                         (true, Some((id, key)), _) if full => {
                             let draft = self
                                 .pull(
@@ -938,6 +929,12 @@ impl CrewHub {
                             .await
                         }
                         _ => {}
+                    }
+                    // Kept once its plan is told: a restart between the
+                    // two tells it again, never not at all.
+                    if let Err(e) = self.desk.store().pr_review_recorded(r.id).await {
+                        tracing::info!(session = %r.id, error = %e, "a recorded review is looked at again next look");
+                        continue;
                     }
                     self.close_settled(service, o, &r, &l.pr, head).await;
                 }
@@ -1032,8 +1029,8 @@ impl CrewHub {
 
     /// Gives ticket `key`'s session `work` the changes its review of `pr` at
     /// `head` asked for (`said`, its reviewer's final reply), as its boss,
-    /// and tells plan `id`'s turn: once a review, as its link keeps it
-    /// ([`workforce_desk::store::DeskStore::pr_review_recorded`]).
+    /// and tells plan `id`'s turn: once a review, as its link keeps once
+    /// it is told ([`workforce_desk::store::DeskStore::pr_review_recorded`]).
     #[allow(clippy::too_many_arguments)]
     async fn changes_asked(
         &self,

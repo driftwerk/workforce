@@ -97,8 +97,8 @@ impl DeskStore {
         Ok(())
     }
 
-    /// Keeps that `session`'s verdict was recorded and its plan told:
-    /// true for the one call that keeps it, so that is done once.
+    /// Keeps that `session`'s verdict was recorded and its plan told: true
+    /// for the one call that keeps it.
     pub async fn pr_review_recorded(&self, session: Uuid) -> Result<bool> {
         let client = self.pool().get().await?;
         let kept = client
