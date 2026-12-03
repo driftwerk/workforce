@@ -423,6 +423,17 @@ pub struct CrewHub {
 
 static CREWS: Mutex<Vec<Weak<CrewHub>>> = Mutex::new(Vec::new());
 
+/// `make`'s future, made and boxed in a frame of its own: a debug build
+/// gives every future built inline a stack slot of its own size in its
+/// caller's frame, and a crew action's is awaited deep in a turn, and
+/// again when an action hands on to another.
+fn apart<'a, F, T>(make: impl FnOnce() -> F) -> futures::future::BoxFuture<'a, T>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 /// The crew `service` belongs to, if the desk is on for its hub.
 pub(crate) fn for_service(service: &AgentService) -> Option<Arc<CrewHub>> {
     CREWS.lock().iter().filter_map(Weak::upgrade).find(|c| {
@@ -758,11 +769,12 @@ pub(crate) fn counted_from(
     cleared_today(midnight, now, full).unwrap_or(midnight)
 }
 
-/// Desk's judge of where a boss served from a grant acts fully
-/// ([`CrewHub::served_full`]).
-struct ServedJudge(Weak<CrewHub>);
+/// Desk's judge of where a boss acts fully: one served from a grant
+/// ([`CrewHub::served_full`]), and the hub's own as it starts a session
+/// ([`CrewHub::unbound_now`]).
+struct FullJudge(Weak<CrewHub>);
 
-impl workforce_desk::charge::ServedFull for ServedJudge {
+impl workforce_desk::charge::FullJudge for FullJudge {
     fn full_of(&self, boss: &str) -> Option<workforce_desk::charge::FullGrant> {
         self.0.upgrade()?.served_full(boss)
     }
@@ -770,6 +782,9 @@ impl workforce_desk::charge::ServedFull for ServedJudge {
         self.0
             .upgrade()
             .is_some_and(|c| c.served_grant_of(boss, session).is_some())
+    }
+    fn unbound_now(&self, boss: &str) -> bool {
+        self.0.upgrade().is_some_and(|c| c.unbound_now(boss))
     }
 }
 
@@ -911,10 +926,11 @@ impl CrewHub {
         crew.overseers();
         crew.desk
             .answer_lines_with(&(Arc::clone(&crew) as Arc<dyn Crew>));
-        // Desk asks the crew, each time, where a boss served from a grant
-        // acts fully: from its grant as it is then.
+        // Desk asks the crew, each time, where a boss acts fully: one
+        // served from a grant by its grant as it is then, this hub's own as
+        // a session starts by its settings as they are then.
         crew.desk
-            .served_full_with(Arc::new(ServedJudge(Arc::downgrade(&crew))));
+            .judge_full_with(Arc::new(FullJudge(Arc::downgrade(&crew))));
         // The bosses' picture, as Postgres kept it: numbering goes on.
         let desk = crew.desk.clone();
         let until = cancel.clone();
@@ -1217,6 +1233,19 @@ impl CrewHub {
     /// one served from a grant.
     pub(crate) fn unbound_given(&self, agent: &str, o: &Oversight) -> bool {
         o.unbound() && self.fully(agent, o).is_ok()
+    }
+
+    /// Whether this hub's own boss `agent` is unbound by its settings as
+    /// they are now: its config.toml read again once it changed, whether or
+    /// not Desk was told since ([`Self::overseers`]).
+    pub(crate) fn unbound_now(&self, agent: &str) -> bool {
+        self.services()
+            .into_iter()
+            .find(|s| s.agent_id.as_str() == agent)
+            .is_some_and(|s| {
+                let o = self.oversight_of(&s);
+                o.enabled && self.unbound_given(agent, &o)
+            })
     }
 
     /// Whether the overseer of `o`'s scope is unbound now.

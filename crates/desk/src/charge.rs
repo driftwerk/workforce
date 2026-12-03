@@ -286,14 +286,21 @@ pub struct FullGrant {
     pub unbound: bool,
 }
 
-/// Where a boss served from a grant (`<hub>/<agent>`) acts fully now, as
-/// the hub judges it each time it is asked, from that boss's grant here as
-/// it is then: none when it doesn't. Never kept, so a grant turned down
-/// holds at the next thing asked.
-pub trait ServedFull: Send + Sync {
+/// The hub's judge of where a boss acts fully, asked each time and never
+/// kept: a boss served from a grant (`<hub>/<agent>`) by its grant here as
+/// it is then, so a grant turned down holds at the next thing asked; the
+/// hub's own boss, as a session it keeps in a mode that doesn't ask
+/// starts, by its settings as they are then.
+pub trait FullJudge: Send + Sync {
+    /// Where the boss served from a grant `boss` acts fully now: none when
+    /// it doesn't.
     fn full_of(&self, boss: &str) -> Option<FullGrant>;
     /// Whether a live grant serving `boss` holds session `session` now.
     fn holds(&self, boss: &str, session: uuid::Uuid) -> bool;
+    /// Whether the hub's own boss `boss` is unbound by its settings now:
+    /// one lowered, or whose budget is spent, since the hub last said
+    /// ([`crate::Desk::set_full`]) no longer is.
+    fn unbound_now(&self, boss: &str) -> bool;
 }
 
 /// A repository as a remote's address names it: its host, when said, and

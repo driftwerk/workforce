@@ -18,7 +18,6 @@
 //! applies at once). A ticket in no plan keeps no machine, folder, engine
 //! or model of its own: they are said as it is handed out.
 
-use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_desk::board::{Board, TicketState, BODY_MAX, TITLE_MAX};
@@ -991,53 +990,6 @@ impl CrewHub {
             }
             _ => Err("That isn't a change to a ticket.".into()),
         }
-    }
-}
-
-/// The calls above as boxed futures, each made in a frame of its own: an
-/// action's future is polled deep in a turn, and a debug build gives every
-/// future built inline a stack slot of its own size in its caller's frame.
-impl CrewHub {
-    pub(super) fn ticket_tool_boxed<'a>(
-        &'a self,
-        b: &'a Bound,
-        input: &'a Value,
-    ) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(self.ticket_tool(b, input))
-    }
-
-    pub(super) fn edit_by_plan_boxed<'a>(
-        &'a self,
-        b: &'a Bound,
-        input: &'a Value,
-    ) -> BoxFuture<'a, Result<Option<Value>, String>> {
-        Box::pin(self.edit_by_plan(b, input))
-    }
-
-    pub(crate) fn resolve_change_boxed<'a>(
-        &'a self,
-        ticket: &'a mut String,
-        id: &'a mut Option<Uuid>,
-        change: &'a mut TicketChange,
-        seen: Option<&'a Seen>,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(self.resolve_change(ticket, id, change, seen))
-    }
-
-    pub(crate) fn resolve_new_boxed<'a>(
-        &'a self,
-        new: &'a mut NewOne,
-        seen: Option<&'a Seen>,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(self.resolve_new(new, seen))
-    }
-
-    pub(crate) fn change_ticket_boxed<'a>(
-        &'a self,
-        action: &'a Action,
-        by: By,
-    ) -> BoxFuture<'a, Result<String, String>> {
-        Box::pin(self.change_ticket(action, by))
     }
 }
 

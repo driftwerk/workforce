@@ -2418,3 +2418,55 @@ fn a_long_answer_is_read_as_it_is_printed() {
         started.elapsed()
     );
 }
+
+/// The hub's judge, whose own bosses are unbound while it says so.
+struct Judge(std::sync::atomic::AtomicBool);
+
+impl charge::FullJudge for Judge {
+    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
+        None
+    }
+    fn holds(&self, _: &str, _: Uuid) -> bool {
+        false
+    }
+    fn unbound_now(&self, _: &str) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A session its unbound boss kept in auto mode starts in it only while
+/// the hub's judge says that boss is unbound now: lowered since the hub
+/// last said, it starts in its own mode.
+#[tokio::test]
+async fn a_kept_auto_mode_starts_only_while_its_boss_is_unbound_now() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = d.create(start_in(dir.path(), None), None).await.unwrap();
+        idle(&d, s.id).await;
+        d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        d.set_full(HashMap::from([(
+            sarah().id,
+            charge::FullGrant {
+                anywhere: true,
+                unbound: true,
+                ..Default::default()
+            },
+        )]));
+        let judge = Arc::new(Judge(std::sync::atomic::AtomicBool::new(true)));
+        d.judge_full_with(judge.clone());
+        let by = By::manager("sarah", "Sarah", "Routine.");
+        d.set_mode(s.id, crate::mode::Mode::Auto, by).await.unwrap();
+        assert_eq!(
+            d.mode_to_start(s.id).await.mode(),
+            Some(crate::mode::Mode::Auto)
+        );
+
+        judge.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(d.boss_unbound(&sarah().id), "as the hub last said");
+        assert_eq!(d.mode_to_start(s.id).await.mode(), None);
+    })
+    .await;
+}

@@ -1498,12 +1498,15 @@ async fn a_build_that_keeps_printing_is_never_said_stalled_whatever_else_says_it
         append(&output, "   Compiling workforce-hub v0.1.0\n");
         d.sight_pass().await;
         append(&reviewer, "waiting for the reviewer's approval\n");
-        // It prints before each of Desk's looks: what Desk reads of it has
-        // always grown since the last.
-        let step = std::sync::atomic::AtomicU32::new(0);
+        // It prints before every other one of Desk's looks: what Desk reads
+        // of it has grown since the look before last, and the look between
+        // finds it as it was.
+        let look = std::sync::atomic::AtomicU32::new(0);
         let printed = async || {
-            let n = step.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            append(&output, &format!("test step {n} ... ok\n"));
+            let n = look.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n.is_multiple_of(2) {
+                append(&output, &format!("test step {} ... ok\n", n / 2));
+            }
             d.sight_pass().await;
         };
         eventually("the boss woken by what Desk sees", async || {

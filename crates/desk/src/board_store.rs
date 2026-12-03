@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::board::{Board, Link, Ticket, TicketState};
 use crate::crew::Party;
+use crate::plan_store::STARTING;
 use crate::store::DeskStore;
 
 const BOARD: &str = "id, name, group_id, prefix, next_number, sync, created_at, updated_at";
@@ -410,6 +411,32 @@ impl DeskStore {
     /// The tickets of the plan `id`.
     pub async fn plan_tickets(&self, id: Uuid) -> Result<Vec<Ticket>> {
         self.tickets_where("plan = $1", &[&id]).await
+    }
+
+    /// The tickets of the plan `id`, each with whether its start is under
+    /// way (its `starting` link), read in one statement: a start that
+    /// begins or ends meanwhile is seen as it was at one moment, on its
+    /// ticket and its link alike.
+    pub async fn plan_tickets_starting(&self, id: Uuid) -> Result<Vec<(Ticket, bool)>> {
+        let client = self.pool().get().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {TICKET}, EXISTS (SELECT 1 FROM ticket_links l \
+                     WHERE l.ticket = tickets.id AND l.kind = $2) AS starting \
+                     FROM tickets WHERE plan = $1 ORDER BY {COLUMN_ORDER}"
+                ),
+                &[&id, &STARTING],
+            )
+            .await?;
+        let starting = rows
+            .iter()
+            .map(|r| Ok(r.try_get("starting")?))
+            .collect::<Result<Vec<bool>>>()?;
+        let mut out = rows.iter().map(ticket).collect::<Result<Vec<_>>>()?;
+        drop(client);
+        self.fill(&mut out).await?;
+        Ok(out.into_iter().zip(starting).collect())
     }
 
     /// Says the session `session` (`machine/id` for one on a machine) was

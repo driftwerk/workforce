@@ -5,7 +5,6 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -23,7 +22,7 @@ use workforce_desk::{AssignTo, ChargedTo, Move, NewSessionFor, Speaker};
 use super::decisions::Done;
 use super::read_only::read_only_in;
 use super::refusal::{Refusal, Refused};
-use super::CrewHub;
+use super::{apart, CrewHub};
 
 /// Why a boss may not deny a request that only reads.
 pub(crate) const READ_NOT_DENIED: &str = "it only reads (CI status, checks, logs, git status or diff), and a hold stops new work, never reading: allow it, or tell the session what to do next with crew.nudge";
@@ -2131,9 +2130,9 @@ impl CrewHub {
                 if by.party.kind != crew::PartyKind::You {
                     return Err("A boss runs a check with crew.machine_run.".into());
                 }
-                let got = self
-                    .machine_run(action, Some(super::machines::Unjudged::Person), by)
-                    .await?;
+                let got =
+                    apart(|| self.machine_run(action, Some(super::machines::Unjudged::Person), by))
+                        .await?;
                 let line = super::machines::ran_line(&got);
                 match got["outcome"].as_str() {
                     // What it said, for the person who ran it.
@@ -2190,7 +2189,7 @@ impl CrewHub {
                             .map_err(line)?;
                         done.line = Some((answer.id, answer.delivery));
                         let (said, delivery) =
-                            self.nudge_said(&name, "answered", &answer, None).await?;
+                            apart(|| self.nudge_said(&name, "answered", &answer, None)).await?;
                         done.line = Some((answer.id, delivery));
                         Ok(said)
                     }
@@ -2222,7 +2221,7 @@ impl CrewHub {
                             sent => sent.map_err(line)?,
                         };
                         let (said, delivery) =
-                            self.nudge_said(&name, "answered", &answer, None).await?;
+                            apart(|| self.nudge_said(&name, "answered", &answer, None)).await?;
                         done.line = Some((answer.id, delivery));
                         Ok(said)
                     }
@@ -2247,7 +2246,7 @@ impl CrewHub {
                         done.line = Some((told.id, told.delivery));
                         let rushed = rushed.and_then(workforce_desk::line::Rushed::said);
                         let (said, delivery) =
-                            self.nudge_said(&name, "told", &told, rushed).await?;
+                            apart(|| self.nudge_said(&name, "told", &told, rushed)).await?;
                         done.line = Some((told.id, delivery));
                         Ok(said)
                     }
@@ -2266,9 +2265,9 @@ impl CrewHub {
                 to: Target::Agent(a),
                 message,
                 ..
-            } => self.message_agent(a, message, by, Kind::Nudged).await,
+            } => apart(|| self.message_agent(a, message, by, Kind::Nudged)).await,
             Action::Assign { agent, task } => {
-                self.message_agent(agent, task, by, Kind::Assigned).await
+                apart(|| self.message_agent(agent, task, by, Kind::Assigned)).await
             }
             Action::Approve { session, approval } => {
                 let v = d
@@ -2329,7 +2328,7 @@ impl CrewHub {
                 // changed since is closed as they said, but removed only
                 // when it still has nothing to lose.
                 let removable = by.party.kind == crew::PartyKind::Manager
-                    || super::closing::nothing_to_lose(&was).await;
+                    || apart(|| super::closing::nothing_to_lose(&was)).await;
                 done.resumable = was.cli_session_id.is_some();
                 let name = was.label().to_string();
                 match apart(|| d.end(*session, Some(by))).await {
@@ -2378,7 +2377,9 @@ impl CrewHub {
             Action::Interrupt { session } => {
                 let v = match order.only_turn {
                     // For a stand-down not read in time: that turn alone.
-                    Some((row, turn)) => d.interrupt_turn(*session, turn, row, Some(by)).await,
+                    Some((row, turn)) => {
+                        apart(|| d.interrupt_turn(*session, turn, row, Some(by))).await
+                    }
                     None => d.interrupt(*session, Some(by)),
                 }
                 .map_err(plain)?;
@@ -2423,7 +2424,7 @@ impl CrewHub {
                 Ok(format!("moved {ticket} to {}", state.title()))
             }
             Action::ChangeTicket { .. } | Action::CreateTicket { .. } => {
-                self.change_ticket_boxed(action, by).await
+                apart(|| self.change_ticket(action, by)).await
             }
             Action::TakeOn { session } => {
                 // A boss served from a grant here takes it on under its
@@ -2432,7 +2433,7 @@ impl CrewHub {
                     true => self
                         .live_grant_of(&by.party.id, *session)
                         .map(|g| (by.party.clone(), super::served::served_oversight(&g).scope)),
-                    false => self.boss_for(&by).await.map(|(service, o)| {
+                    false => apart(|| self.boss_for(&by)).await.map(|(service, o)| {
                         (
                             Party::manager(service.agent_id.as_str(), &super::name_of(&service)),
                             o.scope,
@@ -2983,9 +2984,9 @@ impl CrewHub {
                         .is_some_and(|v| v.origin == Origin::External);
             }
             Action::ChangeTicket { ticket, id, change } => {
-                self.resolve_change_boxed(ticket, id, change, seen).await?;
+                apart(|| self.resolve_change(ticket, id, change, seen)).await?;
             }
-            Action::CreateTicket { new } => self.resolve_new_boxed(new, seen).await?,
+            Action::CreateTicket { new } => apart(|| self.resolve_new(new, seen)).await?,
             _ => {}
         }
         Ok(())
@@ -3536,17 +3537,6 @@ fn told_line(action: &Action, by: &By) -> Option<(Uuid, String)> {
         }
         _ => None,
     }
-}
-
-/// `make`'s future, made and boxed in a frame of its own: a debug build
-/// gives every future built inline a stack slot of its own size in its
-/// caller's frame, and [`CrewHub::perform_as`] awaits one per action, deep
-/// in a turn and again when an action hands on to another.
-fn apart<'a, F, T>(make: impl FnOnce() -> F) -> BoxFuture<'a, T>
-where
-    F: std::future::Future<Output = T> + Send + 'a,
-{
-    Box::pin(make())
 }
 
 #[cfg(test)]

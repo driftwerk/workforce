@@ -1076,6 +1076,15 @@ pub(crate) mod tests {
                 s.starting_of(t.id).await.unwrap().map(|x| x.session),
                 Some(session)
             );
+            let starting_in = async || {
+                s.plan_tickets_starting(p.id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|(t, starting)| (t.id, starting))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(starting_in().await, [(t.id, true)]);
 
             // From an older read: nothing is written.
             let mut stale = read;
@@ -1087,6 +1096,7 @@ pub(crate) mod tests {
 
             s.end_start(t.id, session).await.unwrap();
             assert!(s.starting().await.unwrap().is_empty());
+            assert_eq!(starting_in().await, [(t.id, false)]);
         })
         .await;
     }

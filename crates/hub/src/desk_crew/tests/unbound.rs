@@ -665,10 +665,6 @@ async fn a_kept_auto_mode_ends_with_unbound_and_with_the_persons_resume() {
             (!crew.unbound(&o)).then_some(())
         })
         .await;
-        eventually("Desk to know it no longer acts anywhere", async || {
-            (!d.acts_fully_in(api, "desk")).then_some(())
-        })
-        .await;
         stopped(&d, api).await;
         let before = starts_of(&base, api);
         d.resume(api, None, None).await.unwrap();
@@ -695,6 +691,57 @@ enum Ends {
     BudgetSpent,
     Released,
     AnotherBoss,
+}
+
+/// A boss lowered from Act fully on disk is no longer unbound at the next
+/// start of a session it kept in auto mode, though the crew hasn't told
+/// Desk since: that session starts in its own mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_resumed_as_its_boss_is_lowered_starts_in_its_own_mode() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        // The crew's sync runs as it starts, and not again in this test.
+        let once = Timing {
+            tick: Duration::from_secs(3600),
+            ..FAST
+        };
+        let (overseer, crew, d, llm) = overseeing_at(&base, pool, "ok", UNBOUND, &[], once).await;
+        super::boss_allows(&llm).await;
+        eventually("the overseer's tools", async || {
+            overseer.tools.has("crew.set_mode").then_some(())
+        })
+        .await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let s = new_session(&d, &base, "acme-api").await;
+        hook_url(&base, s.id).await;
+        d.take_on(s.id, &boss, How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        let done = overseer
+            .tools
+            .get("crew.set_mode")
+            .unwrap()
+            .execute(json!({"session_id": s.id.to_string(), "mode": "auto", "reason": "Routine."}))
+            .await
+            .unwrap();
+        assert!(done.output["done"].is_string(), "{done:?}");
+        started_with(&base, s.id, "--permission-mode\nauto\n").await;
+        stopped(&d, s.id).await;
+
+        // Lowered on disk, and resumed before anything else happens.
+        write_config(
+            &overseer,
+            &UNBOUND.replace("level = \"full\"", "level = \"act\""),
+        );
+        assert!(!crew.unbound_now("desk"), "as its settings say now");
+        let before = starts_of(&base, s.id);
+        d.resume(s.id, None, None).await.unwrap();
+        let args = next_start(&base, s.id, &before).await;
+        assert!(!args.contains("--permission-mode"), "{args}");
+        assert_eq!(d.view(s.id).unwrap().mode, None);
+    })
+    .await;
 }
 
 /// A session running in auto mode, which an unbound boss set, mid-turn:

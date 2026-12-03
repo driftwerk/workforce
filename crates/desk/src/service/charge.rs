@@ -426,17 +426,18 @@ impl Desk {
         self.0.state.lock().charges.full_budgets.get(boss).cloned()
     }
 
-    /// Who judges where each boss served from a grant acts fully: the
-    /// hub's crew. Without one, none does.
-    pub fn served_full_with(&self, judge: std::sync::Arc<dyn charge::ServedFull>) {
-        *self.0.served_full.lock() = Some(judge);
+    /// Who judges where a boss acts fully, each time it is asked: the
+    /// hub's crew. Without one, no boss served from a grant does, and the
+    /// hub's own as it last said.
+    pub fn judge_full_with(&self, judge: std::sync::Arc<dyn charge::FullJudge>) {
+        *self.0.full_judge.lock() = Some(judge);
     }
 
     /// Where `boss` acts fully now; nowhere when it doesn't. A boss served
-    /// from a grant is judged afresh, each time ([`charge::ServedFull`]).
+    /// from a grant is judged afresh, each time ([`charge::FullJudge`]).
     pub(crate) fn full_of(&self, boss: &str) -> charge::FullGrant {
         if crate::grant::is_served(boss) {
-            let judge = self.0.served_full.lock().clone();
+            let judge = self.0.full_judge.lock().clone();
             return judge.and_then(|j| j.full_of(boss)).unwrap_or_default();
         }
         self.0
@@ -1077,7 +1078,7 @@ impl Desk {
         let fully = match crate::grant::is_served(&boss) {
             true => self
                 .0
-                .served_full
+                .full_judge
                 .lock()
                 .clone()
                 .is_some_and(|j| j.full_of(&boss).is_some()),
@@ -1197,7 +1198,7 @@ impl Desk {
             && self.full_of(boss).unbound
             && self
                 .0
-                .served_full
+                .full_judge
                 .lock()
                 .clone()
                 .is_some_and(|j| j.holds(boss, id))
