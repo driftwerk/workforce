@@ -106,11 +106,15 @@ fn streamed_message(message: Value, finish: &str) -> wiremock::ResponseTemplate 
         .insert_header("content-type", "text/event-stream")
         .set_body_string(
             [
-                chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
-                    "choices": [{"index": 0, "delta": message, "finish_reason": null}]})),
-                chunk(json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                chunk(
+                    json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                    "choices": [{"index": 0, "delta": message, "finish_reason": null}]}),
+                ),
+                chunk(
+                    json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})),
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
+                ),
                 "data: [DONE]\n\n".to_string(),
             ]
             .concat(),
