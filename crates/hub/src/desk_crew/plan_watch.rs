@@ -919,6 +919,7 @@ impl CrewHub {
                             self.changes_asked(
                                 service,
                                 o,
+                                r.id,
                                 *id,
                                 key,
                                 work,
@@ -1027,15 +1028,18 @@ impl CrewHub {
         }
     }
 
-    /// Gives ticket `key`'s session `work` the changes its review of `pr` at
-    /// `head` asked for (`said`, its reviewer's final reply), as its boss,
-    /// and tells plan `id`'s turn: once a review, as its link keeps once
-    /// it is told ([`workforce_desk::store::DeskStore::pr_review_recorded`]).
+    /// Gives ticket `key`'s session `work` the changes its review session
+    /// `review` of `pr` at `head` asked for (`said`, its reviewer's final
+    /// reply), as its boss, and tells plan `id`'s turn: once a review, as
+    /// its link keeps once it is told
+    /// ([`workforce_desk::store::DeskStore::pr_review_recorded`]), and once
+    /// a hub run should that fail to keep.
     #[allow(clippy::too_many_arguments)]
-    async fn changes_asked(
+    pub(super) async fn changes_asked(
         &self,
         service: &Arc<AgentService>,
         o: &Oversight,
+        review: Uuid,
         id: Uuid,
         key: &str,
         work: Uuid,
@@ -1048,7 +1052,7 @@ impl CrewHub {
             .plan_watch
             .lock()
             .done
-            .insert(format!("changes:{work}:{head}"))
+            .insert(format!("changes:{review}"))
         {
             return;
         }

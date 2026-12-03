@@ -899,6 +899,45 @@ async fn a_review_asking_for_changes_goes_to_its_session_and_the_next_head_is_re
     .await;
 }
 
+/// Each review asks for its changes once: a second review at the same head
+/// still has its own sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_review_at_the_same_head_has_its_changes_sent_too() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (_overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        let (plan, _, key) = crew.plan_ticket_of(first.id).await.unwrap();
+        let pr = PrRef::new("acme", "web", 7);
+        let asked = async |review: uuid::Uuid, said: &str| {
+            crew.changes_asked(&service, &o, review, plan, &key, first.id, &pr, &head, said)
+                .await;
+        };
+        let (one, two) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        asked(one, "The empty state is missing.").await;
+        asked(one, "The empty state is missing.").await;
+        asked(two, "The error state is missing.").await;
+        let told = d
+            .line_thread(first.id, None, Some(30))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.text.contains("asked for changes"))
+            .map(|m| m.text)
+            .collect::<Vec<_>>();
+        assert_eq!(told.len(), 2, "once a review: {told:?}");
+        assert!(
+            told.iter()
+                .any(|t| t.contains("> The error state is missing.")),
+            "{told:?}"
+        );
+    })
+    .await;
+}
+
 /// A session's own merge at Act fully reaches its boss's decision as the
 /// merge class, and is refused at once for `crew.github_merge`, with no
 /// model asked.
