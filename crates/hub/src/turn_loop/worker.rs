@@ -25,7 +25,7 @@ pub(crate) fn curation_tool_patterns() -> Vec<String> {
 /// and therefore survives [`worker_tool_patterns`]. Decides which configured
 /// adapters [`AgentService::ensure_worker_adapters_loaded_as`] pre-loads before a
 /// worker's registry is snapshotted. Deliberately keyed on the read-only
-/// *service* adapter set (linear/jira/datadog/metabase/postmark/sendgrid), not the full
+/// *service* adapter set (linear/jira/datadog/cloudflare/metabase/postmark/sendgrid), not the full
 /// worker allowlist: heavyweight or non-service tools the worker patterns also
 /// permit (e.g. `browser.*`) stay deferred rather than being eagerly spun up
 /// for every research worker.

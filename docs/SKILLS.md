@@ -225,6 +225,55 @@ Generate keys at:
 
 See [DATADOG.md](DATADOG.md) for the full guide: time-range parsing, pagination, custom monitor options, and example agent prompts.
 
+#### Cloudflare
+
+Read Cloudflare zone and account analytics (traffic, cache, status codes, firewall events) over the GraphQL Analytics API, across several Cloudflare accounts. Nothing at Cloudflare can change.
+
+| Field | Value |
+|-------|-------|
+| Skill name | `cloudflare` |
+| Tool prefix | `cloudflare.*` |
+| Tools loaded | 4 |
+| Required credentials | `skills/cloudflare/api_token` (`skills/cloudflare/account_id` optional) |
+| Multi-tenant | Yes — named accounts selected via an `account` tool parameter |
+| Auth | `Authorization: Bearer` API token (user-owned `cfut_…` or account-owned `cfat_…`) |
+| Default policies | Read only, all `allow` |
+
+**Vault setup (single account):**
+```bash
+workforce vault set skills/cloudflare/api_token  <api-token>
+workforce vault set skills/cloudflare/account_id <32-hex-account-id>   # optional
+```
+
+**Vault setup (multi account):**
+```bash
+workforce vault set skills/cloudflare/accounts/production/api_token  <api-token>
+workforce vault set skills/cloudflare/accounts/production/account_id <32-hex-account-id>
+workforce vault set skills/cloudflare/accounts/staging/api_token     <api-token>
+
+workforce vault set skills/cloudflare/default_account production   # only with several accounts
+```
+
+On Desk, `connections.setup {service: 'cloudflare'}` makes the token in the person's browser and keeps it.
+
+Make the token at https://dash.cloudflare.com/profile/api-tokens (Create Token → Create Custom Token) with these permissions, all read:
+- **Zone › Zone › Read** for `zones_list`
+- **Zone › Analytics › Read** for zone analytics
+- **Account › Account Analytics › Read** for account analytics
+
+An account-owned token, or account analytics, needs the account ID (the 32-character id in the dashboard URL). When an account token sees exactly one account, the adapter finds it itself.
+
+**Tools (4):**
+
+| Tool | Description |
+|------|-------------|
+| `cloudflare.token_verify` | Whether the token is active, when it expires, and whether a user or an account owns it |
+| `cloudflare.accounts_list` | Accounts the token can see (id, name, type) |
+| `cloudflare.zones_list` | Zones and their 32-character ids; `name` resolves one domain to its `zoneTag` |
+| `cloudflare.analytics_query` | A read-only GraphQL Analytics query; its description carries ready query shapes |
+
+See [the Cloudflare adapter page](../end-user-docs/adapters/cloudflare.mdx) for configuration, example prompts and troubleshooting.
+
 #### Metabase
 
 Query Metabase cards and dashboards, run raw SQL, and manage collections across multiple Metabase deployments.

@@ -261,6 +261,23 @@ fn plain_token(value: &str, min: usize) -> bool {
             .all(|c| c.is_ascii_graphic() && c != '"' && c != '\'')
 }
 
+/// Lenient on length, which Cloudflare doesn't document; a legacy token is
+/// never all hex, as other services' keys are.
+fn cloudflare_token(value: &str) -> bool {
+    let (prefixed, secret) = match value
+        .strip_prefix("cfut_")
+        .or_else(|| value.strip_prefix("cfat_"))
+    {
+        Some(secret) => (true, secret),
+        None => (false, value),
+    };
+    plain_token(secret, 32)
+        && secret
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && (prefixed || !secret.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 fn datadog_web(fields: &BTreeMap<String, String>) -> String {
     match fields.get("site").map(|s| s.trim()).unwrap_or("us1") {
         "eu1" => "https://app.datadoghq.eu".into(),
@@ -330,11 +347,19 @@ fn browser_page(connector: &str, origin: &str) -> Option<browser_keys::KeyPage> 
 
 /// Registers every key page, so their text is hidden and they are never
 /// pictured, whoever opens them and whether or not a setup is running:
-/// Jira's, Linear's, GitHub's, BankSync's and each Datadog region's at their origins,
+/// Jira's, Linear's, GitHub's, BankSync's, Cloudflare's and each Datadog region's at their origins,
 /// and Metabase's, whose address is each person's own, on any `http` or `https`
 /// origin. Nothing is registered later, so the registry never grows.
 pub fn register_key_pages() {
-    for service in ["jira", "linear", "github", "google", "freeagent", "bank"] {
+    for service in [
+        "jira",
+        "linear",
+        "github",
+        "google",
+        "freeagent",
+        "bank",
+        "cloudflare",
+    ] {
         if let Some(r) = recipe(service) {
             for origin in (r.origins)(&BTreeMap::new()) {
                 if let Some(page) = browser_page(service, &origin) {
@@ -408,6 +433,18 @@ fn recipe(service: &str) -> Option<Recipe> {
             page_label: "Open Datadog › Organization settings › Keys",
             sign_in_label: "Sign in to Datadog",
             key_label: "Make an API key and an application key and save them to the vault",
+        },
+        "cloudflare" => Recipe {
+            page: |_| Some(CLOUDFLARE_TOKENS.into()),
+            origins: |_| vec![CLOUDFLARE_DASH.into()],
+            paths: &["/api-tokens"],
+            workspace_segment: true,
+            shaped: |_, v| cloudflare_token(v),
+            shape: r"cf(?:ut|at)_[A-Za-z0-9_-]{32,4091}",
+            where_label: None,
+            page_label: "Open Cloudflare › My Profile › API Tokens",
+            sign_in_label: "Sign in to Cloudflare",
+            key_label: "Make a read-only analytics token and save it to the vault",
         },
         "metabase" => Recipe {
             page: |f| {
@@ -484,6 +521,8 @@ const GOOGLE_CONSOLE: &str = "https://console.cloud.google.com";
 const GOOGLE_CONSOLE_CLIENTS: &str = "https://console.cloud.google.com/auth/clients";
 const FREEAGENT_DEV: &str = "https://dev.freeagent.com";
 const FREEAGENT_APPS: &str = "https://dev.freeagent.com/apps";
+const CLOUDFLARE_DASH: &str = "https://dash.cloudflare.com";
+const CLOUDFLARE_TOKENS: &str = "https://dash.cloudflare.com/profile/api-tokens";
 
 /// The keys a setup of the person's own app reads off its page.
 const APP_FIELDS: [&str; 2] = ["client_id", "client_secret"];
@@ -1352,7 +1391,7 @@ impl Setups {
     ) -> Result<SetupView, String> {
         self.check_caller(caller)?;
         let c = catalog::find(service)
-            .ok_or_else(|| format!("Desk has no connector {service}. It sets up: Jira, Linear, Datadog, Metabase, GitHub, Google, FreeAgent and Bank."))?;
+            .ok_or_else(|| format!("Desk has no connector {service}. It sets up: Jira, Linear, Datadog, Cloudflare, Metabase, GitHub, Google, FreeAgent and Bank."))?;
         let Some(recipe) = recipe(c.id) else {
             return Err(by_hand(c.id).into());
         };
@@ -2289,6 +2328,7 @@ impl Setups {
         };
         let making = match view.service {
             "github" => " The page comes filled in: choose \"All repositories\" under Repository access, then Generate token and confirm.",
+            "cloudflare" => " On Cloudflare's API Tokens page: Create Token → Create Custom Token. Token name as above. Permissions: Zone › Zone › Read, Zone › Analytics › Read, Account › Account Analytics › Read. Account Resources: the account (Include › <account>). Zone Resources: Include › All zones from an account › that account. Leave IP filtering and TTL as they are. Continue to summary → Create Token. Cloudflare shows the token once, on the page that follows: read it there. If the person wants account analytics or uses an account-owned token, keep the account ID (the 32-character id in the dashboard URL) with connections.keep before reading the key.",
             "bank" => " On BankSync's Developers page: Create Key, Key Name as above, Expiration 1 year, under Permissions only banks:read and institutions:read, then Create API Key. BankSync shows the key once, on the view that follows: read it there before Done (press its show button first if it's masked).",
             _ => "",
         };
@@ -2401,6 +2441,10 @@ impl Setups {
             }
             let value = match (s.service, field) {
                 ("jira", "site") | ("metabase", "site_url") => site_origin(s.service, value)?,
+                ("cloudflare", "account_id") => {
+                    workforce_skills::adapters::cloudflare::client::account_tag(value)
+                        .map_err(|e| e.to_string())?
+                }
                 ("datadog", "site") => match DATADOG_SITES.contains(&value) {
                     true => value.to_string(),
                     false => {
@@ -3881,11 +3925,11 @@ impl Tool for SetupTool {
 
     fn description(&self) -> &str {
         match self.name {
-            "connections.list" => "The person's connections to services (Jira, Linear, GitHub, Datadog, Metabase, Bank, Email, Google, Slack) you can use: each by the name the person gave it, its site and account, whether it is for all their agents or just you, whether you use it, take writes with it, and which is your default. Never a key.",
+            "connections.list" => "The person's connections to services (Jira, Linear, GitHub, Datadog, Cloudflare, Metabase, Bank, Email, Google, Slack) you can use: each by the name the person gave it, its site and account, whether it is for all their agents or just you, whether you use it, take writes with it, and which is your default. Never a key.",
             "connections.step" => "Marks a step `current`, `waiting` or `done`. For Google and FreeAgent, mark each step of the person's app done as you finish it; otherwise rarely needed, as the card follows the setup by itself.",
             "connections.wait" => "Wait while a setup waits on the person (using a sign-in on this computer, approving GitHub's code, signing in to the service in your browser, approving Desk on Google's or FreeAgent's page, doing a step on the card): Desk sees when they have, and checks and turns the connection on itself. Returns what to do next, exactly. Call it again while it says it's still waiting; never message the person meanwhile, the card says what to do.",
-            "connections.setup" => "Start setting up a connection to a service yourself: Jira, Linear, Datadog, Metabase, GitHub, Google (Calendar, Drive, Gmail), FreeAgent or Bank (one bank the person linked in BankSync: keep `bank`, its name, before the key). `name` is what the person calls it (Acme, Work; for FreeAgent, the business, like Harbor). Each Google account or FreeAgent business is its own connection: set up a second one with its own name. `for` is `me` (default), or, for the person's overseer only, `all` or another agent's name. `write` (default false) lets whom it is for make changes with it. Desk shows the person one card for it in this conversation, and turns it on itself once it works. For Google and FreeAgent you set up the person's own app in their Chrome first, where none is kept; the steps come back exactly. Calling it again for the same connection returns the same setup. Returns the setup's id and what to do next. Email and Slack the person connects themselves.",
-            "connections.keep" => "Keep a field of a setup that isn't a secret: a Jira site (acme.atlassian.net), a Metabase address (its https origin), a Datadog site (us1, eu1, …), a bank's name as BankSync shows it (NatWest), an email. For Google or FreeAgent: `email` (the account the person signs in with), `redirect_uri_added` = yes once Desk's new address is on their FreeAgent app, or `stuck` = what you saw, when Chrome isn't connected, a page isn't as described or a click fails twice: the card then shows the person the step, exactly. A key is read off its page with browser.capture_key; one the person already has, sent by them with `cmd: secret <name> <key>` (mark the key step waiting with connections.step while they do), is kept by its [[secret:…]] marker as the value (field: the key's, like api_key): the hub resolves it, so it never passes through you, and checks it with the service as it would a key it read. Once a key is held nothing more is kept.",
+            "connections.setup" => "Start setting up a connection to a service yourself: Jira, Linear, Datadog, Cloudflare (a read-only analytics token), Metabase, GitHub, Google (Calendar, Drive, Gmail), FreeAgent or Bank (one bank the person linked in BankSync: keep `bank`, its name, before the key). `name` is what the person calls it (Acme, Work; for FreeAgent, the business, like Harbor). Each Google account or FreeAgent business is its own connection: set up a second one with its own name. `for` is `me` (default), or, for the person's overseer only, `all` or another agent's name. `write` (default false) lets whom it is for make changes with it. Desk shows the person one card for it in this conversation, and turns it on itself once it works. For Google and FreeAgent you set up the person's own app in their Chrome first, where none is kept; the steps come back exactly. Calling it again for the same connection returns the same setup. Returns the setup's id and what to do next. Email and Slack the person connects themselves.",
+            "connections.keep" => "Keep a field of a setup that isn't a secret: a Jira site (acme.atlassian.net), a Metabase address (its https origin), a Datadog site (us1, eu1, …), a Cloudflare account ID (optional, 32 hex), a bank's name as BankSync shows it (NatWest), an email. For Google or FreeAgent: `email` (the account the person signs in with), `redirect_uri_added` = yes once Desk's new address is on their FreeAgent app, or `stuck` = what you saw, when Chrome isn't connected, a page isn't as described or a click fails twice: the card then shows the person the step, exactly. A key is read off its page with browser.capture_key; one the person already has, sent by them with `cmd: secret <name> <key>` (mark the key step waiting with connections.step while they do), is kept by its [[secret:…]] marker as the value (field: the key's, like api_key): the hub resolves it, so it never passes through you, and checks it with the service as it would a key it read. Once a key is held nothing more is kept.",
             "connections.stop" => "Stop a setup that won't be finished: the person asked you to, or you are giving up on it. Its card goes and nothing it held is kept. One left as your work to carry on stops by itself when your turn ends; one waiting on the person (a sign-in, a code, the key they send) goes on.",
             "connections.test" => "Check the setup's keys with the service again, or finish GitHub's sign-in once the person approved its code. Only if it works are they kept, in the vault, for whom the setup is for. A failed check keeps nothing.",
             "connections.use" => "Turn a connection on for an agent: the setup's (`setup`), or one by `service` and `connection` (its name). `agent` is you by default; another agent only for the person's overseer. `write` (default false) lets it make changes; `default` makes it the one used when a request doesn't say.",
@@ -3911,7 +3955,7 @@ impl Tool for SetupTool {
             "connections.setup" => json!({
                 "type": "object",
                 "properties": {
-                    "service": { "type": "string", "enum": ["jira", "linear", "datadog", "metabase", "github", "google", "freeagent", "bank"] },
+                    "service": { "type": "string", "enum": ["jira", "linear", "datadog", "cloudflare", "metabase", "github", "google", "freeagent", "bank"] },
                     "name": { "type": "string" },
                     "for": { "type": "string", "description": "me (default), all, or an agent's name" },
                     "write": { "type": "boolean", "description": "Whether whom it is for makes changes with it (default false)" }

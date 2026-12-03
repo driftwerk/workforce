@@ -13,6 +13,9 @@ pub mod jira;
 #[cfg(feature = "datadog")]
 pub mod datadog;
 
+#[cfg(feature = "cloudflare")]
+pub mod cloudflare;
+
 #[cfg(feature = "bank")]
 pub mod bank;
 
@@ -76,6 +79,7 @@ pub mod spotify;
     feature = "linear",
     feature = "jira",
     feature = "datadog",
+    feature = "cloudflare",
     feature = "metabase",
     feature = "hubspot",
     feature = "notion",
@@ -97,6 +101,7 @@ pub mod messaging;
     feature = "linear",
     feature = "jira",
     feature = "datadog",
+    feature = "cloudflare",
     feature = "metabase",
     feature = "hubspot",
     feature = "notion",
@@ -145,6 +150,8 @@ pub fn read_only_adapter_tools() -> Vec<&'static str> {
     let mut tools: Vec<&'static str> = Vec::new();
     #[cfg(feature = "datadog")]
     tools.extend_from_slice(datadog::READ_TOOLS);
+    #[cfg(feature = "cloudflare")]
+    tools.extend_from_slice(cloudflare::READ_TOOLS);
     #[cfg(feature = "jira")]
     tools.extend_from_slice(jira::READ_TOOLS);
     #[cfg(feature = "linear")]
@@ -167,6 +174,8 @@ pub fn outside_reads() -> Vec<String> {
     let mut tools: Vec<&'static str> = Vec::new();
     #[cfg(feature = "datadog")]
     tools.extend_from_slice(datadog::READ_TOOLS);
+    #[cfg(feature = "cloudflare")]
+    tools.extend_from_slice(cloudflare::OUTSIDE_READS);
     #[cfg(feature = "jira")]
     tools.extend_from_slice(jira::READ_TOOLS);
     #[cfg(feature = "linear")]
@@ -218,6 +227,20 @@ mod read_only_adapter_tools_tests {
         ] {
             assert!(!reads.contains(&name), "{name} must not be read-only");
         }
+    }
+}
+
+#[cfg(all(test, feature = "cloudflare"))]
+mod cloudflare_reads_tests {
+    #[test]
+    fn cloudflare_reads_are_worker_safe_and_only_analytics_is_outside_content() {
+        let reads = super::read_only_adapter_tools();
+        assert!(super::cloudflare::READ_TOOLS
+            .iter()
+            .all(|tool| reads.contains(tool)));
+        let outside = super::outside_reads();
+        assert!(outside.iter().any(|t| t == "cloudflare.analytics_query"));
+        assert!(!outside.iter().any(|t| t == "cloudflare.zones_list"));
     }
 }
 

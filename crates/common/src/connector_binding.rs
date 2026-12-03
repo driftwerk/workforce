@@ -42,6 +42,7 @@ pub const CONNECTORS: &[&str] = &[
     "linear",
     "slack",
     "datadog",
+    "cloudflare",
     "metabase",
     "freeagent",
     "bank",
@@ -61,6 +62,7 @@ pub const INSTANCE_PREFIXES: &[(&str, &str)] = &[
     ("jira", "skills/jira/workspaces/"),
     ("linear", "skills/linear/workspaces/"),
     ("datadog", "skills/datadog/accounts/"),
+    ("cloudflare", "skills/cloudflare/accounts/"),
     ("metabase", "skills/metabase/instances/"),
     ("bank", "skills/bank/workspaces/"),
     ("freeagent", "skills/freeagent/workspaces/"),
@@ -76,6 +78,7 @@ pub const READ_ONLY_EACH: &[&str] = &[
     "jira",
     "linear",
     "datadog",
+    "cloudflare",
     "metabase",
     "freeagent",
     "bank",
@@ -477,6 +480,7 @@ const NAMED: &[(&str, bool)] = &[
     ("bank.workspaces", true),
     ("bank.balances", true),
     ("bank.transactions", true),
+    ("cloudflare.token_verify", true),
     ("linear.workspaces", true),
     ("linear.viewer", true),
     ("linear.upload_read", true),
@@ -592,6 +596,10 @@ mod tests {
             "bank.accounts",
             "bank.balances",
             "bank.transactions",
+            "cloudflare.token_verify",
+            "cloudflare.accounts_list",
+            "cloudflare.zones_list",
+            "cloudflare.analytics_query",
         ] {
             assert!(is_read(read), "{read} reads");
         }
