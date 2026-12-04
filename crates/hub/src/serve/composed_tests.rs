@@ -6393,6 +6393,9 @@ async fn after_a_web_read_everyday_tools_run_and_ways_out_are_still_held() {
         "chart",
         "diagram",
         "generate_report",
+        "export_xlsx",
+        "export_csv",
+        "export_report",
     ] {
         assert_eq!(weigh(tool, nothing.clone()), None, "{tool}");
     }
