@@ -825,6 +825,10 @@ struct State {
     /// shows a quick resume waiting for it.
     #[cfg(test)]
     devin_end_delay: Option<Duration>,
+    /// How long a starting Codex TUI is watched, in tests that watch one
+    /// fail to come up: [`CODEX_START_WATCH`] when unsaid.
+    #[cfg(test)]
+    codex_start_watch: Option<Duration>,
     /// The person's engine accounts.
     accounts: Vec<crate::engine_accounts::Account>,
     /// Signing in to new accounts, by sign-in.
@@ -1077,11 +1081,7 @@ const PRIMED_WITHIN: Duration = Duration::from_secs(30);
 /// How long, and how often, a starting Codex TUI is looked at for the
 /// error it may print and then stay up after ([`codex::start_error`]), and
 /// for its screen.
-const CODEX_START_WATCH: Duration = if cfg!(test) {
-    Duration::from_secs(3)
-} else {
-    Duration::from_secs(60)
-};
+const CODEX_START_WATCH: Duration = Duration::from_secs(60);
 const CODEX_START_LOOK: Duration = Duration::from_millis(250);
 /// How often a Codex TUI that didn't come up in its watch is looked at.
 const CODEX_LATE_LOOK: Duration = Duration::from_secs(1);
@@ -6595,7 +6595,10 @@ impl Desk {
     /// It holds Desk weakly, so Desk ends (and its sessions with it) as it
     /// would without it.
     async fn watch_codex_start(desk: Weak<Inner>, id: Uuid, tui: Weak<Pty>, joins: bool) {
-        let until = tokio::time::Instant::now() + CODEX_START_WATCH;
+        let within = desk
+            .upgrade()
+            .map_or(CODEX_START_WATCH, |d| Desk(d).codex_start_watch());
+        let until = tokio::time::Instant::now() + within;
         let mut watch = codex::StartWatch::default();
         let mut on_screen = false;
         // Said not to have come up, it is looked at on, less often, until
@@ -6640,7 +6643,7 @@ impl Desk {
             {
                 let shown =
                     crate::pty::shown_end(&crate::pty::plain_text(pty.text().as_bytes()), 4);
-                tracing::warn!(%id, secs = CODEX_START_WATCH.as_secs(), shown = %shown, "a Codex session is still starting");
+                tracing::warn!(%id, secs = within.as_secs(), shown = %shown, "a Codex session is still starting");
                 desk.codex_not_up(id, &shown);
                 late = joins && !on_screen;
             }
@@ -6648,6 +6651,15 @@ impl Desk {
                 return;
             }
         }
+    }
+
+    /// How long a starting Codex TUI is watched ([`CODEX_START_WATCH`]).
+    fn codex_start_watch(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(watch) = self.0.state.lock().codex_start_watch {
+            return watch;
+        }
+        CODEX_START_WATCH
     }
 
     /// `id`'s Codex is up: idle, and done no longer for not having come up.

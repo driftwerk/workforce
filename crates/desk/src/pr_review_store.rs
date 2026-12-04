@@ -26,7 +26,7 @@ fn review(r: &Row) -> Result<PrReview> {
 }
 
 const LINK: &str = "SELECT session_id, boss, owner, repo, number, head_sha, for_session, \
-                    settled_at IS NOT NULL FROM pr_review_sessions";
+                    settled_at IS NOT NULL, recorded_at IS NOT NULL FROM pr_review_sessions";
 
 fn link(r: &Row) -> Result<ReviewLink> {
     Ok(ReviewLink {
@@ -40,6 +40,7 @@ fn link(r: &Row) -> Result<ReviewLink> {
         head_sha: r.try_get(5)?,
         for_session: r.try_get(6)?,
         settled: r.try_get(7)?,
+        recorded: r.try_get(8)?,
     })
 }
 
@@ -55,7 +56,7 @@ impl DeskStore {
                  ON CONFLICT (session_id) DO UPDATE \
                  SET boss = EXCLUDED.boss, owner = EXCLUDED.owner, repo = EXCLUDED.repo, \
                  number = EXCLUDED.number, head_sha = EXCLUDED.head_sha, \
-                 for_session = EXCLUDED.for_session, settled_at = NULL",
+                 for_session = EXCLUDED.for_session, settled_at = NULL, recorded_at = NULL",
                 &[
                     &session,
                     &boss,
@@ -90,6 +91,33 @@ impl DeskStore {
             .execute(
                 "UPDATE pr_review_sessions SET settled_at = now() \
                  WHERE session_id = $1 AND settled_at IS NULL",
+                &[&session],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Keeps that `session`'s verdict was recorded and its plan told: true
+    /// for the one call that keeps it.
+    pub async fn pr_review_recorded(&self, session: Uuid) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let kept = client
+            .execute(
+                "UPDATE pr_review_sessions SET recorded_at = now() \
+                 WHERE session_id = $1 AND recorded_at IS NULL",
+                &[&session],
+            )
+            .await?;
+        Ok(kept == 1)
+    }
+
+    /// Takes back that Desk is done with `session`'s review: what kept it
+    /// from closing it is to pass, so it is looked at again.
+    pub async fn pr_review_unsettle(&self, session: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE pr_review_sessions SET settled_at = NULL WHERE session_id = $1",
                 &[&session],
             )
             .await?;
@@ -202,6 +230,7 @@ mod tests {
 
     const MIGRATION: &str = include_str!("../migrations/V094__act_fully_ships.sql");
     const HEADS: &str = include_str!("../migrations/V096__pr_review_heads.sql");
+    const RECORDED: &str = include_str!("../migrations/V101__pr_review_recorded.sql");
 
     fn pr(number: i64) -> PrRef {
         PrRef {
@@ -254,6 +283,7 @@ mod tests {
             DeskStore::with_pool(pool.clone()).await.unwrap();
             let client = pool.get().await.unwrap();
             client.batch_execute(HEADS).await.unwrap();
+            client.batch_execute(RECORDED).await.unwrap();
         })
         .await;
     }
@@ -283,6 +313,7 @@ mod tests {
                 head_sha: Some("a".repeat(40)),
                 for_session: Some(work),
                 settled: false,
+                recorded: false,
             };
             assert_eq!(
                 store.pr_review_of(session).await.unwrap(),
@@ -329,6 +360,12 @@ mod tests {
                 }),
                 "settled, and still linked"
             );
+            assert!(store.pr_review_recorded(session).await.unwrap());
+            assert!(
+                !store.pr_review_recorded(session).await.unwrap(),
+                "recorded once"
+            );
+            assert!(store.pr_review_of(session).await.unwrap().unwrap().recorded);
 
             store
                 .pr_review_link(session, "sarah", &of(43, 'b', None))
@@ -336,9 +373,9 @@ mod tests {
                 .unwrap();
             let again = store.pr_review_of(session).await.unwrap().unwrap();
             assert_eq!(
-                (again.pr, again.for_session, again.settled),
-                (pr(43), None, false),
-                "linked again, a review to settle again"
+                (again.pr, again.for_session, again.settled, again.recorded),
+                (pr(43), None, false, false),
+                "linked again, a review to record and settle again"
             );
             assert!(store.pr_reviews_for(work).await.unwrap().is_empty());
 

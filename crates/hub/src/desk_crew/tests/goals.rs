@@ -327,8 +327,9 @@ async fn a_goal_the_person_agreed_is_kept_by_desk_until_it_is_met() {
         .await
         .unwrap();
         let unmet = "Every ticket is settled but the goal isn't met";
-        // This turn, or the runner pass's closing turn that saw it first.
-        crew.plan_turn_now(id, vec!["MAN-1 is done.".into()]).await;
+        // This turn, or the runner pass's closing turn that saw it first:
+        // one at a time, as the boss's mind runs them.
+        crew.plan_turn(id, vec!["MAN-1 is done.".into()]).await;
         eventually("the plan finished", async || {
             (d.plan(id).await.ok()?.summary.plan.state == PlanState::Done).then_some(())
         })
@@ -962,6 +963,18 @@ async fn a_dropped_goal_ticket_waits_for_the_person() {
     .await;
 }
 
+/// Waits for a pass of the plans' loop to read the plans' machine
+/// sessions again, from its start: the pass under way may have read them
+/// before, so two more.
+async fn plans_read_again(crew: &CrewHub) {
+    use std::sync::atomic::Ordering;
+    let from = crew.plans_passes.load(Ordering::Acquire);
+    eventually("the plans' machine sessions read again", async || {
+        (crew.plans_passes.load(Ordering::Acquire) >= from + 2).then_some(())
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machines_session_gets_its_goal_on_the_plan_that_runs_it() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -996,6 +1009,7 @@ async fn a_machines_session_gets_its_goal_on_the_plan_that_runs_it() {
         .await;
         // And Desk on the devbox said it is working there, as its read of
         // the devbox leaves it: the loop keeps it, its ticket being held.
+        plans_read_again(&crew).await;
         crew.machine_seen.lock().insert(
             item.clone(),
             crate::desk_crew::plan::MachineSeen {
@@ -1011,7 +1025,7 @@ async fn a_machines_session_gets_its_goal_on_the_plan_that_runs_it() {
             },
         );
         // Kept through the plans' loop's passes.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        plans_read_again(&crew).await;
         assert!(crew.machine_seen.lock().contains_key(&item));
 
         // A new plan for it is pointed at the one that runs it.

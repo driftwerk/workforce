@@ -290,6 +290,7 @@ async fn a_pull_request_reviewed_clean_at_its_head_is_recorded_and_merged_at_tha
                 head_sha: Some(head.clone()),
                 for_session: Some(web.id),
                 settled: false,
+                recorded: false,
             }),
             "linked to the session whose branch it is"
         );
@@ -673,12 +674,15 @@ async fn a_plan_of_two(
     (overseer, crew, d, llm, first)
 }
 
-/// The review session Desk started of `acme/web#7` at `head`.
+/// The review session Desk started of `acme/web#7` at `head`, once it is
+/// linked: it is listed as it starts, just before.
 async fn reviewed_by_desk(d: &Desk, head: &str) -> SessionView {
     let r = eventually("Desk to start its review", async || {
-        d.list()
+        let r = d
+            .list()
             .into_iter()
-            .find(|v| v.goal.starts_with("Review acme/web#7") && v.goal.contains(&head[..7]))
+            .find(|v| v.goal.starts_with("Review acme/web#7") && v.goal.contains(&head[..7]))?;
+        d.store().pr_review_of(r.id).await.ok()?.map(|_| r)
     })
     .await;
     assert_eq!(r.name, "Review DES-1");
@@ -775,6 +779,7 @@ async fn a_green_pull_request_is_reviewed_by_desk_merged_by_the_boss_and_the_nex
                 head_sha: Some(head.clone()),
                 for_session: Some(first.id),
                 settled: false,
+                recorded: false,
             })
         );
         assert_eq!(
@@ -890,6 +895,45 @@ async fn a_review_asking_for_changes_goes_to_its_session_and_the_next_head_is_re
         turn_ends(&d, &base, &first, "Pushed the empty state; CI is green.").await;
         reviewed_by_desk(&d, &next).await;
         assert!(!gh.merged.load(Ordering::SeqCst), "nothing merged");
+    })
+    .await;
+}
+
+/// Each review asks for its changes once: a second review at the same head
+/// still has its own sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_review_at_the_same_head_has_its_changes_sent_too() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (_overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        let (plan, _, key) = crew.plan_ticket_of(first.id).await.unwrap();
+        let pr = PrRef::new("acme", "web", 7);
+        let asked = async |review: uuid::Uuid, said: &str| {
+            crew.changes_asked(&service, &o, review, plan, &key, first.id, &pr, &head, said)
+                .await;
+        };
+        let (one, two) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        asked(one, "The empty state is missing.").await;
+        asked(one, "The empty state is missing.").await;
+        asked(two, "The error state is missing.").await;
+        let told = d
+            .line_thread(first.id, None, Some(30))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.text.contains("asked for changes"))
+            .map(|m| m.text)
+            .collect::<Vec<_>>();
+        assert_eq!(told.len(), 2, "once a review: {told:?}");
+        assert!(
+            told.iter()
+                .any(|t| t.contains("> The error state is missing.")),
+            "{told:?}"
+        );
     })
     .await;
 }

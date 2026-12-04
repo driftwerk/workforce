@@ -227,6 +227,8 @@ pub struct CrewHub {
     tooled: Mutex<HashMap<String, (Scope, String)>>,
     /// Ask the sync loop to look again now (a config was saved).
     poke: tokio::sync::Notify,
+    /// How many syncs have run ([`Self::tooled`]).
+    synced: tokio::sync::watch::Sender<u64>,
     /// The plain turn ends its Act fully boss's fast call handed to its
     /// full turn (`idle`), by session and prompt count: the work turn and
     /// check-in paths take them as any other turn's end ([`Self::rework`]).
@@ -302,6 +304,8 @@ pub struct CrewHub {
     /// What is known inside the sessions on the person's machines
     /// ([`inside`]).
     machine_sight: Mutex<inside::MachineSight>,
+    /// The assignments this hub is sending now ([`assignments::Sending`]).
+    sending: assignments::Sending,
     /// How long a finished session rests before it is closed
     /// ([`closing::SETTLE`]; a test's own).
     close_settle: Mutex<chrono::Duration>,
@@ -363,6 +367,9 @@ pub struct CrewHub {
     /// Whether the plans' machine sessions were read since the hub started:
     /// until then no plan grant is said ([`machine_grants`]).
     plans_watched: std::sync::atomic::AtomicBool,
+    /// How many passes read the plans' machine sessions.
+    #[cfg(test)]
+    plans_passes: std::sync::atomic::AtomicU64,
     /// Since when Desk has asked for machines' Ungrouped grants, and when
     /// it last did: it carries them.
     ungrouped_asked: Mutex<Option<machine_grants::Asked>>,
@@ -730,6 +737,10 @@ pub(crate) fn fully_given(
     }
 }
 
+/// How long a boss's turn waits for a sync to set its tools before it goes
+/// on without them.
+const SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Why Act fully isn't in force for a moment, at a start: today's spend
 /// isn't read yet.
 pub(crate) const FULL_SPEND_UNREAD: &str =
@@ -857,6 +868,7 @@ impl CrewHub {
             machine_spent: Mutex::default(),
             tooled: Mutex::default(),
             poke: tokio::sync::Notify::new(),
+            synced: tokio::sync::watch::channel(0).0,
             to_work: Mutex::default(),
             rework: tokio::sync::broadcast::channel(64).0,
             refused_steps: Mutex::default(),
@@ -883,6 +895,7 @@ impl CrewHub {
             github_seen: Mutex::default(),
             workspaces: Mutex::default(),
             machine_sight: Mutex::default(),
+            sending: assignments::Sending::default(),
             close_settle: Mutex::new(closing::SETTLE),
             closing_now: tokio::sync::Mutex::new(()),
             dm_typing: Mutex::default(),
@@ -906,6 +919,8 @@ impl CrewHub {
             machine_seen: Mutex::default(),
             machine_plans: Mutex::default(),
             plans_watched: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            plans_passes: std::sync::atomic::AtomicU64::new(0),
             ungrouped_asked: Mutex::default(),
             main_missing: Mutex::default(),
             machine_known: Mutex::default(),
@@ -1020,23 +1035,13 @@ impl CrewHub {
         }
     }
 
-    /// The overseers and their settings, one per scope: the agents whose
-    /// config says so (the most recently written in a scope, should two),
-    /// a boss's group being one of the sidebar's. The main overseer first,
-    /// then the groups' bosses by group. Desk is told, so its own rules keep
-    /// to the same scopes.
-    pub(crate) fn overseers(&self) -> Vec<(Arc<AgentService>, Oversight)> {
+    /// The overseers and their settings, one per scope, as their configs
+    /// say now: the agents whose config says so (the most recently written
+    /// in a scope, should two), a boss's group being one of the sidebar's;
+    /// the main overseer first, then the groups' bosses by group. Nothing
+    /// is told ([`Self::overseers`] tells Desk).
+    fn overseeing(&self) -> Vec<(Arc<AgentService>, Oversight)> {
         let mut by_scope: HashMap<Scope, (Arc<AgentService>, Oversight)> = HashMap::new();
-        // Every group any agent's config names for a boss is a boundary,
-        // whether that config loads, is on, or its agent serves: it stays
-        // one until the person takes the boss off it.
-        // In force at once; kept for the next start behind it. One the
-        // person opened as the configs were read stays open.
-        let read = Utc::now();
-        if self.desk.bound_groups_read(self.named_on_disk(None), read) {
-            let desk = self.desk.clone();
-            tokio::spawn(async move { desk.keep_boundaries().await });
-        }
         for s in self.services() {
             // A `/` is how a boss served from a grant is known
             // (`<hub>/<agent>`): no agent of this hub is ever taken for one,
@@ -1062,6 +1067,23 @@ impl CrewHub {
         }
         let mut list: Vec<(Arc<AgentService>, Oversight)> = by_scope.into_values().collect();
         list.sort_by(|(_, a), (_, b)| a.scope.group().cmp(&b.scope.group()));
+        list
+    }
+
+    /// The overseers and their settings ([`Self::overseeing`]), Desk told
+    /// of them, so its own rules keep to the same scopes.
+    pub(crate) fn overseers(&self) -> Vec<(Arc<AgentService>, Oversight)> {
+        // Every group any agent's config names for a boss is a boundary,
+        // whether that config loads, is on, or its agent serves: it stays
+        // one until the person takes the boss off it.
+        // In force at once; kept for the next start behind it. One the
+        // person opened as the configs were read stays open.
+        let read = Utc::now();
+        if self.desk.bound_groups_read(self.named_on_disk(None), read) {
+            let desk = self.desk.clone();
+            tokio::spawn(async move { desk.keep_boundaries().await });
+        }
+        let list = self.overseeing();
         // The level each runs at: Act fully only while it is in force.
         let level = |s: &AgentService, o: &Oversight| match o.level {
             Level::Full if self.fully(s.agent_id.as_str(), o).is_err() => Level::Act,
@@ -1168,6 +1190,47 @@ impl CrewHub {
                 .collect(),
         );
         list
+    }
+
+    /// Returns once a sync ([`Self::sync`]) has set `service`'s tools as
+    /// its settings say, when it is an overseer now ([`Self::overseeing`]):
+    /// at once when they are set at its scope and level, otherwise once the
+    /// syncs it asks for have (one begun after it asked, as one under way
+    /// may have read its settings before a save), or after [`SYNC_WAIT`].
+    /// A boss's turn never runs before its tools are there, a boss a config
+    /// save just added or changed too; one that oversees nothing never
+    /// waits once the first sync has run.
+    pub(crate) async fn tooled(&self, service: &AgentService) {
+        let id = service.agent_id.as_str();
+        let set = || {
+            self.overseeing()
+                .into_iter()
+                .find(|(s, _)| s.agent_id == service.agent_id)
+                .is_none_or(|(_, o)| {
+                    self.tooled.lock().get(id) == Some(&(o.scope, o.level.as_str().to_string()))
+                })
+        };
+        let mut synced = self.synced.subscribe();
+        let from = *synced.borrow_and_update();
+        if from > 0 && set() {
+            return;
+        }
+        let waited = tokio::time::timeout(SYNC_WAIT, async {
+            loop {
+                self.poke.notify_one();
+                if synced.changed().await.is_err() {
+                    return;
+                }
+                let n = *synced.borrow_and_update();
+                if n >= from + 2 || set() {
+                    return;
+                }
+            }
+        })
+        .await;
+        if waited.is_err() {
+            tracing::warn!(agent_id = %id, "a boss's tools weren't set in time; its turn goes on without waiting");
+        }
     }
 
     /// Whether the overseer `agent`, with settings `o`, acts fully now, or

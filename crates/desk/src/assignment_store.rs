@@ -777,7 +777,8 @@ impl DeskStore {
     }
 
     /// What was still being sent before `before` is settled: after a
-    /// restart, or a send whose end was never kept. A local message (its
+    /// restart, or a send whose end was never kept; never one of
+    /// `sending`, which its sender is still sending. A local message (its
     /// `action` says `crew.nudge`) whose line row is there (its boss's, to
     /// its session, starting with its words, sent after it) is `open`, one
     /// with none `failed`. Anything else (a ticket, resume, restart, start,
@@ -785,7 +786,11 @@ impl DeskStore {
     /// sent) carries no line message here, so it is kept `open`: it holds
     /// its job until it is closed, never dropped for not being seen. Each
     /// as it now is.
-    pub async fn assignments_reconcile(&self, before: DateTime<Utc>) -> Result<Vec<Assignment>> {
+    pub async fn assignments_reconcile(
+        &self,
+        before: DateTime<Utc>,
+        sending: &[Uuid],
+    ) -> Result<Vec<Assignment>> {
         let client = self.pool().get().await?;
         let rows = client
             .query(
@@ -797,7 +802,8 @@ impl DeskStore {
                          AND starts_with(l.text, a.text) AND l.at >= a.sent_at - interval '1 second' \
                          ORDER BY l.at LIMIT 1) AS line, \
                          COALESCE(a.machine IS NULL AND a.action ->> 'tool' = 'crew.nudge', false) AS by_line \
-                       FROM boss_assignments a WHERE a.state = 'sending' AND a.sent_at < $1) \
+                       FROM boss_assignments a WHERE a.state = 'sending' AND a.sent_at < $1 \
+                       AND a.id <> ALL($2)) \
                      UPDATE boss_assignments a SET \
                        state = CASE WHEN f.line IS NULL AND f.by_line THEN 'failed' ELSE 'open' END, \
                        line_message = COALESCE(f.line, a.line_message), \
@@ -807,7 +813,7 @@ impl DeskStore {
                          THEN 'Desk restarted before it was sent' END \
                      FROM found f WHERE a.id = f.id RETURNING {COLUMNS}, NULL::timestamptz"
                 ),
-                &[&before],
+                &[&before, &sending],
             )
             .await?;
         rows.iter().map(assignment).collect()
@@ -892,7 +898,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_a_restart_left_being_sent_is_open_when_its_message_went_and_failed_when_not() {
+    async fn what_a_restart_left_being_sent_is_settled_and_a_send_under_way_is_left() {
         with_test_pool(crate::store::build_pool, |pool| async move {
             let store = DeskStore::with_pool(pool).await.unwrap();
             let (s, t) = (Uuid::new_v4(), Uuid::new_v4());
@@ -902,7 +908,9 @@ mod tests {
             lost.sent_at = Utc::now() - chrono::TimeDelta::minutes(5);
             let mut fresh = order("boss", t, "Now run the linter.");
             fresh.sent_at = Utc::now();
-            for a in [&sent, &lost, &fresh] {
+            let mut slow = order("boss", Uuid::new_v4(), "Publish the docs.");
+            slow.sent_at = Utc::now() - chrono::TimeDelta::minutes(5);
+            for a in [&sent, &lost, &fresh, &slow] {
                 assert!(matches!(
                     store.assignment_reserve(a, None).await.unwrap(),
                     Reserved::Kept { .. }
@@ -925,10 +933,14 @@ mod tests {
             m.at = sent.sent_at + chrono::TimeDelta::seconds(1);
             store.put_line(&m).await.unwrap();
             let settled = store
-                .assignments_reconcile(Utc::now() - chrono::TimeDelta::minutes(2))
+                .assignments_reconcile(Utc::now() - chrono::TimeDelta::minutes(2), &[slow.id])
                 .await
                 .unwrap();
-            assert_eq!(settled.len(), 2, "only what is older than two minutes");
+            assert_eq!(
+                settled.len(),
+                2,
+                "only what is older than two minutes and not still being sent"
+            );
             let now = |id| {
                 let store = &store;
                 async move { store.assignment(id).await.unwrap().unwrap() }
@@ -940,6 +952,7 @@ mod tests {
             );
             assert_eq!(now(lost.id).await.state, AssignmentState::Failed);
             assert_eq!(now(fresh.id).await.state, AssignmentState::Sending);
+            assert_eq!(now(slow.id).await.state, AssignmentState::Sending);
             // Failed holds no job: it may be given again.
             let again = order("boss", Uuid::new_v4(), "Merge #711.");
             assert!(matches!(

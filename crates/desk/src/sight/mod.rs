@@ -207,11 +207,13 @@ pub struct Stall {
 }
 
 /// How long a session may go without moving (`quiet`) and wait (`stall`)
-/// before it reads as stalled; zero turns that row off.
+/// before it reads as stalled; zero turns that row off. A sample stands as
+/// what is seen now for `fresh`: an older one is no sight of moving since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Thresholds {
     pub quiet: Duration,
     pub stall: Duration,
+    pub fresh: Duration,
 }
 
 /// What Desk sees inside one session now, from its last sample and its
@@ -242,14 +244,18 @@ pub struct Glance {
 }
 
 /// The stall `g` shows of a session in `state` at `now`, if any. Evidence
-/// not yet sampled is never a stall.
+/// not yet sampled is never a stall, and nothing moving is said up to its
+/// last sample while that is fresh: what moved since is not yet seen.
 pub fn verdict(
     g: &Glance,
     state: SessionState,
     now: DateTime<Utc>,
     t: Thresholds,
 ) -> Option<Stall> {
-    let past = |since: DateTime<Utc>, limit: Duration| !limit.is_zero() && now - since >= limit;
+    let spans = |since: DateTime<Utc>, until: DateTime<Utc>, limit: Duration| {
+        !limit.is_zero() && until - since >= limit
+    };
+    let past = |since: DateTime<Utc>, limit: Duration| spans(since, now, limit);
     let stall = |kind, since, words: String| Some(Stall { kind, since, words });
     let r = &g.reading;
     let sampled = g.as_of.is_some();
@@ -279,17 +285,21 @@ pub fn verdict(
     };
     let still = || {
         let cpu = g.cpu_active_at.filter(|_| busy && g.settled)?;
+        let seen = g.as_of?;
+        let until = now
+            .checked_sub_signed(t.fresh)
+            .map_or(seen, |stale| seen.max(stale));
         let moved = [g.transcript.as_ref().map(|t| t.grew_at), g.output_at]
             .into_iter()
             .flatten()
             .fold(cpu, std::cmp::max);
         let quiet = matches!(r.kind, Kind::Works | Kind::Remote | Kind::Quiet) || r.unplaced();
-        (quiet && past(moved, t.quiet)).then(|| Stall {
+        (quiet && spans(moved, until, t.quiet)).then(|| Stall {
             kind: StallKind::Still,
             since: moved,
             words: format!(
                 "nothing has moved for {}: no transcript growth, no output, no CPU under it{}",
-                lasted(now - moved),
+                lasted(until - moved),
                 match (r.kind, r.on.as_deref()) {
                     (Kind::Remote, Some(host)) =>
                         format!("; its ssh command may still run on {host}"),
@@ -601,6 +611,7 @@ mod tests {
     const T: Thresholds = Thresholds {
         quiet: Duration::minutes(30),
         stall: Duration::minutes(60),
+        fresh: Duration::minutes(5),
     };
 
     fn reading(kind: Kind, words: &str, since: i64) -> Reading {
@@ -640,6 +651,19 @@ mod tests {
 
     fn kind(g: &Glance, state: SessionState, now: i64, t: Thresholds) -> Option<StallKind> {
         verdict(g, state, at(now), t).map(|s| s.kind)
+    }
+
+    /// `g` as last sampled at `at(now)`, judged then.
+    fn sampled(g: &Glance, state: SessionState, now: i64, t: Thresholds) -> Option<Stall> {
+        let g = Glance {
+            as_of: Some(at(now)),
+            ..g.clone()
+        };
+        verdict(&g, state, at(now), t)
+    }
+
+    fn sampled_kind(g: &Glance, state: SessionState, now: i64) -> Option<StallKind> {
+        sampled(g, state, now, T).map(|s| s.kind)
     }
 
     const BUILD_SLOT: &str = "waiting for a build slot";
@@ -690,12 +714,12 @@ mod tests {
         };
         assert!(unplaced.unplaced());
         let moving = glance(unplaced.clone(), 160);
-        assert_eq!(kind(&moving, SessionState::Working, 170, T), None);
+        assert_eq!(sampled(&moving, SessionState::Working, 170, T), None);
         let bg = Glance {
             background: 1,
             ..glance(unplaced, 0)
         };
-        let s = verdict(&bg, SessionState::Done, at(170), T).unwrap();
+        let s = sampled(&bg, SessionState::Done, 170, T).unwrap();
         assert_eq!(s.kind, StallKind::Still, "only nothing moving under it");
         assert!(
             s.words.ends_with(
@@ -720,8 +744,8 @@ mod tests {
     #[test]
     fn a_working_session_where_nothing_moved_is_still_once_its_samples_have_settled() {
         let g = glance(reading(Kind::Quiet, "", 0), 0);
-        assert_eq!(kind(&g, SessionState::Working, 29, T), None);
-        let s = verdict(&g, SessionState::Working, at(30), T).unwrap();
+        assert_eq!(sampled_kind(&g, SessionState::Working, 29), None);
+        let s = sampled(&g, SessionState::Working, 30, T).unwrap();
         assert_eq!(s.kind, StallKind::Still);
         assert_eq!(
             s.words,
@@ -732,7 +756,7 @@ mod tests {
             ..g.clone()
         };
         assert_eq!(
-            kind(&single, SessionState::Working, 90, T),
+            sampled_kind(&single, SessionState::Working, 90),
             None,
             "one sample is never still"
         );
@@ -740,7 +764,7 @@ mod tests {
             cpu_active_at: None,
             ..g.clone()
         };
-        assert_eq!(kind(&unlisted, SessionState::Working, 90, T), None);
+        assert_eq!(sampled_kind(&unlisted, SessionState::Working, 90), None);
         let grew = Glance {
             transcript: Some(Growth {
                 grew_at: at(80),
@@ -749,25 +773,48 @@ mod tests {
             ..g.clone()
         };
         assert_eq!(
-            kind(&grew, SessionState::Working, 90, T),
+            sampled_kind(&grew, SessionState::Working, 90),
             None,
             "a growing transcript moves"
         );
-        assert_eq!(kind(&g, SessionState::Idle, 90, T), None);
+        assert_eq!(sampled_kind(&g, SessionState::Idle, 90), None);
         let off = Thresholds {
             quiet: Duration::zero(),
             ..T
         };
-        assert_eq!(kind(&g, SessionState::Working, 900, off), None);
+        assert_eq!(sampled(&g, SessionState::Working, 900, off), None);
         let remote = Reading {
             on: Some("devbox".into()),
             ..reading(Kind::Remote, "connected to devbox over ssh", 0)
         };
+        assert!(sampled(&glance(remote, 0), SessionState::Working, 30, T)
+            .unwrap()
+            .words
+            .ends_with("; its ssh command may still run on devbox"));
+    }
+
+    #[test]
+    fn nothing_moving_is_said_to_its_last_sample_while_fresh_and_on_to_now_after() {
+        let g = glance(reading(Kind::Remote, "connected to devbox over ssh", 0), 0);
+        let seen = |m| Glance {
+            as_of: Some(at(m)),
+            ..g.clone()
+        };
+        assert_eq!(
+            kind(&seen(29), SessionState::Working, 33, T),
+            None,
+            "a late sample still moving within fresh is never overstated"
+        );
+        let words = |as_of, now| {
+            let s = verdict(&seen(as_of), SessionState::Working, at(now), T).unwrap();
+            assert_eq!((s.kind, s.since), (StallKind::Still, at(0)));
+            s.words
+        };
+        assert!(words(30, 31).starts_with("nothing has moved for 30 min: "));
+        assert!(words(29, 35).starts_with("nothing has moved for 30 min: "));
         assert!(
-            verdict(&glance(remote, 0), SessionState::Working, at(30), T)
-                .unwrap()
-                .words
-                .ends_with("; its ssh command may still run on devbox")
+            words(0, 65).starts_with("nothing has moved for 1 h: "),
+            "sampling that stopped is no sight of moving"
         );
     }
 

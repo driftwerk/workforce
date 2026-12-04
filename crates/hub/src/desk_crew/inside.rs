@@ -164,6 +164,19 @@ fn busy(v: &SessionView) -> bool {
     v.state == SessionState::Working || v.waiting_on() > 0
 }
 
+/// When a machine's glance `g`, kept here for `kept`, is judged, in that
+/// machine's own clock: its last sample and the time kept since, so a
+/// machine gone quiet is judged on as this hub waits; now where it was
+/// never sampled.
+pub(super) fn machine_now(g: &Glance, kept: Duration) -> chrono::DateTime<chrono::Utc> {
+    g.as_of.map_or_else(chrono::Utc::now, |at| {
+        chrono::Duration::from_std(kept)
+            .ok()
+            .and_then(|k| at.checked_add_signed(k))
+            .unwrap_or(at)
+    })
+}
+
 /// What the boss is told of a machine whose Desk can't show inside its
 /// sessions.
 fn older(machine: &str) -> String {
@@ -334,13 +347,22 @@ impl CrewHub {
         let r = PrRef::of(&ws);
         let mut g = self.desk.glance(v);
         g.workspace = workspace_glance(&ws);
-        self.judged(g, r, service, v.state, o, Sees::Everything)
-            .await
+        self.judged(
+            g,
+            r,
+            service,
+            v.state,
+            o,
+            Sees::Everything,
+            chrono::Utc::now(),
+        )
+        .await
     }
 
     /// `g`, what is seen of a session in `state` at `sees`, with its PR as
     /// the person sees it (looked for at `r`) and the stall it shows under
-    /// `o`'s thresholds.
+    /// `o`'s thresholds at `now`.
+    #[allow(clippy::too_many_arguments)]
     async fn judged(
         &self,
         g: Glance,
@@ -349,14 +371,16 @@ impl CrewHub {
         state: SessionState,
         o: &Oversight,
         sees: Sees,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Glance {
         let pr = self.workspace_pull(service, r.as_ref()).await;
-        self.judge(g, pr, r.as_ref(), state, o, sees)
+        self.judge(g, pr, r.as_ref(), state, o, sees, now)
     }
 
     /// `g`, what is seen of a session in `state` at `sees`, with `pr`, its
     /// PR as looked for at `r`, and the stall it shows under `o`'s
-    /// thresholds.
+    /// thresholds at `now`.
+    #[allow(clippy::too_many_arguments)]
     fn judge(
         &self,
         mut g: Glance,
@@ -365,12 +389,13 @@ impl CrewHub {
         state: SessionState,
         o: &Oversight,
         sees: Sees,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Glance {
         if let Some(w) = g.workspace.as_mut() {
             add_pull(w, pr, r.and_then(|r| r.head.as_deref()));
         }
         let mut g = sees::glance(g, sees);
-        g.stall = sight::verdict(&g, state, chrono::Utc::now(), self.stall_thresholds(o));
+        g.stall = sight::verdict(&g, state, now, self.stall_thresholds(o));
         g
     }
 
@@ -379,10 +404,10 @@ impl CrewHub {
     /// under `o`'s thresholds: nothing is read for it. None when nothing is
     /// known of it.
     pub(super) fn seen_inside(&self, id: &str, o: &Oversight) -> Option<(Glance, Option<Stall>)> {
-        let (g, state) = match id.parse::<uuid::Uuid>() {
+        let (g, state, now) = match id.parse::<uuid::Uuid>() {
             Ok(id) => {
                 let v = self.desk.view(id).ok()?;
-                (self.desk.glance(&v), v.state)
+                (self.desk.glance(&v), v.state, chrono::Utc::now())
             }
             Err(_) => self
                 .machine_sight
@@ -390,9 +415,9 @@ impl CrewHub {
                 .glances
                 .get(id)
                 .filter(|(.., at)| at.elapsed() < MACHINE_GLANCE_FOR)
-                .map(|(g, state, _)| (g.clone(), *state))?,
+                .map(|(g, state, at)| (g.clone(), *state, machine_now(g, at.elapsed())))?,
         };
-        let stall = sight::verdict(&g, state, chrono::Utc::now(), self.stall_thresholds(o));
+        let stall = sight::verdict(&g, state, now, self.stall_thresholds(o));
         Some((g, stall))
     }
 
@@ -434,7 +459,15 @@ impl CrewHub {
             pull: Some(pull),
             note: None,
         };
-        let g = self.judge(g, Some(pr), Some(&r), v.state, o, Sees::Everything);
+        let g = self.judge(
+            g,
+            Some(pr),
+            Some(&r),
+            v.state,
+            o,
+            Sees::Everything,
+            chrono::Utc::now(),
+        );
         let s = g.stall.clone().filter(|s| s.kind == StallKind::CiRed)?;
         Some((g, s))
     }
@@ -482,6 +515,8 @@ impl CrewHub {
         Thresholds {
             quiet: minutes(o.wake.quiet_minutes),
             stall: minutes(o.work.stall_minutes),
+            fresh: chrono::Duration::from_std(self.desk.sight_options().fresh)
+                .unwrap_or(chrono::Duration::MAX),
         }
     }
 
@@ -847,7 +882,8 @@ impl CrewHub {
         let g: Glance = serde_json::from_value(one["glance"].clone()).ok()?;
         let r: Option<PrRef> = serde_json::from_value(one["pr_ref"].clone()).ok().flatten();
         let sees = serde_json::from_value(one["sees"].clone()).unwrap_or_default();
-        let g = self.judged(g, r, service, state, o, sees).await;
+        let now = machine_now(&g, Duration::ZERO);
+        let g = self.judged(g, r, service, state, o, sees, now).await;
         self.machine_sight.lock().glances.insert(
             format!("{machine}/{id}"),
             (g.clone(), state, Instant::now()),

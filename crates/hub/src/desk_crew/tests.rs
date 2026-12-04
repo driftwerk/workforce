@@ -1044,6 +1044,7 @@ async fn overseeing_on(
     all.extend(crew_agents.iter().cloned());
     let state = hub(&all);
     let crew = CrewHub::start(state, d.clone(), timing, CancellationToken::new());
+    crew.tooled(&overseer).await;
     let dm = overseer
         .sessions
         .get_or_create(DESK_CHANNEL, PERSON, "desk")
@@ -4965,6 +4966,110 @@ async fn the_overseer_starts_real_sessions_it_runs_up_to_its_limit() {
             crew.perform(&start(7), by).await.unwrap_err(),
             "Desk can't start Gemini CLI sessions yet."
         );
+    })
+    .await;
+}
+
+/// A crew that syncs hourly: a boss's settings saved since are set only by
+/// the sync a turn asks for.
+const HOURLY: Timing = Timing {
+    tick: Duration::from_secs(3600),
+    ..FAST
+};
+
+/// A turn of `service` in its Desk DM with the person.
+async fn dm_turn(crew: &CrewHub, service: &Arc<AgentService>) {
+    crew.run_turn(
+        service,
+        PERSON,
+        DESK_CHANNEL,
+        "How is it going?",
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+/// The tools `llm` was offered, by the names the model calls them.
+async fn offered(llm: &wiremock::MockServer) -> Vec<String> {
+    llm.received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+        .flat_map(|b| b["tools"].as_array().cloned().unwrap_or_default())
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// A boss a config save adds after the first sync takes no turn before its
+/// tools are set: its turn asks for the sync it waits on, with no tick due.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_a_save_adds_has_its_tools_in_its_first_turn() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let (overseer, crew, _d, llm) = overseeing_on(dir.path(), d, "ok", "", &[], HOURLY).await;
+        assert!(!overseer.tools.has("crew.inside"));
+        write_config(&overseer, "[oversight]\nenabled = true\n");
+        dm_turn(&crew, &overseer).await;
+        let offered = offered(&llm).await;
+        assert!(offered.iter().any(|t| t == "crew_inside"), "{offered:?}");
+    })
+    .await;
+}
+
+/// A boss a save moves from Watch to Act has its Act tools in its next
+/// turn, with no tick due.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_a_save_moves_to_act_has_its_act_tools_in_its_next_turn() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let watch = "[oversight]\nenabled = true\n";
+        let (overseer, crew, _d, llm) =
+            overseeing_on(dir.path(), d, "ok", watch, &[], HOURLY).await;
+        assert!(overseer.tools.has("crew.inside") && !overseer.tools.has("crew.nudge"));
+        write_config(&overseer, "[oversight]\nenabled = true\nlevel = \"act\"\n");
+        dm_turn(&crew, &overseer).await;
+        let offered = offered(&llm).await;
+        assert!(offered.iter().any(|t| t == "crew_nudge"), "{offered:?}");
+    })
+    .await;
+}
+
+/// An agent whose settings say it oversees, but that no sync makes a boss
+/// (its group isn't one of the sidebar's, or a newer boss has its scope),
+/// takes its turns without waiting on a sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_no_sync_makes_a_boss_never_waits_for_one() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (older, _) = agent(dir.path(), "older", "ok").await;
+        write_config(&older, "[oversight]\nenabled = true\n");
+        let (elsewhere, _) = agent(dir.path(), "elsewhere", "ok").await;
+        write_config(
+            &elsewhere,
+            "[oversight]\nenabled = true\ngroup = \"nowhere\"\n",
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let d = desk(pool, dir.path()).await;
+        let watch = "[oversight]\nenabled = true\n";
+        let others = [Arc::clone(&older), Arc::clone(&elsewhere)];
+        let (_overseer, crew, _d, _llm) =
+            overseeing_on(dir.path(), d, "ok", watch, &others, HOURLY).await;
+        for s in &others {
+            let at = std::time::Instant::now();
+            dm_turn(&crew, s).await;
+            assert!(
+                at.elapsed() < Duration::from_secs(10),
+                "{} waited {:?}",
+                s.agent_id.as_str(),
+                at.elapsed()
+            );
+        }
     })
     .await;
 }

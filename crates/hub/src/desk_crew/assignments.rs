@@ -36,6 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
@@ -226,24 +227,81 @@ pub(crate) fn order_properties(with_job: bool, urgent: bool) -> Value {
     p
 }
 
-/// A reservation made for an order about to be sent.
-#[derive(Debug, Clone)]
+/// How long a send is let run before a look takes it as hung and settles
+/// it as any other left being sent.
+const SEND_HUNG: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Each send under way: how many hold it, since when.
+type Holds = Arc<Mutex<HashMap<Uuid, (usize, std::time::Instant)>>>;
+
+/// The assignments this hub is sending now: what a look settles as left
+/// being sent ([`workforce_desk::DeskStore::assignments_reconcile`]) is
+/// never one of them, unless its send has run past [`SEND_HUNG`].
+#[derive(Default)]
+pub(super) struct Sending(Holds);
+
+impl Sending {
+    /// `id` is being sent until every hold this gives of it is dropped.
+    fn hold(&self, id: Uuid) -> Sends {
+        self.0
+            .lock()
+            .entry(id)
+            .and_modify(|(n, _)| *n += 1)
+            .or_insert((1, std::time::Instant::now()));
+        Sends {
+            id,
+            of: Arc::clone(&self.0),
+        }
+    }
+
+    fn now(&self) -> Vec<Uuid> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|(_, (_, since))| since.elapsed() < SEND_HUNG)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+}
+
+/// One hold of an assignment of [`Sending`], let go however its send ends.
+pub(super) struct Sends {
+    id: Uuid,
+    of: Holds,
+}
+
+impl Drop for Sends {
+    fn drop(&mut self) {
+        if let std::collections::hash_map::Entry::Occupied(mut held) = self.of.lock().entry(self.id)
+        {
+            held.get_mut().0 -= 1;
+            if held.get().0 == 0 {
+                held.remove();
+            }
+        }
+    }
+}
+
+/// A reservation made for an order about to be sent, being sent while it
+/// is held.
 pub(super) struct Reservation {
     pub id: Uuid,
     /// What Desk adds to the order: the guard to check first.
     pub guard: Option<String>,
     /// Kept for a session the order starts: its id once started.
     pub starts: bool,
+    _sends: Sends,
 }
 
 /// A relayed order kept here before it goes to its machine: its row, and
-/// what to add to what it says.
+/// what to add to what it says; being sent while it is held.
 pub(super) struct Relayed {
     pub id: Uuid,
     pub guard: Option<&'static str>,
     /// Held for its old holder's stand-down, not relayed now: what the boss
     /// is told.
     pub held: Option<String>,
+    _sends: Sends,
 }
 
 /// What [`CrewHub::assign_before`] decided.
@@ -650,6 +708,7 @@ impl CrewHub {
                 id,
                 guard: None,
                 starts: false,
+                _sends: self.sending.hold(id),
             }));
         }
         let boss = by.party.id.as_str();
@@ -727,6 +786,7 @@ impl CrewHub {
                 moving = Some(old.clone());
             }
         }
+        let sends = self.sending.hold(a.id);
         let reserved = self
             .desk
             .store()
@@ -771,6 +831,7 @@ impl CrewHub {
                 id: a.id,
                 guard,
                 starts: s.is_none(),
+                _sends: sends,
             }));
         };
         let held = self
@@ -785,6 +846,7 @@ impl CrewHub {
             id: a.id,
             guard,
             starts: s.is_none(),
+            _sends: sends,
         }))
     }
 
@@ -1124,6 +1186,7 @@ impl CrewHub {
             (Some(o), None) if o.session == a.session => format!("replaced by {}", short(a.id)),
             _ => format!("moved to {name}; its holder had gone"),
         };
+        let sends = self.sending.hold(a.id);
         match self
             .desk
             .store()
@@ -1146,6 +1209,7 @@ impl CrewHub {
             id: a.id,
             guard: old.is_some().then_some(CHECK_FIRST),
             held,
+            _sends: sends,
         }))
     }
 
@@ -1284,6 +1348,7 @@ impl CrewHub {
     /// picture as it was when it was held; if the picture moved, the boss
     /// decides again. One relayed to a machine is relayed now.
     pub(super) async fn release_held(self: &Arc<Self>, id: Uuid, answer: Option<String>) {
+        let _sends = self.sending.hold(id);
         let store = self.desk.store();
         let Ok(Some(a)) = store.assignment_release(id, answer.as_deref()).await else {
             return;
@@ -1671,7 +1736,10 @@ impl CrewHub {
         let store = self.desk.store();
         let now = Utc::now();
         let minute = chrono::TimeDelta::from_std(self.timing.minute).unwrap_or_default();
-        if let Err(e) = store.assignments_reconcile(now - minute * 2).await {
+        if let Err(e) = store
+            .assignments_reconcile(now - minute * 2, &self.sending.now())
+            .await
+        {
             tracing::warn!(error = %format!("{e:#}"), "assignments left being sent couldn't be settled");
         }
         if let Ok(gone) = store.assignments_never_went_in().await {
@@ -1862,7 +1930,7 @@ impl CrewHub {
     pub(super) async fn assignments_after_restart(&self, now: DateTime<Utc>) {
         let store = self.desk.store();
         match store
-            .assignments_reconcile(now - chrono::TimeDelta::minutes(2))
+            .assignments_reconcile(now - chrono::TimeDelta::minutes(2), &self.sending.now())
             .await
         {
             Ok(settled) if !settled.is_empty() => {

@@ -316,6 +316,7 @@ fn a_wait_in_no_process_desk_sees_only_has_the_boss_look() {
     let t = Thresholds {
         quiet: chrono::Duration::minutes(30),
         stall: chrono::Duration::minutes(60),
+        fresh: chrono::Duration::seconds(90),
     };
     let stall = |g: &Glance| {
         sight::verdict(
@@ -338,6 +339,64 @@ fn a_wait_in_no_process_desk_sees_only_has_the_boss_look() {
             .ends_with("Look inside (crew.inside) to see whether it still works there."),
         "{s:?}"
     );
+}
+
+/// A machine's glance is judged in its own clock, however far this hub's
+/// is off: still only once it has been kept past fresh without a newer
+/// one, and for as long as that.
+#[test]
+fn a_machines_glance_kept_without_a_newer_one_is_judged_on_in_its_own_clock() {
+    use super::super::inside::machine_now;
+    use workforce_desk::sight::{self, Glance, Kind, Reading, StallKind, Thresholds};
+    let skewed = chrono::Utc::now() - chrono::Duration::days(1);
+    let g = Glance {
+        reading: Reading {
+            kind: Kind::Remote,
+            words: "connected to devbox over ssh".into(),
+            since: skewed,
+            by: None,
+            on: Some("devbox".into()),
+            pid: Some(7),
+            call: None,
+        },
+        open_call: None,
+        transcript: None,
+        cpu_active_at: Some(skewed),
+        output_at: Some(skewed),
+        output: None,
+        background: 0,
+        settled: true,
+        since: skewed,
+        as_of: Some(skewed),
+        aged: false,
+        workspace: None,
+        stall: None,
+    };
+    let t = Thresholds {
+        quiet: chrono::Duration::minutes(5),
+        stall: chrono::Duration::minutes(60),
+        fresh: chrono::Duration::seconds(90),
+    };
+    let kept = |secs| {
+        sight::verdict(
+            &g,
+            workforce_desk::model::SessionState::Working,
+            machine_now(&g, Duration::from_secs(secs)),
+            t,
+        )
+    };
+    assert_eq!(kept(0), None, "moving as it was given");
+    assert_eq!(kept(60), None, "late within fresh");
+    let s = kept(20 * 60).unwrap();
+    assert_eq!((s.kind, s.since), (StallKind::Still, skewed));
+    assert!(
+        s.words.starts_with("nothing has moved for 18 min: "),
+        "{}",
+        s.words
+    );
+    let unsampled = Glance { as_of: None, ..g };
+    let now = machine_now(&unsampled, Duration::from_secs(60));
+    assert!((chrono::Utc::now() - now).num_seconds().abs() < 5);
 }
 
 #[test]

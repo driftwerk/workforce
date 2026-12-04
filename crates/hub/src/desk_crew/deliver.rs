@@ -188,6 +188,7 @@ impl CrewHub {
         theirs: Option<String>,
         told: Option<&str>,
     ) -> Result<Ran> {
+        self.tooled(service).await;
         let agent_id = service.agent_id.as_str();
         let in_dm = channel == DESK_CHANNEL;
         // The session a DM already open is on: not rolled over here, or an

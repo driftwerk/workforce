@@ -56,6 +56,8 @@ pub(crate) enum Unrecorded {
     NoVerdict,
     /// Its folder, or the pull request, moved on from what it reviewed.
     Moved(String),
+    /// It moved on while it was read (a turn begun): read once it rests.
+    Moving,
     No(String),
 }
 
@@ -63,6 +65,7 @@ impl std::fmt::Display for Unrecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NoVerdict => NO_VERDICT,
+            Self::Moving => "It moved on while it was read: record it once its turn has ended.",
             Self::Moved(why) | Self::No(why) => why,
         })
     }
@@ -684,6 +687,13 @@ impl CrewHub {
             .unwrap_or_default()
             .to_string();
         let clean = verdict_at(&reply, &folder, &head)?;
+        if self
+            .desk
+            .view(id)
+            .is_ok_and(|now| now.updated_at != v.updated_at)
+        {
+            return Err(Unrecorded::Moving);
+        }
         let review = PrReview {
             boss: boss.to_string(),
             pr,

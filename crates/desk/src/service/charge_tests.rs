@@ -1881,6 +1881,7 @@ async fn a_review_session_is_asked_for_its_verdict_and_linked_to_its_pull_reques
                 head_sha: Some(head.clone()),
                 for_session: Some(work),
                 settled: false,
+                recorded: false,
             })
         );
 

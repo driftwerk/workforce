@@ -896,9 +896,13 @@ impl CrewHub {
                 }
             };
             let key = plan.as_ref().map_or("A review", |(_, k)| k.as_str());
+            // Recorded, its close refused: only its close is left.
+            if l.recorded {
+                self.close_settled(service, o, &r, &l.pr, head).await;
+                continue;
+            }
             match self.record_of(service, boss, r.id).await {
                 Ok((done, said)) => {
-                    self.settle_review(r.id).await;
                     match (done.clean, &plan, l.for_session) {
                         (true, Some((id, key)), _) if full => {
                             let draft = self
@@ -915,6 +919,7 @@ impl CrewHub {
                             self.changes_asked(
                                 service,
                                 o,
+                                r.id,
                                 *id,
                                 key,
                                 work,
@@ -926,8 +931,15 @@ impl CrewHub {
                         }
                         _ => {}
                     }
-                    self.close_review(service, o, &r, &l.pr, head).await;
+                    // Kept once its plan is told: a restart between the
+                    // two tells it again, never not at all.
+                    if let Err(e) = self.desk.store().pr_review_recorded(r.id).await {
+                        tracing::info!(session = %r.id, error = %e, "a recorded review is looked at again next look");
+                        continue;
+                    }
+                    self.close_settled(service, o, &r, &l.pr, head).await;
                 }
+                Err(Unrecorded::Moving) => {}
                 Err(Unrecorded::NoVerdict) if closed => {
                     self.settle_review(r.id).await;
                     tell(format!(
@@ -966,8 +978,7 @@ impl CrewHub {
                 }
                 Err(Unrecorded::Moved(why)) => {
                     tracing::info!(session = %r.id, %why, "a review of a head that moved on is closed");
-                    self.settle_review(r.id).await;
-                    self.close_review(service, o, &r, &l.pr, head).await;
+                    self.close_settled(service, o, &r, &l.pr, head).await;
                 }
                 // Given up on, its boss is told, and Desk is done with it:
                 // nothing holds it open any more.
@@ -1017,14 +1028,18 @@ impl CrewHub {
         }
     }
 
-    /// Gives ticket `key`'s session `work` the changes its review of `pr` at
-    /// `head` asked for (`said`, its reviewer's final reply), as its boss,
-    /// and tells plan `id`'s turn.
+    /// Gives ticket `key`'s session `work` the changes its review session
+    /// `review` of `pr` at `head` asked for (`said`, its reviewer's final
+    /// reply), as its boss, and tells plan `id`'s turn: once a review, as
+    /// its link keeps once it is told
+    /// ([`workforce_desk::store::DeskStore::pr_review_recorded`]), and once
+    /// a hub run should that fail to keep.
     #[allow(clippy::too_many_arguments)]
-    async fn changes_asked(
+    pub(super) async fn changes_asked(
         &self,
         service: &Arc<AgentService>,
         o: &Oversight,
+        review: Uuid,
         id: Uuid,
         key: &str,
         work: Uuid,
@@ -1032,6 +1047,15 @@ impl CrewHub {
         head: &str,
         said: &str,
     ) {
+        // Once a hub run too, should keeping it told fail.
+        if !self
+            .plan_watch
+            .lock()
+            .done
+            .insert(format!("changes:{review}"))
+        {
+            return;
+        }
         let action = Action::Nudge {
             to: Target::Session(work),
             message: review::changes_message(pr, head, said),
@@ -1064,7 +1088,7 @@ impl CrewHub {
         r: &workforce_desk::model::SessionView,
         pr: &PrRef,
         head: &str,
-    ) {
+    ) -> bool {
         let closed = match r.state {
             SessionState::Closed => Ok(()),
             _ => {
@@ -1081,9 +1105,40 @@ impl CrewHub {
                 {
                     tracing::info!(session = %r.id, error = %e, "a closed review's worktree stays");
                 }
+                true
             }
-            Ok(()) => {}
-            Err(why) => tracing::info!(session = %r.id, %why, "a review session stays open"),
+            Ok(()) => true,
+            Err(why) => {
+                tracing::info!(session = %r.id, %why, "a review session stays open");
+                false
+            }
+        }
+    }
+
+    /// Desk is done with review session `r`, and closes it
+    /// ([`Self::close_review`]). A close refused while it moved on since it
+    /// was read (a turn begun) is tried again once it rests: Desk isn't
+    /// done with it until then.
+    async fn close_settled(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        r: &workforce_desk::model::SessionView,
+        pr: &PrRef,
+        head: &str,
+    ) {
+        self.settle_review(r.id).await;
+        if self.close_review(service, o, r, pr, head).await {
+            return;
+        }
+        let settle = *self.close_settle.lock();
+        let rests = self.desk.view(r.id).is_ok_and(|now| {
+            now.updated_at == r.updated_at && super::closing::at_rest(&now, Utc::now(), settle)
+        });
+        if !rests {
+            if let Err(e) = self.desk.store().pr_review_unsettle(r.id).await {
+                tracing::info!(session = %r.id, error = %e, "a review whose close was refused stays settled");
+            }
         }
     }
 

@@ -274,6 +274,7 @@ mod tests {
         let t = crate::sight::Thresholds {
             quiet: chrono::Duration::zero(),
             stall: chrono::Duration::zero(),
+            fresh: chrono::Duration::zero(),
         };
         let s = crate::sight::verdict(&g, crate::model::SessionState::Done, now, t).unwrap();
         assert_eq!(s.words, "its PR's CI failed");
