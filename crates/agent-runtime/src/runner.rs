@@ -2053,12 +2053,13 @@ fn unknown_tool_outcome(
     via_call: bool,
     input: &serde_json::Value,
     registry: &ToolRegistry,
+    access: &ToolAccessSnapshot,
 ) -> ToolOutcome {
     unrun_outcome(
         tool_use_id.to_string(),
         recorded_name(tool, via_call),
         input.clone(),
-        tool_not_found_message(tool, registry),
+        turn_tool_not_found_message(tool, registry, access),
     )
 }
 
@@ -4163,7 +4164,14 @@ impl AgentRunner {
                 }
                 ToolResult::failure(NO_LONGER_PERMITTED, 0)
             }
-            None => ToolResult::failure(tool_not_found_message(tool_name, &self.tools), 0),
+            None => ToolResult::failure(
+                turn_tool_not_found_message(
+                    tool_name,
+                    &self.tools,
+                    &self.tool_access.snapshot().for_a_turn(),
+                ),
+                0,
+            ),
             Some(tool) => {
                 // Sink calls need marker → cleartext substitution at execution
                 // time; the transcript keeps `input`, markers intact.
@@ -4859,8 +4867,14 @@ impl AgentRunner {
                     }
                 }
                 if !self.tools.has(&tool_name) {
-                    let outcome =
-                        unknown_tool_outcome(tool_use_id, &tool_name, via_call, input, &self.tools);
+                    let outcome = unknown_tool_outcome(
+                        tool_use_id,
+                        &tool_name,
+                        via_call,
+                        input,
+                        &self.tools,
+                        &access_snapshot,
+                    );
                     join_set.spawn(async move { outcome });
                     continue;
                 }
@@ -6194,8 +6208,14 @@ impl AgentRunner {
                     }
                 }
                 if !self.tools.has(&tool_name) {
-                    let outcome =
-                        unknown_tool_outcome(tool_use_id, &tool_name, via_call, input, &self.tools);
+                    let outcome = unknown_tool_outcome(
+                        tool_use_id,
+                        &tool_name,
+                        via_call,
+                        input,
+                        &self.tools,
+                        &access_snapshot,
+                    );
                     join_set.spawn(async move { outcome });
                     continue;
                 }
@@ -7383,11 +7403,13 @@ fn permitted_definitions(
     registry
         .definitions()
         .into_iter()
-        .filter(|def| {
-            !access.is_blocked(&def.name)
-                && crate::llm::mcp_workspace::is_tool_visible(&to_llm_name(&def.name))
-        })
+        .filter(|def| permits(access, &def.name))
         .collect()
+}
+
+/// Whether a caller with `access` may use the tool registered as `name`.
+fn permits(access: &ToolAccessSnapshot, name: &str) -> bool {
+    !access.is_blocked(name) && crate::llm::mcp_workspace::is_tool_visible(&to_llm_name(name))
 }
 
 /// The tools a turn offers the model: its plan and the definitions it
@@ -7666,6 +7688,22 @@ fn declares_action(schema: &serde_json::Value, action: &str) -> bool {
 /// The error handed back for an unresolvable tool name, with the hint that
 /// lets the model's next round correct itself instead of retrying the miss.
 pub fn tool_not_found_message(name: &str, registry: &ToolRegistry) -> String {
+    with_not_found_hint(
+        format!("Tool '{name}' not found"),
+        name,
+        registry,
+        &ToolAccessSnapshot::default(),
+    )
+}
+
+/// [`tool_not_found_message`] for a call in a turn: it offers only the tools
+/// `access` leaves the turn, and in a whitelisted run says the run was not
+/// given the tool.
+pub(crate) fn turn_tool_not_found_message(
+    name: &str,
+    registry: &ToolRegistry,
+    access: &ToolAccessSnapshot,
+) -> String {
     let lead = match tool_whitelist() {
         Some(_) => format!(
             "`{}` is not one of the tools this run was given. Use one you were given; if \
@@ -7674,20 +7712,37 @@ pub fn tool_not_found_message(name: &str, registry: &ToolRegistry) -> String {
         ),
         None => format!("Tool '{name}' not found"),
     };
-    match not_found_hint(&to_llm_name(name), registry) {
+    with_not_found_hint(lead, name, registry, access)
+}
+
+fn with_not_found_hint(
+    lead: String,
+    name: &str,
+    registry: &ToolRegistry,
+    access: &ToolAccessSnapshot,
+) -> String {
+    match not_found_hint(&to_llm_name(name), registry, access) {
         Some(hint) => format!("{lead}. {hint}"),
         None => lead,
     }
 }
 
-/// What to offer after a miss: the actions of an action-dispatch tool the
-/// name flattened onto, else the tools of its namespace, else the registered
-/// names closest to it.
-fn not_found_hint(canonical: &str, registry: &ToolRegistry) -> Option<String> {
+/// What to offer after a miss, among the tools `access` permits: the actions
+/// of an action-dispatch tool the name flattened onto, else the tools of its
+/// namespace, else the registered names closest to it.
+fn not_found_hint(
+    canonical: &str,
+    registry: &ToolRegistry,
+    access: &ToolAccessSnapshot,
+) -> Option<String> {
     let namespace = canonical.split('_').next().filter(|ns| !ns.is_empty())?;
-    if let Some(actions) = registry.get(namespace).and_then(|tool| {
-        declared_actions(&tool.input_schema()).filter(|actions| !actions.is_empty())
-    }) {
+    if let Some(actions) = registry
+        .get(namespace)
+        .filter(|_| permits(access, namespace))
+        .and_then(|tool| {
+            declared_actions(&tool.input_schema()).filter(|actions| !actions.is_empty())
+        })
+    {
         return Some(format!(
             "`{namespace}` takes an `action`: {}",
             actions.join(", ")
@@ -7696,6 +7751,7 @@ fn not_found_hint(canonical: &str, registry: &ToolRegistry) -> Option<String> {
     let registered: Vec<String> = registry
         .names()
         .iter()
+        .filter(|registered| permits(access, registered))
         .map(|registered| to_llm_name(registered))
         .collect();
     let mut siblings: Vec<&str> = registered
@@ -7713,23 +7769,34 @@ fn not_found_hint(canonical: &str, registry: &ToolRegistry) -> Option<String> {
 }
 
 /// The registered names sharing at least [`CLOSEST_TOOL_PREFIX`] leading
-/// characters with `canonical`, the part a garbled name keeps: the longest
-/// shared prefix first, then the most alike by Jaro-Winkler, ties by name.
+/// characters with `canonical`, in any case, the part a garbled name keeps:
+/// the longest shared prefix first, then the most alike by Jaro-Winkler, ties
+/// by name.
 fn closest_names<'a>(canonical: &str, registered: &'a [String]) -> Vec<&'a str> {
     let wanted = canonical.to_lowercase();
     let mut scored: Vec<(usize, f64, &str)> = registered
         .iter()
         .map(|name| {
+            let lowered = name.to_lowercase();
             let shared = wanted
                 .chars()
-                .zip(name.chars())
+                .zip(lowered.chars())
                 .take_while(|(a, b)| a == b)
                 .count();
-            (shared, strsim::jaro_winkler(&wanted, name), name.as_str())
+            (
+                shared,
+                strsim::jaro_winkler(&wanted, &lowered),
+                name.as_str(),
+            )
         })
         .filter(|(shared, ..)| *shared >= CLOSEST_TOOL_PREFIX)
         .collect();
-    scored.sort_by(|(p, s, n), (q, t, m)| q.cmp(p).then(t.total_cmp(s)).then_with(|| n.cmp(m)));
+    scored.sort_by(|(shared_a, alike_a, name_a), (shared_b, alike_b, name_b)| {
+        shared_b
+            .cmp(shared_a)
+            .then(alike_b.total_cmp(alike_a))
+            .then_with(|| name_a.cmp(name_b))
+    });
     scored.into_iter().map(|(.., name)| name).collect()
 }
 
@@ -13278,8 +13345,6 @@ mod tests {
 
     #[test]
     fn the_closest_names_come_best_first() {
-        let message = tool_not_found_message("metabase_searh", &registry_with(&["jira.search"]));
-        assert_eq!(message, "Tool 'metabase_searh' not found");
         let message = tool_not_found_message("metabse_search", &metabase_registry());
         assert!(
             message.starts_with("Tool 'metabse_search' not found. Did you mean: metabase_search,"),
@@ -13287,19 +13352,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_name_alike_only_past_its_start_is_not_offered() {
+        let message = tool_not_found_message("metabase_searh", &registry_with(&["jira.search"]));
+        assert_eq!(message, "Tool 'metabase_searh' not found");
+    }
+
+    #[test]
+    fn the_closest_names_are_matched_in_any_case() {
+        let message =
+            tool_not_found_message("metabole_placeholder", &registry_with(&["Metabase.Search"]));
+        assert_eq!(
+            message,
+            "Tool 'metabole_placeholder' not found. Did you mean: Metabase_Search?"
+        );
+    }
+
+    #[test]
+    fn not_found_never_offers_a_tool_the_turn_cannot_use() {
+        let _g = crate::llm::mcp_workspace::lock_and_clear_for_test();
+        crate::llm::mcp_workspace::set_member("crm-prod", "crm", "prod", true);
+        crate::llm::mcp_workspace::set_member("crm-staging", "crm", "staging", false);
+        let reg = registry_with(&[
+            "metabase.search",
+            "metabase.card_get",
+            "mcp.crm-prod.search",
+            "mcp.crm-staging.search",
+        ]);
+        reg.register(action_tool("notes", &["write_human"]));
+        let access = ToolAccessSnapshot::new(HashMap::from([
+            ("metabase.card_get".to_string(), "hidden".to_string()),
+            ("notes".to_string(), "hidden".to_string()),
+        ]));
+        let offered = |name: &str| turn_tool_not_found_message(name, &reg, &access);
+        assert_eq!(
+            offered("metabase_card_list"),
+            "Tool 'metabase_card_list' not found. Did you mean: metabase_search?"
+        );
+        assert_eq!(
+            offered("metabole_placeholder"),
+            "Tool 'metabole_placeholder' not found. Did you mean: metabase_search?"
+        );
+        assert_eq!(
+            offered("mcp_crm_search"),
+            "Tool 'mcp_crm_search' not found. Did you mean: mcp_crm-prod_search?"
+        );
+        assert_eq!(
+            offered("notes_delete_everything"),
+            "Tool 'notes_delete_everything' not found"
+        );
+    }
+
     #[tokio::test]
     async fn not_found_in_a_whitelisted_run_says_the_run_was_not_given_it() {
-        let message = with_tool_whitelist(
+        let reg = metabase_registry();
+        let (turn, outside) = with_tool_whitelist(
             Some(ToolWhitelist::for_turn(&["metabase.search".to_string()])),
-            async { tool_not_found_message("metabole_placeholder", &metabase_registry()) },
+            async {
+                (
+                    turn_tool_not_found_message(
+                        "metabole_placeholder",
+                        &reg,
+                        &ToolAccessSnapshot::default(),
+                    ),
+                    tool_not_found_message("metabole_placeholder", &reg),
+                )
+            },
         )
         .await;
         assert!(
-            message
-                .starts_with("`metabole_placeholder` is not one of the tools this run was given."),
-            "{message}"
+            turn.starts_with("`metabole_placeholder` is not one of the tools this run was given."),
+            "{turn}"
         );
-        assert!(message.contains("Did you mean: metabase_"), "{message}");
+        assert!(turn.contains("Did you mean: metabase_"), "{turn}");
+        assert!(
+            outside.starts_with("Tool 'metabole_placeholder' not found. Did you mean: metabase_"),
+            "{outside}"
+        );
     }
 
     /// A made-up name called after outside content armed the turn is answered

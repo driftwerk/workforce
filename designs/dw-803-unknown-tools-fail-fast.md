@@ -39,8 +39,8 @@ The code then made them worse in two ways:
 
 1. **Every loop checks the name before gating.** The existing `tool_call` check becomes a check on every call, in the same place, before `ToolStart` and the gates: `self.tools.get(&tool_name).is_none()`. This applies in both runner loops and in the chat loop. A call through `tool_call` is still recorded as `tool.call`, and a direct call is recorded under the name the model used. Both get the same message. So a name that isn't registered never reaches policy, the guard or an approval card. The gate (`gate_tool_call`) stays unchanged. Its other callers already resolve the tool before gating: `mcp_gate` is handed the `Arc<dyn Tool>`, `program` refuses a name the registry lacks, and `monitor::invoke` refuses it in `unattended_refusal`.
 
-2. **One message for a missing tool.** `unknown_call_message` is folded into `tool_not_found_message(name, registry)`, so the two paths can't drift apart:
-   - The opening line is `Tool 'x' not found`. In a run limited to a whitelist (`tool_whitelist()`), the opening line instead says that `x` isn't one of the tools this run was given, and that the run's `tools` would have to name it.
+2. **One message for a missing tool.** `unknown_call_message` is folded into `turn_tool_not_found_message(name, registry, access)`, which every call in a turn uses (both runner loops, the chat loop, `seed_call` and `execute_gated`), so the paths can't drift apart. `tool_not_found_message(name, registry)` stays for callers outside a turn (the advisor loop, the hub's MCP server):
+   - The opening line is `Tool 'x' not found`. In a turn limited to a whitelist (`tool_whitelist()`), the opening line instead says that `x` isn't one of the tools this run was given, and that the run's `tools` would have to name it. Callers outside a turn never say this, since their tool set isn't the run's `tools`.
    - Then comes the hint, which is the first of these that applies: the actions of an action-dispatch tool with that namespace, as today; the same-namespace tools, as today; or, new, the closest registered names.
 
 3. **Closest names by the prefix the name kept.** The made-up names keep the start of a real one (`metab…`, `metabase…`) and invent the rest, often a long tail like `_placeholder`. An overall similarity score is swamped by that tail: Jaro-Winkler gives its prefix boost only above a Jaro of 0.7, which `metabchampionship_placeholder` doesn't reach. So candidates are the registered LLM names that share at least `CLOSEST_TOOL_PREFIX` (4) leading characters with the missing name, compared in lower case. They are ranked by:
@@ -48,7 +48,7 @@ The code then made them worse in two ways:
    2. then `strsim::jaro_winkler`, so `metabse_search` offers `metabase_search` first;
    3. then the name.
 
-   The list is capped at `TOOL_NOT_FOUND_SUGGESTIONS`. `strsim` 0.11 is already in `Cargo.lock` through `clap`. It is added as a workspace dependency, so no third hand-written string distance is added beside `sift::suggest` and `workflow_runtime::levenshtein`. A name that shares no such prefix (`invented_tool`) still gets the bare message. Suggestions come from the caller's registry, which is the run's own tools in a whitelisted run, so they only name tools the model can call. If a suggested tool is in the catalogue but not loaded, calling it loads it, as it does today.
+   The list is capped at `TOOL_NOT_FOUND_SUGGESTIONS`. `strsim` 0.11 is already in `Cargo.lock` through `clap`. It is added as a workspace dependency, so no third hand-written string distance is added beside `sift::suggest` and `workflow_runtime::levenshtein`. Names are compared in lower case on both sides and offered as registered. A name that shares no such prefix (`invented_tool`) still gets the bare message. Suggestions come from the caller's registry, which is the run's own tools in a whitelisted run, filtered by the same check that decides what the turn is offered (`permits`: not blocked by the turn's access snapshot, which also blocks program-only tools, and not a dormant MCP workspace member). This applies to all three hints, so they only name tools the model can call. If a suggested tool is in the catalogue but not loaded, calling it loads it, as it does today.
 
 ## Not changed
 
@@ -61,7 +61,9 @@ The code then made them worse in two ways:
   - `metabole_placeholder`, `metabaseDummy` and `metabollect` against a registry with `metabase.*` and unrelated tools: each message names `metabase_` tools only, longest shared prefix first, capped;
   - `invented_tool` with nothing close stays bare;
   - the existing namespace, action and cap tests still pass;
-  - in a whitelisted scope, the opening line names the run's tools.
+  - in a whitelisted scope, the turn's opening line names the run's tools and the access-free form does not;
+  - a tool blocked by the turn's access or in a dormant MCP workspace is never offered, as a sibling, a closest name or an action tool;
+  - a registered name in mixed case is matched.
 - R/runner.rs, a runner test with the content guard armed: a scripted provider makes a direct call to `metabole_placeholder` after outside content. The turn gets the not-found result naming `metabase_…`, no approval is asked, the guard records no hold, and the turn goes on to its next round.
 - The existing `tool_call` unknown-name tests now expect the unified message.
 - The runner's approval-routing and capability-gate tests called tools they never registered (`bulk_rows`, `gated_tool`), so they relied on an unknown name reaching the gates. They now register the tools they call.

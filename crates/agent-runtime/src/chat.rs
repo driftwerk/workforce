@@ -259,7 +259,11 @@ impl ChatSession {
                 }
 
                 if !self.tools.has(&tool_name) {
-                    let message = crate::runner::tool_not_found_message(&tool_name, &self.tools);
+                    let message = crate::runner::turn_tool_not_found_message(
+                        &tool_name,
+                        &self.tools,
+                        &access_snapshot,
+                    );
                     tool_invocations.push(ToolInvocation {
                         tool_name: crate::runner::recorded_name(&tool_name, via_call),
                         input: (*input).clone(),
@@ -443,7 +447,11 @@ impl ChatSession {
                             } else {
                                 tool_results.push((
                                     tool_use_id.to_string(),
-                                    crate::runner::tool_not_found_message(&tool_name, &self.tools),
+                                    crate::runner::turn_tool_not_found_message(
+                                        &tool_name,
+                                        &self.tools,
+                                        &access_snapshot,
+                                    ),
                                     true,
                                 ));
                             }
