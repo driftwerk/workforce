@@ -38,6 +38,7 @@ futures = { workspace = true }
 htmd = { workspace = true }
 url = { workspace = true }
 regex = { workspace = true }
+strsim = { workspace = true }
 ignore = { workspace = true }
 once_cell = { workspace = true }
 rand = { workspace = true }

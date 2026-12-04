@@ -57,8 +57,11 @@ const TOOL_CALL_NAME_KEYS: [&str; 3] = ["name", "tool", "tool_name"];
 /// Keys under which a text-form tool call may carry the input object.
 const TOOL_CALL_INPUT_KEYS: [&str; 3] = ["input", "arguments", "params"];
 
-/// Same-namespace alternatives offered alongside a "tool not found" error.
+/// Alternatives offered alongside a "tool not found" error.
 const TOOL_NOT_FOUND_SUGGESTIONS: usize = 5;
+/// Leading characters a registered name must share with a missing one to be
+/// offered in its place.
+const CLOSEST_TOOL_PREFIX: usize = 4;
 
 // ── Task-local session context ──────────────────────────────────────────────
 // Propagated through JoinSet::spawn so that tools can resolve the current
@@ -2034,29 +2037,43 @@ fn planned_outcome(
     )
 }
 
-/// What a `tool_call` naming no registered tool gets back.
-pub(crate) fn unknown_call_message(tool: &str) -> String {
-    match tool_whitelist() {
-        Some(_) => format!(
-            "`{}` is not one of the tools this run was given. Use one you were given; if \
-             `{tool}` is a real tool the run needs, its `tools` has to name it.",
-            to_llm_name(tool)
-        ),
-        None => format!(
-            "`{}` is not a tool. Load it with `{}` using its exact name from the tool catalogue.",
-            to_llm_name(tool),
-            to_llm_name(crate::tools::loading::LOAD_TOOL)
-        ),
+/// The name a call that ran no tool is recorded under: `tool.call` for one
+/// made through it, the name the model used otherwise.
+pub(crate) fn recorded_name(tool: &str, via_call: bool) -> String {
+    match via_call {
+        true => crate::tools::loading::CALL_TOOL.to_string(),
+        false => tool.to_string(),
     }
 }
 
-/// The outcome of a `tool_call` the runner could not unwrap.
-fn unwrap_failure(tool_use_id: String, input: serde_json::Value, message: String) -> ToolOutcome {
+/// The outcome of a call naming no registered tool: it reaches no gate.
+fn unknown_tool_outcome(
+    tool_use_id: &str,
+    tool: &str,
+    via_call: bool,
+    input: &serde_json::Value,
+    registry: &ToolRegistry,
+) -> ToolOutcome {
+    unrun_outcome(
+        tool_use_id.to_string(),
+        recorded_name(tool, via_call),
+        input.clone(),
+        tool_not_found_message(tool, registry),
+    )
+}
+
+/// The outcome of a call that ran no tool, recorded under `tool`.
+fn unrun_outcome(
+    tool_use_id: String,
+    tool: String,
+    input: serde_json::Value,
+    message: String,
+) -> ToolOutcome {
     (
         tool_use_id,
-        crate::tools::loading::CALL_TOOL.to_string(),
+        tool,
         input,
-        message.clone(),
+        message,
         serde_json::Value::Null,
         false,
         0,
@@ -4781,8 +4798,12 @@ impl AgentRunner {
                 let (llm_tool_name, input, via_call) = match unwrapped(llm_tool_name, input) {
                     Ok(call) => call,
                     Err(message) => {
-                        let outcome =
-                            unwrap_failure(tool_use_id.to_string(), (*input).clone(), message);
+                        let outcome = unrun_outcome(
+                            tool_use_id.to_string(),
+                            crate::tools::loading::CALL_TOOL.to_string(),
+                            (*input).clone(),
+                            message,
+                        );
                         join_set.spawn(async move { outcome });
                         continue;
                     }
@@ -4837,12 +4858,9 @@ impl AgentRunner {
                         continue;
                     }
                 }
-                if via_call && self.tools.get(&tool_name).is_none() {
-                    let outcome = unwrap_failure(
-                        tool_use_id.to_string(),
-                        input.clone(),
-                        unknown_call_message(&tool_name),
-                    );
+                if !self.tools.has(&tool_name) {
+                    let outcome =
+                        unknown_tool_outcome(tool_use_id, &tool_name, via_call, input, &self.tools);
                     join_set.spawn(async move { outcome });
                     continue;
                 }
@@ -6097,8 +6115,12 @@ impl AgentRunner {
                 let (llm_tool_name, input, via_call) = match unwrapped(llm_tool_name, input) {
                     Ok(call) => call,
                     Err(message) => {
-                        let outcome =
-                            unwrap_failure(tool_use_id.to_string(), (*input).clone(), message);
+                        let outcome = unrun_outcome(
+                            tool_use_id.to_string(),
+                            crate::tools::loading::CALL_TOOL.to_string(),
+                            (*input).clone(),
+                            message,
+                        );
                         join_set.spawn(async move { outcome });
                         continue;
                     }
@@ -6171,12 +6193,9 @@ impl AgentRunner {
                         continue;
                     }
                 }
-                if via_call && self.tools.get(&tool_name).is_none() {
-                    let outcome = unwrap_failure(
-                        tool_use_id.to_string(),
-                        input.clone(),
-                        unknown_call_message(&tool_name),
-                    );
+                if !self.tools.has(&tool_name) {
+                    let outcome =
+                        unknown_tool_outcome(tool_use_id, &tool_name, via_call, input, &self.tools);
                     join_set.spawn(async move { outcome });
                     continue;
                 }
@@ -7644,42 +7663,74 @@ fn declares_action(schema: &serde_json::Value, action: &str) -> bool {
     declared_actions(schema).is_some_and(|actions| actions.iter().any(|value| value == action))
 }
 
-/// The error handed back for an unresolvable tool name. Names registered under
-/// the same first segment are offered so the model's next round can self-correct
-/// instead of retrying the same miss.
+/// The error handed back for an unresolvable tool name, with the hint that
+/// lets the model's next round correct itself instead of retrying the miss.
 pub fn tool_not_found_message(name: &str, registry: &ToolRegistry) -> String {
-    let canonical = to_llm_name(name);
-    let namespace = canonical.split('_').next().unwrap_or_default();
-    if namespace.is_empty() {
-        return format!("Tool '{name}' not found");
+    let lead = match tool_whitelist() {
+        Some(_) => format!(
+            "`{}` is not one of the tools this run was given. Use one you were given; if \
+             `{name}` is a real tool the run needs, its `tools` has to name it",
+            to_llm_name(name)
+        ),
+        None => format!("Tool '{name}' not found"),
+    };
+    match not_found_hint(&to_llm_name(name), registry) {
+        Some(hint) => format!("{lead}. {hint}"),
+        None => lead,
     }
-    // A miss whose namespace IS an action-dispatch tool is the flattened-name
-    // mistake that got past the repair (an action the tool doesn't declare).
-    // Naming the tool alone would leave the model guessing again — name the
-    // actions it actually serves.
+}
+
+/// What to offer after a miss: the actions of an action-dispatch tool the
+/// name flattened onto, else the tools of its namespace, else the registered
+/// names closest to it.
+fn not_found_hint(canonical: &str, registry: &ToolRegistry) -> Option<String> {
+    let namespace = canonical.split('_').next().filter(|ns| !ns.is_empty())?;
     if let Some(actions) = registry.get(namespace).and_then(|tool| {
         declared_actions(&tool.input_schema()).filter(|actions| !actions.is_empty())
     }) {
-        return format!(
-            "Tool '{name}' not found. `{namespace}` takes an `action`: {}",
+        return Some(format!(
+            "`{namespace}` takes an `action`: {}",
             actions.join(", ")
-        );
+        ));
     }
-    let mut suggestions: Vec<String> = registry
+    let registered: Vec<String> = registry
         .names()
-        .into_iter()
-        .map(|registered| to_llm_name(&registered))
+        .iter()
+        .map(|registered| to_llm_name(registered))
+        .collect();
+    let mut siblings: Vec<&str> = registered
+        .iter()
+        .map(String::as_str)
         .filter(|registered| registered.split('_').next() == Some(namespace))
         .collect();
-    suggestions.sort();
+    siblings.sort_unstable();
+    let mut suggestions = match siblings.is_empty() {
+        false => siblings,
+        true => closest_names(canonical, &registered),
+    };
     suggestions.truncate(TOOL_NOT_FOUND_SUGGESTIONS);
-    match suggestions.is_empty() {
-        true => format!("Tool '{name}' not found"),
-        false => format!(
-            "Tool '{name}' not found. Did you mean: {}?",
-            suggestions.join(", ")
-        ),
-    }
+    (!suggestions.is_empty()).then(|| format!("Did you mean: {}?", suggestions.join(", ")))
+}
+
+/// The registered names sharing at least [`CLOSEST_TOOL_PREFIX`] leading
+/// characters with `canonical`, the part a garbled name keeps: the longest
+/// shared prefix first, then the most alike by Jaro-Winkler, ties by name.
+fn closest_names<'a>(canonical: &str, registered: &'a [String]) -> Vec<&'a str> {
+    let wanted = canonical.to_lowercase();
+    let mut scored: Vec<(usize, f64, &str)> = registered
+        .iter()
+        .map(|name| {
+            let shared = wanted
+                .chars()
+                .zip(name.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            (shared, strsim::jaro_winkler(&wanted, name), name.as_str())
+        })
+        .filter(|(shared, ..)| *shared >= CLOSEST_TOOL_PREFIX)
+        .collect();
+    scored.sort_by(|(p, s, n), (q, t, m)| q.cmp(p).then(t.total_cmp(s)).then_with(|| n.cmp(m)));
+    scored.into_iter().map(|(.., name)| name).collect()
 }
 
 /// The `action` enum an input schema declares, if it is an action-dispatch tool.
@@ -9634,7 +9685,7 @@ mod tests {
             Arc::new(MockToolUseProvider {
                 calls: std::sync::atomic::AtomicUsize::new(0),
             }),
-            Arc::new(ToolRegistry::new()),
+            Arc::new(registry_with(&["bulk_rows"])),
             policy,
         );
         let (tx, mut rx) = mpsc::channel(64);
@@ -9869,7 +9920,7 @@ mod tests {
             Arc::new(MockToolUseProvider {
                 calls: std::sync::atomic::AtomicUsize::new(0),
             }),
-            Arc::new(ToolRegistry::new()),
+            Arc::new(registry_with(&["bulk_rows"])),
             StubDecision::Routed(vec!["bob".to_string()], false),
             ask_all_policy(),
         );
@@ -10072,7 +10123,7 @@ mod tests {
     async fn non_progress_routed_approval_stops_before_executing_more_tools() {
         let (runner, deferred) = routed_runner(
             Arc::new(MockAlwaysToolUseProvider),
-            Arc::new(ToolRegistry::new()),
+            Arc::new(registry_with(&["gated_tool"])),
             StubDecision::Routed(vec!["bob".to_string()], false),
             ask_all_policy(),
         );
@@ -10094,7 +10145,7 @@ mod tests {
             Arc::new(MockToolUseProvider {
                 calls: std::sync::atomic::AtomicUsize::new(0),
             }),
-            Arc::new(ToolRegistry::new()),
+            Arc::new(registry_with(&["bulk_rows"])),
             StubDecision::DenyUnreachable,
             ask_all_policy(),
         );
@@ -10123,7 +10174,7 @@ mod tests {
             Arc::new(MockToolUseProvider {
                 calls: std::sync::atomic::AtomicUsize::new(0),
             }),
-            Arc::new(ToolRegistry::new()),
+            Arc::new(registry_with(&["bulk_rows"])),
             ask_all_policy(),
         );
         let result = run_non_progress_in_scope(&runner, "delete it").await;
@@ -10218,7 +10269,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_progress_routed_sibling_tools_still_execute() {
-        let tools = Arc::new(ToolRegistry::new());
+        let tools = Arc::new(registry_with(&["gated_tool"]));
         tools.register(Arc::new(SiblingEchoTool));
         let policy = Arc::new(
             workforce_policy::engine::PolicyEngine::from_yaml(
@@ -10296,7 +10347,7 @@ mod tests {
             Arc::new(MockToolUseProvider {
                 calls: std::sync::atomic::AtomicUsize::new(0),
             }),
-            Arc::new(ToolRegistry::new()),
+            Arc::new(registry_with(&["bulk_rows"])),
             policy,
         );
         let (tx, mut rx) = mpsc::channel(64);
@@ -13193,6 +13244,104 @@ mod tests {
             TOOL_NOT_FOUND_SUGGESTIONS + 1,
             "{message}"
         );
+    }
+
+    fn metabase_registry() -> ToolRegistry {
+        registry_with(&[
+            "metabase.dataset_query_native",
+            "metabase.search",
+            "metabase.card_get",
+            "metabase.card_list",
+            "memory",
+            "jira.search",
+            "vault.get",
+        ])
+    }
+
+    #[test]
+    fn not_found_offers_the_closest_names_when_its_namespace_has_none() {
+        let reg = metabase_registry();
+        for phantom in ["metabole_placeholder", "metabaseDummy", "metabollect"] {
+            let message = tool_not_found_message(phantom, &reg);
+            let offered = message
+                .strip_prefix(&format!("Tool '{phantom}' not found. Did you mean: "))
+                .and_then(|rest| rest.strip_suffix('?'))
+                .unwrap_or_else(|| panic!("{message}"));
+            let offered: Vec<&str> = offered.split(", ").collect();
+            assert_eq!(offered.len(), 4, "{message}");
+            assert!(
+                offered.iter().all(|name| name.starts_with("metabase_")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_closest_names_come_best_first() {
+        let message = tool_not_found_message("metabase_searh", &registry_with(&["jira.search"]));
+        assert_eq!(message, "Tool 'metabase_searh' not found");
+        let message = tool_not_found_message("metabse_search", &metabase_registry());
+        assert!(
+            message.starts_with("Tool 'metabse_search' not found. Did you mean: metabase_search,"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn not_found_in_a_whitelisted_run_says_the_run_was_not_given_it() {
+        let message = with_tool_whitelist(
+            Some(ToolWhitelist::for_turn(&["metabase.search".to_string()])),
+            async { tool_not_found_message("metabole_placeholder", &metabase_registry()) },
+        )
+        .await;
+        assert!(
+            message
+                .starts_with("`metabole_placeholder` is not one of the tools this run was given."),
+            "{message}"
+        );
+        assert!(message.contains("Did you mean: metabase_"), "{message}");
+    }
+
+    /// A made-up name called after outside content armed the turn is answered
+    /// as no such tool, naming the real ones: never weighed by the guard nor
+    /// put to a person.
+    async fn a_made_up_tool_fails_fast_after_outside_content(streaming: bool) {
+        let llm = ScriptedLoadingProvider::new(vec![
+            vec![("email_inbox", serde_json::json!({}))],
+            vec![("metabole_placeholder", serde_json::json!({}))],
+        ]);
+        let tools = metabase_registry();
+        tools.register(Arc::new(Inbox));
+        let runner =
+            make_runner_with_tools(Arc::clone(&llm) as Arc<dyn LlmProvider>, Arc::new(tools));
+        let guard = Arc::new(crate::security::monitor::ContentGuard::default());
+        let result =
+            with_content_guard(Some(Arc::clone(&guard)), run_either(&runner, streaming)).await;
+        assert_eq!(
+            records(&result),
+            [
+                ("email.inbox", "allow", true),
+                ("metabole_placeholder", "allow", false)
+            ]
+        );
+        assert!(guard.armed().is_some(), "the inbox read armed the turn");
+        let seen = llm.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "the turn went on past the miss");
+        let (content, _) = result_of(&seen[2].2, "tu_2_0");
+        assert!(
+            content.starts_with("Tool 'metabole_placeholder' not found. Did you mean: metabase_"),
+            "{content}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_made_up_tool_fails_fast_after_outside_content_in_the_plain_loop() {
+        a_made_up_tool_fails_fast_after_outside_content(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_made_up_tool_fails_fast_after_outside_content_when_streaming() {
+        a_made_up_tool_fails_fast_after_outside_content(true).await;
     }
 
     /// Records every call's prompt and can hold the first call open until the
@@ -16840,10 +16989,7 @@ issue?"#;
         let (unnamed, _) = result_of(&seen[1].2, "tu_1_2");
         assert!(unnamed.contains("`name`"));
         let (unknown, _) = result_of(&seen[1].2, "tu_1_3");
-        assert!(
-            unknown.starts_with("`vault_sett` is not a tool."),
-            "{unknown}"
-        );
+        assert_eq!(unknown, "Tool 'vault_sett' not found");
     }
 
     #[tokio::test]
