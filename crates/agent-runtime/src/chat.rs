@@ -258,10 +258,14 @@ impl ChatSession {
                     continue;
                 }
 
-                if via_call && self.tools.get(&tool_name).is_none() {
-                    let message = crate::runner::unknown_call_message(&tool_name);
+                if !self.tools.has(&tool_name) {
+                    let message = crate::runner::turn_tool_not_found_message(
+                        &tool_name,
+                        &self.tools,
+                        &access_snapshot,
+                    );
                     tool_invocations.push(ToolInvocation {
-                        tool_name: CALL_TOOL.to_string(),
+                        tool_name: crate::runner::recorded_name(&tool_name, via_call),
                         input: (*input).clone(),
                         output: serde_json::Value::Null,
                         success: false,
@@ -443,7 +447,11 @@ impl ChatSession {
                             } else {
                                 tool_results.push((
                                     tool_use_id.to_string(),
-                                    crate::runner::tool_not_found_message(&tool_name, &self.tools),
+                                    crate::runner::turn_tool_not_found_message(
+                                        &tool_name,
+                                        &self.tools,
+                                        &access_snapshot,
+                                    ),
                                     true,
                                 ));
                             }
@@ -768,5 +776,48 @@ mod tests {
         let (content, tools) = loaded.expect("the load is marked");
         assert!(content.contains("\"name\":\"vault_set\""));
         assert_eq!(tools, ["vault_set"]);
+    }
+
+    #[tokio::test]
+    async fn a_made_up_tool_is_not_found_and_never_put_to_a_person() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(Counted(
+            "metabase.search".into(),
+            Arc::clone(&ran),
+        )));
+        let mut session = ChatSession::new(
+            RunnerConfig {
+                max_rounds: 5,
+                ..Default::default()
+            },
+            Arc::new(Scripted {
+                script: vec![("metabole_placeholder", serde_json::json!({}))],
+                tools: std::sync::Mutex::new(Vec::new()),
+            }),
+            Arc::new(tools),
+            Arc::new(
+                PolicyEngine::from_yaml(
+                    "rules:\n  - name: ask-all\n    scope: global\n    tool: \"*\"\n    action: ask\n",
+                )
+                .expect("policy parse"),
+            ),
+        );
+        let turn = session.send("query it").await.expect("turn completes");
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(decisions(&turn), [("metabole_placeholder", "allow")]);
+        let result = session
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the call has a result");
+        assert_eq!(
+            result,
+            "Tool 'metabole_placeholder' not found. Did you mean: metabase_search?"
+        );
     }
 }

@@ -16,7 +16,7 @@ use workforce_core::types::AgentId;
 use workforce_policy::engine::PolicyEngine;
 
 use crate::runner::{
-    combine_with_cascade, execute_with_deadline, tool_not_found_message, CapabilityGate,
+    combine_with_cascade, execute_with_deadline, turn_tool_not_found_message, CapabilityGate,
     PermissionGate, RunnerConfig, CURRENT_SESSION_KEY, CURRENT_USER_ID,
 };
 use crate::security::monitor::ContentGuard;
@@ -960,7 +960,7 @@ pub async fn execute_gated(
         return ToolExecution::denied(reason.to_string());
     }
     let Some(tool) = tools.get(tool_name) else {
-        return ToolExecution::failed(tool_not_found_message(tool_name, tools));
+        return ToolExecution::failed(turn_tool_not_found_message(tool_name, tools, access));
     };
     let call_input = exec_input.unwrap_or_else(|| input.clone());
     crate::personal::calling(tool_name);
@@ -2011,7 +2011,7 @@ mod tests {
         )
         .await;
         assert!(out.is_error);
-        assert_eq!(out.output_text, tool_not_found_message("nope", &registry()));
+        assert_eq!(out.output_text, "Tool 'nope' not found");
     }
 
     /// A tool that says what it does to its surface, or says nothing.
