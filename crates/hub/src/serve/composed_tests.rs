@@ -6505,6 +6505,7 @@ async fn after_a_web_read_everyday_tools_run_and_ways_out_are_still_held() {
         ("pipeline.record", nothing.clone()),
         ("database.execute", nothing.clone()),
         ("database.query", nothing.clone()),
+        ("database.export", nothing.clone()),
         ("database.explain", nothing.clone()),
         ("github.clone", nothing.clone()),
     ] {
