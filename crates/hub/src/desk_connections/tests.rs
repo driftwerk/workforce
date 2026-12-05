@@ -4010,7 +4010,6 @@ mod setups {
 
     #[tokio::test]
     async fn a_grafana_setup_opens_service_accounts_on_its_own_address() {
-        use workforce_skills::adapters::browser::keys;
         let (_h, s) = setups().await;
         let allan = caller("allan");
         let started = s
@@ -4042,10 +4041,7 @@ mod setups {
         .unwrap();
         let page = s.key_page(&allan, "grafana").unwrap();
         assert_eq!(page.origin, "https://grafana.acme.example");
-        assert!(keys::matches(
-            &page,
-            "https://grafana.acme.example/org/serviceaccounts/3"
-        ));
+        assert!(page.holds("/org/serviceaccounts/3"));
         let token = concat!("gls", "a_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345_0a1b2c3d");
         assert!(s
             .keep_key(
