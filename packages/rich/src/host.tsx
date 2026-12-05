@@ -102,6 +102,22 @@ export interface RichHost {
   /** Save a file the block generated (CSV, PNG, Excalidraw scene). Absent, the
    *  browser's anchor download is used. */
   saveFile?(blob: Blob, filename: string): void;
+  /** Say `text` aloud in the language `lang` (a BCP 47 tag such as `pt-BR`),
+   *  for a wf-learn block's listening and pronunciation. Resolves once it has
+   *  been said; rejects when it couldn't be. Absent, nothing offers to speak. */
+  speak?(text: string, lang?: string): Promise<void>;
+  /** Listen to the person once, in `lang`, and resolve with what they said,
+   *  written out; `null` if they stopped without saying anything. What is
+   *  heard goes only to the block, never to the conversation. Absent, a block
+   *  that asks to be spoken to asks to be typed to instead. */
+  listen?(lang?: string): Promise<{ text: string } | null>;
+  /** Ends what `listen` is hearing, which then resolves with it. Absent, a
+   *  host's `listen` ends on its own (at a pause, or a time limit). */
+  stopListening?(): void;
+  /** Where a video or audio file in the conversation streams from, for a
+   *  wf-learn video, or `null` when it can't be played here. The id is a
+   *  request, never a grant, as with `fetchFile`. */
+  mediaUrl?(artifactId: string): string | null;
 }
 
 /** The staged artifact is gone (TTL-swept); the block shows an expiry note. */
@@ -119,6 +135,10 @@ interface HostHandle {
   remoteImages: "link" | "render";
   /** Whether the host draws remote images itself (`remoteImage`). */
   remoteImageSlot: boolean;
+  /** Whether it can speak (`speak`), listen (`listen`) and play files (`mediaUrl`). */
+  speech: boolean;
+  listening: boolean;
+  media: boolean;
   /** `linkSchemes`, joined, so a host rebuilt with the same list keeps its renderers. */
   schemes: string;
   /** `imageSchemes`, joined, likewise. */
@@ -136,6 +156,9 @@ const NO_HOST: HostHandle = {
   answered: false,
   remoteImages: "render",
   remoteImageSlot: false,
+  speech: false,
+  listening: false,
+  media: false,
   schemes: "",
   imageSchemes: "",
   directives: "",
@@ -152,12 +175,15 @@ export function RichHostProvider({ host, children }: { host: RichHost; children:
   const answered = !!host.answered;
   const remoteImages: HostHandle["remoteImages"] = host.remoteImages === "link" ? "link" : "render";
   const remoteImageSlot = !!host.remoteImage;
+  const speech = !!host.speak;
+  const listening = !!host.listen;
+  const media = !!host.mediaUrl;
   const schemes = (host.linkSchemes ?? []).join(",");
   const imageSchemes = (host.imageSchemes ?? []).join(",");
   const directives = host.directive ? directiveNameList((host.directiveNames ?? []).join(",")).join(",") : "";
   const handle = useMemo(
-    () => ({ latest, tables, files, forms, answered, remoteImages, remoteImageSlot, schemes, imageSchemes, directives }),
-    [tables, files, forms, answered, remoteImages, remoteImageSlot, schemes, imageSchemes, directives],
+    () => ({ latest, tables, files, forms, answered, remoteImages, remoteImageSlot, speech, listening, media, schemes, imageSchemes, directives }),
+    [tables, files, forms, answered, remoteImages, remoteImageSlot, speech, listening, media, schemes, imageSchemes, directives],
   );
   return <HostContext.Provider value={handle}>{children}</HostContext.Provider>;
 }
