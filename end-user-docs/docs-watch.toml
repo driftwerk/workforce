@@ -153,6 +153,10 @@ paths = ["crates/skills/src/adapters/cloudflare/**/*"]
 pages = ["adapters/cloudflare.mdx"]
 
 [[watch]]
+paths = ["crates/skills/src/adapters/grafana/**/*"]
+pages = ["adapters/grafana.mdx"]
+
+[[watch]]
 paths = ["crates/skills/src/adapters/google/**/*"]
 pages = ["adapters/gmail.mdx", "adapters/calendar.mdx", "adapters/drive.mdx"]
 

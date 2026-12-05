@@ -625,6 +625,7 @@ fn worker_preloads_only_read_only_service_adapters() {
         "jira",
         "datadog",
         "cloudflare",
+        "grafana",
         "metabase",
         "postmark",
         "sendgrid",

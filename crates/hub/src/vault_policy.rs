@@ -266,6 +266,7 @@ const ADDRESS_FIELDS: &[(&str, &[&str])] = &[
     ("jira", &["site"]),
     ("datadog", &["site", "base_url"]),
     ("metabase", &["site_url"]),
+    ("grafana", &["site_url"]),
     (
         "email",
         &["imap_host", "smtp_host", "imap_port", "smtp_port", "tls"],
@@ -283,6 +284,7 @@ const CONNECTION_CONNECTORS: &[&str] = &[
     "slack",
     "datadog",
     "cloudflare",
+    "grafana",
     "metabase",
     "bank",
 ];
@@ -727,6 +729,8 @@ mod tests {
             "skills/datadog/accounts/prod/base_url",
             "skills/datadog/site",
             "skills/metabase/instances/acme/site_url",
+            "skills/grafana/instances/prod/site_url",
+            "skills/grafana/site_url",
             "users/sam/skills/email/accounts/work/smtp_host",
         ] {
             assert!(is_connection_address(path), "{path}");
@@ -825,6 +829,7 @@ mod tests {
             "Skills//Linear/./api_key",
             "skills/datadog/accounts/prod/api_key",
             "skills/cloudflare/accounts/prod/api_token",
+            "skills/grafana/instances/prod/api_token",
             "skills/metabase/instances/acme/api_key",
             "users/sam/skills/email/accounts/work/password",
             "skills/google/workspaces/acme/refresh_token",

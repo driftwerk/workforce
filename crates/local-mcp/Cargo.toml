@@ -17,7 +17,7 @@ workforce-common = { path = "../common" }
 workforce-core = { path = "../core" }
 workforce-agent = { path = "../agent-runtime" }
 workforce-mcp-client = { workspace = true }
-workforce-skills = { path = "../skills", features = ["jira", "linear", "datadog", "metabase", "postmark", "sendgrid", "xero"] }
+workforce-skills = { path = "../skills", features = ["jira", "linear", "datadog", "metabase", "grafana", "postmark", "sendgrid", "xero"] }
 
 rmcp = { version = "2.1", features = ["server", "macros", "transport-io", "schemars"] }
 schemars = "0.8"

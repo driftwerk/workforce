@@ -70,6 +70,7 @@ pub const NAMESPACES: &[(&str, Namespace)] = &[
     ("jira", Namespace::Connector),
     ("datadog", Namespace::Connector),
     ("cloudflare", Namespace::Connector),
+    ("grafana", Namespace::Connector),
     ("bank", Namespace::Connector),
     ("metabase", Namespace::Connector),
     ("xero", Namespace::Connector),

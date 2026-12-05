@@ -10162,6 +10162,7 @@ pub const DEFAULT_CHAT_EXPOSED_TOOLS: &[&str] = &[
     "github.*",
     "datadog.*",
     "cloudflare.*",
+    "grafana.*",
     "code.*",
     "memory",
     "notes",

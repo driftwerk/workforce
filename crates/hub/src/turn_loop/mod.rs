@@ -4561,7 +4561,7 @@ pub(crate) async fn run_isolated(
 /// `principal`, so per-user credentials resolve for the identity the run
 /// acts as.
 ///
-/// Native adapters (linear/jira/datadog/cloudflare/metabase/postmark/sendgrid) register lazily —
+/// Native adapters (linear/jira/datadog/cloudflare/grafana/metabase/postmark/sendgrid) register lazily —
 /// only when `system.enable_skill` runs (DW-277 deferred loading). A worker's
 /// allowlist has no `system.enable_skill`, so it cannot load one itself, and
 /// [`worker_tool_patterns`] (which unions in each adapter's read tools) only

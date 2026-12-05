@@ -1014,6 +1014,65 @@ template = "saw: {{text}}"
         );
     }
 
+    #[test]
+    fn the_grafana_recipes_alert_once_per_new_alert_and_new_pattern() {
+        use workforce_orchestrator::monitor::{observe, CompiledCondition};
+        use workforce_skills::adapters::grafana::{
+            ALERTS_MONITOR_RECIPE, LOG_PATTERNS_MONITOR_RECIPE,
+        };
+
+        for (recipe, tool, seen, new) in [
+            (
+                ALERTS_MONITOR_RECIPE,
+                "grafana.alerts_list",
+                "rule-error:disk",
+                "alert:3f2a9c",
+            ),
+            (
+                LOG_PATTERNS_MONITOR_RECIPE,
+                "grafana.log_patterns",
+                "pattern:api:0a1b2c3d4e5f",
+                "pattern:checkout:a9b8c7d6e5f4",
+            ),
+        ] {
+            let validated = handle_validate(
+                serde_json::from_value(input("validate", None, Some(recipe), None)).unwrap(),
+                Instant::now(),
+            );
+            assert_eq!(
+                validated.output["valid"],
+                serde_json::json!(true),
+                "{tool}: {}",
+                validated.output
+            );
+            let def = MonitorDefinition::from_toml(recipe).unwrap();
+            let source = def.monitor.source().unwrap();
+            assert_eq!(source.tool, tool);
+            let condition = CompiledCondition::compile(&def.monitor.condition().unwrap()).unwrap();
+            let finding =
+                |id: &str| serde_json::json!({ "id": id, "summary": format!("{id} seen") });
+            let poll = |ids: &[&str], previous| {
+                let output = serde_json::json!({ "findings": ids.iter().map(|id| finding(id)).collect::<Vec<_>>() });
+                observe(source, &condition, &output, previous, Utc::now(), 100).unwrap()
+            };
+            let first = poll(&[seen], None);
+            assert!(first.fires.is_empty(), "{tool}");
+            let second = poll(&[seen, new], Some(&first.state));
+            let fired: Vec<(String, String)> = second
+                .fires
+                .iter()
+                .map(|fire| (fire.key.clone(), fire.text.clone()))
+                .collect();
+            assert_eq!(
+                fired,
+                vec![(new.to_string(), format!("{new} seen"))],
+                "{tool}"
+            );
+            let third = poll(&[seen, new], Some(&second.state));
+            assert!(third.fires.is_empty(), "{tool}");
+        }
+    }
+
     #[tokio::test]
     async fn save_get_set_enabled_delete_round_trip() {
         let dir = std::env::temp_dir().join(format!("montool-{}", uuid::Uuid::new_v4()));

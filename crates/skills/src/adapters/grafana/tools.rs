@@ -47,7 +47,7 @@ const LOG_PATTERNS: &str = concat!(
 const DASHBOARDS_SEARCH: &str = "Search Grafana dashboards by title, tag or folder.";
 const DASHBOARD_GET: &str = "Get a dashboard by uid as its panels' queries (PromQL, LogQL, …) and its variables: a way to learn the queries a team already uses.";
 const ANNOTATIONS_LIST: &str = "List Grafana annotations (deploys, incidents, alert state changes) in a window (default 24 h), by dashboard, tags or type.";
-const API: &str = "Make any request to Grafana's HTTP API (paths under /api/), for what no other tool does. A GET only reads; anything else changes Grafana and waits for approval. Prefer the dedicated tools.";
+const API: &str = "Make any request to Grafana's HTTP API (paths under /api/), for what no other tool does. A GET only reads; any other method changes Grafana and, after the turn has read outside content, waits for approval. Prefer the dedicated tools.";
 
 const API_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
@@ -81,7 +81,8 @@ fn integer(description: &str) -> Value {
 
 fn one_or_more(description: &str) -> Value {
     json!({
-        "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
+        "type": ["string", "array"],
+        "items": { "type": "string" },
         "description": description,
     })
 }
@@ -243,7 +244,7 @@ impl Op {
             .chain(window("1d"))
             .collect(),
             Op::AlertRulesList => vec![
-                ("state", json!({ "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "firing, pending, inactive, nodata, normal, error or recovering; one or more" })),
+                ("state", one_or_more("firing, pending, inactive, nodata, normal, error or recovering; one or more")),
                 ("health", json!({ "type": "string", "enum": ["ok", "error", "nodata"] })),
                 ("rule_name", string("Rules whose name contains this")),
                 ("folder_uid", string("Only this folder's rules")),

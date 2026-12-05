@@ -1,6 +1,6 @@
 # Grafana (logs, metrics, traces, alerts)
 
-Reads Loki, Prometheus and Tempo through Grafana's datasource proxy with one service-account token, plus Grafana's alerts, dashboards and annotations. Every tool only reads, except `grafana.api`, whose non-GET calls wait for approval.
+Reads Loki, Prometheus and Tempo through Grafana's datasource proxy with one service-account token, plus Grafana's alerts, dashboards and annotations. Every tool only reads, except `grafana.api`: a GET reads, any other method changes Grafana and waits for approval once the turn has read outside content.
 
 ## Setup
 A Grafana service account with the Viewer role is enough for every read; its token starts `glsa_`. A folder or datasource the account can't see is simply missing from answers. Behind Cloudflare Access, a service token (`access_client_id`, `access_client_secret`) is sent with every call. Several Grafanas: pass `instance`.

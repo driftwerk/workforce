@@ -281,6 +281,21 @@ const METABASE_FIELDS: &[Field] = &[
     ),
     secret("api_key", "API key", "skills/metabase/api_key", "api_key"),
 ];
+const GRAFANA_FIELDS: &[Field] = &[
+    plain(
+        "site_url",
+        "Address",
+        "https://grafana.acme.example",
+        "skills/grafana/site_url",
+        "site_url",
+    ),
+    secret(
+        "api_token",
+        "Service account token",
+        "skills/grafana/api_token",
+        "api_token",
+    ),
+];
 
 const GITHUB_HELD: &[&str] = &["skills/github/token"];
 const EMAIL_HELD: &[&str] = &[
@@ -320,6 +335,7 @@ const BANK_HELD: &[&str] = &[
     "skills/bank/consented_at",
 ];
 const METABASE_HELD: &[&str] = &["skills/metabase/site_url", "skills/metabase/api_key"];
+const GRAFANA_HELD: &[&str] = &["skills/grafana/site_url", "skills/grafana/api_token"];
 
 /// The connectors of v1, in the order Settings lists them.
 pub const CATALOG: &[Connector] = &[
@@ -538,6 +554,30 @@ pub const CATALOG: &[Connector] = &[
             ("skills/metabase/access_client_id", "access_client_id"),
             (
                 "skills/metabase/access_client_secret",
+                "access_client_secret",
+            ),
+        ],
+        renewal: None,
+        reads_only: false,
+    },
+    Connector {
+        id: "grafana",
+        name: "Grafana",
+        about: "Logs, metrics, traces and alerts through your Grafana: Loki, Prometheus and Tempo.",
+        sign_in: SignIn::Fields,
+        fields: GRAFANA_FIELDS,
+        shared: false,
+        held: GRAFANA_HELD,
+        primary: "skills/grafana/api_token",
+        prefix: Some("skills/grafana/instances/"),
+        subs: &["site_url", "api_token"],
+        primary_sub: "api_token",
+        site: Some("site_url"),
+        name_hint: "Production",
+        extras: &[
+            ("skills/grafana/access_client_id", "access_client_id"),
+            (
+                "skills/grafana/access_client_secret",
                 "access_client_secret",
             ),
         ],
