@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::Value;
-use workforce_skills::adapters::metabase::client::access_headers;
+use workforce_skills::adapters::access::access_headers;
 
 /// What a Test found.
 #[derive(Debug, Clone, PartialEq, Eq)]
