@@ -210,6 +210,17 @@ describe("Dictation", () => {
 });
 
 describe("Speak", () => {
+  it("records until Stop when the host can stop it", async () => {
+    let end: (heard: { text: string }) => void = () => {};
+    const listen = vi.fn<NonNullable<RichHost["listen"]>>(() => new Promise((resolve) => (end = resolve)));
+    const stopListening = vi.fn(() => end({ text: "Não tenho pão em casa" }));
+    withHost({ submitForm: sender(), listen, stopListening }, <Speak spec={SPEAK} />);
+    fireEvent.click(screen.getByRole("button", { name: "Speak" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop, I've finished" }));
+    expect(stopListening).toHaveBeenCalledTimes(1);
+    await screen.findByText("100/100");
+  });
+
   it("says the microphone isn't there without listen", () => {
     withHost({ submitForm: sender() }, <Speak spec={SPEAK} />);
     expect(screen.getByText(/Speaking practice needs the microphone/)).toBeTruthy();

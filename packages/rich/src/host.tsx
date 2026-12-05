@@ -111,6 +111,9 @@ export interface RichHost {
    *  heard goes only to the block, never to the conversation. Absent, a block
    *  that asks to be spoken to asks to be typed to instead. */
   listen?(lang?: string): Promise<{ text: string } | null>;
+  /** Ends what `listen` is hearing, which then resolves with it. Absent, a
+   *  host's `listen` ends on its own (at a pause, or a time limit). */
+  stopListening?(): void;
   /** Where a video or audio file in the conversation streams from, for a
    *  wf-learn video, or `null` when it can't be played here. The id is a
    *  request, never a grant, as with `fetchFile`. */

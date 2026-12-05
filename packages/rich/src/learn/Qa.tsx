@@ -108,8 +108,13 @@ export function Qa({ spec }: { spec: QaSpec }) {
           />
           <div className="wf-learn-row">
             {listening && (
-              <button type="button" className="wf-learn-btn" onClick={() => void speakAnswer()} disabled={hearing || locked}>
-                {hearing ? "Listening…" : "Speak your answer"}
+              <button
+                type="button"
+                className={`wf-learn-btn${hearing ? " wf-learn-primary" : ""}`}
+                onClick={() => (hearing ? latest.current?.stopListening?.() : void speakAnswer())}
+                disabled={locked || (hearing && !latest.current?.stopListening)}
+              >
+                {hearing ? (latest.current?.stopListening ? "Stop, I've finished" : "Listening…") : "Speak your answer"}
               </button>
             )}
             {missed && (
