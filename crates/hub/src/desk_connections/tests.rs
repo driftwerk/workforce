@@ -4010,6 +4010,7 @@ mod setups {
 
     #[tokio::test]
     async fn a_grafana_setup_opens_service_accounts_on_its_own_address() {
+        use workforce_skills::adapters::browser::keys;
         let (_h, s) = setups().await;
         let allan = caller("allan");
         let started = s
