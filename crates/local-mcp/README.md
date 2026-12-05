@@ -174,7 +174,7 @@ contribute zero tools (so `tools/list` stays clean).
 | `linear.*`     | 22 | Full Linear GraphQL coverage |
 | `datadog.*`    | 31 | Logs, metrics, monitors, incidents, dashboards |
 | `metabase.*`   | 22 | Query cards/dashboards, run native SQL, manage collections |
-| `grafana.*`    | 16 | Loki logs, Prometheus metrics, Tempo traces, alerts, dashboards, annotations |
+| `grafana.*`    | 15 | Loki logs, Prometheus metrics, Tempo traces, alerts, dashboards, annotations |
 | `postmark.*`   | 28 | Transactional send, message status, bounces, stats, templates, suppressions |
 | `sendgrid.*`   | 16 | Transactional send, email activity, stats, templates, senders, suppressions |
 | `wf.hubs`, `wf.use` | 2 | Inspect / switch the active remote workforce hub |

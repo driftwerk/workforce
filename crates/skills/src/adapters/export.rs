@@ -15,6 +15,15 @@ use workforce_agent::export::{
 use workforce_agent::runner::CURRENT_AGENT_ID;
 use workforce_agent::tools::image_gen::GENERATED_IMAGES_KEY;
 
+/// The tools that deliver through an export: each needs an agent in scope
+/// and the hub's artifact store, so a host without them leaves them out.
+pub const TOOLS: &[&str] = &[
+    #[cfg(feature = "datadog")]
+    crate::adapters::datadog::tools::LOGS_EXPORT.tool,
+    #[cfg(feature = "grafana")]
+    crate::adapters::grafana::loki::EXPORT.tool,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Xlsx,

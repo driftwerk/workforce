@@ -549,7 +549,7 @@ fn log_page(resp: &Value) -> (Vec<Value>, Option<String>) {
     (rows, cursor)
 }
 
-const LOGS_EXPORT: Export<'static> = Export {
+pub(crate) const LOGS_EXPORT: Export<'static> = Export {
     tool: LOGS_EXPORT_TOOL_NAME,
     columns: LOG_EXPORT_COLUMNS,
     sheet: "Logs",

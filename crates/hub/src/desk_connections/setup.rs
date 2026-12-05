@@ -303,24 +303,39 @@ fn datadog_web(fields: &BTreeMap<String, String>) -> String {
     }
 }
 
-/// `raw` as the site a setup keeps for `service`: an `https` origin and
-/// nothing more (no path, query, fragment or credentials), on a public
-/// name: never an IP address, `localhost` or a name without a dot. Jira's
-/// is a Jira Cloud site, `<name>.atlassian.net`, on its default port.
-fn site_origin(service: &str, raw: &str) -> Result<String, String> {
+/// The site a setup keeps for `service`, as its origin and its path:
+/// `https`, on a public name (never an IP address, `localhost` or a name
+/// without a dot), with no query, fragment or credentials. Grafana's may
+/// be served one segment below its origin (`https://example.com/grafana`);
+/// the others' have no path. Jira's is a Jira Cloud site,
+/// `<name>.atlassian.net`, on its default port.
+fn site_parts(service: &str, raw: &str) -> Result<(String, String), String> {
     let raw = raw.trim();
     let given = match raw.contains("://") {
         true => raw.to_string(),
         false => format!("https://{raw}"),
     };
-    let alone = "Give the site's address alone, like https://acme.atlassian.net".to_string();
+    let alone = match service {
+        "grafana" => "Give Grafana's address alone, like https://grafana.example.com or https://example.com/grafana",
+        "metabase" => "Give Metabase's address alone, like https://metabase.example.com",
+        _ => "Give the site's address alone, like https://acme.atlassian.net",
+    }
+    .to_string();
     let u = url::Url::parse(&given).map_err(|_| alone.clone())?;
     if u.scheme() != "https" {
         return Err("Desk sends a key only over https: give the site's https address.".into());
     }
+    let path = u.path().trim_end_matches('/');
+    let served_below = |segment: &str| {
+        service == "grafana"
+            && !segment.is_empty()
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
     if !u.username().is_empty()
         || u.password().is_some()
-        || !matches!(u.path(), "" | "/")
+        || !(path.is_empty() || path.strip_prefix('/').is_some_and(served_below))
         || u.query().is_some()
         || u.fragment().is_some()
     {
@@ -341,10 +356,21 @@ fn site_origin(service: &str, raw: &str) -> Result<String, String> {
     if service == "jira" && (!host.ends_with(".atlassian.net") || u.port().is_some()) {
         return Err("Desk sets up Jira Cloud sites only (<name>.atlassian.net). Ask the person to connect another in Settings → Connections.".into());
     }
-    Ok(match u.port() {
+    let origin = match u.port() {
         Some(port) => format!("https://{host}:{port}"),
         None => format!("https://{host}"),
-    })
+    };
+    Ok((origin, path.to_string()))
+}
+
+/// `raw` as the site a setup keeps for `service`: [`site_parts`], whole.
+fn site_address(service: &str, raw: &str) -> Result<String, String> {
+    site_parts(service, raw).map(|(origin, path)| origin + &path)
+}
+
+/// The origin of `raw`'s site for `service`: where its key is read and sent.
+fn site_origin(service: &str, raw: &str) -> Result<String, String> {
+    site_parts(service, raw).map(|(origin, _)| origin)
 }
 
 /// `connector`'s key page at `origin`, as the browser's registry holds it.
@@ -394,6 +420,10 @@ pub fn register_key_pages() {
         }
     }
 }
+
+/// The fields a setup leaves to Settings → Connections: a Cloudflare Access
+/// service token's id goes with its secret, which a setup never takes.
+const SETTINGS_ONLY: &[&str] = &["access_client_id"];
 
 /// The origin of the address a person keeps for a service on their own site.
 fn own_origin(fields: &BTreeMap<String, String>) -> Option<String> {
@@ -476,7 +506,11 @@ fn recipe(service: &str) -> Option<Recipe> {
             key_label: "Make an API key and save it to the vault",
         },
         "grafana" => Recipe {
-            page: |f| own_origin(f).map(|o| format!("{o}/org/serviceaccounts")),
+            page: |f| {
+                f.get("site_url")
+                    .and_then(|site| site_address("grafana", site).ok())
+                    .map(|site| format!("{site}/org/serviceaccounts"))
+            },
             origins: |f| own_origin(f).into_iter().collect(),
             paths: &["/org/serviceaccounts"],
             workspace_segment: true,
@@ -559,15 +593,15 @@ fn app_shaped(service: &str, field: &str, v: &str) -> bool {
     super::app::of(service).is_some_and(|app| app.field_shaped(field, v))
 }
 
-/// The keys a setup of `c` reads off its page: its app's, or its secret
-/// fields.
+/// The keys a setup of `c` reads off its page: its app's, or its required
+/// secret fields.
 fn secret_fields(c: &Connector) -> Vec<&'static str> {
     match c.sign_in {
         catalog::SignIn::App => APP_FIELDS.to_vec(),
         _ => c
             .fields
             .iter()
-            .filter(|f| f.secret)
+            .filter(|f| f.secret && f.required)
             .map(|f| f.name)
             .collect(),
     }
@@ -2336,7 +2370,7 @@ impl Setups {
         let plain: Vec<&str> = c
             .fields
             .iter()
-            .filter(|f| !f.secret)
+            .filter(|f| !f.secret && !SETTINGS_ONLY.contains(&f.name))
             .map(|f| f.name)
             .collect();
         let said = say_card(view);
@@ -2455,6 +2489,9 @@ impl Setups {
             if f.secret {
                 return Err(format!("{} is a key. {GIVE_A_KEY}", f.label));
             }
+            if SETTINGS_ONLY.contains(&f.name) {
+                return Err(format!("{} goes with its secret, which a setup never takes: a site behind Cloudflare Access is connected in Settings → Connections, with both.", f.label));
+            }
             // A key held goes only where it was read for: nothing about
             // the connection changes once one is.
             if !s.secrets.is_empty() {
@@ -2469,7 +2506,7 @@ impl Setups {
             }
             let value = match (s.service, field) {
                 ("jira", "site") | ("metabase" | "grafana", "site_url") => {
-                    site_origin(s.service, value)?
+                    site_address(s.service, value)?
                 }
                 ("cloudflare", "account_id") => {
                     workforce_skills::adapters::cloudflare::client::account_tag(value)
@@ -3014,7 +3051,7 @@ impl Setups {
                 .expect("in the catalog")
                 .fields
                 .iter()
-                .filter(|f| f.secret)
+                .filter(|f| f.secret && f.required)
                 .all(|f| fields.contains_key(f.name))
             {
                 return Err("Read the key with browser.capture_key first.".into());
@@ -3392,7 +3429,7 @@ impl Setups {
         }
         let shown = match (s.service, f.name) {
             ("jira", "site") | ("metabase" | "grafana", "site_url") => {
-                site_origin(s.service, value).map_or_else(
+                site_address(s.service, value).map_or_else(
                     |_| UNKNOWN.to_string(),
                     |o| o.trim_start_matches("https://").to_string(),
                 )
@@ -3965,7 +4002,7 @@ impl Tool for SetupTool {
             "connections.step" => "Marks a step `current`, `waiting` or `done`. For Google and FreeAgent, mark each step of the person's app done as you finish it; otherwise rarely needed, as the card follows the setup by itself.",
             "connections.wait" => "Wait while a setup waits on the person (using a sign-in on this computer, approving GitHub's code, signing in to the service in your browser, approving Desk on Google's or FreeAgent's page, doing a step on the card): Desk sees when they have, and checks and turns the connection on itself. Returns what to do next, exactly. Call it again while it says it's still waiting; never message the person meanwhile, the card says what to do.",
             "connections.setup" => "Start setting up a connection to a service yourself: Jira, Linear, Datadog, Cloudflare (a read-only analytics token), Metabase, Grafana (a Viewer service account token), GitHub, Google (Calendar, Drive, Gmail), FreeAgent or Bank (one bank the person linked in BankSync: keep `bank`, its name, before the key). `name` is what the person calls it (Acme, Work; for FreeAgent, the business, like Harbor). Each Google account or FreeAgent business is its own connection: set up a second one with its own name. `for` is `me` (default), or, for the person's overseer only, `all` or another agent's name. `write` (default false) lets whom it is for make changes with it. Desk shows the person one card for it in this conversation, and turns it on itself once it works. For Google and FreeAgent you set up the person's own app in their Chrome first, where none is kept; the steps come back exactly. Calling it again for the same connection returns the same setup. Returns the setup's id and what to do next. Email and Slack the person connects themselves.",
-            "connections.keep" => "Keep a field of a setup that isn't a secret: a Jira site (acme.atlassian.net), a Metabase or Grafana address (its https origin), a Datadog site (us1, eu1, …), a Cloudflare account ID (optional, 32 hex), a bank's name as BankSync shows it (NatWest), an email. For Google or FreeAgent: `email` (the account the person signs in with), `redirect_uri_added` = yes once Desk's new address is on their FreeAgent app, or `stuck` = what you saw, when Chrome isn't connected, a page isn't as described or a click fails twice: the card then shows the person the step, exactly. A key is read off its page with browser.capture_key; one the person already has, sent by them with `cmd: secret <name> <key>` (mark the key step waiting with connections.step while they do), is kept by its [[secret:…]] marker as the value (field: the key's, like api_key): the hub resolves it, so it never passes through you, and checks it with the service as it would a key it read. Once a key is held nothing more is kept.",
+            "connections.keep" => "Keep a field of a setup that isn't a secret: a Jira site (acme.atlassian.net), a Metabase address (its https origin), a Grafana address (its https origin, or one path segment below it), a Datadog site (us1, eu1, …), a Cloudflare account ID (optional, 32 hex), a bank's name as BankSync shows it (NatWest), an email. For Google or FreeAgent: `email` (the account the person signs in with), `redirect_uri_added` = yes once Desk's new address is on their FreeAgent app, or `stuck` = what you saw, when Chrome isn't connected, a page isn't as described or a click fails twice: the card then shows the person the step, exactly. A key is read off its page with browser.capture_key; one the person already has, sent by them with `cmd: secret <name> <key>` (mark the key step waiting with connections.step while they do), is kept by its [[secret:…]] marker as the value (field: the key's, like api_key): the hub resolves it, so it never passes through you, and checks it with the service as it would a key it read. Once a key is held nothing more is kept.",
             "connections.stop" => "Stop a setup that won't be finished: the person asked you to, or you are giving up on it. Its card goes and nothing it held is kept. One left as your work to carry on stops by itself when your turn ends; one waiting on the person (a sign-in, a code, the key they send) goes on.",
             "connections.test" => "Check the setup's keys with the service again, or finish GitHub's sign-in once the person approved its code. Only if it works are they kept, in the vault, for whom the setup is for. A failed check keeps nothing.",
             "connections.use" => "Turn a connection on for an agent: the setup's (`setup`), or one by `service` and `connection` (its name). `agent` is you by default; another agent only for the person's overseer. `write` (default false) lets it make changes; `default` makes it the one used when a request doesn't say.",

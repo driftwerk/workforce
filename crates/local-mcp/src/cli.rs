@@ -33,6 +33,7 @@ use std::collections::{BTreeSet, HashMap};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use eyre::{Result, WrapErr};
 use workforce_common::settings::SecretStore;
+use workforce_skills::adapters::grafana::client::site_address;
 
 use crate::hubs::{self, HubEntry};
 use crate::paths;
@@ -697,13 +698,11 @@ fn configure_grafana(
     if workspace.is_none() && set_default.is_some() && site_url.is_none() && access.is_empty() {
         return apply_set_default(store, &GRAFANA, set_default.as_deref());
     }
-    let site_url = resolve_value(
+    let site_url = site_address(&resolve_value(
         site_url,
         "Grafana address (https://grafana.example.com)",
         false,
-    )?
-    .trim_end_matches('/')
-    .to_string();
+    )?)?;
     let api_token = resolve_value(None, "Grafana service account token (glsa_…)", true)?;
     let fields = [("site_url", site_url), ("api_token", api_token)]
         .into_iter()
@@ -1300,6 +1299,26 @@ mod tests {
             default_workspace: selector.map(str::to_string),
             denied_paths: Vec::new(),
             errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_grafana_address_is_checked_and_normalised_before_it_is_saved() {
+        assert_eq!(
+            site_address(" https://grafana.example.com/ ").unwrap(),
+            "https://grafana.example.com"
+        );
+        assert_eq!(
+            site_address("https://example.com/grafana/").unwrap(),
+            "https://example.com/grafana"
+        );
+        for bad in [
+            "grafana.example.com",
+            "ftp://grafana.example.com",
+            "https://me:pw@grafana.example.com",
+            "https://grafana.example.com/?orgId=1",
+        ] {
+            assert!(site_address(bad).is_err(), "{bad}");
         }
     }
 

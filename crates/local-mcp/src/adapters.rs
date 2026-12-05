@@ -38,6 +38,7 @@ use workforce_common::secret::Secret;
 use workforce_common::settings::SecretStore;
 use workforce_skills::adapters::datadog::config::DatadogAccountConfig;
 use workforce_skills::adapters::datadog::{DatadogSkill, DatadogSkillConfig};
+use workforce_skills::adapters::export;
 use workforce_skills::adapters::grafana::{
     GrafanaInstanceConfig, GrafanaSkill, GrafanaSkillConfig,
 };
@@ -568,12 +569,18 @@ fn read_xero_legacy(store: &dyn SecretStore) -> Option<XeroEntityConfig> {
 
 // ── Skill construction wrapper ──────────────────────────────────────────────
 
+/// An adapter's tools, without the exports: they deliver to an agent's
+/// conversation and the hub's artifact store, neither of which this server has.
 fn build(
     name: &'static str,
     f: impl FnOnce() -> Result<Vec<Arc<dyn Tool>>>,
 ) -> Option<AdapterHandle> {
     match f() {
         Ok(tools) => {
+            let tools: Vec<Arc<dyn Tool>> = tools
+                .into_iter()
+                .filter(|t| !export::TOOLS.contains(&t.name()))
+                .collect();
             info!(adapter = name, tools = tools.len(), "adapter enabled");
             Some(AdapterHandle::from_tools(tools))
         }
@@ -915,6 +922,35 @@ mod tests {
         let cfg = build_grafana_config(&legacy).unwrap();
         assert!(cfg.instances["default"].access_client_id.is_none());
         assert!(GrafanaSkill::new(cfg).is_ok());
+    }
+
+    #[test]
+    fn export_tools_are_left_out_with_no_agent_to_deliver_to() {
+        let store = MapStore::with(&[
+            ("skills/grafana/api_token", "glsa_flat"),
+            ("skills/grafana/site_url", "https://grafana.example.com"),
+            ("skills/datadog/api_key", "dd_api"),
+            ("skills/datadog/app_key", "dd_app"),
+        ]);
+        let names = |handle: Option<AdapterHandle>| -> Vec<String> {
+            handle
+                .unwrap()
+                .tools()
+                .map(|t| t.name().to_string())
+                .collect()
+        };
+        let grafana = names(load_grafana(&store));
+        let datadog = names(load_datadog(&store));
+        assert!(grafana.iter().any(|n| n == "grafana.loki_query"));
+        assert!(datadog.iter().any(|n| n == "datadog.logs_search"));
+        for export in export::TOOLS {
+            assert!(
+                !grafana.contains(&export.to_string()) && !datadog.contains(&export.to_string()),
+                "{export}"
+            );
+        }
+        assert!(export::TOOLS.contains(&"grafana.loki_export"));
+        assert!(export::TOOLS.contains(&"datadog.logs_export"));
     }
 
     // ── build_xero_config: map renaming + required fields ──

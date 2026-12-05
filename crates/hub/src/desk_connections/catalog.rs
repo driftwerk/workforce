@@ -295,6 +295,19 @@ const GRAFANA_FIELDS: &[Field] = &[
         "skills/grafana/api_token",
         "api_token",
     ),
+    optional(plain(
+        "access_client_id",
+        "Cloudflare Access client ID",
+        "Only behind Cloudflare Access: <id>.access",
+        "skills/grafana/access_client_id",
+        "access_client_id",
+    )),
+    optional(secret(
+        "access_client_secret",
+        "Cloudflare Access client secret",
+        "skills/grafana/access_client_secret",
+        "access_client_secret",
+    )),
 ];
 
 const GITHUB_HELD: &[&str] = &["skills/github/token"];
@@ -335,7 +348,12 @@ const BANK_HELD: &[&str] = &[
     "skills/bank/consented_at",
 ];
 const METABASE_HELD: &[&str] = &["skills/metabase/site_url", "skills/metabase/api_key"];
-const GRAFANA_HELD: &[&str] = &["skills/grafana/site_url", "skills/grafana/api_token"];
+const GRAFANA_HELD: &[&str] = &[
+    "skills/grafana/site_url",
+    "skills/grafana/api_token",
+    "skills/grafana/access_client_id",
+    "skills/grafana/access_client_secret",
+];
 
 /// The connectors of v1, in the order Settings lists them.
 pub const CATALOG: &[Connector] = &[
@@ -570,17 +588,16 @@ pub const CATALOG: &[Connector] = &[
         held: GRAFANA_HELD,
         primary: "skills/grafana/api_token",
         prefix: Some("skills/grafana/instances/"),
-        subs: &["site_url", "api_token"],
+        subs: &[
+            "site_url",
+            "api_token",
+            "access_client_id",
+            "access_client_secret",
+        ],
         primary_sub: "api_token",
         site: Some("site_url"),
         name_hint: "Production",
-        extras: &[
-            ("skills/grafana/access_client_id", "access_client_id"),
-            (
-                "skills/grafana/access_client_secret",
-                "access_client_secret",
-            ),
-        ],
+        extras: &[],
         renewal: None,
         reads_only: false,
     },

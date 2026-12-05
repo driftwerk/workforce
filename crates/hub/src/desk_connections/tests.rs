@@ -1094,6 +1094,45 @@ async fn a_grafana_tests_as_its_organisation_and_datasources_behind_access() {
         services.check("grafana", SARAH, &half).await,
         Found::Refused(m) if m.contains("access_client_secret")
     ));
+    let shown =
+        h.c.connect(
+            SARAH,
+            "grafana",
+            Some("Production"),
+            "all",
+            None,
+            fields("glsa-good", true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shown.account.as_deref(), Some("Acme, 2 datasources"));
+    let at = |sub: &str| {
+        h.global
+            .get(&mine(&format!("skills/grafana/instances/default/{sub}")))
+    };
+    assert_eq!(at("api_token").as_deref(), Some("glsa-good"));
+    assert_eq!(
+        at("access_client_id").as_deref(),
+        Some("test-client-id.access")
+    );
+    assert_eq!(
+        at("access_client_secret").as_deref(),
+        Some("not-a-real-secret")
+    );
+    let id = shown.id.clone();
+    h.c.reconnect(SARAH, "grafana", &id, fields("glsa-good", true))
+        .await
+        .unwrap();
+    assert!(h
+        .c
+        .reconnect(SARAH, "grafana", &id, fields("glsa-good", false))
+        .await
+        .is_err());
+    assert_eq!(
+        at("access_client_secret").as_deref(),
+        Some("not-a-real-secret"),
+        "a failed Test keeps the Access token"
+    );
 }
 
 #[tokio::test]
@@ -4024,23 +4063,53 @@ mod setups {
                 "http://grafana.acme.example"
             )
             .is_err());
-        assert!(s
+        for nested in [
+            "https://grafana.acme.example/ops/grafana",
+            "https://grafana.acme.example/%2e%2e%2fadmin",
+            "https://grafana.acme.example/?orgId=1",
+        ] {
+            let refused = s.keep(&allan, &started.id, "site_url", nested).unwrap_err();
+            assert!(
+                refused.contains("like https://grafana.example.com"),
+                "{nested}: {refused}"
+            );
+        }
+        let below = s
             .keep(
                 &allan,
                 &started.id,
                 "site_url",
-                "https://grafana.acme.example/sub"
+                "https://grafana.acme.example/grafana/",
             )
-            .is_err());
-        s.keep(
-            &allan,
-            &started.id,
-            "site_url",
-            "https://grafana.acme.example/",
-        )
-        .unwrap();
+            .unwrap();
+        assert_eq!(
+            below.site.as_deref(),
+            Some("https://grafana.acme.example/grafana")
+        );
         let page = s.key_page(&allan, "grafana").unwrap();
         assert_eq!(page.origin, "https://grafana.acme.example");
+        assert!(page.holds("/grafana/org/serviceaccounts/3"));
+        assert!(s
+            .keep(
+                &allan,
+                &started.id,
+                "access_client_id",
+                "test-client-id.access"
+            )
+            .unwrap_err()
+            .contains("Settings → Connections"));
+        let kept = s
+            .keep(
+                &allan,
+                &started.id,
+                "site_url",
+                "https://grafana.acme.example/",
+            )
+            .unwrap();
+        assert_eq!(kept.site.as_deref(), Some("https://grafana.acme.example"));
+        let page = s.key_page(&allan, "grafana").unwrap();
+        assert_eq!(page.origin, "https://grafana.acme.example");
+        assert_eq!(page.fields, ["api_token"]);
         assert!(page.holds("/org/serviceaccounts/3"));
         let token = concat!("gls", "a_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345_0a1b2c3d");
         assert!(s

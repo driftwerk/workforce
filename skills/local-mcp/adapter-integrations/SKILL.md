@@ -160,13 +160,16 @@ databases + schemas + tables (introspection), native SQL queries,
 search. Queries that return rows are capped at 2000 by default
 (tune with `config metabase --max-query-rows`).
 
-### Grafana (16 tools, prefix `grafana.`)
+### Grafana (15 tools, prefix `grafana.`)
 
-Datasources, Loki (query, labels, export), Prometheus (query, series,
+Datasources, Loki (query, labels), Prometheus (query, series,
 labels), Tempo (TraceQL search, trace by id), alert rules and firing
 alerts, error-line patterns, dashboards and annotations, all through
 one service account token. Every tool reads; `grafana.api` is the
-escape hatch for anything else.
+escape hatch for anything else. The exports (`grafana.loki_export`,
+`datadog.logs_export`) deliver files to a hub agent's conversation, so
+this server leaves them out: page through `grafana.loki_query` or
+`datadog.logs_search` instead.
 
 ### Core tools you'll reach for most
 

@@ -31,6 +31,8 @@ connections.setup {service: 'grafana', name: 'Production'}
 
 The agent opens your Grafana's service accounts page in your browser, makes the token and reads it off the page itself, so it never passes through the chat. Desk checks the token before keeping it by reading the organisation and the datasources it can query.
 
+A Grafana behind Cloudflare Access is added in **Settings → Connections**, with the Access client ID and secret beside the token: an agent's setup never takes a secret it didn't read off Grafana's page. A Grafana served below its site's root, like `https://example.com/grafana`, is given by that address.
+
 ### Single instance
 
 ```text
