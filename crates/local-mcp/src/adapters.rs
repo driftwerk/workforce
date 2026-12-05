@@ -1,5 +1,5 @@
 //! Loading and dispatch for third-party adapter skills (Jira, Linear,
-//! Datadog, Metabase, Postmark).
+//! Datadog, Metabase, Grafana, Postmark).
 //!
 //! Each adapter's `XxxSkill::new(config)` returns a set of
 //! `workforce_agent::Tool`s. We build those at startup by reading
@@ -24,7 +24,8 @@
 //! The CLI labels everything `--workspace` for UX consistency, but the
 //! underlying skill config structs name the map field per their own
 //! conventions — `JiraSkillConfig.workspaces`, `DatadogSkillConfig.accounts`,
-//! `MetabaseSkillConfig.instances`. This module bridges the two.
+//! `MetabaseSkillConfig.instances`, `GrafanaSkillConfig.instances`. This
+//! module bridges the two.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,6 +38,9 @@ use workforce_common::secret::Secret;
 use workforce_common::settings::SecretStore;
 use workforce_skills::adapters::datadog::config::DatadogAccountConfig;
 use workforce_skills::adapters::datadog::{DatadogSkill, DatadogSkillConfig};
+use workforce_skills::adapters::grafana::{
+    GrafanaInstanceConfig, GrafanaSkill, GrafanaSkillConfig,
+};
 use workforce_skills::adapters::jira::config::JiraWorkspaceConfig;
 use workforce_skills::adapters::jira::{JiraSkill, JiraSkillConfig};
 use workforce_skills::adapters::linear::config::LinearWorkspaceConfig;
@@ -101,6 +105,7 @@ pub struct Adapters {
     pub linear: Option<AdapterHandle>,
     pub datadog: Option<AdapterHandle>,
     pub metabase: Option<AdapterHandle>,
+    pub grafana: Option<AdapterHandle>,
     pub postmark: Option<AdapterHandle>,
     pub sendgrid: Option<AdapterHandle>,
     pub xero: Option<AdapterHandle>,
@@ -117,6 +122,7 @@ impl Adapters {
             linear: load_linear(&store),
             datadog: load_datadog(&store),
             metabase: load_metabase(&store),
+            grafana: load_grafana(&store),
             postmark: load_postmark(&store),
             sendgrid: load_sendgrid(&store),
             xero: load_xero(&store),
@@ -383,6 +389,50 @@ fn read_metabase_legacy(store: &dyn SecretStore) -> Option<MetabaseInstanceConfi
             .unwrap_or(DEFAULT_METABASE_ROW_CAP),
         access_client_id: store.get(&field("access_client_id")),
         access_client_secret: store.get(&field("access_client_secret")).map(Secret::new),
+    })
+}
+
+// ── Grafana ─────────────────────────────────────────────────────────────────
+
+fn load_grafana(store: &dyn SecretStore) -> Option<AdapterHandle> {
+    let cfg = build_grafana_config(store)?;
+    build("grafana", || GrafanaSkill::new(cfg).map(|s| s.tools()))
+}
+
+fn build_grafana_config(store: &dyn SecretStore) -> Option<GrafanaSkillConfig> {
+    let instances = collect_workspaces(
+        store,
+        "grafana",
+        read_grafana_workspace,
+        read_grafana_legacy,
+    )?;
+    Some(GrafanaSkillConfig {
+        instances,
+        default_instance: default_workspace_for(store, "grafana"),
+    })
+}
+
+fn grafana_instance(field: impl Fn(&str) -> Option<String>) -> Option<GrafanaInstanceConfig> {
+    Some(GrafanaInstanceConfig {
+        api_token: Secret::new(field("api_token")?),
+        site_url: field("site_url")?,
+        access_client_id: field("access_client_id"),
+        access_client_secret: field("access_client_secret").map(Secret::new),
+    })
+}
+
+fn read_grafana_workspace(store: &dyn SecretStore, name: &str) -> Option<GrafanaInstanceConfig> {
+    grafana_instance(|f| store.get(&paths::workspace_field("grafana", name, f)))
+}
+
+fn read_grafana_legacy(store: &dyn SecretStore) -> Option<GrafanaInstanceConfig> {
+    grafana_instance(|f| {
+        let path = paths::legacy_field("grafana", f);
+        store.get(&path).or_else(|| match f {
+            "api_token" => env_fallback("GRAFANA_SERVICE_ACCOUNT_TOKEN", &path),
+            "site_url" => env_fallback("GRAFANA_URL", &path),
+            _ => None,
+        })
     })
 }
 
@@ -820,6 +870,51 @@ mod tests {
             pair(&cfg.instances["default"]),
             (Some("test-client-id.access".into()), None)
         );
+    }
+
+    #[test]
+    fn grafana_instances_are_read_named_and_legacy_with_their_access_pair() {
+        let named = MapStore::with(&[
+            ("skills/grafana/workspaces_index", r#"["prod", "half"]"#),
+            ("skills/grafana/workspaces/prod/api_token", "glsa_prod"),
+            (
+                "skills/grafana/workspaces/prod/site_url",
+                "https://grafana.example.com",
+            ),
+            (
+                "skills/grafana/workspaces/prod/access_client_id",
+                "test-client-id.access",
+            ),
+            (
+                "skills/grafana/workspaces/prod/access_client_secret",
+                "not-a-real-secret",
+            ),
+            ("skills/grafana/workspaces/half/api_token", "glsa_half"),
+            ("skills/grafana/default_workspace", "prod"),
+        ]);
+        let cfg = build_grafana_config(&named).unwrap();
+        assert_eq!(cfg.instances.len(), 1);
+        let prod = &cfg.instances["prod"];
+        assert_eq!(prod.api_token.expose_secret(), "glsa_prod");
+        assert_eq!(prod.site_url, "https://grafana.example.com");
+        assert_eq!(
+            prod.access_client_id.as_deref(),
+            Some("test-client-id.access")
+        );
+        assert_eq!(
+            prod.access_client_secret
+                .as_ref()
+                .map(|s| s.expose_secret().as_str()),
+            Some("not-a-real-secret")
+        );
+        assert_eq!(cfg.default_instance.as_deref(), Some("prod"));
+        let legacy = MapStore::with(&[
+            ("skills/grafana/api_token", "glsa_flat"),
+            ("skills/grafana/site_url", "https://grafana.example.com"),
+        ]);
+        let cfg = build_grafana_config(&legacy).unwrap();
+        assert!(cfg.instances["default"].access_client_id.is_none());
+        assert!(GrafanaSkill::new(cfg).is_ok());
     }
 
     // ── build_xero_config: map renaming + required fields ──

@@ -220,7 +220,9 @@ input = { gmail_id = "{{id}}", subject = "{{json:/snippet}}" }
   without a usable id is skipped and counted there too.
 - A tool can be built for polling: [Cloudflare's `security_events`](../adapters/cloudflare.mdx#monitoring-for-threats)
   lists findings whose ids name the thing found, never a time, so one attack alerts
-  once, and its description carries a ready monitor recipe.
+  once, and its description carries a ready monitor recipe. Grafana's
+  [`alerts_list` and `log_patterns`](../adapters/grafana.mdx#watching-grafana) work the
+  same way for new alerts and new kinds of error line.
 
 ### Conditions
 

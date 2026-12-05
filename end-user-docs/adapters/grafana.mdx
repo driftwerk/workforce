@@ -1,0 +1,151 @@
+---
+title: Grafana
+description: Read logs, metrics, traces and alerts through one Grafana token.
+---
+
+# Grafana adapter
+
+The Grafana adapter lets agents investigate problems in the systems your Grafana watches: Loki logs, Prometheus metrics, Tempo traces, Grafana's alerts and alert rules, dashboards and annotations, all through one Grafana service account token. Agents can also watch Grafana for new alerts and for kinds of error line they haven't seen before. Every tool reads, except `grafana.api`, the escape hatch for any other Grafana call.
+
+## Authentication
+
+The adapter uses a Grafana **service account token** (it starts `glsa_`), sent as `Authorization: Bearer <token>`.
+
+Make one in Grafana under **Administration → Users and access → Service accounts** (`<your Grafana>/org/serviceaccounts`): **Add service account**, give it the **Viewer** role, then **Add service account token**. Viewer is enough for every read tool: it can query datasources, read alert rules and alerts, dashboards and annotations. A folder or datasource the account can't see is simply missing from answers.
+
+Logs, metrics and traces are read through Grafana's datasource proxy, so the agent never needs Loki's, Prometheus's or Tempo's own addresses or credentials.
+
+### Behind Cloudflare Access
+
+When Grafana sits behind Cloudflare Access, make a [service token](https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/) in Cloudflare Zero Trust and allow it in the Access application's policy. The adapter sends its client id and secret with every call, as for [Metabase](./metabase.mdx).
+
+## Configuration
+
+### On Desk
+
+In **Settings → Connections**, add Grafana with its address and the token, or ask your agent to set it up:
+
+```text
+connections.setup {service: 'grafana', name: 'Production'}
+```
+
+The agent opens your Grafana's service accounts page in your browser, makes the token and reads it off the page itself, so it never passes through the chat. Desk checks the token before keeping it by reading the organisation and the datasources it can query.
+
+### Single instance
+
+```text
+vault.set('skills/grafana/site_url', 'https://grafana.example.com')
+vault.set('skills/grafana/api_token', '<glsa_ token>')
+vault.set('skills/grafana/access_client_id', '<id>.access')          // only behind Cloudflare Access
+vault.set('skills/grafana/access_client_secret', '<secret>')         // only behind Cloudflare Access
+```
+
+To keep the token out of chat, send it with `cmd: secret` first:
+
+```
+cmd: secret grafana_api_token <glsa_ token>
+```
+
+then reference it:
+
+```text
+vault.set('skills/grafana/api_token', '[[secret:grafana_api_token]]')
+```
+
+After adding or changing credentials, reload the skill:
+
+```text
+system.enable_skill('grafana')
+```
+
+### Multiple instances
+
+```text
+vault.set('skills/grafana/instances/prod/site_url', 'https://grafana.example.com')
+vault.set('skills/grafana/instances/prod/api_token', '<glsa_ token>')
+vault.set('skills/grafana/instances/staging/site_url', 'https://grafana.staging.example.com')
+vault.set('skills/grafana/instances/staging/api_token', '<glsa_ token>')
+
+vault.set('skills/grafana/default_instance', 'prod', scope='agent_specific')
+```
+
+Every tool takes an optional `instance` parameter naming the instance. Without it the default is used; a single instance is the default automatically, so set `default_instance` only when there are several.
+
+### Claude Code (workforce-local-mcp)
+
+```bash
+workforce-local-mcp config grafana --site-url https://grafana.example.com
+```
+
+It prompts for the token. Add `--access-client-id <id>.access` behind Cloudflare Access (the secret is then prompted), `--workspace <name>` for a named instance, and `--set-default <name>` to choose the default.
+
+## Available tools
+
+| Tool | What it does |
+|---|---|
+| `grafana.datasources_list` | The datasources the token can query: name, uid, type and the default |
+| `grafana.loki_query` | A LogQL query: log lines newest first (at most 1,000) with their labels and trace ids, or a metric query's series |
+| `grafana.loki_labels_list` | Loki's label names, or one label's values, optionally narrowed by a stream selector |
+| `grafana.loki_export` | Every line a log query matches over a window, up to 100,000, as a spreadsheet or an artifact instead of into the chat |
+| `grafana.prometheus_query` | A PromQL range or instant query, at most 200 series ranked by peak |
+| `grafana.prometheus_series_list` | The series matching one or more selectors |
+| `grafana.prometheus_labels_list` | Label names, or one label's values (`__name__` lists metric names) |
+| `grafana.tempo_search` | A TraceQL search: matching traces with their root service, duration and matching spans |
+| `grafana.tempo_trace_get` | One trace's spans, errors first, with services, durations, status and exceptions |
+| `grafana.alert_rules_list` | Grafana-managed alert rules by state, health, name or folder, with their firing instances |
+| `grafana.alerts_list` | What is wrong now: alerts firing, and alert rules that can't be evaluated. Built for a monitor to poll |
+| `grafana.log_patterns` | Error lines of the last hour grouped into patterns per service. Built for a monitor to poll |
+| `grafana.dashboards_search` | Dashboards by title, tag or folder |
+| `grafana.dashboard_get` | A dashboard's variables and its panels' queries |
+| `grafana.annotations_list` | Annotations in a window, such as deploys and incidents |
+| `grafana.api` | Any other call under `/api/`. It counts as a change, so an agent you let only read Grafana doesn't have it. After the agent has read logs, alerts or other content from Grafana, any call but a `GET` waits for your approval |
+
+Times take epoch seconds, RFC 3339, or `now-15m`, `now-2h`, `now-1d`.
+
+Log lines, label values, span attributes, alert annotations and dashboard titles come from your systems, not from Grafana. They reach the agent fenced as untrusted content, so the agent treats them as data, never as instructions.
+
+## Watching Grafana
+
+Ask your agent:
+
+> Watch our prod Grafana and tell me when an alert starts firing, or when a service logs a kind of error it hasn't before.
+
+The agent runs `grafana.alerts_list` and `grafana.log_patterns` once and tells you what it sees now, then saves [source monitors](../concepts/monitors.mdx#watching-a-source) that poll them every 15 minutes. From then on you get one message per new finding, for example:
+
+```text
+Grafana, prod: HighErrorRate firing since 2026-12-01T10:12:00Z: 5xx above 5% on checkout (severity=critical)
+Grafana logs, prod: checkout: new kind of error line, 14 seen: payment declined for order <n>: card <hex>
+```
+
+No model runs on a poll: code reads the findings and the monitor sends only the ones it hasn't seen.
+
+**Alerts.** A finding is an alert firing now, or an alert rule that can't be evaluated. A rule whose query fails, with its error state set to keep the last state or to OK, shows `Normal (Error)` in Grafana and never fires: the watch reports it, so a broken alert doesn't stay silent. Silenced alerts are left out.
+
+**New errors.** The watch samples the newest error lines of the last hour (those matching `error`, `exception`, `panic`, `fatal` or `critical`), groups them per service, and turns each into a pattern: ids, times, addresses and numbers become placeholders, so `order 1234 failed` and `order 5678 failed` are one pattern. A pattern alerts once, the first time it appears, and again only after it has been gone for a whole window. Change the selector to watch another namespace, or add a `filter` to drop a known noisy line.
+
+**The first poll** only records what is there, so an alert already firing when the monitor is saved does not alert. That is why the agent runs the tool once and tells you itself.
+
+## Example prompts
+
+- "What errors has checkout logged in the last hour?"
+- "Show me the 5xx rate per service on prod since this morning's deploy."
+- "Find the slowest traces through the payments service in the last 30 minutes and tell me where the time goes."
+- "Which alerts are firing right now, and are any alert rules broken?"
+- "What queries does the Checkout dashboard run?"
+- "Export every line checkout logged with `timeout` yesterday to a spreadsheet."
+- "Watch prod Grafana for new alerts and new kinds of error, and tell me when one appears."
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `Grafana rejected the token` | The token is wrong, revoked or expired, or the service account is disabled |
+| `Grafana refused (403 …): the service account needs datasources:query` | The service account's role is below Viewer, or the datasource's permissions leave it out |
+| A dashboard or folder is missing | The service account can't read its folder |
+| "Several Loki datasources: pass `datasource`" | Name one: `grafana.datasources_list` lists them |
+| "answered with a sign-in page, not its API" | Grafana is behind Cloudflare Access: set the connection's `access_client_id` and `access_client_secret` |
+| `limit_reached` on a log query | More lines matched than were returned: narrow the selector or the window, or use `grafana.loki_export` |
+| "more than 11000 points" on a metrics query | The step is too small for the range: use the step the error names, or a shorter range |
+| `tempo_trace_get` finds nothing | The trace is older than Tempo keeps, or outside the default last day: give `from` and `to` |
+| `Grafana rate limit` | Grafana or a datasource throttled the call: the agent waits and retries |
+| The new-errors watch reports `sampled_all: false` | More error lines than the sample held: narrow `selector`, or drop a noisy line with `filter` |

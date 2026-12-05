@@ -20,65 +20,11 @@ use workforce_common::metabase_schema::{
 use workforce_common::settings::SecretStore;
 
 use super::schema_prompt;
+use crate::adapters::access::{access_pair, vault_pair, AccessPair, AccessToken};
 use crate::adapters::auth::{companion_for, field_paths, resolve_credential};
 use crate::adapters::utils::retry_after_secs;
 
 const API_KEY_HEADER: &str = "x-api-key";
-const ACCESS_ID_HEADER: &str = "cf-access-client-id";
-const ACCESS_SECRET_HEADER: &str = "cf-access-client-secret";
-
-/// A Cloudflare Access service token, sent beside the API key.
-#[derive(Clone)]
-struct AccessToken {
-    id: HeaderValue,
-    secret: HeaderValue,
-}
-
-/// What an instance's Cloudflare Access settings amount to.
-enum AccessPair {
-    Unset,
-    Token(AccessToken),
-    /// Only one of the two is set; names the one that isn't.
-    Missing(&'static str),
-}
-
-impl AccessToken {
-    fn headers(self) -> [(HeaderName, HeaderValue); 2] {
-        [
-            (HeaderName::from_static(ACCESS_ID_HEADER), self.id),
-            (HeaderName::from_static(ACCESS_SECRET_HEADER), self.secret),
-        ]
-    }
-}
-
-/// The Cloudflare Access headers for a service token's two settings: both,
-/// or none when either is unset.
-pub fn access_headers(id: Option<&str>, secret: Option<&str>) -> Result<HeaderMap> {
-    Ok(match access_pair(id, secret)? {
-        AccessPair::Token(token) => token.headers().into_iter().collect(),
-        AccessPair::Unset | AccessPair::Missing(_) => HeaderMap::new(),
-    })
-}
-
-/// The Cloudflare Access pair from its two settings, blank counting as unset.
-fn access_pair(id: Option<&str>, secret: Option<&str>) -> Result<AccessPair> {
-    fn present(value: Option<&str>) -> Option<&str> {
-        value.map(str::trim).filter(|v| !v.is_empty())
-    }
-    match (present(id), present(secret)) {
-        (Some(id), Some(secret)) => {
-            let id = HeaderValue::from_str(id)
-                .map_err(|_| eyre!("Invalid Cloudflare Access client id"))?;
-            let mut secret = HeaderValue::from_str(secret)
-                .map_err(|_| eyre!("Invalid Cloudflare Access client secret"))?;
-            secret.set_sensitive(true);
-            Ok(AccessPair::Token(AccessToken { id, secret }))
-        }
-        (None, None) => Ok(AccessPair::Unset),
-        (Some(_), None) => Ok(AccessPair::Missing("access_client_secret")),
-        (None, Some(_)) => Ok(AccessPair::Missing("access_client_id")),
-    }
-}
 
 /// Thin wrapper around `reqwest::Client` for the Metabase REST API.
 ///
@@ -540,6 +486,10 @@ impl MetabaseClient {
                 self.warn_access_unsent(&format!("{field} is not set"));
                 None
             }
+            AccessPair::Unpaired => {
+                self.warn_access_unsent("the token is not paired with this site");
+                None
+            }
         }
     }
 
@@ -553,31 +503,17 @@ impl MetabaseClient {
         }
     }
 
-    /// The caller's Cloudflare Access token for a request to `base_url`.
-    ///
-    /// The secret is the credential, so its id and site are read beside it
-    /// (see [`companion_for`]); it is sent only when the site it is paired
-    /// with is the one this request goes to, so a shared token never
-    /// reaches a site one user chose for their own key.
+    /// The caller's Cloudflare Access token for a request to `base_url`
+    /// ([`vault_pair`]).
     fn vault_access(&self, store: &dyn SecretStore, base_url: &str) -> Result<Option<AccessToken>> {
-        let (id_ws, id_flat) = self.paths("access_client_id");
-        let (secret_ws, secret_flat) = self.paths("access_client_secret");
-        let Some(secret) = resolve_credential(store, &secret_ws, &secret_flat) else {
-            let id = resolve_credential(store, &id_ws, &id_flat);
-            return Ok(self.usable(access_pair(id.as_ref().map(|r| r.value.as_str()), None)?));
-        };
-        let id = companion_for(store, &secret, &id_ws, &id_flat);
-        let (site_ws, site_flat) = self.paths("site_url");
-        let paired_site = companion_for(store, &secret, &site_ws, &site_flat)
-            .map(|site| api_base(&site))
-            .or_else(|| self.base_url.clone());
-        match access_pair(id.as_deref(), Some(&secret.value))? {
-            AccessPair::Token(_) if paired_site.as_deref() != Some(base_url) => {
-                self.warn_access_unsent("the token is not paired with this site");
-                Ok(None)
-            }
-            pair => Ok(self.usable(pair)),
-        }
+        let pair = vault_pair(
+            store,
+            |field| self.paths(field),
+            base_url,
+            self.base_url.as_deref(),
+            api_base,
+        )?;
+        Ok(self.usable(pair))
     }
 
     fn build_request(&self) -> Result<(HeaderMap, String)> {
@@ -1199,6 +1135,7 @@ mod tests {
     const ACCESS_ID: &str = "test-client-id.access";
     const ACCESS_SECRET: &str = "not-a-real-access-secret";
 
+    use crate::adapters::access::{ACCESS_ID_HEADER, ACCESS_SECRET_HEADER};
     use crate::adapters::test_support::Logs;
 
     fn warnings(logs: &Logs) -> usize {
@@ -1299,58 +1236,6 @@ mod tests {
         let (built, _) = client.build_request().unwrap();
         assert!(built.get(ACCESS_SECRET_HEADER).unwrap().is_sensitive());
         assert!(!format!("{built:?}").contains(ACCESS_SECRET));
-    }
-
-    #[test]
-    fn blank_access_values_count_as_unset() {
-        assert!(matches!(
-            access_pair(None, None).unwrap(),
-            AccessPair::Unset
-        ));
-        assert!(matches!(
-            access_pair(Some("  "), Some("")).unwrap(),
-            AccessPair::Unset
-        ));
-        assert!(matches!(
-            access_pair(Some(ACCESS_ID), Some(" ")).unwrap(),
-            AccessPair::Missing("access_client_secret")
-        ));
-        assert!(matches!(
-            access_pair(Some(""), Some(ACCESS_SECRET)).unwrap(),
-            AccessPair::Missing("access_client_id")
-        ));
-        let AccessPair::Token(token) = access_pair(
-            Some(" test-client-id.access "),
-            Some(" not-a-real-access-secret\n"),
-        )
-        .unwrap() else {
-            panic!("a trimmed pair is a token");
-        };
-        assert_eq!(token.id, ACCESS_ID);
-        assert_eq!(token.secret, ACCESS_SECRET);
-    }
-
-    #[test]
-    fn access_headers_are_both_or_none() {
-        let headers = access_headers(Some(ACCESS_ID), Some(ACCESS_SECRET)).unwrap();
-        assert_eq!(headers.get(ACCESS_ID_HEADER).unwrap(), ACCESS_ID);
-        assert!(headers.get(ACCESS_SECRET_HEADER).unwrap().is_sensitive());
-        assert!(access_headers(Some(ACCESS_ID), None).unwrap().is_empty());
-        assert!(access_headers(None, None).unwrap().is_empty());
-    }
-
-    #[test]
-    fn an_invalid_access_value_errors_without_echoing_it() {
-        let err = access_pair(Some(ACCESS_ID), Some("not-a-real\nsecret"))
-            .err()
-            .expect("a newline is not a header value")
-            .to_string();
-        assert_eq!(err, "Invalid Cloudflare Access client secret");
-        let err = access_pair(Some("bad\u{7f}id"), Some(ACCESS_SECRET))
-            .err()
-            .expect("DEL is not a header value")
-            .to_string();
-        assert_eq!(err, "Invalid Cloudflare Access client id");
     }
 
     #[test]

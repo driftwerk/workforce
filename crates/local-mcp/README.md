@@ -2,7 +2,7 @@
 
 A local MCP (Model Context Protocol) server that gives Claude Code durable
 memory across sessions, a fast code graph over your repos, and optional
-read/write access to Jira, Linear, Datadog, Metabase, Postmark, and SendGrid — all
+read/write access to Jira, Linear, Datadog, Metabase, Grafana, Postmark, and SendGrid — all
 running on your machine, no cluster, no network calls except the ones you
 explicitly enable.
 
@@ -67,7 +67,7 @@ claude mcp list    # should show workforce-local: … ✓ Connected
 
 ### 2. (Optional) Configure adapter credentials
 
-Only needed if you want Jira / Linear / Datadog / Metabase / Postmark / SendGrid tools.
+Only needed if you want Jira / Linear / Datadog / Metabase / Grafana / Postmark / SendGrid tools.
 Everything else works without credentials.
 
 ```bash
@@ -86,6 +86,10 @@ workforce-local-mcp config metabase --site-url https://mb.example.com
 # Prompts for API key. Behind Cloudflare Access, add the service token's id
 # with --access-client-id <token-id>.access; its secret is then prompted (hidden)
 
+workforce-local-mcp config grafana --site-url https://grafana.example.com
+# Prompts for a service account token (glsa_…, a Viewer account is enough).
+# Behind Cloudflare Access, add --access-client-id as for Metabase
+
 workforce-local-mcp config postmark
 # Prompts for server token (required, hidden) + account token (optional, hidden)
 
@@ -100,7 +104,7 @@ change which workspace is used when a tool call omits `workspace`.
 Credentials are stored in the macOS Keychain under the service name
 `workforce-local-mcp`. View with `workforce-local-mcp config show`
 (secrets redacted as `****`). Remove with
-`workforce-local-mcp config clear jira|linear|datadog|metabase|postmark|sendgrid|workforce|all`.
+`workforce-local-mcp config clear jira|linear|datadog|metabase|grafana|postmark|sendgrid|workforce|all`.
 
 On the first write, macOS will prompt you to allow the binary to access
 the keychain — click **Always Allow** so subsequent updates don't
@@ -170,6 +174,7 @@ contribute zero tools (so `tools/list` stays clean).
 | `linear.*`     | 22 | Full Linear GraphQL coverage |
 | `datadog.*`    | 31 | Logs, metrics, monitors, incidents, dashboards |
 | `metabase.*`   | 22 | Query cards/dashboards, run native SQL, manage collections |
+| `grafana.*`    | 16 | Loki logs, Prometheus metrics, Tempo traces, alerts, dashboards, annotations |
 | `postmark.*`   | 28 | Transactional send, message status, bounces, stats, templates, suppressions |
 | `sendgrid.*`   | 16 | Transactional send, email activity, stats, templates, senders, suppressions |
 | `wf.hubs`, `wf.use` | 2 | Inspect / switch the active remote workforce hub |

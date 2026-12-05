@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::Value;
-use workforce_skills::adapters::metabase::client::access_headers;
+use workforce_skills::adapters::access::access_headers;
 
 /// What a Test found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,6 +344,7 @@ impl Services {
             }
             "email" => check_mailbox(f).await,
             "cloudflare" => self.cloudflare(f).await,
+            "grafana" => self.grafana(f).await?,
             "bank" => self.bank(person, f).await,
             other => Found::Failed(format!("{other} can't be tested")),
         })
@@ -372,6 +373,35 @@ impl Services {
             Err(CloudflareError::Invalid(m)) => Found::Refused(m),
             Err(e) => Found::Failed(e.to_string()),
         }
+    }
+
+    /// The organisation a Grafana token belongs to, and how many datasources
+    /// it can query.
+    async fn grafana(&self, f: &Fields) -> Result<Found, Found> {
+        use workforce_skills::adapters::access::access_pair;
+        use workforce_skills::adapters::grafana::client::{GrafanaError, Session};
+        let site = secure_address("Grafana", field(f, "site_url"))?;
+        let checked = async {
+            let access = access_pair(opt(f, "access_client_id"), opt(f, "access_client_secret"))
+                .map_err(|e| GrafanaError::Invalid(e.to_string()))?;
+            let session = Session::new(self.http.clone(), &site, field(f, "api_token"), access)?;
+            let org = session.get("/api/org", &[], "orgs:read").await?;
+            let count = session.datasources().await?.all.len();
+            let name = org["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("Grafana");
+            Ok::<_, GrafanaError>(match count {
+                1 => format!("{name}, 1 datasource"),
+                n => format!("{name}, {n} datasources"),
+            })
+        };
+        Ok(match checked.await {
+            Ok(account) => Found::Works { account },
+            Err(GrafanaError::Refused(m)) => Found::Refused(format!("Grafana says {m}")),
+            Err(GrafanaError::Invalid(m)) => Found::Refused(m),
+            Err(e) => Found::Failed(e.to_string()),
+        })
     }
 
     /// Whether a BankSync key only reads, and the bank it names is connected

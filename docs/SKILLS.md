@@ -275,6 +275,61 @@ An account-owned token, or account analytics, needs the account ID (the 32-chara
 
 See [the Cloudflare adapter page](../end-user-docs/adapters/cloudflare.mdx) for configuration, example prompts and troubleshooting.
 
+#### Grafana
+
+Investigate production through Grafana with one service account token: Loki logs, Prometheus metrics and Tempo traces through Grafana's datasource proxy, plus Grafana-managed alerts and alert rules, dashboards and annotations, across several Grafana instances. Two tools are built for monitors: new alerts (and alert rules that can't be evaluated), and new kinds of error line.
+
+| Field | Value |
+|-------|-------|
+| Skill name | `grafana` |
+| Tool prefix | `grafana.*` |
+| Tools loaded | 16 |
+| Required credentials | `skills/grafana/api_token`, `skills/grafana/site_url` |
+| Multi-tenant | Yes — named instances selected via an `instance` tool parameter |
+| Auth | `Authorization: Bearer` service account token (`glsa_…`); optional Cloudflare Access service token (`access_client_id` + `access_client_secret`) |
+| Default policies | Reads `allow`. `grafana.api` is a write by name, so a read-only Grafana connection hides it; once a turn has read Grafana's content, the content guard holds any method but GET for approval |
+
+**Vault setup (single instance):**
+```bash
+workforce vault set skills/grafana/api_token <glsa_...>
+workforce vault set skills/grafana/site_url  https://grafana.example.com
+```
+
+**Vault setup (multi instance):**
+```bash
+workforce vault set skills/grafana/instances/prod/api_token    <glsa_...>
+workforce vault set skills/grafana/instances/prod/site_url     https://grafana.example.com
+workforce vault set skills/grafana/instances/staging/api_token <glsa_...>
+workforce vault set skills/grafana/instances/staging/site_url  https://grafana.staging.example.com
+
+workforce vault set skills/grafana/default_instance prod   # only with several instances
+```
+
+On Desk, `connections.setup {service: 'grafana'}` makes the token on the Grafana's service accounts page in the person's browser and keeps it. A service account with the **Viewer** role is enough for every read.
+
+**Tools (16):**
+
+| Tool | Description |
+|------|-------------|
+| `grafana.datasources_list` | Datasources the token can query |
+| `grafana.loki_query` | LogQL: lines newest first (at most 1,000) or a metric query's series |
+| `grafana.loki_labels_list` | Loki label names, or a label's values |
+| `grafana.loki_export` | Every matching line, up to 100,000, as a spreadsheet or artifact |
+| `grafana.prometheus_query` | PromQL range or instant query, at most 200 series ranked by peak |
+| `grafana.prometheus_series_list` | Series matching selectors |
+| `grafana.prometheus_labels_list` | Label names, or a label's values |
+| `grafana.tempo_search` | TraceQL search |
+| `grafana.tempo_trace_get` | One trace's spans, errors first |
+| `grafana.alert_rules_list` | Grafana-managed rules by state, health, name or folder |
+| `grafana.alerts_list` | Firing alerts and rules that can't be evaluated (`Normal (Error)` included), as findings for a monitor |
+| `grafana.log_patterns` | Error lines grouped into patterns per service, as findings for a monitor |
+| `grafana.dashboards_search` | Dashboards by title, tag or folder |
+| `grafana.dashboard_get` | A dashboard's variables and panel queries |
+| `grafana.annotations_list` | Annotations in a window |
+| `grafana.api` | Any call under `/api/`; a non-GET waits for approval after outside content |
+
+See [the Grafana adapter page](../end-user-docs/adapters/grafana.mdx) for configuration, monitors, example prompts and troubleshooting.
+
 #### Metabase
 
 Query Metabase cards and dashboards, run raw SQL, and manage collections across multiple Metabase deployments.

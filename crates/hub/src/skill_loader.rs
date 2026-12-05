@@ -873,6 +873,83 @@ After adding or changing credentials, call system.enable_skill('cloudflare') to 
             default_config_template: "",
         },
         BuiltinSkillMeta {
+            name: "grafana",
+            description: "Investigate production through Grafana: Loki logs, Prometheus metrics, Tempo traces, alerts and their rules, dashboards and annotations, with monitors for new alerts and new error patterns; reads only, other changes through an approval-held escape hatch",
+            required_credentials: &[
+                CredentialMeta {
+                    vault_path: "skills/grafana/api_token",
+                    description: "Grafana service account token (glsa_…), Viewer role",
+                    required: true,
+                },
+                CredentialMeta {
+                    vault_path: "skills/grafana/site_url",
+                    description: "Grafana's address (e.g. https://grafana.example.com)",
+                    required: true,
+                },
+            ],
+            tool_prefix: "grafana",
+            default_scope: CredScope::Either,
+            managed_by: CredManaged::Manual,
+            setup_hint: "\
+By default vault.set stores credentials in the active user's per-user namespace \
+(users/{uid}/...) — every user must add their own token. Pass scope='agent_shared' \
+on the vault.set calls below only when the user has explicitly said the token is \
+shared across every user of this agent.\n\
+\n\
+On Desk, prefer connections.setup {service: 'grafana'}: it makes the token in the \
+person's browser and keeps it.\n\
+\n\
+WARNING: If Grafana is already loaded, do NOT overwrite existing credentials.\n\
+Use the multi-instance pattern below to add new instances alongside existing ones.\n\
+\n\
+Recommended (supports multiple instances):\n\
+  vault.set('skills/grafana/instances/<name>/api_token', '<glsa_...>')\n\
+  vault.set('skills/grafana/instances/<name>/site_url',  'https://grafana.example.com')\n\
+  vault.set('skills/grafana/default_instance', '<default-name>', scope='agent_specific')  -- only with several instances\n\
+\n\
+Single instance only:\n\
+  vault.set('skills/grafana/api_token', '<glsa_...>')\n\
+  vault.set('skills/grafana/site_url',  'https://grafana.example.com')\n\
+\n\
+Make the token in Grafana: Administration > Users and access > Service accounts > \
+Add service account with the Viewer role, then Add service account token. \
+Viewer is enough for every read.\n\
+\n\
+For an instance behind Cloudflare Access, also set its service token (both or neither):\n\
+  vault.set('skills/grafana/instances/<name>/access_client_id',     '<id>.access')\n\
+  vault.set('skills/grafana/instances/<name>/access_client_secret', '<secret>')\n\
+After adding or changing credentials, call system.enable_skill('grafana') to reload.",
+            workspace_vault_prefix: "skills/grafana/instances/",
+            workspace_credentials: &[
+                WorkspaceCredentialMeta {
+                    key: "api_token",
+                    description: "Grafana service account token",
+                    required: true,
+                    addable: true,
+                },
+                WorkspaceCredentialMeta {
+                    key: "site_url",
+                    description: "Grafana's address",
+                    required: true,
+                    addable: true,
+                },
+                WorkspaceCredentialMeta {
+                    key: "access_client_id",
+                    description: "Optional Cloudflare Access service token id (set with access_client_secret)",
+                    required: false,
+                    addable: true,
+                },
+                WorkspaceCredentialMeta {
+                    key: "access_client_secret",
+                    description: "Optional Cloudflare Access service token secret (set with access_client_id)",
+                    required: false,
+                    addable: true,
+                },
+            ],
+            supports_config: false,
+            default_config_template: "",
+        },
+        BuiltinSkillMeta {
             name: "bank",
             description: "Read the person's own bank accounts (balances and transactions) through BankSync, read only",
             required_credentials: &[
@@ -1895,6 +1972,11 @@ const DEFAULT_SELECTORS: &[(&str, &str, &str)] = &[
         "Default account name",
     ),
     (
+        "grafana",
+        "skills/grafana/default_instance",
+        "Default instance name",
+    ),
+    (
         "metabase",
         "skills/metabase/default_instance",
         "Default instance name",
@@ -2463,6 +2545,7 @@ pub fn static_skill_tool_names(skill_name: &str) -> Vec<&'static str> {
         "jira" => adapters::jira::JiraSkill::tool_names(),
         "datadog" => adapters::datadog::DatadogSkill::tool_names(),
         "cloudflare" => adapters::cloudflare::CloudflareSkill::tool_names(),
+        "grafana" => adapters::grafana::GrafanaSkill::tool_names(),
         "bank" => adapters::bank::BankSkill::tool_names(),
         "metabase" => adapters::metabase::MetabaseSkill::tool_names(),
         "xero" => adapters::xero::XeroSkill::tool_names(),
@@ -2524,6 +2607,7 @@ pub fn load_skill_from_vault(
         "jira" => load_jira_from_vault(vault, global_vault, config, registry),
         "datadog" => load_datadog_from_vault(vault, global_vault, config, registry),
         "cloudflare" => load_cloudflare_from_vault(vault, global_vault, registry),
+        "grafana" => load_grafana_from_vault(vault, global_vault, registry),
         "bank" => load_bank_from_vault(vault, global_vault, registry),
         "metabase" => load_metabase_from_vault(vault, global_vault, registry),
         "xero" => load_xero_from_vault(vault, global_vault, config, registry),
@@ -3418,6 +3502,51 @@ fn load_cloudflare_from_vault(
         .collect();
     info!(
         skill = "cloudflare",
+        count = names.len(),
+        "Loaded skill from vault"
+    );
+    Ok(SkillLoadResult {
+        tool_names: names,
+        context_hint,
+    })
+}
+
+fn load_grafana_from_vault(
+    vault: Arc<Vault>,
+    global_vault: Option<Arc<Vault>>,
+    registry: &ToolRegistry,
+) -> eyre::Result<SkillLoadResult> {
+    use workforce_skills::adapters::grafana::{GrafanaSkill, DEFAULT_INSTANCE};
+    const HINT: &str = "Grafana: logs, metrics and traces. Start with grafana.datasources_list, then grafana.loki_labels_list for the labels that select a service. A log line's trace_id leads to grafana.tempo_trace_get. To watch for new alerts or new kinds of error, grafana.alerts_list and grafana.log_patterns carry monitor recipes.";
+    let store = layered_user_store(vault, global_vault);
+    let paths = GrafanaSkill::instance_paths();
+    if paths.names(store.as_ref()).is_empty() {
+        eyre::bail!(
+            "No Grafana token. Set skills/grafana/api_token and skills/grafana/site_url (or skills/grafana/instances/<name>/...), or on Desk use connections.setup {{service: 'grafana'}}."
+        );
+    }
+    let selector = selector(store.as_ref(), "grafana", DEFAULT_INSTANCE);
+    let context_hint = shared_hint(
+        store.as_ref(),
+        &paths,
+        DEFAULT_INSTANCE,
+        "Grafana instances",
+        "Use the `instance` parameter on Grafana tools to select one.",
+        Some(HINT.into()),
+    );
+    let skill = GrafanaSkill::with_store(store, selector);
+    registry.set_instance_source("grafana", skill.instance_source());
+    let names: Vec<String> = skill
+        .tools()
+        .into_iter()
+        .map(|tool| {
+            let name = tool.name().to_string();
+            registry.register(tool);
+            name
+        })
+        .collect();
+    info!(
+        skill = "grafana",
         count = names.len(),
         "Loaded skill from vault"
     );
@@ -5282,6 +5411,7 @@ mod tests {
             ("github", "workspaces"),
             ("datadog", "accounts"),
             ("cloudflare", "accounts"),
+            ("grafana", "instances"),
             ("bank", "workspaces"),
             ("metabase", "instances"),
             ("postmark", "workspaces"),
@@ -5989,6 +6119,79 @@ mod tests {
         assert!(error.to_string().contains("api_token"), "{error}");
     }
 
+    #[tokio::test]
+    async fn grafana_loads_from_the_agent_tier_alone() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use workforce_skills::adapters::grafana::GrafanaSkill;
+        const TOKEN: &str = "glsa_example";
+        let server = MockServer::start().await;
+        let agent = new_test_vault();
+        let global = new_test_vault();
+        agent.set("skills/grafana/api_token", TOKEN).unwrap();
+        agent.set("skills/grafana/site_url", &server.uri()).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/api/frontend/settings"))
+            .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "datasources": { "Logs": { "id": 1, "uid": "loki-1", "type": "loki", "name": "Logs" } }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(agent_configured_builtin_skills(Some(&agent), Some(&global))
+            .iter()
+            .any(|s| s == "grafana"));
+        let registry = ToolRegistry::new();
+        let loaded = load_skill_from_vault(
+            "grafana",
+            agent,
+            Some(global),
+            &WorkforceConfig::default(),
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(loaded.tool_names, GrafanaSkill::tool_names());
+        let listed = registry
+            .get("grafana.datasources_list")
+            .unwrap()
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(listed.success, "{:?}", listed.error);
+        let missing = registry
+            .get("grafana.datasources_list")
+            .unwrap()
+            .execute(serde_json::json!({ "instance": "nope" }))
+            .await
+            .unwrap();
+        let error = missing.error.unwrap_or_default();
+        assert!(error.contains("default"), "{error}");
+    }
+
+    #[test]
+    fn grafana_with_no_token_anywhere_is_not_configured_and_does_not_load() {
+        let agent = new_test_vault();
+        let global = new_test_vault();
+        agent
+            .set("skills/grafana/site_url", "https://grafana.example.com")
+            .unwrap();
+        assert!(
+            !agent_configured_builtin_skills(Some(&agent), Some(&global))
+                .iter()
+                .any(|s| s == "grafana")
+        );
+        let error = load_skill_from_vault(
+            "grafana",
+            agent,
+            Some(global),
+            &WorkforceConfig::default(),
+            &ToolRegistry::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("api_token"), "{error}");
+    }
+
     #[test]
     fn static_skill_tool_names_returns_known_adapter_lists() {
         // Spot-check: each built-in adapter the `/cc` MCP wiring relies on
@@ -5998,6 +6201,7 @@ mod tests {
             ("jira", "jira."),
             ("datadog", "datadog."),
             ("cloudflare", "cloudflare."),
+            ("grafana", "grafana."),
             ("bank", "bank."),
             ("metabase", "metabase."),
             ("xero", "xero."),
