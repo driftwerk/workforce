@@ -152,7 +152,7 @@ pub struct Span {
     pub end: i64,
     pub error: bool,
     pub status: Option<String>,
-    pub attributes: Map<String, Value>,
+    pub attributes: Value,
     pub exception: Option<Value>,
 }
 
@@ -219,20 +219,19 @@ fn flattened(span: &Value, service: Option<String>) -> Span {
     }
 }
 
-fn kept(all: Map<String, Value>) -> Map<String, Value> {
+fn kept(all: Map<String, Value>) -> Value {
     capped(all.into_iter().filter(|(key, _)| {
         let root = key.split(['.', '_']).next().unwrap_or_default();
         KEPT_ATTRIBUTES.contains(&root)
     }))
 }
 
-/// At most twenty attributes, each value cut.
-fn capped(attributes: impl IntoIterator<Item = (String, Value)>) -> Map<String, Value> {
-    attributes
-        .into_iter()
-        .take(MAX_ATTRIBUTES)
-        .map(|(key, value)| (key, clipped(&value, MAX_ATTRIBUTE_CHARS)))
-        .collect()
+/// At most twenty attributes, each key and value cut.
+fn capped(attributes: impl IntoIterator<Item = (String, Value)>) -> Value {
+    clipped(
+        &Value::Object(attributes.into_iter().take(MAX_ATTRIBUTES).collect()),
+        MAX_ATTRIBUTE_CHARS,
+    )
 }
 
 fn summarised(id: &str, mut all: Vec<Span>, max_spans: usize) -> Value {
@@ -411,7 +410,7 @@ mod tests {
     fn only_telling_attributes_are_kept_and_cut() {
         let found = spans(&otlp());
         assert_eq!(found[0].attributes["http.status_code"], 500);
-        assert!(!found[0].attributes.contains_key("thread.id"));
+        assert!(found[0].attributes.get("thread.id").is_none());
         assert_eq!(
             found[1].attributes["db.statement"].as_str().unwrap().len(),
             MAX_ATTRIBUTE_CHARS
@@ -451,7 +450,7 @@ mod tests {
         let noisy = found_trace(&json!({
             "rootTraceName": "n".repeat(1_000),
             "spanSets": [{ "spans": [{ "name": "s".repeat(1_000), "attributes": (0..40).map(|i| json!({
-                "key": format!("a{i}"), "value": { "stringValue": "v".repeat(1_000) }
+                "key": format!("{i:02}{}", "k".repeat(1_000)), "value": { "stringValue": "v".repeat(1_000) }
             })).collect::<Vec<_>>() }] }]
         }));
         let span = &noisy["spans"][0];
@@ -459,9 +458,9 @@ mod tests {
         assert_eq!(span["name"].as_str().unwrap().len(), MAX_TEXT_CHARS);
         let attributes = span["attributes"].as_object().unwrap();
         assert_eq!(attributes.len(), MAX_ATTRIBUTES);
-        assert!(attributes
-            .values()
-            .all(|v| v.as_str().unwrap().len() == MAX_ATTRIBUTE_CHARS));
+        assert!(attributes.iter().all(|(k, v)| {
+            k.len() == MAX_ATTRIBUTE_CHARS && v.as_str().unwrap().len() == MAX_ATTRIBUTE_CHARS
+        }));
     }
 
     #[test]

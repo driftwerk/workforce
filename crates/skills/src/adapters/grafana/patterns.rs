@@ -183,10 +183,20 @@ pub fn found(lines: &[Line], group_by: &str) -> Vec<Value> {
         .collect()
 }
 
+/// A finding's id under `group`: what it holds, hashed, after `prefix`.
+fn finding_id<'a>(group: &str, prefix: &str, held: impl IntoIterator<Item = &'a str>) -> String {
+    let digest = held
+        .into_iter()
+        .fold(Sha256::new().chain_update(group), |hash, pattern| {
+            hash.chain_update("\n").chain_update(pattern)
+        })
+        .finalize();
+    format!("pattern:{group}:{prefix}{}", &hex(&digest)[..12])
+}
+
 fn pattern_finding(group: &str, pattern: &str, seen: &Seen) -> Value {
-    let digest = Sha256::digest(format!("{group}\n{pattern}").as_bytes());
     json!({
-        "id": format!("pattern:{group}:{}", &hex(&digest)[..12]),
+        "id": finding_id(group, "", [pattern]),
         "service": group,
         "pattern": pattern,
         "count": seen.count,
@@ -200,10 +210,12 @@ fn pattern_finding(group: &str, pattern: &str, seen: &Seen) -> Value {
 fn other_finding(group: &str, rest: &[(String, Seen)]) -> Option<(i64, Value)> {
     let count: usize = rest.iter().map(|(_, s)| s.count).sum();
     let first = rest.iter().map(|(_, s)| s.first).max()?;
+    let mut kinds: Vec<&str> = rest.iter().map(|(pattern, _)| pattern.as_str()).collect();
+    kinds.sort_unstable();
     Some((
         first,
         json!({
-            "id": format!("pattern:{group}:other"),
+            "id": finding_id(group, "other:", kinds),
             "service": group,
             "pattern": null,
             "count": count,
@@ -347,12 +359,34 @@ mod tests {
             .collect();
         let found = found(&lines, "service_name");
         assert_eq!(found.len(), PATTERNS_PER_GROUP + 1);
+        let other_id = |found: &[Value]| {
+            found
+                .iter()
+                .filter_map(|f| f["id"].as_str())
+                .find(|id| id.starts_with("pattern:api:other:"))
+                .map(str::to_string)
+                .unwrap()
+        };
         let other = found
             .iter()
-            .find(|f| f["id"] == "pattern:api:other")
+            .find(|f| f["id"] == other_id(&found).as_str())
             .unwrap();
         assert_eq!(other["count"], 5);
         assert!(other["summary"].as_str().unwrap().contains("5 older kinds"));
+        let again: Vec<Line> = lines.iter().rev().cloned().collect();
+        assert_eq!(
+            other_id(&found),
+            other_id(&super::found(&again, "service_name"))
+        );
+        let more: Vec<Line> = lines
+            .iter()
+            .cloned()
+            .chain([line(0, &[("service_name", "api")], "failure kind z")])
+            .collect();
+        assert_ne!(
+            other_id(&found),
+            other_id(&super::found(&more, "service_name"))
+        );
     }
 
     #[test]

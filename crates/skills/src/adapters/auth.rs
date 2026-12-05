@@ -212,12 +212,7 @@ pub fn resolve_host(
 /// to any other origin is not, so the key never reaches a host it wasn't
 /// set up for. (`Authorization` is dropped by reqwest on a cross-host hop,
 /// so the clients that send only that keep its default.)
-#[cfg(any(
-    feature = "metabase",
-    feature = "datadog",
-    feature = "cloudflare",
-    feature = "grafana"
-))]
+#[cfg(any(feature = "metabase", feature = "datadog", feature = "cloudflare"))]
 pub fn same_origin_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let asked = attempt.previous().first().map(|u| u.origin());
@@ -461,12 +456,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(
-        feature = "metabase",
-        feature = "datadog",
-        feature = "cloudflare",
-        feature = "grafana"
-    ))]
+    #[cfg(any(feature = "metabase", feature = "datadog", feature = "cloudflare"))]
     #[tokio::test]
     async fn a_key_in_its_own_header_never_follows_a_redirect_to_another_host() {
         use wiremock::matchers::{method, path};

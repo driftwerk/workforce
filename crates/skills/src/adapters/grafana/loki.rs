@@ -137,24 +137,33 @@ pub async fn newest(
     (from, to): (DateTime<Utc>, DateTime<Utc>),
     asked: usize,
 ) -> Result<(Vec<Line>, usize), GrafanaError> {
+    let (body, asked) = fitted(session, uid, QUERY_RANGE, asked, |limit| {
+        range(query, from, to, limit, "backward")
+    })
+    .await?;
+    match body["data"]["resultType"].as_str() {
+        Some("streams") => Ok((lines(&body["data"]["result"]), asked)),
+        _ => Err(Invalid(
+            "That is a metric query: give a log query (a selector and line filters)".into(),
+        )),
+    }
+}
+
+/// Loki's answer at `path` to the parameters `params` builds for a limit of
+/// `asked`, and the limit asked in the end: halved while the answer is
+/// larger than Grafana's reads take.
+async fn fitted(
+    session: &Session,
+    uid: &str,
+    path: &str,
+    asked: usize,
+    params: impl Fn(usize) -> Vec<(&'static str, String)>,
+) -> Result<(Value, usize), GrafanaError> {
     let mut asked = asked;
     loop {
-        let params = range(query, from, to, asked, "backward");
-        match session.proxy(uid, QUERY_RANGE, &params).await {
+        match session.proxy(uid, path, &params(asked)).await {
             Err(GrafanaError::TooLarge(_)) if asked > 1 => asked /= 2,
-            answer => {
-                return answer
-                    .and_then(|body| {
-                        match body["data"]["resultType"].as_str() {
-                        Some("streams") => Ok(lines(&body["data"]["result"])),
-                        _ => Err(Invalid(
-                            "That is a metric query: give a log query (a selector and line filters)"
-                                .into(),
-                        )),
-                    }
-                    })
-                    .map(|found| (found, asked))
-            }
+            answer => return answer.map(|body| (body, asked)),
         }
     }
 }
@@ -191,23 +200,21 @@ pub async fn query(
     let uid = session
         .datasource(text(input, "datasource"), Kind::Loki)
         .await?;
-    let (path, params) = match instant {
-        true => (
-            "loki/api/v1/query",
-            vec![
-                ("query", query.to_string()),
-                ("time", Window::nanos(window.to).to_string()),
-                ("limit", limit.to_string()),
-                ("direction", direction.to_string()),
-            ],
-        ),
-        false => (
-            QUERY_RANGE,
-            range(query, window.from, window.to, limit, direction),
-        ),
+    let path = match instant {
+        true => "loki/api/v1/query",
+        false => QUERY_RANGE,
     };
-    let body = session.proxy(&uid, path, &params).await?;
-    answer(&body, query, window, limit, direction)
+    let (body, asked) = fitted(session, &uid, path, limit, |limit| match instant {
+        true => vec![
+            ("query", query.to_string()),
+            ("time", Window::nanos(window.to).to_string()),
+            ("limit", limit.to_string()),
+            ("direction", direction.to_string()),
+        ],
+        false => range(query, window.from, window.to, limit, direction),
+    })
+    .await?;
+    answer(&body, query, window, asked, direction)
 }
 
 fn answer(

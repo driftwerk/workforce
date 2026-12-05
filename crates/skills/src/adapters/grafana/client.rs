@@ -9,7 +9,7 @@ use workforce_common::secret::Secret;
 use workforce_common::settings::SecretStore;
 
 use crate::adapters::access::{access_pair, vault_pair, AccessPair, AccessToken};
-use crate::adapters::auth::{field_paths, host_for, resolve_credential, same_origin_redirects};
+use crate::adapters::auth::{field_paths, host_for, resolve_credential};
 use crate::adapters::pacer::Pacer;
 use crate::adapters::utils::retry_after_secs;
 use GrafanaError::{Failed, Invalid, NotFound, RateLimited, Refused, TooLarge};
@@ -226,11 +226,13 @@ pub struct Connection {
 }
 
 /// The HTTP client every Grafana call goes through: explicit timeouts, and
-/// redirects followed only within the origin first asked, since the
-/// Cloudflare Access headers are kept by reqwest on every hop.
+/// no redirect followed, since reqwest keeps the token and the Cloudflare
+/// Access headers on a same-origin hop, which could leave Grafana's `/api/`
+/// for another app on its site. Grafana's API answers without one, so a
+/// redirect is what's in front of it, named by [`Front`].
 pub fn http() -> eyre::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .redirect(same_origin_redirects())
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(TIMEOUT)
         .user_agent("workforce")

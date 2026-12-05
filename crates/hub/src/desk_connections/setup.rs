@@ -373,6 +373,18 @@ fn site_origin(service: &str, raw: &str) -> Result<String, String> {
     site_parts(service, raw).map(|(origin, _)| origin)
 }
 
+/// The path a setup's kept site serves its pages under, for a service whose
+/// site may have one: Grafana's (`/grafana`, or empty at its origin's root).
+fn site_base(service: &str, fields: &BTreeMap<String, String>) -> Option<String> {
+    match service {
+        "grafana" => fields
+            .get("site_url")
+            .and_then(|site| site_parts(service, site).ok())
+            .map(|(_, path)| path),
+        _ => None,
+    }
+}
+
 /// `connector`'s key page at `origin`, as the browser's registry holds it.
 fn browser_page(connector: &str, origin: &str) -> Option<browser_keys::KeyPage> {
     let r = recipe(connector)?;
@@ -1304,6 +1316,9 @@ pub struct Caller {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyPage {
     pub origin: String,
+    /// The kept site's path, which every page of it is under: Grafana's
+    /// served below its site (`/grafana`); empty at an origin's root.
+    pub base: String,
     pub paths: Vec<&'static str>,
     /// Whether one segment of the account's own may come first (Linear's
     /// `/acme/settings/account/security`).
@@ -1312,11 +1327,17 @@ pub struct KeyPage {
 }
 
 impl KeyPage {
-    /// Whether `path` is one of this page's: one of [`Self::paths`] or
-    /// below it, by whole segments, after the account's own segment where
-    /// one may come first.
+    /// Whether `path` is one of this page's: under [`Self::base`], one of
+    /// [`Self::paths`] or below it, by whole segments, after the account's
+    /// own segment where one may come first.
     pub fn holds(&self, path: &str) -> bool {
         let path = path.trim_end_matches('/');
+        let Some(path) = path
+            .strip_prefix(self.base.as_str())
+            .filter(|rest| self.base.is_empty() || rest.starts_with('/'))
+        else {
+            return false;
+        };
         let under = |path: &str| {
             self.paths.iter().any(|p| {
                 path == *p
@@ -2651,10 +2672,12 @@ impl Setups {
                 .next()
                 .ok_or_else(String::new)?;
             let c = catalog::find(s.service).expect("in the catalog");
+            let base = site_base(s.service, &s.fields);
             Ok(KeyPage {
                 origin,
+                workspace_segment: recipe.workspace_segment && base.is_none(),
+                base: base.unwrap_or_default(),
                 paths: recipe.paths.to_vec(),
-                workspace_segment: recipe.workspace_segment,
                 fields: secret_fields(c)
                     .into_iter()
                     .filter(|f| !s.secrets.contains_key(*f))

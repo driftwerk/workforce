@@ -350,6 +350,41 @@ async fn a_redirect_to_another_origin_is_not_followed() {
 }
 
 #[tokio::test]
+async fn no_redirect_is_followed_even_on_grafanas_own_origin() {
+    let server = MockServer::start().await;
+    for (asked, to) in [
+        ("/grafana/api/org", "/other-app/api/org"),
+        ("/api/org", "/login"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(asked))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", to))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(to))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "name": "Elsewhere" })))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    let below = Session::new(
+        http().unwrap(),
+        &format!("{}/grafana", server.uri()),
+        TOKEN,
+        AccessPair::Unset,
+    )
+    .unwrap();
+    for session in [below, session(&server)] {
+        let error = session.get("/api/org", &[], "orgs:read").await.unwrap_err();
+        assert!(
+            matches!(&error, Refused(m) if m.contains("A proxy in front of Grafana") && m.contains("302")),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn proxied_calls_go_to_the_datasource_by_uid_with_the_token() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

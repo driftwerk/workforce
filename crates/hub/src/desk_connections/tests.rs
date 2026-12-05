@@ -2416,6 +2416,7 @@ mod setups {
     fn a_key_page_is_matched_by_whole_segments() {
         let linear = setup::KeyPage {
             origin: "https://linear.app".into(),
+            base: String::new(),
             paths: vec!["/settings/account/security", "/settings/api"],
             workspace_segment: true,
             fields: vec!["api_key"],
@@ -2448,6 +2449,22 @@ mod setups {
         assert!(jira.holds("/manage-profile/security/api-tokens"));
         assert!(!jira.holds("/manage-profile/security/api-tokens-old"));
         assert!(!jira.holds("/acme/manage-profile/security/api-tokens"));
+        let grafana = setup::KeyPage {
+            base: "/grafana".into(),
+            paths: vec!["/org/serviceaccounts"],
+            workspace_segment: false,
+            ..jira
+        };
+        assert!(grafana.holds("/grafana/org/serviceaccounts"));
+        assert!(grafana.holds("/grafana/org/serviceaccounts/3"));
+        for path in [
+            "/org/serviceaccounts",
+            "/other/org/serviceaccounts",
+            "/grafanax/org/serviceaccounts",
+            "/grafana/acme/org/serviceaccounts",
+        ] {
+            assert!(!grafana.holds(path), "{path}");
+        }
     }
 
     #[tokio::test]
@@ -4089,6 +4106,19 @@ mod setups {
         let page = s.key_page(&allan, "grafana").unwrap();
         assert_eq!(page.origin, "https://grafana.acme.example");
         assert!(page.holds("/grafana/org/serviceaccounts/3"));
+        assert!(!page.holds("/other/org/serviceaccounts"));
+        assert!(!page.holds("/org/serviceaccounts"));
+        assert!(s
+            .keep_key(
+                &allan,
+                "grafana",
+                None,
+                "https://grafana.acme.example",
+                "/other/org/serviceaccounts",
+                Secret::new(concat!("gls", "a_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345_0a1b2c3d").into())
+            )
+            .unwrap_err()
+            .contains("key page"));
         assert!(s
             .keep(
                 &allan,
@@ -4111,6 +4141,7 @@ mod setups {
         assert_eq!(page.origin, "https://grafana.acme.example");
         assert_eq!(page.fields, ["api_token"]);
         assert!(page.holds("/org/serviceaccounts/3"));
+        assert!(!page.holds("/grafana/org/serviceaccounts/3"));
         let token = concat!("gls", "a_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345_0a1b2c3d");
         assert!(s
             .keep_key(

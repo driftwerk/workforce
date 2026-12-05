@@ -551,6 +551,38 @@ async fn a_sample_too_large_for_one_answer_is_halved_until_it_fits() {
 }
 
 #[tokio::test]
+async fn a_query_too_large_for_one_answer_asks_for_fewer_lines() {
+    let server = stack().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LOKI}loki/api/v1/query_range")))
+        .and(query_param("limit", "1000"))
+        .respond_with(too_large())
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LOKI}loki/api/v1/query_range")))
+        .and(query_param("limit", "500"))
+        .and(query_param("direction", "forward"))
+        .respond_with(ok(json!({ "data": { "resultType": "streams", "result": [
+            { "stream": { "service_name": "api" }, "values": [
+                ["1700000200000000000", "error: two"],
+                ["1700000100000000000", "error: one"]
+            ] }
+        ]}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ran = tool(&server, "grafana.loki_query")
+        .execute(json!({ "query": "{app=\"api\"}", "limit": 1000, "direction": "forward" }))
+        .await
+        .unwrap();
+    assert!(ran.success, "{:?}", ran.error);
+    assert_eq!(ran.output["lines_returned"], 2);
+    assert_eq!(ran.output["limit_reached"], false);
+}
+
+#[tokio::test]
 async fn an_export_page_too_large_is_halved_and_later_pages_keep_the_smaller_size() {
     let server = stack().await;
     Mock::given(method("GET"))
