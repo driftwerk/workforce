@@ -886,6 +886,16 @@ After adding or changing credentials, call system.enable_skill('cloudflare') to 
                     description: "Grafana's address (e.g. https://grafana.example.com)",
                     required: true,
                 },
+                CredentialMeta {
+                    vault_path: "skills/grafana/access_client_id",
+                    description: "Cloudflare Access client ID, only behind Cloudflare Access",
+                    required: false,
+                },
+                CredentialMeta {
+                    vault_path: "skills/grafana/access_client_secret",
+                    description: "Cloudflare Access client secret, only behind Cloudflare Access",
+                    required: false,
+                },
             ],
             tool_prefix: "grafana",
             default_scope: CredScope::Either,
