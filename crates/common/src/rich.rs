@@ -1,5 +1,5 @@
 //! Rich blocks in chat: the `wf-table` / `wf-chart` / `wf-form` / `wf-map` /
-//! `wf-diagram` / `wf-image` fenced JSON blocks a client renders as
+//! `wf-diagram` / `wf-image` / `wf-learn` fenced JSON blocks a client renders as
 //! interactive components (the shared `@workforce/rich` renderer).
 //!
 //! A block is taught to the model only for the features both the agent has
@@ -22,6 +22,9 @@ pub struct RichFeatures {
     pub maps: bool,
     pub diagrams: bool,
     pub images: bool,
+    /// Exercises for a teaching agent (`wf-learn`): flashcards, quizzes,
+    /// dictation and the rest. Off unless an agent's `[rich]` turns it on.
+    pub learning: bool,
     /// The reader draws a chart the `chart` tool made from its spec, shown
     /// in place of the picture. Only a client declares it: it is not a
     /// fence, so it is never taught, and an agent's `[rich]` cannot set it.
@@ -38,6 +41,7 @@ impl RichFeatures {
         maps: true,
         diagrams: true,
         images: true,
+        learning: true,
         chart_specs: false,
     };
 
@@ -75,6 +79,7 @@ impl RichFeatures {
             maps: self.maps && other.maps,
             diagrams: self.diagrams && other.diagrams,
             images: self.images && other.images,
+            learning: self.learning && other.learning,
             chart_specs: self.chart_specs && other.chart_specs,
         }
     }
@@ -97,6 +102,7 @@ impl RichFeatures {
             (self.maps, MAPS),
             (self.diagrams, DIAGRAMS),
             (self.images, IMAGES),
+            (self.learning, LEARNING),
         ] {
             if on {
                 block.push_str(section);
@@ -105,7 +111,7 @@ impl RichFeatures {
         Some(block)
     }
 
-    fn flags(self) -> [(&'static str, bool); 7] {
+    fn flags(self) -> [(&'static str, bool); 8] {
         [
             ("tables", self.tables),
             ("charts", self.charts),
@@ -113,6 +119,7 @@ impl RichFeatures {
             ("maps", self.maps),
             ("diagrams", self.diagrams),
             ("images", self.images),
+            ("learning", self.learning),
             ("chart_specs", self.chart_specs),
         ]
     }
@@ -125,6 +132,7 @@ impl RichFeatures {
             "maps" => Some(&mut self.maps),
             "diagrams" => Some(&mut self.diagrams),
             "images" => Some(&mut self.images),
+            "learning" => Some(&mut self.learning),
             "chart_specs" => Some(&mut self.chart_specs),
             _ => None,
         }
@@ -334,6 +342,60 @@ const IMAGES: &str = "\n\n### Showing pictures\n\
     - A picture you know only by a web address cannot go in a `wf-image` block; \
     give the address as a link instead.";
 
+const LEARNING: &str = "\n\n### Exercises\n\
+    You can set the person exercises in the chat with a `wf-learn` block: one \
+    exercise per block, and one block per message, since a message's exercise \
+    locks once it has been answered. When they finish it, a summary of how it \
+    went and its results as JSON come back to you as their next turn: use \
+    them to decide what to practise next, and keep track of what they find \
+    hard. Every block has a `kind`, and may have `title`, `note` (one line) \
+    and `lang`, the language being learnt as a BCP 47 tag (`pt-BR`), which \
+    is what words are spoken and listened for in. Flashcards:\n\n\
+    ```wf-learn\n\
+    {\"kind\":\"cards\",\"title\":\"Em casa\",\"lang\":\"pt-BR\",\"cards\":[\
+    {\"front\":\"a geladeira\",\"back\":\"the fridge\",\"hint\":\"feminine\",\
+    \"example\":\"A geladeira está vazia.\",\"example_translation\":\"The fridge is empty.\"},\
+    {\"front\":\"o fogão\",\"back\":\"the cooker\"}]}\n\
+    ```\n\n\
+    A quiz (`answer` is the index of the right option; an odd-one-out is a quiz too):\n\n\
+    ```wf-learn\n\
+    {\"kind\":\"quiz\",\"lang\":\"pt-BR\",\"questions\":[{\"prompt\":\"How do you say 'I'm tired' after a long day?\",\
+    \"options\":[\"Eu sou cansado.\",\"Eu estou cansado.\",\"Eu tenho cansado.\"],\"answer\":1,\
+    \"explain\":\"Estar is for how you are right now.\"}]}\n\
+    ```\n\n\
+    Fill the gaps, each written `[[answer]]` or `[[answer|other answer]]`:\n\n\
+    ```wf-learn\n\
+    {\"kind\":\"cloze\",\"lang\":\"pt-BR\",\"text\":\"Ontem eu [[fui]] ao mercado e [[comprei]] pão.\",\
+    \"translation\":\"Yesterday I went to the market and bought bread.\"}\n\
+    ```\n\n\
+    The other kinds, with their fields:\n\
+    - `match`: `pairs`, 2 to 8 `[word, meaning]` pairs, every word different.\n\
+    - `order`: `answer`, a sentence rebuilt from its words; with `\"by\":\"letter\"` a \
+    word rebuilt from its letters (an anagram). Optional `prompt` (its meaning or a \
+    clue) and `explain`.\n\
+    - `conjugate`: `verb`, `tense`, `forms` as `{\"person\":\"eu\",\"form\":\"estou\"}`; \
+    add `\"shown\":true` to give a form rather than ask it.\n\
+    - `dictation`: `text` is said aloud and they type what they hear. `speak`: they say \
+    `text` aloud and each word is marked; optional `translation`, and a `tip` on the \
+    sound that's hard.\n\
+    - `qa`: a `question` they answer in their own words (`translation` optional). \
+    When their answer comes back, show it corrected with `correction`: `original`, \
+    `corrected`, and `notes`, one short reason each.\n\
+    - `video`: `title` plus EITHER `artifact_id`, a video file you were given (with \
+    `subtitles_artifact_id`, a WebVTT file whose cues have the line in the language \
+    learnt then its translation), OR `url`, an https link they open in their browser. \
+    Optional `minutes` and `questions` to think about after watching. Never invent an \
+    id or a link.\n\
+    - `crossword`: `entries` as `{\"answer\":\"CASA\",\"clue\":\"house\",\"row\":0,\
+    \"col\":0,\"dir\":\"across\"}`; crossing entries must share their letter, at most \
+    13 by 13.\n\
+    - `plan`: today's `items`, each `{\"label\",\"detail\",\"done\"}`. `progress`: `stats` \
+    as `{\"label\",\"value\"}`, with `better` and `next` as short lists. Neither is \
+    answered.\n\
+    - Keep each one short: a few minutes' work. Write the language learnt as it is \
+    really spoken, with its accents, and the explanations in the person's own \
+    language.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,13 +416,14 @@ mod tests {
         RichFeatures::from_names([name])
     }
 
-    const FENCES: [(&str, &str); 6] = [
+    const FENCES: [(&str, &str); 7] = [
         ("tables", "wf-table"),
         ("charts", "wf-chart"),
         ("forms", "wf-form"),
         ("maps", "wf-map"),
         ("diagrams", "wf-diagram"),
         ("images", "wf-image"),
+        ("learning", "wf-learn"),
     ];
 
     #[test]
@@ -389,7 +452,7 @@ mod tests {
         for (_, fence) in FENCES {
             assert!(block.contains(fence), "{fence}");
         }
-        assert_eq!(examples(&block).len(), 9);
+        assert_eq!(examples(&block).len(), 12);
     }
 
     /// Both diagram kinds are taught: a `flow`-only block would leave the
@@ -485,6 +548,17 @@ mod tests {
             !RichFeatures::ALL.intersect(desk).chart_specs,
             "an agent with every block on still never has it"
         );
+    }
+
+    /// Every exercise taught names a `kind`, and the three examples are the
+    /// three kinds a lesson leans on most.
+    #[test]
+    fn learning_teaches_cards_quiz_and_cloze() {
+        let kinds: Vec<_> = examples(&only("learning").system_block().unwrap())
+            .into_iter()
+            .map(|(_, json)| json["kind"].clone())
+            .collect();
+        assert_eq!(kinds, ["cards", "quiz", "cloze"]);
     }
 
     #[test]

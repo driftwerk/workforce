@@ -1,7 +1,7 @@
 // Inspect a react-markdown `pre` hast node for a wf-* fenced block. Structural
 // types only — no dependency on the hast packages.
 
-export type RichKind = "table" | "chart" | "form" | "map" | "diagram" | "image";
+export type RichKind = "table" | "chart" | "form" | "map" | "diagram" | "image" | "learn";
 
 /** Which wf-* blocks a host renders as components, named after the per-agent
  *  rich-output flags so a host can pass its agent's flags straight through. */
@@ -12,6 +12,9 @@ export interface RichFeatures {
   maps: boolean;
   diagrams: boolean;
   images: boolean;
+  /** Exercises a teaching agent sets: flashcards, quizzes, dictation and the
+   *  rest of `wf-learn`. */
+  learning: boolean;
   /** Show the "download for Excalidraw" control on a rendered diagram. Not a
    *  fence gate — the model is never told about it. */
   excalidraw: boolean;
@@ -24,6 +27,7 @@ export const ALL_RICH_FEATURES: RichFeatures = {
   maps: true,
   diagrams: true,
   images: true,
+  learning: true,
   excalidraw: true,
 };
 
@@ -81,6 +85,7 @@ export function richKind(lang: string, features: RichFeatures): RichKind | null 
   if (lang === "wf-map" && features.maps) return "map";
   if (lang === "wf-diagram" && features.diagrams) return "diagram";
   if (lang === "wf-image" && features.images) return "image";
+  if (lang === "wf-learn" && features.learning) return "learn";
   return null;
 }
 
@@ -91,7 +96,8 @@ export const anyRichKind = (features: RichFeatures): boolean =>
   features.forms ||
   features.maps ||
   features.diagrams ||
-  features.images;
+  features.images ||
+  features.learning;
 
 /** While streaming, an as-yet-unclosed ``` fence would swallow the rest of the
  *  message as code. Balance it with a trailing fence so partial output renders. */

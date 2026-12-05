@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": false,
   "license": "Elastic-2.0",
-  "description": "Renderers for the wf-* rich blocks agents put in their replies: tables, charts, forms, maps, diagrams and images.",
+  "description": "Renderers for the wf-* rich blocks agents put in their replies: tables, charts, forms, maps, diagrams, images and exercises.",
   "type": "module",
   "sideEffects": [
     "**/*.css"

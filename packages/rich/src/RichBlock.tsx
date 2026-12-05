@@ -7,9 +7,11 @@
 import { lazy, Suspense, useMemo, type ReactNode } from "react";
 
 import type { RichKind } from "./fence";
+import { validateLearn, type LearnSpec } from "./learn";
 import { retryImport } from "./lazyRetry";
 import {
   parsePayload,
+  type ChartSpec,
   validateChart,
   validateDiagram,
   validateForm,
@@ -26,6 +28,7 @@ const WfForm = lazy(() => retryImport(() => import("./WfForm")));
 const WfMap = lazy(() => retryImport(() => import("./WfMap")));
 const WfDiagram = lazy(() => retryImport(() => import("./WfDiagram")));
 const WfImage = lazy(() => retryImport(() => import("./WfImage")));
+const WfLearn = lazy(() => retryImport(() => import("./WfLearn")));
 
 const SKELETON_LABEL: Record<RichKind, string> = {
   table: "Preparing table…",
@@ -34,6 +37,7 @@ const SKELETON_LABEL: Record<RichKind, string> = {
   map: "Preparing map…",
   diagram: "Preparing diagram…",
   image: "Loading image…",
+  learn: "Preparing exercise…",
 };
 
 function Skeleton({ kind }: { kind: RichKind }) {
@@ -67,6 +71,7 @@ export function RichBlock({
     if (kind === "map") return validateMap(parsed);
     if (kind === "diagram") return validateDiagram(parsed);
     if (kind === "image") return validateImage(parsed);
+    if (kind === "learn") return validateLearn(parsed);
     return validateForm(parsed);
   }, [kind, payload]);
 
@@ -76,11 +81,20 @@ export function RichBlock({
   // diagram waits for the same reason plus one of its own: a half-streamed graph
   // is missing edges, which reads as a DIFFERENT process rather than a shorter
   // one, and laying it out per chunk is the most expensive work in the family.
-  if ((kind === "form" || kind === "diagram") && streaming) return <Skeleton kind={kind} />;
+  // An exercise waits like a form: half a quiz would be answerable.
+  if ((kind === "form" || kind === "diagram" || kind === "learn") && streaming) return <Skeleton kind={kind} />;
   if (!validated?.ok) {
     return streaming ? <Skeleton kind={kind} /> : <>{fallback}</>;
   }
   const spec = validated.spec;
+  // Only validateLearn made a spec for a learn block.
+  if (kind === "learn") {
+    return (
+      <Suspense fallback={<Skeleton kind="learn" />}>
+        <WfLearn spec={spec as LearnSpec} />
+      </Suspense>
+    );
+  }
   if ("fields" in spec) {
     return (
       <Suspense fallback={<Skeleton kind="form" />}>
@@ -101,7 +115,7 @@ export function RichBlock({
       ) : "nodes" in spec || "participants" in spec ? (
         <WfDiagram spec={spec} excalidraw={excalidraw} />
       ) : (
-        <WfChart spec={spec} />
+        <WfChart spec={spec as ChartSpec} />
       )}
     </Suspense>
   );

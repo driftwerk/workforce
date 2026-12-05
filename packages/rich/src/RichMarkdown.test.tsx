@@ -35,6 +35,7 @@ const NONE: RichFeatures = {
   maps: false,
   diagrams: false,
   images: false,
+  learning: false,
   excalidraw: false,
 };
 

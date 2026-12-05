@@ -62,3 +62,4 @@ export {
   type Validated,
 } from "./spec";
 export { GEOGRAPHY_IDS, type GeographyId } from "./geo/ids";
+export { LEARN_KINDS, validateLearn, type LearnKind, type LearnSpec } from "./learn";

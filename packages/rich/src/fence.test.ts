@@ -47,6 +47,7 @@ describe("richKind", () => {
     expect(richKind("wf-map", all)).toBe("map");
     expect(richKind("wf-diagram", all)).toBe("diagram");
     expect(richKind("wf-image", all)).toBe("image");
+    expect(richKind("wf-learn", all)).toBe("learn");
   });
 
   it("returns null for disabled features and other languages", () => {
@@ -56,6 +57,7 @@ describe("richKind", () => {
     expect(richKind("wf-map", without("maps"))).toBeNull();
     expect(richKind("wf-diagram", without("diagrams"))).toBeNull();
     expect(richKind("wf-image", without("images"))).toBeNull();
+    expect(richKind("wf-learn", without("learning"))).toBeNull();
     expect(richKind("json", all)).toBeNull();
   });
 });
@@ -68,6 +70,7 @@ describe("anyRichKind", () => {
     maps: false,
     diagrams: false,
     images: false,
+    learning: false,
     excalidraw: true,
   };
 
