@@ -440,8 +440,8 @@ mod tests {
             logfmt.trace_id().as_deref(),
             Some("0af7651916cd43dd8448eb211c80319c")
         );
-        let json_line = line(1, "api", r#"{"traceId":"4bf92f3577b34da6","msg":"x"}"#);
-        assert_eq!(json_line.trace_id().as_deref(), Some("4bf92f3577b34da6"));
+        let json_line = line(1, "api", r#"{"traceId":"00000000000000a1","msg":"x"}"#);
+        assert_eq!(json_line.trace_id().as_deref(), Some("00000000000000a1"));
         assert_eq!(line(1, "api", "trace_id=short").trace_id(), None);
     }
 

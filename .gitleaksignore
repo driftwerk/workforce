@@ -10,3 +10,8 @@ feac6f68038b4c68dadc336426fbd2a0b09eea21:crates/hub/src/desk_chrome/protocol-v1.
 # A made-up Linear key a test of Desk's paste once spelled out (DW-744);
 # the test now builds it from repeated letters.
 d0efbcd261193010d97bffe525b00be72bc6a463:crates/hub/src/desk_connections/tests.rs:generic-api-key:3202
+
+# Made-up ids in the Grafana tests (a trace id, a log pattern's hash) that
+# the generic rule reads as keys; later commits use plainly synthetic ids.
+7874dd8180705e77c856afbbe12600fc56938e62:crates/skills/src/adapters/grafana/loki.rs:generic-api-key:445
+74c5ee224ad9f6cdbdf55b6d09d86a76be544763:crates/hub/src/monitor/tool.rs:generic-api-key:1034

@@ -1031,8 +1031,8 @@ template = "saw: {{text}}"
             (
                 LOG_PATTERNS_MONITOR_RECIPE,
                 "grafana.log_patterns",
-                "pattern:api:0a1b2c3d4e5f",
-                "pattern:checkout:a9b8c7d6e5f4",
+                "pattern:api:000000000001",
+                "pattern:checkout:000000000002",
             ),
         ] {
             let validated = handle_validate(
