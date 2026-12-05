@@ -66,10 +66,20 @@ Driftwerk uses three capability tiers for easier configuration:
 - **`cheap`** – Cost-effective models (e.g., Claude Haiku, Gemini Nano).
 
 You can specify tiers directly in configuration:
+Use one of these as an agent's `model` value:
+
 ```toml
+[[agents]]
+id = "deep-thinker"
 model = "anthropic:powerful"  # Resolves to Claude Opus
+
+[[agents]]
+id = "router"
 model = "openrouter:deepseek:standard"  # Routes through OpenRouter
-model = "gemini:cheap"  # Resolves to Gemini Flash
+
+[[agents]]
+id = "quick"
+model = "gemini:cheap"  # Cheap Gemini tier
 ```
 
 Tier mappings are defined in `default_tiers.toml` but can be overridden in your workspace root.
