@@ -6173,14 +6173,14 @@ mod tests {
     fn grafana_with_no_token_anywhere_is_not_configured_and_does_not_load() {
         let agent = new_test_vault();
         let global = new_test_vault();
-        agent
-            .set("skills/grafana/site_url", "https://grafana.example.com")
-            .unwrap();
         assert!(
             !agent_configured_builtin_skills(Some(&agent), Some(&global))
                 .iter()
                 .any(|s| s == "grafana")
         );
+        agent
+            .set("skills/grafana/site_url", "https://grafana.example.com")
+            .unwrap();
         let error = load_skill_from_vault(
             "grafana",
             agent,

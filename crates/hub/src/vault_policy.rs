@@ -798,6 +798,7 @@ mod tests {
             ("datadog", "site"),
             ("datadog", "base_url"),
             ("metabase", "site_url"),
+            ("grafana", "site_url"),
             ("email", "imap_host"),
             ("email", "imap_port"),
             ("email", "smtp_host"),
