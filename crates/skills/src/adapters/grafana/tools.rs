@@ -360,13 +360,13 @@ impl ApiCall {
             })?;
         let path = input["path"].as_str().map(str::trim).unwrap_or_default();
         let plain = path.starts_with("/api/")
-            && !["..", "//", "?", "#", "\\"]
+            && !["..", "//", "?", "#", "\\", "%"]
                 .iter()
                 .any(|bad| path.contains(bad))
             && !path.chars().any(|c| c.is_whitespace() || c.is_control());
         if !plain {
             return Err(GrafanaError::Invalid(
-                "`path` must be a path under /api/ with no scheme, host, query, `..` or `//`; put parameters in `query`".into(),
+                "`path` must be a path under /api/ with no scheme, host, query, percent-encoding, `..` or `//`; put parameters in `query`".into(),
             ));
         }
         Ok(Self {

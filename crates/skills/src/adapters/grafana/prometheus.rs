@@ -3,7 +3,10 @@ use serde_json::{json, Value};
 
 use super::client::GrafanaError::{self, Invalid};
 use super::client::{checked_query, Kind, Session};
-use super::query::{bounded, fenced, series, strings, text, warnings, Labels, Reply, Window};
+use super::query::{
+    bounded, clipped, fenced, selectors, series, text, warnings, Labels, Reply, Window,
+    MAX_SELECTORS, MAX_TEXT_CHARS,
+};
 use crate::adapters::time::duration_secs;
 use crate::adapters::utils::coerce_to_i64;
 
@@ -12,6 +15,8 @@ pub const LABELS: Labels = Labels {
     root: "api/v1",
     input: "match",
     param: "match[]",
+    max_selectors: MAX_SELECTORS,
+    limits: true,
     source: SOURCE,
 };
 
@@ -97,7 +102,7 @@ pub async fn series_list(
     input: &Value,
     now: DateTime<Utc>,
 ) -> Result<Reply, GrafanaError> {
-    let selectors = strings(&input["match"]);
+    let selectors = selectors(input, "match", MAX_SELECTORS)?;
     if selectors.is_empty() {
         return Err(Invalid(
             "`match` is required: one or more series selectors like up{job=\"api\"}".into(),
@@ -110,16 +115,18 @@ pub async fn series_list(
         .await?;
     let params: Vec<(&str, String)> = selectors
         .iter()
-        .map(|s| checked_query(s).map(|s| ("match[]", s.to_string())))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
+        .map(|s| ("match[]", s.clone()))
         .chain([
             ("start", window.from.timestamp().to_string()),
             ("end", window.to.timestamp().to_string()),
+            ("limit", (limit + 1).to_string()),
         ])
         .collect();
     let body = session.proxy(&uid, "api/v1/series", &params).await?;
-    let all = body["data"].as_array().cloned().unwrap_or_default();
+    let all = body["data"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     Ok(match all.is_empty() {
         true => Reply::Nothing(format!(
             "No series match {} {}",
@@ -129,13 +136,18 @@ pub async fn series_list(
         false => Reply::Found(fenced(
             SOURCE,
             [
-                ("total", json!(all.len())),
                 ("returned", json!(all.len().min(limit))),
+                ("more", json!(all.len() > limit)),
             ]
             .into_iter()
             .chain(window.facts())
             .chain(warnings(&body)),
-            &Value::Array(all.into_iter().take(limit).collect()),
+            &Value::Array(
+                all.iter()
+                    .take(limit)
+                    .map(|labels| clipped(labels, MAX_TEXT_CHARS))
+                    .collect(),
+            ),
         )),
     })
 }

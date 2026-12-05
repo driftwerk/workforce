@@ -32,7 +32,14 @@ pub fn duration_secs(s: &str) -> Result<i64, String> {
 /// seconds against `now`.
 pub fn relative_secs(s: &str, now: i64) -> Result<i64, String> {
     let trimmed = s.trim();
-    let shifted = |rest: &str, sign: i64| duration_secs(rest).map(|offset| now + sign * offset);
+    let shifted = |rest: &str, sign: i64| {
+        duration_secs(rest).and_then(|offset| {
+            offset
+                .checked_mul(sign)
+                .and_then(|offset| now.checked_add(offset))
+                .ok_or_else(|| format!("Time out of range: '{s}'"))
+        })
+    };
     match (trimmed.strip_prefix("now-"), trimmed.strip_prefix("now+")) {
         _ if trimmed == "now" => Ok(now),
         (Some(rest), _) => shifted(rest, -1),
@@ -94,6 +101,11 @@ mod tests {
         for bad in ["now-", "now+", "now-1x", "yesterday"] {
             assert!(relative_secs(bad, 1000).is_err(), "{bad}");
         }
+        let huge = format!("now+{}s", i64::MAX);
+        assert!(relative_secs(&huge, 1000).is_err());
+        assert!(relative_secs(&format!("now-{}s", i64::MAX), -1000).is_err());
+        assert!(relative_secs("now-1w", i64::MIN + 10).is_err());
+        assert!(instant(&json!(format!("now+{}w", i64::MAX / 604_800)), at(0)).is_err());
     }
 
     #[test]

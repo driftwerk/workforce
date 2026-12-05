@@ -8,13 +8,16 @@ use serde_json::{json, Map, Value};
 
 use super::client::GrafanaError::{self, NotFound};
 use super::client::{checked_query, checked_trace_id, hex, Kind, Session};
-use super::query::{bounded, cut, fenced, present, rfc3339_nanos, text, Reply, Window};
+use super::query::{
+    bounded, clipped, cut, fenced, present, rfc3339_nanos, text, Reply, Window, MAX_TEXT_CHARS,
+};
 use crate::adapters::utils::coerce_to_i64;
 
 pub const SOURCE: &str = "grafana_tempo";
 
 const MAX_ATTRIBUTES: usize = 20;
 const MAX_ATTRIBUTE_CHARS: usize = 300;
+const MAX_EXCEPTION_CHARS: usize = 1_000;
 const KEPT_ATTRIBUTES: [&str; 8] = [
     "error",
     "exception",
@@ -76,17 +79,17 @@ fn found_trace(trace: &Value) -> Value {
         .map(|span| {
             json!({
                 "span_id": span["spanID"],
-                "name": span["name"],
+                "name": clipped(&span["name"], MAX_TEXT_CHARS),
                 "start": nanos(&span["startTimeUnixNano"]).map(rfc3339_nanos),
                 "duration_ms": nanos(&span["durationNanos"]).map(millis),
-                "attributes": attributes(&span["attributes"]),
+                "attributes": capped(attributes(&span["attributes"])),
             })
         })
         .collect();
     json!({
         "trace_id": trace["traceID"],
-        "root_service": trace["rootServiceName"],
-        "root_name": trace["rootTraceName"],
+        "root_service": clipped(&trace["rootServiceName"], MAX_TEXT_CHARS),
+        "root_name": clipped(&trace["rootTraceName"], MAX_TEXT_CHARS),
         "start": nanos(&trace["startTimeUnixNano"]).map(rfc3339_nanos),
         "duration_ms": trace["durationMs"],
         "spans": spans,
@@ -171,7 +174,7 @@ pub fn spans(body: &Value) -> Vec<Span> {
             let service = attributes(&resource["resource"]["attributes"])
                 .get("service.name")
                 .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(|name| cut(name, MAX_TEXT_CHARS).0);
             ["scopeSpans", "instrumentationLibrarySpans"]
                 .iter()
                 .flat_map(|key| resource[*key].as_array().cloned().unwrap_or_default())
@@ -194,37 +197,41 @@ fn flattened(span: &Value, service: Option<String>) -> Span {
         .map(|event| {
             let found = attributes(&event["attributes"]);
             json!({
-                "type": found.get("exception.type"),
-                "message": found.get("exception.message"),
-                "stacktrace": found.get("exception.stacktrace").and_then(Value::as_str).map(|s| cut(s, 1_000).0),
+                "type": found.get("exception.type").map(|t| clipped(t, MAX_TEXT_CHARS)),
+                "message": found.get("exception.message").map(|m| clipped(m, MAX_EXCEPTION_CHARS)),
+                "stacktrace": found.get("exception.stacktrace").map(|s| clipped(s, MAX_EXCEPTION_CHARS)),
             })
         });
     Span {
         span_id: id_hex(&span["spanId"]).unwrap_or_default(),
         parent_span_id: id_hex(&span["parentSpanId"]),
         service,
-        name: span["name"].as_str().unwrap_or_default().to_string(),
+        name: cut(span["name"].as_str().unwrap_or_default(), MAX_TEXT_CHARS).0,
         kind: kind(&span["kind"]),
         start: nanos(&span["startTimeUnixNano"]).unwrap_or_default(),
         end: nanos(&span["endTimeUnixNano"]).unwrap_or_default(),
         error: error || exception.is_some(),
-        status: message.filter(|m| !m.is_empty()).map(str::to_string),
+        status: message
+            .filter(|m| !m.is_empty())
+            .map(|m| cut(m, MAX_EXCEPTION_CHARS).0),
         attributes: kept(all),
         exception,
     }
 }
 
 fn kept(all: Map<String, Value>) -> Map<String, Value> {
-    all.into_iter()
-        .filter(|(key, _)| {
-            let root = key.split(['.', '_']).next().unwrap_or_default();
-            KEPT_ATTRIBUTES.contains(&root)
-        })
+    capped(all.into_iter().filter(|(key, _)| {
+        let root = key.split(['.', '_']).next().unwrap_or_default();
+        KEPT_ATTRIBUTES.contains(&root)
+    }))
+}
+
+/// At most twenty attributes, each value cut.
+fn capped(attributes: impl IntoIterator<Item = (String, Value)>) -> Map<String, Value> {
+    attributes
+        .into_iter()
         .take(MAX_ATTRIBUTES)
-        .map(|(key, value)| match value {
-            Value::String(s) => (key, json!(cut(&s, MAX_ATTRIBUTE_CHARS).0)),
-            other => (key, other),
-        })
+        .map(|(key, value)| (key, clipped(&value, MAX_ATTRIBUTE_CHARS)))
         .collect()
 }
 
@@ -441,5 +448,39 @@ mod tests {
         assert_eq!(trace["root_service"], "api");
         assert_eq!(trace["spans"][0]["duration_ms"], 5.0);
         assert_eq!(trace["spans"][0]["attributes"]["error.type"], "card");
+        let noisy = found_trace(&json!({
+            "rootTraceName": "n".repeat(1_000),
+            "spanSets": [{ "spans": [{ "name": "s".repeat(1_000), "attributes": (0..40).map(|i| json!({
+                "key": format!("a{i}"), "value": { "stringValue": "v".repeat(1_000) }
+            })).collect::<Vec<_>>() }] }]
+        }));
+        let span = &noisy["spans"][0];
+        assert_eq!(noisy["root_name"].as_str().unwrap().len(), MAX_TEXT_CHARS);
+        assert_eq!(span["name"].as_str().unwrap().len(), MAX_TEXT_CHARS);
+        let attributes = span["attributes"].as_object().unwrap();
+        assert_eq!(attributes.len(), MAX_ATTRIBUTES);
+        assert!(attributes
+            .values()
+            .all(|v| v.as_str().unwrap().len() == MAX_ATTRIBUTE_CHARS));
+    }
+
+    #[test]
+    fn a_spans_exception_and_status_are_cut() {
+        let mut body = otlp();
+        let span = &mut body["batches"][0]["scopeSpans"][0]["spans"][1];
+        span["status"]["message"] = json!("m".repeat(5_000));
+        span["events"][0]["attributes"][1]["value"]["stringValue"] = json!("e".repeat(5_000));
+        let found = spans(&body);
+        assert_eq!(
+            found[1].status.as_deref().map(str::len),
+            Some(MAX_EXCEPTION_CHARS)
+        );
+        assert_eq!(
+            found[1].exception.as_ref().unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .len(),
+            MAX_EXCEPTION_CHARS
+        );
     }
 }

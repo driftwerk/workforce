@@ -12,16 +12,19 @@ use crate::adapters::access::{access_pair, vault_pair, AccessPair, AccessToken};
 use crate::adapters::auth::{field_paths, host_for, resolve_credential, same_origin_redirects};
 use crate::adapters::pacer::Pacer;
 use crate::adapters::utils::retry_after_secs;
-use GrafanaError::{Failed, Invalid, NotFound, RateLimited, Refused};
+use GrafanaError::{Failed, Invalid, NotFound, RateLimited, Refused, TooLarge};
 
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_QUERY_CHARS: usize = 16 * 1024;
+pub const MAX_URL_BYTES: usize = 8 * 1024;
+pub const MAX_QUERY_CHARS: usize = 6 * 1024;
 const MAX_MESSAGE_CHARS: usize = 1000;
 const DATASOURCES_TTL: Duration = Duration::from_secs(300);
 const QUERIES_PER_WINDOW: usize = 10;
 const QUERY_WINDOW: Duration = Duration::from_secs(10);
+const ACCESS_MARKS: [&str; 2] = ["cloudflareaccess.com", "/cdn-cgi/access/"];
+const MARK_SCAN_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrafanaError {
@@ -32,15 +35,18 @@ pub enum GrafanaError {
         message: String,
         retry_after: Option<u64>,
     },
+    TooLarge(String),
     Failed(String),
 }
 
 impl std::fmt::Display for GrafanaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(m) | Self::Refused(m) | Self::NotFound(m) | Self::Failed(m) => {
-                f.write_str(m)
-            }
+            Self::Invalid(m)
+            | Self::Refused(m)
+            | Self::NotFound(m)
+            | Self::TooLarge(m)
+            | Self::Failed(m) => f.write_str(m),
             Self::RateLimited { message, .. } => f.write_str(message),
         }
     }
@@ -330,6 +336,7 @@ pub fn site_address(raw: &str) -> Result<String, GrafanaError> {
 pub struct Session {
     http: reqwest::Client,
     site: String,
+    api_root: String,
     headers: HeaderMap,
     pacer: Arc<Pacer>,
     cache: DatasourceCache,
@@ -370,10 +377,14 @@ impl Session {
                 .flat_map(AccessToken::headers),
         )
         .collect();
+        let api_root = Url::parse(&site)
+            .map(|url| format!("{}/api/", url.path().trim_end_matches('/')))
+            .map_err(|_| Invalid(format!("{site} isn't an address")))?;
         Ok(Self {
             http,
             cache_key: format!("{site}\n{}", hex(&Sha256::digest(token.as_bytes()))),
             site,
+            api_root,
             headers,
             pacer: Arc::new(Pacer::new(QUERIES_PER_WINDOW, QUERY_WINDOW)),
             cache: Arc::default(),
@@ -400,7 +411,7 @@ impl Session {
         query: &[(&str, String)],
         need: &str,
     ) -> Result<Value, GrafanaError> {
-        let request = self.http.get(self.url(path)).query(query);
+        let request = self.http.get(self.target(path, query)?);
         self.send(request, need).await.and_then(json)
     }
 
@@ -412,8 +423,8 @@ impl Session {
         query: &[(&str, String)],
     ) -> Result<Value, GrafanaError> {
         let path = format!("/api/datasources/proxy/uid/{}/{path}", checked_uid(uid)?);
+        let request = self.http.get(self.target(&path, query)?);
         self.pacer.admit().await;
-        let request = self.http.get(self.url(&path)).query(query);
         self.send(request, "datasources:query on this datasource")
             .await
             .and_then(json)
@@ -427,7 +438,7 @@ impl Session {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<Body, GrafanaError> {
-        let request = self.http.request(method, self.url(path)).query(query);
+        let request = self.http.request(method, self.target(path, query)?);
         let request = match body {
             Some(body) => request.json(body),
             None => request,
@@ -462,8 +473,32 @@ impl Session {
         datasources.pick(wanted, kind).map(|ds| ds.uid.clone())
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.site)
+    /// Where a call to `path` with `query` goes: refused when the address,
+    /// once resolved, leaves Grafana's `/api/` or is longer than a proxy
+    /// in front of Grafana takes.
+    pub fn target<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        path: &str,
+        query: &[(K, V)],
+    ) -> Result<Url, GrafanaError> {
+        let mut url = Url::parse(&format!("{}{path}", self.site))
+            .map_err(|_| Invalid(format!("{path:?} isn't a path Grafana serves")))?;
+        if !url.path().starts_with(&self.api_root) {
+            return Err(Invalid(format!(
+                "{path:?} resolves outside Grafana's /api/"
+            )));
+        }
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        match url.as_str().len() > MAX_URL_BYTES {
+            true => Err(Invalid(format!(
+                "The request is {} bytes once encoded, more than the {} KiB a proxy in front of Grafana takes: shorten the query or pass fewer selectors",
+                url.as_str().len(),
+                MAX_URL_BYTES / 1024
+            ))),
+            false => Ok(url),
+        }
     }
 
     async fn send(&self, request: RequestBuilder, need: &str) -> Result<Body, GrafanaError> {
@@ -473,9 +508,8 @@ impl Session {
             .await
             .map_err(unreachable)?;
         let status = response.status().as_u16();
-        let retry_after = retry_after_secs(response.headers());
-        let html = response
-            .headers()
+        let headers = response.headers().clone();
+        let html = headers
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("text/html"));
@@ -483,8 +517,9 @@ impl Session {
         outcome(
             Answer {
                 status,
-                retry_after,
+                retry_after: retry_after_secs(&headers),
                 html,
+                front: Front::of(&headers, &body),
                 body: &body,
             },
             &self.site,
@@ -510,7 +545,7 @@ async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, Grafana
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
         if body.len() + chunk.len() > MAX_BODY_BYTES {
-            return Err(Failed(format!(
+            return Err(TooLarge(format!(
                 "Grafana's answer is larger than {} MiB: narrow the query or the time range",
                 MAX_BODY_BYTES / (1024 * 1024)
             )));
@@ -529,35 +564,78 @@ fn unreachable(e: reqwest::Error) -> GrafanaError {
     Failed(format!("Grafana couldn't be reached: {kind}"))
 }
 
+/// What answered in Grafana's stead when a web page or a redirect came
+/// back: Cloudflare Access's sign-in, Cloudflare itself, or another proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    Access,
+    Cloudflare,
+    Other,
+}
+
+impl Front {
+    fn of(headers: &HeaderMap, body: &[u8]) -> Self {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_ascii_lowercase)
+        };
+        let start =
+            String::from_utf8_lossy(&body[..body.len().min(MARK_SCAN_BYTES)]).to_ascii_lowercase();
+        let marked = |text: &str| ACCESS_MARKS.iter().any(|mark| text.contains(mark));
+        let cloudflare =
+            headers.contains_key("cf-ray") || header("server").is_some_and(|s| s == "cloudflare");
+        match (
+            header("location").is_some_and(|l| marked(&l)) || marked(&start),
+            cloudflare,
+        ) {
+            (true, _) => Self::Access,
+            (false, true) => Self::Cloudflare,
+            (false, false) => Self::Other,
+        }
+    }
+}
+
 struct Answer<'a> {
     status: u16,
     retry_after: Option<u64>,
     html: bool,
+    front: Front,
     body: &'a [u8],
 }
 
 fn outcome(answer: Answer<'_>, site: &str, need: &str) -> Result<Body, GrafanaError> {
     let text = String::from_utf8_lossy(answer.body);
     let page = answer.html || looks_like_html(&text);
-    let sign_in = || {
-        Refused(format!(
-            "Grafana at {site} answered with a sign-in page, not its API: if it is behind Cloudflare Access, set access_client_id and access_client_secret"
-        ))
+    let status = answer.status;
+    let not_grafana = || {
+        Refused(match answer.front {
+            Front::Access => format!(
+                "Grafana at {site} answered with Cloudflare Access's sign-in ({status}), not its API: set access_client_id and access_client_secret"
+            ),
+            Front::Cloudflare => format!(
+                "Cloudflare in front of Grafana at {site} refused the call ({status}) with a web page, not Grafana's API"
+            ),
+            Front::Other => format!(
+                "A proxy in front of Grafana at {site} refused the call ({status}) with a web page or a redirect, not Grafana's API: check site_url"
+            ),
+        })
     };
     let words = || said(&text, page);
-    match answer.status {
-        200..=299 if page => Err(sign_in()),
+    match status {
+        200..=299 if page => Err(not_grafana()),
         200..=299 => Ok(match serde_json::from_str::<Value>(&text) {
             Ok(value) => Body::Json(value),
             Err(_) if text.trim().is_empty() => Body::Empty,
             Err(_) => Body::Text(text.into_owned()),
         }),
-        300..=399 => Err(sign_in()),
+        300..=399 => Err(not_grafana()),
+        401 | 403 if page => Err(not_grafana()),
         401 => Err(Refused(format!(
             "Grafana rejected the token ({}): check api_token, a service account token (glsa_…)",
             words()
         ))),
-        403 if page => Err(sign_in()),
         403 => Err(Refused(format!(
             "Grafana refused ({}): the service account needs {need}",
             words()
@@ -573,7 +651,7 @@ fn outcome(answer: Answer<'_>, site: &str, need: &str) -> Result<Body, GrafanaEr
             answer.status,
             words()
         ))),
-        status => Err(Failed(format!("Grafana answered {status}: {}", words()))),
+        _ => Err(Failed(format!("Grafana answered {status}: {}", words()))),
     }
 }
 
@@ -629,14 +707,14 @@ pub fn checked_uid(uid: &str) -> Result<&str, GrafanaError> {
     }
 }
 
-/// A Loki or Prometheus label name (Loki's structured metadata may hold dots).
+/// A Loki or Prometheus label name, `[A-Za-z_][A-Za-z0-9_]*`.
 pub fn checked_label(name: &str) -> Result<&str, GrafanaError> {
     let name = name.trim();
     let mut chars = name.chars();
     let plain = chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
     match plain {
         true => Ok(name),
         false => Err(Invalid(format!("{name:?} isn't a label name"))),

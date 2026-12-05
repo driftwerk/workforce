@@ -137,8 +137,9 @@ impl Seen {
     }
 }
 
-/// A finding per (group, pattern), most frequent first, at most twenty a
-/// group with the rest of it as one `other` finding, at most a hundred.
+/// A finding per (group, pattern), the newest first seen first, so a new
+/// kind of line is never crowded out by older frequent ones: at most twenty
+/// a group with the rest of it as one `other` finding, at most a hundred.
 pub fn found(lines: &[Line], group_by: &str) -> Vec<Value> {
     let tally = lines.iter().fold(
         BTreeMap::<(String, String), Seen>::new(),
@@ -156,15 +157,20 @@ pub fn found(lines: &[Line], group_by: &str) -> Vec<Value> {
             groups
         },
     );
-    let mut findings: Vec<(usize, Value)> = by_group
+    let mut findings: Vec<(i64, Value)> = by_group
         .into_iter()
         .flat_map(|(group, mut patterns)| {
-            patterns.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+            patterns.sort_by(|a, b| {
+                b.1.first
+                    .cmp(&a.1.first)
+                    .then_with(|| b.1.count.cmp(&a.1.count))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
             let rest = patterns.split_off(patterns.len().min(PATTERNS_PER_GROUP));
             let other = other_finding(&group, &rest);
             patterns
                 .into_iter()
-                .map(|(pattern, seen)| (seen.count, pattern_finding(&group, &pattern, &seen)))
+                .map(|(pattern, seen)| (seen.first, pattern_finding(&group, &pattern, &seen)))
                 .chain(other)
                 .collect::<Vec<_>>()
         })
@@ -191,23 +197,22 @@ fn pattern_finding(group: &str, pattern: &str, seen: &Seen) -> Value {
     })
 }
 
-fn other_finding(group: &str, rest: &[(String, Seen)]) -> Option<(usize, Value)> {
+fn other_finding(group: &str, rest: &[(String, Seen)]) -> Option<(i64, Value)> {
     let count: usize = rest.iter().map(|(_, s)| s.count).sum();
-    (!rest.is_empty()).then(|| {
-        (
-            count,
-            json!({
-                "id": format!("pattern:{group}:other"),
-                "service": group,
-                "pattern": null,
-                "count": count,
-                "first_seen": rest.iter().map(|(_, s)| s.first).min().map(rfc3339_nanos),
-                "last_seen": rest.iter().map(|(_, s)| s.last).max().map(rfc3339_nanos),
-                "example": rest.first().map(|(_, s)| cut(&s.example, MAX_EXAMPLE_CHARS).0),
-                "summary": format!("{group}: and {} other kinds of error line, {count} seen", rest.len()),
-            }),
-        )
-    })
+    let first = rest.iter().map(|(_, s)| s.first).max()?;
+    Some((
+        first,
+        json!({
+            "id": format!("pattern:{group}:other"),
+            "service": group,
+            "pattern": null,
+            "count": count,
+            "first_seen": rest.iter().map(|(_, s)| s.first).min().map(rfc3339_nanos),
+            "last_seen": rest.iter().map(|(_, s)| s.last).max().map(rfc3339_nanos),
+            "example": rest.first().map(|(_, s)| cut(&s.example, MAX_EXAMPLE_CHARS).0),
+            "summary": format!("{group}: and {} older kinds of error line, {count} seen", rest.len()),
+        }),
+    ))
 }
 
 pub async fn findings(
@@ -235,12 +240,13 @@ pub async fn findings(
     let uid = session
         .datasource(text(input, "datasource"), Kind::Loki)
         .await?;
-    let lines = newest(session, &uid, &query, window, limit).await?;
+    let (lines, asked) = newest(session, &uid, &query, (window.from, window.to), limit).await?;
     let findings = found(&lines, group_by);
     Ok(json!({
         "findings": findings,
         "lines_sampled": lines.len(),
-        "sampled_all": lines.len() < limit,
+        "sample_limit": asked,
+        "sampled_all": lines.len() < asked,
         "query": query,
         "minutes": minutes,
     }))
@@ -346,6 +352,26 @@ mod tests {
             .find(|f| f["id"] == "pattern:api:other")
             .unwrap();
         assert_eq!(other["count"], 5);
-        assert!(other["summary"].as_str().unwrap().contains("5 other kinds"));
+        assert!(other["summary"].as_str().unwrap().contains("5 older kinds"));
+    }
+
+    #[test]
+    fn a_new_rare_kind_is_found_among_older_frequent_ones() {
+        let old: Vec<Line> = (0..30)
+            .flat_map(|kind| {
+                (0..10).map(move |n| {
+                    line(
+                        kind * 10 + n,
+                        &[("service_name", "api")],
+                        &format!("old failure {}", "y".repeat(kind as usize + 1)),
+                    )
+                })
+            })
+            .collect();
+        let fresh = line(10_000, &[("service_name", "api")], "brand new failure");
+        let found = found(&[old, vec![fresh]].concat(), "service_name");
+        assert_eq!(found[0]["pattern"], "brand new failure");
+        assert_eq!(found[0]["count"], 1);
+        assert_eq!(found.len(), PATTERNS_PER_GROUP + 1);
     }
 }

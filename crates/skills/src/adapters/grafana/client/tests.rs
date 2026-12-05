@@ -60,8 +60,8 @@ fn identifiers_are_checked_before_a_path_holds_them() {
     for bad in ["", "a/b", "../x", &"a".repeat(41)] {
         assert!(checked_uid(bad).is_err(), "{bad}");
     }
-    assert_eq!(checked_label("service.name").unwrap(), "service.name");
-    for bad in ["1x", "a-b", "", "a b"] {
+    assert_eq!(checked_label(" service_name ").unwrap(), "service_name");
+    for bad in ["1x", "a-b", "", "a b", "service.name"] {
         assert!(checked_label(bad).is_err(), "{bad}");
     }
     assert_eq!(checked_trace_id("ABC").unwrap(), format!("{:0>32}", "abc"));
@@ -120,11 +120,16 @@ fn a_datasource_is_picked_by_uid_name_the_only_one_or_the_default() {
 }
 
 fn answer(status: u16, body: &str, html: bool) -> Result<Body, GrafanaError> {
+    answer_from(status, body, html, Front::Other)
+}
+
+fn answer_from(status: u16, body: &str, html: bool, front: Front) -> Result<Body, GrafanaError> {
     outcome(
         Answer {
             status,
             retry_after: Some(7),
             html,
+            front,
             body: body.as_bytes(),
         },
         "https://grafana.example.com",
@@ -179,15 +184,133 @@ fn statuses_map_to_what_a_caller_can_do() {
 }
 
 #[test]
-fn a_sign_in_page_is_the_access_refusal() {
+fn a_page_in_grafanas_stead_names_what_answered() {
     for (status, html) in [(200, true), (302, false), (403, true)] {
-        let refused = answer(status, "<!DOCTYPE html><html>", html).unwrap_err();
-        assert!(
-            refused.to_string().contains("sign-in page"),
-            "{status}: {refused}"
-        );
+        for (front, says) in [
+            (Front::Access, "Cloudflare Access's sign-in"),
+            (Front::Cloudflare, "Cloudflare in front of Grafana"),
+            (Front::Other, "A proxy in front of Grafana"),
+        ] {
+            let refused = answer_from(status, "<!DOCTYPE html><html>", html, front).unwrap_err();
+            assert!(
+                matches!(&refused, Refused(m) if m.contains(says) && m.contains(&format!("({status})"))),
+                "{status} {front:?}: {refused}"
+            );
+        }
     }
     assert!(answer(200, "  <html><body>login</body></html>", false).is_err());
+    assert!(
+        matches!(answer(403, r#"{"message":"forbidden"}"#, false), Err(Refused(m)) if m.contains("needs"))
+    );
+}
+
+#[test]
+fn only_an_access_mark_is_the_access_sign_in() {
+    let headers = |pairs: &[(&'static str, &str)]| {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                (
+                    reqwest::header::HeaderName::from_static(k),
+                    HeaderValue::from_str(v).unwrap(),
+                )
+            })
+            .collect::<HeaderMap>()
+    };
+    assert_eq!(
+        Front::of(
+            &headers(&[(
+                "location",
+                "https://acme.cloudflareaccess.com/cdn-cgi/access/login/x"
+            )]),
+            b""
+        ),
+        Front::Access
+    );
+    assert_eq!(
+        Front::of(
+            &headers(&[("cf-ray", "8a1b")]),
+            b"<html><form action=\"/cdn-cgi/access/authorized\">"
+        ),
+        Front::Access
+    );
+    assert_eq!(
+        Front::of(
+            &headers(&[("cf-ray", "8a1b")]),
+            b"<html>Sorry, you have been blocked"
+        ),
+        Front::Cloudflare
+    );
+    assert_eq!(
+        Front::of(&headers(&[("server", "Cloudflare")]), b""),
+        Front::Cloudflare
+    );
+    assert_eq!(
+        Front::of(&headers(&[("server", "nginx")]), b"<html>403 Forbidden"),
+        Front::Other
+    );
+}
+
+#[tokio::test]
+async fn a_path_that_resolves_outside_api_is_refused_before_it_is_sent() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let session = session(&server);
+    for path in [
+        "/api/%2e%2e/%2e%2e/x",
+        "/api/%2E%2e/admin",
+        "/api/.%2e/admin",
+        "/api/%2e./admin",
+        "/api/../admin",
+    ] {
+        let refused = session
+            .call(Method::GET, path, &[] as &[(String, String)], None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, Invalid(m) if m.contains("outside Grafana's /api/")),
+            "{path}: {refused}"
+        );
+    }
+    let below = Session::new(
+        http().unwrap(),
+        &format!("{}/grafana", server.uri()),
+        TOKEN,
+        AccessPair::Unset,
+    )
+    .unwrap();
+    assert!(below
+        .target("/api/%2e%2e/x", &[] as &[(&str, &str)])
+        .is_err());
+    assert_eq!(
+        below.target("/api/health", &[("a", "1")]).unwrap().as_str(),
+        format!("{}/grafana/api/health?a=1", server.uri())
+    );
+}
+
+#[test]
+fn a_request_longer_than_a_proxy_takes_is_refused() {
+    let session = Session::new(
+        http().unwrap(),
+        "https://grafana.example.com",
+        TOKEN,
+        AccessPair::Unset,
+    )
+    .unwrap();
+    assert!(session
+        .target("/api/search", &[("query", "x".repeat(4_000))])
+        .is_ok());
+    let refused = session
+        .target("/api/search", &[("query", "\u{e9}".repeat(4_000))])
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Invalid(m) if m.contains("once encoded")),
+        "{refused}"
+    );
 }
 
 #[tokio::test]

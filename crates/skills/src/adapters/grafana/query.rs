@@ -10,6 +10,9 @@ use crate::adapters::time;
 use crate::adapters::utils::coerce_to_u64;
 
 const MAX_SERIES_POINTS: usize = 5_000;
+const MAX_ENTRIES: usize = 50;
+pub const MAX_TEXT_CHARS: usize = 300;
+pub const MAX_SELECTORS: usize = 20;
 
 pub enum Reply {
     Found(Value),
@@ -113,6 +116,43 @@ pub fn strings(value: &Value) -> Vec<String> {
     .collect()
 }
 
+/// One or more selectors under `key`, each checked, at most `max`.
+pub fn selectors(input: &Value, key: &str, max: usize) -> Result<Vec<String>, GrafanaError> {
+    let given = strings(&input[key]);
+    match given.len() > max {
+        true => Err(Invalid(match max {
+            1 => format!("`{key}` takes one selector"),
+            _ => format!("`{key}` takes at most {max} selectors"),
+        })),
+        false => given
+            .iter()
+            .map(|s| checked_query(s).map(str::to_string))
+            .collect(),
+    }
+}
+
+/// `value` with each string cut to `max_chars`, and each object and array
+/// to its first fifty entries: text someone else wrote, kept short.
+pub fn clipped(value: &Value, max_chars: usize) -> Value {
+    match value {
+        Value::String(s) => json!(cut(s, max_chars).0),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .take(MAX_ENTRIES)
+                .map(|item| clipped(item, max_chars))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .take(MAX_ENTRIES)
+                .map(|(key, item)| (cut(key, max_chars).0, clipped(item, max_chars)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// `facts` as plain fields and `data`, which other people wrote, fenced as
 /// outside content from `source`.
 pub fn fenced(
@@ -145,12 +185,15 @@ pub fn cut(text: &str, max: usize) -> (String, bool) {
 }
 
 /// Where a label listing goes: a backend's API root under the proxy, the
-/// input holding a selector and the parameter it travels in, and the source
-/// its values are from.
+/// input holding its selectors, the parameter each travels in and how many
+/// it takes, whether the backend takes a `limit`, and the source its values
+/// are from.
 pub struct Labels {
     pub root: &'static str,
     pub input: &'static str,
     pub param: &'static str,
+    pub max_selectors: usize,
+    pub limits: bool,
     pub source: &'static str,
 }
 
@@ -158,7 +201,7 @@ const MAX_LABEL_VALUES: usize = 1_000;
 
 impl Labels {
     /// Label names, or one label's values with `label`, in a window and
-    /// optionally under a selector: sorted, at most a thousand.
+    /// optionally under selectors: sorted, at most a thousand, each cut.
     pub async fn list(
         &self,
         session: &Session,
@@ -177,9 +220,13 @@ impl Labels {
         ]
         .into_iter()
         .chain(
-            text(input, self.input)
-                .map(|s| checked_query(s).map(|s| (self.param, s.to_string())))
-                .transpose()?,
+            selectors(input, self.input, self.max_selectors)?
+                .into_iter()
+                .map(|s| (self.param, s)),
+        )
+        .chain(
+            self.limits
+                .then(|| ("limit", (MAX_LABEL_VALUES + 1).to_string())),
         )
         .collect();
         let body = session.proxy(uid, &path, &query).await?;
@@ -188,11 +235,11 @@ impl Labels {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(str::to_string)
+            .map(|v| cut(v, MAX_TEXT_CHARS).0)
             .collect();
         values.sort();
         values.dedup();
-        let total = values.len();
+        let more = values.len() > MAX_LABEL_VALUES;
         values.truncate(MAX_LABEL_VALUES);
         let what = label.map_or_else(
             || "label names".to_string(),
@@ -204,8 +251,8 @@ impl Labels {
                 self.source,
                 [
                     ("label", json!(label)),
-                    ("total", json!(total)),
                     ("returned", json!(values.len())),
+                    ("more", json!(more)),
                 ]
                 .into_iter()
                 .chain(window.facts()),
@@ -261,7 +308,7 @@ pub fn series(
                 .iter()
                 .map(|s| {
                     (
-                        s["metric"].clone(),
+                        clipped(&s["metric"], MAX_TEXT_CHARS),
                         number(&s["value"][1]),
                         s["value"][0].clone(),
                     )
@@ -305,7 +352,7 @@ impl Ranged {
         let numbers: Vec<f64> = values.iter().filter_map(|v| number(&v[1])).collect();
         let fold = |pick: fn(f64, f64) -> f64| numbers.iter().copied().reduce(pick);
         Self {
-            labels: series["metric"].clone(),
+            labels: clipped(&series["metric"], MAX_TEXT_CHARS),
             stats: Stats {
                 min: fold(f64::min),
                 max: fold(f64::max),
@@ -349,6 +396,9 @@ fn descending(a: Option<f64>, b: Option<f64>) -> Ordering {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Map;
+
+    use super::super::client::MAX_QUERY_CHARS;
     use super::*;
 
     fn fact<'a>(facts: &'a [(&str, Value)], key: &str) -> &'a Value {
@@ -402,6 +452,34 @@ mod tests {
         assert_eq!(strings(&json!("a")), ["a"]);
         assert_eq!(strings(&json!(["a", " ", 3, "b "])), ["a", "b"]);
         assert!(strings(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn selectors_are_checked_and_capped() {
+        assert_eq!(
+            selectors(&json!({ "match": ["up", "down"] }), "match", 2).unwrap(),
+            ["up", "down"]
+        );
+        assert!(selectors(&json!({ "match": ["a", "b", "c"] }), "match", 2).is_err());
+        assert!(selectors(
+            &json!({ "match": "x".repeat(MAX_QUERY_CHARS + 1) }),
+            "match",
+            2
+        )
+        .is_err());
+        assert!(selectors(&json!({}), "match", 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clipped_cuts_text_and_counts_at_every_depth() {
+        let wide: Map<String, Value> = (0..80)
+            .map(|i| (format!("k{i:02}"), json!("v".repeat(500))))
+            .collect();
+        let out = clipped(&json!({ "a": [wide], "n": 3 }), 10);
+        let inner = out["a"][0].as_object().unwrap();
+        assert_eq!(inner.len(), MAX_ENTRIES);
+        assert!(inner.values().all(|v| v.as_str().unwrap().len() == 10));
+        assert_eq!(out["n"], 3);
     }
 
     #[test]

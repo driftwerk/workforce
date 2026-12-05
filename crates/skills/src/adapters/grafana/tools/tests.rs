@@ -4,6 +4,7 @@ use workforce_agent::runner::CURRENT_AGENT_ID;
 use workforce_agent::tools::image_gen::GENERATED_IMAGES_KEY;
 
 use super::*;
+use crate::adapters::grafana::client::MAX_BODY_BYTES;
 use crate::adapters::grafana::{GrafanaSkill, READ_TOOLS, WRITE_TOOLS};
 use crate::adapters::test_support::{assert_read_write_partition, fresh_agent_id, InMem};
 
@@ -335,24 +336,39 @@ async fn series_and_labels_pass_their_selectors() {
         .unwrap();
     assert_eq!(
         (
-            series.output["total"].as_u64(),
-            series.output["returned"].as_u64()
+            series.output["returned"].as_u64(),
+            series.output["more"].as_bool()
         ),
-        (Some(2), Some(1))
+        (Some(1), Some(true))
     );
     let request = seen(&server, &format!("{PROM}api/v1/series")).await;
     assert_eq!(
         params(&request, "match[]"),
         ["up{job=\"api\"}", "up{job=\"web\"}"]
     );
+    assert_eq!(params(&request, "limit"), ["2"]);
     let values = tool(&server, "grafana.prometheus_labels_list")
-        .execute(json!({ "label": "job", "match": "up" }))
+        .execute(json!({ "label": "job", "match": ["up", "down"] }))
         .await
         .unwrap();
-    assert_eq!(values.output["total"], 2);
+    assert_eq!(
+        (
+            values.output["returned"].as_u64(),
+            values.output["more"].as_bool()
+        ),
+        (Some(2), Some(false))
+    );
     assert!(fenced_data(&values).contains("[\"api\",\"web\"]"));
     let request = seen(&server, &format!("{PROM}api/v1/label/job/values")).await;
-    assert_eq!(params(&request, "match[]"), ["up"]);
+    assert_eq!(params(&request, "match[]"), ["up", "down"]);
+    assert_eq!(params(&request, "limit"), ["1001"]);
+    let too_many = tool(&server, "grafana.prometheus_series_list")
+        .execute(
+            json!({ "match": (0..21).map(|i| format!("up{{n=\"{i}\"}}")).collect::<Vec<_>>() }),
+        )
+        .await
+        .unwrap();
+    assert!(!too_many.success);
     let names = tool(&server, "grafana.loki_labels_list")
         .execute(json!({ "query": "{namespace=\"prod\"}" }))
         .await
@@ -360,6 +376,7 @@ async fn series_and_labels_pass_their_selectors() {
     assert_eq!(names.output["label"], Value::Null);
     let request = seen(&server, &format!("{LOKI}loki/api/v1/labels")).await;
     assert_eq!(params(&request, "query"), ["{namespace=\"prod\"}"]);
+    assert!(params(&request, "limit").is_empty());
     let refused = tool(&server, "grafana.prometheus_series_list")
         .execute(json!({}))
         .await
@@ -460,7 +477,7 @@ async fn firing_alerts_and_broken_rules_are_findings() {
         .iter()
         .map(|f| f["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["rule-error:bad", "alert:fp1"]);
+    assert_eq!(ids, ["alert:fp1", "rule-error:bad"]);
 }
 
 #[tokio::test]
@@ -497,6 +514,87 @@ async fn log_patterns_sample_the_newest_error_lines() {
         .await
         .unwrap();
     assert!(!missing.success);
+}
+
+fn too_large() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_string("x".repeat(MAX_BODY_BYTES + 1))
+}
+
+#[tokio::test]
+async fn a_sample_too_large_for_one_answer_is_halved_until_it_fits() {
+    let server = stack().await;
+    for limit in ["2000", "1000"] {
+        Mock::given(method("GET"))
+            .and(path(format!("{LOKI}loki/api/v1/query_range")))
+            .and(query_param("limit", limit))
+            .respond_with(too_large())
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("{LOKI}loki/api/v1/query_range")))
+        .and(query_param("limit", "500"))
+        .respond_with(ok(json!({ "data": { "resultType": "streams", "result": [
+            { "stream": { "service_name": "api" }, "values": [["1700000100000000000", "error: boom"]] }
+        ]}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ran = tool(&server, "grafana.log_patterns")
+        .execute(json!({ "selector": "{namespace=\"prod\"}" }))
+        .await
+        .unwrap();
+    assert!(ran.success, "{:?}", ran.error);
+    assert_eq!(ran.output["sample_limit"], 500);
+    assert_eq!(ran.output["sampled_all"], true);
+}
+
+#[tokio::test]
+async fn an_export_page_too_large_is_halved_and_later_pages_keep_the_smaller_size() {
+    let server = stack().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LOKI}loki/api/v1/query_range")))
+        .and(query_param("limit", "5000"))
+        .respond_with(too_large())
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LOKI}loki/api/v1/query_range")))
+        .and(query_param("limit", "2500"))
+        .and(query_param("end", "1700003600000000000"))
+        .respond_with(ok(json!({ "data": { "resultType": "streams", "result": [
+            { "stream": { "service_name": "api" }, "values": (0..2500)
+                .map(|i| json!([(1_700_003_000_000_000_000_i64 - i).to_string(), format!("line {i}")]))
+                .collect::<Vec<_>>() }
+        ]}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LOKI}loki/api/v1/query_range")))
+        .and(query_param("limit", "2500"))
+        .and(query_param("end", "1700002999999997502"))
+        .respond_with(ok(json!({ "data": { "resultType": "streams", "result": [
+            { "stream": { "service_name": "api" }, "values": [["1700000000000000000", "oldest"]] }
+        ]}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ran = CURRENT_AGENT_ID
+        .scope(
+            fresh_agent_id("grafana-export-halved"),
+            tool(&server, "grafana.loki_export").execute(json!({
+                "query": "{service_name=\"api\"}",
+                "from": 1_700_000_000,
+                "to": 1_700_003_600,
+            })),
+        )
+        .await
+        .unwrap();
+    assert!(ran.success, "{:?}", ran.error);
+    assert_eq!(ran.output["rows"], 2501);
 }
 
 #[tokio::test]
@@ -564,6 +662,10 @@ fn the_api_takes_only_paths_under_api() {
         "/api/x#y",
         "/public/x",
         "/api/a b",
+        "/api/%2e%2e/%2e%2e/x",
+        "/api/%2E%2e/admin",
+        "/api/.%2e/admin",
+        "/api/x%2f..%2fadmin",
     ] {
         assert!(
             ApiCall::read(&json!({ "method": "GET", "path": path })).is_err(),

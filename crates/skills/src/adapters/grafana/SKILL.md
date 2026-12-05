@@ -22,6 +22,7 @@ A Grafana service account with the Viewer role is enough for every read; its tok
 
 ## Limits
 - At most 10 datasource queries in 10 s per instance; each answer at most 8 MiB.
-- `loki_query` returns at most 1000 lines (`limit_reached` says when more matched): narrow it, or `grafana.loki_export` for every line, out of context.
+- `loki_query` returns at most 1000 lines and 256 KiB (`limit_reached` says when more matched): narrow it, or `grafana.loki_export` for every line, out of context.
+- At most 20 selectors a call, and a request at most 8 KiB once encoded.
 - `prometheus_query` keeps 200 series at most, ranked by peak, and leaves out the values past 5000 points.
 - Long lines, attributes and expressions are cut and say so.

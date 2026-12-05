@@ -143,7 +143,8 @@ No model runs on a poll: code reads the findings and the monitor sends only the 
 | `Grafana refused (403 …): the service account needs datasources:query` | The service account's role is below Viewer, or the datasource's permissions leave it out |
 | A dashboard or folder is missing | The service account can't read its folder |
 | "Several Loki datasources: pass `datasource`" | Name one: `grafana.datasources_list` lists them |
-| "answered with a sign-in page, not its API" | Grafana is behind Cloudflare Access: set the connection's `access_client_id` and `access_client_secret` |
+| "answered with Cloudflare Access's sign-in" | Grafana is behind Cloudflare Access: set the connection's Cloudflare Access client ID and secret |
+| "A proxy in front of Grafana … refused the call" | `site_url` reaches something other than Grafana's API, or a proxy in front of it refuses the call |
 | `limit_reached` on a log query | More lines matched than were returned: narrow the selector or the window, or use `grafana.loki_export` |
 | "more than 11000 points" on a metrics query | The step is too small for the range: use the step the error names, or a shorter range |
 | `tempo_trace_get` finds nothing | The trace is older than Tempo keeps, or outside the default last day: give `from` and `to` |

@@ -9,7 +9,8 @@ use workforce_agent::data::{estimate_json_bytes, MAX_RESULT_BYTES};
 use super::client::GrafanaError::{self, Invalid};
 use super::client::{checked_query, Kind, Session};
 use super::query::{
-    bounded, cut, fenced, present, rfc3339_nanos, series, text, warnings, Labels, Reply, Window,
+    bounded, clipped, cut, fenced, present, rfc3339_nanos, series, text, warnings, Labels, Reply,
+    Window, MAX_TEXT_CHARS,
 };
 use crate::adapters::export::{Destination, Export, Format};
 
@@ -18,11 +19,14 @@ pub const LABELS: Labels = Labels {
     root: "loki/api/v1",
     input: "query",
     param: "query",
+    max_selectors: 1,
+    limits: false,
     source: SOURCE,
 };
 
 const QUERY_RANGE: &str = "loki/api/v1/query_range";
 const MAX_LINE_CHARS: usize = 2_000;
+const MAX_SHOWN_BYTES: usize = 256 * 1024;
 const MAX_SERIES: usize = 50;
 const EXPORT_PAGE: usize = 5_000;
 const TRACE_LABELS: [&str; 4] = ["trace_id", "traceID", "traceId", "traceid"];
@@ -76,7 +80,7 @@ impl Line {
         let (line, truncated) = cut(&self.text, MAX_LINE_CHARS);
         let mut row = json!({
             "time": rfc3339_nanos(self.nanos),
-            "labels": self.labels,
+            "labels": clipped(&Value::Object(self.labels.clone()), MAX_TEXT_CHARS),
             "trace_id": self.trace_id(),
             "line": line,
         });
@@ -123,26 +127,35 @@ pub fn lines(result: &Value) -> Vec<Line> {
     lines
 }
 
-/// The newest lines of a log query in a window, at most `limit`.
+/// The newest lines of a log query from `from` up to `to`, at most
+/// `asked`, and the count asked in the end: halved while Grafana's answer
+/// is larger than it takes.
 pub async fn newest(
     session: &Session,
     uid: &str,
     query: &str,
-    window: Window,
-    limit: usize,
-) -> Result<Vec<Line>, GrafanaError> {
-    let body = session
-        .proxy(
-            uid,
-            QUERY_RANGE,
-            &range(query, window.from, window.to, limit, "backward"),
-        )
-        .await?;
-    match body["data"]["resultType"].as_str() {
-        Some("streams") => Ok(lines(&body["data"]["result"])),
-        _ => Err(Invalid(
-            "That is a metric query: give a log query (a selector and line filters)".into(),
-        )),
+    (from, to): (DateTime<Utc>, DateTime<Utc>),
+    asked: usize,
+) -> Result<(Vec<Line>, usize), GrafanaError> {
+    let mut asked = asked;
+    loop {
+        let params = range(query, from, to, asked, "backward");
+        match session.proxy(uid, QUERY_RANGE, &params).await {
+            Err(GrafanaError::TooLarge(_)) if asked > 1 => asked /= 2,
+            answer => {
+                return answer
+                    .and_then(|body| {
+                        match body["data"]["resultType"].as_str() {
+                        Some("streams") => Ok(lines(&body["data"]["result"])),
+                        _ => Err(Invalid(
+                            "That is a metric query: give a log query (a selector and line filters)"
+                                .into(),
+                        )),
+                    }
+                    })
+                    .map(|found| (found, asked))
+            }
+        }
     }
 }
 
@@ -194,33 +207,51 @@ pub async fn query(
         ),
     };
     let body = session.proxy(&uid, path, &params).await?;
-    answer(&body, query, window, limit)
+    answer(&body, query, window, limit, direction)
 }
 
-fn answer(body: &Value, query: &str, window: Window, limit: usize) -> Result<Reply, GrafanaError> {
+fn answer(
+    body: &Value,
+    query: &str,
+    window: Window,
+    limit: usize,
+    direction: &str,
+) -> Result<Reply, GrafanaError> {
     let data = &body["data"];
     let bytes = data["stats"]["summary"]["totalBytesProcessed"].clone();
     let nothing = || Reply::Nothing(format!("No lines matched {query} {}", window.said()));
     match data["resultType"].as_str() {
         Some("streams") => {
-            let found = lines(&data["result"]);
+            let found: Vec<Line> = match direction {
+                "forward" => lines(&data["result"]).into_iter().rev().collect(),
+                _ => lines(&data["result"]),
+            };
+            let shown: Vec<Value> = found
+                .iter()
+                .map(Line::shown)
+                .scan(0, |used, row| {
+                    *used += estimate_json_bytes(&row);
+                    (*used <= MAX_SHOWN_BYTES).then_some(row)
+                })
+                .collect();
+            let limited = found.len() >= limit || shown.len() < found.len();
             Ok(match found.is_empty() {
                 true => nothing(),
                 false => Reply::Found(fenced(
                     SOURCE,
                     [
                         ("result_type", json!("streams")),
-                        ("lines_returned", json!(found.len())),
-                        ("limit_reached", json!(found.len() >= limit)),
+                        ("lines_returned", json!(shown.len())),
+                        ("limit_reached", json!(limited)),
                         ("bytes_processed", bytes),
                     ]
                     .into_iter()
                     .chain(window.facts())
                     .chain(warnings(body))
-                    .chain((found.len() >= limit).then(|| {
-                        ("hint", json!("The limit was reached: narrow the window or the query, or use grafana.loki_export for every line"))
+                    .chain(limited.then(|| {
+                        ("hint", json!("More lines matched than are shown: narrow the window or the query, or use grafana.loki_export for every line"))
                     })),
-                    &Value::Array(found.iter().map(Line::shown).collect()),
+                    &Value::Array(shown),
                 )),
             })
         }
@@ -338,8 +369,8 @@ pub async fn export(
     let uid = session
         .datasource(text(input, "datasource"), Kind::Loki)
         .await?;
-    let (lines, capped) = page_through(session, &uid, query, window, max).await?;
-    if lines.is_empty() {
+    let (rows, capped) = page_through(session, &uid, query, window, max).await?;
+    if rows.is_empty() {
         return Ok(Reply::Nothing(format!(
             "No lines matched {query} {}",
             window.said()
@@ -348,48 +379,48 @@ pub async fn export(
     let cap_note = match capped {
         true => format!(
             " Stopped at {} lines: narrow the window or the query for the rest.",
-            lines.len()
+            rows.len()
         ),
         false => String::new(),
     };
-    let rows = lines.iter().map(Line::row).collect();
     EXPORT
         .deliver(&destination, format, rows, &cap_note)
         .map(Reply::Found)
         .map_err(GrafanaError::Failed)
 }
 
+/// Every line of `query` in `window` as export rows, newest first, at most
+/// `max`, and whether more were left.
 async fn page_through(
     session: &Session,
     uid: &str,
     query: &str,
     window: Window,
     max: usize,
-) -> Result<(Vec<Line>, bool), GrafanaError> {
+) -> Result<(Vec<Value>, bool), GrafanaError> {
     let start = Window::nanos(window.from);
     let mut pager = Pager::new(Window::nanos(window.to));
-    let mut taken: Vec<Line> = Vec::new();
+    let mut taken: Vec<Value> = Vec::new();
     let mut bytes = 0;
+    let mut page = EXPORT_PAGE;
     loop {
-        let asked = EXPORT_PAGE.min(max - taken.len());
         let to = DateTime::from_timestamp_nanos(pager.end);
-        let body = session
-            .proxy(
-                uid,
-                QUERY_RANGE,
-                &range(query, window.from, to, asked, "backward"),
-            )
-            .await?;
-        if body["data"]["resultType"].as_str() != Some("streams") {
-            return Err(Invalid("Only a log query can be exported".into()));
-        }
-        bytes += estimate_json_bytes(&body["data"]["result"]);
-        let step = pager.next(lines(&body["data"]["result"]), asked);
-        let (next, fresh) = match step {
+        let (found, asked) = newest(
+            session,
+            uid,
+            query,
+            (window.from, to),
+            page.min(max - taken.len()),
+        )
+        .await?;
+        page = asked;
+        let (next, fresh) = match pager.next(found, asked) {
             Step::More(next, fresh) => (Some(next), fresh),
             Step::Done(fresh) => (None, fresh),
         };
-        taken.extend(fresh);
+        let rows: Vec<Value> = fresh.iter().map(Line::row).collect();
+        bytes += rows.iter().map(estimate_json_bytes).sum::<usize>();
+        taken.extend(rows);
         let full = taken.len() >= max || bytes > MAX_RESULT_BYTES;
         match (next.filter(|p| p.end > start), full) {
             (Some(next), false) => pager = next,
@@ -462,7 +493,8 @@ mod tests {
             "result": [{ "stream": { "app": "api" }, "values": [["1", "a"], ["2", "b"]] }],
             "stats": { "summary": { "totalBytesProcessed": 42 } }
         }});
-        let Reply::Found(out) = answer(&body, "{app=\"api\"}", window, 2).unwrap() else {
+        let Reply::Found(out) = answer(&body, "{app=\"api\"}", window, 2, "backward").unwrap()
+        else {
             panic!("lines were found");
         };
         assert_eq!(out["lines_returned"], 2);
@@ -472,16 +504,52 @@ mod tests {
         assert!(out["data"].as_str().unwrap().contains("\"line\":\"b\""));
         let empty = json!({ "data": { "resultType": "streams", "result": [] } });
         assert!(
-            matches!(answer(&empty, "{app=\"api\"}", window, 2).unwrap(), Reply::Nothing(m) if m.starts_with("No lines matched"))
+            matches!(answer(&empty, "{app=\"api\"}", window, 2, "backward").unwrap(), Reply::Nothing(m) if m.starts_with("No lines matched"))
         );
         let matrix = json!({ "data": { "resultType": "matrix", "result": [
             { "metric": { "app": "api" }, "values": [[1, "3"]] }
         ]}});
-        let Reply::Found(out) = answer(&matrix, "rate({app=\"api\"}[1m])", window, 2).unwrap()
+        let Reply::Found(out) =
+            answer(&matrix, "rate({app=\"api\"}[1m])", window, 2, "backward").unwrap()
         else {
             panic!("a series was found");
         };
         assert_eq!(out["series_total"], 1);
+    }
+
+    #[test]
+    fn forward_lines_come_oldest_first_and_long_answers_stop_at_the_budget() {
+        let now = DateTime::from_timestamp(10_000, 0).unwrap();
+        let window = Window::read(&json!({}), Duration::hours(1), now).unwrap();
+        let body = json!({ "data": { "resultType": "streams", "result": [
+            { "stream": { "app": "api" }, "values": [["3", "c"], ["1", "a"], ["2", "b"]] }
+        ]}});
+        let order = |direction: &str| {
+            let Reply::Found(out) = answer(&body, "{app=\"api\"}", window, 10, direction).unwrap()
+            else {
+                panic!("lines were found");
+            };
+            let data = out["data"].as_str().unwrap().to_string();
+            ["\"line\":\"a\"", "\"line\":\"b\"", "\"line\":\"c\""].map(|l| data.find(l).unwrap())
+        };
+        let [a, b, c] = order("forward");
+        assert!(a < b && b < c);
+        let [a, b, c] = order("backward");
+        assert!(c < b && b < a);
+        let long: Vec<Value> = (0..400)
+            .map(|i| json!([i.to_string(), "x".repeat(MAX_LINE_CHARS)]))
+            .collect();
+        let wide = json!({ "data": { "resultType": "streams", "result": [
+            { "stream": { "app": "api" }, "values": long }
+        ]}});
+        let Reply::Found(out) = answer(&wide, "{app=\"api\"}", window, 1_000, "backward").unwrap()
+        else {
+            panic!("lines were found");
+        };
+        let returned = out["lines_returned"].as_u64().unwrap();
+        assert!(returned > 0 && returned < 400, "{returned}");
+        assert_eq!(out["limit_reached"], true);
+        assert!(out["data"].as_str().unwrap().len() < MAX_SHOWN_BYTES + 16 * 1024);
     }
 
     #[test]

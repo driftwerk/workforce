@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 
 use super::client::GrafanaError::{self, Invalid};
 use super::client::Session;
-use super::query::{bounded, cut, fenced, strings, text, Reply};
+use super::query::{bounded, clipped, cut, fenced, strings, text, Reply, MAX_TEXT_CHARS};
 
 pub const SOURCE: &str = "grafana_alerting";
 
@@ -25,8 +25,10 @@ const STATES: [&str; 7] = [
 const HEALTHS: [&str; 3] = ["ok", "error", "nodata"];
 const ERROR_PAGES: usize = 10;
 const ERROR_GROUPS_PER_PAGE: u64 = 100;
-const MAX_FINDINGS: usize = 100;
+const MAX_ALERTS: usize = 100;
+const MAX_RULE_ERRORS: usize = 50;
 const MAX_SUMMARY_CHARS: usize = 300;
+const MAX_ERROR_CHARS: usize = 1_000;
 const CONTEXT_LABELS: [&str; 4] = ["service", "job", "instance", "namespace"];
 
 /// One page of rule groups, and the token of the next when there is one.
@@ -106,16 +108,16 @@ fn group_rules(group: &Value) -> Vec<Value> {
         .map(|rule| {
             json!({
                 "uid": rule["uid"],
-                "name": rule["name"],
-                "folder": group["file"],
+                "name": clipped(&rule["name"], MAX_TEXT_CHARS),
+                "folder": clipped(&group["file"], MAX_TEXT_CHARS),
                 "folder_uid": group["folderUid"],
-                "group": group["name"],
+                "group": clipped(&group["name"], MAX_TEXT_CHARS),
                 "state": rule["state"],
                 "health": rule["health"],
-                "last_error": rule["lastError"].as_str().filter(|e| !e.is_empty()),
+                "last_error": rule["lastError"].as_str().filter(|e| !e.is_empty()).map(|e| cut(e, MAX_ERROR_CHARS).0),
                 "last_evaluation": rule["lastEvaluation"],
-                "labels": rule["labels"],
-                "summary": rule["annotations"]["summary"],
+                "labels": clipped(&rule["labels"], MAX_TEXT_CHARS),
+                "summary": clipped(&rule["annotations"]["summary"], MAX_SUMMARY_CHARS),
                 "instances": rule["alerts"].as_array().into_iter().flatten().map(|alert| json!({
                     "state": alert["state"],
                     "labels": visible(&alert["labels"]),
@@ -171,8 +173,9 @@ async fn erroring_rules(session: &Session) -> Result<Vec<Value>, GrafanaError> {
     Ok(groups)
 }
 
-/// The monitor's findings: rules that can't be evaluated, then firing
-/// alerts newest first, at most a hundred.
+/// The monitor's findings: firing alerts newest first, at most a hundred,
+/// then rules that can't be evaluated, at most fifty, so neither kind
+/// crowds out the other.
 pub fn found(alerts: &[Value], groups: &[Value]) -> Value {
     let mut ids = HashSet::new();
     let errors: Vec<Value> = groups
@@ -187,10 +190,11 @@ pub fn found(alerts: &[Value], groups: &[Value]) -> Value {
     firing.sort_by_key(|a| Reverse(a["startsAt"].as_str().unwrap_or_default().to_string()));
     let total = errors.len() + firing.len();
     let (alerts_firing, rule_errors) = (firing.len(), errors.len());
-    let findings: Vec<Value> = errors
+    let findings: Vec<Value> = firing
         .into_iter()
-        .chain(firing.into_iter().map(alert_finding))
-        .take(MAX_FINDINGS)
+        .take(MAX_ALERTS)
+        .map(alert_finding)
+        .chain(errors.into_iter().take(MAX_RULE_ERRORS))
         .collect();
     json!({
         "findings": findings,
@@ -201,22 +205,26 @@ pub fn found(alerts: &[Value], groups: &[Value]) -> Value {
 }
 
 fn rule_errors(group: &Value) -> Vec<Value> {
-    let folder = group["file"].as_str().unwrap_or_default();
+    let folder = cut(group["file"].as_str().unwrap_or_default(), MAX_TEXT_CHARS).0;
     group["rules"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|rule| rule["health"] == "error" && rule["uid"].is_string())
         .map(|rule| {
-            let name = rule["name"].as_str().unwrap_or_default();
-            let error = rule["lastError"].as_str().filter(|e| !e.is_empty()).unwrap_or("no reason given");
+            let name = cut(rule["name"].as_str().unwrap_or_default(), MAX_TEXT_CHARS).0;
+            let error = cut(
+                rule["lastError"].as_str().filter(|e| !e.is_empty()).unwrap_or("no reason given"),
+                MAX_ERROR_CHARS,
+            )
+            .0;
             json!({
                 "id": format!("rule-error:{}", rule["uid"].as_str().unwrap_or_default()),
                 "kind": "rule_error",
                 "rule_uid": rule["uid"],
                 "name": name,
                 "folder": folder,
-                "group": group["name"],
+                "group": clipped(&group["name"], MAX_TEXT_CHARS),
                 "last_error": error,
                 "last_evaluation": rule["lastEvaluation"],
                 "summary": capped(format!("Alert rule {name} ({folder}) can't be evaluated: {error}")),
@@ -255,22 +263,25 @@ fn alert_finding(alert: &Value) -> Value {
         "folder": labels["grafana_folder"],
         "severity": labels["severity"],
         "labels": labels,
-        "summary_annotation": said,
+        "summary_annotation": said.map(|s| cut(s, MAX_SUMMARY_CHARS).0),
         "starts_at": starts_at,
         "summary": capped(summary),
     })
 }
 
-/// Labels without Grafana's internal `__…__` ones.
+/// Labels without Grafana's internal `__…__` ones, cut short.
 fn visible(labels: &Value) -> Value {
-    Value::Object(
-        labels
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(key, _)| !(key.starts_with("__") && key.ends_with("__")))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect::<Map<_, _>>(),
+    clipped(
+        &Value::Object(
+            labels
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !(key.starts_with("__") && key.ends_with("__")))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Map<_, _>>(),
+        ),
+        MAX_TEXT_CHARS,
     )
 }
 
@@ -319,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn only_erroring_rules_are_findings_and_they_come_first() {
+    fn only_erroring_rules_are_findings_after_the_alerts() {
         let out = found(
             &[
                 alert("old", "2026-12-01T09:00:00Z"),
@@ -333,9 +344,9 @@ mod tests {
             .iter()
             .map(|f| f["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["rule-error:r-bad", "alert:new", "alert:old"]);
+        assert_eq!(ids, ["alert:new", "alert:old", "rule-error:r-bad"]);
         assert_eq!(
-            out["findings"][0]["summary"],
+            out["findings"][2]["summary"],
             "Alert rule Broken (Payments) can't be evaluated: parse error: bad query"
         );
         assert_eq!(
@@ -350,7 +361,7 @@ mod tests {
             .map(|i| alert(&format!("f{i}"), "2026-12-01T10:00:00Z"))
             .collect();
         let out = found(&many, &[]);
-        assert_eq!(out["findings"].as_array().unwrap().len(), MAX_FINDINGS);
+        assert_eq!(out["findings"].as_array().unwrap().len(), MAX_ALERTS);
         assert_eq!(out["total"], 150);
         let mut long = alert("x", "t");
         long["annotations"]["description"] = json!("y".repeat(1_000));
@@ -362,6 +373,28 @@ mod tests {
                 .count(),
             MAX_SUMMARY_CHARS
         );
+    }
+
+    #[test]
+    fn an_outage_of_broken_rules_hides_no_firing_alert() {
+        let broken = json!({
+            "name": "all", "file": "Everything",
+            "rules": (0..150).map(|i| json!({
+                "uid": format!("r{i}"), "name": format!("Rule {i}"), "health": "error",
+                "lastError": "x".repeat(5_000)
+            })).collect::<Vec<_>>()
+        });
+        let alerts: Vec<Value> = (0..3)
+            .map(|i| alert(&format!("f{i}"), "2026-12-01T10:00:00Z"))
+            .collect();
+        let out = found(&alerts, &[broken]);
+        let findings = out["findings"].as_array().unwrap();
+        let kinds = |kind: &str| findings.iter().filter(|f| f["kind"] == kind).count();
+        assert_eq!((kinds("alert"), kinds("rule_error")), (3, MAX_RULE_ERRORS));
+        assert_eq!(out["total"], 153);
+        assert!(findings.iter().all(|f| f["last_error"]
+            .as_str()
+            .is_none_or(|e| e.chars().count() <= MAX_ERROR_CHARS)));
     }
 
     #[test]

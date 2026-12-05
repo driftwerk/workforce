@@ -3,13 +3,14 @@ use serde_json::{json, Value};
 
 use super::client::GrafanaError::{self, Invalid};
 use super::client::{checked_uid, Session};
-use super::query::{bounded, cut, fenced, strings, text, Reply, Window};
+use super::query::{bounded, clipped, cut, fenced, strings, text, Reply, Window, MAX_TEXT_CHARS};
 
 pub const SOURCE: &str = "grafana_dashboards";
 
 const DASHBOARDS_NEED: &str = "dashboards:read on the dashboard's folder";
 const MAX_PANELS: usize = 200;
 const MAX_EXPR_CHARS: usize = 1_000;
+const MAX_NOTE_CHARS: usize = 1_000;
 const EXPRESSION_FIELDS: [&str; 4] = ["expr", "query", "rawSql", "expression"];
 
 pub async fn datasources(session: &Session, input: &Value) -> Result<Reply, GrafanaError> {
@@ -57,10 +58,10 @@ pub async fn dashboards(session: &Session, input: &Value) -> Result<Reply, Grafa
         .map(|d| {
             json!({
                 "uid": d["uid"],
-                "title": d["title"],
-                "folder": d["folderTitle"],
+                "title": clipped(&d["title"], MAX_TEXT_CHARS),
+                "folder": clipped(&d["folderTitle"], MAX_TEXT_CHARS),
                 "folder_uid": d["folderUid"],
-                "tags": d["tags"],
+                "tags": clipped(&d["tags"], MAX_TEXT_CHARS),
                 "url": d["url"],
             })
         })
@@ -100,18 +101,18 @@ pub fn slim(body: &Value) -> Value {
     let total = panels.len();
     json!({
         "uid": dashboard["uid"],
-        "title": dashboard["title"],
-        "folder": body["meta"]["folderTitle"],
-        "tags": dashboard["tags"],
+        "title": clipped(&dashboard["title"], MAX_TEXT_CHARS),
+        "folder": clipped(&body["meta"]["folderTitle"], MAX_TEXT_CHARS),
+        "tags": clipped(&dashboard["tags"], MAX_TEXT_CHARS),
         "version": dashboard["version"],
         "url": body["meta"]["url"],
-        "variables": dashboard["templating"]["list"].as_array().into_iter().flatten().map(|v| json!({
-            "name": v["name"],
+        "variables": dashboard["templating"]["list"].as_array().into_iter().flatten().take(MAX_PANELS).map(|v| json!({
+            "name": clipped(&v["name"], MAX_TEXT_CHARS),
             "type": v["type"],
-            "query": match &v["query"] {
-                Value::Object(q) => q.get("query").cloned().unwrap_or(Value::Null),
-                other => other.clone(),
-            },
+            "query": clipped(match &v["query"] {
+                Value::Object(q) => q.get("query").unwrap_or(&Value::Null),
+                other => other,
+            }, MAX_EXPR_CHARS),
         })).collect::<Vec<_>>(),
         "panel_count": total,
         "panels": panels.into_iter().take(MAX_PANELS).collect::<Vec<_>>(),
@@ -126,12 +127,12 @@ fn flat(panels: &[Value]) -> Vec<Value> {
             let own = (panel["type"] != "row").then(|| {
                 json!({
                     "id": panel["id"],
-                    "title": panel["title"],
+                    "title": clipped(&panel["title"], MAX_TEXT_CHARS),
                     "type": panel["type"],
-                    "datasource": panel["datasource"],
-                    "targets": panel["targets"].as_array().into_iter().flatten().map(|t| json!({
+                    "datasource": clipped(&panel["datasource"], MAX_TEXT_CHARS),
+                    "targets": panel["targets"].as_array().into_iter().flatten().take(MAX_PANELS).map(|t| json!({
                         "ref_id": t["refId"],
-                        "datasource": t["datasource"],
+                        "datasource": clipped(&t["datasource"], MAX_TEXT_CHARS),
                         "expr": EXPRESSION_FIELDS.iter().find_map(|f| t[*f].as_str()).map(|e| cut(e, MAX_EXPR_CHARS).0),
                     })).collect::<Vec<_>>(),
                 })
@@ -195,8 +196,8 @@ fn annotation(a: &Value) -> Value {
         "id": a["id"],
         "time": time.map(|t| t.to_rfc3339()),
         "time_end": end.filter(|e| Some(*e) != time).map(|t| t.to_rfc3339()),
-        "text": a["text"],
-        "tags": a["tags"],
+        "text": clipped(&a["text"], MAX_NOTE_CHARS),
+        "tags": clipped(&a["tags"], MAX_TEXT_CHARS),
         "dashboard_uid": a["dashboardUID"],
         "panel_id": a["panelId"],
         "alert_id": a["alertId"].as_i64().filter(|id| *id > 0),
@@ -238,6 +239,15 @@ mod tests {
         assert_eq!(out["panels"][0]["targets"][0]["ref_id"], "A");
         assert_eq!(out["variables"][0]["query"], "label_values(up, env)");
         assert_eq!(out["variables"][1]["query"], "a,b");
+        let mut noisy = body.clone();
+        noisy["dashboard"]["templating"]["list"][1]["query"] = json!("q".repeat(5_000));
+        noisy["dashboard"]["title"] = json!("t".repeat(5_000));
+        let out = slim(&noisy);
+        assert_eq!(
+            out["variables"][1]["query"].as_str().unwrap().len(),
+            MAX_EXPR_CHARS
+        );
+        assert_eq!(out["title"].as_str().unwrap().len(), MAX_TEXT_CHARS);
         assert_eq!(out["folder"], "Payments");
     }
 
@@ -259,5 +269,9 @@ mod tests {
             &json!({ "id": 2, "time": 1_700_000_000_000_i64, "timeEnd": 1_700_000_060_000_i64 }),
         );
         assert_eq!(region["time_end"], "2023-11-14T22:14:20+00:00");
+        let long =
+            annotation(&json!({ "id": 3, "text": "w".repeat(5_000), "tags": ["x".repeat(500)] }));
+        assert_eq!(long["text"].as_str().unwrap().len(), MAX_NOTE_CHARS);
+        assert_eq!(long["tags"][0].as_str().unwrap().len(), MAX_TEXT_CHARS);
     }
 }
