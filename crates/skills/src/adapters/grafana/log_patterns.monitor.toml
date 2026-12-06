@@ -1,0 +1,15 @@
+[monitor]
+id = "grafana-log-patterns-prod"
+name = "New errors in prod logs"
+description = "Kinds of error line new to a service in prod."
+[monitor.source]
+tool = "grafana.log_patterns"
+input = { instance = "prod", selector = "{namespace=\"prod\"}", minutes = 60 }
+every_secs = 900
+items = "/findings"
+item_id = "/id"
+text = "/summary"
+[monitor.action]
+type = "notify"
+target = "@<their user id>"
+template = "Grafana logs, prod: {{text}}"

@@ -9,7 +9,7 @@
 //!
 //! Each adapter can hold credentials for any number of workspaces /
 //! accounts / instances (Linear / Jira call them workspaces, Datadog calls
-//! them accounts, Metabase calls them instances — the CLI surfaces them all
+//! them accounts, Metabase and Grafana call them instances — the CLI surfaces them all
 //! as `--workspace` for consistency). A workspace name is any non-empty
 //! short string chosen by the user (e.g. `work`, `personal`, `acme`).
 //!
@@ -30,9 +30,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use eyre::{Result, WrapErr};
 use workforce_common::settings::SecretStore;
+use workforce_skills::adapters::grafana::client::site_address;
 
 use crate::hubs::{self, HubEntry};
 use crate::paths;
@@ -94,6 +95,17 @@ const METABASE: AdapterSpec = AdapterSpec {
     ],
     secret_fields: &["api_key", "access_client_secret"],
 };
+const GRAFANA: AdapterSpec = AdapterSpec {
+    name: "grafana",
+    display: "Grafana",
+    fields: &[
+        "site_url",
+        "api_token",
+        "access_client_id",
+        "access_client_secret",
+    ],
+    secret_fields: &["api_token", "access_client_secret"],
+};
 const POSTMARK: AdapterSpec = AdapterSpec {
     name: "postmark",
     display: "Postmark",
@@ -114,7 +126,7 @@ const XERO: AdapterSpec = AdapterSpec {
 };
 
 const ADAPTERS: &[&AdapterSpec] = &[
-    &JIRA, &LINEAR, &DATADOG, &METABASE, &POSTMARK, &SENDGRID, &XERO,
+    &JIRA, &LINEAR, &DATADOG, &METABASE, &GRAFANA, &POSTMARK, &SENDGRID, &XERO,
 ];
 
 // ── Clap surface ────────────────────────────────────────────────────────────
@@ -193,17 +205,28 @@ pub enum ConfigCommand {
         /// Cap on rows returned by query tools. Default 2000 (hard max).
         #[arg(long)]
         max_query_rows: Option<u64>,
-        /// Cloudflare Access service token id, for an instance behind
-        /// Cloudflare Access. Its secret is then prompted for (hidden)
-        /// unless `--access-client-secret` is given.
-        #[arg(long)]
-        access_client_id: Option<String>,
-        /// Cloudflare Access service token secret. Sent only together with
-        /// `--access-client-id`.
-        #[arg(long)]
-        access_client_secret: Option<String>,
+        #[command(flatten)]
+        access: AccessFlags,
         /// Save credentials under this named workspace. Internally maps to
         /// Metabase's `instances` map in the skill config.
+        #[arg(long, value_name = "NAME")]
+        workspace: Option<String>,
+        /// Set the adapter's default workspace pointer. See `config jira`.
+        #[arg(long, value_name = "NAME")]
+        set_default: Option<String>,
+    },
+
+    /// Set Grafana credentials: its address and a service account token
+    /// (prompted, hidden). A Viewer service account reads everything the
+    /// tools need.
+    Grafana {
+        /// Grafana's address, e.g. https://grafana.example.com.
+        #[arg(long)]
+        site_url: Option<String>,
+        #[command(flatten)]
+        access: AccessFlags,
+        /// Save credentials under this named workspace. Internally maps to
+        /// Grafana's `instances` map in the skill config.
         #[arg(long, value_name = "NAME")]
         workspace: Option<String>,
         /// Set the adapter's default workspace pointer. See `config jira`.
@@ -319,6 +342,7 @@ pub enum ClearTarget {
     Linear,
     Datadog,
     Metabase,
+    Grafana,
     Postmark,
     Sendgrid,
     Xero,
@@ -334,6 +358,7 @@ impl ClearTarget {
             Self::Linear => Some(&LINEAR),
             Self::Datadog => Some(&DATADOG),
             Self::Metabase => Some(&METABASE),
+            Self::Grafana => Some(&GRAFANA),
             Self::Postmark => Some(&POSTMARK),
             Self::Sendgrid => Some(&SENDGRID),
             Self::Xero => Some(&XERO),
@@ -379,8 +404,7 @@ fn run_config(store: &LocalSecretStore, command: ConfigCommand) -> Result<()> {
         ConfigCommand::Metabase {
             site_url,
             max_query_rows,
-            access_client_id,
-            access_client_secret,
+            access,
             workspace,
             set_default,
         } => configure_metabase(
@@ -390,10 +414,15 @@ fn run_config(store: &LocalSecretStore, command: ConfigCommand) -> Result<()> {
             MetabaseFlags {
                 site_url,
                 max_query_rows,
-                access_client_id,
-                access_client_secret,
+                access,
             },
         ),
+        ConfigCommand::Grafana {
+            site_url,
+            access,
+            workspace,
+            set_default,
+        } => configure_grafana(store, workspace, set_default, site_url, access),
         ConfigCommand::Postmark {
             account_token,
             base_url,
@@ -564,25 +593,29 @@ fn configure_datadog(
     apply_set_default(store, &DATADOG, set_default.as_deref())
 }
 
-/// `config metabase`'s optional settings.
-struct MetabaseFlags {
-    site_url: Option<String>,
-    max_query_rows: Option<u64>,
+/// A Cloudflare Access service token, for an instance behind Cloudflare
+/// Access.
+#[derive(Debug, Default, Args)]
+pub struct AccessFlags {
+    /// Cloudflare Access service token id, for an instance behind
+    /// Cloudflare Access. Its secret is then prompted for (hidden)
+    /// unless `--access-client-secret` is given.
+    #[arg(long)]
     access_client_id: Option<String>,
+    /// Cloudflare Access service token secret. Sent only together with
+    /// `--access-client-id`.
+    #[arg(long)]
     access_client_secret: Option<String>,
 }
 
-impl MetabaseFlags {
+impl AccessFlags {
     fn is_empty(&self) -> bool {
-        self.site_url.is_none()
-            && self.max_query_rows.is_none()
-            && self.access_client_id.is_none()
-            && self.access_client_secret.is_none()
+        self.access_client_id.is_none() && self.access_client_secret.is_none()
     }
 
-    /// The optional fields to store, a blank value counting as not given.
-    /// `ask_secret` supplies the access secret when only its id was given.
-    fn optional_fields(
+    /// The pair to store, a blank value counting as not given. `ask_secret`
+    /// supplies the secret when only the id was given.
+    fn fields(
         self,
         ask_secret: impl FnOnce() -> Result<Option<String>>,
     ) -> Result<Vec<(&'static str, String)>> {
@@ -591,12 +624,45 @@ impl MetabaseFlags {
             (Some(_), None) => ask_secret()?,
             (_, secret) => secret.and_then(non_empty),
         };
+        Ok(id
+            .map(|v| ("access_client_id", v))
+            .into_iter()
+            .chain(secret.map(|v| ("access_client_secret", v)))
+            .collect())
+    }
+}
+
+fn ask_access_secret() -> Result<Option<String>> {
+    resolve_optional_value(
+        None,
+        "Cloudflare Access client secret (press Enter to skip)",
+        true,
+    )
+}
+
+/// `config metabase`'s optional settings.
+struct MetabaseFlags {
+    site_url: Option<String>,
+    max_query_rows: Option<u64>,
+    access: AccessFlags,
+}
+
+impl MetabaseFlags {
+    fn is_empty(&self) -> bool {
+        self.site_url.is_none() && self.max_query_rows.is_none() && self.access.is_empty()
+    }
+
+    /// The optional fields to store, a blank value counting as not given.
+    /// `ask_secret` supplies the access secret when only its id was given.
+    fn optional_fields(
+        self,
+        ask_secret: impl FnOnce() -> Result<Option<String>>,
+    ) -> Result<Vec<(&'static str, String)>> {
         Ok(self
             .max_query_rows
             .map(|cap| ("max_query_rows", cap.to_string()))
             .into_iter()
-            .chain(id.map(|v| ("access_client_id", v)))
-            .chain(secret.map(|v| ("access_client_secret", v)))
+            .chain(self.access.fields(ask_secret)?)
             .collect())
     }
 }
@@ -616,16 +682,34 @@ fn configure_metabase(
     let api_key = resolve_value(None, "Metabase API key", true)?;
     let fields = [("site_url", site_url), ("api_key", api_key)]
         .into_iter()
-        .chain(flags.optional_fields(|| {
-            resolve_optional_value(
-                None,
-                "Cloudflare Access client secret (press Enter to skip)",
-                true,
-            )
-        })?)
+        .chain(flags.optional_fields(ask_access_secret)?)
         .collect();
     save_adapter(store, &METABASE, workspace.as_deref(), fields)?;
     apply_set_default(store, &METABASE, set_default.as_deref())
+}
+
+fn configure_grafana(
+    store: &LocalSecretStore,
+    workspace: Option<String>,
+    set_default: Option<String>,
+    site_url: Option<String>,
+    access: AccessFlags,
+) -> Result<()> {
+    if workspace.is_none() && set_default.is_some() && site_url.is_none() && access.is_empty() {
+        return apply_set_default(store, &GRAFANA, set_default.as_deref());
+    }
+    let site_url = site_address(&resolve_value(
+        site_url,
+        "Grafana address (https://grafana.example.com)",
+        false,
+    )?)?;
+    let api_token = resolve_value(None, "Grafana service account token (glsa_…)", true)?;
+    let fields = [("site_url", site_url), ("api_token", api_token)]
+        .into_iter()
+        .chain(access.fields(ask_access_secret)?)
+        .collect();
+    save_adapter(store, &GRAFANA, workspace.as_deref(), fields)?;
+    apply_set_default(store, &GRAFANA, set_default.as_deref())
 }
 
 fn configure_postmark(
@@ -905,7 +989,7 @@ fn show_config(store: &LocalSecretStore) -> Result<()> {
     if !any_printed && all_denied.is_empty() {
         println!("No adapter credentials configured.");
         println!(
-            "Run `workforce-local-mcp config <jira|linear|datadog|metabase> [--workspace NAME]` to set them."
+            "Run `workforce-local-mcp config <jira|linear|datadog|metabase|grafana> [--workspace NAME]` to set them."
         );
         println!();
     }
@@ -1219,6 +1303,26 @@ mod tests {
     }
 
     #[test]
+    fn a_grafana_address_is_checked_and_normalised_before_it_is_saved() {
+        assert_eq!(
+            site_address(" https://grafana.example.com/ ").unwrap(),
+            "https://grafana.example.com"
+        );
+        assert_eq!(
+            site_address("https://example.com/grafana/").unwrap(),
+            "https://example.com/grafana"
+        );
+        for bad in [
+            "grafana.example.com",
+            "ftp://grafana.example.com",
+            "https://me:pw@grafana.example.com",
+            "https://grafana.example.com/?orgId=1",
+        ] {
+            assert!(site_address(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn default_label_follows_the_adapters_rule() {
         assert_eq!(default_label(&snapshot(&["work"], false, None)), "work");
         assert_eq!(default_label(&snapshot(&["work"], true, None)), "default");
@@ -1264,6 +1368,10 @@ mod tests {
         assert!(!METABASE.is_secret("max_query_rows"));
         assert!(METABASE.is_secret("access_client_secret"));
         assert!(!METABASE.is_secret("access_client_id"));
+        assert!(GRAFANA.is_secret("api_token"));
+        assert!(GRAFANA.is_secret("access_client_secret"));
+        assert!(!GRAFANA.is_secret("site_url"));
+        assert!(!GRAFANA.is_secret("access_client_id"));
         assert!(POSTMARK.is_secret("server_token"));
         assert!(POSTMARK.is_secret("account_token"));
         assert!(!POSTMARK.is_secret("base_url"));
@@ -1274,8 +1382,10 @@ mod tests {
         let flags = |id: Option<&str>, secret: Option<&str>| MetabaseFlags {
             site_url: None,
             max_query_rows: Some(500),
-            access_client_id: id.map(str::to_string),
-            access_client_secret: secret.map(str::to_string),
+            access: AccessFlags {
+                access_client_id: id.map(str::to_string),
+                access_client_secret: secret.map(str::to_string),
+            },
         };
         let never_asked = || -> Result<Option<String>> { panic!("the secret was given") };
         assert_eq!(
@@ -1314,17 +1424,54 @@ mod tests {
         assert!(MetabaseFlags {
             site_url: None,
             max_query_rows: None,
-            access_client_id: None,
-            access_client_secret: None,
+            access: AccessFlags::default(),
         }
         .is_empty());
         assert!(!MetabaseFlags {
             site_url: None,
             max_query_rows: None,
-            access_client_id: None,
-            access_client_secret: Some("not-a-real-secret".into()),
+            access: AccessFlags {
+                access_client_id: None,
+                access_client_secret: Some("not-a-real-secret".into()),
+            },
         }
         .is_empty());
+    }
+
+    #[test]
+    fn grafana_takes_the_shared_access_flags() {
+        let cli = Cli::try_parse_from([
+            "workforce-local-mcp",
+            "config",
+            "grafana",
+            "--site-url",
+            "https://grafana.example.com",
+            "--access-client-id",
+            "test-client-id.access",
+            "--access-client-secret",
+            "not-a-real-secret",
+            "--workspace",
+            "prod",
+        ])
+        .unwrap();
+        let Some(Command::Config(ConfigCommand::Grafana {
+            site_url,
+            access,
+            workspace,
+            ..
+        })) = cli.command
+        else {
+            panic!("config grafana parses");
+        };
+        assert_eq!(site_url.as_deref(), Some("https://grafana.example.com"));
+        assert_eq!(workspace.as_deref(), Some("prod"));
+        assert_eq!(
+            access.fields(|| panic!("the secret was given")).unwrap(),
+            vec![
+                ("access_client_id", "test-client-id.access".to_string()),
+                ("access_client_secret", "not-a-real-secret".to_string()),
+            ]
+        );
     }
 
     #[test]

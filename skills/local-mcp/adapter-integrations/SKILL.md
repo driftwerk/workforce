@@ -1,11 +1,11 @@
 ---
 name: Adapter Integrations
-description: Use when the user asks about Jira issues, Linear tickets, Datadog logs/monitors/metrics, or Metabase cards/dashboards/queries. Backed by the workforce-local-mcp server's jira.*, linear.*, datadog.*, and metabase.* tools which reuse the workforce-skills adapters. Each adapter only activates when its credentials are set — configure them with `workforce-local-mcp config <adapter>`.
+description: Use when the user asks about Jira issues, Linear tickets, Datadog logs/monitors/metrics, Metabase cards/dashboards/queries, or Grafana logs/metrics/traces/alerts (Loki, Prometheus, Tempo). Backed by the workforce-local-mcp server's jira.*, linear.*, datadog.*, metabase.* and grafana.* tools which reuse the workforce-skills adapters. Each adapter only activates when its credentials are set — configure them with `workforce-local-mcp config <adapter>`.
 ---
 
 # Adapter Integrations
 
-Four third-party integrations exposed as MCP tools, forwarding to the
+Five third-party integrations exposed as MCP tools, forwarding to the
 same workforce-skills adapters the hub uses. Each adapter is
 independently optional — it only shows up as callable when its
 credentials are present at server startup.
@@ -36,6 +36,11 @@ workforce-local-mcp config datadog --site eu1
 workforce-local-mcp config metabase --site-url https://mb.yourcompany.com
 # Prompts for API key (mb_...). Optional --max-query-rows for the row cap
 # applied to query tools (default 2000, hard max 2000).
+
+# Grafana (Loki, Prometheus, Tempo, alerts)
+workforce-local-mcp config grafana --site-url https://grafana.yourcompany.com
+# Prompts for a service account token (glsa_...); a Viewer account is
+# enough. Behind Cloudflare Access add --access-client-id <id>.access.
 ```
 
 Verify with `workforce-local-mcp config show` (secrets redacted as
@@ -44,9 +49,9 @@ wipe everything with `config clear all`.
 
 ### Multiple workspaces per adapter
 
-All four adapters support as many workspaces / accounts / instances
+All five adapters support as many workspaces / accounts / instances
 as you want — one set of creds per Linear workspace, per Jira
-Cloud site, per Datadog account, per Metabase instance. Add
+Cloud site, per Datadog account, per Metabase or Grafana instance. Add
 them with `--workspace <name>`:
 
 ```bash
@@ -89,6 +94,7 @@ pick it up from the tool description:
 | Linear   | `workspace`  | `"work"`, `"personal"`, `"client-acme"`       |
 | Datadog  | `account`    | `"prod-us"`, `"prod-eu"`, `"staging"`         |
 | Metabase | `instance`   | `"prod"`, `"staging"`                         |
+| Grafana  | `instance`   | `"prod"`, `"staging"`                         |
 
 Omitting the parameter uses whatever `--set-default` last pointed at,
 falling back to a workspace literally named `default`. So:
@@ -154,6 +160,17 @@ databases + schemas + tables (introspection), native SQL queries,
 search. Queries that return rows are capped at 2000 by default
 (tune with `config metabase --max-query-rows`).
 
+### Grafana (15 tools, prefix `grafana.`)
+
+Datasources, Loki (query, labels), Prometheus (query, series,
+labels), Tempo (TraceQL search, trace by id), alert rules and firing
+alerts, error-line patterns, dashboards and annotations, all through
+one service account token. Every tool reads; `grafana.api` is the
+escape hatch for anything else. The exports (`grafana.loki_export`,
+`datadog.logs_export`) deliver files to a hub agent's conversation, so
+this server leaves them out: page through `grafana.loki_query` or
+`datadog.logs_search` instead.
+
 ### Core tools you'll reach for most
 
 - `jira.search` / `linear.issue_search` — find issues by JQL or
@@ -178,6 +195,9 @@ search. Queries that return rows are capped at 2000 by default
   `linear.issue_search` (full-text) over grep-style approaches.
 - **Incident / oncall work**: `datadog.logs_search` with a tight
   time window, or `datadog.monitors_list` to see what's alerting.
+- **Errors in a service on the Grafana stack**: `grafana.loki_query`
+  with `{service_name="x"} |~ "(?i)error"`, then a line's `trace_id`
+  into `grafana.tempo_trace_get`.
 - **"What does the X dashboard show?"**: `metabase.dashboard_query`
   returns the live result set for every card on the dashboard.
 - **"Show me rows from the Y table"**: `metabase.native_query` with

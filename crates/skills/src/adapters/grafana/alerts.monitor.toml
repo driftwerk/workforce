@@ -1,0 +1,15 @@
+[monitor]
+id = "grafana-alerts-prod"
+name = "Grafana alerts: prod"
+description = "Alerts newly firing in Grafana, and alert rules that stop evaluating."
+[monitor.source]
+tool = "grafana.alerts_list"
+input = { instance = "prod" }
+every_secs = 900
+items = "/findings"
+item_id = "/id"
+text = "/summary"
+[monitor.action]
+type = "notify"
+target = "@<their user id>"
+template = "Grafana, prod: {{text}}"

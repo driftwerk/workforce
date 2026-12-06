@@ -17,19 +17,12 @@ use eyre::Result;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
-use workforce_agent::artifacts::{
-    global_store, stage_table, staged_to_output, ArtifactBody, ArtifactDescriptor, ContentType,
-    DEFAULT_INLINE_THRESHOLD,
-};
 use workforce_agent::data::{estimate_json_bytes, MAX_RESULT_BYTES};
-use workforce_agent::export::{
-    build_xlsx, xlsx_filename, Cell, ColFormat, Column, Sheet, Table, XLSX_MIME,
-};
-use workforce_agent::runner::CURRENT_AGENT_ID;
 use workforce_agent::security::external_content::wrap_external_content;
-use workforce_agent::tools::image_gen::GENERATED_IMAGES_KEY;
 use workforce_agent::tools::{Tool, ToolResult};
 
+use crate::adapters::export::{Destination, Export, Format};
+use crate::adapters::time::relative_secs;
 use crate::adapters::utils::{
     coerce_to_i64, coerce_to_u64, instance_choices, LiveInstances, LIVE_INSTANCE_DESCRIPTION,
 };
@@ -141,44 +134,7 @@ fn parse_relative_time(s: &str) -> std::result::Result<i64, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .map_err(|e| format!("System clock error: {e}"))?;
-
-    let trimmed = s.trim();
-    if trimmed == "now" {
-        return Ok(now);
-    }
-    if let Some(rest) = trimmed.strip_prefix("now-") {
-        let offset = parse_duration_seconds(rest)?;
-        return Ok(now - offset);
-    }
-    if let Some(rest) = trimmed.strip_prefix("now+") {
-        let offset = parse_duration_seconds(rest)?;
-        return Ok(now + offset);
-    }
-    // Last resort: try parsing as a bare integer string.
-    trimmed
-        .parse::<i64>()
-        .map_err(|_| format!("Unrecognised time value: '{s}'"))
-}
-
-/// Parse a duration shorthand like `15m`, `1h`, `2d`, `1w` into seconds.
-fn parse_duration_seconds(s: &str) -> std::result::Result<i64, String> {
-    let trimmed = s.trim();
-    if trimmed.len() < 2 {
-        return Err(format!("Invalid duration: '{s}'"));
-    }
-    let (num_str, unit) = trimmed.split_at(trimmed.len() - 1);
-    let n: i64 = num_str
-        .parse()
-        .map_err(|_| format!("Invalid duration number in '{s}'"))?;
-    let multiplier: i64 = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 60 * 60,
-        "d" => 60 * 60 * 24,
-        "w" => 60 * 60 * 24 * 7,
-        other => return Err(format!("Unknown duration unit: '{other}'")),
-    };
-    Ok(n * multiplier)
+    relative_secs(s, now)
 }
 
 macro_rules! resolve_or_fail {
@@ -593,25 +549,13 @@ fn log_page(resp: &Value) -> (Vec<Value>, Option<String>) {
     (rows, cursor)
 }
 
-fn logs_export_table(rows: &[Value]) -> Table {
-    let columns = LOG_EXPORT_COLUMNS
-        .iter()
-        .map(|c| Column::new(*c, *c, ColFormat::General))
-        .collect();
-    let cells = rows
-        .iter()
-        .map(|row| {
-            LOG_EXPORT_COLUMNS
-                .iter()
-                .map(|c| Cell::from_json(row.get(*c).unwrap_or(&Value::Null)))
-                .collect()
-        })
-        .collect();
-    Table {
-        columns,
-        rows: cells,
-    }
-}
+pub(crate) const LOGS_EXPORT: Export<'static> = Export {
+    tool: LOGS_EXPORT_TOOL_NAME,
+    columns: LOG_EXPORT_COLUMNS,
+    sheet: "Logs",
+    file_stem: "datadog-logs",
+    noun: "logs",
+};
 
 dd_tool_struct!(DatadogLogsExportTool);
 
@@ -637,7 +581,7 @@ impl Tool for DatadogLogsExportTool {
                 "from": { "description": "Start time (epoch, ISO-8601, or 'now-24h'). REQUIRED — bound the window explicitly." },
                 "to": { "description": "End time. Default: now" },
                 "max_records": { "type": "integer", "description": "Cap on exported logs (default 50000, max 250000)." },
-                "format": { "type": "string", "enum": ["xlsx", "artifact"], "description": "xlsx (default) delivers a spreadsheet; artifact stages a tabular_artifact for data.query." }
+                "format": { "type": "string", "enum": ["xlsx", "artifact"], "description": Format::SCHEMA_DESCRIPTION }
             },
             "required": ["query", "from"]
         })
@@ -671,28 +615,13 @@ impl Tool for DatadogLogsExportTool {
             .filter(|n| *n > 0)
             .unwrap_or(LOGS_EXPORT_DEFAULT_MAX)
             .min(LOGS_EXPORT_HARD_MAX);
-        let format = input["format"].as_str().unwrap_or("xlsx");
-        if !matches!(format, "xlsx" | "artifact") {
-            return Ok(ToolResult::failure(
-                "`format` must be \"xlsx\" or \"artifact\"",
-                elapsed(start),
-            ));
-        }
-        let agent_id = CURRENT_AGENT_ID
-            .try_with(|v| v.clone())
-            .ok()
-            .filter(|s| !s.is_empty());
-        let Some(agent_id) = agent_id else {
-            return Ok(ToolResult::failure(
-                "no agent context in scope; cannot stage the export",
-                elapsed(start),
-            ));
+        let format = match Format::from_input(&input) {
+            Ok(format) => format,
+            Err(e) => return Ok(ToolResult::failure(e, elapsed(start))),
         };
-        let Some(store) = global_store() else {
-            return Ok(ToolResult::failure(
-                "artifact store is not configured; cannot stage the export",
-                elapsed(start),
-            ));
+        let destination = match Destination::current() {
+            Ok(destination) => destination,
+            Err(e) => return Ok(ToolResult::failure(e, elapsed(start))),
         };
 
         let mut rows: Vec<Value> = Vec::new();
@@ -740,7 +669,10 @@ impl Tool for DatadogLogsExportTool {
         };
         info!(
             count = rows.len(),
-            pages, capped, format, "Datadog logs export"
+            pages,
+            capped,
+            format = format.name(),
+            "Datadog logs export"
         );
 
         let cap_note = if capped {
@@ -752,87 +684,12 @@ impl Tool for DatadogLogsExportTool {
             String::new()
         };
 
-        if format == "artifact" {
-            let columns = LOG_EXPORT_COLUMNS.iter().map(|s| s.to_string()).collect();
-            let staged = match stage_table(
-                store.as_ref(),
-                &agent_id,
-                LOGS_EXPORT_TOOL_NAME,
-                Some(columns),
-                rows,
-                DEFAULT_INLINE_THRESHOLD,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Ok(ToolResult::failure(
-                        format!("failed to stage logs: {e}"),
-                        elapsed(start),
-                    ))
-                }
-            };
-            let mut output = staged_to_output(staged, LOGS_EXPORT_TOOL_NAME);
-            if let Some(obj) = output.as_object_mut() {
-                obj.insert(
-                    "note".to_string(),
-                    json!(format!(
-                        "Logs staged out of context. Slice/aggregate with data.query or export \
-                         with export_xlsx(artifact_id=...). Do not re-fetch or page through \
-                         them.{cap_note}"
-                    )),
-                );
-            }
-            return Ok(ToolResult::success(output, elapsed(start)));
-        }
-
-        let row_count = rows.len();
-        let bytes = match build_xlsx(&[Sheet::new("Logs", logs_export_table(&rows))]) {
-            Ok(b) => b,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("failed to build the spreadsheet: {e}"),
-                    elapsed(start),
-                ))
-            }
-        };
-        let size = bytes.len();
-        let filename = xlsx_filename(None, "datadog-logs");
-        let descriptor = ArtifactDescriptor {
-            row_count: Some(row_count),
-            ..ArtifactDescriptor::from_context(
-                LOGS_EXPORT_TOOL_NAME,
-                ContentType::OctetStream,
-                agent_id.clone(),
-            )
-        };
-        let handle = match store.write(&agent_id, descriptor, ArtifactBody::Bytes(bytes)) {
-            Ok(h) => h,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("failed to stage the spreadsheet for delivery: {e}"),
-                    elapsed(start),
-                ))
-            }
-        };
-        Ok(ToolResult::success(
-            json!({
-                GENERATED_IMAGES_KEY: [ {
-                    "artifact_id": handle.id.as_str(),
-                    "media_type": XLSX_MIME,
-                    "filename": filename,
-                    "bytes": size,
-                } ],
-                "rows": row_count,
-                "filename": filename,
-                "note": format!(
-                    "Spreadsheet generated ({row_count} logs) and being delivered to this \
-                     conversation as a downloadable .xlsx automatically — it happens outside \
-                     your context, so you will NOT see the file. This is expected, NOT a \
-                     failure: do not re-fetch the logs or try to read or verify the file. Just \
-                     tell the user it is ready.{cap_note}"
-                ),
-            }),
-            elapsed(start),
-        ))
+        Ok(
+            match LOGS_EXPORT.deliver(&destination, format, rows, &cap_note) {
+                Ok(output) => ToolResult::success(output, elapsed(start)),
+                Err(e) => ToolResult::failure(e, elapsed(start)),
+            },
+        )
     }
 }
 
@@ -2410,7 +2267,7 @@ mod tests {
     #[test]
     fn logs_export_table_has_fixed_columns_and_typed_cells() {
         let rows: Vec<Value> = (0..2).map(log_event).map(|l| slim_log_row(&l)).collect();
-        let table = logs_export_table(&rows);
+        let table = LOGS_EXPORT.table(&rows);
         let keys: Vec<&str> = table.columns.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(keys, LOG_EXPORT_COLUMNS);
         assert_eq!(
@@ -2427,7 +2284,8 @@ mod tests {
     #[test]
     fn logs_export_artifact_staging_is_canonical() {
         use workforce_agent::artifacts::{
-            ArtifactBody, ArtifactId, ArtifactStore, FsArtifactStore,
+            stage_table, staged_to_output, ArtifactBody, ArtifactId, ArtifactStore,
+            FsArtifactStore, DEFAULT_INLINE_THRESHOLD,
         };
 
         let dir = tempfile::TempDir::new().unwrap();
@@ -2561,27 +2419,6 @@ mod tests {
         let v = parse_time_string(&json!("now")).unwrap();
         // Should be a numeric epoch string.
         assert!(v.parse::<i64>().is_ok());
-    }
-
-    #[test]
-    fn parse_duration_seconds_known_units() {
-        assert_eq!(parse_duration_seconds("30s").unwrap(), 30);
-        assert_eq!(parse_duration_seconds("5m").unwrap(), 300);
-        assert_eq!(parse_duration_seconds("2h").unwrap(), 7200);
-        assert_eq!(parse_duration_seconds("1d").unwrap(), 86400);
-        assert_eq!(parse_duration_seconds("1w").unwrap(), 604800);
-    }
-
-    #[test]
-    fn parse_duration_seconds_rejects_unknown_unit() {
-        assert!(parse_duration_seconds("5y").is_err());
-        assert!(parse_duration_seconds("abc").is_err());
-    }
-
-    #[test]
-    fn parse_duration_seconds_rejects_empty_string() {
-        assert!(parse_duration_seconds("").is_err());
-        assert!(parse_duration_seconds("   ").is_err());
     }
 
     #[test]

@@ -86,6 +86,7 @@ Done. Next steps:
        workforce-local-mcp config linear
        workforce-local-mcp config datadog  --site eu1
        workforce-local-mcp config metabase --site-url https://mb.example.com
+       workforce-local-mcp config grafana  --site-url https://grafana.example.com  # prompts for a service account token
        workforce-local-mcp config postmark  # prompts for server token (+ optional account token)
        workforce-local-mcp config sendgrid  # prompts for API key (--from-email sets the default sender)
 

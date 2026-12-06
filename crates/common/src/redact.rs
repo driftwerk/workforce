@@ -116,6 +116,10 @@ static LABELLED_PATTERNS: Lazy<Vec<LabelledPattern>> = Lazy::new(|| {
         ("HUBSPOT_PAT", r"pat-(?:na1|eu1)-[a-f0-9-]{36}"),
         ("DATADOG_APP_KEY", r"ddapp_[a-zA-Z0-9]{20,}"),
         ("CLOUDFLARE_API_TOKEN", r"\bcf(?:ut|at)_[A-Za-z0-9_-]{32,}"),
+        (
+            "GRAFANA_SERVICE_ACCOUNT_TOKEN",
+            r"\bglsa_[A-Za-z0-9]{32}_[0-9a-f]{8}\b",
+        ),
         ("POSTHOG_PERSONAL_API_KEY", r"phx_[A-Za-z0-9]{32,}"),
         ("SENDGRID_KEY", r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}"),
         ("SENTRY_USER_TOKEN", r"sntryu_[a-zA-Z0-9_]{60,}"),
@@ -1157,6 +1161,10 @@ mod tests {
             (
                 "CLOUDFLARE_API_TOKEN",
                 concat!("cfu", "t_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789_-abcdEF"),
+            ),
+            (
+                "GRAFANA_SERVICE_ACCOUNT_TOKEN",
+                concat!("gls", "a_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345_0a1b2c3d"),
             ),
             (
                 "SENDGRID_KEY",

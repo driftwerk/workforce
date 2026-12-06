@@ -16,6 +16,9 @@ pub mod datadog;
 #[cfg(feature = "cloudflare")]
 pub mod cloudflare;
 
+#[cfg(feature = "grafana")]
+pub mod grafana;
+
 #[cfg(feature = "bank")]
 pub mod bank;
 
@@ -80,6 +83,7 @@ pub mod spotify;
     feature = "jira",
     feature = "datadog",
     feature = "cloudflare",
+    feature = "grafana",
     feature = "metabase",
     feature = "hubspot",
     feature = "notion",
@@ -102,6 +106,7 @@ pub mod messaging;
     feature = "jira",
     feature = "datadog",
     feature = "cloudflare",
+    feature = "grafana",
     feature = "metabase",
     feature = "hubspot",
     feature = "notion",
@@ -116,6 +121,17 @@ pub mod messaging;
 pub mod messaging_routing;
 
 pub mod utils;
+
+pub mod time;
+
+#[cfg(any(feature = "metabase", feature = "grafana"))]
+pub mod access;
+
+#[cfg(any(feature = "datadog", feature = "grafana"))]
+pub mod pacer;
+
+#[cfg(any(feature = "datadog", feature = "grafana"))]
+pub mod export;
 
 #[cfg(any(feature = "jira", feature = "linear"))]
 pub mod file_read;
@@ -152,6 +168,8 @@ pub fn read_only_adapter_tools() -> Vec<&'static str> {
     tools.extend_from_slice(datadog::READ_TOOLS);
     #[cfg(feature = "cloudflare")]
     tools.extend_from_slice(cloudflare::READ_TOOLS);
+    #[cfg(feature = "grafana")]
+    tools.extend_from_slice(grafana::READ_TOOLS);
     #[cfg(feature = "jira")]
     tools.extend_from_slice(jira::READ_TOOLS);
     #[cfg(feature = "linear")]
@@ -176,6 +194,8 @@ pub fn outside_reads() -> Vec<String> {
     tools.extend_from_slice(datadog::READ_TOOLS);
     #[cfg(feature = "cloudflare")]
     tools.extend_from_slice(cloudflare::OUTSIDE_READS);
+    #[cfg(feature = "grafana")]
+    tools.extend_from_slice(grafana::OUTSIDE_READS);
     #[cfg(feature = "jira")]
     tools.extend_from_slice(jira::READ_TOOLS);
     #[cfg(feature = "linear")]
@@ -242,6 +262,26 @@ mod cloudflare_reads_tests {
         assert!(outside.iter().any(|t| t == "cloudflare.analytics_query"));
         assert!(outside.iter().any(|t| t == "cloudflare.security_events"));
         assert!(!outside.iter().any(|t| t == "cloudflare.zones_list"));
+    }
+}
+
+#[cfg(all(test, feature = "grafana"))]
+mod grafana_reads_tests {
+    #[test]
+    fn grafana_reads_are_worker_safe_and_all_but_the_datasource_list_are_outside_content() {
+        let reads = super::read_only_adapter_tools();
+        assert!(super::grafana::READ_TOOLS
+            .iter()
+            .all(|tool| reads.contains(tool)));
+        assert!(!reads.contains(&"grafana.api"));
+        let outside = super::outside_reads();
+        for tool in super::grafana::READ_TOOLS {
+            assert_eq!(
+                outside.iter().any(|t| t == tool),
+                *tool != "grafana.datasources_list",
+                "{tool}"
+            );
+        }
     }
 }
 

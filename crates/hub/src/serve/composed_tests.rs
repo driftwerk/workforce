@@ -234,6 +234,8 @@ fn worker_tool_allowlist_excludes_action_and_control_tools() {
         "cloudflare.zones_list",
         "cloudflare.analytics_query",
         "cloudflare.security_events",
+        "grafana.loki_query",
+        "grafana.alerts_list",
     ] {
         assert!(
             crate::mcp::matches_any(allowed, &patterns),
