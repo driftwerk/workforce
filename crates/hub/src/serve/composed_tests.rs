@@ -259,6 +259,7 @@ fn worker_tool_allowlist_excludes_action_and_control_tools() {
         // Mutating adapter tools and the generic API escape hatches stay out.
         "datadog.monitors_create",
         "datadog.api",
+        "grafana.api",
         "jira.create_issue",
         "jira.api",
         "linear.issue_create",
@@ -316,6 +317,14 @@ fn curation_registry_is_read_only_and_excludes_memory_notes_recall() {
         "data.query",
         "tool.retrieve",
         "metabase.card_query",
+        "datadog.logs_search",
+        "datadog.logs_export",
+        "grafana.loki_query",
+        "grafana.loki_export",
+        "grafana.prometheus_query",
+        "grafana.tempo_search",
+        "grafana.alerts_list",
+        "grafana.dashboard_get",
     ] {
         assert!(
             crate::mcp::matches_any(allowed, &patterns),
@@ -348,6 +357,9 @@ fn curation_registry_is_read_only_and_excludes_memory_notes_recall() {
         "knowledge.index",
         "knowledge.refresh_index",
         "metabase.dataset_query_native",
+        "datadog.api",
+        "datadog.monitors_create",
+        "grafana.api",
         "database.execute",
         "database.export",
         "http.request",
