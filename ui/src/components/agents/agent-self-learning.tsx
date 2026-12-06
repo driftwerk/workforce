@@ -79,6 +79,7 @@ const SOURCE_CATALOG: {
   { skill: "jira", label: "Jira", hint: "Issues and projects" },
   { skill: "linear", label: "Linear", hint: "Issues and projects" },
   { skill: "datadog", label: "Datadog", hint: "Logs, monitors, incidents" },
+  { skill: "grafana", label: "Grafana", hint: "Logs, metrics, traces and alerts" },
   { skill: "notion", label: "Notion", hint: "Pages and databases", needsReadSources: true },
   { skill: "github", label: "GitHub", hint: "Repos, PRs, issues", needsReadSources: true },
   { skill: "slack", label: "Slack", hint: "Channel history", needsReadSources: true },
