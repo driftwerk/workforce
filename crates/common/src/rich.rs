@@ -84,6 +84,18 @@ impl RichFeatures {
         }
     }
 
+    /// What of these still works when the answer is heard: on Desk, whose
+    /// reply is on screen as it's spoken and which skips an exercise when it
+    /// reads one out, only the exercises; anywhere else, nothing. A spoken
+    /// reply has no tables, charts or code, but a tutor in a talk can still
+    /// put a quiz up for the person to do.
+    pub fn when_heard(self, on_desk: bool) -> Self {
+        Self {
+            learning: self.learning && on_desk,
+            ..Self::default()
+        }
+    }
+
     /// The system-prompt block teaching these features, or `None` when they
     /// are all off.
     pub fn system_block(self) -> Option<String> {
@@ -552,6 +564,14 @@ mod tests {
 
     /// Every exercise taught names a `kind`, and the three examples are the
     /// three kinds a lesson leans on most.
+    #[test]
+    fn a_heard_answer_keeps_only_exercises_and_only_on_desk() {
+        let all = RichFeatures::ALL;
+        assert_eq!(all.when_heard(true), only("learning"));
+        assert_eq!(all.when_heard(false), RichFeatures::default());
+        assert_eq!(only("tables").when_heard(true), RichFeatures::default());
+    }
+
     #[test]
     fn learning_teaches_cards_quiz_and_cloze() {
         let kinds: Vec<_> = examples(&only("learning").system_block().unwrap())

@@ -45,7 +45,7 @@ pub(crate) use prompt::{
     format_thread_history, named_secret_context, relative_date, render_available_skills,
     render_connected_skills, render_loadable_skills, render_loaded_skills,
     render_mcp_workspace_note, should_inject_session_intro, voice_mode_directive,
-    without_request_unless, DICTATED_TURN_NOTE, SLACK_FORMATTING_GUIDANCE,
+    without_request_unless, DICTATED_TURN_NOTE, EXERCISES_IN_A_TALK, SLACK_FORMATTING_GUIDANCE,
 };
 pub(crate) use recall::{
     apply_recall_recency_boost, dedupe_recall_keep_best, fuse_recall_query,
@@ -1458,20 +1458,26 @@ pub(crate) async fn build_enhanced_prompt_with_context(
 
     // ── Rich blocks ──────────────────────────────────────────────────
     // The fences both the agent has on and the client speaking renders.
-    // Channel state, so pre-gate like the notes above; never on a spoken
-    // turn, whose directive forbids code blocks and tables, nor on an
-    // automated one, whose output can be delivered where nothing renders
-    // them.
+    // Channel state, so pre-gate like the notes above; never on an
+    // automated turn, whose output can be delivered where nothing renders
+    // them. A spoken turn's directive forbids code blocks and tables, so
+    // it keeps only what works heard: exercises, on Desk.
     if let Some(block) = session_id
         .filter(|_| !matches!(privacy, PromptPrivacy::Withheld { .. }))
         .and_then(|sid| service.sessions.get(sid).ok().flatten())
-        .filter(|session| !session.is_voice_turn())
         .and_then(|session| {
-            service
+            let features = service
                 .resolved_snapshot()
                 .rich
-                .intersect(session.rendered_rich())
-                .system_block()
+                .intersect(session.rendered_rich());
+            if session.is_voice_turn() {
+                features.when_heard(workforce_common::channels::is_desk_conversation(
+                    &session.channel,
+                ))
+            } else {
+                features
+            }
+            .system_block()
         })
     {
         prompt.push_str(&block);
@@ -2320,6 +2326,18 @@ pub(crate) async fn build_enhanced_prompt_with_context(
                 session.tts_model(),
                 &session.channel,
             ));
+            let exercises = service
+                .resolved_snapshot()
+                .rich
+                .intersect(session.rendered_rich())
+                .when_heard(workforce_common::channels::is_desk_conversation(
+                    &session.channel,
+                ))
+                .learning;
+            if exercises {
+                turn_context.push_str("\n\n");
+                turn_context.push_str(EXERCISES_IN_A_TALK);
+            }
         } else if session.is_dictated_turn() {
             turn_context.push_str("\n\n");
             turn_context.push_str(DICTATED_TURN_NOTE);

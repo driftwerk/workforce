@@ -640,6 +640,17 @@ TTS provider: System TTS
     )
 }
 
+/// On a spoken turn in Desk, to an agent that sets exercises: one may go on
+/// screen in a talk, said rather than read.
+pub(crate) const EXERCISES_IN_A_TALK: &str = "[EXERCISES IN A TALK — you may put one \
+     `wf-learn` exercise on screen in this spoken reply when it helps them learn. It is shown, \
+     never read aloud: say in a sentence what it is and invite them to do it (\"I've put a \
+     quick quiz up, have a go\"), and never read its items, answers or JSON out. One at a \
+     time: wait for their answer before setting another. Their result comes back as their \
+     next turn, which you answer aloud: say how it went, warmly and briefly, then carry on \
+     the conversation. Most of a talk is still talking; an exercise is for practising what \
+     you've just been saying.]";
+
 /// The note on a dictated turn: the person spoke it and reads the answer.
 pub(crate) const DICTATED_TURN_NOTE: &str = "[DICTATED — the person spoke this message and \
      it was transcribed, so a word may be misheard: read past slips, and ask when something \
