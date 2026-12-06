@@ -401,9 +401,14 @@ const LEARNING: &str = "\n\n### Exercises\n\
     - `crossword`: `entries` as `{\"answer\":\"CASA\",\"clue\":\"house\",\"row\":0,\
     \"col\":0,\"dir\":\"across\"}`; crossing entries must share their letter, at most \
     13 by 13.\n\
-    - `plan`: today's `items`, each `{\"label\",\"detail\",\"done\"}`. `progress`: `stats` \
-    as `{\"label\",\"value\"}`, with `better` and `next` as short lists. Neither is \
-    answered.\n\
+    - `plan`: up to 12 `items`, each `{\"label\",\"detail\",\"done\"}`: a label of at \
+    most 100 characters and a detail of a sentence or two (400 at most). `progress`: up \
+    to 6 `stats` as `{\"label\",\"value\"}`, with `better` and `next` as short lists. \
+    Neither is answered.\n\
+    - A block over a limit can't be drawn, so stay inside them: up to 40 cards \
+    (front and back 200 characters each), 20 questions of 2 to 6 options, 10 gaps, \
+    16 words or letters to order, 10 forms, 16 crossword entries; a prompt, question \
+    or sentence 300 characters, a title 120, a `note` 240, any explanation 600.\n\
     - Keep each one short: a few minutes' work. Write the language learnt as it is \
     really spoken, with its accents, and the explanations in the person's own \
     language.";

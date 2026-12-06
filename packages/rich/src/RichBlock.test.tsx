@@ -41,7 +41,7 @@ const IMAGE = JSON.stringify({
 });
 
 const show = (
-  kind: "diagram" | "chart" | "image",
+  kind: "diagram" | "chart" | "image" | "learn",
   payload: string,
   streaming = false,
   excalidraw = false,
@@ -111,5 +111,21 @@ describe("RichBlock", () => {
     const { container } = show("diagram", '{"kind":"flow","nodes":[]}');
     expect(container.querySelector(".wf-dg")).toBeNull();
     expect(container.textContent).toContain("raw");
+  });
+
+  it("says why an exercise can't be shown, with what was sent folded under it", () => {
+    const long = JSON.stringify({ kind: "plan", items: [{ label: "x".repeat(101) }] });
+    const { container } = show("learn", long);
+    expect(container.querySelector(".wf-learn-broken")?.textContent).toContain('"label" is longer than 100 characters');
+    expect(container.querySelector("details pre")?.textContent).toBe("raw");
+    const { container: bad } = show("learn", "{not json");
+    expect(bad.querySelector(".wf-learn-broken")?.textContent).toContain("isn’t valid JSON");
+  });
+
+  it("draws a plan whose items take a sentence or two each", async () => {
+    const detail = "Say what you want and plan to do, with a time and a place; check: three sentences about your week, out loud.";
+    const plan = JSON.stringify({ kind: "plan", items: Array.from({ length: 7 }, (_, i) => ({ label: `${i + 1}. Lesson ${i + 1} — wants and plans`, detail: detail + detail })) });
+    const { container } = show("learn", plan);
+    await waitFor(() => expect(container.querySelector(".wf-learn:not(.wf-learn-broken)")).not.toBeNull());
   });
 });

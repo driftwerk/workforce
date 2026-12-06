@@ -84,7 +84,23 @@ export function RichBlock({
   // An exercise waits like a form: half a quiz would be answerable.
   if ((kind === "form" || kind === "diagram" || kind === "learn") && streaming) return <Skeleton kind={kind} />;
   if (!validated?.ok) {
-    return streaming ? <Skeleton kind={kind} /> : <>{fallback}</>;
+    if (streaming) return <Skeleton kind={kind} />;
+    // An exercise that can't be drawn says why, so neither the person nor
+    // the agent is left looking at JSON; what was sent stays a click away.
+    if (kind === "learn") {
+      return (
+        <div className="wf-learn wf-learn-broken" role="note">
+          <p className="wf-learn-note">
+            This exercise couldn’t be shown: {validated ? validated.error : "it isn’t valid JSON"}.
+          </p>
+          <details>
+            <summary className="wf-learn-note">What was sent</summary>
+            {fallback}
+          </details>
+        </div>
+      );
+    }
+    return <>{fallback}</>;
   }
   const spec = validated.spec;
   // Only validateLearn made a spec for a learn block.

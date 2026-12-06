@@ -453,6 +453,9 @@ select.wf-form-select { appearance: none; cursor: pointer; }
 .wf-learn-extra { margin-left: auto; font-size: 12px; color: var(--rich-muted); font-variant-numeric: tabular-nums; }
 .wf-learn-title { font-size: 17px; font-weight: 650; line-height: 1.3; }
 .wf-learn-note { font-size: 12.5px; color: var(--rich-muted); line-height: 1.45; }
+.wf-learn-broken { gap: 6px; }
+.wf-learn-broken summary { cursor: pointer; }
+.wf-learn-broken details pre { margin: 6px 0 0; max-height: 240px; overflow: auto; }
 .wf-learn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .wf-learn-grow { flex: 1; }
 .wf-learn-btn {

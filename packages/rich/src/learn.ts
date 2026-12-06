@@ -472,10 +472,10 @@ function validateKind(o: Record<string, unknown>): LearnSpec {
       return strip({
         ...b,
         kind,
-        items: list(o, "items", 8).map((it, i) => {
+        items: list(o, "items", MAX_LIST).map((it, i) => {
           if (!isObject(it)) throw new Bad(`items[${i}] must be an object`);
           if (it.done !== undefined && typeof it.done !== "boolean") throw new Bad(`items[${i}].done must be true or false`);
-          return strip({ label: text(it, "label", 60), detail: optText(it, "detail", 120), done: it.done === true ? true : undefined });
+          return strip({ label: text(it, "label", 100), detail: optText(it, "detail", 400), done: it.done === true ? true : undefined });
         }),
       });
     case "progress":
