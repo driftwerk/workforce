@@ -16,7 +16,9 @@
 //!   once (DW-812); once merged the next ticket starts; changes asked for
 //!   go to the ticket's session, and its next head is reviewed again;
 //! - `crew.github_merge` merges a pull request whose branch's session has
-//!   moved on, its review linked to that session's work.
+//!   moved on, its review linked to that session's work;
+//! - a clean review is cleared to merge only once its head's checks pass,
+//!   and its session told with no boss turn.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -369,6 +371,102 @@ async fn a_pull_request_whose_branchs_session_moved_on_is_still_merged_as_its_wo
     .await;
 }
 
+/// A clean review whose head's checks haven't passed yet clears nothing
+/// and tells no one; once GitHub says they passed, Desk keeps that and
+/// tells the session whose work it was linked to, with no boss turn,
+/// though its folder has moved to another branch and no plan has it; and
+/// its merge runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_review_is_cleared_to_merge_once_its_heads_checks_pass_with_no_boss_turn() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = MockServer::start().await;
+        let (overseer, crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        git(&base.join("web"), &["switch", "-q", "-c", "dw-762"]);
+        let web7 = PrRef::new("acme", "web", 7);
+        let by = uuid::Uuid::new_v4();
+        let store = d.store();
+        store
+            .pr_review_link(
+                by,
+                "desk",
+                &workforce_desk::plan::ReviewOf {
+                    pr: web7.clone(),
+                    head_sha: head.clone(),
+                    for_session: Some(web.id),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .pr_review_put(&PrReview {
+                boss: "desk".into(),
+                pr: web7.clone(),
+                head_sha: head.clone(),
+                clean: true,
+                by_session: by,
+                at: chrono::Utc::now(),
+                cleared: false,
+            })
+            .await
+            .unwrap();
+        let checks = |state: &str| Pull {
+            number: 7,
+            open: true,
+            head: Some(head.clone()),
+            checks: Some(state.into()),
+            ..Default::default()
+        };
+        let (service, o) = crew.overseers().into_iter().next().unwrap();
+        let merge = format!("gh pr merge 7 -R acme/web --squash --match-head-commit {head}");
+        let told = async || {
+            d.line_thread(web.id, None, Some(30))
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.text.contains(&merge))
+        };
+        let cleared = async || {
+            store
+                .pr_review_newest("desk", &web7)
+                .await
+                .unwrap()
+                .unwrap()
+                .cleared
+        };
+
+        crew.pull_seen("acme/web", 7, checks("pending"));
+        crew.clear_reviewed(&service, &o).await;
+        assert!(!cleared().await, "its checks haven't passed");
+        assert!(told().await.is_none(), "nor is its session told");
+
+        crew.pull_seen("acme/web", 7, checks("success"));
+        crew.clear_reviewed(&service, &o).await;
+        assert!(cleared().await);
+        eventually("its session told to merge #7", told).await;
+        assert_eq!(
+            asked_with(&llm, &["Desk recorded a clean review of acme/web#7"]).await,
+            0,
+            "no boss turn stands before the merge"
+        );
+        let url = hook_url(&base, web.id).await;
+        let pre = hook(
+            &url,
+            json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
+                "tool_name": "Bash", "tool_use_id": "toolu_merge", "tool_input": {"command": merge}}),
+        )
+        .await;
+        assert_ne!(
+            pre["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{pre}"
+        );
+    })
+    .await;
+}
+
 /// A verdict is recorded only from the boss's own review session, once its
 /// turn has ended, from a reply that has one, at the folder's and the pull
 /// request's head; changes asked for, or a branch the person took back,
@@ -488,6 +586,7 @@ async fn a_directive_that_releases_need_the_persons_ok_has_the_boss_ask_instead_
                 clean: true,
                 by_session: uuid::Uuid::new_v4(),
                 at: chrono::Utc::now(),
+                cleared: false,
             })
             .await
             .unwrap();
@@ -1002,8 +1101,8 @@ async fn a_second_review_at_the_same_head_has_its_changes_sent_too() {
 
 /// A session's own merge at Act fully reaches its boss's decision as the
 /// merge class, and is decided at once with no model asked: refused while
-/// no clean review is recorded at the head it pins, saying what is
-/// missing; allowed once one is (DW-812).
+/// no clean review with passing checks is recorded at the head it pins,
+/// saying what is missing; allowed once both are (DW-812).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sessions_own_merge_is_decided_at_once_by_the_review_at_its_pinned_head() {
     use super::decides_at_once::{asked, behavior, calls_about};
@@ -1040,17 +1139,30 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_review_at_its_pinned_hea
             "{unreviewed}"
         );
 
+        let web7 = PrRef::new("acme", "web", 7);
         d.store()
             .pr_review_put(&PrReview {
                 boss: "desk".into(),
-                pr: PrRef::new("acme", "web", 7),
+                pr: web7.clone(),
                 head_sha: head.clone(),
                 clean: true,
                 by_session: uuid::Uuid::new_v4(),
                 at: chrono::Utc::now(),
+                cleared: false,
             })
             .await
             .unwrap();
+        let unchecked = decided(pinned(&head)).await;
+        assert_eq!(behavior(&unchecked), "deny", "{unchecked}");
+        assert!(
+            message(&unchecked).contains("hasn't seen its checks pass there yet"),
+            "{unchecked}"
+        );
+        assert!(d
+            .store()
+            .pr_review_clear("desk", &web7, &head)
+            .await
+            .unwrap());
         let reviewed = decided(pinned(&head)).await;
         assert_eq!(behavior(&reviewed), "allow", "{reviewed}");
         let stale = decided(pinned(MERGED)).await;

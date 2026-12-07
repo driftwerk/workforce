@@ -255,9 +255,10 @@ fn every_act_fully_text_carries_the_one_rule() {
     assert!(super::super::orchestrator::LOOP.contains("crew.github_merge"));
     assert!(super::super::orchestrator::LOOP.contains("Never hold a session without a directive"));
     assert!(super::super::orchestrator::LOOP
-        .contains("Desk tells its session to merge it, pinned to that head"));
-    assert!(CrewHub::bound_level_line(Level::Full)
-        .contains("A session merges its own pull request once Desk records a clean review"));
+        .contains("Desk tells the session whose work it is to merge it, pinned to that head"));
+    assert!(CrewHub::bound_level_line(Level::Full).contains(
+        "A session merges its own pull request once Desk records a clean review and passing checks"
+    ));
     assert!(super::super::decide::SYSTEM.contains("A session's own merge of a pull request"));
 }
 

@@ -29,9 +29,10 @@
 //! - **At Act fully, its pull request green** at a head no one reviewed:
 //!   Desk starts its review itself, as its boss, in a worktree detached at
 //!   that head ([`super::review::step`]); once the review's turn ends its
-//!   verdict is recorded and the review closed. Clean, its boss is told
-//!   once a head to merge it; changes asked for, the ticket's session is
-//!   given them.
+//!   verdict is recorded and the review closed. Clean, once every check
+//!   passed at that head Desk keeps that and tells the session whose work
+//!   it is to merge it, pinned there ([`CrewHub::clear_reviewed`]); changes
+//!   asked for, the ticket's session is given them.
 //! - **Nothing moved** for `stall_minutes` while a ticket is ready or in
 //!   Doing and none works: the person is told once, in plain words, what
 //!   is stuck and why. A plan whose goal the person agreed is its goal's
@@ -53,7 +54,7 @@ use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::PlanState;
 use workforce_desk::{DeskError, PlanDetail, PlanTicketView};
 
-use workforce_desk::plan::{PrRef, ReviewOf};
+use workforce_desk::plan::{PrRef, PrReview, ReviewOf};
 
 use super::actions::{Action, Gate, Target};
 use super::github_seen::Pull;
@@ -67,6 +68,10 @@ pub(crate) const CHECK_FIRST: &str = "Your session ended while your ticket was s
 /// What an item asking the person about a stopped ticket's session is
 /// keyed by: `plan-stopped:{ticket}:{session}`.
 const STOPPED_KEY: &str = "plan-stopped:";
+
+/// How long after a clean review Desk still looks for its head green on
+/// GitHub ([`CrewHub::clear_reviewed`]).
+const CLEAR_WITHIN: chrono::Duration = chrono::Duration::days(7);
 
 /// What the watchdog did, once each, by what it was about.
 #[derive(Default)]
@@ -189,6 +194,11 @@ pub(crate) fn landed(pulls: &[(u64, Option<Pull>)]) -> Option<Landed> {
     (!merged.is_empty()).then_some(Landed::Merged(merged))
 }
 
+/// Whether `pull` is open with every check passed at `head`.
+fn green_at(pull: &Pull, head: &str) -> bool {
+    pull.open && pull.head.as_deref() == Some(head) && pull.checks.as_deref() == Some("success")
+}
+
 /// When the plan last moved: its newest ticket change.
 pub(crate) fn last_moved(tickets: &[PlanTicketView]) -> Option<DateTime<Utc>> {
     tickets.iter().map(|t| t.ticket.ticket.state_at).max()
@@ -209,6 +219,7 @@ impl CrewHub {
         };
         for (service, o) in self.overseers() {
             self.sweep_reviews(&service, &o).await;
+            self.clear_reviewed(&service, &o).await;
         }
         for summary in plans {
             let p = summary.plan;
@@ -685,8 +696,9 @@ impl CrewHub {
     }
 
     /// Ticket `key`'s session `v` rests with its own pull request (its
-    /// folder's branch, in its origin) open and green: reviewed, merged by
-    /// it, or left as its review says ([`review::step`]).
+    /// folder's branch, in its origin) open and green: reviewed, or left
+    /// as its review says ([`review::step`]); a clean one is cleared to
+    /// merge by [`Self::clear_reviewed`].
     async fn review_green(
         &self,
         service: &Arc<AgentService>,
@@ -739,11 +751,7 @@ impl CrewHub {
         );
         let id = p.summary.plan.id;
         match review::step(&head, newest.as_ref(), at_head) {
-            Step::Merge => {
-                self.merge_ready(service, o, id, key, Some(v.id), &pr, &head, pull.draft)
-                    .await
-            }
-            Step::Settled | Step::Underway => {}
+            Step::Merge | Step::Settled | Step::Underway => {}
             Step::Lost => {
                 self.unreviewed_once(id, key, &pr, &head, "its review ended with no verdict")
             }
@@ -751,30 +759,58 @@ impl CrewHub {
         }
     }
 
-    /// Tells ticket `key`'s session `work`, once a head, as its boss, to
-    /// merge its `pr` now that it is green with a clean review at `head`,
-    /// pinned to that head; plan `id`'s turn is told to merge it itself
-    /// only when its session can't be told.
-    #[allow(clippy::too_many_arguments)]
-    async fn merge_ready(
+    /// One look at each pull request whose newest review `boss` recorded
+    /// within [`CLEAR_WITHIN`] is clean and not yet cleared, at Act fully:
+    /// each open with every check passed at that head is cleared to merge
+    /// ([`Self::clear_to_merge`]). Whatever session's folder is on it now,
+    /// or whether a plan has it, no boss turn waits on it.
+    pub(super) async fn clear_reviewed(&self, service: &Arc<AgentService>, o: &Oversight) {
+        let boss = service.agent_id.as_str();
+        if self.level_now(boss, o).0 != Level::Full {
+            return;
+        }
+        let since = Utc::now() - CLEAR_WITHIN;
+        let Ok(reviews) = self.desk.store().pr_reviews_uncleared(boss, since).await else {
+            return;
+        };
+        for r in reviews {
+            let repo = review::full_name(&r.pr);
+            let Some(pull) = self.pull(service, &repo, r.pr.number.unsigned_abs()).await else {
+                continue;
+            };
+            if green_at(&pull, &r.head_sha) {
+                self.clear_to_merge(service, o, &r, pull.draft).await;
+            }
+        }
+    }
+
+    /// Keeps that `review`, clean, has every check passed at its head, and
+    /// tells the session whose work it was linked to, as its boss, to
+    /// merge it now, pinned to that head; that session's plan turn is told
+    /// to merge it itself only when the session can't be told.
+    async fn clear_to_merge(
         &self,
         service: &Arc<AgentService>,
         o: &Oversight,
-        id: Uuid,
-        key: &str,
-        work: Option<Uuid>,
-        pr: &PrRef,
-        head: &str,
+        review: &PrReview,
         draft: bool,
     ) {
-        if !self
-            .plan_watch
-            .lock()
-            .done
-            .insert(format!("merge:{}:{head}", review::named(pr)))
-        {
-            return;
+        let (pr, head) = (&review.pr, review.head_sha.as_str());
+        let store = self.desk.store();
+        match store.pr_review_clear(&review.boss, pr, head).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::info!(pr = %pr, error = %e, "a clean review's passing checks couldn't be kept; looked at again next look");
+                return;
+            }
         }
+        let work = store
+            .pr_review_of(review.by_session)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|l| l.for_session);
         let told = match work {
             Some(work) => {
                 let action = Action::Nudge {
@@ -791,11 +827,17 @@ impl CrewHub {
                     _ => Err("you may not tell sessions yourself".into()),
                 }
             }
-            None => Err("no session of yours is linked to it".into()),
+            None => Err("no session's work is linked to its review".into()),
         };
-        if let Err(why) = told {
-            tracing::info!(%key, pr = %review::named(pr), error = %why, "a session wasn't told to merge its pull request");
-            self.wake_plan(id, review::ready_line(key, pr, head, draft, &why));
+        let Err(why) = told else {
+            return;
+        };
+        tracing::info!(pr = %pr, error = %why, "a session wasn't told to merge its pull request");
+        if let Some((id, _, key)) = match work {
+            Some(w) => self.plan_ticket_of(w).await,
+            None => None,
+        } {
+            self.wake_plan(id, review::ready_line(&key, pr, head, draft, &why));
         }
     }
 
@@ -893,14 +935,13 @@ impl CrewHub {
     /// still there: each whose turn ended, or that was closed, has its
     /// verdict recorded, and is closed and settled once Desk is done with
     /// it (its verdict kept, the head it read moved on, or its session
-    /// gone). A clean one is told the ticket's session to merge only at
-    /// Act fully; one asking for changes is given to the ticket's session.
+    /// gone). A clean one is cleared to merge by [`Self::clear_reviewed`];
+    /// one asking for changes is given to the ticket's session.
     pub(super) async fn sweep_reviews(&self, service: &Arc<AgentService>, o: &Oversight) {
         let boss = service.agent_id.as_str();
         let Ok(links) = self.desk.store().pr_reviews_unsettled(boss).await else {
             return;
         };
-        let full = self.level_now(boss, o).0 == Level::Full;
         let settle = *self.close_settle.lock();
         for l in links {
             let Some(head) = l.head_sha.as_deref() else {
@@ -941,43 +982,20 @@ impl CrewHub {
             }
             match self.record_of(service, boss, r.id).await {
                 Ok((done, said)) => {
-                    match (done.clean, &plan, l.for_session) {
-                        (true, Some((id, key)), _) if full => {
-                            let draft = self
-                                .pull(
-                                    service,
-                                    &review::full_name(&done.pr),
-                                    done.pr.number.unsigned_abs(),
-                                )
-                                .await
-                                .is_some_and(|p| p.draft);
-                            self.merge_ready(
-                                service,
-                                o,
-                                *id,
-                                key,
-                                l.for_session,
-                                &done.pr,
-                                &done.head_sha,
-                                draft,
-                            )
-                            .await;
-                        }
-                        (false, Some((id, key)), Some(work)) => {
-                            self.changes_asked(
-                                service,
-                                o,
-                                r.id,
-                                *id,
-                                key,
-                                work,
-                                &done.pr,
-                                &done.head_sha,
-                                &said,
-                            )
-                            .await
-                        }
-                        _ => {}
+                    if let (false, Some((id, key)), Some(work)) = (done.clean, &plan, l.for_session)
+                    {
+                        self.changes_asked(
+                            service,
+                            o,
+                            r.id,
+                            *id,
+                            key,
+                            work,
+                            &done.pr,
+                            &done.head_sha,
+                            &said,
+                        )
+                        .await
                     }
                     // Kept once its plan is told: a restart between the
                     // two tells it again, never not at all.

@@ -884,7 +884,7 @@ fn gh(args: &[&str], here: &Here<'_>) -> Class {
             });
             is(Class::GhPrCreate, own)
         }
-        ["pr", "merge", ..] => Class::GhPrMerge,
+        ["pr", "merge", ..] if gh_merges(args) => Class::GhPrMerge,
         ["api", rest @ ..] => gh_api(rest),
         ["workflow", "run", ..] | ["release", "create", ..] => Class::Deploy,
         _ => Class::Other,
@@ -960,7 +960,7 @@ fn gh_api(rest: &[&str]) -> Class {
 /// [`Class::GhPrMerge`]).
 fn gh_merges(args: &[&str]) -> bool {
     match args {
-        ["pr", "merge", ..] => true,
+        ["pr", "merge", rest @ ..] => !rest.contains(&"--disable-auto"),
         ["api", rest @ ..] => gh_api(rest) == Class::GhPrMerge,
         _ => false,
     }
@@ -1017,7 +1017,6 @@ const GH_PR_MERGE: Known = Known {
         "-r",
         "--admin",
         "--auto",
-        "--disable-auto",
         "--delete-branch",
         "-d",
     ],
@@ -1574,7 +1573,8 @@ mod tests {
 
     /// Each merge a line runs is read with where it runs, what it names
     /// and the head it is pinned to; one by GitHub's API, with a flag
-    /// `gh pr merge` doesn't know, or naming two pull requests, isn't.
+    /// `gh pr merge` doesn't know, or naming two pull requests, isn't; one
+    /// that only turns auto-merge off merges nothing.
     #[test]
     fn each_merge_a_line_runs_is_read_with_its_pull_request_and_pin() {
         use super::{pull_merges, PrMerge};
@@ -1632,6 +1632,8 @@ mod tests {
         assert_eq!(pull_merges("gh pr merge 7 --unknown"), vec![None]);
         assert_eq!(pull_merges("gh pr merge 7 8"), vec![None]);
         assert!(pull_merges("gh pr view 7 && echo gh pr merge 7").is_empty());
+        assert!(pull_merges("gh pr merge 7 --disable-auto").is_empty());
+        assert!(!super::merges_a_pull("gh pr merge 7 --disable-auto"));
     }
 
     /// A wrapped command is classed by what it runs when that is a risk

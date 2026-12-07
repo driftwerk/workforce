@@ -1027,8 +1027,8 @@ impl Desk {
     /// whatever its mode or its own allow rules say, while a boss acting
     /// fully has it and the person isn't in it: a merge of a pull request
     /// ([`crate::computer::boss::merges_a_pull`]) not pinned to the head
-    /// that boss's clean review of it is recorded at
-    /// ([`Self::merge_refused`]), or a push straight to a default branch
+    /// that boss's clean review of it and its passing checks are recorded
+    /// at ([`Self::merge_refused`]), or a push straight to a default branch
     /// pull requests merge into ([`Self::pushes_past_review`]).
     pub(crate) async fn past_review_refused(
         &self,
@@ -1077,8 +1077,8 @@ impl Desk {
 
     /// Why `id`'s request `pending` to merge pull requests doesn't run under
     /// `boss`: none once each is a `gh pr merge` pinned to the head
-    /// `boss`'s newest review of it is recorded clean at
-    /// ([`crate::plan::merge_gate`]). GitHub merges a pinned one only
+    /// `boss`'s newest review of it is recorded clean at, every check seen
+    /// passing there ([`crate::plan::merge_gate`]). GitHub merges a pinned one only
     /// while that is still its head.
     pub async fn merge_refused(
         &self,
@@ -1087,23 +1087,21 @@ impl Desk {
         pending: &crate::model::PendingApproval,
     ) -> Option<String> {
         let (desk, p) = (self.clone(), pending.clone());
-        let targets = tokio::task::spawn_blocking(move || desk.merge_targets(id, &p))
+        let gated = async {
+            let targets = tokio::task::spawn_blocking(move || desk.merge_targets(id, &p))
+                .await
+                .map_err(|e| format!("Desk couldn't read what it merges: {e}"))??;
+            futures::future::try_join_all(targets.iter().map(|(pr, pin)| async move {
+                let review = self
+                    .store()
+                    .pr_review_newest(boss, pr)
+                    .await
+                    .map_err(|e| format!("Desk couldn't read the review of {pr}: {e}"))?;
+                crate::plan::merge_gate(pr, pin, review.as_ref())
+            }))
             .await
-            .unwrap_or_else(|e| Err(format!("Desk couldn't read what it merges: {e}")));
-        let targets = match targets {
-            Ok(t) => t,
-            Err(why) => return Some(why),
         };
-        for (pr, pin) in targets {
-            let review = match self.store().pr_review_newest(boss, &pr).await {
-                Ok(r) => r,
-                Err(e) => return Some(format!("Desk couldn't read the review of {pr}: {e}")),
-            };
-            if let Err(why) = crate::plan::merge_gate(&pr, &pin, review.as_ref()) {
-                return Some(why);
-            }
-        }
-        None
+        gated.await.err()
     }
 
     /// Each pull request `id`'s request `pending` merges, and the head it
@@ -1114,13 +1112,8 @@ impl Desk {
         id: Uuid,
         pending: &crate::model::PendingApproval,
     ) -> Result<Vec<(crate::plan::PrRef, String)>, String> {
-        let home = self
-            .judging_bounds()
-            .map(|b| b.home)
-            .or_else(|| self.home_folder())
-            .unwrap_or_default();
         let (command, cwd) = self
-            .command_where(id, pending, &home)
+            .command_where(id, pending)
             .ok_or("Desk couldn't read the command or where it runs.")?;
         crate::computer::boss::pull_merges(&command)
             .into_iter()
@@ -1155,17 +1148,20 @@ impl Desk {
     }
 
     /// The command `id`'s request `pending` runs, and where: as Desk reads
-    /// it for its boss, `home` the person's, from the session's folder
-    /// when it doesn't say.
+    /// it for its boss, from the session's folder when it doesn't say.
     fn command_where(
         &self,
         id: Uuid,
         pending: &crate::model::PendingApproval,
-        home: &std::path::Path,
     ) -> Option<(String, std::path::PathBuf)> {
         let view = self.view(id).ok()?;
+        let home = self
+            .judging_bounds()
+            .map(|b| b.home)
+            .or_else(|| self.home_folder())
+            .unwrap_or_default();
         let moved = self.0.state.lock().live.get(&id).is_some_and(|l| l.moved);
-        let facts = charge::facts_of(view.engine, pending, &view, home, moved);
+        let facts = charge::facts_of(view.engine, pending, &view, &home, moved);
         let charge::What::Command(command) = facts.what else {
             return None;
         };
@@ -1183,10 +1179,7 @@ impl Desk {
     /// it runs), and GitHub requires a pull request to change that branch
     /// ([`Self::requires_pull_requests`]).
     fn pushes_past_review(&self, id: Uuid, pending: &crate::model::PendingApproval) -> bool {
-        let Some((command, cwd)) = self
-            .judging_bounds()
-            .and_then(|bounds| self.command_where(id, pending, &bounds.home))
-        else {
+        let Some((command, cwd)) = self.command_where(id, pending) else {
             return false;
         };
         let from = |dir: Option<&std::path::Path>| {

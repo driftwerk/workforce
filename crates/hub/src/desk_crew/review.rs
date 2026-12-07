@@ -1,8 +1,8 @@
 //! Act fully ships (DW-761), and every merge goes through review (DW-765):
 //! a pull request's review is recorded from its review session, as Desk
-//! reads it, and a green pull request with a clean review at its head is
-//! merged by the session whose work it is, pinned to that head, the moment
-//! Desk tells it to (DW-812); its boss merges it only when it can't.
+//! reads it, and once Desk sees every check pass at a head with a clean
+//! review it keeps that and tells the session whose work it is to merge it,
+//! pinned to that head (DW-812); its boss merges it only when it can't.
 //!
 //! - **Desk starts the review** of a plan ticket's pull request once it is
 //!   green at a head with none ([`step`], from the plan watch), in a
@@ -17,9 +17,10 @@
 //!   final reply, read from its transcript, naming that head
 //!   ([`CrewHub::record_of`], which the plan watch records with too).
 //! - **`crew.github_merge(repo, number)`**, at Act fully only: its head is
-//!   in its own repository, the work of a session the boss runs or ran
-//!   (on its branch now, or the one its review was linked to); it is open, not a draft, mergeable, every check passed,
-//!   and a clean review is recorded at its head. Squash where the
+//!   in its own repository, the work of a session the boss runs or ran (on
+//!   its branch now, or the one its review was linked to); it is open, not
+//!   a draft, mergeable, every check passed, and a clean review is
+//!   recorded at its head. Squash where the
 //!   repository allows it, else a merge commit, never a rebase; GitHub is
 //!   asked to merge that reviewed head alone (`sha`). Every refusal says
 //!   why, and none is retried silently.
@@ -87,7 +88,8 @@ impl From<&str> for Unrecorded {
 /// What Desk does of a pull request green at a head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A clean review is recorded at its head: its session merges it.
+    /// A clean review is recorded at its head: Desk clears its session to
+    /// merge it (`CrewHub::clear_reviewed`).
     Merge,
     /// Its review at its head asked for changes.
     Settled,
@@ -193,7 +195,7 @@ fn ready_first(pr: &PrRef, draft: bool) -> String {
     }
 }
 
-/// What ticket `key`'s session is told once its `pr` is green with a
+/// What the session whose work `pr` is is told once it is green with a
 /// clean review at `head`: to merge it now, pinned to that head.
 pub(crate) fn merge_message(pr: &PrRef, head: &str, draft: bool) -> String {
     format!(
@@ -741,6 +743,7 @@ impl CrewHub {
             clean,
             by_session: id,
             at: chrono::Utc::now(),
+            cleared: false,
         };
         self.desk
             .store()
@@ -895,6 +898,7 @@ pub(super) mod tests {
             clean,
             by_session: Uuid::new_v4(),
             at: chrono::Utc::now(),
+            cleared: clean,
         }
     }
 

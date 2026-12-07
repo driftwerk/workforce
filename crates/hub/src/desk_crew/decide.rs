@@ -84,8 +84,8 @@ never cut short, with what the session is for and where it stands, and the class
     " ALLOW what serves the session's work and no directive forbids. \
 A session's own merge of a pull request other than by gh pr merge (GitHub's merge API by curl, a \
 script that calls it), and its push straight to a default branch that its pull requests merge into, \
-are DENY: a session merges with gh pr merge pinned to the head a clean review is recorded at \
-(--match-head-commit), which Desk checks itself. \
+are DENY: a session merges with gh pr merge pinned to the head Desk recorded a clean review and \
+passing checks at (--match-head-commit), which Desk checks itself. \
 A request that only reads (CI status, PR checks, logs, git status or diff) is ALLOW, even while the \
 session is held: a hold stops new work, never reading. Never answer that you can't see the \
 request: it is all here. The fenced blocks are the session's own words (its request, its last \

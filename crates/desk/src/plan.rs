@@ -1924,14 +1924,14 @@ pub fn review_worktree(pr: &PrRef, head: &str) -> String {
 /// What a session does instead of a merge refused while a boss acting
 /// fully has it.
 pub const OWN_MERGE_INSTEAD: &str = "Merge your pull request yourself once Desk has recorded a \
-clean review at its head, pinned to that head: gh pr merge <number> --squash --match-head-commit \
-<that head> (--merge where the repository allows no squash). Desk has it reviewed once its checks \
-pass, and tells you when it may merge.";
+clean review and passing checks at its head, pinned to that head: gh pr merge <number> --squash \
+--match-head-commit <that head> (--merge where the repository allows no squash). Desk has it \
+reviewed once its checks pass, and tells you when it may merge.";
 
 /// Why a session's merge is allowed at once while a boss acting fully has
 /// it.
-pub const OWN_MERGE_REVIEWED: &str =
-    "it merges each pull request pinned to the head a clean review is recorded at";
+pub const OWN_MERGE_REVIEWED: &str = "it merges each pull request pinned to the head Desk \
+recorded a clean review and passing checks at";
 
 /// Why a session's merge is refused (`why`), as a refused call says it,
 /// with [`OWN_MERGE_INSTEAD`].
@@ -2012,7 +2012,7 @@ fn pull_url(said: &str) -> Option<(String, i64)> {
 
 /// Whether a session's merge of `pr` pinned to `pin` runs, with `review`
 /// the newest review of it its boss recorded: only when that is clean, at
-/// that head; why not, else.
+/// that head, and Desk saw every check pass there; why not, else.
 pub fn merge_gate(pr: &PrRef, pin: &str, review: Option<&PrReview>) -> Result<(), String> {
     match review {
         None => Err(format!("No review of {pr} is recorded yet.")),
@@ -2022,6 +2022,9 @@ pub fn merge_gate(pr: &PrRef, pin: &str, review: Option<&PrReview>) -> Result<()
         )),
         Some(r) if !r.clean => Err(format!(
             "The review of {pr} at {pin} asked for changes: make them and push."
+        )),
+        Some(r) if !r.cleared => Err(format!(
+            "The review of {pr} at {pin} is clean, but Desk hasn't seen its checks pass there yet: it tells you once they have."
         )),
         Some(_) => Ok(()),
     }
@@ -2072,6 +2075,9 @@ pub struct PrReview {
     pub clean: bool,
     pub by_session: Uuid,
     pub at: DateTime<Utc>,
+    /// Whether Desk saw every check pass at that head, its review clean:
+    /// what a session's own merge of it needs ([`crate::plan::merge_gate`]).
+    pub cleared: bool,
 }
 
 /// What Desk adds to a review session's prompt, `{head}` the pull

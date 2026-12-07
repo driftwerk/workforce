@@ -2003,7 +2003,7 @@ async fn a_review_that_doesnt_start_leaves_no_link_and_no_worktree_it_made() {
 
 /// A session's own merge runs while a boss acting fully has it only when
 /// it is pinned to the head that boss's clean review of it is recorded at,
-/// in its repository as its folder's `origin` names it or `-R` does; below
+/// with every check seen passing there, in its repository as its folder's `origin` names it or `-R` does; below
 /// that, or at another head, it is refused before it runs, in a mode that
 /// asks nothing too, saying what is missing. Not while the person is in
 /// it, nor under a boss that doesn't act fully, nor what only reads.
@@ -2061,6 +2061,7 @@ async fn a_sessions_own_merge_runs_only_pinned_to_its_bosss_clean_review() {
             clean,
             by_session: Uuid::new_v4(),
             at: Utc::now(),
+            cleared: false,
         };
         d.store().pr_review_put(&reviewed(&old, true)).await.unwrap();
         let stale = hook(&d, s.id, call(&pinned)).await;
@@ -2072,7 +2073,17 @@ async fn a_sessions_own_merge_runs_only_pinned_to_its_bosss_clean_review() {
         assert!(why(&hook(&d, s.id, call(&pinned)).await).contains("asked for changes"));
 
         d.store().pr_review_put(&reviewed(&head, true)).await.unwrap();
-        assert!(!refused(&hook(&d, s.id, call(&pinned)).await), "reviewed clean at its pin");
+        let unchecked = hook(&d, s.id, call(&pinned)).await;
+        assert!(
+            why(&unchecked).contains("hasn't seen its checks pass there yet"),
+            "a clean review with no checks seen passing: {unchecked}"
+        );
+        let pr = crate::plan::PrRef::new("acme", "web", 7);
+        assert!(d.store().pr_review_clear(&sarah().id, &pr, &head).await.unwrap());
+        assert!(
+            !refused(&hook(&d, s.id, call(&pinned)).await),
+            "reviewed clean, its checks passing, at its pin"
+        );
         let other_repo =
             format!("gh pr merge 7 -R globex/api --match-head-commit {head}");
         assert!(

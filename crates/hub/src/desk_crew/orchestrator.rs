@@ -82,8 +82,8 @@ pub(super) const LOOP: &str = "This is your own running conversation as the pers
     verdict and tells you; for any other, start a review session with crew.start_session and \
     review_of (the repo and number), and once it has ended record its verdict with \
     crew.record_review. A clean review at the pull request's current head ends review. When a \
-    plan ticket's pull request is green with a clean review at its head, Desk tells its session \
-    to merge it, pinned to that head, and the session merges it; once it has merged, move its \
+    pull request is green with a clean review at its head, Desk tells the session whose work it \
+    is to merge it, pinned to that head, and the session merges it; once it has merged, move its \
     ticket to done and start the next ticket; Desk closes the finished session. Merge one \
     yourself with crew.github_merge only when its session can't (Desk says so, or it is gone). \
     When its CI is red, tell its session to fix it and push. A ticket in Doing whose session is gone is restarted; an \

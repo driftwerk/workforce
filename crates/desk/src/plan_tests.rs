@@ -1815,6 +1815,7 @@ mod session_merge {
             clean,
             by_session: Uuid::new_v4(),
             at: Utc::now(),
+            cleared: clean,
         }
     }
 
@@ -1894,10 +1895,10 @@ mod session_merge {
     }
 
     /// A merge runs only pinned to the head its boss's newest review was
-    /// recorded at, clean; below that, or at another head, why says what
-    /// is missing.
+    /// recorded at, clean, with every check seen passing there; below
+    /// that, or at another head, why says what is missing.
     #[test]
-    fn a_merge_runs_only_at_the_head_a_clean_review_is_recorded_at() {
+    fn a_merge_runs_only_at_the_head_a_clean_review_and_passing_checks_are_recorded_at() {
         assert_eq!(merge_gate(&web(), HEAD, Some(&review(HEAD, true))), Ok(()));
         assert_eq!(
             merge_gate(&web(), HEAD, None),
@@ -1917,6 +1918,19 @@ mod session_merge {
         );
         let changes = merge_gate(&web(), HEAD, Some(&review(HEAD, false))).unwrap_err();
         assert!(changes.contains("asked for changes"), "{changes}");
+        let unchecked = merge_gate(
+            &web(),
+            HEAD,
+            Some(&PrReview {
+                cleared: false,
+                ..review(HEAD, true)
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            unchecked.contains("hasn't seen its checks pass there yet"),
+            "{unchecked}"
+        );
         assert_eq!(
             merge_command(&web(), HEAD),
             format!("gh pr merge 7 -R acme/web --squash --match-head-commit {HEAD}")
