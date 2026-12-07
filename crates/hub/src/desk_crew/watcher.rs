@@ -733,9 +733,7 @@ impl CrewHub {
                     }
                     (Some(_), _) => {
                         (self.answers_at_once(&v)
-                            && v.pending
-                                .as_ref()
-                                .is_some_and(|p| self.still_deciding(p)))
+                            && v.pending.as_ref().is_some_and(|p| self.still_deciding(p)))
                             || self.dialog_is_persons(&v, overseer)
                     }
                     (None, Some(_)) => {
