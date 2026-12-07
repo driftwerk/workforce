@@ -3948,3 +3948,167 @@ async fn a_sessions_question_given_up_on_is_withdrawn_and_its_asker_told() {
     })
     .await;
 }
+
+/// The boss `sarah`, at `level`, answering sessions on their lines.
+fn sarah_at(d: &Desk, level: &str) {
+    d.set_bosses(vec![crate::service::Boss {
+        agent: "sarah".into(),
+        name: "Sarah".into(),
+        scope: crate::scope::Scope::Ungrouped,
+        level: level.into(),
+    }]);
+    let crew: Arc<dyn crate::crew::Crew> = Arc::new(Answering);
+    d.answer_lines_with(&crew);
+    std::mem::forget(crew);
+}
+
+#[tokio::test]
+async fn an_ask_of_a_boss_that_only_watches_comes_back_at_once_saying_so() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        sarah_at(&d, "watch");
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let asked = std::time::Instant::now();
+        let r = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "desk", "question": "Which port?", "wait_seconds": 60}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(5), "it never waits");
+        assert_eq!(r["more"], false);
+        assert_eq!(
+            r["pending"],
+            "Desk is on Watch and won't answer: Sarah only watches. Ask the person in your own terminal, or carry on by your own judgment. Your question is on the person's list in Desk too; if they answer it there, the answer reaches you as a message quoting it."
+        );
+        let q = row(&d, serde_json::from_value(r["id"].clone()).unwrap()).await;
+        assert_eq!(q.to, Party::manager("sarah", "Sarah"));
+        assert_eq!(
+            q.asked,
+            Some(Asked::Open),
+            "left for its boss's hub to give the person"
+        );
+        assert!(!d.waited_on_ask(q.id), "no call waits on it");
+        // What it tells Desk is kept, and it is told who won't answer.
+        let told = tell_desk(&d, s.id, "PR is up").await.unwrap();
+        assert!(
+            told["note"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("Desk's boss, Sarah, is on Watch: it only watches")),
+            "{told}"
+        );
+        // Asking the person still waits for them.
+        let r = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "you", "question": "Which port?", "wait_seconds": 0}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r["pending"].as_str().unwrap().starts_with("No answer from"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_ask_of_a_boss_that_acts_waits_for_its_answer() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        sarah_at(&d, "act");
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let asking = {
+            let d = d.clone();
+            tokio::spawn(async move {
+                d.line_call(
+                    s.id,
+                    "ask",
+                    &json!({"to": "desk", "question": "Which port?"}),
+                    None,
+                )
+                .await
+            })
+        };
+        until_async(|| {
+            let d = d.clone();
+            async move {
+                !d.0.store
+                    .line_open_asks(Some("sarah"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            }
+        })
+        .await;
+        let ask = d.0.store.line_open_asks(Some("sarah")).await.unwrap()[0].clone();
+        until(|| d.waited_on_ask(ask.id)).await;
+        d.line_answer(ask.id, Sender::Person, "5433".into())
+            .await
+            .unwrap();
+        let result = asking.await.unwrap().unwrap();
+        assert_eq!(result["answer"], "5433");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_is_told_its_bosss_level_as_it_joins_and_again_when_it_changes() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        sarah_at(&d, "watch");
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let stance = d.line_stance_told(s.id);
+        assert_eq!(
+            stance,
+            Some(Stance::Boss {
+                name: "Sarah".into(),
+                level: Level::Watch
+            })
+        );
+        let ask = d
+            .line_tools(s.id)
+            .await
+            .into_iter()
+            .find(|t| t.name == "ask")
+            .unwrap()
+            .definition(stance.as_ref());
+        assert!(
+            ask["description"]
+                .as_str()
+                .unwrap()
+                .contains("Desk's boss, Sarah, is on Watch: it only watches this session."),
+            "{ask}"
+        );
+        assert!(line::instructions(stance.as_ref()).contains("is on Watch"));
+        let inbox = || {
+            let d = d.clone();
+            async move { d.line_call(s.id, "inbox", &json!({}), None).await.unwrap() }
+        };
+        assert_eq!(inbox().await.get("desk_now"), None, "told as it joined");
+        sarah_at(&d, "act");
+        let changed = inbox().await;
+        assert!(
+            changed["desk_now"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("Desk's boss, Sarah, is on Act: it answers")),
+            "{changed}"
+        );
+        assert_eq!(inbox().await.get("desk_now"), None, "said once");
+        let peers = d.line_call(s.id, "peers", &json!({}), None).await.unwrap();
+        assert!(peers["desk"]
+            .as_str()
+            .unwrap()
+            .starts_with("Desk's boss, Sarah, is on Act"));
+    })
+    .await;
+}

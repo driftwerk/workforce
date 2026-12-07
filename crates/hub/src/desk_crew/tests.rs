@@ -1006,7 +1006,7 @@ async fn a_blocked_session_wakes_the_overseer_and_its_answer_offers_the_approval
 }
 
 /// An overseer with `oversight`, and a person's DM with it.
-async fn overseeing(
+pub(crate) async fn overseeing(
     dir: &Path,
     pool: workforce_postgres::PostgresPool,
     reply: &str,
@@ -3504,7 +3504,8 @@ async fn the_overseer_answers_a_sessions_routine_question_and_gives_the_person_t
 }
 
 /// Watching only, the overseer takes no turn for a session's question: it
-/// goes to the person, saying so.
+/// goes to the person, saying so, and the session's call comes back at once
+/// saying Desk is on Watch and won't answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn watching_only_a_sessions_question_goes_straight_to_the_person() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -3518,16 +3519,25 @@ async fn watching_only_a_sessions_question_goes_straight_to_the_person() {
         )
         .await;
         let s = new_session(&d, dir.path(), "acme-web").await;
+        let asked = std::time::Instant::now();
         let r = d
             .line_call(
                 s.id,
                 "ask",
                 &json!({"to": "desk", "text": "Which port?", "wait_seconds": 60}),
-                // Its call still waits, as between the plugin's polls.
-                Some(std::time::Duration::from_millis(10)),
+                None,
             )
             .await
             .unwrap();
+        assert!(asked.elapsed() < std::time::Duration::from_secs(10), "{r}");
+        assert_eq!(r["more"], false, "{r}");
+        assert!(
+            r["pending"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("Desk is on Watch and won't answer")
+                    && p.contains("in your own terminal")),
+            "{r}"
+        );
         let ask: uuid::Uuid = serde_json::from_value(r["id"].clone()).unwrap();
         let given = eventually("the question given to the person", async || {
             d.store()

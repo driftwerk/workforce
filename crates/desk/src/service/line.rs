@@ -15,13 +15,14 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+use workforce_common::oversight::Level;
 
 use super::{Desk, DeskError};
 use crate::crew::{self, By, Event, Kind, Party, PartyKind};
 use crate::engine::{Deliver, Steer};
 use crate::line::{
     self, Asked, Call, Delivery, LineAction, LineKind, LineMessage, LineRun, Reach, Refusal, Send,
-    Steering, Target, Wait, When,
+    Stance, Steering, Target, Wait, When,
 };
 use crate::line_store::NotAnswered;
 use crate::model::{DeskEvent, Origin, SessionState, SessionView};
@@ -80,6 +81,9 @@ pub(crate) struct Lines {
     /// server or rollout showed one. There a marker that never comes back
     /// shows a message that never went in.
     prompted: HashSet<Uuid>,
+    /// What each session was last told of who answers it on "desk": a
+    /// change is said with its next call's result.
+    told: HashMap<Uuid, Stance>,
 }
 
 /// A hand-off as Desk saw it go.
@@ -243,13 +247,6 @@ const WAKE_AFTER: chrono::Duration = chrono::Duration::milliseconds(100);
 const DRAFT_LOOK_EVERY: chrono::Duration = chrono::Duration::seconds(5);
 /// How many thread rows a page holds at most.
 const THREAD_MAX: i64 = 200;
-/// What a session the person took back from its boss is told as it tells
-/// Desk something: kept, but nobody at Desk answers it now.
-pub(crate) const TAKEN_BACK_NOTE: &str =
-    "Desk no longer runs this session: the person took it back \
-    and runs it themselves. This is kept, but nobody at Desk answers it; send Desk no more \
-    reports or questions, and talk to the person (to: \"you\").";
-
 impl Desk {
     /// Which sessions may message each other.
     pub fn line_reach(&self) -> Reach {
@@ -394,6 +391,66 @@ impl Desk {
             })
             .map(|b| Party::manager(&b, &self.boss_name(&b)))
             .or_else(|| self.line_overseer(me.group.as_ref().map(|g| g.id.as_str())))
+    }
+
+    /// Who answers what `me` asks "desk", and how far its boss goes: none
+    /// while its boss's level isn't known here.
+    fn stance_of(&self, me: &SessionView) -> Option<Stance> {
+        Some(match self.session_overseer(me) {
+            None => Stance::Person,
+            Some(_) if self.taken_back(me.id) => Stance::TakenBack,
+            Some(boss) => Stance::Boss {
+                level: self.boss_level(&boss.id, me.id)?,
+                name: boss.name,
+            },
+        })
+    }
+
+    /// The level the boss `agent` runs session `id` at now: a boss served
+    /// from a grant at its grant's (Act fully only while it is judged
+    /// unbound), this hub's own as the hub said last.
+    fn boss_level(&self, agent: &str, id: Uuid) -> Option<Level> {
+        if !crate::grant::is_served(agent) {
+            return self
+                .bosses()
+                .into_iter()
+                .find(|b| b.agent == agent)
+                .and_then(|b| Level::parse(&b.level));
+        }
+        let grant = self.grant_live(&self.grant_group_of(id)?).ok()?;
+        Some(match Level::parse(grant.level.as_str())? {
+            Level::Full if !self.full_of(agent).unbound => Level::Act,
+            level => level,
+        })
+    }
+
+    /// Who answers what session `caller` asks "desk" now
+    /// ([`Self::stance_of`]).
+    pub fn line_stance(&self, caller: Uuid) -> Option<Stance> {
+        self.stance_of(&self.view(caller).ok()?)
+    }
+
+    /// [`Self::line_stance`], as `caller` is told it as its tools are
+    /// listed: a change from it is said with a later call's result.
+    pub fn line_stance_told(&self, caller: Uuid) -> Option<Stance> {
+        let stance = self.line_stance(caller)?;
+        self.0
+            .state
+            .lock()
+            .lines
+            .told
+            .insert(caller, stance.clone());
+        Some(stance)
+    }
+
+    /// Who answers `caller` now, when that isn't what it was last told.
+    fn line_stance_changed(&self, caller: Uuid) -> Option<Stance> {
+        let now = self.line_stance(caller)?;
+        let mut st = self.0.state.lock();
+        (st.lines.told.get(&caller) != Some(&now)).then(|| {
+            st.lines.told.insert(caller, now.clone());
+            now
+        })
     }
 
     /// The group a line message is its session's: its sender's when that
@@ -1528,8 +1585,26 @@ impl Desk {
     /// Runs one of the line's tools for the session `caller`: the result a
     /// tool returns, or the words of its error. `step` is how long one
     /// request may wait for an answer (Desk's plugin keeps asking, through
-    /// [`Self::line_await`], while the result says `more`).
+    /// [`Self::line_await`], while the result says `more`). A result says
+    /// who answers it on "desk" (`desk_now`) when that changed since it
+    /// was last told.
     pub async fn line_call(
+        &self,
+        caller: Uuid,
+        name: &str,
+        input: &Value,
+        step: Option<Duration>,
+    ) -> Result<Value, String> {
+        let mut result = self.line_call_now(caller, name, input, step).await?;
+        if let Value::Object(fields) = &mut result {
+            if let Some(now) = self.line_stance_changed(caller) {
+                fields.insert("desk_now".into(), now.said().into());
+            }
+        }
+        Ok(result)
+    }
+
+    async fn line_call_now(
         &self,
         caller: Uuid,
         name: &str,
@@ -1574,6 +1649,14 @@ impl Desk {
                     )
                     .await
                     .map_err(say)?;
+                let unanswered = (m.to.kind == PartyKind::Manager)
+                    .then(|| self.line_stance(caller))
+                    .flatten()
+                    .and_then(|s| s.unanswered());
+                if let Some(said) = unanswered {
+                    self.0.state.lock().lines.waiting.remove(&m.id);
+                    return Ok(json!({ "pending": said, "id": m.id, "more": false }));
+                }
                 let now = wait.min(step.unwrap_or(wait));
                 let answer = self
                     .line_wait_answer(m.id, now, Instant::now() + wait)
@@ -1599,16 +1682,17 @@ impl Desk {
                     )
                     .await
                     .map_err(say)?;
-                // Taken back from its boss, it is the person's: what it
-                // tells Desk is kept, and nobody answers it.
+                // A boss that won't answer it (it only watches, or the
+                // person took the session back) keeps what it is told.
                 let note = match m.delivery {
                     Delivery::Held => Some(format!(
                         "{} is stopped; it gets this when it runs again.",
                         m.to.name
                     )),
-                    _ if m.to.kind == PartyKind::Manager && self.taken_back(caller) => {
-                        Some(TAKEN_BACK_NOTE.to_string())
-                    }
+                    _ if m.to.kind == PartyKind::Manager => self
+                        .line_stance(caller)
+                        .filter(|s| !s.answered())
+                        .map(|s| s.said()),
                     _ => None,
                 };
                 Ok(json!({ "id": m.id, "delivery": m.delivery, "note": note }))
@@ -1670,10 +1754,7 @@ impl Desk {
                             })
                         })
                         .collect();
-                let desk = match self.session_overseer(me) {
-                    Some(o) => format!("{}, the person's overseer: to \"desk\"", o.name),
-                    None => "No overseer answers here: \"desk\" reaches the person".into(),
-                };
+                let desk = self.stance_of(me).map(|s| s.said());
                 Ok(json!({
                     "desk": desk,
                     "you": "The person: to \"you\"",
@@ -2716,6 +2797,7 @@ impl Desk {
         st.lines.skipped.remove(&id);
         st.lines.typing.remove(&id);
         st.lines.wakes.remove(&id);
+        st.lines.told.remove(&id);
         st.lines
             .for_you
             .retain(|_, m| m.from_session() != Some(id) && m.to_session() != Some(id));
