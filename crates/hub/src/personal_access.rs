@@ -131,6 +131,7 @@ mod tests {
             owner: "ann".into(),
             attended,
             relayed,
+            relayed_by: None,
         })
     }
 

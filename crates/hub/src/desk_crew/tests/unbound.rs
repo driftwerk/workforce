@@ -265,6 +265,33 @@ async fn with_switches_off_and_a_list_of_repositories_act_fully_is_unbound_all_t
             ),
             Gate::Run
         );
+        // Its own call to hand a session to another engine goes past the
+        // switch at Act fully, to Desk's own checks (here Desk can't hide
+        // secrets, so nothing is handed over); below, the switch refuses it.
+        let hand_off = || async {
+            let tool = overseer.tools.get("crew.handoff").unwrap();
+            let input = json!({"session_id": s.id.to_string(), "engine": "codex",
+                "reason": "Codex is better at this."});
+            format!(
+                "{:?}",
+                tokio::time::timeout(Duration::from_secs(30), tool.execute(input))
+                    .await
+                    .expect("answered")
+            )
+        };
+        const SWITCHED_OFF: &str = "hasn't let you suggest continuing sessions";
+        let said = hand_off().await;
+        assert!(said.contains(workforce_desk::memory::NO_REDACTOR), "{said}");
+        write_config(
+            &overseer,
+            &listed.replace("level = \"full\"", "level = \"act\""),
+        );
+        eventually("Act fully to end", async || {
+            (!crew.unbound(&crew.overseer_service().unwrap().1)).then_some(())
+        })
+        .await;
+        let said = hand_off().await;
+        assert!(said.contains(SWITCHED_OFF), "{said}");
     })
     .await;
 }

@@ -350,6 +350,7 @@ mod tests {
             target,
             attended: true,
             relayed: false,
+            relayed_by: None,
             owner: "person-1".into(),
         }
     }
