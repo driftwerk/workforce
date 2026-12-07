@@ -670,6 +670,11 @@ pub struct NewSession {
     /// no branch or copy has yet is taken (New session's "separate copy").
     #[serde(default)]
     pub fresh_worktree: bool,
+    /// `worktree`'s folder held by something else: made beside it
+    /// ([`crate::worktree::OnTaken::Beside`]), not refused, as for a boss
+    /// that acts fully.
+    #[serde(default)]
+    pub worktree_beside: bool,
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]

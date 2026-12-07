@@ -4040,6 +4040,41 @@ async fn a_machine_ticket_whose_worktree_there_is_taken_pauses_its_plan_once() {
     .await;
 }
 
+/// At Act fully a ticket whose worktree on its machine is held by
+/// something else doesn't pause its plan: it is tried again later like any
+/// start that failed, and only the fifth refusal pauses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_fully_a_machine_ticket_whose_worktree_is_taken_is_tried_again() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let full = ACTS.replace("level = \"act\"", "level = \"full\"");
+        let (overseer, state, d, _llm) = hub_with(dir.path(), pool, &full).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        let held = "/home/dev/crm/.worktrees/des-1 is there already on someone-else, not des-1";
+        let (poller, starts) = refusing_devbox(
+            &crew,
+            json!({ "error": held, "code": workforce_desk::worktree::TAKEN }),
+        );
+        eventually("its boss acts fully", async || {
+            d.acts_fully(overseer.agent_id.as_str()).then_some(())
+        })
+        .await;
+        let (id, key) = approved_on_devbox(&overseer, &d).await;
+        eventually("tried again", async || {
+            (starts.lock().len() >= 2).then_some(())
+        })
+        .await;
+        let why = paused_failing(&d, id).await;
+        assert!(
+            why.starts_with(&format!("{key} couldn't start 5 times:")) && why.contains(held),
+            "{why}"
+        );
+        assert_eq!(starts.lock().len(), 5);
+        poller.abort();
+    })
+    .await;
+}
+
 /// A machine ticket whose starts keep being refused is tried again later
 /// each time, and its plan pauses at the fifth.
 #[tokio::test(flavor = "multi_thread")]

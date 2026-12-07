@@ -498,6 +498,7 @@ async fn a_start_cut_off_before_its_session_starts_that_session_and_no_other() {
                 session,
                 NewSession {
                     fresh_worktree: false,
+                    worktree_beside: false,
                     engine: Engine::Claude,
                     view: None,
                     name: "again".into(),
@@ -544,6 +545,7 @@ async fn a_start_cut_off_after_its_session_started_only_links_it() {
         // Its session started; the runner stopped before linking it.
         let new = NewSession {
             fresh_worktree: false,
+            worktree_beside: false,
             engine: Engine::Claude,
             view: None,
             name: "DES-1".into(),
@@ -1585,6 +1587,7 @@ async fn the_breaker_holding_the_plans_group_holds_its_starts() {
             .create(
                 NewSession {
                     fresh_worktree: false,
+                    worktree_beside: false,
                     engine: Engine::Claude,
                     view: None,
                     name: "acme-web".into(),
@@ -2796,7 +2799,7 @@ async fn a_plans_ticket_starts_in_its_own_worktree_from_before() {
         let p = d.approve_plan(p.summary.plan.id, 1, &By::you()).await.unwrap();
         let key = p.tickets[0].ticket.key.clone().unwrap();
         let branch = branch_for(&key);
-        let before = crate::worktree::create(dir.path(), &branch).await.unwrap();
+        let before = crate::worktree::create(dir.path(), &branch, crate::worktree::OnTaken::Refuse).await.unwrap();
         std::fs::write(before.join("half-done.rs"), "fn wip() {}").unwrap();
         let start = Start {
             repo: None,
@@ -2820,6 +2823,7 @@ async fn a_plans_ticket_starts_in_its_own_worktree_from_before() {
 
         let beside = || NewSession {
             fresh_worktree: false,
+            worktree_beside: false,
             engine: Engine::Claude,
             view: None,
             name: "beside".into(),
@@ -2850,6 +2854,74 @@ async fn a_plans_ticket_starts_in_its_own_worktree_from_before() {
         .await;
         let again = d.create(beside(), Some(By::you())).await.unwrap();
         assert_eq!(Path::new(&again.cwd), before);
+    })
+    .await;
+}
+
+/// A ticket whose worktree folder holds another branch, with work in it:
+/// refused as taken while its boss acts within Desk; started beside it,
+/// in a folder of its own on its own branch, once its boss acts fully, and
+/// what was there is left as it was.
+#[tokio::test]
+async fn a_boss_acting_fully_starts_a_ticket_beside_a_worktree_held_by_another_branch() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        crate::worktree::test_repo(dir.path()).await;
+        let d = desk(pool, dir.path()).await;
+        let p = d
+            .propose_plan(new_plan(dir.path(), &[("a", &[])]), &sarah(), &by_sarah())
+            .await
+            .unwrap();
+        let p = d.approve_plan(p.summary.plan.id, 1, &By::you()).await.unwrap();
+        let key = p.tickets[0].ticket.key.clone().unwrap();
+        let branch = branch_for(&key);
+        let root = crate::worktree::canonical(dir.path());
+        let held = root.join(".worktrees").join(crate::worktree::slug(&branch));
+        let added = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["worktree", "add", "-q", "-b", "someone-else"])
+            .arg(&held)
+            .status()
+            .unwrap();
+        assert!(added.success());
+        std::fs::write(held.join("theirs.rs"), "fn theirs() {}").unwrap();
+        let start = Start {
+            repo: None,
+            ticket: p.tickets[0].ticket.ticket.id,
+            engine: Engine::Claude,
+            folder: dir.path().to_string_lossy().into_owned(),
+            view: None,
+            worktree: true,
+        };
+        let refused = d
+            .plan_start(&p.summary.plan, &start, &sarah(), &by_sarah())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, StartRefused::Failed(DeskError::WorktreeTaken { why, .. }) if why.contains("someone-else")),
+            "{refused:?}"
+        );
+        d.set_full(
+            [(sarah().id, crate::charge::FullGrant::default())]
+                .into_iter()
+                .collect(),
+        );
+        let p = d.plan(p.summary.plan.id).await.unwrap();
+        let s = d
+            .plan_start(&p.summary.plan, &start, &sarah(), &by_sarah())
+            .await
+            .unwrap();
+        let v = d.view(s.id).unwrap();
+        assert_eq!(
+            Path::new(&v.cwd),
+            held.with_file_name(format!("{}-2", crate::worktree::slug(&branch)))
+        );
+        assert_eq!(v.branch.as_deref(), Some(branch.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(held.join("theirs.rs")).unwrap(),
+            "fn theirs() {}"
+        );
     })
     .await;
 }

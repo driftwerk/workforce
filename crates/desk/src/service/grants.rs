@@ -345,11 +345,12 @@ impl Desk {
             .map(str::trim)
             .filter(|b| free_resting.is_some() && !b.is_empty() && !new.fresh_worktree);
         if let (Some(branch), Some(assigned)) = (branch, free_resting) {
-            if let Ok((_, tree)) =
-                crate::worktree::located(std::path::Path::new(&new.cwd), branch).await
+            let on_taken = crate::worktree::OnTaken::beside(new.worktree_beside);
+            if let Ok(place) =
+                crate::worktree::place(std::path::Path::new(&new.cwd), branch, on_taken).await
             {
                 let assigned = assigned.map(|a| a.to_string());
-                self.free_resting(&tree, &new.name, assigned.as_deref(), &party)
+                self.free_resting(&place.path, &new.name, assigned.as_deref(), &party)
                     .await?;
             }
         }

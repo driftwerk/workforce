@@ -4043,7 +4043,9 @@ impl Desk {
                 (path, Some(branch))
             }
             (Some(branch), None) => (
-                worktree::create(&cwd, branch).await.map_err(|e| match e {
+                worktree::create(&cwd, branch, worktree::OnTaken::beside(new.worktree_beside))
+                    .await
+                    .map_err(|e| match e {
                     worktree::Unmade::Taken(why) => DeskError::WorktreeTaken { why, holder: None },
                     worktree::Unmade::Failed(e) => DeskError::Invalid(e.to_string()),
                 })?,
@@ -9873,6 +9875,7 @@ mod tests {
         d.create(
             NewSession {
                 fresh_worktree: false,
+                worktree_beside: false,
                 engine: Engine::Claude,
                 view: None,
                 name: "auth-fix".into(),
@@ -11054,6 +11057,7 @@ mod tests {
             std::fs::create_dir(&elsewhere).unwrap();
             let new = |cwd: &Path, worktree: Option<&str>| NewSession {
                 fresh_worktree: false,
+                worktree_beside: false,
                 engine: Engine::Claude,
                 view: None,
                 name: "login-race".into(),
@@ -11221,6 +11225,7 @@ mod tests {
                 .create(
                     NewSession {
                         fresh_worktree: false,
+                        worktree_beside: false,
                         engine: Engine::Claude,
                         view: None,
                         name: "auth-fix".into(),
@@ -11282,6 +11287,7 @@ mod tests {
                 .create(
                     NewSession {
                         fresh_worktree: false,
+                        worktree_beside: false,
                         engine: Engine::Claude,
                         view: None,
                         name: "bad".into(),
@@ -11337,6 +11343,7 @@ mod tests {
             d.create(
                 NewSession {
                     fresh_worktree: false,
+                    worktree_beside: false,
                     engine: Engine::Claude,
                     view: None,
                     name: "auth-fix".into(),
@@ -11945,6 +11952,7 @@ mod tests {
                 .create(
                     NewSession {
                         fresh_worktree: false,
+                        worktree_beside: false,
                         engine: Engine::Claude,
                         view: None,
                         name: "acme-web".into(),

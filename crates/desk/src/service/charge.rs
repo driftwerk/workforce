@@ -1072,18 +1072,24 @@ impl Desk {
             .then(crate::plan::default_push_refused)
     }
 
-    /// The boss acting fully that has `id` while the person isn't in it.
-    fn acting_fully_alone(&self, id: Uuid) -> Option<String> {
-        let boss = self.charge_of(id).filter(Charge::live)?.boss;
-        let fully = match crate::grant::is_served(&boss) {
+    /// Whether `boss` acts fully now: a boss served from a grant judged
+    /// afresh ([`charge::FullJudge`]), the hub's own as it last said.
+    pub fn acts_fully(&self, boss: &str) -> bool {
+        match crate::grant::is_served(boss) {
             true => self
                 .0
                 .full_judge
                 .lock()
                 .clone()
-                .is_some_and(|j| j.full_of(&boss).is_some()),
-            false => self.0.state.lock().charges.full.contains_key(&boss),
-        };
+                .is_some_and(|j| j.full_of(boss).is_some()),
+            false => self.0.state.lock().charges.full.contains_key(boss),
+        }
+    }
+
+    /// The boss acting fully that has `id` while the person isn't in it.
+    fn acting_fully_alone(&self, id: Uuid) -> Option<String> {
+        let boss = self.charge_of(id).filter(Charge::live)?.boss;
+        let fully = self.acts_fully(&boss);
         let now = Utc::now() - chrono::Duration::minutes(charge::PERSON_NOW_MINUTES);
         let person_in = self.last_input_of(id).is_some_and(|at| at > now)
             || self.wheel_of(id).is_some_and(Wheel::person);
