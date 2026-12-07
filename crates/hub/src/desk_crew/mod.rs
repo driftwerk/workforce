@@ -191,6 +191,10 @@ pub struct CrewHub {
     /// How many times in a row each request's decision call failed, while
     /// it is decided again ([`decide`]).
     undecided: Mutex<HashMap<uuid::Uuid, u32>>,
+    /// The bosses whose decision calls kept failing, until one goes
+    /// through: what they are asked meanwhile isn't decided again
+    /// ([`decide`]).
+    cant_decide: Mutex<HashSet<String>>,
     /// Each boss's own turns failed in a row, and why the last did
     /// ([`down`]).
     turns_failing: Mutex<HashMap<String, (u32, String)>>,
@@ -866,6 +870,7 @@ impl CrewHub {
             deciders: Mutex::default(),
             served_deciding: Mutex::default(),
             undecided: Mutex::default(),
+            cant_decide: Mutex::default(),
             turns_failing: Mutex::default(),
             plan_turns_failed: Mutex::default(),
             waits_woken: Mutex::default(),

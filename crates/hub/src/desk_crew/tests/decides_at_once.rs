@@ -454,6 +454,11 @@ async fn a_request_its_boss_cant_decide_lets_its_session_go_on_and_tells_the_per
             .expect("answered once it can't be decided")
             .unwrap();
         assert_eq!(behavior(&answer), "deny", "{answer}");
+        assert_eq!(
+            calls_about(&llm, "make deploy-preview").await.len(),
+            2,
+            "a boss already stuck isn't waited on again: one round"
+        );
         let items = eventually("its item kept current", async || {
             let items = undecided_items(&d, "desk").await;
             items

@@ -362,6 +362,11 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
         })
         .await;
         assert!(d.view(started).unwrap().pending.is_some_and(|p| p.id == a6));
+        eventually(
+            "no longer its decision call's, so it is raised",
+            async || (!crew.undecided.lock().contains_key(&a6)).then_some(()),
+        )
+        .await;
         d.decide(started, a6, workforce_desk::model::Decision::Deny, None)
             .unwrap();
         let _ = asked.await;
