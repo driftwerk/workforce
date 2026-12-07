@@ -78,7 +78,7 @@ pub enum Code {
 }
 
 impl Code {
-    const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::TooLong,
         Self::NotADecision,
         Self::Paced,

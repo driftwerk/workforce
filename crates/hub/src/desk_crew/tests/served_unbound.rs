@@ -3,9 +3,10 @@
 //! call made on its own hub (here, the link it goes up), and nothing is
 //! allowed for it by default. What it decides is done as it, recorded with
 //! its reason naming its hub; a call that fails is tried once more (unless
-//! its hub's code says that changes nothing), then the request is the
-//! person's; and what it decided is dropped once it is no
-//! longer its to decide. This engine judges all of it, as it acts.
+//! its hub's code says that changes nothing), then decided again after a
+//! wait, and only one that keeps failing is the person's; and what it
+//! decided is dropped once it is no longer its to decide. This engine
+//! judges all of it, as it acts.
 
 use super::served::native;
 use super::*;
@@ -101,6 +102,22 @@ async fn decided(
             .find(which)
     })
     .await
+}
+
+/// One decision call whose model fails, tried once more and failing again.
+async fn fail_round(
+    crew: &CrewHub,
+    up: &crate::desk_crew::remote_decide::DecideUp,
+    rx: &mut tokio::sync::mpsc::Receiver<Value>,
+) {
+    for _ in 0..2 {
+        let f = decide_frame(rx).await;
+        crew.decided(
+            up,
+            &json!({"type": "decided", "linkId": f["linkId"], "decideId": f["decideId"],
+                    "error": "its model failed"}),
+        );
+    }
 }
 
 fn answer(frame: &Value, text: &str) -> Value {
@@ -251,6 +268,7 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
         let link = uuid::Uuid::new_v4();
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let up = crew.decide_up(vec![(link, BOSS.into(), "acme".into())], tx);
+        let _connected = crew.remote_up(vec![BOSS.into()]);
         let asked = ask(&url, "git push --force origin main");
         let a1 = pending(&d, started, "git push --force origin main").await;
         let f = decide_frame(&mut rx).await;
@@ -293,32 +311,23 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
             "{answered}"
         );
 
-        // Its model fails twice: tried once more, then the person's.
+        // Its model fails twice: tried once more, then decided again after
+        // a wait, never the person's for that.
         let asked = ask(&url, "make release");
         let a3 = pending(&d, started, "make release").await;
-        for _ in 0..2 {
-            let f = decide_frame(&mut rx).await;
-            crew.decided(
-                &up,
-                &json!({"type": "decided", "linkId": f["linkId"], "decideId": f["decideId"],
-                        "error": "its model failed"}),
-            );
-        }
-        eventually("left to the person", async || {
-            d.view(started)
-                .unwrap()
-                .waits_on_you
-                .is_some()
-                .then_some(())
-        })
-        .await;
+        fail_round(&crew, &up, &mut rx).await;
+        let f = decide_frame(&mut rx).await;
+        assert_eq!(d.view(started).unwrap().waits_on_you, None);
         assert!(d.view(started).unwrap().pending.is_some_and(|p| p.id == a3));
-        d.decide(started, a3, workforce_desk::model::Decision::Deny, None)
-            .unwrap();
-        let _ = asked.await;
+        crew.decided(&up, &answer(&f, "ALLOW: release it"));
+        let answered = asked.await.unwrap();
+        assert_eq!(
+            answered["hookSpecificOutput"]["decision"]["behavior"], "allow",
+            "{answered}"
+        );
 
         // Its hub holds it for its pace, as its code says: not asked again
-        // at once, whatever its words, and the person's.
+        // at once, whatever its words, and decided again after a wait.
         let asked = ask(&url, "make docs");
         let a5 = pending(&d, started, "make docs").await;
         let f = decide_frame(&mut rx).await;
@@ -327,6 +336,23 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
             &json!({"type": "decided", "linkId": f["linkId"], "decideId": f["decideId"],
                     "error": "words that say nothing of a pace", "code": "paced"}),
         );
+        let f = decide_frame(&mut rx).await;
+        assert!(d.view(started).unwrap().waits_on_you.is_none());
+        assert!(d.view(started).unwrap().pending.is_some_and(|p| p.id == a5));
+        crew.decided(&up, &answer(&f, "ALLOW: docs"));
+        let answered = asked.await.unwrap();
+        assert_eq!(
+            answered["hookSpecificOutput"]["decision"]["behavior"], "allow",
+            "{answered}"
+        );
+
+        // Failing each time it is decided again, it is the person's at last:
+        // on its boss's hub they hear of it only as their ask.
+        let asked = ask(&url, "make bundle");
+        let a6 = pending(&d, started, "make bundle").await;
+        for _ in 0..crate::desk_crew::decide::RETRIES {
+            fail_round(&crew, &up, &mut rx).await;
+        }
         eventually("left to the person", async || {
             d.view(started)
                 .unwrap()
@@ -335,12 +361,13 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
                 .then_some(())
         })
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        while let Ok(f) = rx.try_recv() {
-            assert_ne!(f["type"], "decide", "asked again: {f}");
-        }
-        assert!(d.view(started).unwrap().pending.is_some_and(|p| p.id == a5));
-        d.decide(started, a5, workforce_desk::model::Decision::Deny, None)
+        assert!(d.view(started).unwrap().pending.is_some_and(|p| p.id == a6));
+        eventually(
+            "no longer its decision call's, so it is raised",
+            async || (!crew.undecided.lock().contains_key(&a6)).then_some(()),
+        )
+        .await;
+        d.decide(started, a6, workforce_desk::model::Decision::Deny, None)
             .unwrap();
         let _ = asked.await;
 
