@@ -486,11 +486,11 @@ impl CrewHub {
         let (tx, rx) = oneshot::channel();
         {
             let mut out = self.relayed.lock();
+            // A home not heard from within FRESH, or that said Act fully
+            // isn't in force, holds it no more: the request is the person's,
+            // as when the home ends it while it waits.
             if out.homes.get(&key).is_none_or(|h| h.at.elapsed() >= FRESH) {
-                return Err(Failed {
-                    why: "its home isn't connected".into(),
-                    code: Some(Code::Link),
-                });
+                return Err(not_in_force());
             }
             let q = out.queued.entry(key.clone()).or_default();
             if q.len() >= MOST_WAITING {
