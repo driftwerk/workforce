@@ -166,11 +166,25 @@ impl ProgressFold {
             | ProgressEvent::SlowModelFailover { .. }
             | ProgressEvent::SlowModelRetry { .. }
             | ProgressEvent::ApprovalRequired { .. } => self.heard(now),
-            ProgressEvent::StreamDelta { .. } | ProgressEvent::File(_) => {
+            ProgressEvent::StreamDelta { .. }
+            | ProgressEvent::StreamDiscard { .. }
+            | ProgressEvent::Speech { .. }
+            | ProgressEvent::Response { .. }
+            | ProgressEvent::InjectedMessage { .. }
+            | ProgressEvent::ApprovalResolved { .. }
+            | ProgressEvent::File(_) => {
                 self.heard = now;
                 false
             }
-            _ => false,
+            ProgressEvent::CheckIn { .. }
+            | ProgressEvent::AnswerSettled
+            | ProgressEvent::Done { .. }
+            | ProgressEvent::OutsideContent { .. }
+            | ProgressEvent::ContextUpdate { .. }
+            | ProgressEvent::SecretConsumed { .. }
+            | ProgressEvent::ConnectRequired { .. }
+            | ProgressEvent::Snapshot(_)
+            | ProgressEvent::Progress(_) => false,
         }
     }
 
@@ -568,6 +582,20 @@ mod tests {
             at(t0, 182)
         ));
         assert_eq!(fold.progress(at(t0, 182)).quiet_ms, 0);
+    }
+
+    #[test]
+    fn an_answered_approval_or_a_follow_up_is_activity_that_changes_nothing_shown() {
+        let t0 = Instant::now();
+        let mut fold = ProgressFold::new(t0);
+        assert!(!fold.observe(
+            &ProgressEvent::ApprovalResolved {
+                request_id: "r1".into()
+            },
+            at(t0, 200)
+        ));
+        assert!(!fold.observe(&ProgressEvent::InjectedMessage { count: 1 }, at(t0, 300)));
+        assert_eq!(fold.progress(at(t0, 301)).quiet_ms, 1_000);
     }
 
     #[test]

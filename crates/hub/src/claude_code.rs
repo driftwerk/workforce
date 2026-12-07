@@ -5937,3 +5937,40 @@ pub(crate) mod tests {
         assert_eq!(items[0]["claim"], "café ☕");
     }
 }
+
+#[cfg(test)]
+mod session_feed_tests {
+    use super::*;
+    use workforce_agent::runner::SessionEvent;
+
+    /// A coding round's tool call reads as the step it reports and as its
+    /// session's action, and the result that answers it ends that action.
+    #[test]
+    fn a_coding_round_s_tool_call_and_its_result_feed_its_session() {
+        let mut round = 0;
+        let called = progress_events_of(
+            &serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "npm test"}},
+            ]}}),
+            &mut round,
+        );
+        assert!(matches!(
+            called.as_slice(),
+            [
+                ProgressEvent::LlmCall { .. },
+                ProgressEvent::ToolStart { name, .. },
+                ProgressEvent::Session(SessionEvent::Began { id, action }),
+            ] if name == "claude:Bash" && id == "t1" && action == "Ran npm test"
+        ));
+        let answered = progress_events_of(
+            &serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": false},
+            ]}}),
+            &mut round,
+        );
+        assert!(matches!(
+            answered.as_slice(),
+            [ProgressEvent::Session(SessionEvent::Ended { id, ok: true })] if id == "t1"
+        ));
+    }
+}

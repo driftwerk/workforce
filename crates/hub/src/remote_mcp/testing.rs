@@ -30,7 +30,8 @@ pub(crate) fn fixture(enabled: bool) -> Fixture {
 pub(crate) fn fixture_with(enabled: bool, bind_tokens: bool) -> Fixture {
     let identities = Arc::new(SqliteIdentityStore::in_memory().expect("in-memory identity store"));
     let tokens = Arc::clone(&identities).as_remote_mcp_token_store();
-    let (broadcast_tx, _rx) = tokio::sync::broadcast::channel(4);
+    // The hub's own size: a turn's frames all fit, as they do served.
+    let (broadcast_tx, _rx) = tokio::sync::broadcast::channel(256);
     let skills_dir = std::path::PathBuf::from("/tmp/remote-mcp-test-skills");
     let external_skills = crate::external_skills::ExternalSkills::shared(&skills_dir);
     let state = Arc::new(GatewayState {

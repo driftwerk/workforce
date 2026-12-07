@@ -3403,6 +3403,43 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
 
     const RECONNECTING: &str = r#"{"type":"error","message":"Reconnecting... 1/5 (stream disconnected before completion)"}"#;
 
+    /// A coding round's items read as its session's actions, their ends and
+    /// its plan, beside the tool calls it reports.
+    #[test]
+    fn a_coding_round_feeds_its_session_s_actions_and_plan() {
+        use workforce_agent::runner::SessionEvent;
+        use workforce_common::channels::desk::PlanState;
+        let (_, progress) = capture_of(&[
+            r#"{"type":"item.started","item":{"id":"c","type":"command_execution","command":"cargo test"}}"#,
+            r#"{"type":"item.completed","item":{"id":"c","type":"command_execution","exit_code":0}}"#,
+            r#"{"type":"item.updated","item":{"id":"p","type":"todo_list","items":[{"text":"Build","completed":true},{"text":"Ship","completed":false}]}}"#,
+        ]);
+        let session: Vec<SessionEvent> = progress
+            .into_iter()
+            .filter_map(|p| match p {
+                ProgressEvent::Session(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            session,
+            [
+                SessionEvent::Began {
+                    id: "c".into(),
+                    action: "Ran cargo test".into(),
+                },
+                SessionEvent::Ended {
+                    id: "c".into(),
+                    ok: true,
+                },
+                SessionEvent::Planned(vec![
+                    ("Build".into(), PlanState::Done),
+                    ("Ship".into(), PlanState::Active),
+                ]),
+            ]
+        );
+    }
+
     #[test]
     fn a_resumed_round_reports_what_it_added_to_its_thread() {
         let before = Usage {

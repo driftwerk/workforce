@@ -1301,6 +1301,48 @@ mod tests {
         relaying.await.unwrap();
     }
 
+    /// A Desk turn's relay follows each event that changes the turn's card
+    /// with the card, and passes a streamed delta on alone.
+    #[tokio::test]
+    async fn a_desk_turn_s_relay_follows_what_changes_its_card_with_the_card() {
+        let turns = LiveTurns::new("allan");
+        let (turn, _inbox) = turns
+            .begin(
+                "s1",
+                SelfServe::Answerable,
+                Some(&asked_in(DeskPlace::Dm { thread: None })),
+                None,
+            )
+            .await
+            .unwrap();
+        let (progress_tx, progress_rx) = mpsc::channel(8);
+        let (relay_tx, mut relayed) = mpsc::channel(8);
+        let relaying = tokio::spawn(relay(progress_rx, relay_tx, turn.watch()));
+        for event in [
+            ProgressEvent::StreamDelta { text: "Hel".into() },
+            ProgressEvent::ToolStart {
+                name: "web.search".into(),
+                round: 1,
+                detail: "tower bridge".into(),
+            },
+        ] {
+            progress_tx.send(event).await.unwrap();
+        }
+        drop(progress_tx);
+        let mut kinds = Vec::new();
+        while let Some(event) = relayed.recv().await {
+            kinds.push(match event {
+                ProgressEvent::Snapshot(_) => "snapshot".to_string(),
+                ProgressEvent::StreamDelta { .. } => "delta".to_string(),
+                ProgressEvent::ToolStart { .. } => "tool".to_string(),
+                ProgressEvent::Progress(card) => format!("card:{}", card.steps[0].tool),
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(kinds, ["snapshot", "delta", "tool", "card:web.search"]);
+        relaying.await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_follow_up_from_another_place_is_refused_as_busy() {
         let turns = LiveTurns::new("allan");
