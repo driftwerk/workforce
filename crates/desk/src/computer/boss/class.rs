@@ -884,7 +884,7 @@ fn gh(args: &[&str], here: &Here<'_>) -> Class {
             });
             is(Class::GhPrCreate, own)
         }
-        ["pr", "merge", ..] => Class::GhPrMerge,
+        ["pr", "merge", ..] if gh_merges(args) => Class::GhPrMerge,
         ["api", rest @ ..] => gh_api(rest),
         ["workflow", "run", ..] | ["release", "create", ..] => Class::Deploy,
         _ => Class::Other,
@@ -960,7 +960,7 @@ fn gh_api(rest: &[&str]) -> Class {
 /// [`Class::GhPrMerge`]).
 fn gh_merges(args: &[&str]) -> bool {
     match args {
-        ["pr", "merge", ..] => true,
+        ["pr", "merge", rest @ ..] => !rest.contains(&"--disable-auto"),
         ["api", rest @ ..] => gh_api(rest) == Class::GhPrMerge,
         _ => false,
     }
@@ -974,6 +974,96 @@ pub fn merges_a_pull(command: &str) -> bool {
     runs(command, &|_, program, args| {
         program == "gh" && gh_merges(args)
     })
+}
+
+/// A `gh pr merge` as its words say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrMerge {
+    /// Where it runs, as the `cd`s before it lead from where the line
+    /// starts.
+    pub dir: Option<PathBuf>,
+    /// Its pull request as named (a number or its URL); none for the
+    /// current branch's.
+    pub pull: Option<String>,
+    /// Its repository (`-R`), when named.
+    pub repo: Option<String>,
+    /// The head it is pinned to (`--match-head-commit`).
+    pub pin: Option<String>,
+    pub rebase: bool,
+    pub admin: bool,
+}
+
+/// What `gh pr merge` is known by.
+const GH_PR_MERGE: Known = Known {
+    valued: &[
+        "--repo",
+        "-R",
+        "--match-head-commit",
+        "--body",
+        "-b",
+        "--body-file",
+        "-F",
+        "--subject",
+        "-t",
+        "--author-email",
+        "-A",
+    ],
+    bare: &[
+        "--squash",
+        "-s",
+        "--merge",
+        "-m",
+        "--rebase",
+        "-r",
+        "--admin",
+        "--auto",
+        "--delete-branch",
+        "-d",
+    ],
+};
+
+/// `gh pr merge`'s `rest`, run in `dir`: none when a flag isn't one it
+/// knows, or it names more than one pull request.
+fn pr_merge(dir: Option<&Path>, rest: &[&str]) -> Option<PrMerge> {
+    let (flags, ops) = GH_PR_MERGE.read(rest)?;
+    let value = |names: &[&str]| {
+        flags
+            .iter()
+            .rev()
+            .find(|(n, _)| names.contains(n))
+            .and_then(|(_, v)| v.map(str::to_string))
+    };
+    let has = |names: &[&str]| flags.iter().any(|(n, _)| names.contains(n));
+    let pull = match ops[..] {
+        [] => None,
+        [one] => Some(one.to_string()),
+        _ => return None,
+    };
+    Some(PrMerge {
+        dir: dir.map(Path::to_path_buf),
+        pull,
+        repo: value(&["--repo", "-R"]),
+        pin: value(&["--match-head-commit"]),
+        rebase: has(&["--rebase", "-r"]),
+        admin: has(&["--admin"]),
+    })
+}
+
+/// Each merge of a pull request that `command` runs ([`merges_a_pull`]),
+/// in order: a `gh pr merge` as read, or none for one whose words can't
+/// be (GitHub's merge API, a flag `gh pr merge` doesn't know).
+pub fn pull_merges(command: &str) -> Vec<Option<PrMerge>> {
+    let found = std::cell::RefCell::new(Vec::new());
+    runs(command, &|dir, program, args| {
+        if program == "gh" && gh_merges(args) {
+            found.borrow_mut().push(match args {
+                ["pr", "merge", rest @ ..] => pr_merge(dir, rest),
+                _ => None,
+            });
+        }
+        false
+    });
+    found.into_inner()
 }
 
 /// Whether `found` holds for a program, its arguments and the folder it
@@ -1479,6 +1569,71 @@ mod tests {
         ] {
             assert!(!super::merges_a_pull(c), "{c}");
         }
+    }
+
+    /// Each merge a line runs is read with where it runs, what it names
+    /// and the head it is pinned to; one by GitHub's API, with a flag
+    /// `gh pr merge` doesn't know, or naming two pull requests, isn't; one
+    /// that only turns auto-merge off merges nothing.
+    #[test]
+    fn each_merge_a_line_runs_is_read_with_its_pull_request_and_pin() {
+        use super::{pull_merges, PrMerge};
+        let sha = "1111111111111111111111111111111111111111";
+        let merge = |dir: Option<&str>, pull: Option<&str>, repo: Option<&str>| PrMerge {
+            dir: dir.map(PathBuf::from),
+            pull: pull.map(str::to_string),
+            repo: repo.map(str::to_string),
+            pin: Some(sha.into()),
+            rebase: false,
+            admin: false,
+        };
+        assert_eq!(
+            pull_merges(&format!("gh pr merge 7 --squash --match-head-commit {sha}")),
+            vec![Some(merge(None, Some("7"), None))]
+        );
+        assert_eq!(
+            pull_merges(&format!(
+                "cd web && bash -lc 'gh pr merge -R acme/web --match-head-commit={sha} -sd 7'"
+            )),
+            vec![Some(merge(Some("web"), Some("7"), Some("acme/web")))]
+        );
+        assert_eq!(
+            pull_merges(&format!(
+                "gh pr merge https://github.com/acme/web/pull/7 --match-head-commit {sha} --auto"
+            )),
+            vec![Some(merge(
+                None,
+                Some("https://github.com/acme/web/pull/7"),
+                None
+            ))]
+        );
+        let unpinned = pull_merges("gh pr merge --rebase --admin");
+        assert_eq!(
+            unpinned,
+            vec![Some(PrMerge {
+                dir: None,
+                pull: None,
+                repo: None,
+                pin: None,
+                rebase: true,
+                admin: true,
+            })]
+        );
+        assert_eq!(
+            pull_merges("gh pr merge 7 && gh api -X PUT repos/acme/web/pulls/8/merge"),
+            vec![
+                Some(PrMerge {
+                    pin: None,
+                    ..merge(None, Some("7"), None)
+                }),
+                None
+            ]
+        );
+        assert_eq!(pull_merges("gh pr merge 7 --unknown"), vec![None]);
+        assert_eq!(pull_merges("gh pr merge 7 8"), vec![None]);
+        assert!(pull_merges("gh pr view 7 && echo gh pr merge 7").is_empty());
+        assert!(pull_merges("gh pr merge 7 --disable-auto").is_empty());
+        assert!(!super::merges_a_pull("gh pr merge 7 --disable-auto"));
     }
 
     /// A wrapped command is classed by what it runs when that is a risk

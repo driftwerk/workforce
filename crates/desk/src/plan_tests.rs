@@ -1780,3 +1780,162 @@ fn a_review_names_its_pull_request_and_a_full_head() {
     assert_eq!(PrRef::new("Acme", "Web", 42), PrRef::new("acme", "web", 42));
     assert_eq!(PrRef::new("Acme", "Web", 42).owner, "acme");
 }
+
+mod session_merge {
+    use super::*;
+    use crate::computer::boss::PrMerge;
+
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const OLD: &str = "2222222222222222222222222222222222222222";
+
+    fn pinned(pull: &str) -> PrMerge {
+        PrMerge {
+            dir: None,
+            pull: Some(pull.into()),
+            repo: None,
+            pin: Some(HEAD.into()),
+            rebase: false,
+            admin: false,
+        }
+    }
+
+    fn web() -> PrRef {
+        PrRef::new("acme", "web", 7)
+    }
+
+    fn origin() -> Option<String> {
+        Some("git@github.com:Acme/Web.git".into())
+    }
+
+    fn review(at: &str, clean: bool) -> PrReview {
+        PrReview {
+            boss: "desk".into(),
+            pr: web(),
+            head_sha: at.into(),
+            clean,
+            by_session: Uuid::new_v4(),
+            at: Utc::now(),
+            cleared: clean,
+        }
+    }
+
+    /// A merge's pull request is the one its URL names, else its number
+    /// in the repository `-R` names, else in where it runs; pinned to a
+    /// full head, never past protections or by a rebase.
+    #[test]
+    fn a_merge_names_its_pull_request_and_the_head_it_is_pinned_to() {
+        let at = |m: PrMerge| merge_target(&m, origin);
+        assert_eq!(at(pinned("7")), Ok((web(), HEAD.into())));
+        assert_eq!(
+            at(PrMerge {
+                repo: Some("github.com/globex/api".into()),
+                ..pinned("7")
+            }),
+            Ok((PrRef::new("globex", "api", 7), HEAD.into()))
+        );
+        assert_eq!(
+            at(PrMerge {
+                repo: Some("globex/api".into()),
+                ..pinned("https://github.com/acme/web/pull/7")
+            }),
+            Ok((web(), HEAD.into()))
+        );
+        assert_eq!(
+            at(PrMerge {
+                pin: Some(HEAD.to_ascii_uppercase()),
+                ..pinned("7")
+            }),
+            Ok((web(), HEAD.into()))
+        );
+        let refused = |m: PrMerge, said: &str| {
+            let why = at(m).unwrap_err();
+            assert!(why.contains(said), "{why}");
+        };
+        refused(
+            PrMerge {
+                pin: None,
+                ..pinned("7")
+            },
+            "--match-head-commit",
+        );
+        refused(
+            PrMerge {
+                pin: Some(HEAD[..7].into()),
+                ..pinned("7")
+            },
+            "full commit SHA",
+        );
+        refused(
+            PrMerge {
+                pull: None,
+                ..pinned("7")
+            },
+            "by its number",
+        );
+        refused(pinned("{}"), "isn't a pull request's number");
+        refused(
+            PrMerge {
+                admin: true,
+                ..pinned("7")
+            },
+            "--admin",
+        );
+        refused(
+            PrMerge {
+                rebase: true,
+                ..pinned("7")
+            },
+            "never rebases",
+        );
+        let nowhere = merge_target(&pinned("7"), || None).unwrap_err();
+        assert!(nowhere.contains("-R owner/name"), "{nowhere}");
+        let elsewhere =
+            merge_target(&pinned("7"), || Some("https://gitlab.com/acme/web".into())).unwrap_err();
+        assert!(elsewhere.contains("-R owner/name"), "{elsewhere}");
+    }
+
+    /// A merge runs only pinned to the head its boss's newest review was
+    /// recorded at, clean, with every check seen passing there; below
+    /// that, or at another head, why says what is missing.
+    #[test]
+    fn a_merge_runs_only_at_the_head_a_clean_review_and_passing_checks_are_recorded_at() {
+        assert_eq!(merge_gate(&web(), HEAD, Some(&review(HEAD, true))), Ok(()));
+        assert_eq!(
+            merge_gate(&web(), HEAD, None),
+            Err("No review of acme/web#7 is recorded yet.".into())
+        );
+        let stale = merge_gate(&web(), HEAD, Some(&review(OLD, true))).unwrap_err();
+        assert!(
+            stale.starts_with(&format!(
+                "The newest review of acme/web#7 was recorded at {OLD}, not at {HEAD}"
+            )),
+            "{stale}"
+        );
+        let pinned_old = merge_gate(&web(), OLD, Some(&review(HEAD, true))).unwrap_err();
+        assert!(
+            pinned_old.contains(&format!("at {HEAD}, not at {OLD}")),
+            "{pinned_old}"
+        );
+        let changes = merge_gate(&web(), HEAD, Some(&review(HEAD, false))).unwrap_err();
+        assert!(changes.contains("asked for changes"), "{changes}");
+        let unchecked = merge_gate(
+            &web(),
+            HEAD,
+            Some(&PrReview {
+                cleared: false,
+                ..review(HEAD, true)
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            unchecked.contains("hasn't seen its checks pass there yet"),
+            "{unchecked}"
+        );
+        assert_eq!(
+            merge_command(&web(), HEAD),
+            format!("gh pr merge 7 -R acme/web --squash --match-head-commit {HEAD}")
+        );
+        let told = own_merge_refused("No review of acme/web#7 is recorded yet.");
+        assert!(told.ends_with(OWN_MERGE_INSTEAD), "{told}");
+    }
+}
