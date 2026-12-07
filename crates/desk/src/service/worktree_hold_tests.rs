@@ -133,7 +133,9 @@ async fn a_session_in_a_worktree_through_a_link_holds_it() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         crate::worktree::test_repo(repo.path()).await;
         let d = desk(pool, home.path()).await;
-        let tree = crate::worktree::create(repo.path(), "man-3", crate::worktree::OnTaken::Refuse).await.unwrap();
+        let tree = crate::worktree::create(repo.path(), "man-3", crate::worktree::OnTaken::Refuse)
+            .await
+            .unwrap();
         let link = home.path().join("linked");
         std::os::unix::fs::symlink(&tree, &link).unwrap();
         d.create(on(&link, "linked", None), None).await.unwrap();
