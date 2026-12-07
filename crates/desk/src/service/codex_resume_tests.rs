@@ -672,6 +672,7 @@ fn crew_at(d: &Desk, level: &str) {
         name: "Crew".into(),
         scope: crate::scope::Scope::Ungrouped,
         level: level.into(),
+        takes_questions: true,
     }]);
 }
 

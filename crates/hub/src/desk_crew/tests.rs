@@ -2610,6 +2610,7 @@ mod floor {
                     name: "Sarah".into(),
                     scope: Overseen::Group("acme".into()),
                     level: "act".into(),
+                    takes_questions: true,
                 }]);
                 let now = chrono::Utc::now();
                 let view = || {

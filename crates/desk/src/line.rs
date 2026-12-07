@@ -1669,45 +1669,49 @@ pub enum Stance {
     Person,
     /// The person took it back from its boss and runs it themselves.
     TakenBack,
-    /// Its boss, by name, at the level it runs at now.
-    Boss { name: String, level: Level },
+    /// Its boss, by name, at the level it runs at now, and whether it takes
+    /// a turn for what sessions ask it (else their questions go straight to
+    /// the person).
+    Boss {
+        name: String,
+        level: Level,
+        takes_questions: bool,
+    },
 }
 
 /// What an ask that comes back unanswered says after why.
 const ON_YOUR_OWN: &str = "Ask the person in your own terminal, or carry on by your own judgment. Your question is on the person's list in Desk too; if they answer it there, the answer reaches you as a message quoting it.";
 
-impl Stance {
-    /// Whether what it asks "desk" may be answered: not when its boss only
-    /// watches, nor once the person took it back.
-    pub fn answered(&self) -> bool {
-        !matches!(
-            self,
-            Self::TakenBack
-                | Self::Boss {
-                    level: Level::Watch,
-                    ..
-                }
-        )
-    }
+/// What a boss that doesn't take sessions' questions does with them.
+const TO_THE_PERSON: &str =
+    "what you ask \"desk\" goes straight to the person, who answers when they can";
 
+impl Stance {
     /// What it is told of who answers it, in words.
     pub fn said(&self) -> String {
-        let Self::Boss { name, level } = self else {
-            return match self {
-                Self::TakenBack => "Desk no longer runs this session: the person took it back and runs it themselves. What you send Desk is kept, but nobody at Desk answers it; send Desk no more reports or questions, and talk to the person (to: \"you\") or in your own terminal.".into(),
-                _ => "No boss oversees this session on Desk: \"desk\" reaches the person, who answers when they can.".into(),
-            };
-        };
-        let does = match level {
-            Level::Watch => "it only watches this session. It won't answer what you ask \"desk\", allow your requests, nudge, interrupt or restart you, or hand you work: an ask to \"desk\" comes back at once. Ask the person in your own terminal when you need them, or carry on by your own judgment.",
-            Level::Suggest => "it proposes answers and actions to the person and does nothing to this session itself. An answer to what you ask \"desk\" reaches you only once the person accepts it, so it may take a while or not come in time; your requests are the person's to allow.",
-            Level::Act => "it answers what you ask \"desk\" within what the person allowed, and may nudge, interrupt, resume or restart you and allow your requests as far as their settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person.",
-            Level::Full => "it answers every question itself and allows your requests at once, with no restraints but the person's budget and Stop. Merge your own pull request once Desk records a clean review and passing checks at its head; Desk merges it only when you can't.",
-        };
-        format!("Desk's boss, {name}, is on {}: {does}", level.title())
+        match self {
+            Self::Person => "No boss oversees this session on Desk: \"desk\" reaches the person, who answers when they can.".into(),
+            Self::TakenBack => "Desk no longer runs this session: the person took it back and runs it themselves. What you send Desk is kept, but nobody at Desk answers it; send Desk no more reports or questions, and talk to the person (to: \"you\") or in your own terminal.".into(),
+            Self::Boss {
+                name,
+                level,
+                takes_questions,
+            } => {
+                let does = match (level, takes_questions) {
+                    (Level::Watch, _) => "it only watches this session. It won't answer what you ask \"desk\", allow your requests, nudge, interrupt or restart you, or hand you work: an ask to \"desk\" comes back at once. Ask the person in your own terminal when you need them, or carry on by your own judgment.".into(),
+                    (Level::Suggest, true) => "it proposes answers and actions to the person and does nothing to this session itself. An answer to what you ask \"desk\" reaches you only once the person accepts it, so it may take a while or not come in time; your requests are the person's to allow.".into(),
+                    (Level::Suggest, false) => format!("it proposes actions to the person and does nothing to this session itself; {TO_THE_PERSON}, and your requests are the person's to allow."),
+                    (Level::Act, true) => "it answers what you ask \"desk\" where the person lets it (else it proposes its answer to them), and may nudge, interrupt, resume or restart you and allow your requests as far as their settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person.".into(),
+                    (Level::Act, false) => format!("{TO_THE_PERSON}. It may nudge, interrupt, resume or restart you and allow your requests as far as the person's settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person."),
+                    (Level::Full, _) => "it answers every question itself and allows your requests at once, with no restraints but the person's standing directives, budget and Stop. Once a clean review and passing checks are recorded at your pull request's head, Desk sends you the merge command pinned to that head (--match-head-commit): run it yourself. Desk merges it only when you can't.".into(),
+                };
+                format!("Desk's boss, {name}, is on {}: {does}", level.title())
+            }
+        }
     }
 
-    /// What an ask to its boss returns at once when its boss won't answer.
+    /// What an ask to its boss returns at once when its boss won't answer:
+    /// none while it may.
     pub fn unanswered(&self) -> Option<String> {
         match self {
             Self::TakenBack => Some(format!(
@@ -1716,11 +1720,21 @@ impl Stance {
             Self::Boss {
                 name,
                 level: Level::Watch,
+                ..
             } => Some(format!(
                 "Desk is on {} and won't answer: {name} only watches. {ON_YOUR_OWN}",
                 Level::Watch.title()
             )),
             Self::Person | Self::Boss { .. } => None,
+        }
+    }
+
+    /// The level its boss runs at, as an answer from it says: none when
+    /// no boss runs it.
+    pub fn level(&self) -> Option<&'static str> {
+        match self {
+            Self::Boss { level, .. } => Some(level.title()),
+            Self::Person | Self::TakenBack => None,
         }
     }
 }
@@ -2881,9 +2895,10 @@ mod tests {
 
     #[test]
     fn each_level_says_what_its_boss_does_and_only_watching_leaves_an_ask_unanswered() {
-        let at = |level| Stance::Boss {
+        let at = |level, takes_questions| Stance::Boss {
             name: "Sarah".into(),
             level,
+            takes_questions,
         };
         for (level, title, answered) in [
             (Level::Watch, "Watch", false),
@@ -2891,32 +2906,43 @@ mod tests {
             (Level::Act, "Act", true),
             (Level::Full, "Act fully", true),
         ] {
-            let s = at(level);
-            assert!(
-                s.said()
-                    .starts_with(&format!("Desk's boss, Sarah, is on {title}: ")),
-                "{}",
-                s.said()
-            );
-            assert_eq!(s.answered(), answered, "{title}");
-            assert_eq!(s.unanswered().is_none(), answered, "{title}");
+            for takes in [true, false] {
+                let s = at(level, takes);
+                assert!(
+                    s.said()
+                        .starts_with(&format!("Desk's boss, Sarah, is on {title}: ")),
+                    "{}",
+                    s.said()
+                );
+                assert_eq!(s.unanswered().is_none(), answered, "{title}");
+                assert_eq!(s.level(), Some(title));
+            }
         }
-        assert!(at(Level::Watch)
+        assert!(at(Level::Watch, true)
             .unanswered()
             .unwrap()
             .starts_with("Desk is on Watch and won't answer: Sarah only watches. Ask the person in your own terminal, or carry on by your own judgment."));
-        assert!(at(Level::Suggest)
+        assert!(at(Level::Suggest, true)
             .said()
             .contains("only once the person accepts it"));
-        assert!(at(Level::Full).said().contains("no restraints"));
-        assert!(at(Level::Full).said().contains(
-            "Merge your own pull request once Desk records a clean review and passing checks"
+        // Not woken for sessions' questions, it leaves them to the person.
+        for level in [Level::Suggest, Level::Act] {
+            let s = at(level, false).said();
+            assert!(s.contains("goes straight to the person"), "{s}");
+            assert!(!s.contains("it answers"), "{s}");
+        }
+        assert!(at(Level::Act, true)
+            .said()
+            .contains("it answers what you ask"));
+        let full = at(Level::Full, true).said();
+        assert!(full.contains("no restraints but the person's standing directives"));
+        assert!(full.contains(
+            "the merge command pinned to that head (--match-head-commit): run it yourself"
         ));
-        assert!(Stance::Person.answered() && Stance::Person.unanswered().is_none());
+        assert!(Stance::Person.unanswered().is_none() && Stance::Person.level().is_none());
         assert!(Stance::Person
             .said()
             .contains("\"desk\" reaches the person"));
-        assert!(!Stance::TakenBack.answered());
         assert!(Stance::TakenBack
             .said()
             .contains("nobody at Desk answers it"));
@@ -2931,6 +2957,7 @@ mod tests {
         let watch = Stance::Boss {
             name: "Sarah".into(),
             level: Level::Watch,
+            takes_questions: true,
         };
         for t in &TOOLS {
             let d = t.definition(Some(&watch));

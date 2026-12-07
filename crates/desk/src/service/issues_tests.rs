@@ -142,6 +142,7 @@ async fn a_bossed_group_is_a_boundary_even_when_sessions_reach_all() {
             name: "Ann".into(),
             scope: crate::scope::Scope::Group("g-acme".into()),
             level: "act".into(),
+            takes_questions: true,
         }]);
         assert_eq!(
             targets(&d, &outside.id.to_string()).await,
@@ -158,6 +159,7 @@ fn boss_of(group: &str) -> crate::service::Boss {
         name: group.into(),
         scope: crate::scope::Scope::Group(group.into()),
         level: "act".into(),
+        takes_questions: true,
     }
 }
 

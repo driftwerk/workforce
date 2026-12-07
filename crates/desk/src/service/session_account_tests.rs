@@ -245,6 +245,7 @@ async fn start_with(
         name: "Desk".into(),
         scope: Scope::Ungrouped,
         level: "act".into(),
+        takes_questions: true,
     }]);
     (d, r.id, cancel)
 }
@@ -688,6 +689,7 @@ async fn an_open_exchange_is_kept_mid_turn_and_the_turns_end_refreshes_the_accou
             name: "Desk".into(),
             scope: Scope::Ungrouped,
             level: "act".into(),
+            takes_questions: true,
         }]);
         let open = || async {
             let client = store.pool().get().await.unwrap();
@@ -1454,6 +1456,7 @@ async fn an_idle_sessions_restart_or_reread_says_nothing_new() {
             name: "Desk".into(),
             scope: Scope::Ungrouped,
             level: "act".into(),
+            takes_questions: true,
         }]);
         harvested(&store, id, &[exchange("x1", 60 * 24 * 3, &"Shipped it. ".repeat(40), 2)]).await;
         let first = d.account_refresh(id, Moment::TurnEnd).await.unwrap().unwrap();

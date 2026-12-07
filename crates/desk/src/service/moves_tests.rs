@@ -32,6 +32,7 @@ fn boss(agent: &str, name: &str, scope: Scope, level: &str) -> Boss {
         name: name.into(),
         scope,
         level: level.into(),
+        takes_questions: true,
     }
 }
 
