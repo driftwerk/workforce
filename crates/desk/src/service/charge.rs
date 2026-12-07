@@ -433,21 +433,25 @@ impl Desk {
         *self.0.full_judge.lock() = Some(judge);
     }
 
-    /// Where `boss` acts fully now; nowhere when it doesn't. A boss served
-    /// from a grant is judged afresh, each time ([`charge::FullJudge`]).
+    /// Where `boss` acts fully now; nowhere when it doesn't.
     pub(crate) fn full_of(&self, boss: &str) -> charge::FullGrant {
+        self.full_grant(boss).unwrap_or_default()
+    }
+
+    /// Whether `boss` acts fully now.
+    pub fn acts_fully(&self, boss: &str) -> bool {
+        self.full_grant(boss).is_some()
+    }
+
+    /// Where `boss` acts fully now, when it does: a boss served from a
+    /// grant judged afresh, each time ([`charge::FullJudge`]), the hub's
+    /// own as it last said.
+    fn full_grant(&self, boss: &str) -> Option<charge::FullGrant> {
         if crate::grant::is_served(boss) {
             let judge = self.0.full_judge.lock().clone();
-            return judge.and_then(|j| j.full_of(boss)).unwrap_or_default();
+            return judge.and_then(|j| j.full_of(boss));
         }
-        self.0
-            .state
-            .lock()
-            .charges
-            .full
-            .get(boss)
-            .cloned()
-            .unwrap_or_default()
+        self.0.state.lock().charges.full.get(boss).cloned()
     }
 
     /// Whether `boss` acts fully in the repository session `id` works in:
@@ -1070,20 +1074,6 @@ impl Desk {
             .await
             .unwrap_or(false)
             .then(crate::plan::default_push_refused)
-    }
-
-    /// Whether `boss` acts fully now: a boss served from a grant judged
-    /// afresh ([`charge::FullJudge`]), the hub's own as it last said.
-    pub fn acts_fully(&self, boss: &str) -> bool {
-        match crate::grant::is_served(boss) {
-            true => self
-                .0
-                .full_judge
-                .lock()
-                .clone()
-                .is_some_and(|j| j.full_of(boss).is_some()),
-            false => self.0.state.lock().charges.full.contains_key(boss),
-        }
     }
 
     /// The boss acting fully that has `id` while the person isn't in it.

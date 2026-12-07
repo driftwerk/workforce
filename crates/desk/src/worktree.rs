@@ -64,8 +64,7 @@ pub enum Unmade {
 }
 
 /// What [`create`] does when `branch`'s worktree folder is held by
-/// something else and the branch has no worktree of its own elsewhere
-/// under `.worktrees/`.
+/// something else and the branch has no worktree of its own beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnTaken {
     /// It is [`Unmade::Taken`].
@@ -138,11 +137,11 @@ impl Place {
 
 /// `branch`'s worktree, `<repo>/.worktrees/<slug>`: the one there already
 /// when it is that branch's, as git lists it (its uncommitted work kept),
-/// or the branch's own elsewhere under `.worktrees/`; else made (new from
-/// HEAD, or the existing branch), over git's entry for a folder deleted by
-/// hand. A folder there that isn't, a locked entry, or the branch checked
-/// out outside `.worktrees/`, is as `on_taken` says. Beside, a folder taken
-/// between finding it and making it is found afresh once.
+/// or the branch's own beside it (`<slug>-N`, as [`OnTaken::Beside`] makes
+/// it); else made (new from HEAD, or the existing branch), over git's entry
+/// for a folder deleted by hand. A folder there that isn't, a locked entry,
+/// or the branch checked out elsewhere, is as `on_taken` says. Beside, a
+/// folder taken between finding it and making it is found afresh once.
 pub async fn create(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<PathBuf, Unmade> {
     match (place(cwd, branch, on_taken).await?.make().await, on_taken) {
         (Err(Unmade::Taken(_)), OnTaken::Beside) => {
@@ -164,6 +163,10 @@ pub async fn place(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<Place,
             ..w
         })
         .collect();
+    let on_branch = |p: &Path| {
+        list.iter()
+            .any(|w| !w.gone && w.branch.as_deref() == Some(branch) && w.path == canonical(p))
+    };
     let at = |path: PathBuf| {
         let standing = standing(&list, &canonical(&path), path.exists(), branch);
         Place::at(&root, branch, path, standing)
@@ -172,26 +175,23 @@ pub async fn place(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<Place,
         Ok(place) => return Ok(place),
         Err(why) => why,
     };
-    let trees = root.join(".worktrees");
-    let in_trees = canonical(&trees);
-    let own = list
+    let name = slug(branch);
+    let beside: Vec<PathBuf> = (2..=FRESH_TRIES)
+        .map(|n| root.join(".worktrees").join(format!("{name}-{n}")))
+        .collect();
+    // A branch git keeps checked out elsewhere has no other folder.
+    let held = list
         .iter()
-        .filter(|w| {
-            !w.gone
-                && w.branch.as_deref() == Some(branch)
-                && w.path.parent() == Some(in_trees.as_path())
-        })
-        .find_map(|w| w.path.file_name());
-    match (own, on_taken) {
-        (Some(name), _) => at(trees.join(name)).map_err(Unmade::Taken),
+        .any(|w| w.branch.as_deref() == Some(branch) && (!w.gone || w.locked));
+    match (beside.iter().find(|p| on_branch(p)), on_taken) {
+        (Some(own), _) => at(own.clone()).map_err(Unmade::Taken),
         (None, OnTaken::Refuse) => Err(Unmade::Taken(why)),
-        (None, OnTaken::Beside) => {
-            let name = slug(branch);
-            (2..=FRESH_TRIES)
-                .map(|n| trees.join(format!("{name}-{n}")))
-                .find_map(|path| at(path).ok())
-                .ok_or(Unmade::Taken(why))
-        }
+        (None, OnTaken::Beside) if held => Err(Unmade::Taken(why)),
+        (None, OnTaken::Beside) => beside.into_iter().find_map(|p| at(p).ok()).ok_or_else(|| {
+            Unmade::Taken(format!(
+                "{why}; nor is any of {name}-2 to {name}-{FRESH_TRIES} beside it free"
+            ))
+        }),
     }
 }
 
@@ -1000,6 +1000,38 @@ mod tests {
         let root = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"]).await.unwrap());
         assert!(!root.join(".worktrees/man-4").exists());
         assert!(!root.join(".worktrees/man-4-2").exists());
+    }
+
+    /// A branch checked out under `.worktrees/` in a folder Desk didn't
+    /// name is not taken as its own; with every folder beside its own taken,
+    /// a start beside says so.
+    #[tokio::test]
+    async fn only_desks_own_names_are_found_and_beside_runs_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        test_repo(repo).await;
+        let root = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"]).await.unwrap());
+        let scratch = root.join(".worktrees/scratch");
+        git(
+            &root,
+            &["worktree", "add", "-b", "man-5", &scratch.to_string_lossy()],
+        )
+        .await
+        .unwrap();
+        let why = taken(create(repo, "man-5", OnTaken::Refuse).await.unwrap_err());
+        assert!(why.contains("man-5 is checked out already in"), "{why}");
+
+        let all = std::iter::once("man-6".to_string())
+            .chain((2..=FRESH_TRIES).map(|n| format!("man-6-{n}")));
+        for plain in all {
+            std::fs::create_dir_all(root.join(".worktrees").join(plain)).unwrap();
+        }
+        let why = taken(create(repo, "man-6", OnTaken::Beside).await.unwrap_err());
+        assert!(
+            why.contains("isn't a worktree")
+                && why.contains(&format!("man-6-2 to man-6-{FRESH_TRIES} beside it")),
+            "{why}"
+        );
     }
 
     /// A worktree whose folder was deleted but that git still lists is made

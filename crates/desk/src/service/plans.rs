@@ -3805,11 +3805,9 @@ impl Desk {
         }
         // Its own worktree there, when another of the plan's tickets works
         // in the same folder: the machine makes it, beside a folder held by
-        // something else for a boss that acts fully. A Desk there older than
-        // that refuses it as taken, and it is tried again.
+        // something else when it judges the boss acts fully there.
         if worktree {
             body["worktree"] = branch_for(&key).into();
-            body["worktreeBeside"] = self.acts_fully(&boss.id).into();
         }
         // Held there for its boss, its boss's own earlier session of it
         // resting in that worktree gives way, as here; a Desk there older

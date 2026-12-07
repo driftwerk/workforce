@@ -671,9 +671,9 @@ pub struct NewSession {
     #[serde(default)]
     pub fresh_worktree: bool,
     /// `worktree`'s folder held by something else: made beside it
-    /// ([`crate::worktree::OnTaken::Beside`]), not refused, as for a boss
-    /// that acts fully.
-    #[serde(default)]
+    /// ([`crate::worktree::OnTaken::Beside`]), not refused. Desk's own word
+    /// for a boss that acts fully, never a caller's.
+    #[serde(skip)]
     pub worktree_beside: bool,
     #[serde(default)]
     pub prompt: Option<String>,
@@ -746,6 +746,17 @@ pub enum Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Going around a taken worktree is Desk's word, never a caller's.
+    #[test]
+    fn a_start_cant_ask_to_go_around_a_taken_worktree() {
+        let new: NewSession = serde_json::from_value(serde_json::json!({
+            "engine": "claude", "name": "des-1", "cwd": "/x", "worktree": "des-1",
+            "worktreeBeside": true, "worktree_beside": true,
+        }))
+        .unwrap();
+        assert!(!new.worktree_beside);
+    }
 
     #[test]
     fn a_session_moved_to_another_folder_loses_the_persons_choice() {

@@ -336,6 +336,12 @@ impl Desk {
                 ))),
             };
         }
+        // Its worktree's folder held by something else is gone around for a
+        // boss acting fully here.
+        let new = crate::model::NewSession {
+            worktree_beside: self.acts_fully(&party.id),
+            ..new
+        };
         // Its plan starting it again in its worktree: its boss's own earlier
         // session of it resting there gives way, as on the boss's own
         // computer ([`Desk::free_resting`]).
