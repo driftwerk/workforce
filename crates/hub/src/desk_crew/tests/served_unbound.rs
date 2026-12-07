@@ -268,6 +268,7 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
         let link = uuid::Uuid::new_v4();
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let up = crew.decide_up(vec![(link, BOSS.into(), "acme".into())], tx);
+        let _connected = crew.remote_up(vec![BOSS.into()]);
         let asked = ask(&url, "git push --force origin main");
         let a1 = pending(&d, started, "git push --force origin main").await;
         let f = decide_frame(&mut rx).await;
@@ -316,7 +317,7 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
         let a3 = pending(&d, started, "make release").await;
         fail_round(&crew, &up, &mut rx).await;
         let f = decide_frame(&mut rx).await;
-        assert!(d.view(started).unwrap().waits_on_you.is_none());
+        assert_eq!(d.view(started).unwrap().waits_on_you, None);
         assert!(d.view(started).unwrap().pending.is_some_and(|p| p.id == a3));
         crew.decided(&up, &answer(&f, "ALLOW: release it"));
         let answered = asked.await.unwrap();

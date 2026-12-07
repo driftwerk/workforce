@@ -433,11 +433,15 @@ async fn a_request_its_boss_cant_decide_lets_its_session_go_on_and_tells_the_per
             "decided again each time, tried twice"
         );
         assert!(d.view(s.id).unwrap().pending.is_none(), "nothing waits");
-        assert!(
-            d.view(s.id).unwrap().waits_on_you.is_none(),
+        assert_eq!(
+            d.view(s.id).unwrap().waits_on_you,
+            None,
             "never the person's to answer"
         );
-        let items = undecided_items(&d, "desk").await;
+        let items = eventually("the person told", async || {
+            Some(undecided_items(&d, "desk").await).filter(|i| !i.is_empty())
+        })
+        .await;
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(
             items[0].text.contains("make deploy-staging") && items[0].text.contains("To fix it"),
@@ -450,13 +454,15 @@ async fn a_request_its_boss_cant_decide_lets_its_session_go_on_and_tells_the_per
             .expect("answered once it can't be decided")
             .unwrap();
         assert_eq!(behavior(&answer), "deny", "{answer}");
-        let items = undecided_items(&d, "desk").await;
+        let items = eventually("its item kept current", async || {
+            let items = undecided_items(&d, "desk").await;
+            items
+                .iter()
+                .any(|i| i.text.contains("make deploy-preview"))
+                .then_some(items)
+        })
+        .await;
         assert_eq!(items.len(), 1, "one item a boss: {items:?}");
-        assert!(
-            items[0].text.contains("make deploy-preview"),
-            "kept current: {}",
-            items[0].text
-        );
 
         decides(&llm, "touch /srv/acme/ready", "ALLOW: it marks its work").await;
         let answer = tokio::time::timeout(within, asked(&url, "touch /srv/acme/ready"))
