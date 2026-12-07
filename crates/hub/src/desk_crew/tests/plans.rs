@@ -4075,6 +4075,96 @@ async fn at_act_fully_a_machine_ticket_whose_worktree_is_taken_is_tried_again() 
     .await;
 }
 
+/// The boss's own start of a session on a new branch whose worktree folder
+/// holds another branch's work: refused as taken at Act; at Act fully,
+/// started beside it on its own branch, what was there left as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_fully_the_bosss_start_goes_around_a_worktree_held_by_another_branch() {
+    for full in [false, true] {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let repo = base.join("crm");
+            let held = repo.join(".worktrees/fix-login");
+            std::fs::create_dir(&repo).unwrap();
+            for args in [
+                vec!["init", "-q", "-b", "main"],
+                vec![
+                    "-c",
+                    "user.email=d@e",
+                    "-c",
+                    "user.name=d",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ],
+                vec![
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "someone-else",
+                    &held.to_string_lossy(),
+                ],
+            ] {
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(&args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
+            std::fs::write(held.join("theirs.rs"), "fn theirs() {}").unwrap();
+            let level = if full { "full" } else { "act" };
+            let config = format!(
+                "[oversight]\nenabled = true\nlevel = \"{level}\"\n[oversight.act]\nhand_out_work = true\n"
+            );
+            let (overseer, state, d, _llm) = hub_with(&base, pool, &config).await;
+            let _crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+            eventually("its level", async || {
+                (d.acts_fully(overseer.agent_id.as_str()) == full).then_some(())
+            })
+            .await;
+            let tool = eventually("its start tool", async || {
+                overseer.tools.get("crew.start_session")
+            })
+            .await;
+            let r = tool
+                .execute(json!({
+                    "folder": repo.to_string_lossy(), "goal": "Fix the login race",
+                    "worktree": "fix-login", "reason": "Sam asked",
+                }))
+                .await
+                .unwrap();
+            match full {
+                false => {
+                    assert!(!r.success, "{r:?}");
+                    assert!(format!("{r:?}").contains("on someone-else"), "{r:?}");
+                }
+                true => {
+                    assert!(r.success, "{r:?}");
+                    let v = eventually("its session", async || {
+                        d.list()
+                            .into_iter()
+                            .find(|v| v.goal == "Fix the login race")
+                    })
+                    .await;
+                    assert_eq!(Path::new(&v.cwd), held.with_file_name("fix-login-2"));
+                    assert_eq!(v.branch.as_deref(), Some("fix-login"));
+                }
+            }
+            assert_eq!(
+                std::fs::read_to_string(held.join("theirs.rs")).unwrap(),
+                "fn theirs() {}"
+            );
+        })
+        .await;
+    }
+}
+
 /// A machine ticket whose starts keep being refused is tried again later
 /// each time, and its plan pauses at the fifth.
 #[tokio::test(flavor = "multi_thread")]
