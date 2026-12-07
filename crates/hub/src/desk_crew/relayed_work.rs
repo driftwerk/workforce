@@ -1298,7 +1298,7 @@ impl CrewHub {
             }
         };
         let reply = ran.as_ref().map(|r| r.answer.as_str()).map_err(|_| ());
-        for (ask, settled) in open.iter().zip(settle(reply, open.len())) {
+        for (ask, settled) in open.iter().zip(settle(reply, open.len(), false)) {
             let (tool, input) = match settled {
                 Settle::Answer(message) => {
                     let reason = match workforce_desk::crew::one_line(&message, 200) {
@@ -1317,6 +1317,10 @@ impl CrewHub {
                     "crew.escalate",
                     json!({"message_id": ask.to_string(), "reason": why}),
                 ),
+                Settle::Again => {
+                    unsettled.push(*ask);
+                    continue;
+                }
             };
             if !self.relay_settle(agent, o, k, tool, input).await {
                 unsettled.push(*ask);

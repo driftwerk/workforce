@@ -1295,7 +1295,7 @@ async fn a_question_to_a_boss_its_session_left_goes_to_the_person() {
         ask.asked = Some(Asked::Open);
         ask.group = Some("acme".into());
         c.d.store().put_line(&ask).await.unwrap();
-        c.crew.answer_line(id, vec![ask.clone()], vec![]).await;
+        c.crew.answer_line(id, vec![ask.clone()], vec![], 0).await;
         let now = c.d.store().line_message(ask.id).await.unwrap().unwrap();
         assert!(
             matches!(now.asked, Some(Asked::Escalated | Asked::Lapsed)),

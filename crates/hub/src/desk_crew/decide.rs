@@ -37,10 +37,9 @@ use workforce_desk::computer::boss::Class;
 use workforce_desk::crew::{By, Kind, Party};
 use workforce_desk::decision::{BossDecision, How, Need};
 use workforce_desk::model::{DeskEvent, PendingApproval, SessionView};
-use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
-use workforce_desk::open_item_store::Opened;
 
 use super::actions::Action;
+use super::down::Stuck;
 use super::left::Left;
 use super::read_only::read_only_in;
 use super::remote_decide::Undecided;
@@ -986,10 +985,11 @@ impl CrewHub {
             Some(v) => v,
             None if !still() => return Outcome::NotOurs,
             None => {
-                // A boss whose calls already keep failing isn't waited on
-                // again for each new request: one round, then it goes on.
+                // A boss whose calls already keep failing, or that is down,
+                // isn't waited on again for each new request: one round,
+                // then it goes on.
                 let failures = match undecided {
-                    Undecided::Passing if self.cant_decide.lock().contains(boss) => RETRIES,
+                    Undecided::Passing if self.known_stuck(boss) => RETRIES,
                     Undecided::Passing => self.failed_again(p.id),
                     _ => RETRIES,
                 };
@@ -1302,6 +1302,13 @@ impl CrewHub {
         chrono::Utc::now() - p.since < DECIDING || self.undecided.lock().contains_key(&p.id)
     }
 
+    /// Whether `boss` is known not to decide now: its calls kept failing,
+    /// or it is down ([`super::down`]).
+    fn known_stuck(&self, boss: &str) -> bool {
+        let failing = self.cant_decide.lock().contains(boss);
+        failing || self.boss_down(boss).is_some()
+    }
+
     /// One more failure in a row of request `approval`'s decision call: how
     /// many now.
     fn failed_again(&self, approval: Uuid) -> u32 {
@@ -1366,21 +1373,14 @@ impl CrewHub {
             "{headline}: {failed}.\n\nLatest: {session} asked for {ask}. It goes on with \
              everything else, and {then}.\n\nTo fix it: {fix}."
         );
-        let mut new = NewItem::ask(boss, OpenKind::Ask, None, &text);
-        new.dedupe_key = undecided_key(boss, undecided);
-        new.layout.question = Some(headline);
-        new.holding_up = Some(holding_up);
-        new.cant_decide = Some(why);
-        match self.desk.store().item_open(&new).await {
-            Ok(Opened::New(i)) => {
-                self.post_item(boss, &i, super::items::needs_you(&i), Vec::new())
-                    .await;
-            }
-            Ok(Opened::Again(_)) => {}
-            Err(e) => {
-                tracing::warn!(%boss, error = %format!("{e:#}"), "telling the person a boss can't decide failed");
-            }
-        }
+        let stuck = Stuck {
+            key: undecided_key(boss, undecided),
+            headline,
+            text,
+            holding_up,
+            why,
+        };
+        self.raise_stuck(boss, stuck).await;
     }
 
     /// `boss`'s decision calls go through again: its items saying they
@@ -1388,18 +1388,11 @@ impl CrewHub {
     async fn decides_again(&self, boss: &str) {
         self.cant_decide.lock().remove(boss);
         for undecided in [Undecided::Passing, Undecided::Never] {
-            if let Err(e) = self
-                .desk
-                .store()
-                .item_close_of_key(
-                    &undecided_key(boss, undecided),
-                    ClosedBy::Boss,
-                    "Its decisions go through again.",
-                )
-                .await
-            {
-                tracing::info!(%boss, error = %format!("{e:#}"), "a boss's item saying it can't decide wasn't closed");
-            }
+            self.unstuck(
+                &undecided_key(boss, undecided),
+                "Its decisions go through again.",
+            )
+            .await;
         }
     }
 

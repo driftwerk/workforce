@@ -41,6 +41,7 @@ pub(crate) mod decide;
 mod decisions;
 mod deliver;
 mod directives;
+mod down;
 mod extras;
 mod find;
 mod github;
@@ -194,6 +195,14 @@ pub struct CrewHub {
     /// through: what they are asked meanwhile isn't decided again
     /// ([`decide`]).
     cant_decide: Mutex<HashSet<String>>,
+    /// Each boss's own turns failed in a row, why the last did, and when
+    /// ([`down`]).
+    turns_failing: Mutex<HashMap<String, (u32, String, std::time::Instant)>>,
+    /// Each plan's turns failed in a row at Act fully, tried again.
+    plan_turns_failed: Mutex<HashMap<uuid::Uuid, u32>>,
+    /// The waits an Act fully boss was woken for, by their key: how often,
+    /// and when last ([`waiting`]).
+    waits_woken: Mutex<HashMap<String, (u32, chrono::DateTime<chrono::Utc>)>>,
     /// Held shared by each decision kept, from its time to its row being
     /// written; taken whole by an update before it reads decisions up to a
     /// time ([`decisions::Kept`]).
@@ -862,6 +871,9 @@ impl CrewHub {
             served_deciding: Mutex::default(),
             undecided: Mutex::default(),
             cant_decide: Mutex::default(),
+            turns_failing: Mutex::default(),
+            plan_turns_failed: Mutex::default(),
+            waits_woken: Mutex::default(),
             keeping: decisions::Kept::default(),
             relayed: Mutex::default(),
             work_homes: Mutex::default(),
