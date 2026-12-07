@@ -28,7 +28,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # Slack transport (behind feature flag)
 reqwest = { workspace = true, optional = true }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"], optional = true }
-tokio-tungstenite = { version = "0.28", features = ["native-tls"], optional = true }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"], optional = true }
 futures = { version = "0.3", optional = true }
 lru = { workspace = true, optional = true }
 
