@@ -47,6 +47,23 @@ pub(super) fn stopped(e: &eyre::Report) -> bool {
     e.chain().any(|c| c.is::<TurnStopped>())
 }
 
+/// What a crew turn the plan guard held fails with: why, as it says.
+#[derive(Debug)]
+struct HeldByPlan(String);
+
+impl std::fmt::Display for HeldByPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HeldByPlan {}
+
+/// Whether `e` is a crew turn the plan guard held.
+pub(super) fn held(e: &eyre::Report) -> bool {
+    e.chain().any(|c| c.is::<HeldByPlan>())
+}
+
 /// What a message of the DM that someone other than the person sent on is
 /// marked with, before its own id: never read as the person's words.
 pub(super) const SENT_ON_MARK: &str = "desk-sent-on:";
@@ -291,7 +308,7 @@ impl CrewHub {
                 model: model.as_deref(),
             };
             if let Some(why) = Box::pin(self.held_by_plan(service, owner, work, on)).await {
-                return Err(eyre::eyre!(why));
+                return Err(eyre::Report::new(HeldByPlan(why)));
             }
         }
         let progress = Box::pin(workforce_common::work_use::within_opt(

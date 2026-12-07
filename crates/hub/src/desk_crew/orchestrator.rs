@@ -426,14 +426,15 @@ impl CrewHub {
             // A turn that came through stands; one stopped for its time is a
             // failure, never the person's Stop.
             let ran = match ran {
-                Err(Ran::Stopped) if stopped => Err(Ran::Failed(format!(
-                    "it ran past {TURN_MINUTES} minutes and was stopped"
-                ))),
+                Err(Ran::Stopped) if stopped => {
+                    let why = format!("it ran past {TURN_MINUTES} minutes and was stopped");
+                    self.turn_went(boss, Some(&why));
+                    Err(Ran::Failed(why))
+                }
                 ran => ran,
             };
             match ran {
                 Ok(()) => {
-                    self.turn_went(boss, None);
                     self.delivered(&batch).await;
                     let mut all = self.notices.0.lock();
                     let q = all.entry(key.clone()).or_default();
@@ -465,7 +466,6 @@ impl CrewHub {
                     return;
                 }
                 Err(Ran::Failed(e)) => {
-                    self.turn_went(boss, Some(&e));
                     let failures = {
                         let mut all = self.notices.0.lock();
                         let q = all.entry(key.clone()).or_default();
@@ -541,6 +541,7 @@ impl CrewHub {
                 ran
             })
             .await;
+        self.turn_ran(&id, &ran);
         match ran {
             Ok((_, reply)) => {
                 record.reply = Some(reply);

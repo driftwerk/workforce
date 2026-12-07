@@ -138,6 +138,50 @@ async fn at_act_fully_a_question_whose_line_turn_failed_is_asked_again_not_given
     .await;
 }
 
+/// A plan proposed for `goal`, as the boss proposes it.
+async fn proposed(d: &Desk, dir: &std::path::Path, goal: &str) -> uuid::Uuid {
+    d.propose_plan(
+        NewPlan {
+            draft: Draft {
+                goal: goal.into(),
+                tickets: vec![DraftTicket {
+                    title: "Fix the flaky test".into(),
+                    folder: dir.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+            },
+            board: None,
+            parallel: None,
+            engine: workforce_desk::engine::Engine::Claude,
+            group: None,
+            budget: None,
+            result: None,
+            goal_ticket: None,
+        },
+        &workforce_desk::crew::Party::manager("desk", "Desk"),
+        &By::manager("desk", "Desk", "Sam asked for a green suite."),
+    )
+    .await
+    .unwrap()
+    .summary
+    .plan
+    .id
+}
+
+/// The open item keyed `key`, once it opens: within a minute.
+async fn opened(d: &Desk, key: &str) -> OpenItem {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(i) = item(d, key).await {
+                return i;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the person told")
+}
+
 /// The 7 Dec case: a plan's turn that fails is told again after a wait;
 /// failing on, the person gets one item saying what is stuck, why and the
 /// fix; it is still told again, and the turn that runs closes the item.
@@ -146,31 +190,7 @@ async fn at_act_fully_a_failed_plan_turn_is_told_again_and_the_person_told_once_
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (_overseer, crew, d, llm) = overseeing(dir.path(), pool, "ok", FULL, &[]).await;
-        let p = d
-            .propose_plan(
-                NewPlan {
-                    draft: Draft {
-                        goal: "Make the suite green".into(),
-                        tickets: vec![DraftTicket {
-                            title: "Fix the flaky test".into(),
-                            folder: dir.path().to_string_lossy().into_owned(),
-                            ..Default::default()
-                        }],
-                    },
-                    board: None,
-                    parallel: None,
-                    engine: workforce_desk::engine::Engine::Claude,
-                    group: None,
-                    budget: None,
-                    result: None,
-                    goal_ticket: None,
-                },
-                &workforce_desk::crew::Party::manager("desk", "Desk"),
-                &By::manager("desk", "Desk", "Sam asked for a green suite."),
-            )
-            .await
-            .unwrap();
-        let id = p.summary.plan.id;
+        let id = proposed(&d, dir.path(), "Make the suite green").await;
         let key = format!("plan_turns:{id}");
         failing(&llm, PLAN, u64::from(super::super::down::DOWN_AFTER)).await;
         crew.plan_turn(id, vec!["MAN-1 is done.".into()]).await;
@@ -180,16 +200,7 @@ async fn at_act_fully_a_failed_plan_turn_is_told_again_and_the_person_told_once_
         .await;
         // Told again after each wait and its plan's gathering: up to a
         // minute in all.
-        let stuck = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                if let Some(i) = item(&d, &key).await {
-                    return i;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("the person told");
+        let stuck = opened(&d, &key).await;
         assert!(
             stuck.text.contains("Make the suite green") && stuck.text.contains("To fix it"),
             "{}",
@@ -206,6 +217,32 @@ async fn at_act_fully_a_failed_plan_turn_is_told_again_and_the_person_told_once_
         .await
         .expect("its item closed by a turn that ran");
         assert!(sent(&llm, &[PLAN, "MAN-1 is done."]).await > told);
+    })
+    .await;
+}
+
+/// A plan dropped while its turns keep failing has nothing left stuck:
+/// its item closes, though its boss's model never came back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_dropped_while_its_turns_fail_closes_its_item() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, llm) = overseeing(dir.path(), pool, "ok", FULL, &[]).await;
+        let id = proposed(&d, dir.path(), "Retire the old queue").await;
+        let key = format!("plan_turns:{id}");
+        failing(&llm, PLAN, 1_000).await;
+        crew.plan_turn(id, vec!["MAN-2 is done.".into()]).await;
+        opened(&d, &key).await;
+        d.drop_plan(id, workforce_desk::OnDrop::Leave, &By::you())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while item(&d, &key).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("its item closed once its plan was dropped");
     })
     .await;
 }

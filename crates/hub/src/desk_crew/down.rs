@@ -45,12 +45,15 @@ impl CrewHub {
     }
 
     /// [`Self::turn_went`] for a turn of `boss`'s that `ran`: one the
-    /// person stopped, or that didn't start for another turn running, says
-    /// nothing of its model.
+    /// person stopped, or that didn't start for another turn running or the
+    /// plan guard, says nothing of its model.
     pub(super) fn turn_ran<T>(&self, boss: &str, ran: &eyre::Result<T>) {
         match ran {
             Ok(_) => self.turn_went(boss, None),
-            Err(e) if super::deliver::stopped(e) || e.chain().any(|c| c.is::<TurnBusy>()) => {}
+            Err(e)
+                if super::deliver::stopped(e)
+                    || super::deliver::held(e)
+                    || e.chain().any(|c| c.is::<TurnBusy>()) => {}
             Err(e) => self.turn_went(boss, Some(&format!("{e:#}"))),
         }
     }
