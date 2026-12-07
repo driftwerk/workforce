@@ -362,6 +362,7 @@ fn chat_progress(
         ProgressEvent::Response { ref text } => {
             delivery.delivers_response().then(|| ChatProgress::Message {
                 text: scrub_text(text),
+                check_in: false,
             })
         }
         ProgressEvent::CompactStart => Some(ChatProgress::CompactStart),
@@ -416,6 +417,8 @@ fn chat_progress(
             desk.then_some(ChatProgress::SlowModelRetry { model })
         }
         ProgressEvent::Snapshot(snapshot) => desk.then_some(ChatProgress::Snapshot(snapshot)),
+        ProgressEvent::Progress(progress) => desk.then_some(ChatProgress::Progress(progress)),
+        ProgressEvent::Session(_) | ProgressEvent::Usage { .. } => None,
         ProgressEvent::File(file) => desk.then_some(ChatProgress::File(file)),
         ProgressEvent::SecretConsumed { .. } => None,
         ProgressEvent::ApprovalResolved { .. } => None,
@@ -423,6 +426,7 @@ fn chat_progress(
         // Periodic progress check-in — surface as a durable message.
         ProgressEvent::CheckIn { note } => Some(ChatProgress::Message {
             text: scrub_text(&note),
+            check_in: true,
         }),
     }
 }
@@ -701,9 +705,11 @@ mod after_answer_tests {
                 since: chrono::Utc::now(),
                 status: workforce_common::channels::desk::TurnPhase::Thinking,
                 text: String::new(),
+                progress: None,
             })
         };
-        for event in [waiting(), switching(), snapshot()] {
+        let card = || ProgressEvent::Progress(Default::default());
+        for event in [waiting(), switching(), snapshot(), card()] {
             assert!(chat_progress(event, &delivery, &mut String::new(), false).is_none());
         }
         assert!(matches!(
@@ -721,6 +727,25 @@ mod after_answer_tests {
             chat_progress(snapshot(), &delivery, &mut String::new(), true),
             Some(ChatProgress::Snapshot(_))
         ));
+        assert!(matches!(
+            chat_progress(card(), &delivery, &mut String::new(), true),
+            Some(ChatProgress::Progress(_))
+        ));
+    }
+
+    /// A check-in goes to every gateway as the message it always was, marked
+    /// so one serving a Desk that shows the turn's card keeps it off the chat.
+    #[test]
+    fn a_check_in_is_a_message_marked_as_one() {
+        let note = || ProgressEvent::CheckIn {
+            note: "⏳ Still working".into(),
+        };
+        for desk in [false, true] {
+            assert!(matches!(
+                chat_progress(note(), &AnswerDelivery::default(), &mut String::new(), desk),
+                Some(ChatProgress::Message { check_in: true, ref text }) if text == "⏳ Still working"
+            ));
+        }
     }
 }
 
