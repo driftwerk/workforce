@@ -13,7 +13,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use workforce_agent::tools::access::{ToolAccess, ToolAccessSnapshot};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_common::settings::{McpAuthBinding, McpAuthConfig, McpServerConfig};
-use workforce_hub::mcp_servers::{McpServerManager, McpToolAccess};
+use workforce_hub::hosts::McpHost;
+use workforce_hub::mcp_servers::{McpServerManager, McpToolAccess, ShadowSettings};
 use workforce_hub::vault::Vault;
 use workforce_mcp_store::{InstalledVia, McpServerStore};
 use workforce_oauth_client::InMemoryOAuthStateStore;
@@ -139,6 +140,7 @@ fn pat_cfg(uri: &str, fallback: bool) -> McpServerConfig {
         refresh_interval_secs: 3600,
         shadows: vec!["linear_*".to_string()],
         fallback_to_builtin: fallback,
+        builtin_when_signed_in: false,
         tools_allow: Vec::new(),
         tools_deny: Vec::new(),
         workspace: None,
@@ -163,6 +165,7 @@ fn oauth_cfg(uri: &str, fallback: bool) -> McpServerConfig {
         refresh_interval_secs: 3600,
         shadows: vec!["linear_*".to_string()],
         fallback_to_builtin: fallback,
+        builtin_when_signed_in: false,
         tools_allow: Vec::new(),
         tools_deny: Vec::new(),
         workspace: None,
@@ -283,7 +286,7 @@ async fn snapshot_as_user(access: &McpToolAccess, uid: &str) -> ToolAccessSnapsh
 }
 
 #[tokio::test]
-async fn oauth_user_without_token_no_fallback_hides_builtins_with_authorise_hint() {
+async fn oauth_user_without_token_no_fallback_hides_builtins_with_sign_in_hint() {
     let upstream = MockServer::start().await;
     mount_pat_mcp(&upstream).await;
     let f = fixture();
@@ -292,8 +295,9 @@ async fn oauth_user_without_token_no_fallback_hides_builtins_with_authorise_hint
     let snap = snapshot_as_user(&f.access(), "u2").await;
     let reason = snap.block_reason("linear.issue_create").expect("blocked");
     assert!(
-        reason.contains("authoris") || reason.contains("authorize"),
-        "expected authorise hint, got: {reason}"
+        reason.contains("this person is not signed in")
+            && reason.contains("sign in from Settings → MCP Servers"),
+        "expected a sign-in hint, got: {reason}"
     );
     assert!(!snap.is_blocked("mcp.linear.create_issue"));
 }
@@ -321,6 +325,64 @@ async fn oauth_user_with_token_hides_builtins() {
     let snap = snapshot_as_user(&f.access(), "u1").await;
     assert!(snap.is_blocked("linear.issue_create"));
     assert!(!snap.is_blocked("mcp.linear.create_issue"));
+}
+
+/// A live per-person server moves to new shadow settings with no person
+/// in scope: it keeps running with its tool filter and every sign-in, and
+/// the next snapshot and note route by the new plan.
+#[tokio::test]
+async fn shadow_settings_change_a_live_per_person_server_in_place() {
+    let upstream = MockServer::start().await;
+    mount_pat_mcp(&upstream).await;
+    let f = fixture();
+    add_builtin_linear_tools(&f.tools);
+    install_oauth_user_bound(&f, &upstream.uri(), false, "u1").await;
+    let manager = Arc::clone(&f.manager);
+    workforce_agent::runner::CURRENT_USER_ID
+        .scope("u1".to_string(), async move {
+            manager
+                .set_tool_filter("linear", Vec::new(), vec!["list_issues".to_string()])
+                .await
+                .unwrap()
+        })
+        .await;
+
+    let report = f
+        .manager
+        .set_shadow_settings(
+            "linear",
+            ShadowSettings {
+                fallback_to_builtin: Some(true),
+                builtin_when_signed_in: Some(true),
+                ..ShadowSettings::default()
+            },
+        )
+        .unwrap();
+
+    assert!(report.live);
+    assert_eq!(report.shadows, vec!["linear_*".to_string()]);
+    assert!(f.tools.get("mcp.linear.create_issue").is_some());
+    assert!(f.tools.get("mcp.linear.list_issues").is_none());
+    let stored: McpServerConfig =
+        serde_json::from_value(f.manager.show("linear").unwrap().unwrap().config).unwrap();
+    assert_eq!(stored.tools_deny, vec!["list_issues".to_string()]);
+    assert!(stored.fallback_to_builtin && stored.builtin_when_signed_in);
+    assert_eq!(
+        f.vault
+            .get("users/u1/mcp/v1/linear/refresh_token")
+            .as_deref(),
+        Some("rt")
+    );
+
+    assert!(snapshot_as_user(&f.access(), "u1").await.is_empty());
+    let signed_out = snapshot_as_user(&f.access(), "u2").await;
+    assert!(signed_out.is_blocked("mcp.linear.create_issue"));
+    assert!(!signed_out.is_blocked("linear.issue_create"));
+    let note = f.manager.sign_ins_note(Some("u2"), Some("Bea")).unwrap();
+    assert!(
+        note.contains("Bea is not signed in, so `mcp.linear.*` are not available this turn"),
+        "{note}"
+    );
 }
 
 #[tokio::test]

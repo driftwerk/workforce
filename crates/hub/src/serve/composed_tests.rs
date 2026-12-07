@@ -760,6 +760,87 @@ async fn a_boss_turn_hears_of_no_environment() {
     assert!(!boss.contains("Active environment"), "{boss}");
 }
 
+/// An MCP host whose one server's sign-in is whatever the test sets.
+#[derive(Default)]
+struct SignInsHost {
+    state: parking_lot::Mutex<&'static str>,
+    asked_for: parking_lot::Mutex<Vec<Option<String>>>,
+}
+
+impl crate::hosts::McpHost for SignInsHost {
+    fn server_statuses(&self) -> Vec<crate::hosts::ServerStatus> {
+        Vec::new()
+    }
+    fn set_workspace_default(&self, _workspace: &str, _default_env: &str) -> Result<()> {
+        Ok(())
+    }
+    fn sign_ins_note(&self, user_id: Option<&str>, person: Option<&str>) -> Option<String> {
+        self.asked_for.lock().push(user_id.map(str::to_string));
+        Some(format!(
+            "## Sign-ins\n\n- `CRM` MCP: {} {}",
+            person.unwrap_or("this person"),
+            self.state.lock()
+        ))
+    }
+}
+
+/// The turn is told who is signed in, in its per-turn context: a sign-in
+/// that changes leaves the cached system prompt byte for byte as it was.
+#[tokio::test]
+async fn a_turn_is_told_its_sign_ins_outside_the_cached_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = plain_service(tmp.path()).await;
+    let host = Arc::new(SignInsHost::default());
+    service.set_mcp_manager(Arc::clone(&host));
+    let prompt = |privacy| {
+        crate::turn_loop::build_enhanced_prompt_with_context(
+            &service,
+            None,
+            Some("alice"),
+            true,
+            Some("hello"),
+            None,
+            privacy,
+            false,
+            PromptSurface::Full,
+        )
+    };
+
+    *host.state.lock() = "is signed in";
+    let signed_in = prompt(PromptPrivacy::Private).await;
+    *host.state.lock() = "is not signed in";
+    let signed_out = prompt(PromptPrivacy::Private).await;
+
+    assert_eq!(signed_in.stable, signed_out.stable);
+    assert!(!signed_in.stable.contains("## Sign-ins"));
+    assert!(
+        signed_in
+            .turn_context
+            .contains("\n\n## Sign-ins\n\n- `CRM` MCP: this person is signed in"),
+        "{}",
+        signed_in.turn_context
+    );
+    assert!(
+        signed_out
+            .turn_context
+            .contains("- `CRM` MCP: this person is not signed in"),
+        "{}",
+        signed_out.turn_context
+    );
+
+    let shared_room = prompt(PromptPrivacy::Shared).await;
+    assert!(
+        shared_room.turn_context.contains("## Sign-ins"),
+        "a turn told nothing else of the person still knows which tools it can reach: {}",
+        shared_room.turn_context
+    );
+    assert_eq!(
+        *host.asked_for.lock(),
+        vec![Some("alice".to_string()); 3],
+        "asked for the identity the turn's tools run as"
+    );
+}
+
 async fn stable_prompt(service: &AgentService, surface: PromptSurface<'_>) -> String {
     crate::turn_loop::build_enhanced_prompt_with_context(
         service,

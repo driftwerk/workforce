@@ -17,6 +17,7 @@ use workforce_mcp_client::{
     AuthProvider, McpClient, McpError, McpLimits, McpToolDef, DEFAULT_MAX_CONTENT_BYTES,
 };
 
+use super::access::SignInCheck;
 use super::auth::{LayeredAuth, PatAuth, TokenStoreAuth};
 use super::discovery::DiscoveryIdentity;
 use super::refresh;
@@ -28,12 +29,14 @@ use crate::vault::Vault;
 use workforce_oauth_client::{OAuthClient, OAuthClientCreds};
 
 /// What this server shadows and how to probe whether the active user
-/// can actually reach it. Computed once at install and consulted by
-/// [`super::access::McpToolAccess`] on every LLM round.
+/// can actually reach it. Computed at install, replaced in place by
+/// [`super::manager::McpServerManager::set_shadow_settings`], and consulted
+/// by [`super::access::McpToolAccess`] on every LLM round.
 #[derive(Debug, Clone)]
 pub struct ShadowPlan {
     pub patterns: Vec<String>,
     pub fallback_to_builtin: bool,
+    pub builtin_when_signed_in: bool,
     pub token_probe: TokenProbe,
 }
 
@@ -47,8 +50,12 @@ pub enum TokenProbe {
     Oauth { binding: McpAuthBinding },
 }
 
+/// A running server's plan, shared with its calls' [`SignInCheck`] so a
+/// settings change reaches both at once.
+pub(crate) type SharedShadowPlan = Arc<parking_lot::RwLock<ShadowPlan>>;
+
 impl ShadowPlan {
-    fn from_config(cfg: &McpServerConfig) -> Self {
+    pub(super) fn from_config(cfg: &McpServerConfig) -> Self {
         let token_probe = match &cfg.auth {
             McpAuthConfig::Pat { vault_path } => TokenProbe::Pat {
                 vault_path: vault_path.clone(),
@@ -58,6 +65,7 @@ impl ShadowPlan {
         Self {
             patterns: cfg.shadows.clone(),
             fallback_to_builtin: cfg.fallback_to_builtin,
+            builtin_when_signed_in: cfg.builtin_when_signed_in,
             token_probe,
         }
     }
@@ -76,7 +84,7 @@ pub struct McpServer {
     pub tool_count: parking_lot::Mutex<usize>,
     refresh_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
     client: Arc<McpClient>,
-    shadow_plan: ShadowPlan,
+    shadow_plan: SharedShadowPlan,
     allowlist: ToolAllowlist,
 }
 
@@ -90,8 +98,12 @@ impl McpServer {
         }
     }
 
-    pub fn shadow_plan(&self) -> &ShadowPlan {
-        &self.shadow_plan
+    pub fn shadow_plan(&self) -> ShadowPlan {
+        self.shadow_plan.read().clone()
+    }
+
+    pub(super) fn set_shadow_plan(&self, plan: ShadowPlan) {
+        *self.shadow_plan.write() = plan;
     }
 
     /// Per-server tool allow/deny filter. The manager applies it on an
@@ -278,10 +290,20 @@ pub(super) async fn start_one(
 
     // A preset's server is a vendor's, returning what other people wrote:
     // outside content, whether its record says so or predates saying it.
-    super::tool::mark_external(
+    let shadow_plan: SharedShadowPlan =
+        Arc::new(parking_lot::RwLock::new(ShadowPlan::from_config(cfg)));
+    super::tool::set_profile(
         agent_id,
         id,
-        cfg.external || super::presets::lookup(id).is_some(),
+        super::tool::CallProfile {
+            external: cfg.external || super::presets::lookup(id).is_some(),
+            sign_in: SignInCheck::new(
+                Arc::clone(&shadow_plan),
+                &tools,
+                &agent_vault,
+                &global_vault,
+            ),
+        },
     );
     let tool_count = register_tools(id, agent_id, &client, &tools, &upstream_tools, &cost);
     // Record (or clear) this server's MCP-workspace membership so the tool
@@ -303,6 +325,7 @@ pub(super) async fn start_one(
             server = %id,
             patterns = ?cfg.shadows,
             fallback = cfg.fallback_to_builtin,
+            builtin_when_signed_in = cfg.builtin_when_signed_in,
             "MCP server registered shadow plan; per-user resolution in McpToolAccess"
         );
     }
@@ -325,7 +348,7 @@ pub(super) async fn start_one(
         tool_count: parking_lot::Mutex::new(tool_count),
         refresh_task: parking_lot::Mutex::new(Some(refresh_task)),
         client,
-        shadow_plan: ShadowPlan::from_config(cfg),
+        shadow_plan,
         allowlist,
     })
 }
