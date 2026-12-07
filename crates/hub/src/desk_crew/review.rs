@@ -207,6 +207,28 @@ pub(crate) fn merge_message(pr: &PrRef, head: &str, draft: bool) -> String {
     )
 }
 
+/// What the boss's decision call is asked before a session is told to
+/// merge `pr` at `head`, given `brief` (the session and the person's
+/// directives, as a decision on it reads them).
+pub(crate) fn merge_decision_prompt(pr: &PrRef, head: &str, brief: &str) -> String {
+    format!(
+        "{} Desk is about to tell a session to merge {} at its head {}: a clean review is recorded there and every check passed. Decide by the person's directives alone whether it may merge now: ALLOW when none bears on it; DENY naming the directive that holds it.\n\n{brief}",
+        super::decide::MARK,
+        named(pr),
+        short(head)
+    )
+}
+
+/// What the session whose work `pr` is is told when the person's
+/// directives hold its merge at `head` (`why`).
+pub(crate) fn held_message(pr: &PrRef, head: &str, why: &str) -> String {
+    format!(
+        "Desk holds the merge of {} at {}: {why} Don't merge it until the person says so; Desk tells you then.",
+        named(pr),
+        short(head)
+    )
+}
+
 /// What a plan's turn is told once `pr` is green with a clean review at
 /// `head`, for ticket `key`, when its session couldn't be told to merge
 /// it (`why`).
@@ -630,6 +652,68 @@ impl CrewHub {
             }
         }
         out
+    }
+
+    /// Why the person's directives for `service`'s boss (`words`) hold the
+    /// merge of `review`'s pull request at its head by `work`, as one
+    /// decision call reads them: none when they don't; an error when it
+    /// can't be told, never taken as no.
+    pub(super) async fn directives_hold(
+        &self,
+        service: &AgentService,
+        o: &workforce_common::oversight::Oversight,
+        review: &PrReview,
+        work: Option<Uuid>,
+        words: &str,
+    ) -> Result<Option<String>, String> {
+        let boss = service.agent_id.as_str();
+        let brief = match work.and_then(|w| self.desk.view(w).ok()) {
+            Some(view) => {
+                let (session, words) = self.session_brief(boss, &view, o).await;
+                format!(
+                    "{}{words}",
+                    super::watcher::reported(&session.to_string(), "the session")
+                )
+            }
+            None => words.to_string(),
+        };
+        let prompt = merge_decision_prompt(&review.pr, &review.head_sha, &brief);
+        let said = self
+            .decision_call(service, super::decide::SYSTEM, &prompt)
+            .await?;
+        match super::decide::verdict(&said) {
+            Some(super::decide::Verdict::Allow(_)) => Ok(None),
+            Some(super::decide::Verdict::Deny { why, .. } | super::decide::Verdict::Ask(why)) => {
+                Ok(Some(why))
+            }
+            None => Err(format!("its decision call answered no verdict: {said}")),
+        }
+    }
+
+    /// Whether the person has any standing directive for `boss`: one they
+    /// answered or wrote, or an order still open.
+    pub(super) async fn has_directives(
+        &self,
+        boss: &str,
+        o: &workforce_common::oversight::Oversight,
+    ) -> Result<bool, String> {
+        let store = self.desk.store();
+        let scope = workforce_desk::preference::boss_scope_of(o.scope.group());
+        let (view, named) = store
+            .directive_view(workforce_desk::rooms::YOU, &scope)
+            .await
+            .map_err(|e| format!("the person's directives couldn't be read: {e}"))?;
+        let items = store
+            .items_not_closed(Some(boss))
+            .await
+            .map_err(|e| format!("the person's orders couldn't be read: {e}"))?;
+        Ok(
+            workforce_desk::directive::context(&view, &named, false).is_some()
+                || items.iter().any(|i| {
+                    i.kind == workforce_desk::open_item::OpenKind::Order
+                        && i.state == workforce_desk::open_item::OpenState::Open
+                }),
+        )
     }
 
     /// Whether `boss`'s review session `by` was linked to the work of a

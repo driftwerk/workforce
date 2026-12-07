@@ -787,7 +787,10 @@ impl CrewHub {
     /// Keeps that `review`, clean, has every check passed at its head, and
     /// tells the session whose work it was linked to, as its boss, to
     /// merge it now, pinned to that head; that session's plan turn is told
-    /// to merge it itself only when the session can't be told.
+    /// to merge it itself only when the session can't be told. When the
+    /// person has directives and they hold it
+    /// ([`CrewHub::directives_hold`]), it stays uncleared, said once as
+    /// they read; when they can't be read, it is looked at next look.
     async fn clear_to_merge(
         &self,
         service: &Arc<AgentService>,
@@ -797,7 +800,48 @@ impl CrewHub {
     ) {
         let (pr, head) = (&review.pr, review.head_sha.as_str());
         let store = self.desk.store();
-        match store.pr_review_clear(&review.boss, pr, head).await {
+        let work = store
+            .pr_review_of(review.by_session)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|l| l.for_session);
+        let boss = service.agent_id.as_str();
+        let directed = match self.has_directives(boss, o).await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::info!(pr = %pr, error = %e, "a merge's directives couldn't be read; looked at again next look");
+                return;
+            }
+        };
+        if directed {
+            let words = self.directive_words(boss, work, o).await;
+            let held_key = format!(
+                "held:{}:{head}:{}",
+                review::named(pr),
+                super::standing::version_of(&words)
+            );
+            // Taken while it is decided, and kept once it holds.
+            if !self.plan_watch.lock().done.insert(held_key.clone()) {
+                return;
+            }
+            let held = self.directives_hold(service, o, review, work, &words).await;
+            if !matches!(held, Ok(Some(_))) {
+                self.plan_watch.lock().done.remove(&held_key);
+            }
+            match held {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    self.merge_held(service, o, review, work, &why).await;
+                    return;
+                }
+                Err(e) => {
+                    tracing::info!(pr = %pr, error = %e, "whether the person's directives hold a merge couldn't be told; looked at again next look");
+                    return;
+                }
+            }
+        }
+        match store.pr_review_clear(boss, pr, head).await {
             Ok(true) => {}
             Ok(false) => return,
             Err(e) => {
@@ -805,27 +849,16 @@ impl CrewHub {
                 return;
             }
         }
-        let work = store
-            .pr_review_of(review.by_session)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|l| l.for_session);
         let told = match work {
             Some(work) => {
-                let action = Action::Nudge {
-                    to: Target::Session(work),
-                    message: review::merge_message(pr, head, draft),
-                    reply_to: None,
-                };
-                match self.gate(&action, o) {
-                    Gate::Run => {
-                        let why = "Its pull request is green with a clean review at its head.";
-                        let by = self.by_at_level(self.by_boss(service, why), o);
-                        self.perform(&action, by).await.map(|_| ())
-                    }
-                    _ => Err("you may not tell sessions yourself".into()),
-                }
+                self.tell_as_boss(
+                    service,
+                    o,
+                    work,
+                    review::merge_message(pr, head, draft),
+                    "Its pull request is green with a clean review at its head.",
+                )
+                .await
             }
             None => Err("no session's work is linked to its review".into()),
         };
@@ -838,6 +871,70 @@ impl CrewHub {
             None => None,
         } {
             self.wake_plan(id, review::ready_line(&key, pr, head, draft, &why));
+        }
+    }
+
+    /// Records that the person's directives hold `review`'s merge (`why`),
+    /// as the boss's decision the person's brief shows, and tells `work`,
+    /// the session whose work it is.
+    async fn merge_held(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        review: &PrReview,
+        work: Option<Uuid>,
+        why: &str,
+    ) {
+        let (pr, head) = (&review.pr, review.head_sha.as_str());
+        let named = review::named(pr);
+        let what = format!("held the merge of {named} at {}", short(head));
+        let mut d = workforce_desk::decision::BossDecision::new(
+            service.agent_id.as_str(),
+            workforce_desk::decision::Need::Approval,
+            &what,
+            why,
+            workforce_desk::decision::How::Preference,
+        )
+        .briefly(&format!("Held {named}: {why}"), None);
+        d.session = work;
+        self.record(&mut d).await;
+        if let Some(work) = work {
+            let told = self
+                .tell_as_boss(
+                    service,
+                    o,
+                    work,
+                    review::held_message(pr, head, why),
+                    "The person's directives hold its merge.",
+                )
+                .await;
+            if let Err(e) = told {
+                tracing::info!(pr = %pr, error = %e, "a session wasn't told its merge is held");
+            }
+        }
+    }
+
+    /// Tells session `to`, as `service`'s boss would at its level, `message`
+    /// for `why`.
+    async fn tell_as_boss(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        to: Uuid,
+        message: String,
+        why: &str,
+    ) -> Result<(), String> {
+        let action = Action::Nudge {
+            to: Target::Session(to),
+            message,
+            reply_to: None,
+        };
+        match self.gate(&action, o) {
+            Gate::Run => {
+                let by = self.by_at_level(self.by_boss(service, why), o);
+                self.perform(&action, by).await.map(|_| ())
+            }
+            _ => Err("you may not tell sessions yourself".into()),
         }
     }
 

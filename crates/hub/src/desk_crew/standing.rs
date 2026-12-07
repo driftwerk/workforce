@@ -113,7 +113,7 @@ fn conditional(words: &str) -> bool {
         })
 }
 
-fn version_of(words: &str) -> u64 {
+pub(super) fn version_of(words: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     words.hash(&mut h);
     h.finish()
@@ -160,20 +160,25 @@ fn allows_of(text: &str) -> HashMap<Class, String> {
 }
 
 impl CrewHub {
-    /// The person's directives for `boss` on `session`, as every decision
-    /// on it reads them: their standing orders and preferences, in their
-    /// words.
-    pub(super) async fn directive_words(&self, boss: &str, session: Uuid, o: &Oversight) -> String {
+    /// The person's directives for `boss` on `session` (every one, for
+    /// none), as every decision on it reads them: their standing orders
+    /// and preferences, in their words.
+    pub(super) async fn directive_words(
+        &self,
+        boss: &str,
+        session: Option<Uuid>,
+        o: &Oversight,
+    ) -> String {
         let prefs = Box::pin(self.preferences_context(
             &workforce_desk::preference::boss_scope_of(o.scope.group()),
-            Some(session),
+            session,
             true,
         ))
         .await
         .map(|p| format!("\n\n{}\n{}", p.listed, p.how))
         .unwrap_or_default();
         let orders = self
-            .orders_words(boss, Some(session))
+            .orders_words(boss, session)
             .await
             .map(|w| format!("\n\n{w}"))
             .unwrap_or_default();
@@ -202,7 +207,7 @@ impl CrewHub {
             return None;
         }
         let words = self
-            .directive_words(boss, view.id, &decider.oversight)
+            .directive_words(boss, Some(view.id), &decider.oversight)
             .await;
         if conditional(&words) {
             return None;

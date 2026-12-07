@@ -1109,7 +1109,7 @@ impl CrewHub {
             "waiting_on": account.as_ref().and_then(|a| a.waiting_on.as_ref()),
             "last_reply": self.desk.reply_for_boss(view, 0, LAST_REPLY, workforce_desk::crew::ReadOn::Not),
         });
-        let words = self.directive_words(boss, view.id, o).await;
+        let words = self.directive_words(boss, Some(view.id), o).await;
         // The live picture of it: the person's words, every turn's
         // instructions, what it said (`super::picture`).
         let picture = self
