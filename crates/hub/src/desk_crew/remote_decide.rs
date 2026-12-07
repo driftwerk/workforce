@@ -49,6 +49,37 @@ impl Failed {
     pub(crate) fn again(&self) -> bool {
         self.code.is_none_or(Code::again)
     }
+
+    /// What it leaves of the decision at Act fully, by its code alone.
+    pub(crate) fn undecided(&self) -> Undecided {
+        match self.code {
+            Some(Code::TooLong | Code::NotADecision) => Undecided::Never,
+            Some(Code::Budget | Code::NotInForce) => Undecided::NotInForce,
+            _ => Undecided::Passing,
+        }
+    }
+
+    /// Why, as the person reads it.
+    pub(crate) fn said(&self) -> String {
+        let why = workforce_desk::crew::one_line(&self.why, 160);
+        match self.code {
+            None => format!("its model failed: {why}"),
+            Some(_) => why,
+        }
+    }
+}
+
+/// What a decision call that failed leaves of its decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Undecided {
+    /// It may pass (an overload, a timeout, a link down, its pace): decided
+    /// again, after a wait.
+    Passing,
+    /// Act fully isn't in force for it where it decides (its budget, its
+    /// home's word): the person's, as below Act fully.
+    NotInForce,
+    /// Asking again can't decide it: too long to send, or no decision.
+    Never,
 }
 
 impl From<String> for Failed {
@@ -417,5 +448,34 @@ impl CrewHub {
         {
             self.desk.leave_to_person(v.id, approval);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_asking_again_cant_change_or_act_fully_lapsed_is_not_decided_again() {
+        let of = |code| Failed {
+            why: "x".into(),
+            code,
+        };
+        for code in Code::ALL {
+            let want = match code {
+                Code::TooLong | Code::NotADecision => Undecided::Never,
+                Code::Budget | Code::NotInForce => Undecided::NotInForce,
+                Code::Paced | Code::Link | Code::Gone | Code::ModelFailed | Code::Timeout => {
+                    Undecided::Passing
+                }
+            };
+            assert_eq!(of(Some(code)).undecided(), want, "{code:?}");
+        }
+        assert_eq!(of(None).undecided(), Undecided::Passing);
+        assert_eq!(
+            Failed::from("529 Overloaded".to_string()).said(),
+            "its model failed: 529 Overloaded"
+        );
+        assert_eq!(of(Some(Code::Link)).said(), "x");
     }
 }

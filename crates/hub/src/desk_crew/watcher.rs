@@ -723,8 +723,9 @@ impl CrewHub {
                 .ok()
                 .and_then(|s| self.desk.view(s).ok())
                 .is_some_and(|v| match (&item.approval, &item.question) {
-                    // Only while its call may still be deciding it: one it
-                    // left to the person, or Desk refused, is raised.
+                    // Only while its call may still be deciding it, or
+                    // decides it again: one it left to the person, or Desk
+                    // refused, is raised.
                     // Answered since the overview was read (often by the
                     // decision call itself): it no longer waits.
                     (Some(a), _) if v.pending.as_ref().is_none_or(|p| p.id.to_string() != a.id) => {
@@ -734,7 +735,7 @@ impl CrewHub {
                         (self.answers_at_once(&v)
                             && v.pending
                                 .as_ref()
-                                .is_some_and(|p| Utc::now() - p.since < super::decide::DECIDING))
+                                .is_some_and(|p| self.still_deciding(p)))
                             || self.dialog_is_persons(&v, overseer)
                     }
                     (None, Some(_)) => {

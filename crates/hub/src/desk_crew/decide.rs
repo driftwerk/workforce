@@ -8,8 +8,11 @@
 //! - Allowed or denied, it is done as the boss (`perform`), a decision with
 //!   its reason; a deny's reason reaches the session, which goes on.
 //! - Asked, the person's card stays and the DM says what the boss asks.
-//! - A call that fails or runs past [`WITHIN`] is tried once more; then the
-//!   DM says the boss couldn't decide, and why. Nothing waits unsaid.
+//! - A call that fails or runs past [`WITHIN`] is tried once more, then
+//!   decided again, each wait longer ([`RETRIES`]). One that still can't be
+//!   decided is denied for now: its session goes on with everything else,
+//!   and the person gets one needs-you item a boss, saying what is stuck,
+//!   why, and the fix ([`CrewHub::cant_decide`]). Nothing waits unsaid.
 //!
 //! The person keeps their Stop and kill switches, the budget, Desk's
 //! breaker and hold, and what changes an agent's own settings
@@ -34,10 +37,13 @@ use workforce_desk::computer::boss::Class;
 use workforce_desk::crew::{By, Kind, Party};
 use workforce_desk::decision::{BossDecision, How, Need};
 use workforce_desk::model::{DeskEvent, PendingApproval, SessionView};
+use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
+use workforce_desk::open_item_store::Opened;
 
 use super::actions::Action;
 use super::left::Left;
 use super::read_only::read_only_in;
+use super::remote_decide::Undecided;
 use super::watcher::tracked;
 use super::{CrewHub, FULL_SPEND_UNREAD};
 
@@ -49,8 +55,9 @@ const SWEEP: Duration = Duration::from_secs(2);
 pub(crate) const WITHIN: Duration = Duration::from_secs(30);
 
 /// How long a request may be in its decision call (two tries, and a
-/// margin): past it, it is decided or left to the person.
-pub(super) const DECIDING: chrono::TimeDelta = chrono::TimeDelta::seconds(70);
+/// margin): past it, it is decided, decided again ([`RETRIES`]), or left to
+/// the person.
+const DECIDING: chrono::TimeDelta = chrono::TimeDelta::seconds(70);
 
 /// The most a decision call writes: room for a reasoning model's verdict.
 const DECISION_TOKENS: u32 = 2_000;
@@ -201,10 +208,11 @@ type Cleared = HashMap<Uuid, Vec<chrono::DateTime<chrono::Utc>>>;
 const CLEARS: usize = 8;
 
 impl CrewHub {
-    /// How long a request whose decision call failed waits before it is
-    /// decided again: twenty seconds.
-    fn retry_after(&self) -> Duration {
-        self.timing.minute / 3
+    /// How long a request whose decision call failed `failures` times in a
+    /// row waits before it is decided again: twenty seconds, twice as long
+    /// each time after, at most two minutes.
+    fn retry_after(&self, failures: u32) -> Duration {
+        super::backoff::after(failures, self.timing.minute / 3, self.timing.minute * 2)
     }
 
     /// How long a prompt only a session's terminal answers is left before
@@ -215,9 +223,47 @@ impl CrewHub {
     }
 }
 
-/// How many times a request's decision call fails (one every
-/// [`CrewHub::retry_after`]) before it is the person's.
-pub(super) const RETRIES: u32 = 15;
+/// How many times in a row a request's decision call fails, each waiting
+/// longer ([`CrewHub::retry_after`]), about five minutes in all, before
+/// Desk can't decide it ([`CrewHub::cant_decide`]).
+pub(super) const RETRIES: u32 = 5;
+
+/// What a request whose decision call failed is said to wait on, once.
+const SLOW: &str = "my decision call failed, so I'm deciding it again, waiting longer each time; \
+    if it keeps failing, its session goes on without it and you're told why";
+
+/// What a session is told of a request Desk couldn't decide, as `why`
+/// (`undecided`).
+fn undecided_told(why: &str, undecided: Undecided) -> String {
+    let then = match undecided {
+        Undecided::Never => "break it into smaller steps and ask for each",
+        _ => "ask for it again later",
+    };
+    format!(
+        "Desk couldn't decide this, as {why}. It isn't refused on its merits: carry on with \
+         everything that doesn't need it, and {then}. The person has been told."
+    )
+}
+
+/// What fixes `name`'s decision calls failing (`undecided`).
+fn undecided_fix(name: &str, undecided: Undecided) -> String {
+    match undecided {
+        Undecided::Never => format!(
+            "nothing to fix in {name}: the session was told to break it into smaller steps, \
+             or answer it in its terminal"
+        ),
+        _ => format!(
+            "check {name}'s model and its logins in Settings (an overload passes by itself). \
+             {name} decides each new request as it comes, and this closes once one goes through"
+        ),
+    }
+}
+
+/// The key of a boss's one item saying it can't decide what its sessions
+/// ask.
+fn undecided_key(boss: &str) -> String {
+    format!("undecided:{boss}")
+}
 
 /// Clears what Desk holds for bosses when the decide loop ends.
 struct HoldsEnd(Arc<CrewHub>);
@@ -258,10 +304,9 @@ pub(super) fn decide_loop(
         // When each session's terminal-only prompts were last cleared, by
         // session: how often it is done.
         let mut cleared: Cleared = HashMap::new();
-        // Requests whose decision call failed, when they are decided again,
-        // and how often each failed.
+        // Requests whose decision call failed, when they are decided again;
+        // how often each failed is the crew's (`undecided`).
         let mut again_at: HashMap<Uuid, tokio::time::Instant> = HashMap::new();
-        let mut failed: HashMap<Uuid, u32> = HashMap::new();
         // However the loop ends (stopped, its events closed, a panic), Desk
         // holds nothing more for a boss it no longer decides for.
         let _holds_end = HoldsEnd(Arc::clone(&crew));
@@ -275,20 +320,11 @@ pub(super) fn decide_loop(
                         asked.remove(&s.approval);
                         continue;
                     }
-                    // Its decision call failed: decided again soon, the person
-                    // told once; failing for minutes on end, it is theirs.
+                    // Its decision call failed: decided again, each wait
+                    // longer, the person told once.
                     if s.retry {
-                        let n = failed.entry(s.approval).or_default();
-                        *n += 1;
-                        if *n > RETRIES {
-                            crew.desk.let_go(s.session, s.approval);
-                            s.retry = false;
-                            if let Some(Left::Slow { given_up, .. }) = &mut s.left {
-                                *given_up = true;
-                            }
-                        } else {
-                            again_at.insert(s.approval, tokio::time::Instant::now() + crew.retry_after());
-                        }
+                        let failures = crew.undecided.lock().get(&s.approval).copied().unwrap_or(1);
+                        again_at.insert(s.approval, tokio::time::Instant::now() + crew.retry_after(failures));
                     }
                     let refused = match s.again.take() {
                         Some(a) => {
@@ -401,7 +437,7 @@ pub(super) fn decide_loop(
                 asked.retain(|a| open.contains(a));
                 again.retain(|a, _| open.contains(a));
                 again_at.retain(|a, _| open.contains(a));
-                failed.retain(|a, _| open.contains(a));
+                crew.undecided.lock().retain(|a, _| open.contains(a));
             }
         }
     }
@@ -838,9 +874,8 @@ impl CrewHub {
         };
         let name = decider.name.clone();
         let mut failed = String::new();
-        // A failure asking again changes nothing (its hub's budget, pace,
-        // or a request too long to send): the person's, as before.
-        let mut lasting = false;
+        // What a failure leaves of it, as its code says.
+        let mut undecided = Undecided::Passing;
         // A request that only reads is allowed with no call, whatever
         // holds the session: a hold stops new work, never reading.
         let reads = read_only_in(&view.cwd, p);
@@ -904,16 +939,11 @@ impl CrewHub {
                 // pace, its budget), as its code says: asking again at once
                 // changes nothing.
                 Ok(Err(e)) if !e.again() => {
-                    failed = e.why;
-                    lasting = true;
+                    failed = e.said();
+                    undecided = e.undecided();
                     break;
                 }
-                Ok(Err(e)) => {
-                    failed = format!(
-                        "its model failed: {}",
-                        workforce_desk::crew::one_line(&e.why, 160)
-                    )
-                }
+                Ok(Err(e)) => failed = e.said(),
                 Err(_) => {
                     failed = format!(
                         "its model didn't answer within {} seconds",
@@ -934,33 +964,47 @@ impl CrewHub {
                 .map(|q| q.id)
                 == Some(p.id)
         };
-        let Some(verdict) = decided else {
-            if !still() {
-                return Outcome::NotOurs;
+        let stuck = decided.is_none();
+        let verdict = match decided {
+            Some(v) => v,
+            None if !still() => return Outcome::NotOurs,
+            None => {
+                let failures = match undecided {
+                    Undecided::Passing => self.failed_again(p.id),
+                    _ => RETRIES,
+                };
+                if undecided == Undecided::Passing && failures < RETRIES {
+                    tracing::warn!(session = %view.id, %boss, failed, failures, "the boss couldn't decide a request: deciding it again");
+                    // Said once however often it fails, and however: why
+                    // each time is in the log.
+                    return Outcome::Retry(SLOW.into());
+                }
+                // Act fully isn't in force for it where it decides (its
+                // budget, its home), or its boss is on another hub, where
+                // the person hears of it only as their ask: the person's.
+                let remote = workforce_desk::grant::is_served(boss)
+                    && !super::relayed_decide::relayed_party(boss);
+                if undecided == Undecided::NotInForce || remote {
+                    tracing::warn!(session = %view.id, %boss, failed, "the boss couldn't decide a request");
+                    // Held for the boss where the terminal asks it: it goes
+                    // to the terminal, where the person answers.
+                    self.desk.let_go(view.id, p.id);
+                    self.record_left(boss, view, p, &format!("couldn't decide: {failed}"))
+                        .await;
+                    return Outcome::Waits(format!(
+                        "I couldn't decide it, as {failed}. It's yours to answer"
+                    ));
+                }
+                tracing::warn!(session = %view.id, %boss, failed, "the boss couldn't decide a request: its session goes on without it");
+                Verdict::Deny {
+                    why: undecided_told(&failed, undecided),
+                    instead: String::new(),
+                }
             }
-            // A boss on another hub whose link is down may stay away, and
-            // a lasting failure doesn't pass: what it can't decide is the
-            // person's, as before. A model that failed or was slow is asked
-            // again soon.
-            if lasting || workforce_desk::grant::is_served(boss) {
-                tracing::warn!(session = %view.id, %boss, failed, "the boss couldn't decide a request");
-                // Held for the boss where the terminal asks it: it goes to
-                // the terminal, where the person answers.
-                self.desk.let_go(view.id, p.id);
-                self.record_left(boss, view, p, &format!("couldn't decide: {failed}"))
-                    .await;
-                return Outcome::Waits(format!(
-                    "I couldn't decide it, as {failed}. It's yours to answer"
-                ));
-            }
-            tracing::warn!(session = %view.id, %boss, failed, "the boss couldn't decide a request: deciding it again soon");
-            // Said once however often it fails, and however: why each time
-            // is in the log.
-            return Outcome::Retry(format!(
-                "my decision call failed, so I'm deciding it again every {} seconds until it's done",
-                self.retry_after().as_secs().max(1)
-            ));
         };
+        if prompt.is_some() && !stuck {
+            self.decides_again(boss).await;
+        }
         let (action, why) = match &verdict {
             Verdict::Allow(why) => (
                 Action::Approve {
@@ -1051,6 +1095,10 @@ impl CrewHub {
         match performed {
             Ok(done) => {
                 tracing::info!(session = %view.id, %boss, %done, "the boss decided a request at once");
+                if stuck {
+                    self.say_undecided(boss, &name, view, p, &failed, undecided)
+                        .await;
+                }
                 Outcome::Done
             }
             Err(_) if !still() => Outcome::NotOurs,
@@ -1222,6 +1270,92 @@ impl CrewHub {
         d.need_ref = Some(p.id.to_string());
         d.session = Some(view.id);
         self.record(&mut d).await;
+    }
+
+    /// Whether `p`'s decision call may still be deciding it, or its call
+    /// failed and it is decided again.
+    pub(super) fn still_deciding(&self, p: &PendingApproval) -> bool {
+        chrono::Utc::now() - p.since < DECIDING || self.undecided.lock().contains_key(&p.id)
+    }
+
+    /// One more failure in a row of request `approval`'s decision call: how
+    /// many now.
+    fn failed_again(&self, approval: Uuid) -> u32 {
+        let mut all = self.undecided.lock();
+        let n = all.entry(approval).or_default();
+        *n += 1;
+        *n
+    }
+
+    /// Tells the person that `boss` (`name`) couldn't decide `view`'s
+    /// request `p`, as `failed` (`undecided`), and its session goes on
+    /// without it: here as one needs-you item a boss, kept current and
+    /// closed once a decision goes through ([`Self::decides_again`]); at
+    /// home for a boss relayed from there.
+    async fn say_undecided(
+        &self,
+        boss: &str,
+        name: &str,
+        view: &SessionView,
+        p: &PendingApproval,
+        failed: &str,
+        undecided: Undecided,
+    ) {
+        let (session, ask) = (view.label().to_string(), quoted(&shown(p)));
+        let fix = undecided_fix(name, undecided);
+        if super::relayed_decide::relayed_party(boss) {
+            let why = format!("{failed}. To fix it: {fix}");
+            self.leave(
+                boss,
+                Left::Slow {
+                    session,
+                    ask,
+                    why,
+                    given_up: true,
+                },
+            )
+            .await;
+            return;
+        }
+        let headline = format!("{name} can't decide what its sessions ask");
+        let text = format!(
+            "{headline}: {failed}.\n\nLatest: {session} asked for {ask}. It goes on with \
+             everything else, and asks again later.\n\nTo fix it: {fix}."
+        );
+        let mut new = NewItem::ask(boss, OpenKind::Ask, None, &text);
+        new.dedupe_key = undecided_key(boss);
+        new.layout.question = Some(headline);
+        new.holding_up = Some(format!(
+            "what {session} and {name}'s other sessions ask, until a decision goes through"
+        ));
+        new.cant_decide = Some(format!("Its decision calls keep failing: {failed}"));
+        match self.desk.store().item_open(&new).await {
+            Ok(Opened::New(i)) => {
+                self.post_item(boss, &i, super::items::needs_you(&i), Vec::new())
+                    .await;
+            }
+            Ok(Opened::Again(_)) => {}
+            Err(e) => {
+                tracing::warn!(%boss, error = %format!("{e:#}"), "telling the person a boss can't decide failed");
+            }
+        }
+    }
+
+    /// `boss`'s decision calls go through again: its item saying they
+    /// didn't is closed.
+    async fn decides_again(&self, boss: &str) {
+        if let Err(e) = self
+            .desk
+            .store()
+            .item_close_of_key(
+                &undecided_key(boss),
+                ClosedBy::Boss,
+                "Its decisions go through again.",
+            )
+            .await
+        {
+            tracing::info!(%boss, error = %format!("{e:#}"), "a boss's item saying it can't decide wasn't closed");
+        }
     }
 
     /// Says what `boss` leaves to the person in its DM: here, or at home

@@ -8,8 +8,10 @@
 //!   for it. The same holds while the person drives the session.
 //! - A deny reaches the session with what to do instead.
 //! - An ask stays the person's, and the DM says what the boss asks.
-//! - A decision call that fails is tried once more, then decided again
-//!   soon, the DM saying so once.
+//! - A decision call that fails is tried once more, then decided again,
+//!   each wait longer, the DM saying so once. One that keeps failing is
+//!   denied for now so its session goes on, and the person gets one item
+//!   a boss saying what is stuck, why, and the fix.
 //! - What Desk refuses (a write to its own settings; a session its
 //!   breaker paused) waits, said once in the DM, and goes ahead as the
 //!   boss decided once Desk lets it.
@@ -374,6 +376,98 @@ async fn a_decision_desk_refused_is_dropped_once_act_fully_isnt_in_force() {
         )
         .unwrap();
         assert_eq!(behavior(&paused.await.unwrap()), "deny");
+    })
+    .await;
+}
+
+/// The open items saying `boss` can't decide what its sessions ask.
+async fn undecided_items(d: &Desk, boss: &str) -> Vec<workforce_desk::open_item::OpenItem> {
+    d.store()
+        .items_not_closed(Some(boss))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.dedupe_key == format!("undecided:{boss}"))
+        .collect()
+}
+
+/// A request whose decision calls keep failing (its model overloaded, as
+/// on 7 Dec) never silently becomes the person's: it is decided again,
+/// each wait longer, then denied for now saying it isn't refused on its
+/// merits, so its session goes on with everything else. The person gets
+/// one needs-you item for the boss however many requests it couldn't
+/// decide, kept current, and closed once a decision goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_its_boss_cant_decide_lets_its_session_go_on_and_tells_the_person_once() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (_overseer, _crew, d, llm) = overseeing(&base, pool, "ok", THEIRS, &[]).await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        eventually("Desk to know it is unbound", async || {
+            d.boss_unbound("desk").then_some(())
+        })
+        .await;
+        let s = new_session(&d, &base, "Cufflink Migration").await;
+        let url = hook_url(&base, s.id).await;
+        let within = Duration::from_secs(60);
+
+        let answer = tokio::time::timeout(within, asked(&url, "make deploy-staging"))
+            .await
+            .expect("answered once it can't be decided")
+            .unwrap();
+        assert_eq!(behavior(&answer), "deny", "{answer}");
+        let message = answer["hookSpecificOutput"]["decision"]["message"].to_string();
+        assert!(
+            message.contains("Desk couldn't decide this")
+                && message.contains("isn't refused on its merits")
+                && message.contains("ask for it again later"),
+            "{message}"
+        );
+        assert_eq!(
+            calls_about(&llm, "make deploy-staging").await.len(),
+            2 * super::super::decide::RETRIES as usize,
+            "decided again each time, tried twice"
+        );
+        assert!(d.view(s.id).unwrap().pending.is_none(), "nothing waits");
+        assert!(
+            d.view(s.id).unwrap().waits_on_you.is_none(),
+            "never the person's to answer"
+        );
+        let items = undecided_items(&d, "desk").await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(
+            items[0].text.contains("make deploy-staging") && items[0].text.contains("To fix it"),
+            "{}",
+            items[0].text
+        );
+
+        let answer = tokio::time::timeout(within, asked(&url, "make deploy-preview"))
+            .await
+            .expect("answered once it can't be decided")
+            .unwrap();
+        assert_eq!(behavior(&answer), "deny", "{answer}");
+        let items = undecided_items(&d, "desk").await;
+        assert_eq!(items.len(), 1, "one item a boss: {items:?}");
+        assert!(
+            items[0].text.contains("make deploy-preview"),
+            "kept current: {}",
+            items[0].text
+        );
+
+        decides(&llm, "touch /srv/acme/ready", "ALLOW: it marks its work").await;
+        let answer = tokio::time::timeout(within, asked(&url, "touch /srv/acme/ready"))
+            .await
+            .expect("decided")
+            .unwrap();
+        assert_eq!(behavior(&answer), "allow", "{answer}");
+        eventually("its item to close", async || {
+            undecided_items(&d, "desk").await.is_empty().then_some(())
+        })
+        .await;
     })
     .await;
 }

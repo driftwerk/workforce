@@ -31,6 +31,7 @@ mod actions;
 mod answer;
 mod assignments;
 mod away;
+mod backoff;
 mod board;
 mod cadence_tool;
 mod checkpoint;
@@ -186,6 +187,9 @@ pub struct CrewHub {
     deciders: remote_decide::Deciders,
     /// Decisions of bosses being done from the decide loop, by boss.
     served_deciding: Mutex<HashMap<String, usize>>,
+    /// How many times in a row each request's decision call failed, while
+    /// it is decided again ([`decide`]).
+    undecided: Mutex<HashMap<uuid::Uuid, u32>>,
     /// Held shared by each decision kept, from its time to its row being
     /// written; taken whole by an update before it reads decisions up to a
     /// time ([`decisions::Kept`]).
@@ -852,6 +856,7 @@ impl CrewHub {
             remote_up: Mutex::default(),
             deciders: Mutex::default(),
             served_deciding: Mutex::default(),
+            undecided: Mutex::default(),
             keeping: decisions::Kept::default(),
             relayed: Mutex::default(),
             work_homes: Mutex::default(),
