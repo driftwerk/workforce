@@ -430,3 +430,88 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
     })
     .await;
 }
+
+/// A request given to a remote boss below Act fully, still open past its
+/// time once the boss acts fully, isn't left to the person: its decision
+/// call has it now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_given_before_act_fully_isnt_left_to_the_person_once_it_is_in_force() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_desk, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"act\"\n",
+            &[],
+        )
+        .await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let acme_api = dir.path().join("acme-api");
+        std::fs::create_dir_all(&acme_api).unwrap();
+        let mine = new_session(&d, dir.path(), "acme-web").await;
+        let item = workforce_desk::session_item(mine.id);
+        d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        let put = |revision, level: &'static str| {
+            let d = d.clone();
+            let body = put_grant(&acme_api, revision, level, "everything", act(Some(50.0)));
+            async move {
+                let (code, out) = native(&d, "PUT", "/api/desk/grants/acme", body).await;
+                assert_eq!(code, StatusCode::OK, "{out}");
+            }
+        };
+        put(1, "act").await;
+        let r = crew
+            .serve_crew(
+                ServedCall {
+                    tool: "crew.start_session".into(),
+                    input: json!({"folder": acme_api.to_string_lossy(), "goal": "Ship the fix",
+                                  "engine": "claude", "reason": "Next up."}),
+                    boss: super::served::allan(),
+                    link_id: Some("link-acme".into()),
+                    call_id: Some(uuid::Uuid::new_v4().to_string()),
+                    ceiling: None,
+                    outside: Some(crate::desk_crew::served::SERVED_UNSAID.to_string()),
+                },
+                "acme",
+            )
+            .await;
+        assert_eq!(r.status, ServedStatus::Ok, "{:?}", r.body);
+        let started = eventually("Allan's session", async || {
+            d.charges()
+                .into_iter()
+                .find(|c| c.boss == BOSS)
+                .map(|c| c.session)
+        })
+        .await;
+        let url = hook_url(dir.path(), started).await;
+        let _asked = ask(&url, "cargo build --release");
+        let a = pending(&d, started, "cargo build --release").await;
+        let mut offered = HashMap::new();
+        eventually("the request given to Allan", async || {
+            let o = crew.owed_remote("acme", &super::served::allan(), &mut offered);
+            (!o.is_empty()).then_some(())
+        })
+        .await;
+
+        put(2, "full").await;
+        crew.read_spent_today(&crew.overseers()).await;
+        assert!(d.boss_unbound(BOSS));
+        let _up = crew.remote_up(vec![BOSS.into()]);
+        crew.overseers();
+        for o in offered.values_mut() {
+            o.at -= crate::desk_crew::served::LEFT_AFTER;
+        }
+        assert!(crew
+            .owed_remote("acme", &super::served::allan(), &mut offered)
+            .is_empty());
+        assert!(offered.values().all(|o| !o.left), "{offered:?}");
+        assert!(d.view(started).unwrap().pending.is_some_and(|p| p.id == a));
+    })
+    .await;
+}
