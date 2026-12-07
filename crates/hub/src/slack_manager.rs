@@ -11698,6 +11698,7 @@ pub async fn resume_turn(
                         owner: session.owner.clone(),
                         attended: false,
                         relayed: false,
+                        relayed_fully: false,
                     }
                 });
                 workforce_agent::runner::with_desk(

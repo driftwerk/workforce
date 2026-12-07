@@ -622,6 +622,7 @@ async fn a_room_turns_events_carry_its_room_and_a_turn_off_desk_none() {
             owner: PERSON.into(),
             attended: false,
             relayed: false,
+            relayed_fully: false,
         };
         let ask = |text: &'static str| {
             let scout = scout.clone();
@@ -1791,10 +1792,15 @@ impl workforce_agent::tools::Tool for Where {
     async fn execute(&self, _input: Value) -> eyre::Result<workforce_agent::tools::ToolResult> {
         let desk = workforce_agent::runner::current_desk().map(|d| {
             format!(
-                "{:?} for {}{}",
+                "{:?} for {}{}{}",
                 d.target.place,
                 d.owner,
-                if d.relayed { ", relayed" } else { "" }
+                if d.relayed { ", relayed" } else { "" },
+                if d.relayed_fully {
+                    " by a boss acting fully"
+                } else {
+                    ""
+                }
             )
         });
         let platform =
@@ -1995,6 +2001,67 @@ async fn a_crew_turn_answers_to_its_dm_and_does_not_post_elsewhere_unasked() {
         );
     })
     .await;
+}
+
+/// A crew agent's turn its boss relays acts as that boss does: relayed by a
+/// boss at Act fully, it remembers and hands on as the boss would; by one
+/// below it, or the agent's own wake, it doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_relayed_by_a_boss_at_act_fully_is_marked_as_that_bosss() {
+    for (level, fully) in [("act", false), ("full", true)] {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (scout, _s) = agent_calling(
+                dir.path(),
+                "scout",
+                "Done.",
+                &[
+                    ("WHERE-ARE-YOU", "probe_where"),
+                    ("WHERE-NOW", "probe_where"),
+                ],
+            )
+            .await;
+            let seen = Arc::new(parking_lot::Mutex::new(None));
+            scout.tools.register(Arc::new(Where(Arc::clone(&seen))));
+            let (overseer, crew, _d, _llm) = overseeing(
+                dir.path(),
+                pool,
+                "ok",
+                &format!(
+                    "[oversight]\nenabled = true\nlevel = \"{level}\"\n\
+                     [oversight.full]\nanywhere = true\n"
+                ),
+                &[Arc::clone(&scout)],
+            )
+            .await;
+            let boss = overseer.agent_id.as_str();
+            eventually("its level", async || {
+                (crew.unbound_now(boss) == fully).then_some(())
+            })
+            .await;
+            let place = |by: &str| {
+                Some((
+                    Some(format!("Dm {{ thread: None }} for {PERSON}, relayed{by}")),
+                    "desk".to_string(),
+                ))
+            };
+            let ask = |prompt, author| crew.run_dm_turn(&scout, PERSON, prompt, 1, None, author);
+            ask(
+                "desk asks: WHERE-ARE-YOU?",
+                Some(workforce_desk::Speaker::overseer(
+                    boss,
+                    &super::name_of(&overseer),
+                )),
+            )
+            .await
+            .unwrap();
+            let by = if fully { " by a boss acting fully" } else { "" };
+            assert_eq!(seen.lock().take(), place(by));
+            ask("WHERE-NOW?", None).await.unwrap();
+            assert_eq!(seen.lock().take(), place(""), "its own wake");
+        })
+        .await;
+    }
 }
 
 /// What the crew's reading tools hand the overseer, sessions' and agents'

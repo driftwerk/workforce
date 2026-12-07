@@ -1207,6 +1207,7 @@ mod tests {
             owner: "ann".into(),
             attended,
             relayed: false,
+            relayed_fully: false,
         };
         let in_dm = workforce_agent::runner::with_desk(
             Some(desk(DeskPlace::Dm { thread: None }, true)),
@@ -1328,6 +1329,7 @@ mod tests {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
             attended: true,
             relayed: false,
+            relayed_fully: false,
             owner: "sarah".into(),
         };
         workforce_agent::runner::CURRENT_DESK.sync_scope(Some(scope), f)

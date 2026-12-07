@@ -2174,6 +2174,7 @@ mod tests {
                 owner: "person-1".into(),
                 attended: true,
                 relayed: false,
+                relayed_fully: false,
             }),
             async { armed(ContentScope::delivering_to(Some("C1"))) },
         ));

@@ -224,6 +224,7 @@ mod tests {
                 target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
                 attended: true,
                 relayed: false,
+                relayed_fully: false,
                 owner: "person-1".into(),
             })
         };

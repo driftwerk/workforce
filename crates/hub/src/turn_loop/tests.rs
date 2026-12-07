@@ -1262,6 +1262,7 @@ async fn a_desk_answer_names_the_message_its_turn_answers_and_a_resumed_one_none
         owner: "person-1".into(),
         attended: false,
         relayed: false,
+        relayed_fully: false,
     };
     let (_, resumed) = workforce_agent::runner::with_desk(Some(scope), async {
         crate::turn_loop::records::reply_slot(None, &channel)
@@ -2679,6 +2680,7 @@ async fn only_the_persons_own_words_run_a_command() {
         owner: "identity-1".into(),
         attended: true,
         relayed: true,
+        relayed_fully: false,
     };
     let run = |channel: &'static str,
                desk: Option<workforce_common::channels::desk::DeskTurnContext>,

@@ -244,6 +244,7 @@ async fn a_desk_turn_that_widens_its_connectors_says_so_in_the_desk_dm_as_before
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
             attended: true,
             relayed: false,
+            relayed_fully: false,
             owner: person.clone(),
         }),
         ..in_slack(&person)

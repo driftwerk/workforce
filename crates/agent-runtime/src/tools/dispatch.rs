@@ -794,7 +794,8 @@ pub fn held_when_relayed(tool_name: &str, acts_fully: bool) -> bool {
 
 /// Hold what [`held_when_relayed`] names, in a relayed Desk turn, for the
 /// person's say, which (no one being on the turn to answer) refuses it.
-/// Only ever escalates an `Allow`.
+/// The agent acts fully there when it does itself or the boss that relayed
+/// the turn does. Only ever escalates an `Allow`.
 pub fn apply_relayed_gate(
     response: PolicyResponse,
     tool_name: &str,
@@ -803,7 +804,9 @@ pub fn apply_relayed_gate(
 ) -> PolicyResponse {
     match (&response.decision, desk) {
         (PolicyDecision::Allow, Some(scope))
-            if scope.attended && scope.relayed && held_when_relayed(tool_name, acts_fully) =>
+            if scope.attended
+                && scope.relayed
+                && held_when_relayed(tool_name, acts_fully || scope.relayed_fully) =>
         {
             PolicyResponse {
                 decision: PolicyDecision::RequireApproval {
@@ -2083,6 +2086,7 @@ mod tests {
             owner: "person-1".into(),
             attended,
             relayed: false,
+            relayed_fully: false,
         }
     }
 
@@ -2130,6 +2134,7 @@ mod tests {
         };
         let relayed = workforce_common::channels::desk::DeskScope {
             relayed: true,
+            relayed_fully: false,
             ..desk(true)
         };
         let asked = std::cell::Cell::new(false);
@@ -2167,6 +2172,7 @@ mod tests {
     fn a_relayed_turn_holds_deletes_memory_writes_and_hand_offs() {
         let relayed = workforce_common::channels::desk::DeskScope {
             relayed: true,
+            relayed_fully: false,
             ..desk(true)
         };
         for tool in [
@@ -2205,6 +2211,44 @@ mod tests {
                 "{tool}"
             );
         }
+    }
+
+    /// A turn relayed by a boss that acts fully remembers and hands on as
+    /// that boss would, whatever the agent's own standing; deletes stay the
+    /// person's.
+    #[test]
+    fn a_turn_relayed_by_a_boss_at_act_fully_remembers_and_hands_on_but_deletes_nothing() {
+        let held = |gated: PolicyResponse| {
+            matches!(gated.decision, PolicyDecision::RequireApproval { .. })
+        };
+        let by_fully = workforce_common::channels::desk::DeskScope {
+            relayed: true,
+            relayed_fully: true,
+            ..desk(true)
+        };
+        for tool in ["memory.remember", "memory.write", "handoff.request"] {
+            assert_eq!(
+                apply_relayed_gate(allowed(), tool, Some(&by_fully), false).decision,
+                PolicyDecision::Allow,
+                "{tool}"
+            );
+        }
+        for tool in ["memory.forget", "github.branch_delete", "fs.remove"] {
+            assert!(
+                held(apply_relayed_gate(allowed(), tool, Some(&by_fully), false)),
+                "{tool}"
+            );
+        }
+        let by_bound = workforce_common::channels::desk::DeskScope {
+            relayed_fully: false,
+            ..by_fully
+        };
+        assert!(held(apply_relayed_gate(
+            allowed(),
+            "handoff.request",
+            Some(&by_bound),
+            false
+        )));
     }
 
     #[test]
@@ -2867,6 +2911,7 @@ mod tests {
         async fn at_act_fully_a_relayed_turn_remembers_and_hands_on_unheld() {
             let relayed = workforce_common::channels::desk::DeskScope {
                 relayed: true,
+                relayed_fully: false,
                 ..super::desk(true)
             };
             let below = gates(&Arc::new(Calls::default()), None, CascadeState::Allow);

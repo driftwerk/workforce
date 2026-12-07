@@ -136,6 +136,7 @@ async fn the_sink_delivers_a_chart_s_spec_where_the_conversation_draws_it() {
             target: dm.clone(),
             attended,
             relayed: false,
+            relayed_fully: false,
             owner: person.clone(),
         }),
         ..context(session, "scout")
@@ -203,6 +204,7 @@ async fn the_sink_delivers_the_picture_where_the_conversation_does_not_draw_char
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
             attended: true,
             relayed: false,
+            relayed_fully: false,
             owner: "person-2".into(),
         }),
         ..context(&conversation.id, "scout")

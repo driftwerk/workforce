@@ -921,6 +921,9 @@ pub struct DeskScope {
     /// "Always allow" the person kept for their own turns, and none is
     /// offered.
     pub relayed: bool,
+    /// The boss that relayed it acts fully: the agent remembers and hands
+    /// work on in it as that boss would in its own.
+    pub relayed_fully: bool,
 }
 
 /// What the hub link tells a Desk when a message lands in one of its
