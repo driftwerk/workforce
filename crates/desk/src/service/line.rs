@@ -1654,7 +1654,6 @@ impl Desk {
                     .flatten()
                     .and_then(|s| s.unanswered());
                 if let Some(said) = unanswered {
-                    self.0.state.lock().lines.waiting.remove(&m.id);
                     return Ok(json!({ "pending": said, "id": m.id, "more": false }));
                 }
                 let now = wait.min(step.unwrap_or(wait));

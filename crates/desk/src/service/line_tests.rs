@@ -3996,7 +3996,10 @@ async fn an_ask_of_a_boss_that_only_watches_comes_back_at_once_saying_so() {
             Some(Asked::Open),
             "left for its boss's hub to give the person"
         );
-        assert!(!d.waited_on_ask(q.id), "no call waits on it");
+        assert!(
+            d.waited_on_ask(q.id),
+            "kept as waited on for its wait, so its boss's hub can still give it to the person"
+        );
         // What it tells Desk is kept, and it is told who won't answer.
         let told = tell_desk(&d, s.id, "PR is up").await.unwrap();
         assert!(
