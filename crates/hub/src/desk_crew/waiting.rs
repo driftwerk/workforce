@@ -36,7 +36,9 @@ use workforce_desk::model::{SessionState, SessionView};
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 
-use super::CrewHub;
+use super::orchestrator::Notice;
+use super::{name_of, CrewHub};
+use crate::serve::AgentService;
 
 /// What a waiting item's key starts with: `waiting:{session}:{message}`.
 pub(crate) const KEY: &str = "waiting:";
@@ -81,6 +83,10 @@ const GOES_ON: [&str; 7] = [
 /// so nothing pops up for the person only to be settled by the boss
 /// moments later.
 pub(crate) const FAIR_CHANCE_MINUTES: u32 = 10;
+
+/// How many times an Act fully boss is woken for what a session waits on
+/// it for, a bound apart, before the person is given it.
+pub(crate) const WAKES: u32 = 2;
 
 /// Words a boss's hold says what waits is the person's with.
 const PERSONS: [&str; 10] = [
@@ -429,14 +435,16 @@ impl CrewHub {
     }
 
     /// Looks at every session a boss runs or oversees: what has waited on
-    /// its boss past the bound is given to the person.
+    /// its boss past the bound is given to the person; at Act fully the
+    /// boss is woken for it first ([`Self::wake_for_wait`]).
     pub(crate) async fn look_for_silent_waits(&self) {
         let now = Utc::now();
+        let mut waits = Vec::new();
         for view in self.desk.list() {
             let Some(boss) = self.boss_over(&view) else {
                 continue;
             };
-            let Some((_, o)) = self.overseer_named(&boss) else {
+            let Some((service, o)) = self.overseer_named(&boss) else {
                 continue;
             };
             if o.wake.waiting_after_minutes == 0 || !self.stopped_on_boss(&view, &boss) {
@@ -452,6 +460,7 @@ impl CrewHub {
             let Some(w) = waiting_in(&thread, &boss, view.id) else {
                 continue;
             };
+            waits.push(key(view.id, w.message));
             // Its boss's hold that says it is the person's goes to them at
             // once; anything else waits while the boss's turn is working,
             // and for the boss's fair chance to answer it.
@@ -464,17 +473,97 @@ impl CrewHub {
             if self.person_since(&boss, view.id, w.since).is_some() {
                 continue;
             }
-            self.give_wait_to_person(&boss, &o, &view, &w, now).await;
+            let cant_decide = match !w.persons && self.unbound(&o) {
+                true => match self.wake_for_wait(&service, &o, &view, &w, now) {
+                    None => continue,
+                    Some(why) => why,
+                },
+                false => format!(
+                    "No answer reached {} within {} min, so it's yours to decide",
+                    view.label(),
+                    o.wake.waiting_after_minutes
+                ),
+            };
+            self.give_wait_to_person(&boss, &view, &w, now, cant_decide)
+                .await;
         }
+        self.waits_woken.lock().retain(|k, _| waits.contains(k));
+    }
+
+    /// At Act fully what session `view` waits on its boss (`service`) for,
+    /// `w`, past the bound: the boss is woken for it, a bound apart, at most
+    /// [`WAKES`] times, while it isn't down. Why it is the person's now, if
+    /// it is.
+    fn wake_for_wait(
+        &self,
+        service: &AgentService,
+        o: &Oversight,
+        view: &SessionView,
+        w: &Waiting,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let (boss, name) = (service.agent_id.as_str(), name_of(service));
+        if let Some(down) = self.boss_down(boss) {
+            return Some(format!("{name} is down: {down}, so it's yours to decide"));
+        }
+        let (Some(hub), Some(person)) = (self.me.upgrade(), self.person(Some(service))) else {
+            return Some(format!(
+                "{name} has no conversation with you to be woken in, so it's yours to decide"
+            ));
+        };
+        let bound = self.waiting_bound(boss, o);
+        {
+            let mut woken = self.waits_woken.lock();
+            let (n, at) = woken.entry(key(view.id, w.message)).or_insert((0, w.since));
+            match (*n == 0 || now - *at >= bound, *n >= WAKES) {
+                (false, _) => return None,
+                (true, true) => {
+                    return Some(format!(
+                        "{name} was woken for it {WAKES} times and no answer reached {}, so it's yours to decide",
+                        view.label()
+                    ))
+                }
+                (true, false) => {
+                    *n += 1;
+                    *at = now;
+                }
+            }
+        }
+        let words = w
+            .said
+            .as_ref()
+            .map(|m| workforce_desk::line::without_marks(&m.text))
+            .unwrap_or_default();
+        let said = match words.trim() {
+            "" => String::new(),
+            words => format!(
+                "\n\n{}",
+                super::watcher::reported(&crew::clip(words, KEPT_CHARS), "the session's words")
+            ),
+        };
+        tracing::info!(session = %view.id, %boss, "a session waits on its boss at Act fully: the boss is woken for it");
+        hub.notify(
+            boss,
+            &person,
+            Notice::new(format!(
+                "{} (session_id {}) has waited {} on your answer, its turn over. Answer it now with \
+                 crew.nudge, or tell it to go on with what it recommends: at Act fully it is yours to \
+                 decide, not the person's.{said}",
+                view.label(),
+                view.id,
+                waited(w.since, now)
+            )),
+        );
+        None
     }
 
     async fn give_wait_to_person(
         &self,
         boss: &str,
-        o: &Oversight,
         view: &SessionView,
         w: &Waiting,
         now: DateTime<Utc>,
+        cant_decide: String,
     ) {
         let store = self.desk.store();
         // Answered from the item, its answer goes to the session in reply
@@ -562,10 +651,7 @@ impl CrewHub {
             "{name} has waited {} and changes nothing until it is answered",
             waited(w.since, now)
         ));
-        new.cant_decide = Some(format!(
-            "No answer reached {name} within {} min, so it's yours to decide",
-            o.wake.waiting_after_minutes
-        ));
+        new.cant_decide = Some(cant_decide);
         // What it waited on before is this wait now: one item a session.
         let earlier = format!("{KEY}{}:", view.id);
         if let Err(e) = store

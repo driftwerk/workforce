@@ -120,7 +120,8 @@ impl CrewHub {
     /// Looking at what is open, not at the event that raised it, a request
     /// raised while the person held the wheel, one that became answerable
     /// after it was raised, one whose event was lost, and one open when the
-    /// boss took the session on or the hub started all reach the boss.
+    /// boss took the session on or the hub started all reach the boss. One
+    /// its unbound boss's decision call still decides is left to that call.
     pub(crate) fn owed_asks(
         &self,
         offered: &mut HashSet<(Uuid, String)>,
@@ -140,6 +141,7 @@ impl CrewHub {
                 || !p.answerable
                 || p.request.is_none()
                 || !self.still_works(c.session)
+                || (self.answers_at_once(&view) && self.still_deciding(p))
             {
                 continue;
             }

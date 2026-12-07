@@ -5,8 +5,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::decide::RETRIES;
-
 /// One thing a boss leaves to the person, of the session `session` (as the
 /// person knows it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,8 +50,8 @@ pub(crate) enum Left {
         ask: String,
         why: String,
     },
-    /// Its request `ask` is still the boss's, slow as `why`; the person's
-    /// once its decision `given_up` failing.
+    /// Its request `ask` is still the boss's, slow as `why`; once its
+    /// decision is `given_up`, its session goes on without it.
     Slow {
         session: String,
         ask: String,
@@ -101,15 +99,12 @@ impl Left {
                 ask,
                 why,
                 given_up,
-            } => {
-                let given = match given_up {
-                    true => format!(
-                        " (it failed {RETRIES} times over, so it's yours to answer now)"
-                    ),
-                    false => String::new(),
-                };
-                format!("{session} asks for {ask}: {why}{given}")
-            }
+            } => match given_up {
+                true => format!(
+                    "{session} asks for {ask}, and I couldn't decide it, as {why}. I told it to go on with everything else and ask again later."
+                ),
+                false => format!("{session} asks for {ask}: {why}"),
+            },
             Self::YoursAgain { session } => format!(
                 "{session}'s request is yours again: Act fully isn't in force for it now, so I didn't do what I decided"
             ),

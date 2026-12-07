@@ -32,7 +32,7 @@ use super::actions::{Action, Target};
 use super::decide::{MARK, WITHIN};
 use super::left::Left;
 use super::relayed_decide::Call;
-use super::remote_decide::{Decider, Failed};
+use super::remote_decide::Decider;
 use super::CrewHub;
 
 /// How often every open question is looked at again: one the person had
@@ -232,16 +232,6 @@ fn neither(text: &str) -> String {
         "its answer was neither an answer nor a question for you (“{}”)",
         workforce_desk::crew::one_line(text, 120)
     )
-}
-
-/// Why an answer call made no answer: its model's own error, or what its
-/// home said of a call relayed there.
-fn failure(e: &Failed) -> String {
-    let why = workforce_desk::crew::one_line(&e.why, 160);
-    match e.code {
-        None => format!("its model failed: {why}"),
-        Some(_) => why,
-    }
 }
 
 /// When Desk stops holding `p`, a dialog held at its start
@@ -818,7 +808,7 @@ impl CrewHub {
                     None => failed = unread(&text),
                 },
                 Ok(Err(e)) => {
-                    failed = failure(&e);
+                    failed = e.said();
                     if !e.again() {
                         break;
                     }
