@@ -1921,6 +1921,18 @@ pub fn review_worktree(pr: &PrRef, head: &str) -> String {
     format!("review-{}-{}", pr.number, &head[..head.len().min(7)])
 }
 
+/// The worktree a session Desk starts to merge `pr`, approved at `head`,
+/// runs in, under its repository's `.worktrees/`: `merge-<number>-<short
+/// head>`.
+pub fn merge_worktree(pr: &PrRef, head: &str) -> String {
+    format!("merge-{}-{}", pr.number, &head[..head.len().min(7)])
+}
+
+/// Why no boss, and nothing of Desk's, merges a pull request.
+pub const NEVER_MERGES: &str = "Desk never merges a pull request: it approves the merge once a \
+clean review and passing checks are recorded at its head, and the session whose work it is merges \
+it.";
+
 /// What a session does instead of a merge refused while a boss acting
 /// fully has it.
 pub const OWN_MERGE_INSTEAD: &str = "Desk approves your pull request's merge once a clean \

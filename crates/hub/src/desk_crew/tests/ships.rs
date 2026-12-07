@@ -17,10 +17,11 @@
 //! - a clean review is cleared to merge only once its head's checks pass,
 //!   and its session told with no boss turn; with the person's directives,
 //!   one decision call first, which may hold it;
-//! - Desk never merges (DW-819): no boss tool can, and an approved pull
-//!   request whose session is gone is merged by a session started for it,
-//!   pinned to its head; one whose session the person took back is theirs,
-//!   told in one line, with no session started.
+//! - Desk never merges (DW-819): no boss tool can, nor a check on the
+//!   person's machines, and an approved pull request whose session is gone
+//!   is merged by a session started for it, pinned to its head, tried again
+//!   each look until one starts; one whose session the person took back is
+//!   theirs, told in one line, with no session started.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -538,10 +539,10 @@ async fn dm_says(overseer: &AgentService, words: &str) -> Vec<String> {
 }
 
 /// A clean review cleared once its head's checks pass, the session whose
-/// work it was gone from Desk: Desk starts a session in a worktree of its
-/// head branch, in this computer's checkout, told only to merge it pinned
-/// to that head, which its merge may at once; GitHub is written nothing by
-/// Desk, and the person isn't told.
+/// work it was gone from Desk: Desk starts a session in a worktree of this
+/// computer's checkout detached at that head, told only to merge it pinned
+/// there, which its merge may at once; GitHub is written nothing by Desk,
+/// the person isn't told, and a later look starts no other.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approved_pull_request_whose_session_is_gone_gets_a_session_started_to_merge_it_pinned()
 {
@@ -578,11 +579,14 @@ async fn an_approved_pull_request_whose_session_is_gone_gets_a_session_started_t
             merging.goal
         );
         assert!(
-            merging.cwd.ends_with("home/web/.worktrees/dw-761"),
+            merging
+                .cwd
+                .ends_with(&format!("home/web/.worktrees/merge-7-{}", &head[..7])),
             "{}",
             merging.cwd
         );
-        assert_eq!(merging.branch.as_deref(), Some("dw-761"));
+        assert_eq!(merging.branch, None);
+        assert_eq!(head_of(Path::new(&merging.cwd)), head, "at its head");
         assert_eq!(
             d.charge_of(merging.id).map(|c| c.boss),
             Some("desk".to_string()),
@@ -605,6 +609,112 @@ async fn an_approved_pull_request_whose_session_is_gone_gets_a_session_started_t
             0,
             "no boss turn"
         );
+        crew.clear_reviewed(&service, &o).await;
+        assert_eq!(
+            d.list()
+                .iter()
+                .filter(|v| v.name == "Merge acme/web#7")
+                .count(),
+            1,
+            "handed once"
+        );
+    })
+    .await;
+}
+
+/// An approved pull request whose session is gone, with no checkout of its
+/// repository on this computer to start a session for its merge in: the
+/// person is told once that it's ready for them, and each look tries again
+/// until a session starts for it, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_merge_no_session_could_be_given_is_tried_again_each_look_and_said_once() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let away = base.join("away");
+        let head = pull_request(&away);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        github(&gh, &head, json!(true)).await;
+        let (overseer, crew, d, _llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &away).await;
+        reviewed_for(&d, &web, &away, &head).await;
+        d.end(web.id, Some(By::manager("desk", "Desk", "Its work is done.")))
+            .await
+            .unwrap();
+        d.remove_closed(web.id).await.unwrap();
+        let (service, o) = crew.overseers().into_iter().next().unwrap();
+        let merging = || {
+            d.list()
+                .iter()
+                .filter(|v| v.name == "Merge acme/web#7")
+                .count()
+        };
+
+        crew.pull_seen("acme/web", 7, checks_at(&head, "success"));
+        crew.clear_reviewed(&service, &o).await;
+        let told = eventually("the person told", async || {
+            dm_says(&overseer, "acme/web#7").await.into_iter().next()
+        })
+        .await;
+        assert!(
+            told.contains("couldn't give its merge to a session yet (this computer has no checkout of acme/web) and tries again"),
+            "{told}"
+        );
+        crew.clear_reviewed(&service, &o).await;
+        crew.clear_reviewed(&service, &o).await;
+        assert_eq!(merging(), 0);
+        assert_eq!(dm_says(&overseer, "acme/web#7").await.len(), 1, "said once");
+
+        std::fs::rename(away.join("web"), base.join("home/web")).unwrap();
+        eventually("a session started to merge #7", async || {
+            crew.clear_reviewed(&service, &o).await;
+            (merging() > 0).then_some(())
+        })
+        .await;
+        crew.clear_reviewed(&service, &o).await;
+        crew.clear_reviewed(&service, &o).await;
+        assert_eq!(merging(), 1, "started once");
+        assert_eq!(dm_says(&overseer, "acme/web#7").await.len(), 1, "said once");
+    })
+    .await;
+}
+
+/// The boss never merges on one of the person's machines either: a check
+/// that merges a pull request is refused at Act fully, unbound, and never
+/// becomes a suggestion.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_check_that_merges_a_pull_request_is_refused() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (_overseer, crew, _d, _llm) = shipping(&base, pool, &gh).await;
+        let (_, o) = crew.overseers().into_iter().next().unwrap();
+        let run = |command: &str| super::super::actions::Action::MachineRun {
+            boss: "desk".into(),
+            machine: "mac".into(),
+            command: command.into(),
+            cwd: None,
+            timeout_secs: None,
+        };
+        for merge in [
+            "gh pr merge 7 -R acme/web --squash",
+            "cd web && gh api -X PUT repos/acme/web/pulls/7/merge",
+        ] {
+            assert!(
+                matches!(
+                    crew.gate(&run(merge), &o),
+                    super::super::actions::Gate::No(why) if why == workforce_desk::plan::NEVER_MERGES
+                ),
+                "{merge}"
+            );
+        }
+        assert!(matches!(
+            crew.gate(&run("gh pr view 7 -R acme/web"), &o),
+            super::super::actions::Gate::Run
+        ));
     })
     .await;
 }

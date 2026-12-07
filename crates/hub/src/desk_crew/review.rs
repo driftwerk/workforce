@@ -18,9 +18,9 @@
 //!   ([`CrewHub::record_of`], which the plan watch records with too).
 //! - **Who merges an approved one** ([`merger`]): the session whose work it
 //!   is, told; resumed when its boss still runs it but it doesn't run; a
-//!   session started for the merge alone in its head branch's worktree when
+//!   session started for the merge alone, in a worktree at its head, when
 //!   it is gone; the person, told, when they took it back or no session's
-//!   work is linked to it.
+//!   work is linked to it. Until it is handed, each look tries again.
 
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -241,12 +241,21 @@ pub(crate) fn held_message(pr: &PrRef, head: &str, why: &str) -> String {
 }
 
 /// What a plan's turn is told once Desk approved ticket `key`'s `pr` at
-/// `head` and its session couldn't be told: `by` merges it.
+/// `head` and handed its merge to `by`, other than its running session.
 pub(crate) fn merging_line(key: &str, pr: &PrRef, head: &str, by: &str) -> String {
     format!(
-        "{key}: Desk approved the merge of {} at {}; its session couldn't be told, so {by} merges it. Once it has merged, move {key} to Done (crew.move_ticket).",
+        "{key}: Desk approved the merge of {} at {}; {by} merges it. Once it has merged, move {key} to Done (crew.move_ticket).",
         named(pr),
         short(head)
+    )
+}
+
+/// What the person is told, once, when `pr`, approved at `head`, couldn't
+/// be handed to a session to merge yet (`why`): Desk tries again.
+pub(crate) fn unhanded_line(pr: &PrRef, head: &str, why: &str) -> String {
+    format!(
+        "{} Desk couldn't give its merge to a session yet ({why}) and tries again.",
+        approved_line(pr, head)
     )
 }
 
@@ -806,9 +815,12 @@ pub(super) mod tests {
         );
         let wake = merging_line("DES-1", &pr(), HEAD, "the person");
         assert!(
-            wake.contains("so the person merges it. Once it has merged, move DES-1 to Done"),
+            wake.contains("; the person merges it. Once it has merged, move DES-1 to Done"),
             "{wake}"
         );
+        let later = unhanded_line(&pr(), HEAD, "no checkout");
+        assert!(later.starts_with(&theirs), "{later}");
+        assert!(later.ends_with("(no checkout) and tries again."), "{later}");
         let told = changes_message(
             &pr(),
             HEAD,
