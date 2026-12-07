@@ -1537,6 +1537,65 @@ async fn a_file_uploaded_to_desk_is_delivered_into_the_conversation() {
     );
 }
 
+/// A video an agent rendered in its workspace, sent by `messaging.send_file`
+/// by its path, lands in the Desk conversation as a video, and its player
+/// seeks it by range.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_in_the_workspace_is_delivered_to_a_desk_conversation() {
+    use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
+    store();
+    let dir = tempfile::tempdir().unwrap();
+    let (scout, _llm) = agent(dir.path(), "scout", "ok", Duration::ZERO).await;
+    let video: Vec<u8> = b"\0\0\0\x20ftypisom\0\0\0\x01isomavc1"
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(7u8, 4096))
+        .collect();
+    std::fs::create_dir_all(scout.workspace.join("pilot/out")).unwrap();
+    std::fs::write(scout.workspace.join("pilot/out/tower-bridge.mp4"), &video).unwrap();
+    let person = uuid::Uuid::new_v4().to_string();
+    let scope = DeskScope {
+        target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
+        attended: true,
+        relayed: false,
+        relayed_by: None,
+        owner: person.clone(),
+    };
+    let send_file = scout.tools.get("messaging.send_file").unwrap();
+    let sent = workforce_agent::runner::CURRENT_USER_ID
+        .scope(
+            person.clone(),
+            workforce_agent::runner::with_desk(
+                Some(scope),
+                send_file.execute(json!({"path": "pilot/out/tower-bridge.mp4"})),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(sent.success, "{:?}", sent.error);
+    assert_eq!(sent.output["platform"], "desk");
+
+    let dm = scout.sessions.find(DESK_CHANNEL, &person).unwrap().unwrap();
+    let file = dm.messages.last().unwrap().desk.as_ref().unwrap().files[0].clone();
+    assert_eq!(
+        (file.filename.as_str(), file.media_type.as_str(), file.size),
+        ("tower-bridge.mp4", "video/mp4", video.len() as u64)
+    );
+    let id = ArtifactId::parse(&file.artifact_id).unwrap();
+    let descriptor = store().metadata("scout", &id).unwrap().unwrap();
+    let seek = HeaderValue::from_static("bytes=0-1");
+    let response = serve(store().as_ref(), "scout", &id, &descriptor, Some(&seek));
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let header_of =
+        |name: header::HeaderName| response.headers()[name].to_str().unwrap().to_string();
+    assert_eq!(header_of(header::CONTENT_TYPE), "video/mp4");
+    assert_eq!(header_of(header::ACCEPT_RANGES), "bytes");
+    assert_eq!(
+        header_of(header::CONTENT_RANGE),
+        format!("bytes 0-1/{}", video.len())
+    );
+}
+
 /// The files a live Desk turn delivered go on the answer it saved, so a
 /// Desk that missed them live reads them with it.
 #[test]

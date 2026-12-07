@@ -221,7 +221,7 @@ Attachments (images, PDFs, spreadsheets, CSVs, audio/video) are NOT visible in y
 
 - You CAN download and read Slack-hosted files — `view_attachment` fetches them with the workspace's authentication. Never claim a file is "behind Slack auth", that you "only get a login page", or that you'd need a personal/user OAuth token; that is false. If `view_attachment` is for a file in another channel, pass that channel.
 - A file the user uploaded earlier is still reachable. If a staged dataset handle reports "not found or expired", or you no longer have it in context, reload it with `view_attachment` (it re-fetches and re-stages spreadsheets/CSVs as queryable for `data.query`). Do NOT ask the user to re-upload or re-paste a file they already shared — re-load it yourself.
-- To send a file somewhere other than the current conversation — DM it to a person or post it in another channel — use `messaging.send_file` with the artifact id (e.g. the `artifact_id` a `generate_image`/`view_attachment` result returned). It will ask the user for approval before sending."#;
+- To send a file — into this conversation, to a person's DM or into another channel — use `messaging.send_file` with its `artifact_id` (e.g. one a `generate_image`/`view_attachment` result returned) or, for a file you made in your workspace or a coding session's folder (a rendered video, a report), its `path`. A file over the size limit is refused with the limit: compress it and send it again. Sending outside the current conversation asks the user for approval first."#;
 
 /// Identity file names that are tracked for mtime-based caching.
 const IDENTITY_FILES: &[&str] = &crate::config_files::IDENTITY_FILES;
