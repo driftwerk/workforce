@@ -1238,6 +1238,7 @@ impl Desk {
                 });
                 let session = NewSession {
                     fresh_worktree: false,
+                    worktree_beside: false,
                     engine: new.engine,
                     view: None,
                     name: key.clone(),

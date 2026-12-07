@@ -1361,6 +1361,7 @@ impl CrewHub {
             .create_for(
                 NewSession {
                     fresh_worktree: false,
+                    worktree_beside: false,
                     engine,
                     view: Some(view),
                     name: label,

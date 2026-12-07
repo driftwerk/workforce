@@ -512,6 +512,7 @@ pub(crate) async fn new_session(
     d.create(
         NewSession {
             fresh_worktree: false,
+            worktree_beside: false,
             engine: Engine::Claude,
             view: None,
             name: name.into(),

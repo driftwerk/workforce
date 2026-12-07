@@ -259,6 +259,7 @@ impl DeskTool {
                     .create(
                         NewSession {
                             fresh_worktree: false,
+                            worktree_beside: d.acts_fully(&self.agent),
                             engine,
                             view: None,
                             name: i.name,

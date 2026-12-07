@@ -17,9 +17,7 @@ mod tests {
     #[test]
     fn each_failure_waits_twice_as_long_up_to_the_most() {
         let (first, most) = (Duration::from_secs(20), Duration::from_secs(120));
-        let waits: Vec<u64> = (0..=6)
-            .map(|n| after(n, first, most).as_secs())
-            .collect();
+        let waits: Vec<u64> = (0..=6).map(|n| after(n, first, most).as_secs()).collect();
         assert_eq!(waits, [20, 20, 40, 80, 120, 120, 120]);
         assert_eq!(after(u32::MAX, first, most), most);
     }

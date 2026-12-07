@@ -25,6 +25,7 @@ async fn asking_session(d: &Desk, dir: &Path) -> SessionView {
     d.create(
         NewSession {
             fresh_worktree: false,
+            worktree_beside: false,
             engine: Engine::Claude,
             view: None,
             name: "orphans".into(),
