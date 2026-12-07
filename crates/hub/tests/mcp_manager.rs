@@ -21,7 +21,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_common::settings::{McpAuthConfig, McpConfig, McpServerConfig};
 use workforce_hub::hosts::McpHost;
-use workforce_hub::mcp_servers::McpServerManager;
+use workforce_hub::mcp_servers::{McpServerManager, ShadowSettings};
 use workforce_hub::vault::Vault;
 use workforce_mcp_store::{InstalledVia, McpServerStore};
 use workforce_oauth_client::{InMemoryOAuthStateStore, OAuthStateStore};
@@ -92,6 +92,7 @@ fn pat_config(server_uri: &str) -> McpServerConfig {
         refresh_interval_secs: 3600,
         shadows: Vec::new(),
         fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         tools_allow: Vec::new(),
         tools_deny: Vec::new(),
         workspace: None,
@@ -286,6 +287,122 @@ async fn uninstall_unregisters_tools_and_drops_store_row() {
 
     assert!(f.tools.get("mcp.test.echo").is_none());
     assert!(f.store.get("test-agent", "test").unwrap().is_none());
+}
+
+async fn install_echo(f: &Fixture, server: &MockServer) -> Arc<McpServerManager> {
+    mount_initialize_and_tools(
+        server,
+        json!({"tools": [{"name": "echo", "description": "", "inputSchema": {"type": "object"}}]}),
+    )
+    .await;
+    let manager = f.manager("test-agent");
+    manager
+        .install("test", pat_config(&server.uri()), InstalledVia::Agent)
+        .await
+        .unwrap();
+    manager
+}
+
+const SIGN_INS: [&str; 5] = [
+    "users/u1/mcp/v1/test/refresh_token",
+    "users/u1/mcp/v1/test/access_token",
+    "users/u1/mcp/v1/test/lapsed_at",
+    "users/u2/mcp/v1/test/refresh_token",
+    "mcp/v1/test/lapsed_at",
+];
+
+#[tokio::test]
+async fn uninstall_with_purge_removes_every_lapse() {
+    let server = MockServer::start().await;
+    let f = fixture();
+    let manager = install_echo(&f, &server).await;
+    for path in SIGN_INS {
+        f.vault.set(path, "1795795200").unwrap();
+    }
+
+    let report = manager.uninstall("test", true).await.unwrap();
+
+    assert!(report.purged_tokens);
+    for path in SIGN_INS {
+        assert!(f.vault.get(path).is_none(), "{path} purged");
+    }
+}
+
+#[tokio::test]
+async fn changing_shadow_settings_keeps_every_sign_in() {
+    let server = MockServer::start().await;
+    let f = fixture();
+    let manager = install_echo(&f, &server).await;
+    for path in SIGN_INS {
+        f.vault.set(path, "kept").unwrap();
+    }
+
+    let report = manager
+        .set_shadow_settings(
+            "test",
+            ShadowSettings {
+                shadows: Some(vec!["test_*".to_string()]),
+                fallback_to_builtin: Some(true),
+                builtin_when_signed_in: Some(true),
+            },
+        )
+        .unwrap();
+
+    assert!(report.live);
+    assert!(
+        f.tools.get("mcp.test.echo").is_some(),
+        "never respawned away"
+    );
+    for path in SIGN_INS {
+        assert_eq!(f.vault.get(path).as_deref(), Some("kept"), "{path} kept");
+    }
+    let stored: McpServerConfig =
+        serde_json::from_value(f.store.get("test-agent", "test").unwrap().unwrap().config).unwrap();
+    assert!(stored.fallback_to_builtin && stored.builtin_when_signed_in);
+    assert_eq!(
+        manager.sign_ins_note(Some("u1"), Some("Ada")).unwrap(),
+        "## Sign-ins\n\n\
+         - `test` MCP: its shared sign-in is active, so use the `mcp.test.*` tools, which work with the organisation's `test` access.\n\n\
+         State only what is listed here about who is signed in."
+    );
+}
+
+#[tokio::test]
+async fn mcp_update_changes_shadow_settings_without_a_refresh() {
+    let server = MockServer::start().await;
+    let f = fixture();
+    let manager = install_echo(&f, &server).await;
+    workforce_hub::mcp_servers::register_manager_tools(manager, Arc::clone(&f.tools), None);
+    let update = f.tools.get("mcp.update").unwrap();
+
+    let result = update
+        .execute(json!({"server": "test", "shadows": ["test_*"], "fallback_to_builtin": true}))
+        .await
+        .unwrap();
+
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let stored: McpServerConfig =
+        serde_json::from_value(f.store.get("test-agent", "test").unwrap().unwrap().config).unwrap();
+    assert_eq!(stored.shadows, vec!["test_*".to_string()]);
+    assert!(stored.fallback_to_builtin && !stored.builtin_when_signed_in);
+}
+
+#[tokio::test]
+async fn shadow_settings_need_an_installed_server() {
+    let f = fixture();
+    let err = f
+        .manager("test-agent")
+        .set_shadow_settings("ghost", ShadowSettings::default())
+        .unwrap_err();
+    assert!(err.to_string().contains("not installed"), "{err}");
+}
+
+#[tokio::test]
+async fn a_server_with_no_shadows_gives_no_sign_ins_note() {
+    let server = MockServer::start().await;
+    let f = fixture();
+    let manager = install_echo(&f, &server).await;
+    assert!(manager.sign_ins_note(Some("u1"), Some("Ada")).is_none());
 }
 
 #[tokio::test]
@@ -536,6 +653,7 @@ async fn hydrate_registers_binding_user_server_via_enrolled_token() {
         refresh_interval_secs: 3600,
         shadows: Vec::new(),
         fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         tools_allow: Vec::new(),
         tools_deny: Vec::new(),
         workspace: None,
@@ -701,6 +819,7 @@ async fn authorize_start_returns_url_and_persists_state_for_oauth() {
         refresh_interval_secs: 3600,
         shadows: Vec::new(),
         fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         tools_allow: Vec::new(),
         tools_deny: Vec::new(),
         workspace: None,
@@ -758,6 +877,7 @@ async fn install_oauth_without_creds_returns_needs_credentials() {
         refresh_interval_secs: 3600,
         shadows: Vec::new(),
         fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         tools_allow: Vec::new(),
         tools_deny: Vec::new(),
         workspace: None,
@@ -803,6 +923,7 @@ async fn server_statuses_reports_installed_but_unauthorised_as_needs_auth() {
         refresh_interval_secs: 3600,
         shadows: Vec::new(),
         fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         tools_allow: Vec::new(),
         tools_deny: Vec::new(),
         workspace: Some("harbor".to_string()),
@@ -930,6 +1051,7 @@ async fn authorize_complete_persists_tokens_and_spawns_server() {
         refresh_interval_secs: 3600,
         shadows: Vec::new(),
         fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         tools_allow: Vec::new(),
         tools_deny: Vec::new(),
         workspace: None,
@@ -946,6 +1068,10 @@ async fn authorize_complete_persists_tokens_and_spawns_server() {
         InstalledVia::Agent,
     );
     f.store.put(&record).unwrap();
+
+    f.vault
+        .set("users/kings/mcp/v1/linearx/lapsed_at", "1795795200")
+        .unwrap();
 
     let manager = f.manager("test-agent");
     let start = manager.authorize_start("linearx", "kings").await.unwrap();
@@ -980,6 +1106,12 @@ async fn authorize_complete_persists_tokens_and_spawns_server() {
             .get("users/kings/mcp/v1/linearx/refresh_token")
             .as_deref(),
         Some("rt-fresh")
+    );
+    assert!(
+        f.vault
+            .get("users/kings/mcp/v1/linearx/lapsed_at")
+            .is_none(),
+        "signing in again ends the lapse"
     );
     // Server is now spawned and tools registered.
     assert!(f.tools.get("mcp.linearx.echo").is_some());
@@ -1062,6 +1194,7 @@ async fn set_tool_filter_hot_swaps_oauth_server_without_reauth() {
         refresh_interval_secs: 3600,
         shadows: Vec::new(),
         fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         tools_allow: Vec::new(),
         tools_deny: Vec::new(),
         workspace: None,

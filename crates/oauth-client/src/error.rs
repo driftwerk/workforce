@@ -40,6 +40,12 @@ impl fmt::Display for OAuthError {
 }
 
 impl OAuthError {
+    /// The provider refused the grant for good (RFC 6749 §5.2): only a new
+    /// sign-in brings it back.
+    pub fn is_invalid_grant(&self) -> bool {
+        matches!(self, Self::Provider { code, .. } if code == "invalid_grant")
+    }
+
     /// Build a [`OAuthError::Provider`] from a non-2xx HTTP response,
     /// decoding the standard `{error, error_description}` body (RFC 6749 §5.2,
     /// RFC 7591 §3.2.2) and falling back to the raw body when it isn't JSON.

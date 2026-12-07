@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eyre::{eyre, Result};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::error::OAuthError;
 use crate::flow::{OAuthClient, RefreshResult};
@@ -24,6 +24,10 @@ use workforce_common::settings::{SecretStore, VaultActor};
 /// occasional slow tool call that re-uses a token mid-flight without
 /// fighting providers that round expiry to whole minutes.
 pub const REFRESH_SLACK_SECS: u64 = 120;
+
+/// Suffix of the entry recording when a sign-in's refresh was refused with
+/// `invalid_grant` (Unix seconds). Cleared by the next successful token save.
+pub const LAPSED_AT: &str = "lapsed_at";
 
 /// Abstract clock so tests can inject a fake `now()`.
 pub trait Clock: Send + Sync + std::fmt::Debug {
@@ -181,10 +185,12 @@ impl TokenStore {
         }
 
         let refresh_token = self.read_refresh()?;
-        let result = self
-            .try_refresh(&refresh_token)
-            .await
-            .map_err(|e| self.wrap_refresh_error(e))?;
+        let result = self.try_refresh(&refresh_token).await.map_err(|e| {
+            if e.is_invalid_grant() {
+                self.mark_lapsed(&refresh_token);
+            }
+            self.wrap_refresh_error(e)
+        })?;
 
         // Recompute the lifetime against `SystemClock` (since the
         // upstream `expires_at` is wall-clock seconds) and project it
@@ -226,8 +232,32 @@ impl TokenStore {
             .collect();
         self.store
             .set_many(&entries, VaultActor::System("oauth_refresh"))?;
+        self.clear_lapsed();
 
         Ok(result.access_token)
+    }
+
+    /// Record when the sign-in lapsed, keeping the first refusal's time,
+    /// unless a new sign-in replaced the `refused` token meanwhile.
+    fn mark_lapsed(&self, refused: &str) {
+        let path = self.path(LAPSED_AT);
+        let replaced = self.store.get(&self.path("refresh_token")).as_deref() != Some(refused);
+        if replaced || self.store.get(&path).is_some() {
+            return;
+        }
+        if let Err(e) = self.store.set(&path, &self.clock.now_unix().to_string()) {
+            warn!(target = %self.target, error = %e, "recording the lapsed sign-in failed");
+        }
+    }
+
+    fn clear_lapsed(&self) {
+        let path = self.path(LAPSED_AT);
+        if self.store.get(&path).is_none() {
+            return;
+        }
+        if let Err(e) = self.store.delete(&path) {
+            warn!(target = %self.target, error = %e, "clearing the lapsed sign-in failed");
+        }
     }
 
     /// Call the upstream refresh endpoint with one retry on transport
@@ -259,25 +289,22 @@ impl TokenStore {
     /// from generic refresh failures so the caller knows re-authorization
     /// is the only remedy.
     fn wrap_refresh_error(&self, e: OAuthError) -> eyre::Error {
-        if let OAuthError::Provider {
-            status,
-            code,
-            description,
-        } = &e
-        {
-            if code == "invalid_grant" {
-                return eyre!(
-                    "OAuth refresh for `{}` rejected with `invalid_grant` (HTTP {}): {}. \
-                     The refresh token is revoked — typically after extended inactivity, a \
-                     password change, or a scope change. Re-authorize via the provider's \
-                     setup flow.",
-                    self.target,
-                    status,
-                    description.as_deref().unwrap_or("(no description)"),
-                );
-            }
+        match &e {
+            OAuthError::Provider {
+                status,
+                description,
+                ..
+            } if e.is_invalid_grant() => eyre!(
+                "OAuth refresh for `{}` rejected with `invalid_grant` (HTTP {}): {}. \
+                 The refresh token is revoked — typically after extended inactivity, a \
+                 password change, or a scope change. Re-authorize via the provider's \
+                 setup flow.",
+                self.target,
+                status,
+                description.as_deref().unwrap_or("(no description)"),
+            ),
+            _ => eyre!("refreshing access token for `{}`: {}", self.target, e),
         }
-        eyre!("refreshing access token for `{}`: {}", self.target, e)
     }
 }
 
@@ -397,10 +424,12 @@ mod tests {
     }
 
     fn client(server: &MockServer) -> Arc<OAuthClient> {
+        client_at(server.uri())
+    }
+
+    fn client_at(endpoint: String) -> Arc<OAuthClient> {
         Arc::new(OAuthClient::new(
-            Arc::new(TestProvider {
-                endpoint: server.uri(),
-            }),
+            Arc::new(TestProvider { endpoint }),
             OAuthClientCreds {
                 client_id: "cid".into(),
                 client_secret: Some("cs".into()),
@@ -613,6 +642,119 @@ mod tests {
             msg.contains("Token has been expired or revoked"),
             "msg: {msg}"
         );
+    }
+
+    fn refusal(status: u16, error: &str) -> ResponseTemplate {
+        ResponseTemplate::new(status).set_body_json(serde_json::json!({
+            "error": error,
+            "error_description": "refused"
+        }))
+    }
+
+    async fn refusing(status: u16, error: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(refusal(status, error))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn refused_with(status: u16, error: &str) -> (Arc<MemStore>, eyre::Report) {
+        let server = refusing(status, error).await;
+        let (store, ts, clock) = fixtures(&server);
+        *clock.0.lock().unwrap() = 2000;
+        let err = ts.access_token().await.unwrap_err();
+        (store, err)
+    }
+
+    #[tokio::test]
+    async fn invalid_grant_marks_the_sign_in_lapsed_and_keeps_the_tokens() {
+        let (store, err) = refused_with(400, "invalid_grant").await;
+        assert!(err.to_string().contains("Re-authorize"), "{err}");
+        assert_eq!(
+            store.get("p/default/lapsed_at").as_deref(),
+            Some("2000"),
+            "stamped with the store's clock"
+        );
+        assert_eq!(
+            store.get("p/default/refresh_token").as_deref(),
+            Some("rt-old")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lapse_keeps_the_time_of_the_first_refusal() {
+        let server = refusing(400, "invalid_grant").await;
+        let (store, ts, clock) = fixtures(&server);
+        store.set("p/default/lapsed_at", "1500").unwrap();
+        *clock.0.lock().unwrap() = 2000;
+        assert!(ts.access_token().await.is_err());
+        assert_eq!(store.get("p/default/lapsed_at").as_deref(), Some("1500"));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_during_the_refused_refresh_is_not_marked_lapsed() {
+        let server = MockServer::start().await;
+        let (store, ts, clock) = fixtures(&server);
+        let signed_in_again = Arc::clone(&store);
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(move |_: &wiremock::Request| {
+                signed_in_again
+                    .set("p/default/refresh_token", "rt-new")
+                    .unwrap();
+                refusal(400, "invalid_grant")
+            })
+            .mount(&server)
+            .await;
+        *clock.0.lock().unwrap() = 2000;
+        assert!(ts.access_token().await.is_err());
+        assert!(store.get("p/default/lapsed_at").is_none());
+    }
+
+    #[tokio::test]
+    async fn other_provider_errors_do_not_mark_a_lapse() {
+        let (store, err) = refused_with(401, "invalid_client").await;
+        assert!(err.to_string().contains("invalid_client"), "{err}");
+        assert!(store.get("p/default/lapsed_at").is_none());
+    }
+
+    #[tokio::test]
+    async fn transport_errors_do_not_mark_a_lapse() {
+        let store: Arc<MemStore> = Arc::new(MemStore::default());
+        seed(store.as_ref());
+        let layout: Arc<dyn PathLayout> = Arc::new(FlatLayout { prefix: "p".into() });
+        let ts = TokenStore::new(
+            store.clone() as Arc<dyn SecretStore>,
+            "default",
+            layout,
+            client_at("http://127.0.0.1:9".into()),
+        )
+        .with_clock(Arc::new(TestClock(StdMutex::new(2000))) as Arc<dyn Clock>);
+        let err = ts.access_token().await.unwrap_err();
+        assert!(err.to_string().contains("transport"), "{err}");
+        assert!(store.get("p/default/lapsed_at").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_successful_refresh_clears_the_lapse() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "at-new",
+                "refresh_token": "rt-new",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        let (store, ts, clock) = fixtures(&server);
+        store.set("p/default/lapsed_at", "1500").unwrap();
+        *clock.0.lock().unwrap() = 2000;
+        assert_eq!(ts.access_token().await.unwrap(), "at-new");
+        assert!(store.get("p/default/lapsed_at").is_none());
     }
 
     #[tokio::test]
