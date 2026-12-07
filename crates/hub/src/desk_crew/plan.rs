@@ -3420,9 +3420,10 @@ impl CrewHub {
     }
 
     /// At Act fully, plan `p`'s turn for `lines` failed, as `why`: told
-    /// again after a wait, each longer ([`super::backoff`]), while its
-    /// boss isn't down; past [`down::TRIES`], or down, the person is told
-    /// once what is stuck, why, and the fix. Its tickets go on meanwhile.
+    /// again after a wait, each longer ([`super::backoff`]), for as long as
+    /// it fails. Past [`down::TRIES`], or with its boss down, the person is
+    /// told once what is stuck, why, and the fix, until one of its turns
+    /// runs. Its tickets go on meanwhile.
     async fn plan_turn_again(
         &self,
         service: &AgentService,
@@ -3437,13 +3438,9 @@ impl CrewHub {
             *n += 1;
             *n
         };
-        let down = self.boss_down(boss);
-        if failures < down::TRIES && down.is_none() {
-            let wait = super::backoff::after(failures, self.timing.minute, self.timing.minute * 5);
-            tracing::info!(plan = %p.id, failures, wait_secs = wait.as_secs(), "the boss's plan turn is told again after a wait");
-            let Some(crew) = self.me.upgrade() else {
-                return;
-            };
+        let wait = super::backoff::after(failures, self.timing.minute, self.timing.minute * 5);
+        tracing::info!(plan = %p.id, failures, wait_secs = wait.as_secs(), "the boss's plan turn is told again after a wait");
+        if let Some(crew) = self.me.upgrade() {
             let id = p.id;
             tokio::spawn(async move {
                 tokio::time::sleep(wait).await;
@@ -3451,6 +3448,9 @@ impl CrewHub {
                     .lock()
                     .extend(lines.into_iter().map(|l| (id, l)));
             });
+        }
+        let down = self.boss_down(boss);
+        if failures < down::TRIES && down.is_none() {
             return;
         }
         let name = name_of(service);
@@ -3460,9 +3460,10 @@ impl CrewHub {
         let stuck = down::Stuck {
             key: plan_turns_key(p.id),
             text: format!(
-                "{headline}: {why}.\n\nIts tickets still start and run; what it was to review waits \
-                 for its next turn.\n\nTo fix it: check {name}'s model and its logins in Settings \
-                 (an overload passes by itself). This closes once one of its turns runs."
+                "{headline}: {why}.\n\nIts tickets still start and run, and Desk keeps giving it \
+                 the turn, at least every five minutes; what it was to review waits for it.\n\nTo \
+                 fix it: check {name}'s model and its logins in Settings (an overload passes by \
+                 itself). This closes once one of its turns runs."
             ),
             headline,
             holding_up: format!("reviews and changes of the plan “{goal}”"),

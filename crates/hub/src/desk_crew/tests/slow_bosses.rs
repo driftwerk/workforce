@@ -120,7 +120,7 @@ async fn at_act_fully_a_question_whose_line_turn_failed_is_asked_again_not_given
 
 /// The 7 Dec case: a plan's turn that fails is told again after a wait;
 /// failing on, the person gets one item saying what is stuck, why and the
-/// fix; the next turn that runs closes it.
+/// fix; it is still told again, and the turn that runs closes the item.
 #[tokio::test(flavor = "multi_thread")]
 async fn at_act_fully_a_failed_plan_turn_is_told_again_and_the_person_told_once_it_keeps_failing() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -175,11 +175,17 @@ async fn at_act_fully_a_failed_plan_turn_is_told_again_and_the_person_told_once_
             "{}",
             stuck.text
         );
-        crew.plan_turn(id, vec!["MAN-2 is done.".into()]).await;
-        eventually("its item closed", async || {
-            item(&d, &key).await.is_none().then_some(())
+        // Its model back, the turn it is given again runs, with what it
+        // was to review, and closes the item.
+        let told = sent(&llm, &[PLAN, "MAN-1 is done."]).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while item(&d, &key).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         })
-        .await;
+        .await
+        .expect("its item closed by a turn that ran");
+        assert!(sent(&llm, &[PLAN, "MAN-1 is done."]).await > told);
     })
     .await;
 }
