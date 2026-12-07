@@ -333,7 +333,7 @@ impl Outbox {
 
 fn not_in_force() -> Failed {
     Failed {
-        why: "Act fully isn't in force for it at home".into(),
+        why: "its home hasn't said lately that Act fully is in force for it".into(),
         code: Some(Code::NotInForce),
     }
 }
