@@ -2059,7 +2059,7 @@ impl Scheduler {
                 owner: owner.to_string(),
                 attended: false,
                 relayed: false,
-                relayed_fully: false,
+                relayed_by: None,
             }
         });
         let run = workforce_agent::runner::with_desk(desk, self.execute_job_as(job));
@@ -6756,7 +6756,7 @@ mod tests {
             owner: "person-1".into(),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         }
     }
 
@@ -6807,7 +6807,7 @@ mod tests {
             owner: "ann".into(),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         };
         let post = |scope: Option<DeskScope>, tools: &'static [&'static str]| {
             let sched = Arc::clone(&sched);
@@ -7022,7 +7022,7 @@ mod tests {
             target: desk_thread().target.dm(),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
             owner: "person-1".into(),
         };
         let owned = add_job_on_desk(&sched, Some("owner"), dm(), turn_payload()).await;

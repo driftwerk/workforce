@@ -436,7 +436,7 @@ mod tests {
             owner: "user-A".into(),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         };
         let on_desk = CURRENT_USER_ID
             .scope(

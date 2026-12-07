@@ -1128,7 +1128,7 @@ async fn a_room_turn_names_its_members_and_its_lookups_answer_from_them() {
         target: DeskTarget::of_turn(&place, &channel, None, false),
         attended: true,
         relayed: false,
-        relayed_fully: false,
+        relayed_by: None,
         owner: gateway.admin.id.to_string(),
     };
     let in_turn = |tool: std::sync::Arc<dyn workforce_agent::tools::Tool>, input: Value| {

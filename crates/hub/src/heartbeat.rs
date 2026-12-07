@@ -217,7 +217,7 @@ impl HeartbeatRunner {
                     owner,
                     attended: false,
                     relayed: false,
-                    relayed_fully: false,
+                    relayed_by: None,
                 },
             );
         // The agent's own check-in: its heavy background model's work, and

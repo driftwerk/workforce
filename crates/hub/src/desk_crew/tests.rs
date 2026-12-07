@@ -622,7 +622,7 @@ async fn a_room_turns_events_carry_its_room_and_a_turn_off_desk_none() {
             owner: PERSON.into(),
             attended: false,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         };
         let ask = |text: &'static str| {
             let scout = scout.clone();
@@ -1796,11 +1796,7 @@ impl workforce_agent::tools::Tool for Where {
                 d.target.place,
                 d.owner,
                 if d.relayed { ", relayed" } else { "" },
-                if d.relayed_fully {
-                    " by a boss acting fully"
-                } else {
-                    ""
-                }
+                d.relayed_by.map(|b| format!(" by {b}")).unwrap_or_default()
             )
         });
         let platform =
@@ -1892,7 +1888,7 @@ async fn a_crew_turn_answers_to_its_dm_and_does_not_post_elsewhere_unasked() {
         scout
             .tools
             .register(Arc::new(Deletes(Arc::clone(&deletes))));
-        let (_overseer, crew, _d, _llm) = overseeing(
+        let (overseer, crew, _d, _llm) = overseeing(
             dir.path(),
             pool,
             "ok",
@@ -1982,7 +1978,7 @@ async fn a_crew_turn_answers_to_its_dm_and_does_not_post_elsewhere_unasked() {
         assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         // The overseer's own nudge, run as the crew runs it (spawned, in the
-        // background), answers to the DM the same way.
+        // background), answers to the DM the same way, relayed by it.
         *seen.lock() = None;
         let nudge = super::actions::Action::Nudge {
             to: super::actions::Target::Agent("scout".into()),
@@ -1995,7 +1991,10 @@ async fn a_crew_turn_answers_to_its_dm_and_does_not_post_elsewhere_unasked() {
         assert_eq!(
             where_,
             (
-                Some(format!("Dm {{ thread: None }} for {PERSON}, relayed")),
+                Some(format!(
+                    "Dm {{ thread: None }} for {PERSON}, relayed by {}",
+                    overseer.agent_id
+                )),
                 "desk".to_string()
             )
         );
@@ -2003,65 +2002,56 @@ async fn a_crew_turn_answers_to_its_dm_and_does_not_post_elsewhere_unasked() {
     .await;
 }
 
-/// A crew agent's turn its boss relays acts as that boss does: relayed by a
-/// boss at Act fully, it remembers and hands on as the boss would; by one
-/// below it, or the agent's own wake, it doesn't.
+/// A crew agent's turn its boss relays names that boss, whose standing the
+/// gate judges call by call; one another agent relayed, the person's own
+/// words and the agent's own wake name none.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_relayed_by_a_boss_at_act_fully_is_marked_as_that_bosss() {
-    for (level, fully) in [("act", false), ("full", true)] {
-        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
-            let dir = tempfile::tempdir().unwrap();
-            let (scout, _s) = agent_calling(
-                dir.path(),
-                "scout",
-                "Done.",
-                &[
-                    ("WHERE-ARE-YOU", "probe_where"),
-                    ("WHERE-NOW", "probe_where"),
-                ],
-            )
-            .await;
-            let seen = Arc::new(parking_lot::Mutex::new(None));
-            scout.tools.register(Arc::new(Where(Arc::clone(&seen))));
-            let (overseer, crew, _d, _llm) = overseeing(
-                dir.path(),
-                pool,
-                "ok",
-                &format!(
-                    "[oversight]\nenabled = true\nlevel = \"{level}\"\n\
-                     [oversight.full]\nanywhere = true\n"
-                ),
-                &[Arc::clone(&scout)],
-            )
-            .await;
-            let boss = overseer.agent_id.as_str();
-            eventually("its level", async || {
-                (crew.unbound_now(boss) == fully).then_some(())
-            })
-            .await;
-            let place = |by: &str| {
-                Some((
-                    Some(format!("Dm {{ thread: None }} for {PERSON}, relayed{by}")),
-                    "desk".to_string(),
-                ))
-            };
-            let ask = |prompt, author| crew.run_dm_turn(&scout, PERSON, prompt, 1, None, author);
-            ask(
-                "desk asks: WHERE-ARE-YOU?",
+async fn a_turn_relayed_by_its_boss_names_that_boss_alone() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        const ASKED: [&str; 4] = ["WHERE-BOSS", "WHERE-AGENT", "WHERE-YOU", "WHERE-OWN"];
+        let calls = ASKED.map(|marker| (marker, "probe_where"));
+        let (scout, _s) = agent_calling(dir.path(), "scout", "Done.", &calls).await;
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        scout.tools.register(Arc::new(Where(Arc::clone(&seen))));
+        let (overseer, crew, _d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"full\"\n[oversight.full]\nanywhere = true\n",
+            &[Arc::clone(&scout)],
+        )
+        .await;
+        let boss = overseer.agent_id.as_str();
+        let place = |by: &str| {
+            Some((
+                Some(format!("Dm {{ thread: None }} for {PERSON}, relayed{by}")),
+                "desk".to_string(),
+            ))
+        };
+        for (marker, (author, by)) in ASKED.into_iter().zip([
+            (
                 Some(workforce_desk::Speaker::overseer(
                     boss,
                     &super::name_of(&overseer),
                 )),
-            )
-            .await
-            .unwrap();
-            let by = if fully { " by a boss acting fully" } else { "" };
-            assert_eq!(seen.lock().take(), place(by));
-            ask("WHERE-NOW?", None).await.unwrap();
-            assert_eq!(seen.lock().take(), place(""), "its own wake");
-        })
-        .await;
-    }
+                format!(" by {boss}"),
+            ),
+            (
+                Some(workforce_desk::Speaker::agent("allan", "Allan")),
+                String::new(),
+            ),
+            (Some(workforce_desk::Speaker::you()), String::new()),
+            (None, String::new()),
+        ]) {
+            let prompt = format!("desk asks: {marker}?");
+            crew.run_dm_turn(&scout, PERSON, &prompt, 1, None, author.clone())
+                .await
+                .unwrap();
+            assert_eq!(seen.lock().take(), place(&by), "{author:?}");
+        }
+    })
+    .await;
 }
 
 /// What the crew's reading tools hand the overseer, sessions' and agents'

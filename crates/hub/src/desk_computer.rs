@@ -139,6 +139,12 @@ pub fn judge_acts_fully_with(judge: UnboundJudge) -> bool {
     ACTS_FULLY.set(judge).is_ok()
 }
 
+/// Whether `agent` acts fully now by its settings and grant, by the judge
+/// installed. With none installed, it doesn't.
+fn acts_fully_now(agent: &str) -> bool {
+    ACTS_FULLY.get().is_some_and(|judge| judge(agent))
+}
+
 /// Whether an identity is the person whose Desk this is: the only one whose
 /// turns may use their own Chrome, signed in as them.
 pub type HolderJudge = Box<dyn Fn(Option<&str>) -> bool + Send + Sync>;
@@ -985,10 +991,11 @@ impl ComputerGate for HubComputerGate {
     }
 
     fn acts_fully(&self) -> bool {
-        self.policy.browser.browsing == Browsing::Unbound
-            && ACTS_FULLY
-                .get()
-                .is_some_and(|judge| judge(&self.policy.agent))
+        self.policy.browser.browsing == Browsing::Unbound && acts_fully_now(&self.policy.agent)
+    }
+
+    fn boss_acts_fully(&self, boss: &str) -> bool {
+        acts_fully_now(boss)
     }
 
     fn asks_unattended(&self, tool: &str) -> bool {
@@ -1207,7 +1214,7 @@ mod tests {
             owner: "ann".into(),
             attended,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         };
         let in_dm = workforce_agent::runner::with_desk(
             Some(desk(DeskPlace::Dm { thread: None }, true)),
@@ -1329,7 +1336,7 @@ mod tests {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
             owner: "sarah".into(),
         };
         workforce_agent::runner::CURRENT_DESK.sync_scope(Some(scope), f)

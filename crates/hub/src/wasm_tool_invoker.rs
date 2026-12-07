@@ -676,7 +676,7 @@ mod tests {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
             owner: "person-1".into(),
         };
         let (on_desk, elsewhere) = {
@@ -712,7 +712,7 @@ mod tests {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
             attended: false,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
             owner: "person-1".into(),
         };
         let refused = {

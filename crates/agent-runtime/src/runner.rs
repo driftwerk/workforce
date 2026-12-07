@@ -8233,7 +8233,7 @@ mod tests {
             owner: "person-1".into(),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         };
         let (outer, inner) = with_desk(Some(scope.clone()), async {
             (
@@ -9013,7 +9013,7 @@ mod tests {
                 },
                 attended: true,
                 relayed: false,
-                relayed_fully: false,
+                relayed_by: None,
                 owner: "person-1".into(),
             }),
             // A job's tools and the LLM stream run in spawned tasks: they are

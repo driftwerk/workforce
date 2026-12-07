@@ -846,7 +846,7 @@ mod tests {
             owner: "alice".into(),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         };
         // A turn's rounds, each bound as an engine binds them, in one turn.
         let turn = |rounds: usize| {

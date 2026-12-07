@@ -2822,7 +2822,7 @@ mod tests {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
             owner: "person-1".into(),
         };
         let on_desk = workforce_agent::runner::with_desk(
@@ -2860,7 +2860,7 @@ mod tests {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
             owner: "person-1".into(),
         };
         let on_desk = workforce_agent::runner::with_desk(Some(scope), tool.execute(upload()))

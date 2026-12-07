@@ -424,7 +424,7 @@ async fn a_desk_turn_s_file_rides_its_stream_and_an_unattended_run_s_lands_in_it
             target: dm.clone(),
             attended,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
             owner: person.clone(),
         }),
         ..context(session, "scout")
@@ -543,7 +543,7 @@ async fn a_file_a_workflow_run_delivers_into_desk_is_served_to_its_person() {
                 ),
                 attended: false,
                 relayed: false,
-                relayed_fully: false,
+                relayed_by: None,
                 owner: alice_id.clone(),
             }),
             ..context("workflow:instance-1", "scout")
@@ -1504,7 +1504,7 @@ async fn a_file_uploaded_to_desk_is_delivered_into_the_conversation() {
         target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
         attended: true,
         relayed: false,
-        relayed_fully: false,
+        relayed_by: None,
         owner: person.clone(),
     };
     let surface = crate::desk_surface::DeskSurface::new(&scout);

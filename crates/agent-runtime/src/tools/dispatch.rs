@@ -186,7 +186,12 @@ fn gate_with(
             ))
         },
     );
-    let response = apply_relayed_gate(response, tool_name, desk.as_ref(), acts_fully(gates));
+    let response = apply_relayed_gate(
+        response,
+        tool_name,
+        desk.as_ref(),
+        acts_fully_in(gates, desk.as_ref()),
+    );
     let response = computer::apply(response, decision);
     // A held computer call offers no "always": the surface's own allow list
     // is not where its answer is kept.
@@ -645,6 +650,19 @@ fn acts_fully(gates: &ToolGates) -> bool {
         .is_some_and(|g| g.acts_fully())
 }
 
+/// Whether the agent acts fully in the turn in scope: its own standing is
+/// Act fully, or the boss whose message the turn relays acts fully now.
+fn acts_fully_in(
+    gates: &ToolGates,
+    desk: Option<&workforce_common::channels::desk::DeskScope>,
+) -> bool {
+    acts_fully(gates)
+        || desk
+            .and_then(|d| d.relayed_by.as_deref())
+            .zip(gates.computer_gate.as_deref())
+            .is_some_and(|(boss, g)| g.boss_acts_fully(boss))
+}
+
 /// The content guard's hold on a call, where the gate would ask about it:
 /// `None` at Full access or Act fully, where nothing is asked. A path where
 /// nobody can be asked refuses such a call, and tells the guard so
@@ -777,8 +795,8 @@ fn held_for_approval(response: PolicyResponse, held: String) -> PolicyResponse {
 /// Besides a write off Desk, what a turn relayed to an agent (the
 /// overseer's nudges and tasks) never does without the person: delete
 /// anything (any tool [`is_destructive`] names, built-in, skill or MCP, and
-/// what the agent remembers), and, unless the agent acts fully, add to what
-/// it remembers or hand work on. Other tools run under the agent's own
+/// what the agent remembers), and, unless the agent or the boss that relayed
+/// the turn acts fully, add to what it remembers or hand work on. Other tools run under the agent's own
 /// permissions, as in any turn.
 ///
 /// [`is_destructive`]: workforce_policy::rules::is_destructive
@@ -794,8 +812,7 @@ pub fn held_when_relayed(tool_name: &str, acts_fully: bool) -> bool {
 
 /// Hold what [`held_when_relayed`] names, in a relayed Desk turn, for the
 /// person's say, which (no one being on the turn to answer) refuses it.
-/// The agent acts fully there when it does itself or the boss that relayed
-/// the turn does. Only ever escalates an `Allow`.
+/// Only ever escalates an `Allow`.
 pub fn apply_relayed_gate(
     response: PolicyResponse,
     tool_name: &str,
@@ -806,7 +823,7 @@ pub fn apply_relayed_gate(
         (PolicyDecision::Allow, Some(scope))
             if scope.attended
                 && scope.relayed
-                && held_when_relayed(tool_name, acts_fully || scope.relayed_fully) =>
+                && held_when_relayed(tool_name, acts_fully) =>
         {
             PolicyResponse {
                 decision: PolicyDecision::RequireApproval {
@@ -2086,7 +2103,7 @@ mod tests {
             owner: "person-1".into(),
             attended,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         }
     }
 
@@ -2134,7 +2151,6 @@ mod tests {
         };
         let relayed = workforce_common::channels::desk::DeskScope {
             relayed: true,
-            relayed_fully: false,
             ..desk(true)
         };
         let asked = std::cell::Cell::new(false);
@@ -2172,7 +2188,6 @@ mod tests {
     fn a_relayed_turn_holds_deletes_memory_writes_and_hand_offs() {
         let relayed = workforce_common::channels::desk::DeskScope {
             relayed: true,
-            relayed_fully: false,
             ..desk(true)
         };
         for tool in [
@@ -2211,44 +2226,6 @@ mod tests {
                 "{tool}"
             );
         }
-    }
-
-    /// A turn relayed by a boss that acts fully remembers and hands on as
-    /// that boss would, whatever the agent's own standing; deletes stay the
-    /// person's.
-    #[test]
-    fn a_turn_relayed_by_a_boss_at_act_fully_remembers_and_hands_on_but_deletes_nothing() {
-        let held = |gated: PolicyResponse| {
-            matches!(gated.decision, PolicyDecision::RequireApproval { .. })
-        };
-        let by_fully = workforce_common::channels::desk::DeskScope {
-            relayed: true,
-            relayed_fully: true,
-            ..desk(true)
-        };
-        for tool in ["memory.remember", "memory.write", "handoff.request"] {
-            assert_eq!(
-                apply_relayed_gate(allowed(), tool, Some(&by_fully), false).decision,
-                PolicyDecision::Allow,
-                "{tool}"
-            );
-        }
-        for tool in ["memory.forget", "github.branch_delete", "fs.remove"] {
-            assert!(
-                held(apply_relayed_gate(allowed(), tool, Some(&by_fully), false)),
-                "{tool}"
-            );
-        }
-        let by_bound = workforce_common::channels::desk::DeskScope {
-            relayed_fully: false,
-            ..by_fully
-        };
-        assert!(held(apply_relayed_gate(
-            allowed(),
-            "handoff.request",
-            Some(&by_bound),
-            false
-        )));
     }
 
     #[test]
@@ -2911,7 +2888,6 @@ mod tests {
         async fn at_act_fully_a_relayed_turn_remembers_and_hands_on_unheld() {
             let relayed = workforce_common::channels::desk::DeskScope {
                 relayed: true,
-                relayed_fully: false,
                 ..super::desk(true)
             };
             let below = gates(&Arc::new(Calls::default()), None, CascadeState::Allow);
@@ -2942,6 +2918,72 @@ mod tests {
                         "{tool}: {outcome:?}"
                     );
                 }
+            }
+        }
+
+        /// A gate whose agent doesn't act fully, while the boss `desk` does
+        /// as long as its switch is on.
+        struct BossActsFully(std::sync::atomic::AtomicBool);
+
+        impl ComputerGate for BossActsFully {
+            fn decides(&self, _tool: &str) -> bool {
+                false
+            }
+            fn verdict(
+                &self,
+                _tool: &str,
+                _effect: &workforce_core::computer::Effect,
+            ) -> workforce_core::computer::Verdict {
+                workforce_core::computer::Verdict::Run {
+                    by: workforce_core::computer::By::Rule,
+                }
+            }
+            fn record(&self, _record: crate::tools::computer::Record) {}
+            fn boss_acts_fully(&self, boss: &str) -> bool {
+                boss == "desk" && self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        /// A turn relayed by a boss at Act fully remembers and hands work
+        /// on as that boss would, judged call by call: once the boss stops
+        /// acting fully, its next call is held. A turn another boss relayed,
+        /// or none, is held; deletes are the person's throughout.
+        #[tokio::test]
+        async fn a_turn_relayed_by_a_boss_at_act_fully_remembers_and_hands_on_while_it_does() {
+            let boss = Arc::new(BossActsFully(true.into()));
+            let gated = ToolGates {
+                computer_gate: Some(Arc::clone(&boss) as Arc<dyn ComputerGate>),
+                ..gates(&Arc::new(Calls::default()), None, CascadeState::Allow)
+            };
+            let (tools, input) = (&super::surfaced_tools(), &serde_json::json!({}));
+            let runs = move |by: Option<&str>, tool: &'static str| {
+                let scope = workforce_common::channels::desk::DeskScope {
+                    relayed: true,
+                    relayed_by: by.map(str::to_string),
+                    ..super::desk(true)
+                };
+                let g = gated.clone();
+                crate::runner::with_desk(Some(scope), async move {
+                    matches!(
+                        as_user(|| gate_tool_call(&g, &permissive_policy(), tools, tool, input)),
+                        GateOutcome::Execute { .. }
+                    )
+                })
+            };
+            for (tool, by_desk) in [
+                ("memory.remember", true),
+                ("memory.write", true),
+                ("handoff.request", true),
+                ("memory.forget", false),
+                ("fs.remove", false),
+            ] {
+                assert_eq!(runs(Some("desk"), tool).await, by_desk, "{tool}");
+                assert!(!runs(Some("allan"), tool).await, "{tool} relayed by allan");
+                assert!(!runs(None, tool).await, "{tool} relayed by no boss");
+            }
+            boss.0.store(false, Ordering::SeqCst);
+            for tool in ["memory.remember", "memory.write", "handoff.request"] {
+                assert!(!runs(Some("desk"), tool).await, "{tool} once desk stopped");
             }
         }
 

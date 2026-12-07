@@ -255,7 +255,12 @@ impl CrewHub {
             // words aren't posted: it acts as the DM's would.
             attended: in_dm || channel.starts_with(&format!("{DESK_CHANNEL}:checkin:")),
             relayed: true,
-            relayed_fully: by_overseer && author.as_ref().is_some_and(|a| self.unbound_now(&a.id)),
+            relayed_by: author
+                .as_ref()
+                .filter(|a| {
+                    by_overseer && a.kind == workforce_desk::conversations::SpeakerKind::Overseer
+                })
+                .map(|a| a.id.clone()),
         };
         // A turn with no author is the agent's own wake (a check-in, a
         // session's line, a summary): its heavy background model's work. A

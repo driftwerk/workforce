@@ -5658,7 +5658,7 @@ pub(crate) async fn stream_admitted(
             owner: session.owner.clone(),
             attended: true,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         })
         .or_else(workforce_agent::runner::current_desk);
     let origin_for_task = Origin::of_session_turn(user, &session, session.is_voice_turn());

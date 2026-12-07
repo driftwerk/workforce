@@ -78,7 +78,7 @@ mod tests {
             owner: "ann".into(),
             attended: false,
             relayed: false,
-            relayed_fully: false,
+            relayed_by: None,
         };
         let refusals = crate::hub_core::origins::descending_from(
             Some("scheduler".into()),

@@ -4449,7 +4449,7 @@ impl WorkflowRuntime {
                 owner,
                 attended: false,
                 relayed: false,
-                relayed_fully: false,
+                relayed_by: None,
             });
         let result = self
             .run_scoped(
@@ -6721,7 +6721,7 @@ impl WorkflowRuntime {
                 owner,
                 attended: false,
                 relayed: false,
-                relayed_fully: false,
+                relayed_by: None,
             });
         self.run_scoped(
             principal,
@@ -9310,7 +9310,7 @@ mod tests {
                 target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
                 attended: false,
                 relayed: false,
-                relayed_fully: false,
+                relayed_by: None,
                 owner: "person-1".into(),
             })
         };
@@ -9386,7 +9386,7 @@ mod tests {
                         target: target.clone(),
                         attended: true,
                         relayed: false,
-                        relayed_fully: false,
+                        relayed_by: None,
                         owner: "person-1".into(),
                     }),
                     Arc::clone(&runtime).start_workflow(
