@@ -369,6 +369,7 @@ mod tests {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
             attended,
             relayed: false,
+            relayed_by: None,
             owner: owner.into(),
         };
         let ttl = Duration::from_secs(60);
@@ -481,6 +482,7 @@ mod tests {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
             attended: false,
             relayed: false,
+            relayed_by: None,
             owner: uid.clone(),
         };
         let routed = workforce_agent::runner::with_desk(Some(scope), async {

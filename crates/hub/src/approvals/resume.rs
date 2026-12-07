@@ -81,6 +81,7 @@ pub async fn launch_resume(
                 owner: session.owner,
                 attended: false,
                 relayed: false,
+                relayed_by: None,
             })
     });
 
