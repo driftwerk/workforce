@@ -973,10 +973,11 @@ impl CrewHub {
             Some(v) => v,
             None if !still() => return Outcome::NotOurs,
             None => {
-                // A boss whose calls already keep failing isn't waited on
-                // again for each new request: one round, then it goes on.
+                // A boss whose calls already keep failing, or that is down,
+                // isn't waited on again for each new request: one round,
+                // then it goes on.
                 let failures = match undecided {
-                    Undecided::Passing if self.cant_decide.lock().contains(boss) => RETRIES,
+                    Undecided::Passing if self.known_stuck(boss) => RETRIES,
                     Undecided::Passing => self.failed_again(p.id),
                     _ => RETRIES,
                 };
@@ -1287,6 +1288,13 @@ impl CrewHub {
     /// failed and it is decided again.
     pub(super) fn still_deciding(&self, p: &PendingApproval) -> bool {
         chrono::Utc::now() - p.since < DECIDING || self.undecided.lock().contains_key(&p.id)
+    }
+
+    /// Whether `boss` is known not to decide now: its calls kept failing,
+    /// or it is down ([`super::down`]).
+    fn known_stuck(&self, boss: &str) -> bool {
+        let failing = self.cant_decide.lock().contains(boss);
+        failing || self.boss_down(boss).is_some()
     }
 
     /// One more failure in a row of request `approval`'s decision call: how

@@ -1,16 +1,24 @@
 //! Whether a boss is down, not slow: Desk's breaker holds it, or its own
 //! turns (a session's line, a plan's, its notices) failed [`DOWN_AFTER`]
-//! times in a row. At Act fully what waits on a boss that is only slow
-//! stays its own, tried again; only a boss that is down gives it to the
-//! person, saying why.
+//! times in a row, the last within [`DOWN_MINUTES`]. At Act fully what
+//! waits on a boss that is only slow stays its own, tried again; only a
+//! boss that is down gives it to the person, saying why.
+
+use std::time::Instant;
 
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 
 use super::CrewHub;
+use crate::hub_core::live_turns::TurnBusy;
 
 /// How many of a boss's turns fail in a row before it is down.
 pub(super) const DOWN_AFTER: u32 = 3;
+
+/// How many of the crew's minutes after its last failed turn a boss stays
+/// down: past them it is tried again as only slow, so a boss whose model
+/// came back isn't down for want of a turn.
+const DOWN_MINUTES: u32 = 10;
 
 /// How many times one thing a boss's turn failed on is tried again, each
 /// wait longer ([`super::backoff`]), before the person is told.
@@ -18,18 +26,32 @@ pub(super) const TRIES: u32 = 5;
 
 impl CrewHub {
     /// Notes how a turn of `boss`'s went: one that ran ends its failures;
-    /// one that failed, as `why`, adds to them.
-    pub(super) fn turn_went<E: std::fmt::Display>(&self, boss: &str, ran: Result<(), E>) {
+    /// one that `failed`, as said, adds to them.
+    pub(super) fn turn_went(&self, boss: &str, failed: Option<&str>) {
         let mut failing = self.turns_failing.lock();
-        match ran {
-            Ok(()) => {
+        match failed {
+            None => {
                 failing.remove(boss);
             }
-            Err(why) => {
-                let (n, last) = failing.entry(boss.to_string()).or_default();
+            Some(why) => {
+                let (n, last, at) = failing
+                    .entry(boss.to_string())
+                    .or_insert_with(|| (0, String::new(), Instant::now()));
                 *n += 1;
-                *last = workforce_desk::crew::one_line(&format!("{why:#}"), 200);
+                *last = workforce_desk::crew::one_line(why, 200);
+                *at = Instant::now();
             }
+        }
+    }
+
+    /// [`Self::turn_went`] for a turn of `boss`'s that `ran`: one the
+    /// person stopped, or that didn't start for another turn running, says
+    /// nothing of its model.
+    pub(super) fn turn_ran<T>(&self, boss: &str, ran: &eyre::Result<T>) {
+        match ran {
+            Ok(_) => self.turn_went(boss, None),
+            Err(e) if super::deliver::stopped(e) || e.chain().any(|c| c.is::<TurnBusy>()) => {}
+            Err(e) => self.turn_went(boss, Some(&format!("{e:#}"))),
         }
     }
 
@@ -42,8 +64,10 @@ impl CrewHub {
                 self.turns_failing
                     .lock()
                     .get(boss)
-                    .filter(|(n, _)| *n >= DOWN_AFTER)
-                    .map(|(n, why)| format!("its last {n} turns failed ({why})"))
+                    .filter(|(n, _, at)| {
+                        *n >= DOWN_AFTER && at.elapsed() < self.timing.minute * DOWN_MINUTES
+                    })
+                    .map(|(n, why, _)| format!("its last {n} turns failed ({why})"))
             })
     }
 }

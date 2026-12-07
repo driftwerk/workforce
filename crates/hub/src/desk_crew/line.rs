@@ -120,8 +120,9 @@ pub(crate) enum LineTurn {
     /// to the person, and the reports that waited for it wait again.
     NotRun,
     /// At Act fully its boss's turn failed or left its questions open:
-    /// they and the reports that waited for it wait for another turn.
-    Again,
+    /// they wait for another turn, with the reports that waited for it
+    /// unless it `ran` and read them.
+    Again { ran: bool },
 }
 
 /// A message on a session's line as its boss's turn reads it: here, or as a
@@ -661,7 +662,7 @@ impl CrewHub {
             .await;
         let did = ran.as_ref().is_ok_and(|r| r.acted);
         let ran = ran.map(|r| (r.session_id, r.answer));
-        self.turn_went(&boss, ran.as_ref().map(|_| ()));
+        self.turn_ran(&boss, &ran);
         if let Err(e) = &ran {
             tracing::warn!(%session, error = %format!("{e:#}"), "the overseer's line turn failed");
         }
@@ -785,7 +786,7 @@ impl CrewHub {
         }
         self.turn_end_said(&boss, &line_channel(session), since, did || decided);
         match (ran, asked_again) {
-            (_, true) => LineTurn::Again,
+            (ran, true) => LineTurn::Again { ran: ran.is_ok() },
             (Ok(_), false) => LineTurn::Ran,
             (Err(_), false) => LineTurn::NotRun,
         }
@@ -1245,7 +1246,7 @@ pub(super) fn line_loop(
                 .filter(|(s, g)| {
                     g.since.elapsed() >= GATHER
                         && (g.retry.is_none_or(|at| at <= Instant::now())
-                            || g.tries == 0 && g.messages.iter().any(|m| m.kind == LineKind::Ask))
+                            || (g.tries == 0 && g.messages.iter().any(|m| m.kind == LineKind::Ask)))
                         && !running.contains_key(s)
                 })
                 .map(|(s, g)| (*s, g.since))
@@ -1355,7 +1356,11 @@ pub(super) fn line_loop(
                             // didn't run leaves them waiting, for another, and
                             // at Act fully its questions left open too.
                             match turn {
-                                LineTurn::Again => {
+                                LineTurn::Again { ran: true } => {
+                                    crew.reports_taken(&waited).await;
+                                    let _ = give_back.send((session, questions, Some(tries + 1)));
+                                }
+                                LineTurn::Again { ran: false } => {
                                     let given = waited.into_iter().chain(questions).collect();
                                     let _ = give_back.send((session, given, Some(tries + 1)));
                                 }
@@ -1364,7 +1369,7 @@ pub(super) fn line_loop(
                                 }
                                 _ => crew.reports_taken(&waited).await,
                             }
-                            let ran = turn == LineTurn::Ran;
+                            let ran = matches!(turn, LineTurn::Ran | LineTurn::Again { ran: true });
                             // A refused next step handed to it was its to take
                             // (`super::idle`), once its turn ran.
                             if let Some(b) = turn_boss.as_ref().filter(|_| ran) {

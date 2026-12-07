@@ -3276,7 +3276,7 @@ impl CrewHub {
             detail.summary.plan.state,
             PlanState::Done | PlanState::Dropped
         ) {
-            return;
+            return self.plan_turns_over(id, "Its plan is finished.").await;
         }
         let boss = self
             .boss_of_plan(&detail.summary.plan)
@@ -3389,14 +3389,9 @@ impl CrewHub {
             self.run_turn(&service, &owner, &plan_channel(id), &prompt, 0, None, None),
         )
         .await;
-        let boss = service.agent_id.as_str();
-        self.turn_went(boss, ran.as_ref().map(|_| ()));
+        self.turn_ran(service.agent_id.as_str(), &ran);
         match &ran {
-            Ok(_) => {
-                self.plan_turns_failed.lock().remove(&id);
-                self.unstuck(&plan_turns_key(id), "Its turns run again.")
-                    .await;
-            }
+            Ok(_) => self.plan_turns_over(id, "Its turns run again.").await,
             Err(e) => {
                 tracing::warn!(plan = %id, error = %format!("{e:#}"), "the boss's plan turn failed");
                 if closing.is_none() && self.unbound(&o) {
@@ -3440,15 +3435,15 @@ impl CrewHub {
         };
         let wait = super::backoff::after(failures, self.timing.minute, self.timing.minute * 5);
         tracing::info!(plan = %p.id, failures, wait_secs = wait.as_secs(), "the boss's plan turn is told again after a wait");
-        if let Some(crew) = self.me.upgrade() {
-            let id = p.id;
-            tokio::spawn(async move {
-                tokio::time::sleep(wait).await;
+        let (me, id) = (self.me.clone(), p.id);
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(crew) = me.upgrade() {
                 crew.plan_notes
                     .lock()
                     .extend(lines.into_iter().map(|l| (id, l)));
-            });
-        }
+            }
+        });
         let down = self.boss_down(boss);
         if failures < down::TRIES && down.is_none() {
             return;
@@ -3470,6 +3465,13 @@ impl CrewHub {
             why: format!("Its turns keep failing: {why}"),
         };
         self.raise_stuck(boss, stuck).await;
+    }
+
+    /// Plan `id`'s turns failing is over, as `why`: its item saying so is
+    /// closed.
+    async fn plan_turns_over(&self, id: Uuid, why: &str) {
+        self.plan_turns_failed.lock().remove(&id);
+        self.unstuck(&plan_turns_key(id), why).await;
     }
 
     /// Whether plan `p`'s boss, told its tickets are all settled while its
@@ -3515,6 +3517,7 @@ impl CrewHub {
             }
         };
         tracing::info!(plan = %p.id, by = %by.party.name, "a plan finished");
+        self.plan_turns_over(p.id, "Its plan is finished.").await;
         if let Some((service, _)) = self.overseer_named(&done.summary.plan.boss) {
             let words = reply
                 .filter(|r| !r.is_empty())

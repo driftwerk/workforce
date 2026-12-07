@@ -88,16 +88,6 @@ pub(crate) const FAIR_CHANCE_MINUTES: u32 = 10;
 /// it for, a bound apart, before the person is given it.
 pub(crate) const WAKES: u32 = 2;
 
-/// What became of waking an Act fully boss for a wait.
-enum Woken {
-    /// Woken, or woken lately: it waits on the boss.
-    Waits,
-    /// The boss is down, as said.
-    Down(String),
-    /// Woken [`WAKES`] times, and still unanswered.
-    Unanswered,
-}
-
 /// Words a boss's hold says what waits is the person's with.
 const PERSONS: [&str; 10] = [
     "the person",
@@ -485,16 +475,8 @@ impl CrewHub {
             }
             let cant_decide = match !w.persons && self.unbound(&o) {
                 true => match self.wake_for_wait(&service, &o, &view, &w, now) {
-                    Woken::Waits => continue,
-                    Woken::Down(down) => format!(
-                        "{} is down: {down}, so it's yours to decide",
-                        name_of(&service)
-                    ),
-                    Woken::Unanswered => format!(
-                        "{} was woken for it {WAKES} times and no answer reached {}, so it's yours to decide",
-                        name_of(&service),
-                        view.label()
-                    ),
+                    None => continue,
+                    Some(why) => why,
                 },
                 false => format!(
                     "No answer reached {} within {} min, so it's yours to decide",
@@ -510,7 +492,8 @@ impl CrewHub {
 
     /// At Act fully what session `view` waits on its boss (`service`) for,
     /// `w`, past the bound: the boss is woken for it, a bound apart, at most
-    /// [`WAKES`] times, while it isn't down.
+    /// [`WAKES`] times, while it isn't down. Why it is the person's now, if
+    /// it is.
     fn wake_for_wait(
         &self,
         service: &AgentService,
@@ -518,27 +501,34 @@ impl CrewHub {
         view: &SessionView,
         w: &Waiting,
         now: DateTime<Utc>,
-    ) -> Woken {
-        let boss = service.agent_id.as_str();
+    ) -> Option<String> {
+        let (boss, name) = (service.agent_id.as_str(), name_of(service));
         if let Some(down) = self.boss_down(boss) {
-            return Woken::Down(down);
+            return Some(format!("{name} is down: {down}, so it's yours to decide"));
         }
+        let (Some(hub), Some(person)) = (self.me.upgrade(), self.person(Some(service))) else {
+            return Some(format!(
+                "{name} has no conversation with you to be woken in, so it's yours to decide"
+            ));
+        };
         let bound = self.waiting_bound(boss, o);
         {
             let mut woken = self.waits_woken.lock();
             let (n, at) = woken.entry(key(view.id, w.message)).or_insert((0, w.since));
             match (*n == 0 || now - *at >= bound, *n >= WAKES) {
-                (false, _) => return Woken::Waits,
-                (true, true) => return Woken::Unanswered,
+                (false, _) => return None,
+                (true, true) => {
+                    return Some(format!(
+                        "{name} was woken for it {WAKES} times and no answer reached {}, so it's yours to decide",
+                        view.label()
+                    ))
+                }
                 (true, false) => {
                     *n += 1;
                     *at = now;
                 }
             }
         }
-        let (Some(hub), Some(person)) = (self.me.upgrade(), self.person(Some(service))) else {
-            return Woken::Waits;
-        };
         let words = w
             .said
             .as_ref()
@@ -564,7 +554,7 @@ impl CrewHub {
                 waited(w.since, now)
             )),
         );
-        Woken::Waits
+        None
     }
 
     async fn give_wait_to_person(

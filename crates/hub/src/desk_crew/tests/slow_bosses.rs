@@ -63,15 +63,35 @@ async fn a_boss_is_down_once_its_turns_keep_failing_and_up_once_one_runs() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (_overseer, crew, _d, _llm) = overseeing(dir.path(), pool, "ok", FULL, &[]).await;
+        let fail = || crew.turn_went("desk", Some("529 Overloaded"));
         for _ in 1..super::super::down::DOWN_AFTER {
-            crew.turn_went("desk", Err("529 Overloaded"));
+            fail();
         }
         assert_eq!(crew.boss_down("desk"), None, "slow, not down");
-        crew.turn_went("desk", Err("529 Overloaded"));
+        fail();
         let down = crew.boss_down("desk").expect("down");
         assert!(down.contains("529 Overloaded"), "{down}");
-        crew.turn_went("desk", Ok::<(), &str>(()));
+        crew.turn_ran(
+            "desk",
+            &Err::<(), _>(eyre::eyre!(crate::hub_core::live_turns::TurnBusy)),
+        );
+        assert!(
+            crew.boss_down("desk").is_some(),
+            "a turn that didn't start says nothing"
+        );
+        crew.turn_went("desk", None);
         assert_eq!(crew.boss_down("desk"), None);
+
+        fail();
+        fail();
+        fail();
+        assert!(crew.boss_down("desk").is_some());
+        tokio::time::sleep(FAST.minute * 11).await;
+        assert_eq!(
+            crew.boss_down("desk"),
+            None,
+            "tried again once a while has passed"
+        );
     })
     .await;
 }

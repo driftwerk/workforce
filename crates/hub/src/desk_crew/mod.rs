@@ -195,9 +195,9 @@ pub struct CrewHub {
     /// through: what they are asked meanwhile isn't decided again
     /// ([`decide`]).
     cant_decide: Mutex<HashSet<String>>,
-    /// Each boss's own turns failed in a row, and why the last did
+    /// Each boss's own turns failed in a row, why the last did, and when
     /// ([`down`]).
-    turns_failing: Mutex<HashMap<String, (u32, String)>>,
+    turns_failing: Mutex<HashMap<String, (u32, String, std::time::Instant)>>,
     /// Each plan's turns failed in a row at Act fully, tried again.
     plan_turns_failed: Mutex<HashMap<uuid::Uuid, u32>>,
     /// The waits an Act fully boss was woken for, by their key: how often,
