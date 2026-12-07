@@ -234,8 +234,6 @@ fn neither(text: &str) -> String {
     )
 }
 
-/// Why an answer call made no answer: its model's own error, or what its
-/// home said of a call relayed there.
 /// When Desk stops holding `p`, a dialog held at its start
 /// ([`workforce_desk::DIALOG_HOLD`]), less a margin.
 fn held_until(p: &PendingApproval) -> chrono::DateTime<chrono::Utc> {

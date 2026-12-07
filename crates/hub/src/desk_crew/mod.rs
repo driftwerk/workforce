@@ -190,6 +190,10 @@ pub struct CrewHub {
     /// How many times in a row each request's decision call failed, while
     /// it is decided again ([`decide`]).
     undecided: Mutex<HashMap<uuid::Uuid, u32>>,
+    /// The bosses whose decision calls kept failing, until one goes
+    /// through: what they are asked meanwhile isn't decided again
+    /// ([`decide`]).
+    cant_decide: Mutex<HashSet<String>>,
     /// Held shared by each decision kept, from its time to its row being
     /// written; taken whole by an update before it reads decisions up to a
     /// time ([`decisions::Kept`]).
@@ -857,6 +861,7 @@ impl CrewHub {
             deciders: Mutex::default(),
             served_deciding: Mutex::default(),
             undecided: Mutex::default(),
+            cant_decide: Mutex::default(),
             keeping: decisions::Kept::default(),
             relayed: Mutex::default(),
             work_homes: Mutex::default(),
