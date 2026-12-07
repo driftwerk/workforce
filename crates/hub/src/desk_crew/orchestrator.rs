@@ -433,6 +433,7 @@ impl CrewHub {
             };
             match ran {
                 Ok(()) => {
+                    self.turn_went(boss, Ok::<(), &str>(()));
                     self.delivered(&batch).await;
                     let mut all = self.notices.0.lock();
                     let q = all.entry(key.clone()).or_default();
@@ -464,6 +465,7 @@ impl CrewHub {
                     return;
                 }
                 Err(Ran::Failed(e)) => {
+                    self.turn_went(boss, Err(&e));
                     let failures = {
                         let mut all = self.notices.0.lock();
                         let q = all.entry(key.clone()).or_default();

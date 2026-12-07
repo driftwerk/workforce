@@ -37,10 +37,9 @@ use workforce_desk::computer::boss::Class;
 use workforce_desk::crew::{By, Kind, Party};
 use workforce_desk::decision::{BossDecision, How, Need};
 use workforce_desk::model::{DeskEvent, PendingApproval, SessionView};
-use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
-use workforce_desk::open_item_store::Opened;
 
 use super::actions::Action;
+use super::down::Stuck;
 use super::left::Left;
 use super::read_only::read_only_in;
 use super::remote_decide::Undecided;
@@ -1003,7 +1002,8 @@ impl CrewHub {
             }
         };
         if prompt.is_some() && !stuck {
-            self.decides_again(boss).await;
+            self.unstuck(&undecided_key(boss), "Its decisions go through again.")
+                .await;
         }
         let (action, why) = match &verdict {
             Verdict::Allow(why) => (
@@ -1290,8 +1290,8 @@ impl CrewHub {
     /// Tells the person that `boss` (`name`) couldn't decide `view`'s
     /// request `p`, as `failed` (`undecided`), and its session goes on
     /// without it: here as one needs-you item a boss, kept current and
-    /// closed once a decision goes through ([`Self::decides_again`]); at
-    /// home for a boss relayed from there.
+    /// closed once a decision goes through; at home for a boss relayed
+    /// from there.
     async fn say_undecided(
         &self,
         boss: &str,
@@ -1322,40 +1322,16 @@ impl CrewHub {
             "{headline}: {failed}.\n\nLatest: {session} asked for {ask}. It goes on with \
              everything else, and asks again later.\n\nTo fix it: {fix}."
         );
-        let mut new = NewItem::ask(boss, OpenKind::Ask, None, &text);
-        new.dedupe_key = undecided_key(boss);
-        new.layout.question = Some(headline);
-        new.holding_up = Some(format!(
-            "what {session} and {name}'s other sessions ask, until a decision goes through"
-        ));
-        new.cant_decide = Some(format!("Its decision calls keep failing: {failed}"));
-        match self.desk.store().item_open(&new).await {
-            Ok(Opened::New(i)) => {
-                self.post_item(boss, &i, super::items::needs_you(&i), Vec::new())
-                    .await;
-            }
-            Ok(Opened::Again(_)) => {}
-            Err(e) => {
-                tracing::warn!(%boss, error = %format!("{e:#}"), "telling the person a boss can't decide failed");
-            }
-        }
-    }
-
-    /// `boss`'s decision calls go through again: its item saying they
-    /// didn't is closed.
-    async fn decides_again(&self, boss: &str) {
-        if let Err(e) = self
-            .desk
-            .store()
-            .item_close_of_key(
-                &undecided_key(boss),
-                ClosedBy::Boss,
-                "Its decisions go through again.",
-            )
-            .await
-        {
-            tracing::info!(%boss, error = %format!("{e:#}"), "a boss's item saying it can't decide wasn't closed");
-        }
+        let stuck = Stuck {
+            key: undecided_key(boss),
+            headline,
+            text,
+            holding_up: format!(
+                "what {session} and {name}'s other sessions ask, until a decision goes through"
+            ),
+            why: format!("Its decision calls keep failing: {failed}"),
+        };
+        self.raise_stuck(boss, stuck).await;
     }
 
     /// Says what `boss` leaves to the person in its DM: here, or at home

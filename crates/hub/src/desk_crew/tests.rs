@@ -2258,6 +2258,7 @@ mod promises;
 mod quiet_turns;
 mod repeats;
 mod silent_waits;
+mod slow_bosses;
 mod stalls;
 mod tickets;
 mod updates;

@@ -66,22 +66,28 @@ pub fn machine_line_channel(machine: &str, session: Uuid) -> String {
 pub(crate) enum Settle {
     /// Its reply is the answer, through the gate.
     Answer(String),
+    /// Its boss is asked again, in another turn.
+    Again,
     /// The person answers it.
     Escalate(&'static str),
 }
 
 /// What becomes of the questions a line turn left open (`still_open` of
 /// them), given how it ended: a reply answers one question left open; an
-/// empty one, or a turn that failed, leaves them to the person.
-pub(crate) fn settle(reply: Result<&str, ()>, still_open: usize) -> Vec<Settle> {
+/// empty one, or a turn that failed, leaves them to the boss's next turn
+/// when it is asked `again`, else to the person.
+pub(crate) fn settle(reply: Result<&str, ()>, still_open: usize, again: bool) -> Vec<Settle> {
+    let unsettled = |why| match again {
+        true => Settle::Again,
+        false => Settle::Escalate(why),
+    };
     match reply {
-        Err(()) => vec![Settle::Escalate("Desk couldn't answer just now."); still_open],
-        Ok(r) if r.trim().is_empty() => vec![Settle::Escalate("Desk didn't answer."); still_open],
+        Err(()) => vec![unsettled("Desk couldn't answer just now."); still_open],
+        Ok(r) if r.trim().is_empty() => vec![unsettled("Desk didn't answer."); still_open],
         Ok(r) if still_open == 1 => vec![Settle::Answer(r.trim().to_string())],
-        Ok(_) => vec![
-            Settle::Escalate("Desk didn't say which of the questions its reply answers.");
-            still_open
-        ],
+        Ok(_) => {
+            vec![unsettled("Desk didn't say which of the questions its reply answers."); still_open]
+        }
     }
 }
 
@@ -113,6 +119,9 @@ pub(crate) enum LineTurn {
     /// Its boss's turn failed, or its breaker holds it: its questions went
     /// to the person, and the reports that waited for it wait again.
     NotRun,
+    /// At Act fully its boss's turn failed or left its questions open:
+    /// they and the reports that waited for it wait for another turn.
+    Again,
 }
 
 /// A message on a session's line as its boss's turn reads it: here, or as a
@@ -480,12 +489,14 @@ impl CrewHub {
 
     /// One turn of the overseer's on `session`'s line, for `messages`,
     /// and for what `ended` says of its turn's end when the overseer runs
-    /// it (a work turn): how it went.
+    /// it (a work turn), its questions left open by `tries` turns before:
+    /// how it went.
     pub(crate) async fn answer_line(
         &self,
         session: Uuid,
         messages: Vec<LineMessage>,
         ended: Vec<String>,
+        tries: u32,
     ) -> LineTurn {
         // Its boss decides it with nothing else of its own deciding at
         // once, its prompt and picture read once it holds its mind
@@ -495,11 +506,11 @@ impl CrewHub {
                 self.with_mind(
                     &boss,
                     "a session's line",
-                    self.answer_line_now(session, messages, ended),
+                    self.answer_line_now(session, messages, ended, tries),
                 )
                 .await
             }
-            None => self.answer_line_now(session, messages, ended).await,
+            None => self.answer_line_now(session, messages, ended, tries).await,
         }
     }
 
@@ -515,6 +526,7 @@ impl CrewHub {
         session: Uuid,
         messages: Vec<LineMessage>,
         ended: Vec<String>,
+        tries: u32,
     ) -> LineTurn {
         // Taken back from its boss, it is the person's: what it tells Desk
         // is kept (its thread, the picture) and no boss's turn is spent on
@@ -649,9 +661,26 @@ impl CrewHub {
             .await;
         let did = ran.as_ref().is_ok_and(|r| r.acted);
         let ran = ran.map(|r| (r.session_id, r.answer));
+        self.turn_went(&boss, ran.as_ref().map(|_| ()));
         if let Err(e) = &ran {
             tracing::warn!(%session, error = %format!("{e:#}"), "the overseer's line turn failed");
         }
+        // At Act fully what its turn left open is its own again, while it
+        // is slow and not down; past that, the person's, saying why.
+        let down = self.boss_down(&boss);
+        let unbound = self.unbound(&o);
+        let again = unbound && tries + 1 < super::down::TRIES && down.is_none();
+        let gave_up = (unbound && !again).then(|| match &down {
+            Some(down) => format!(
+                "{} is down: {down}, so this came to you.",
+                name_of(&service)
+            ),
+            None => format!(
+                "{} tried to answer it {} times and couldn't, so this came to you.",
+                name_of(&service),
+                super::down::TRIES
+            ),
+        });
         let mut still_open = Vec::new();
         for a in &asks {
             if let Ok(Some(now)) = self.desk.store().line_message(a.id).await {
@@ -666,9 +695,15 @@ impl CrewHub {
             .as_ref()
             .ok()
             .and_then(|(sid, _)| self.turn_deciding(sid));
-        for (ask, settled) in still_open.iter().zip(settle(reply, still_open.len())) {
+        let settled = settle(reply, still_open.len(), again);
+        let asked_again = settled.contains(&Settle::Again);
+        for (ask, settled) in still_open.iter().zip(settled) {
             match settled {
+                Settle::Again => {
+                    tracing::info!(%session, question = %ask.id, tries, "a question the boss's turn left open goes to its next turn");
+                }
                 Settle::Escalate(why) => {
+                    let why = gave_up.as_deref().unwrap_or(why);
                     let by = By::manager(service.agent_id.as_str(), &name_of(&service), why);
                     let _ = self.escalate(ask.id, &by, why, Vec::new(), None).await;
                 }
@@ -749,9 +784,10 @@ impl CrewHub {
                 .await;
         }
         self.turn_end_said(&boss, &line_channel(session), since, did || decided);
-        match ran {
-            Ok(_) => LineTurn::Ran,
-            Err(_) => LineTurn::NotRun,
+        match (ran, asked_again) {
+            (_, true) => LineTurn::Again,
+            (Ok(_), false) => LineTurn::Ran,
+            (Err(_), false) => LineTurn::NotRun,
         }
     }
 
@@ -1016,6 +1052,9 @@ struct Gathered {
     /// [`NOT_RUN_AGAIN`].
     /// A question gathered with it goes at once all the same.
     retry: Option<Instant>,
+    /// Turns its questions were left open by, at Act fully: while any,
+    /// they too wait for `retry`.
+    tries: u32,
     messages: Vec<LineMessage>,
     /// What its turn's end said, when the overseer runs it.
     ended: Vec<String>,
@@ -1047,6 +1086,7 @@ impl Gathered {
         Self {
             since: Instant::now(),
             retry: None,
+            tries: 0,
             messages: Vec::new(),
             ended: Vec::new(),
             asks: Vec::new(),
@@ -1075,9 +1115,10 @@ pub(super) fn line_loop(
                 .or_insert_with(Gathered::new)
                 .take(kept);
         }
-        // The waiting reports of a turn that didn't run, given back.
+        // The waiting reports of a turn that didn't run, given back, and at
+        // Act fully its questions left open, with how many turns left them.
         let (give_back, mut given_back) =
-            tokio::sync::mpsc::unbounded_channel::<(Uuid, Vec<LineMessage>)>();
+            tokio::sync::mpsc::unbounded_channel::<(Uuid, Vec<LineMessage>, Option<u32>)>();
         // Each line turn running, by session, with the boss it is for.
         let mut running: HashMap<Uuid, (tokio::task::JoinHandle<()>, Option<String>)> =
             HashMap::new();
@@ -1148,10 +1189,17 @@ pub(super) fn line_loop(
                         g.handed = true;
                     }
                 }
-                Some((session, reports)) = given_back.recv() => {
+                Some((session, given, tries)) = given_back.recv() => {
                     let g = gathering.entry(session).or_insert_with(Gathered::new);
-                    g.retry = Some(Instant::now() + NOT_RUN_AGAIN);
-                    g.take(reports);
+                    let wait = match tries {
+                        Some(n) => {
+                            g.tries = n;
+                            super::backoff::after(n, crew.timing.minute / 3, crew.timing.minute * 5)
+                        }
+                        None => NOT_RUN_AGAIN,
+                    };
+                    g.retry = Some(Instant::now() + wait);
+                    g.take(given);
                 }
                 _ = tick.tick() => {}
             }
@@ -1197,7 +1245,7 @@ pub(super) fn line_loop(
                 .filter(|(s, g)| {
                     g.since.elapsed() >= GATHER
                         && (g.retry.is_none_or(|at| at <= Instant::now())
-                            || g.messages.iter().any(|m| m.kind == LineKind::Ask))
+                            || g.tries == 0 && g.messages.iter().any(|m| m.kind == LineKind::Ask))
                         && !running.contains_key(s)
                 })
                 .map(|(s, g)| (*s, g.since))
@@ -1221,6 +1269,7 @@ pub(super) fn line_loop(
                     mut ended,
                     mut asks,
                     mut handed,
+                    tries,
                     ..
                 }) = gathering.remove(&session)
                 else {
@@ -1269,6 +1318,7 @@ pub(super) fn line_loop(
                             // frees one: the person may raise the cap or
                             // turn on Act fully meanwhile.
                             retry: Some(Instant::now() + GATHER),
+                            tries,
                             messages: waiting,
                             ended: std::mem::take(&mut ended),
                             asks: std::mem::take(&mut asks),
@@ -1295,12 +1345,22 @@ pub(super) fn line_loop(
                                 .filter(|m| m.delivery == Delivery::Queued)
                                 .cloned()
                                 .collect();
-                            let turn = crew.answer_line(session, messages, ended).await;
+                            let questions: Vec<LineMessage> = messages
+                                .iter()
+                                .filter(|m| m.kind == LineKind::Ask)
+                                .cloned()
+                                .collect();
+                            let turn = crew.answer_line(session, messages, ended, tries).await;
                             // Taken once its turn has read them; a turn that
-                            // didn't run leaves them waiting, for another.
+                            // didn't run leaves them waiting, for another, and
+                            // at Act fully its questions left open too.
                             match turn {
+                                LineTurn::Again => {
+                                    let given = waited.into_iter().chain(questions).collect();
+                                    let _ = give_back.send((session, given, Some(tries + 1)));
+                                }
                                 LineTurn::NotRun if !waited.is_empty() => {
-                                    let _ = give_back.send((session, waited));
+                                    let _ = give_back.send((session, waited, None));
                                 }
                                 _ => crew.reports_taken(&waited).await,
                             }
@@ -1344,20 +1404,37 @@ mod tests {
 
     #[test]
     fn a_turn_left_open_is_settled_by_its_reply_or_given_to_the_person() {
-        assert_eq!(settle(Ok("5433"), 1), vec![Settle::Answer("5433".into())]);
         assert_eq!(
-            settle(Ok("  "), 1),
+            settle(Ok("5433"), 1, false),
+            vec![Settle::Answer("5433".into())]
+        );
+        assert_eq!(
+            settle(Ok("  "), 1, false),
             vec![Settle::Escalate("Desk didn't answer.")]
         );
         assert_eq!(
-            settle(Err(()), 2),
+            settle(Err(()), 2, false),
             vec![Settle::Escalate("Desk couldn't answer just now."); 2]
         );
-        assert_eq!(settle(Ok("yes"), 2).len(), 2);
-        assert!(settle(Ok("yes"), 2)
+        assert_eq!(settle(Ok("yes"), 2, false).len(), 2);
+        assert!(settle(Ok("yes"), 2, false)
             .iter()
             .all(|s| matches!(s, Settle::Escalate(_))));
-        assert!(settle(Ok("done"), 0).is_empty(), "the tools answered");
+        assert!(
+            settle(Ok("done"), 0, false).is_empty(),
+            "the tools answered"
+        );
+    }
+
+    #[test]
+    fn at_act_fully_a_turn_that_failed_or_left_its_questions_open_asks_its_boss_again() {
+        assert_eq!(settle(Err(()), 2, true), vec![Settle::Again; 2]);
+        assert_eq!(settle(Ok(" "), 1, true), vec![Settle::Again]);
+        assert_eq!(settle(Ok("yes"), 2, true), vec![Settle::Again; 2]);
+        assert_eq!(
+            settle(Ok("5433"), 1, true),
+            vec![Settle::Answer("5433".into())]
+        );
     }
 
     #[test]

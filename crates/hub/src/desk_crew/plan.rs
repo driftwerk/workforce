@@ -40,9 +40,9 @@ use workforce_desk::plan::{self, Closing, Draft, DraftTicket, Plan, PlanState, P
 use workforce_desk::{plan_group, Changed, NewPlan, PlanDetail, PlanEdit, UNGROUPED_NAME};
 
 use super::actions::{Action, Handout};
-use super::goal;
 use super::tools::Bound;
 use super::watcher::{as_carried, reported};
+use super::{down, goal};
 use super::{name_of, CrewHub};
 use crate::serve::AgentService;
 
@@ -63,6 +63,11 @@ type Where = (
     Option<String>,
     Option<String>,
 );
+
+/// The key of the item saying plan `id`'s boss can't take its turns on it.
+fn plan_turns_key(id: Uuid) -> String {
+    format!("plan_turns:{id}")
+}
 
 fn where_of(t: &PlanTicket) -> Where {
     (
@@ -3381,8 +3386,21 @@ impl CrewHub {
             self.run_turn(&service, &owner, &plan_channel(id), &prompt, 0, None, None),
         )
         .await;
-        if let Err(e) = &ran {
-            tracing::warn!(plan = %id, error = %format!("{e:#}"), "the boss's plan turn failed");
+        let boss = service.agent_id.as_str();
+        self.turn_went(boss, ran.as_ref().map(|_| ()));
+        match &ran {
+            Ok(_) => {
+                self.plan_turns_failed.lock().remove(&id);
+                self.unstuck(&plan_turns_key(id), "Its turns run again.")
+                    .await;
+            }
+            Err(e) => {
+                tracing::warn!(plan = %id, error = %format!("{e:#}"), "the boss's plan turn failed");
+                if closing.is_none() && self.unbound(&o) {
+                    self.plan_turn_again(&service, &p, lines, &format!("{e:#}"))
+                        .await;
+                }
+            }
         }
         let closes = match closing {
             Some(Closing::Now) => true,
@@ -3396,6 +3414,58 @@ impl CrewHub {
         } else {
             self.closing_over(id);
         }
+    }
+
+    /// At Act fully, plan `p`'s turn for `lines` failed, as `why`: told
+    /// again after a wait, each longer ([`super::backoff`]), while its
+    /// boss isn't down; past [`down::TRIES`], or down, the person is told
+    /// once what is stuck, why, and the fix. Its tickets go on meanwhile.
+    async fn plan_turn_again(
+        &self,
+        service: &AgentService,
+        p: &Plan,
+        lines: Vec<String>,
+        why: &str,
+    ) {
+        let boss = service.agent_id.as_str();
+        let failures = {
+            let mut all = self.plan_turns_failed.lock();
+            let n = all.entry(p.id).or_default();
+            *n += 1;
+            *n
+        };
+        let down = self.boss_down(boss);
+        if failures < down::TRIES && down.is_none() {
+            let wait = super::backoff::after(failures, self.timing.minute, self.timing.minute * 5);
+            tracing::info!(plan = %p.id, failures, wait_secs = wait.as_secs(), "the boss's plan turn is told again after a wait");
+            let Some(crew) = self.me.upgrade() else {
+                return;
+            };
+            let id = p.id;
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                crew.plan_notes
+                    .lock()
+                    .extend(lines.into_iter().map(|l| (id, l)));
+            });
+            return;
+        }
+        let name = name_of(service);
+        let goal = crew::one_line(&p.goal, 120);
+        let why = down.unwrap_or_else(|| format!("its last {failures} turns on it failed ({why})"));
+        let headline = format!("{name} can't take its turns on the plan “{goal}”");
+        let stuck = down::Stuck {
+            key: plan_turns_key(p.id),
+            text: format!(
+                "{headline}: {why}.\n\nIts tickets still start and run; what it was to review waits \
+                 for its next turn.\n\nTo fix it: check {name}'s model and its logins in Settings \
+                 (an overload passes by itself). This closes once one of its turns runs."
+            ),
+            headline,
+            holding_up: format!("reviews and changes of the plan “{goal}”"),
+            why: format!("Its turns keep failing: {why}"),
+        };
+        self.raise_stuck(boss, stuck).await;
     }
 
     /// Whether plan `p`'s boss, told its tickets are all settled while its
