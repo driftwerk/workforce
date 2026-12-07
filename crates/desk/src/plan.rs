@@ -1923,10 +1923,11 @@ pub fn review_worktree(pr: &PrRef, head: &str) -> String {
 
 /// What a session does instead of a merge refused while a boss acting
 /// fully has it.
-pub const OWN_MERGE_INSTEAD: &str = "Merge your pull request yourself once Desk has recorded a \
-clean review and passing checks at its head, pinned to that head: gh pr merge <number> --squash \
---match-head-commit <that head> (--merge where the repository allows no squash). Desk has it \
-reviewed once its checks pass, and tells you when it may merge.";
+pub const OWN_MERGE_INSTEAD: &str = "Desk approves your pull request's merge once a clean \
+review and passing checks are recorded at its head, and never merges it: you merge it yourself, \
+pinned to that head: gh pr merge <number> --squash --match-head-commit <that head> (--merge where \
+the repository allows no squash). Desk has it reviewed once its checks pass, and tells you once it \
+approves.";
 
 /// Why a session's merge is allowed at once while a boss acting fully has
 /// it.

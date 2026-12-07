@@ -209,13 +209,17 @@ mod tests {
         );
         assert!(crate::computer::boss::merges_a_pull(&asked.lock()[0]));
 
-        let (url, _) = desk_saying("Your boss merges it.").await;
+        let (url, _) = desk_saying("Desk approves its merge first.").await;
         let path = install(&dir.path().join("refuses"), &url, &system)
             .unwrap()
             .unwrap();
         assert_eq!(
             said(&run(&path, &["pr", "merge", "7", "--squash"]).await),
-            (false, String::new(), "gh: Your boss merges it.".into())
+            (
+                false,
+                String::new(),
+                "gh: Desk approves its merge first.".into()
+            )
         );
 
         let path = install(

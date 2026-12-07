@@ -1,9 +1,9 @@
 //! Act fully's directives: a few standing questions the boss asks the
-//! person when Act fully goes on ("Can I merge pull requests?"), so it has
-//! a baseline to decide from when no one is there. Each answer is one of
-//! the person's preferences ([`crate::preference`]), marked with the
-//! directive it answers, so it is read, cited, paused and forgotten as
-//! every preference is. The person can add their own in their own words.
+//! person when Act fully goes on ("May sessions merge pull requests Desk
+//! approves?"), so it has a baseline to decide from when no one is there.
+//! Each answer is one of the person's preferences ([`crate::preference`]),
+//! marked with the directive it answers, so it is read, cited, paused and
+//! forgotten as every preference is. The person can add their own in their own words.
 //!
 //! Nothing waits on a directive: Act fully acts whatever is answered. An
 //! unanswered one is decided by the boss's own judgment, which it says.
@@ -61,7 +61,7 @@ pub const DIRECTIVES: &[Directive] = &[
     Directive {
         key: "merge",
         topic: "merging PRs",
-        question: "Can I merge pull requests?",
+        question: "May sessions merge pull requests Desk approves?",
         when: "a session's pull request is ready to merge",
         answers: &[
             a("yes", "Yes", "merge it when the work is done"),

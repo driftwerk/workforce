@@ -3,27 +3,28 @@
 //!
 //! - a review session the boss starts on the pull request reads its head
 //!   from GitHub; its verdict, read from its transcript at that head, is
-//!   recorded, and the boss merges the green pull request at that head;
+//!   recorded;
 //! - a verdict is recorded only from the boss's own review session, once
 //!   its turn has ended, from a reply that has one, at the folder's and
-//!   the pull request's head; a review asking for changes, or a branch the
-//!   person took back, merges nothing;
+//!   the pull request's head;
 //! - a directive that releases need the person's OK has the boss ask them
-//!   at once instead of merging; without it, the boss merges;
+//!   at once;
 //! - a plan's ticket, end to end (DW-765): its pull request green, Desk
 //!   starts its review with no model asked, records the verdict, and tells
 //!   the ticket's session to merge it pinned to that head, which it may at
 //!   once (DW-812); once merged the next ticket starts; changes asked for
 //!   go to the ticket's session, and its next head is reviewed again;
-//! - `crew.github_merge` merges a pull request whose branch's session has
-//!   moved on, its review linked to that session's work;
 //! - a clean review is cleared to merge only once its head's checks pass,
 //!   and its session told with no boss turn; with the person's directives,
-//!   one decision call first, which may hold it.
+//!   one decision call first, which may hold it;
+//! - Desk never merges (DW-819): no boss tool can, and an approved pull
+//!   request whose session is gone is merged by a session started for it,
+//!   pinned to its head; one whose session the person took back is theirs,
+//!   told in one line, with no session started.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use wiremock::matchers::{body_partial_json, method, path, path_regex};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use workforce_desk::charge::How;
 use workforce_desk::crew::Party;
@@ -32,7 +33,7 @@ use workforce_desk::plan::{PrRef, PrReview};
 
 use super::super::directives::NAME as DIRECTIVES;
 use super::super::github_seen::Pull;
-use super::super::review::{tests::github, MERGE, NO_VERDICT, RECORD};
+use super::super::review::{tests::github, NO_VERDICT, RECORD};
 use super::act_fully::{git, repo};
 use super::goals::{boss_over, run};
 use super::plan_watch::{asked_with, names_pr, turn_ends};
@@ -127,31 +128,6 @@ fn head_of(dir: &Path) -> String {
         .output()
         .unwrap();
     String::from_utf8(out.stdout).unwrap().trim().to_string()
-}
-
-/// GitHub merges `acme/web#7` once, squashed, at `head`.
-async fn merges(gh: &MockServer, head: &str) {
-    Mock::given(method("PUT"))
-        .and(path("/repos/acme/web/pulls/7/merge"))
-        .and(body_partial_json(
-            json!({ "sha": head, "merge_method": "squash" }),
-        ))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({ "merged": true, "sha": MERGED, "message": "Merged" })),
-        )
-        .mount(gh)
-        .await;
-}
-
-/// How many merges GitHub was asked for.
-async fn merges_asked(gh: &MockServer) -> usize {
-    gh.received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .filter(|r| r.method.as_str() == "PUT")
-        .count()
 }
 
 /// The implementing session in `base/web`, handed to the boss.
@@ -265,24 +241,19 @@ async fn said(overseer: &AgentService, tool: &str, input: Value) -> Result<Value
     }
 }
 
-fn merge_7() -> Value {
-    json!({ "repo": "acme/web", "number": 7, "reason": "Green, reviewed clean at its head." })
-}
-
-/// Review, record, merge: the review session reads the pull request's head
-/// from GitHub, its verdict at that head is recorded, and the green pull
-/// request merges at that head, squashed, as the boss's own decision.
+/// Review and record: the review session reads the pull request's head
+/// from GitHub, and its verdict at that head is recorded; nothing is
+/// written to GitHub.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pull_request_reviewed_clean_at_its_head_is_recorded_and_merged_at_that_head() {
+async fn a_pull_request_reviewed_clean_at_its_head_is_recorded_at_that_head() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let head = pull_request(&base);
         let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
         github(&gh, &head, json!(true)).await;
-        merges(&gh, &head).await;
         let (overseer, _crew, d, _llm) = shipping(&base, pool, &gh).await;
-        let since = chrono::Utc::now();
         let web = implementing(&d, &overseer, &base).await;
 
         let review = reviewing(&d, &overseer, &base).await;
@@ -317,57 +288,6 @@ async fn a_pull_request_reviewed_clean_at_its_head_is_recorded_and_merged_at_tha
         .unwrap();
         assert_eq!(recorded["recorded"], "clean", "{recorded}");
         assert_eq!(recorded["head_sha"], head.as_str());
-
-        let merged = said(&overseer, MERGE, merge_7()).await.unwrap();
-        assert_eq!(merged["merged"], "acme/web#7", "{merged}");
-        assert_eq!(merged["merge_method"], "squash");
-        assert_eq!(merged["sha"], MERGED);
-        assert_eq!(merges_asked(&gh).await, 1);
-        let decided = d.store().decisions_since("desk", since, 50).await.unwrap();
-        let d7 = decided
-            .iter()
-            .find(|x| x.what == "merged acme/web#7")
-            .expect("the merge is the boss's decision");
-        assert_eq!(d7.session, Some(review.id));
-        assert_eq!(d7.action["input"]["sha"], head.as_str());
-    })
-    .await;
-}
-
-/// The cause on 7 Dec: the session that made the branch no longer has it
-/// checked out (it moved on, as a sibling's worktree can never have it), so
-/// `crew.github_merge` refused it as no session's work. Its review is
-/// linked to that session's work, so it merges at the reviewed head.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_pull_request_whose_branchs_session_moved_on_is_still_merged_as_its_work() {
-    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
-        let head = pull_request(&base);
-        let gh = MockServer::start().await;
-        github(&gh, &head, json!(true)).await;
-        merges(&gh, &head).await;
-        let (overseer, _crew, d, _llm) = shipping(&base, pool, &gh).await;
-        implementing(&d, &overseer, &base).await;
-        let review = reviewing(&d, &overseer, &base).await;
-        let claude = Claude::started(&base, review.id).await;
-        claude.asked("Review acme/web#7.").await;
-        claude
-            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
-            .await;
-        let recorded = said(
-            &overseer,
-            RECORD,
-            json!({ "session_id": review.id.to_string() }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(recorded["recorded"], "clean", "{recorded}");
-
-        git(&base.join("web"), &["switch", "-q", "-c", "dw-762"]);
-        let merged = said(&overseer, MERGE, merge_7()).await.unwrap();
-        assert_eq!(merged["merged"], "acme/web#7", "{merged}");
-        assert_eq!(merges_asked(&gh).await, 1);
     })
     .await;
 }
@@ -470,7 +390,7 @@ async fn a_clean_review_is_cleared_to_merge_once_its_heads_checks_pass_with_no_b
         })
         .await;
         assert_eq!(
-            asked_with(&llm, &["Desk recorded a clean review of acme/web#7"]).await,
+            asked_with(&llm, &["Desk approved the merge of acme/web#7"]).await,
             0,
             "no boss turn stands before the merge"
         );
@@ -555,7 +475,7 @@ async fn a_merge_the_persons_directive_holds_is_not_cleared_and_says_which_direc
             .expect("the hold recorded");
         assert!(brief.brief().contains("Releases need my OK"), "{}", brief.brief());
         assert_eq!(
-            asked_with(&llm, &["Desk recorded a clean review of acme/web#7"]).await,
+            asked_with(&llm, &["Desk approved the merge of acme/web#7"]).await,
             0,
             "no boss turn"
         );
@@ -575,10 +495,162 @@ async fn a_merge_the_persons_directive_holds_is_not_cleared_and_says_which_direc
     .await;
 }
 
+/// Desk never merges: no tool its boss has at Act fully, unbound, can merge
+/// a pull request, and none says one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_boss_tool_can_merge_a_pull_request() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, _crew, _d, _llm) = shipping(&base, pool, &gh).await;
+        let names = overseer.tools.names();
+        assert!(names.iter().any(|n| n == RECORD), "at Act fully: {names:?}");
+        let merging: Vec<&String> = names.iter().filter(|n| n.contains("merge")).collect();
+        assert!(merging.is_empty(), "{merging:?}");
+        let crew_tools = super::super::tools::ACT
+            .iter()
+            .chain(super::super::tools::READ.iter());
+        for name in crew_tools {
+            assert!(!name.contains("merge"), "{name}");
+        }
+        for name in &names {
+            let said = overseer.tools.get(name).unwrap().description().to_string();
+            assert!(!said.contains("github_merge"), "{name}: {said}");
+        }
+    })
+    .await;
+}
+
+/// What `overseer`'s DM to the person says that has `words` in it.
+async fn dm_says(overseer: &AgentService, words: &str) -> Vec<String> {
+    overseer
+        .sessions
+        .find(DESK_CHANNEL, PERSON)
+        .unwrap()
+        .map(|s| s.messages)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.content)
+        .filter(|t| t.contains(words))
+        .collect()
+}
+
+/// A clean review cleared once its head's checks pass, the session whose
+/// work it was gone from Desk: Desk starts a session in a worktree of its
+/// head branch, in this computer's checkout, told only to merge it pinned
+/// to that head, which its merge may at once; GitHub is written nothing by
+/// Desk, and the person isn't told.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_pull_request_whose_session_is_gone_gets_a_session_started_to_merge_it_pinned()
+{
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let home = base.join("home");
+        let head = pull_request(&home);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        github(&gh, &head, json!(true)).await;
+        let (overseer, crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &home).await;
+        reviewed_for(&d, &web, &home, &head).await;
+        d.end(web.id, Some(By::manager("desk", "Desk", "Its work is done.")))
+            .await
+            .unwrap();
+        d.remove_closed(web.id).await.unwrap();
+        let (service, o) = crew.overseers().into_iter().next().unwrap();
+
+        crew.pull_seen("acme/web", 7, checks_at(&head, "success"));
+        crew.clear_reviewed(&service, &o).await;
+        let merging = eventually("a session started to merge #7", async || {
+            d.list().into_iter().find(|v| v.name == "Merge acme/web#7")
+        })
+        .await;
+        let merge = format!("gh pr merge 7 -R acme/web --squash --match-head-commit {head}");
+        assert!(merging.goal.contains(&merge), "{}", merging.goal);
+        assert!(
+            merging
+                .goal
+                .ends_with("That merge is all you do here: change, commit and push nothing."),
+            "{}",
+            merging.goal
+        );
+        assert!(
+            merging.cwd.ends_with("home/web/.worktrees/dw-761"),
+            "{}",
+            merging.cwd
+        );
+        assert_eq!(merging.branch.as_deref(), Some("dw-761"));
+        assert_eq!(
+            d.charge_of(merging.id).map(|c| c.boss),
+            Some("desk".to_string()),
+            "its boss runs it"
+        );
+        let url = hook_url(&base, merging.id).await;
+        let pre = hook(
+            &url,
+            json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
+                "tool_name": "Bash", "tool_use_id": "toolu_merge", "tool_input": {"command": merge}}),
+        )
+        .await;
+        assert_ne!(
+            pre["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{pre}"
+        );
+        assert!(dm_says(&overseer, "acme/web#7").await.is_empty());
+        assert_eq!(
+            asked_with(&llm, &["Desk approved the merge of acme/web#7"]).await,
+            0,
+            "no boss turn"
+        );
+    })
+    .await;
+}
+
+/// A clean review cleared once its head's checks pass, the session whose
+/// work it was taken back by the person: it is theirs, so they are told in
+/// one line that it's approved and ready for them to merge, and no session
+/// is started or told.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_pull_request_whose_session_was_taken_back_is_the_persons_to_merge() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        github(&gh, &head, json!(true)).await;
+        let (overseer, crew, d, _llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let web7 = reviewed_for(&d, &web, &base, &head).await;
+        d.release(web.id, &By::you()).await.unwrap();
+        let before: Vec<uuid::Uuid> = d.list().iter().map(|v| v.id).collect();
+        let (service, o) = crew.overseers().into_iter().next().unwrap();
+
+        crew.pull_seen("acme/web", 7, checks_at(&head, "success"));
+        crew.clear_reviewed(&service, &o).await;
+        let told = eventually("the person told", async || {
+            dm_says(&overseer, "acme/web#7").await.into_iter().next()
+        })
+        .await;
+        assert!(
+            told.contains(&super::super::review::approved_line(&web7, &head)),
+            "{told}"
+        );
+        assert!(
+            d.list().iter().all(|v| before.contains(&v.id)),
+            "no session started"
+        );
+        assert!(line_says(&d, web.id, "gh pr merge 7").await.is_none());
+    })
+    .await;
+}
+
 /// A verdict is recorded only from the boss's own review session, once its
 /// turn has ended, from a reply that has one, at the folder's and the pull
-/// request's head; changes asked for, or a branch the person took back,
-/// merge nothing.
+/// request's head.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_review_is_recorded_only_as_its_session_said_it_at_the_head() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -624,8 +696,6 @@ async fn a_review_is_recorded_only_as_its_session_said_it_at_the_head() {
             .await;
         let changes = record(review.id).await.unwrap();
         assert_eq!(changes["recorded"], "changes", "{changes}");
-        let refused = said(&overseer, MERGE, merge_7()).await.unwrap_err();
-        assert!(refused.contains("asked for changes"), "{refused}");
 
         claude.asked("The empty state is in: review again.").await;
         claude
@@ -645,14 +715,6 @@ async fn a_review_is_recorded_only_as_its_session_said_it_at_the_head() {
         assert!(newest.clean);
         assert_eq!(newest.by_session, review.id);
 
-        // The person took the branch's session back: it's theirs to merge.
-        d.release(web.id, &By::you()).await.unwrap();
-        let theirs = said(&overseer, MERGE, merge_7()).await.unwrap_err();
-        assert!(
-            theirs.contains("isn't the work of a session you run or ran"),
-            "{theirs}"
-        );
-
         // Its folder moved on from the head it reviewed.
         let folder = Path::new(&review.cwd);
         std::fs::write(folder.join("later.ts"), "export {};\n").unwrap();
@@ -666,86 +728,37 @@ async fn a_review_is_recorded_only_as_its_session_said_it_at_the_head() {
             )),
             "{moved}"
         );
-        assert_eq!(merges_asked(&gh).await, 0);
     })
     .await;
 }
 
-/// The boss's model, scripted: told a green, reviewed pull request is
-/// ready, it merges it; once the person's directive says releases need
-/// their OK, which every turn is told, it asks them at once instead, and
-/// nothing more merges.
+/// The boss's model, scripted: once the person's directive says releases
+/// need their OK, which every turn is told, it asks them at once; and
+/// nothing is written to GitHub.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_directive_that_releases_need_the_persons_ok_has_the_boss_ask_instead_of_merge() {
+async fn a_directive_that_releases_need_the_persons_ok_has_the_boss_ask_at_once() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let head = pull_request(&base);
         let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
         github(&gh, &head, json!(true)).await;
-        merges(&gh, &head).await;
         let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
         let web = implementing(&d, &overseer, &base).await;
-        d.store()
-            .pr_review_put(&PrReview {
-                boss: "desk".into(),
-                pr: PrRef::new("acme", "web", 7),
-                head_sha: head.clone(),
-                clean: true,
-                by_session: uuid::Uuid::new_v4(),
-                at: chrono::Utc::now(),
-                cleared: false,
-            })
-            .await
-            .unwrap();
         let tell = async |text: &str| {
             d.line_call(web.id, "tell", &json!({ "to": "desk", "text": text }), None)
                 .await
                 .unwrap();
         };
 
-        // At Act fully, recording and merging are the person's standing
-        // choice, so a turn that has read a transcript still runs them.
-        for tool in [MERGE, RECORD] {
-            assert!(
-                overseer.tools.get(tool).unwrap().standing_choice(&merge_7()),
-                "{tool}"
-            );
-        }
-        calls_tool_once(&llm, "is ready to merge", "crew_github_merge", merge_7()).await;
-        tell("acme/web#7 is green and reviewed clean: it is ready to merge.").await;
-        let merged = async || {
-            for _ in 0..200 {
-                if merges_asked(&gh).await == 1 {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            let line = overseer
-                .sessions
-                .find(&super::super::line::line_channel(web.id), PERSON)
-                .ok()
-                .flatten()
-                .map(|l| l.messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>());
-            let asked: Vec<(bool, bool)> = llm
-                .received_requests()
-                .await
-                .unwrap_or_default()
-                .iter()
-                .map(|r| String::from_utf8_lossy(&r.body).to_string())
-                .filter(|b| b.contains("is ready to merge"))
-                .map(|b| (b.contains("\"stream\":true"), b.contains("crew_github_merge")))
-                .collect();
-            let github: Vec<String> = gh
-                .received_requests()
-                .await
-                .unwrap_or_default()
-                .iter()
-                .map(|r| format!("{} {}", r.method, r.url.path()))
-                .collect();
-            panic!("the boss didn't merge: line {line:?}; model (stream, has the tool) {asked:?}; github {github:?}");
-        };
-        merged().await;
+        // At Act fully, recording a review is the person's standing
+        // choice, so a turn that has read a transcript still runs it.
+        assert!(overseer
+            .tools
+            .get(RECORD)
+            .unwrap()
+            .standing_choice(&json!({ "session_id": web.id.to_string() })));
 
         let added = said(
             &overseer,
@@ -779,7 +792,6 @@ async fn a_directive_that_releases_need_the_persons_ok_has_the_boss_ask_instead_
             item.cant_decide.as_deref(),
             Some("Your directive: releases need your OK.")
         );
-        assert_eq!(merges_asked(&gh).await, 1, "nothing more merged");
     })
     .await;
 }
@@ -1049,7 +1061,7 @@ async fn a_green_pull_request_is_reviewed_by_desk_merged_by_its_session_and_the_
         })
         .await;
         assert!(
-            told.text.contains("Desk recorded a clean review of acme/web#7"),
+            told.text.contains("Desk approved the merge of acme/web#7"),
             "{}",
             told.text
         );
@@ -1065,7 +1077,7 @@ async fn a_green_pull_request_is_reviewed_by_desk_merged_by_its_session_and_the_
             (head.as_str(), review.id)
         );
         assert_eq!(
-            asked_with(&llm, &["Desk recorded a clean review of acme/web#7"]).await,
+            asked_with(&llm, &["Desk approved the merge of acme/web#7"]).await,
             0,
             "no boss turn stands before the merge"
         );
