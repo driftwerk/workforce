@@ -2597,6 +2597,119 @@ async fn started_again_on_devbox(
     poller.abort();
 }
 
+/// A plan's start on devbox whose worktree folder there holds another
+/// branch's work: refused as taken while its boss acts within Desk; at Act
+/// fully, as devbox itself judges it, started beside it in a folder of its
+/// own on its own branch, what was there left as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_fully_a_machine_start_goes_around_a_worktree_held_there() {
+    for full in [false, true] {
+        with_test_pool(workforce_desk::store::build_pool, |mac_pool| async move {
+            with_test_pool(
+                workforce_desk::store::build_pool,
+                |devbox_pool| async move {
+                    beside_on_devbox(mac_pool, devbox_pool, full).await;
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+}
+
+async fn beside_on_devbox(
+    mac_pool: workforce_postgres::PostgresPool,
+    devbox_pool: workforce_postgres::PostgresPool,
+    full: bool,
+) {
+    use workforce_common::oversight::Level;
+    use workforce_desk::crew::{Crew, MachineRefused};
+    let (mac_dir, devbox_dir, repo) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    git_repo(repo.path()).await;
+    let config = if full { MAIN_FULL } else { MAIN };
+    let (main, state, d, _llm) = super::plans::hub_with(mac_dir.path(), mac_pool, config).await;
+    let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+    let (theirs, _llm) = agent(devbox_dir.path(), "desk", "ok").await;
+    write_config(&theirs, MAIN);
+    let there_state = hub(std::slice::from_ref(&theirs));
+    let there = machine_desk(devbox_pool, devbox_dir.path()).await;
+    let there_crew = CrewHub::start(
+        Arc::clone(&there_state),
+        there.clone(),
+        FAST,
+        CancellationToken::new(),
+    );
+    let served = super::super::relay::routes(Arc::clone(&there_state), Arc::clone(&there_crew));
+    let token = there_state.auth_token.clone();
+    let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
+    let poller = carrying(&crew, &there, &served, &token, &carried, false);
+    let level = if full { Level::Full } else { Level::Act };
+    eventually("its level", async || {
+        crew.read_spent_today(&crew.overseers()).await;
+        let (_, o) = crew.overseer_named("desk")?;
+        (crew.level_now("desk", &o).0 == level).then_some(())
+    })
+    .await;
+
+    let folder = repo.path().to_string_lossy().into_owned();
+    let plan = plan_on_devbox(&main, &d, "Speed up recall", &folder).await;
+    let key = workforce_desk::grant::plan_key(plan);
+    carry(&crew, &there, &key, 1).await;
+    ticket_session(&d, plan).await;
+    if full {
+        eventually("devbox holds it at Act fully", async || {
+            there_crew.served_full("home/desk").map(drop)
+        })
+        .await;
+    }
+
+    let held = repo.path().join(".worktrees/des-9");
+    let at = held.to_string_lossy().into_owned();
+    let out = crate::git_hardening::hardened_git()
+        .arg("-C")
+        .arg(repo.path())
+        .args(["worktree", "add", "-q", "-b", "someone-else", &at])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    std::fs::write(held.join("theirs.rs"), "fn theirs() {}").unwrap();
+    let start = json!({
+        "engine": "claude", "name": "DES-9", "cwd": folder, "goal": "Beside",
+        "prompt": "Beside", "worktree": "des-9",
+        "id": uuid::Uuid::new_v4().to_string(),
+    });
+    let made = crew
+        .machine_call(
+            "devbox",
+            Some(&key),
+            main.agent_id.as_str(),
+            "desk.session_start",
+            start,
+        )
+        .await;
+    match (full, made) {
+        (false, Err(MachineRefused::WorktreeTaken(why, _))) => {
+            assert!(why.contains("on someone-else"), "{why}");
+        }
+        (true, Ok(s)) => {
+            let cwd = s["cwd"].as_str().unwrap();
+            assert!(cwd.ends_with("/.worktrees/des-9-2"), "{s}");
+            assert_eq!(s["branch"], "des-9", "{s}");
+        }
+        (_, made) => panic!("{made:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(held.join("theirs.rs")).unwrap(),
+        "fn theirs() {}"
+    );
+    poller.abort();
+}
+
 /// A machine's refusal of a start as its worktree taken says the session
 /// holding it when it names one by its id; one that isn't an id, or none,
 /// is no holder.
