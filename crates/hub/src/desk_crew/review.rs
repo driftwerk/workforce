@@ -745,12 +745,13 @@ impl CrewHub {
             at: chrono::Utc::now(),
             cleared: false,
         };
-        self.desk
+        let cleared = self
+            .desk
             .store()
             .pr_review_put(&review)
             .await
             .map_err(|e| format!("Desk couldn't keep the review: {e}"))?;
-        Ok((review, reply))
+        Ok((PrReview { cleared, ..review }, reply))
     }
 
     /// `crew.record_review`, for the boss `b`.

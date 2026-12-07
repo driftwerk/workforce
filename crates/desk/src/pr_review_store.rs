@@ -184,18 +184,19 @@ impl DeskStore {
 
     /// Keeps `r`: at a head its boss already reviewed, its verdict replaces
     /// the one kept, and one that isn't clean takes back that head's
-    /// passing checks.
-    pub async fn pr_review_put(&self, r: &PrReview) -> Result<()> {
+    /// passing checks. Whether that head's checks are kept passing.
+    pub async fn pr_review_put(&self, r: &PrReview) -> Result<bool> {
         let client = self.pool().get().await?;
-        client
-            .execute(
+        let kept = client
+            .query_one(
                 "INSERT INTO pr_reviews \
                  (boss, owner, repo, number, head_sha, clean, by_session, at, cleared_at) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $6 AND $9 THEN now() END) \
                  ON CONFLICT (boss, owner, repo, number, head_sha) DO UPDATE \
                  SET clean = EXCLUDED.clean, by_session = EXCLUDED.by_session, at = EXCLUDED.at, \
                  cleared_at = CASE WHEN EXCLUDED.clean \
-                 THEN COALESCE(pr_reviews.cleared_at, EXCLUDED.cleared_at) END",
+                 THEN COALESCE(pr_reviews.cleared_at, EXCLUDED.cleared_at) END \
+                 RETURNING cleared_at IS NOT NULL",
                 &[
                     &r.boss,
                     &r.pr.owner,
@@ -209,7 +210,7 @@ impl DeskStore {
                 ],
             )
             .await?;
-        Ok(())
+        Ok(kept.try_get(0)?)
     }
 
     /// The newest review `boss` kept of `pr`, at whichever head.
@@ -517,6 +518,10 @@ mod tests {
                 .unwrap()
                 .is_empty());
 
+            assert!(
+                store.pr_review_put(&at_head('a', true, 7)).await.unwrap(),
+                "recorded clean again there, it stays cleared"
+            );
             store.pr_review_put(&at_head('a', false, 5)).await.unwrap();
             assert!(
                 !store
