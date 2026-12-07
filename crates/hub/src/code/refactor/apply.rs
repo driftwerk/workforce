@@ -16,6 +16,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use eyre::{eyre, Result};
+pub use workforce_agent::tools::paths::open_regular;
 
 /// One file's text before and after an edit, at a path already confined to
 /// the agent's roots.
@@ -51,28 +52,6 @@ pub fn apply(changes: &[FileChange]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Open the regular file at `path` itself: never the target of a symlink
-/// there, and never a pipe or device, which is not waited on either.
-pub fn open_regular(path: &Path, write: bool) -> std::io::Result<File> {
-    let not_regular = || std::io::Error::other("not a regular file");
-    let mut options = File::options();
-    options.read(true).write(write);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path).map_err(|e| match e.raw_os_error() {
-        #[cfg(unix)]
-        Some(libc::ELOOP) => not_regular(),
-        _ => e,
-    })?;
-    match file.metadata()?.is_file() {
-        true => Ok(file),
-        false => Err(not_regular()),
-    }
 }
 
 /// The text of the regular file at `path`, opened as [`open_regular`] opens.

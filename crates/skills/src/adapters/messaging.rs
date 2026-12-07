@@ -21,7 +21,7 @@ use crate::adapters::messaging_routing::{
     schema_platform_property, schema_workspace_property, writes,
 };
 use crate::adapters::utils::{
-    coerce_to_u64, decode_upload_content, read_workspace_file, resolve_staged_file, StagedFile,
+    coerce_to_u64, decode_upload_content, resolve_staged_file, StagedFile, WorkspaceFile,
 };
 
 /// The messaging tools that only look.
@@ -1467,16 +1467,21 @@ impl MessagingSendFileTool {
         self
     }
 
-    fn staged(&self, source: &FileSource<'_>) -> std::result::Result<StagedFile, String> {
+    async fn staged(&self, source: &FileSource<'_>) -> std::result::Result<StagedFile, String> {
         match source {
             FileSource::Artifact(id) => resolve_staged_file(&self.agent_id, id)
                 .map_err(|e| format!("could not read artifact {id}: {e}")),
-            FileSource::Path(path) => match &self.workspace {
-                Some(ws) => read_workspace_file(path, &ws.roots, (ws.max_bytes)()),
-                None => Err(format!(
-                    "could not send '{path}': this agent has no workspace to send a file from"
-                )),
-            },
+            FileSource::Path(path) => {
+                let Some(ws) = &self.workspace else {
+                    return Err(format!(
+                        "could not send '{path}': this agent has no workspace to send a file from"
+                    ));
+                };
+                let (file, max_bytes) = (WorkspaceFile::find(path, &ws.roots)?, (ws.max_bytes)());
+                tokio::task::spawn_blocking(move || file.read(max_bytes))
+                    .await
+                    .map_err(|e| format!("could not read '{path}': {e}"))?
+            }
         }
     }
 }
@@ -1569,7 +1574,7 @@ impl Tool for MessagingSendFileTool {
             ));
         }
 
-        let staged = match self.staged(&source) {
+        let staged = match self.staged(&source).await {
             Ok(f) => f,
             Err(e) => return Ok(ToolResult::failure(e, ms())),
         };
@@ -2866,14 +2871,14 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let secret = dir.path().join("secret.txt");
         std::fs::write(&secret, b"not yours").unwrap();
+        let mut refused = vec!["../secret.txt".to_string(), secret.display().to_string()];
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&secret, ws.join("link.txt")).unwrap();
+        {
+            std::os::unix::fs::symlink(&secret, ws.join("link.txt")).unwrap();
+            refused.push("link.txt".to_string());
+        }
         let (surface, tool) = workspace_send_file(&ws);
-        for path in [
-            "../secret.txt".to_string(),
-            secret.display().to_string(),
-            "link.txt".to_string(),
-        ] {
+        for path in refused {
             let result = tool
                 .execute(serde_json::json!({ "path": path, "channel": "C123" }))
                 .await
@@ -2915,8 +2920,8 @@ mod tests {
         assert_eq!(
             result.error.as_deref(),
             Some(
-                "'render.mp4' is 3 MB, over the 1 MB limit for sending a file. Compress it (a \
-                 video at a lower bitrate or resolution) and send the smaller file."
+                "'render.mp4' is 3 MB, over the 1 MB limit for sending a file. Make it smaller \
+                 (compress it, or lower a video's bitrate or resolution) and send that."
             )
         );
         assert!(surface.uploads.lock().unwrap().is_empty());

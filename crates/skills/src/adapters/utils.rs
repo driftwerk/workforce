@@ -723,66 +723,86 @@ pub fn resolve_staged_file(agent_id: &str, artifact_id: &str) -> eyre::Result<St
     })
 }
 
-/// `bytes` as people read a file's size: "7.3 MB", "100 MB".
-fn megabytes(bytes: u64) -> String {
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    match mb.fract() == 0.0 {
-        true => format!("{mb:.0} MB"),
-        false => format!("{mb:.1} MB"),
+/// `bytes` as people read a size, rounded up so a size over a limit never
+/// reads as the limit: "500 B", "1.5 KB", "7.3 MB", "100 MB".
+pub fn format_size(bytes: u64) -> String {
+    let (value, unit) = match bytes {
+        b if b < 1024 => return format!("{b} B"),
+        b if b < 1024 * 1024 => (b as f64 / 1024.0, "KB"),
+        b => (b as f64 / (1024.0 * 1024.0), "MB"),
+    };
+    let tenths = (value * 10.0).ceil() / 10.0;
+    match tenths.fract() == 0.0 {
+        true => format!("{tenths:.0} {unit}"),
+        false => format!("{tenths:.1} {unit}"),
     }
 }
 
-/// Read a file of the agent's own to ship it out as a file: `raw` resolved
-/// against `roots` (the first, its workspace, anchors a relative path) and
-/// held inside them on its real location, so `..`, an absolute path
-/// elsewhere and a link leading out are refused. A file over `max_bytes`
-/// is refused before it is read, naming the limit.
-pub fn read_workspace_file(
-    raw: &str,
-    roots: &[std::path::PathBuf],
-    max_bytes: u64,
-) -> Result<StagedFile, String> {
-    use std::io::Read;
-    let real = workforce_agent::tools::paths::resolve_in_roots(raw, roots)?;
-    let unreadable = |e: std::io::Error| format!("could not read '{raw}': {e}");
-    let meta = std::fs::metadata(&real).map_err(unreadable)?;
-    if !meta.is_file() {
-        return Err(format!("'{raw}' is not a file"));
+/// A file of the agent's own to ship out as a file, found inside its roots.
+pub struct WorkspaceFile {
+    shown: String,
+    real: std::path::PathBuf,
+    roots: workforce_agent::tools::paths::CanonicalRoots,
+}
+
+impl WorkspaceFile {
+    /// `raw` resolved against `roots` (the first, its workspace, anchors a
+    /// relative path) and held inside them on its real location, so `..`, an
+    /// absolute path elsewhere, a link leading out and another person's
+    /// folder are refused. Found in the turn: a blocking thread does not
+    /// carry its person.
+    pub fn find(raw: &str, roots: &[std::path::PathBuf]) -> Result<Self, String> {
+        let real = workforce_agent::tools::paths::resolve_in_roots(raw, roots)?;
+        Ok(Self {
+            shown: raw.trim().to_string(),
+            real,
+            roots: workforce_agent::tools::paths::CanonicalRoots::new(roots),
+        })
     }
-    let over = |size: &str| {
-        format!(
-            "'{raw}' is {size}, over the {} limit for sending a file. Compress it (a video at a \
-             lower bitrate or resolution) and send the smaller file.",
-            megabytes(max_bytes)
-        )
-    };
-    if meta.len() > max_bytes {
-        return Err(over(&megabytes(meta.len())));
+
+    /// Read it, blocking, through an open that a link swapped in since it was
+    /// found cannot lead out of its roots. A file over `max_bytes` is refused
+    /// before it is read, naming the limit.
+    pub fn read(self, max_bytes: u64) -> Result<StagedFile, String> {
+        use std::io::Read;
+        let shown = &self.shown;
+        let unreadable = |e: std::io::Error| format!("could not read '{shown}': {e}");
+        let file = self.roots.open_held(&self.real).map_err(unreadable)?;
+        let over = |size: &str| {
+            format!(
+                "'{shown}' is {size}, over the {} limit for sending a file. Make it smaller \
+                 (compress it, or lower a video's bitrate or resolution) and send that.",
+                format_size(max_bytes)
+            )
+        };
+        let size = file.metadata().map_err(unreadable)?.len();
+        if size > max_bytes {
+            return Err(over(&format_size(size)));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(unreadable)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(over(&format!("more than {}", format_size(max_bytes))));
+        }
+        if bytes.is_empty() {
+            return Err(format!("'{shown}' is empty"));
+        }
+        let mime = sniff_mime(&bytes)
+            .unwrap_or(workforce_agent::artifacts::ContentType::OctetStream.as_str())
+            .to_string();
+        let filename = std::path::Path::new(shown)
+            .file_name()
+            .or_else(|| self.real.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("file.{}", extension_for_mime(&mime)));
+        Ok(StagedFile {
+            bytes,
+            mime,
+            filename,
+        })
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    std::fs::File::open(&real)
-        .map_err(unreadable)?
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(unreadable)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(over(&format!("more than {}", megabytes(max_bytes))));
-    }
-    if bytes.is_empty() {
-        return Err(format!("'{raw}' is empty"));
-    }
-    let mime = sniff_mime(&bytes)
-        .unwrap_or(workforce_agent::artifacts::ContentType::OctetStream.as_str())
-        .to_string();
-    let filename = real
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("file.{}", extension_for_mime(&mime)));
-    Ok(StagedFile {
-        bytes,
-        mime,
-        filename,
-    })
 }
 
 /// Wrap a JSON string field with security boundary markers when it carries
@@ -1616,15 +1636,23 @@ mod tests {
         );
     }
 
-    // ---- read_workspace_file ----
+    // ---- WorkspaceFile ----
 
     const MP4: &[u8] = b"\0\0\0\x20ftypisom\0\0\0\x01isomavc1";
+
+    fn read_workspace_file(
+        raw: &str,
+        roots: &[std::path::PathBuf],
+        max_bytes: u64,
+    ) -> Result<StagedFile, String> {
+        WorkspaceFile::find(raw, roots).and_then(|file| file.read(max_bytes))
+    }
 
     /// A workspace with `out/clip.mp4` in it, and a folder beside it.
     fn workspace() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        let beside = dir.path().join("beside");
+        let base = dir.path().canonicalize().unwrap();
+        let (ws, beside) = (base.join("ws"), base.join("beside"));
         std::fs::create_dir_all(ws.join("out")).unwrap();
         std::fs::create_dir_all(&beside).unwrap();
         std::fs::write(ws.join("out/clip.mp4"), MP4).unwrap();
@@ -1652,15 +1680,27 @@ mod tests {
         assert!(read_workspace_file(&absolute, &roots, 1024).is_ok());
     }
 
+    /// A link inside the workspace to a file inside it is sent under the
+    /// name the agent gave.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_named_as_the_agent_named_it() {
+        let (_dir, ws, _) = workspace();
+        std::os::unix::fs::symlink(ws.join("out/clip.mp4"), ws.join("latest.mp4")).unwrap();
+        let file = read_workspace_file("latest.mp4", &[ws], 1024).unwrap();
+        assert_eq!(file.filename, "latest.mp4");
+    }
+
     #[test]
     fn a_file_in_a_coding_session_s_folder_is_read_by_its_absolute_path() {
-        let (dir, ws, _) = workspace();
-        let session = dir.path().join("hot/agent-1/site/session/wf-1");
+        let (_dir, ws, _) = workspace();
+        let hot = ws.parent().unwrap().join("hot/agent-1");
+        let session = hot.join("site/session/wf-1");
         std::fs::create_dir_all(&session).unwrap();
         std::fs::write(session.join("report.pdf"), b"%PDF-1.7\n").unwrap();
         let file = read_workspace_file(
             &session.join("report.pdf").display().to_string(),
-            &[ws, dir.path().join("hot/agent-1")],
+            &[ws, hot],
             1024,
         )
         .unwrap();
@@ -1674,21 +1714,23 @@ mod tests {
     fn a_path_outside_the_workspace_is_refused() {
         let (_dir, ws, beside) = workspace();
         let secret = beside.join("secret.txt");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&secret, ws.join("out/link.txt")).unwrap();
-            std::os::unix::fs::symlink(&beside, ws.join("away")).unwrap();
-        }
-        let roots = [ws];
-        let refused = [
+        let mut refused = vec![
             "../beside/secret.txt".to_string(),
             "out/../../beside/secret.txt".to_string(),
             secret.display().to_string(),
             "/etc/hostname".to_string(),
-            "out/link.txt".to_string(),
-            "away/secret.txt".to_string(),
-            "away/../beside/secret.txt".to_string(),
         ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, ws.join("out/link.txt")).unwrap();
+            std::os::unix::fs::symlink(&beside, ws.join("away")).unwrap();
+            refused.extend([
+                "out/link.txt".to_string(),
+                "away/secret.txt".to_string(),
+                "away/../beside/secret.txt".to_string(),
+            ]);
+        }
+        let roots = [ws];
         for raw in &refused {
             let error = read_workspace_file(raw, &roots, 1024).err().unwrap();
             assert!(
@@ -1698,16 +1740,63 @@ mod tests {
         }
     }
 
+    /// A folder the agent's user swaps for a link after the file was found
+    /// does not carry the read out of the workspace.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_after_the_file_was_found_is_not_read_through() {
+        let (_dir, ws, beside) = workspace();
+        std::fs::write(beside.join("clip.mp4"), MP4).unwrap();
+        let found = WorkspaceFile::find("out/clip.mp4", std::slice::from_ref(&ws)).unwrap();
+        std::fs::rename(ws.join("out"), ws.join("was-out")).unwrap();
+        std::os::unix::fs::symlink(&beside, ws.join("out")).unwrap();
+        let error = found.read(1024).err().unwrap();
+        assert!(
+            error.contains("led outside the allowed directories"),
+            "{error}"
+        );
+    }
+
+    /// Another person's private folder is never read, in their turn or in
+    /// one run for nobody; the person's own is.
+    #[tokio::test]
+    async fn another_person_s_folder_is_refused() {
+        let (_dir, ws, _) = workspace();
+        let people = ws.join("people");
+        for person in ["ann", "ben"] {
+            std::fs::create_dir_all(people.join(person)).unwrap();
+            std::fs::write(people.join(person).join("cv.pdf"), b"%PDF-1.7\n").unwrap();
+        }
+        workforce_common::private_fs::withhold_per_person(&people);
+        let roots = [ws];
+        let read_as = |person: &str, raw: &str| {
+            let raw = raw.to_string();
+            let roots = roots.to_vec();
+            workforce_agent::runner::CURRENT_USER_ID.scope(person.to_string(), async move {
+                read_workspace_file(&raw, &roots, 1024)
+            })
+        };
+        assert!(read_as("ann", "people/ann/cv.pdf").await.is_ok());
+        for (person, raw) in [("ann", "people/ben/cv.pdf"), ("", "people/ann/cv.pdf")] {
+            let error = read_as(person, raw).await.err().unwrap();
+            assert!(
+                error.contains(workforce_common::private_fs::TOOL_REFUSED),
+                "{person} {raw}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn a_file_over_the_limit_says_the_limit() {
         let (_dir, ws, _) = workspace();
-        std::fs::write(ws.join("out/big.mp4"), vec![0u8; 2 * 1024 * 1024]).unwrap();
-        let error = read_workspace_file("out/big.mp4", &[ws], 1024 * 1024)
+        std::fs::write(ws.join("out/big.mp4"), vec![0u8; 2 * 1024 * 1024 + 1]).unwrap();
+        let error = read_workspace_file("out/big.mp4", &[ws], 2 * 1024 * 1024)
             .err()
             .unwrap();
-        assert!(
-            error.contains("is 2 MB, over the 1 MB limit for sending a file. Compress it"),
-            "{error}"
+        assert_eq!(
+            error,
+            "'out/big.mp4' is 2.1 MB, over the 2 MB limit for sending a file. Make it smaller \
+             (compress it, or lower a video's bitrate or resolution) and send that."
         );
     }
 
@@ -1718,7 +1807,7 @@ mod tests {
         let roots = [ws];
         assert_eq!(
             read_workspace_file("out", &roots, 1024).err().unwrap(),
-            "'out' is not a file"
+            "could not read 'out': not a regular file"
         );
         assert_eq!(
             read_workspace_file("out/empty.txt", &roots, 1024)
@@ -1734,8 +1823,12 @@ mod tests {
     }
 
     #[test]
-    fn sizes_read_as_megabytes() {
-        assert_eq!(megabytes(100 * 1024 * 1024), "100 MB");
-        assert_eq!(megabytes(7_654_321), "7.3 MB");
+    fn sizes_read_as_people_read_them_and_never_down_to_a_limit() {
+        assert_eq!(format_size(500), "500 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1_572_864), "1.5 MB");
+        assert_eq!(format_size(100 * 1024 * 1024), "100 MB");
+        assert_eq!(format_size(7_654_321), "7.3 MB");
+        assert_eq!(format_size(3 * 1024 * 1024 + 1), "3.1 MB");
     }
 }
