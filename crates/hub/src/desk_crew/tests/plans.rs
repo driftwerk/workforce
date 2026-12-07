@@ -4109,11 +4109,12 @@ async fn at_act_fully_the_bosss_start_goes_around_a_worktree_held_by_another_bra
                     &held.to_string_lossy(),
                 ],
             ] {
-                let out = std::process::Command::new("git")
+                let out = crate::git_hardening::hardened_git()
                     .arg("-C")
                     .arg(&repo)
                     .args(&args)
                     .output()
+                    .await
                     .unwrap();
                 assert!(out.status.success(), "{out:?}");
             }
