@@ -64,25 +64,34 @@ pub enum Unmade {
 }
 
 /// What [`create`] does when `branch`'s worktree folder is held by
-/// something else.
+/// something else and the branch has no worktree of its own elsewhere
+/// under `.worktrees/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnTaken {
     /// It is [`Unmade::Taken`].
     Refuse,
-    /// What holds it is left as it is: `branch`'s own worktree elsewhere
-    /// under `.worktrees/` is found again, else it is made in the first of
-    /// `<slug>-2`, `<slug>-3`, … that is free.
+    /// What holds it is left as it is: the worktree is made in the first
+    /// of `<slug>-2`, `<slug>-3`, … that is free.
     Beside,
 }
 
-impl OnTaken {
-    /// [`Self::Beside`] when `beside`, else [`Self::Refuse`].
-    pub fn beside(beside: bool) -> Self {
+impl From<bool> for OnTaken {
+    fn from(beside: bool) -> Self {
         match beside {
             true => Self::Beside,
             false => Self::Refuse,
         }
     }
+}
+
+/// What [`Place::make`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Make {
+    /// It is there already.
+    There,
+    Add,
+    /// Added over git's entry for a folder gone.
+    Over,
 }
 
 /// Where [`create`] finds or makes `branch`'s worktree.
@@ -91,17 +100,15 @@ pub struct Place {
     root: PathBuf,
     branch: String,
     pub path: PathBuf,
-    /// `None` when it is there already; else whether it is made over
-    /// git's entry for a folder gone.
-    make: Option<bool>,
+    make: Make,
 }
 
 impl Place {
     fn at(root: &Path, branch: &str, path: PathBuf, standing: Standing) -> Result<Self, String> {
         let make = match standing {
-            Standing::Own => None,
-            Standing::Free => Some(false),
-            Standing::Stale => Some(true),
+            Standing::Own => Make::There,
+            Standing::Free => Make::Add,
+            Standing::Stale => Make::Over,
             Standing::Taken(why) => return Err(why),
         };
         Ok(Self {
@@ -114,22 +121,35 @@ impl Place {
 
     /// The worktree, made when it isn't there.
     pub async fn make(self) -> Result<PathBuf, Unmade> {
-        if let Some(force) = self.make {
-            add(&self.root, &self.path, &self.branch, None, force)
-                .await
-                .map_err(unmade)?;
+        if self.make != Make::There {
+            add(
+                &self.root,
+                &self.path,
+                &self.branch,
+                None,
+                self.make == Make::Over,
+            )
+            .await
+            .map_err(unmade)?;
         }
         Ok(self.path)
     }
 }
 
 /// `branch`'s worktree, `<repo>/.worktrees/<slug>`: the one there already
-/// when it is that branch's, as git lists it (its uncommitted work kept);
-/// else made (new from HEAD, or the existing branch), over git's entry for
-/// a folder deleted by hand. A folder there that isn't, a locked entry, or
-/// the branch checked out elsewhere, is as `on_taken` says.
+/// when it is that branch's, as git lists it (its uncommitted work kept),
+/// or the branch's own elsewhere under `.worktrees/`; else made (new from
+/// HEAD, or the existing branch), over git's entry for a folder deleted by
+/// hand. A folder there that isn't, a locked entry, or the branch checked
+/// out outside `.worktrees/`, is as `on_taken` says. Beside, a folder taken
+/// between finding it and making it is found afresh once.
 pub async fn create(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<PathBuf, Unmade> {
-    place(cwd, branch, on_taken).await?.make().await
+    match (place(cwd, branch, on_taken).await?.make().await, on_taken) {
+        (Err(Unmade::Taken(_)), OnTaken::Beside) => {
+            place(cwd, branch, on_taken).await?.make().await
+        }
+        (made, _) => made,
+    }
 }
 
 /// Where [`create`] finds or makes `branch`'s worktree, nothing made yet.
@@ -148,23 +168,31 @@ pub async fn place(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<Place,
         let standing = standing(&list, &canonical(&path), path.exists(), branch);
         Place::at(&root, branch, path, standing)
     };
-    let why = match (at(path), on_taken) {
-        (Ok(place), _) => return Ok(place),
-        (Err(why), OnTaken::Refuse) => return Err(Unmade::Taken(why)),
-        (Err(why), OnTaken::Beside) => why,
+    let why = match at(path) {
+        Ok(place) => return Ok(place),
+        Err(why) => why,
     };
-    let trees = canonical(&root.join(".worktrees"));
-    let own = list.iter().find(|w| {
-        !w.gone && w.branch.as_deref() == Some(branch) && w.path.parent() == Some(trees.as_path())
-    });
-    if let Some(w) = own {
-        return at(w.path.clone()).map_err(Unmade::Taken);
+    let trees = root.join(".worktrees");
+    let in_trees = canonical(&trees);
+    let own = list
+        .iter()
+        .filter(|w| {
+            !w.gone
+                && w.branch.as_deref() == Some(branch)
+                && w.path.parent() == Some(in_trees.as_path())
+        })
+        .find_map(|w| w.path.file_name());
+    match (own, on_taken) {
+        (Some(name), _) => at(trees.join(name)).map_err(Unmade::Taken),
+        (None, OnTaken::Refuse) => Err(Unmade::Taken(why)),
+        (None, OnTaken::Beside) => {
+            let name = slug(branch);
+            (2..=FRESH_TRIES)
+                .map(|n| trees.join(format!("{name}-{n}")))
+                .find_map(|path| at(path).ok())
+                .ok_or(Unmade::Taken(why))
+        }
     }
-    let name = slug(branch);
-    (2..=FRESH_TRIES)
-        .map(|n| root.join(".worktrees").join(format!("{name}-{n}")))
-        .find_map(|path| at(path).ok())
-        .ok_or(Unmade::Taken(why))
 }
 
 /// `root`'s worktrees as git lists them: NUL-separated where git can
@@ -628,7 +656,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         test_repo(repo).await;
-        let wt = create(repo, "desk/auth-fix", OnTaken::Refuse).await.unwrap();
+        let wt = create(repo, "desk/auth-fix", OnTaken::Refuse)
+            .await
+            .unwrap();
         assert!(wt.ends_with(".worktrees/desk-auth-fix"));
         assert_eq!(
             git(&wt, &["branch", "--show-current"]).await.unwrap(),
@@ -884,8 +914,8 @@ mod tests {
 
     /// Beside what holds its folder (a plain folder, another branch's
     /// worktree with its work), a branch's worktree is made in the first
-    /// free `<slug>-N`, and found there again; what held it is left as it
-    /// was.
+    /// free `<slug>-N`, and found there again, refusing or not; what held
+    /// it is left as it was.
     #[tokio::test]
     async fn beside_a_taken_folder_the_first_free_one_is_made_and_found_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -905,13 +935,23 @@ mod tests {
         let other = root.join(".worktrees/man-2");
         git(
             &root,
-            &["worktree", "add", "-b", "someone-else", &other.to_string_lossy()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "someone-else",
+                &other.to_string_lossy(),
+            ],
         )
         .await
         .unwrap();
         std::fs::write(other.join("theirs.rs"), "fn theirs() {}").unwrap();
         let beside = create(repo, "man-2", OnTaken::Beside).await.unwrap();
-        assert!(beside.ends_with(".worktrees/man-2-2"), "{}", beside.display());
+        assert!(
+            beside.ends_with(".worktrees/man-2-2"),
+            "{}",
+            beside.display()
+        );
         std::fs::write(beside.join("half-done.rs"), "fn wip() {}").unwrap();
         let again = create(repo, "man-2", OnTaken::Beside).await.unwrap();
         assert_eq!(again, beside);
@@ -927,8 +967,11 @@ mod tests {
             git(&other, &["branch", "--show-current"]).await.unwrap(),
             "someone-else"
         );
-        let refused = taken(create(repo, "man-2", OnTaken::Refuse).await.unwrap_err());
-        assert!(refused.contains("on someone-else, not man-2"), "{refused}");
+        assert_eq!(
+            create(repo, "man-2", OnTaken::Refuse).await.unwrap(),
+            beside,
+            "its own worktree is found again whatever its boss acts at"
+        );
     }
 
     /// A branch checked out outside `.worktrees/`, or in a locked worktree
@@ -942,7 +985,13 @@ mod tests {
         let elsewhere = repo.join("elsewhere");
         git(
             repo,
-            &["worktree", "add", "-b", "man-4", &elsewhere.to_string_lossy()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "man-4",
+                &elsewhere.to_string_lossy(),
+            ],
         )
         .await
         .unwrap();

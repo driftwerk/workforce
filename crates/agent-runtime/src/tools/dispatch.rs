@@ -776,17 +776,19 @@ fn held_for_approval(response: PolicyResponse, held: String) -> PolicyResponse {
 
 /// Besides a write off Desk, what a turn relayed to an agent (the
 /// overseer's nudges and tasks) never does without the person: delete
-/// anything (any tool [`is_destructive`] names, built-in, skill or MCP),
-/// and, unless the agent acts fully, change what it remembers or hand work
-/// on. Other tools run under the agent's own permissions, as in any turn.
+/// anything (any tool [`is_destructive`] names, built-in, skill or MCP, and
+/// what the agent remembers), and, unless the agent acts fully, add to what
+/// it remembers or hand work on. Other tools run under the agent's own
+/// permissions, as in any turn.
 ///
 /// [`is_destructive`]: workforce_policy::rules::is_destructive
 pub fn held_when_relayed(tool_name: &str, acts_fully: bool) -> bool {
     workforce_policy::rules::is_destructive(tool_name)
+        || tool_name == "memory.forget"
         || (!acts_fully
             && matches!(
                 tool_name,
-                "memory.remember" | "memory.forget" | "memory.write" | "handoff.request"
+                "memory.remember" | "memory.write" | "handoff.request"
             ))
 }
 
@@ -2858,8 +2860,9 @@ mod tests {
         }
 
         /// A turn relayed to an agent at Act fully remembers and hands work
-        /// on as its own; it still deletes nothing, and writes off Desk only
-        /// with the person's say. Below Act fully each is held.
+        /// on as its own; it still deletes nothing, forgets nothing, and
+        /// writes off Desk only with the person's say. Below Act fully each
+        /// is held.
         #[tokio::test]
         async fn at_act_fully_a_relayed_turn_remembers_and_hands_on_unheld() {
             let relayed = workforce_common::channels::desk::DeskScope {
@@ -2875,7 +2878,8 @@ mod tests {
             let post = serde_json::json!({"channel": "C1", "text": "shipped"});
             for (tool, at_full) in [
                 ("memory.remember", true),
-                ("memory.forget", true),
+                ("memory.write", true),
+                ("memory.forget", false),
                 ("handoff.request", true),
                 ("fs.remove", false),
                 ("slack.send", false),

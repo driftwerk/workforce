@@ -345,7 +345,7 @@ impl Desk {
             .map(str::trim)
             .filter(|b| free_resting.is_some() && !b.is_empty() && !new.fresh_worktree);
         if let (Some(branch), Some(assigned)) = (branch, free_resting) {
-            let on_taken = crate::worktree::OnTaken::beside(new.worktree_beside);
+            let on_taken = crate::worktree::OnTaken::from(new.worktree_beside);
             if let Ok(place) =
                 crate::worktree::place(std::path::Path::new(&new.cwd), branch, on_taken).await
             {

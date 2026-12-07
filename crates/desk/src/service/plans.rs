@@ -3804,7 +3804,9 @@ impl Desk {
             body["view"] = view.as_str().into();
         }
         // Its own worktree there, when another of the plan's tickets works
-        // in the same folder: the machine makes it.
+        // in the same folder: the machine makes it, beside a folder held by
+        // something else for a boss that acts fully. A Desk there older than
+        // that refuses it as taken, and it is tried again.
         if worktree {
             body["worktree"] = branch_for(&key).into();
             body["worktreeBeside"] = self.acts_fully(&boss.id).into();
@@ -3959,7 +3961,7 @@ impl Desk {
         // Its session from an earlier start, resting there since it was
         // moved back to To do, gives way.
         if let Some(b) = &branch {
-            let on_taken = crate::worktree::OnTaken::beside(beside);
+            let on_taken = crate::worktree::OnTaken::from(beside);
             if let Ok(place) = crate::worktree::place(Path::new(&folder), b, on_taken).await {
                 let assigned = t.assignee.as_ref().map(|a| a.id.as_str());
                 self.free_resting(&place.path, &key, assigned, boss).await?;

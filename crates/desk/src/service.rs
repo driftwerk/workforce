@@ -4043,12 +4043,14 @@ impl Desk {
                 (path, Some(branch))
             }
             (Some(branch), None) => (
-                worktree::create(&cwd, branch, worktree::OnTaken::beside(new.worktree_beside))
+                worktree::create(&cwd, branch, worktree::OnTaken::from(new.worktree_beside))
                     .await
                     .map_err(|e| match e {
-                    worktree::Unmade::Taken(why) => DeskError::WorktreeTaken { why, holder: None },
-                    worktree::Unmade::Failed(e) => DeskError::Invalid(e.to_string()),
-                })?,
+                        worktree::Unmade::Taken(why) => {
+                            DeskError::WorktreeTaken { why, holder: None }
+                        }
+                        worktree::Unmade::Failed(e) => DeskError::Invalid(e.to_string()),
+                    })?,
                 Some(branch.to_string()),
             ),
             (None, _) => (cwd, None),
