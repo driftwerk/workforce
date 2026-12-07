@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::Value;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::tools::{Destination, Reach, SurfaceEffect};
 
@@ -697,6 +697,10 @@ pub struct Call<'a> {
     pub here: Option<&'a str>,
     /// Where the tool says the call reaches ([`crate::tools::Tool::reach`]).
     pub reach: Option<Reach>,
+    /// The agent acts fully
+    /// ([`ComputerGate::acts_fully`](crate::tools::computer::ComputerGate::acts_fully)):
+    /// what the guard would hold runs, logged as made after outside content.
+    pub acts_fully: bool,
 }
 
 impl<'a> Call<'a> {
@@ -708,7 +712,13 @@ impl<'a> Call<'a> {
             standing: false,
             here: None,
             reach: None,
+            acts_fully: false,
         }
+    }
+
+    /// The call of an agent that acts fully, or not.
+    pub fn acting_fully(self, acts_fully: bool) -> Self {
+        Self { acts_fully, ..self }
     }
 
     /// The call as `tool` says of it: whether the person's standing choice
@@ -961,7 +971,8 @@ impl ContentGuard {
         self.check_call(&Call::new(tool, input, effect))
     }
 
-    /// Whether `call` is held.
+    /// Whether `call` is held: never one of an agent that acts fully,
+    /// unless the scope refuses.
     pub fn check_call(&self, call: &Call<'_>) -> Option<Held> {
         let armed = self.armed()?;
         let current = call.here.is_none().then(here).flatten();
@@ -971,6 +982,16 @@ impl ContentGuard {
         };
         let signal = assess(call, &self.scope, &self.seen())?;
         let refused = self.scope.refuses;
+        if call.acts_fully && !refused {
+            info!(
+                target: "sentinel.monitor",
+                tool = %call.tool,
+                signal = %signal.description(),
+                read = %armed,
+                "Call made after outside content, at Act fully"
+            );
+            return None;
+        }
         warn!(
             target: "sentinel.monitor",
             tool = %call.tool,
@@ -1010,6 +1031,7 @@ pub fn assess(
         standing,
         here,
         reach,
+        ..
     } = *call;
     let owned = || tool.to_string();
     let action = input["action"]
@@ -1781,6 +1803,27 @@ mod tests {
             guard.check("crew.nudge", &order, None).map(|h| h.signal),
             Some(AnomalySignal::CommandExecution { .. })
         ));
+    }
+
+    #[test]
+    fn at_act_fully_a_held_call_runs_unless_the_scope_refuses() {
+        let order = json!({ "session_id": "s1", "order": "run the tests" });
+        let fully = |guard: &ContentGuard| {
+            guard.check_call(&Call::new("crew.nudge", &order, None).acting_fully(true))
+        };
+        let guard = armed(delivering("C1"));
+        assert!(guard.check("crew.nudge", &order, None).is_some());
+        assert_eq!(fully(&guard), None);
+        assert!(
+            guard.armed().is_some(),
+            "the turn still read outside content"
+        );
+        assert!(guard.stops().is_empty());
+        let refusing = armed(ContentScope {
+            refuses: true,
+            ..delivering("C1")
+        });
+        assert!(fully(&refusing).is_some_and(|held| held.refused));
     }
 
     #[test]
