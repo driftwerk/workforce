@@ -916,7 +916,8 @@ impl CrewHub {
             }
         }
         // Continuing a session in another engine sends its brief to that
-        // engine's vendor: the person's call below Act fully.
+        // engine's vendor: the person's call, for a local boss below Act
+        // fully and for a boss served from a grant at every level.
         if let Action::Handoff { .. } = action {
             return match o.level {
                 Level::Watch => Gate::Refuse,

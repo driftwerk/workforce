@@ -433,7 +433,7 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
 
 /// A request given to a remote boss below Act fully, still open past its
 /// time once the boss acts fully, isn't left to the person: its decision
-/// call has it now.
+/// call has it now, and decides it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_given_before_act_fully_isnt_left_to_the_person_once_it_is_in_force() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -490,7 +490,7 @@ async fn a_request_given_before_act_fully_isnt_left_to_the_person_once_it_is_in_
         })
         .await;
         let url = hook_url(dir.path(), started).await;
-        let _asked = ask(&url, "cargo build --release");
+        let asked = ask(&url, "cargo build --release");
         let a = pending(&d, started, "cargo build --release").await;
         let mut offered = HashMap::new();
         eventually("the request given to Allan", async || {
@@ -499,6 +499,8 @@ async fn a_request_given_before_act_fully_isnt_left_to_the_person_once_it_is_in_
         })
         .await;
 
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let up = crew.decide_up(vec![(uuid::Uuid::new_v4(), BOSS.into(), "acme".into())], tx);
         put(2, "full").await;
         crew.read_spent_today(&crew.overseers()).await;
         assert!(d.boss_unbound(BOSS));
@@ -512,6 +514,20 @@ async fn a_request_given_before_act_fully_isnt_left_to_the_person_once_it_is_in_
             .is_empty());
         assert!(offered.values().all(|o| !o.left), "{offered:?}");
         assert!(d.view(started).unwrap().pending.is_some_and(|p| p.id == a));
+        let f = decide_frame(&mut rx).await;
+        assert!(
+            f["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("cargo build --release"),
+            "{f}"
+        );
+        crew.decided(&up, &answer(&f, "ALLOW: build it"));
+        let answered = asked.await.unwrap();
+        assert_eq!(
+            answered["hookSpecificOutput"]["decision"]["behavior"], "allow",
+            "{answered}"
+        );
     })
     .await;
 }
