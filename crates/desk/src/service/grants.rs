@@ -336,6 +336,12 @@ impl Desk {
                 ))),
             };
         }
+        // Its worktree's folder held by something else is gone around for a
+        // boss acting fully here.
+        let new = crate::model::NewSession {
+            worktree_beside: self.acts_fully(&party.id),
+            ..new
+        };
         // Its plan starting it again in its worktree: its boss's own earlier
         // session of it resting there gives way, as on the boss's own
         // computer ([`Desk::free_resting`]).
@@ -345,11 +351,12 @@ impl Desk {
             .map(str::trim)
             .filter(|b| free_resting.is_some() && !b.is_empty() && !new.fresh_worktree);
         if let (Some(branch), Some(assigned)) = (branch, free_resting) {
-            if let Ok((_, tree)) =
-                crate::worktree::located(std::path::Path::new(&new.cwd), branch).await
+            let on_taken = crate::worktree::OnTaken::from(new.worktree_beside);
+            if let Ok(place) =
+                crate::worktree::place(std::path::Path::new(&new.cwd), branch, on_taken).await
             {
                 let assigned = assigned.map(|a| a.to_string());
-                self.free_resting(&tree, &new.name, assigned.as_deref(), &party)
+                self.free_resting(&place.path, &new.name, assigned.as_deref(), &party)
                     .await?;
             }
         }
