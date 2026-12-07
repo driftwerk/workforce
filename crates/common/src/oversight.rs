@@ -1155,18 +1155,12 @@ impl Oversight {
     pub fn from_value(value: &Value) -> Result<Self, String> {
         let d = Self::default();
         let root = table(Some(value), "overseeing the crew")?;
-        let level =
-            match root.and_then(|t| t.get("level")) {
-                None => d.level,
-                Some(Value::String(s)) => Level::parse(s.trim()).ok_or_else(|| {
-                    "How much the overseer does on its own must be watch, suggest, act or full."
-                        .to_string()
-                })?,
-                Some(_) => return Err(
-                    "How much the overseer does on its own must be watch, suggest, act or full."
-                        .into(),
-                ),
-            };
+        let level = match root.and_then(|t| t.get("level")) {
+            None => d.level,
+            Some(v) => v.as_str().map(str::trim).and_then(Level::parse).ok_or(
+                "How much the overseer does on its own must be watch, suggest, act or full.",
+            )?,
+        };
         let scope = match root.and_then(|t| t.get("group")) {
             None => Scope::Ungrouped,
             Some(Value::String(g)) if g.trim() == "ungrouped" => Scope::Ungrouped,
