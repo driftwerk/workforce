@@ -68,6 +68,9 @@ pub struct ServerStatus {
 
 /// This agent's MCP servers, as the environment surfaces see them.
 pub trait McpHost: Send + Sync {
+    /// The turn's `## Sign-ins` section for `user_id`, named `person`;
+    /// `None` when no server routes by sign-in.
+    fn sign_ins_note(&self, user_id: Option<&str>, person: Option<&str>) -> Option<String>;
     /// Every installed server with whether it is connected or needs auth.
     fn server_statuses(&self) -> Vec<ServerStatus>;
     /// Persist a workspace's default environment.

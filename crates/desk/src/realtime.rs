@@ -516,6 +516,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "reaches api.openai.com"]
     async fn openai_live_rejects_a_bad_key_rather_than_failing_tls() {
+        workforce_common::tls::install_default_crypto_provider();
         let realtime = Realtime::new(Arc::new(Keys(Some("sk-not-a-real-key"))));
         match realtime.dial_openai().await {
             Err(RealtimeError::Upstream(e)) => {

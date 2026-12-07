@@ -28,8 +28,8 @@ mod tool_allowlist;
 pub use access::McpToolAccess;
 pub use auth::{PatAuth, TokenStoreAuth};
 pub use manager::{
-    AuthorizeStart, InstallReport, McpServerManager, RefreshReport, ServerDetail, UninstallReport,
-    DEFAULT_CALLBACK_PATH,
+    AuthorizeStart, InstallReport, McpServerManager, RefreshReport, ServerDetail, ShadowSettings,
+    ShadowSettingsReport, UninstallReport, DEFAULT_CALLBACK_PATH,
 };
 pub use manager_tools::register_manager_tools;
 pub use presets::SetupStep;

@@ -64,8 +64,8 @@ impl McpServerRegistry {
         self.servers
             .read()
             .iter()
-            .filter(|(_, srv)| !srv.shadow_plan().patterns.is_empty())
-            .map(|(id, srv)| (id.clone(), srv.shadow_plan().clone()))
+            .map(|(id, srv)| (id.clone(), srv.shadow_plan()))
+            .filter(|(_, plan)| !plan.patterns.is_empty())
             .collect()
     }
 }

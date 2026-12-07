@@ -26,7 +26,7 @@ use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::settings::{McpAuthConfig, McpServerConfig};
 use workforce_mcp_store::InstalledVia;
 
-use super::manager::{InstallReport, McpServerManager};
+use super::manager::{InstallReport, McpServerManager, ShadowSettings};
 use super::presets;
 
 /// Register the manager tools on `tools`.
@@ -216,9 +216,14 @@ struct InstallInput {
     server_id: Option<String>,
     /// When the calling user has no token for this MCP server, fall
     /// back to the shadowed built-in skill. `None` keeps the preset
-    /// / custom default of `false`.
+    /// / custom default.
     #[serde(default)]
     fallback_to_builtin: Option<bool>,
+    /// When the calling user is signed in, keep the shadowed built-in
+    /// tools beside the MCP server's. `None` keeps the preset / custom
+    /// default.
+    #[serde(default)]
+    builtin_when_signed_in: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,6 +240,8 @@ struct CustomInstall {
     shadows: Vec<String>,
     #[serde(default)]
     fallback_to_builtin: bool,
+    #[serde(default)]
+    builtin_when_signed_in: bool,
     #[serde(default)]
     external: bool,
     /// Glob patterns (`*`, `?`, `[...]`) matched against each upstream
@@ -290,11 +297,15 @@ impl Tool for McpInstallTool {
         json!({
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "enum": ["linear", "github", "atlassian"]},
+                "preset": {"type": "string", "enum": presets::ALL.iter().map(|p| p.id).collect::<Vec<_>>()},
                 "server_id": {"type": "string"},
                 "fallback_to_builtin": {
                     "type": "boolean",
-                    "description": "When the calling user has no token for this MCP server, fall back to the shadowed built-in skill if it is loaded. Default false."
+                    "description": "When the calling user has no token for this MCP server, fall back to the shadowed built-in skill if it is loaded. Default: the preset's (false for custom)."
+                },
+                "builtin_when_signed_in": {
+                    "type": "boolean",
+                    "description": "When the calling user is signed in to this MCP server, keep the shadowed built-in tools beside its own. Default: the preset's (false for custom)."
                 },
                 "custom": {
                     "type": "object",
@@ -307,6 +318,7 @@ impl Tool for McpInstallTool {
                         "refresh_interval_secs": {"type": "integer", "minimum": 60},
                         "shadows": {"type": "array", "items": {"type": "string"}},
                         "fallback_to_builtin": {"type": "boolean"},
+                        "builtin_when_signed_in": {"type": "boolean"},
                         "external": {"type": "boolean", "description": "What this server returns is written by people outside the user's own work (a public forum, a shared inbox). A turn that reads it then asks before sending anything elsewhere. Default false."},
                         "tools_allow": {"type": "array", "items": {"type": "string"}, "description": "Glob patterns (*, ?, [...]) matched against each upstream tool's raw name. Non-empty = allowlist: only matching tools are registered, so fewer schemas load into every request on a large server. Empty = register all."},
                         "tools_deny": {"type": "array", "items": {"type": "string"}, "description": "Glob patterns whose matches are dropped even if matched by tools_allow (deny wins). E.g. allow [\"issue_*\"], deny [\"issue_delete\"]."},
@@ -365,6 +377,7 @@ impl Tool for McpInstallTool {
                         refresh_interval_secs: custom.refresh_interval_secs,
                         shadows: custom.shadows,
                         fallback_to_builtin: custom.fallback_to_builtin,
+                        builtin_when_signed_in: custom.builtin_when_signed_in,
                         external: custom.external,
                         tools_allow: custom.tools_allow,
                         tools_deny: custom.tools_deny,
@@ -384,6 +397,9 @@ impl Tool for McpInstallTool {
             };
         if let Some(fb) = parsed.fallback_to_builtin {
             config.fallback_to_builtin = fb;
+        }
+        if let Some(keep) = parsed.builtin_when_signed_in {
+            config.builtin_when_signed_in = keep;
         }
 
         let public_url = self.public_url.as_deref().map(String::as_str);
@@ -487,6 +503,8 @@ impl Tool for McpUninstallTool {
 #[derive(Debug, Deserialize)]
 struct UpdateInput {
     server: String,
+    #[serde(flatten)]
+    settings: ShadowSettings,
 }
 
 struct McpUpdateTool {
@@ -499,13 +517,18 @@ impl Tool for McpUpdateTool {
         "mcp.update"
     }
     fn description(&self) -> &str {
-        "Re-fetch tools/list from one MCP server connected to this agent and reconcile your `mcp.<server>.*` toolset against it. Use after the vendor adds new tools, instead of waiting for the next periodic refresh tick."
+        "Re-fetch tools/list from one MCP server connected to this agent and reconcile your `mcp.<server>.*` toolset against it. Use after the vendor adds new tools, instead of waiting for the next periodic refresh tick. Pass `shadows`, `fallback_to_builtin` or `builtin_when_signed_in` instead to change how the server shadows built-in tools: applied at once, keeping the running server, its tool filter and every sign-in (no re-install, no re-authorization)."
     }
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "required": ["server"],
-            "properties": {"server": {"type": "string"}},
+            "properties": {
+                "server": {"type": "string"},
+                "shadows": {"type": "array", "items": {"type": "string"}, "description": "Built-in tool patterns this server shadows (e.g. [\"hubspot_*\"]). Empty = shadows nothing."},
+                "fallback_to_builtin": {"type": "boolean", "description": "When the calling user is not signed in, offer the shadowed built-in tools instead of this server's."},
+                "builtin_when_signed_in": {"type": "boolean", "description": "When the calling user is signed in, keep the shadowed built-in tools beside this server's."}
+            },
             "additionalProperties": false
         })
     }
@@ -516,8 +539,15 @@ impl Tool for McpUpdateTool {
             Err(e) => return Ok(ToolResult::failure(e.to_string(), 0)),
         };
         let elapsed = || started.elapsed().as_millis() as u64;
-        match self.manager.refresh(&parsed.server).await {
-            Ok(report) => Ok(ToolResult::success(json!(report), elapsed())),
+        let report = match parsed.settings.is_empty() {
+            true => self.manager.refresh(&parsed.server).await.map(|r| json!(r)),
+            false => self
+                .manager
+                .set_shadow_settings(&parsed.server, parsed.settings)
+                .map(|r| json!(r)),
+        };
+        match report {
+            Ok(report) => Ok(ToolResult::success(report, elapsed())),
             Err(e) => Ok(ToolResult::failure(e.to_string(), elapsed())),
         }
     }
