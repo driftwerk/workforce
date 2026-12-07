@@ -1548,20 +1548,30 @@ pub(crate) async fn build_enhanced_prompt_with_context(
                 .flatten()
         });
 
+    // Whose credentials the turn's tools resolve: the person's own on a
+    // private turn, else the identity the turn runs as.
+    let credentials_of = match privacy {
+        PromptPrivacy::Private => recall_identity_id.clone(),
+        _ => user_id.filter(|u| !u.is_empty()).map(str::to_string),
+    };
+    let sign_ins = sign_ins_section(service, credentials_of.as_deref());
+
     // Fail closed: a shared room or an identity-less turn gets the static
-    // prompt and the time only — otherwise one user's work can reach a
-    // room another user reads. Keying the reads below on
-    // `recall_identity_id` (not the raw `user_id`) is load-bearing: it is
-    // guaranteed `Some` here, so they resolve to the per-user path and
-    // never the shared file, and for a withheld turn (a heartbeat, a
-    // monitor, a run-as job whose output can leave the person — see
-    // `prompt_privacy`) it is the source's own identity, which holds what
-    // the agent keeps for itself and nothing of the person.
+    // prompt, the time and its tools' MCP sign-ins only — otherwise one
+    // user's work can reach a room another user reads. Keying the reads
+    // below on `recall_identity_id` (not the raw `user_id`) is
+    // load-bearing: it is guaranteed `Some` here, so they resolve to the
+    // per-user path and never the shared file, and for a withheld turn (a
+    // heartbeat, a monitor, a run-as job whose output can leave the person
+    // — see `prompt_privacy`) it is the source's own identity, which holds
+    // what the agent keeps for itself and nothing of the person.
     if recall_identity_id.is_none() {
         let timezone = service.identity.read().await.user_timezone;
+        let mut turn_context = workforce_common::timezone::system_prompt_section(timezone);
+        turn_context.extend(sign_ins);
         return TurnPrompt {
             stable: prompt,
-            turn_context: workforce_common::timezone::system_prompt_section(timezone),
+            turn_context,
             ..Default::default()
         };
     }
@@ -1583,11 +1593,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // user's scope, so nothing per-user lands in the shared registry from
     // here. A withheld turn's tools resolve the same credentials, so it
     // is told the same skills are ready — without the account names.
-    let connected_for = match privacy {
-        PromptPrivacy::Private => recall_identity_id.clone(),
-        _ => user_id.filter(|u| !u.is_empty()).map(str::to_string),
-    };
-    if let (Some(uid), Some(v)) = (connected_for, service.vault.as_ref()) {
+    if let (Some(uid), Some(v)) = (credentials_of, service.vault.as_ref()) {
         let v = Arc::clone(v);
         let gv = service.global_vault.clone();
         let statuses = CURRENT_USER_ID.sync_scope(uid, move || {
@@ -1771,6 +1777,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     drop(identity);
 
     turn_context.push_str(&dynamic);
+    turn_context.extend(sign_ins);
 
     // ── [DESK WORK] (Sees K4) ──────────────────────────────────────
     // What the person's Desk shares with this agent, as a short block, in
@@ -2350,6 +2357,17 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         injected_lessons,
         lesson_events,
     }
+}
+
+/// The `## Sign-ins` section, led by a blank line, telling the turn which
+/// MCP sign-ins `user_id` holds; `None` when no server routes by sign-in.
+fn sign_ins_section(service: &AgentService, user_id: Option<&str>) -> Option<String> {
+    let host = service.mcp_manager()?;
+    let person = user_id
+        .and_then(|uid| resolve_user_display(service, uid))
+        .map(|display| display.display_name);
+    host.sign_ins_note(user_id, person.as_deref())
+        .map(|note| format!("\n\n{note}"))
 }
 
 /// The runtime line naming the folders the person gave this agent to work

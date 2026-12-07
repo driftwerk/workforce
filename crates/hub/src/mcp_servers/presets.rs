@@ -100,6 +100,10 @@ pub struct Preset {
     pub transport: &'static str,
     pub auth: PresetAuth,
     pub shadows: &'static [&'static str],
+    /// Seeds [`McpServerConfig::fallback_to_builtin`].
+    pub fallback_to_builtin: bool,
+    /// Seeds [`McpServerConfig::builtin_when_signed_in`].
+    pub builtin_when_signed_in: bool,
     /// `Some` for self-hosted presets whose endpoint is per-deployment.
     pub endpoint_var: Option<EndpointVar>,
 }
@@ -139,7 +143,8 @@ impl Preset {
             allowed_hosts: Vec::new(),
             refresh_interval_secs: 3600,
             shadows: self.shadows.iter().map(|s| s.to_string()).collect(),
-            fallback_to_builtin: false,
+            fallback_to_builtin: self.fallback_to_builtin,
+            builtin_when_signed_in: self.builtin_when_signed_in,
             tools_allow: Vec::new(),
             tools_deny: Vec::new(),
             // Presets install ungrouped (always active); group via mcp.workspace_add.
@@ -428,6 +433,8 @@ pub const ALL: &[Preset] = &[
             shared_pat_fallback: None,
         },
         shadows: &["linear_*"],
+        fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         endpoint_var: None,
     },
     Preset {
@@ -439,6 +446,8 @@ pub const ALL: &[Preset] = &[
             vault_path: "mcp/v1/github/token",
         },
         shadows: &[],
+        fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         endpoint_var: None,
     },
     Preset {
@@ -454,6 +463,8 @@ pub const ALL: &[Preset] = &[
             shared_pat_fallback: None,
         },
         shadows: &["jira_*"],
+        fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         endpoint_var: None,
     },
     Preset {
@@ -470,7 +481,9 @@ pub const ALL: &[Preset] = &[
             oauth_app_registration_url: "https://app.hubspot.com/l/mcp-auth-apps/",
             shared_pat_fallback: None,
         },
-        shadows: &[],
+        shadows: &["hubspot_*"],
+        fallback_to_builtin: true,
+        builtin_when_signed_in: true,
         endpoint_var: None,
     },
     Preset {
@@ -517,6 +530,8 @@ pub const ALL: &[Preset] = &[
             shared_pat_fallback: Some("mcp/v1/posthog/token"),
         },
         shadows: &[],
+        fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         endpoint_var: None,
     },
     Preset {
@@ -531,6 +546,8 @@ pub const ALL: &[Preset] = &[
             scopes: &[],
         },
         shadows: &["metabase.*"],
+        fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         endpoint_var: Some(EndpointVar {
             vault_path: "skills/metabase/site_url",
             label: "Metabase site URL (instance origin)",
@@ -560,6 +577,8 @@ pub const ALL: &[Preset] = &[
             scopes: &["mcp", "offline_access"],
         },
         shadows: &[],
+        fallback_to_builtin: false,
+        builtin_when_signed_in: false,
         endpoint_var: None,
     },
 ];
@@ -586,6 +605,10 @@ const MCP_RUNTIME_TOKEN_KEYS: &[(&str, &str)] = &[
     ),
     ("refresh_token", "OAuth refresh token (auto-managed)"),
     ("expires_at", "Access-token expiry timestamp (auto-managed)"),
+    (
+        workforce_oauth_client::LAPSED_AT,
+        "When the sign-in's refresh was refused (auto-managed)",
+    ),
 ];
 
 /// Material a dynamic (self-registering) preset writes for itself, in addition
@@ -1067,5 +1090,29 @@ mod tests {
                 .any(|s| s.vault_path.as_deref() == Some("mcp/v1/posthog/token")),
             "a step must target the shared-token vault path"
         );
+    }
+
+    #[test]
+    fn hubspot_falls_back_to_the_shared_tools_and_keeps_them_when_signed_in() {
+        let cfg = lookup("hubspot").unwrap().to_config();
+        assert_eq!(cfg.shadows, vec!["hubspot_*".to_string()]);
+        assert!(cfg.fallback_to_builtin);
+        assert!(cfg.builtin_when_signed_in);
+
+        let persisted: McpServerConfig =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert!(persisted.fallback_to_builtin);
+        assert!(persisted.builtin_when_signed_in);
+    }
+
+    #[test]
+    fn a_config_persisted_before_builtin_when_signed_in_keeps_the_mcp_surface_alone() {
+        let mut stored = serde_json::to_value(lookup("linear").unwrap().to_config()).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("builtin_when_signed_in");
+        let cfg: McpServerConfig = serde_json::from_value(stored).unwrap();
+        assert!(!cfg.builtin_when_signed_in);
     }
 }
