@@ -239,26 +239,38 @@ fn slow(then: &str) -> String {
 fn undecided_told(why: &str, undecided: Undecided) -> String {
     let then = match undecided {
         Undecided::Never => "break it into smaller steps and ask for each",
-        _ => "ask for it again later. The person has been told",
+        _ => "ask for it again later",
     };
     format!(
         "Desk couldn't decide this, as {why}. It isn't refused on its merits: carry on with \
-         everything that doesn't need it, and {then}."
+         everything that doesn't need it, and {then}. The person has been told."
     )
 }
 
-/// What fixes `name`'s decision calls failing.
-fn undecided_fix(name: &str) -> String {
-    format!(
-        "check {name}'s model and its logins in Settings (an overload passes by itself). \
-         {name} decides each new request as it comes, and this closes once one goes through"
-    )
+/// What fixes `name`'s decision calls failing (`undecided`) for
+/// `session`'s request.
+fn undecided_fix(name: &str, session: &str, undecided: Undecided) -> String {
+    match undecided {
+        Undecided::Never => format!(
+            "nothing, unless it keeps happening: {session} was told to ask for it in smaller \
+             steps. If it does, check {name}'s model and its logins in Settings. This closes \
+             once {name}'s next decision goes through"
+        ),
+        _ => format!(
+            "check {name}'s model and its logins in Settings (an overload passes by itself). \
+             {name} decides each new request as it comes, and this closes once one goes through"
+        ),
+    }
 }
 
 /// The key of a boss's one item saying it can't decide what its sessions
-/// ask.
-fn undecided_key(boss: &str) -> String {
-    format!("undecided:{boss}")
+/// ask (`undecided`): one for calls that keep failing, one for a request
+/// no call could decide.
+fn undecided_key(boss: &str, undecided: Undecided) -> String {
+    match undecided {
+        Undecided::Never => format!("undecided_never:{boss}"),
+        _ => format!("undecided:{boss}"),
+    }
 }
 
 /// Clears what Desk holds for bosses when the decide loop ends.
@@ -311,11 +323,6 @@ pub(super) fn decide_loop(
             let sessions: Vec<Uuid> = tokio::select! {
                 () = cancel.cancelled() => return,
                 Some(mut s) = said.recv() => {
-                    // Left to the person, refused or handed on: no longer
-                    // its decision call's.
-                    if !s.retry {
-                        crew.undecided.lock().remove(&s.approval);
-                    }
                     // Handed to another boss: decided again, by that one.
                     if s.why.is_empty() {
                         asked.remove(&s.approval);
@@ -694,6 +701,11 @@ impl CrewHub {
                     crew.decide_request(&view, &p, &boss, &slot, &cancel).await
                 } => d,
             };
+            // However it ended but a retry, it is no longer its decision
+            // call's.
+            if !matches!(decided, Outcome::Retry(_)) {
+                crew.undecided.lock().remove(&p.id);
+            }
             let (why, again, retry) = match decided {
                 Outcome::Waits(why) => (why, None, false),
                 Outcome::Retry(why) => (why, None, true),
@@ -1304,8 +1316,7 @@ impl CrewHub {
     /// without it: here as one needs-you item a boss, kept current and
     /// closed once a decision goes through ([`Self::decides_again`]); at
     /// home for a boss relayed from there. One no call could decide
-    /// ([`Undecided::Never`]) has nothing for them to fix: its session's
-    /// answer says what to do.
+    /// ([`Undecided::Never`]) is an item of its own.
     async fn say_undecided(
         &self,
         boss: &str,
@@ -1315,12 +1326,12 @@ impl CrewHub {
         failed: &str,
         undecided: Undecided,
     ) {
-        if undecided == Undecided::Never {
-            return;
+        let never = undecided == Undecided::Never;
+        if !never {
+            self.cant_decide.lock().insert(boss.to_string());
         }
-        self.cant_decide.lock().insert(boss.to_string());
         let (session, ask) = (view.label().to_string(), quoted(&shown(p)));
-        let fix = undecided_fix(name);
+        let fix = undecided_fix(name, &session, undecided);
         if super::relayed_decide::relayed_party(boss) {
             let why = format!("{failed}. To fix it: {fix}");
             self.leave(
@@ -1335,18 +1346,31 @@ impl CrewHub {
             .await;
             return;
         }
-        let headline = format!("{name} can't decide what its sessions ask");
+        let (headline, then, holding_up, why) = match never {
+            true => (
+                format!("{name} couldn't decide a request at all"),
+                "asks for it in smaller steps",
+                format!("nothing: {session} goes on with everything else"),
+                format!("No decision call could decide it: {failed}"),
+            ),
+            false => (
+                format!("{name} can't decide what its sessions ask"),
+                "asks again later",
+                format!(
+                    "what {session} and {name}'s other sessions ask, until a decision goes through"
+                ),
+                format!("Its decision calls keep failing: {failed}"),
+            ),
+        };
         let text = format!(
             "{headline}: {failed}.\n\nLatest: {session} asked for {ask}. It goes on with \
-             everything else, and asks again later.\n\nTo fix it: {fix}."
+             everything else, and {then}.\n\nTo fix it: {fix}."
         );
         let mut new = NewItem::ask(boss, OpenKind::Ask, None, &text);
-        new.dedupe_key = undecided_key(boss);
+        new.dedupe_key = undecided_key(boss, undecided);
         new.layout.question = Some(headline);
-        new.holding_up = Some(format!(
-            "what {session} and {name}'s other sessions ask, until a decision goes through"
-        ));
-        new.cant_decide = Some(format!("Its decision calls keep failing: {failed}"));
+        new.holding_up = Some(holding_up);
+        new.cant_decide = Some(why);
         match self.desk.store().item_open(&new).await {
             Ok(Opened::New(i)) => {
                 self.post_item(boss, &i, super::items::needs_you(&i), Vec::new())
@@ -1359,21 +1383,23 @@ impl CrewHub {
         }
     }
 
-    /// `boss`'s decision calls go through again: its item saying they
-    /// didn't is closed.
+    /// `boss`'s decision calls go through again: its items saying they
+    /// didn't are closed.
     async fn decides_again(&self, boss: &str) {
         self.cant_decide.lock().remove(boss);
-        if let Err(e) = self
-            .desk
-            .store()
-            .item_close_of_key(
-                &undecided_key(boss),
-                ClosedBy::Boss,
-                "Its decisions go through again.",
-            )
-            .await
-        {
-            tracing::info!(%boss, error = %format!("{e:#}"), "a boss's item saying it can't decide wasn't closed");
+        for undecided in [Undecided::Passing, Undecided::Never] {
+            if let Err(e) = self
+                .desk
+                .store()
+                .item_close_of_key(
+                    &undecided_key(boss, undecided),
+                    ClosedBy::Boss,
+                    "Its decisions go through again.",
+                )
+                .await
+            {
+                tracing::info!(%boss, error = %format!("{e:#}"), "a boss's item saying it can't decide wasn't closed");
+            }
         }
     }
 
