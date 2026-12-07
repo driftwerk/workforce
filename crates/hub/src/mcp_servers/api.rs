@@ -174,9 +174,14 @@ struct InstallRequest {
     server_id: Option<String>,
     /// When the calling user has no token for this MCP server, fall
     /// back to the shadowed built-in skill. `None` keeps the preset /
-    /// custom default of `false`.
+    /// custom default.
     #[serde(default)]
     fallback_to_builtin: Option<bool>,
+    /// When the calling user is signed in, keep the shadowed built-in
+    /// tools beside the MCP server's. `None` keeps the preset / custom
+    /// default.
+    #[serde(default)]
+    builtin_when_signed_in: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,6 +198,8 @@ struct CustomConfig {
     shadows: Vec<String>,
     #[serde(default)]
     fallback_to_builtin: bool,
+    #[serde(default)]
+    builtin_when_signed_in: bool,
     #[serde(default)]
     external: bool,
     #[serde(default)]
@@ -249,6 +256,7 @@ async fn install_server(
                 refresh_interval_secs: c.refresh_interval_secs,
                 shadows: c.shadows,
                 fallback_to_builtin: c.fallback_to_builtin,
+                builtin_when_signed_in: c.builtin_when_signed_in,
                 external: c.external,
                 tools_allow: c.tools_allow,
                 tools_deny: c.tools_deny,
@@ -270,6 +278,9 @@ async fn install_server(
     };
     if let Some(fb) = req.fallback_to_builtin {
         config.fallback_to_builtin = fb;
+    }
+    if let Some(keep) = req.builtin_when_signed_in {
+        config.builtin_when_signed_in = keep;
     }
 
     let install = match preset.filter(|p| p.is_dynamic()) {

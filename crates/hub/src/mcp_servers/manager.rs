@@ -28,7 +28,7 @@
 use std::sync::Arc;
 
 use eyre::{eyre, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 use workforce_agent::tools::registry::ToolRegistry;
@@ -38,12 +38,13 @@ use workforce_common::settings::{DiscoveredMetadata, McpAuthConfig, McpConfig, M
 use workforce_mcp_client::{McpToolDef, ToolNameInfo, ToolNameSurvey};
 use workforce_mcp_store::{InstalledVia, McpServerRecord, McpServerStore};
 use workforce_oauth_client::{
-    discover, register_client, ClientRegistrationRequest, OAuthClient, OAuthStateStore,
+    discover, register_client, ClientRegistrationRequest, OAuthClient, OAuthStateStore, LAPSED_AT,
 };
 
+use super::access::{render_sign_ins, McpToolAccess};
 use super::oauth_bridge::provider_for_config;
 use super::registry::{McpServerRegistry, ServerSummary};
-use super::server::{build_client, start_one};
+use super::server::{build_client, start_one, ShadowPlan};
 use super::tool_allowlist::validate_patterns;
 use crate::hosts::{McpHost, ServerStatus};
 use crate::vault::Vault;
@@ -207,6 +208,51 @@ pub struct ServerDetail {
 pub struct RefreshReport {
     pub server_id: String,
     pub tool_count: usize,
+}
+
+/// A change to how a server shadows built-in tools; `None` keeps the
+/// stored value.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ShadowSettings {
+    #[serde(default)]
+    pub shadows: Option<Vec<String>>,
+    #[serde(default)]
+    pub fallback_to_builtin: Option<bool>,
+    #[serde(default)]
+    pub builtin_when_signed_in: Option<bool>,
+}
+
+impl ShadowSettings {
+    pub fn is_empty(&self) -> bool {
+        self.shadows.is_none()
+            && self.fallback_to_builtin.is_none()
+            && self.builtin_when_signed_in.is_none()
+    }
+
+    fn apply(self, config: McpServerConfig) -> McpServerConfig {
+        McpServerConfig {
+            shadows: self.shadows.unwrap_or(config.shadows),
+            fallback_to_builtin: self
+                .fallback_to_builtin
+                .unwrap_or(config.fallback_to_builtin),
+            builtin_when_signed_in: self
+                .builtin_when_signed_in
+                .unwrap_or(config.builtin_when_signed_in),
+            ..config
+        }
+    }
+}
+
+/// Result of [`McpServerManager::set_shadow_settings`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ShadowSettingsReport {
+    pub server_id: String,
+    pub shadows: Vec<String>,
+    pub fallback_to_builtin: bool,
+    pub builtin_when_signed_in: bool,
+    /// The server was running and took the settings at once; otherwise
+    /// they apply when it next starts.
+    pub live: bool,
 }
 
 impl McpServerManager {
@@ -553,6 +599,51 @@ impl McpServerManager {
         // `install` validates the globs, persists, and hot-swaps the
         // running server (unwire old tools → spawn with the new filter).
         self.install(server_id, config, installed_via).await
+    }
+
+    /// Change how an installed server shadows built-in tools, in place:
+    /// the stored config is patched and a running server's plan swapped
+    /// without a respawn, so its connection, tool filter and every
+    /// person's sign-in stay as they are.
+    pub fn set_shadow_settings(
+        &self,
+        server_id: &str,
+        settings: ShadowSettings,
+    ) -> Result<ShadowSettingsReport> {
+        let mut record = self
+            .store
+            .get(&self.agent_id, server_id)
+            .map_err(|e| eyre!("loading mcp_store row for `{server_id}`: {e}"))?
+            .ok_or_else(|| eyre!("server `{server_id}` is not installed on this agent"))?;
+        let stored: McpServerConfig = serde_json::from_value(record.config.clone())
+            .map_err(|e| eyre!("stored config for `{server_id}` is malformed: {e}"))?;
+        let config = settings.apply(stored);
+        record.config = serde_json::to_value(&config)
+            .map_err(|e| eyre!("serializing config for `{server_id}`: {e}"))?;
+        self.store
+            .put(&record)
+            .map_err(|e| eyre!("persisting shadow settings for `{server_id}`: {e}"))?;
+        let live = self
+            .registry
+            .get(server_id)
+            .map(|server| server.set_shadow_plan(ShadowPlan::from_config(&config)))
+            .is_some();
+        info!(
+            agent = %self.agent_id,
+            server = %server_id,
+            shadows = ?config.shadows,
+            fallback = config.fallback_to_builtin,
+            builtin_when_signed_in = config.builtin_when_signed_in,
+            live,
+            "MCP server shadow settings changed"
+        );
+        Ok(ShadowSettingsReport {
+            server_id: server_id.to_string(),
+            shadows: config.shadows,
+            fallback_to_builtin: config.fallback_to_builtin,
+            builtin_when_signed_in: config.builtin_when_signed_in,
+            live,
+        })
     }
 
     /// Place a server into (or remove it from) an MCP **workspace**. A pure
@@ -1008,6 +1099,7 @@ impl McpServerManager {
             "expires_at",
             "scopes",
             "email",
+            LAPSED_AT,
         ];
         let Some(global) = self.global_vault.clone() else {
             return false;
@@ -1152,6 +1244,12 @@ fn persist_tokens(
             .set(&format!("{base}/email"), email)
             .map_err(|e| eyre!("vault set email: {e}"))?;
     }
+    let lapsed_at = format!("{base}/{LAPSED_AT}");
+    if vault.get(&lapsed_at).is_some() {
+        vault
+            .delete(&lapsed_at)
+            .map_err(|e| eyre!("vault delete {LAPSED_AT}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1173,6 +1271,16 @@ fn parse_state_provider(s: &str) -> Result<(String, String)> {
 }
 
 impl McpHost for McpServerManager {
+    fn sign_ins_note(&self, user_id: Option<&str>, person: Option<&str>) -> Option<String> {
+        let access = McpToolAccess::new(
+            self.registry(),
+            Arc::clone(&self.tools),
+            self.agent_vault.clone(),
+            self.global_vault.clone(),
+        );
+        render_sign_ins(&access.sign_ins(user_id), person)
+    }
+
     /// Set the persistent default (auto-active) env for a workspace — the
     /// human-gated lever behind `cmd: mcp default <ws> <env>`. Rewrites every
     /// member record so `default = (env == default_env)` and updates the live

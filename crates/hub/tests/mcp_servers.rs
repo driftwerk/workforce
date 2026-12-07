@@ -57,6 +57,7 @@ fn config_for(server_uri: &str) -> WorkforceConfig {
             refresh_interval_secs: 3600,
             shadows: Vec::new(),
             fallback_to_builtin: false,
+            builtin_when_signed_in: false,
             tools_allow: Vec::new(),
             tools_deny: Vec::new(),
             workspace: None,

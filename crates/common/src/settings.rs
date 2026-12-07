@@ -10008,6 +10008,11 @@ pub struct McpServerConfig {
     /// per-user audit trail OAuth provides.
     #[serde(default)]
     pub fallback_to_builtin: bool,
+    /// When the calling user is signed in to this MCP server, keep the
+    /// shadowed built-in tools beside its own. Default `false` — a signed-in
+    /// user sees only the MCP surface.
+    #[serde(default)]
+    pub builtin_when_signed_in: bool,
     /// Glob patterns (`*`, `?`, `[...]`) matched against each upstream
     /// tool's *raw* name — the name the server advertises (e.g.
     /// `issue_create`), not the `mcp.<server_id>.` qualified form. When

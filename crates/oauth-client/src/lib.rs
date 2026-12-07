@@ -31,5 +31,5 @@ pub use state_store::{
     InMemoryOAuthStateStore, OAuthStateStore, SqliteOAuthStateStore, StateEntry, STATE_TTL,
 };
 pub use token_store::{
-    Clock, PathLayout, SystemClock, TokenStatus, TokenStore, REFRESH_SLACK_SECS,
+    Clock, PathLayout, SystemClock, TokenStatus, TokenStore, LAPSED_AT, REFRESH_SLACK_SECS,
 };

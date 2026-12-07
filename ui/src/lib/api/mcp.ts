@@ -75,12 +75,16 @@ export interface McpInstallRequest {
     refresh_interval_secs?: number;
     shadows?: string[];
     fallback_to_builtin?: boolean;
+    builtin_when_signed_in?: boolean;
   };
   server_id?: string;
   /// When the calling user has no token for this MCP server, fall back
-  /// to the shadowed built-in skill. Omit to keep the preset / custom
-  /// default of `false`.
+  /// to the shadowed built-in skill. Omit to keep the preset's default
+  /// (`false` for a custom server).
   fallback_to_builtin?: boolean;
+  /// When the calling user is signed in, keep the shadowed built-in tools
+  /// beside the MCP server's. Omit to keep the preset / custom default.
+  builtin_when_signed_in?: boolean;
 }
 
 export const mcpApi = {

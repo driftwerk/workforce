@@ -14,29 +14,42 @@ use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::cost::CostTracker;
 use workforce_mcp_client::{McpClient, McpError, McpToolDef};
 
-/// The servers, each by agent and id, whose tools return outside content
-/// ([`McpServerConfig::external`](workforce_common::settings::McpServerConfig::external)),
-/// read at call time so a tool a refresh registers again says the same. Two
-/// agents' servers of one id are told apart.
-static EXTERNAL: std::sync::LazyLock<
-    parking_lot::RwLock<std::collections::HashSet<(String, String)>>,
+use super::access::{block_reason, ServerSignIn, SignIn, SignInCheck};
+use crate::user_config::current_identity_id;
+
+/// What each server, by agent and id, tells its calls at call time, so a
+/// tool a refresh registers again says the same. Two agents' servers of one
+/// id are told apart.
+static PROFILES: std::sync::LazyLock<
+    parking_lot::RwLock<std::collections::HashMap<(String, String), Arc<CallProfile>>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Record whether `agent_id`'s server `server_id` returns outside content.
-pub(crate) fn mark_external(agent_id: &str, server_id: &str, external: bool) {
-    let key = (agent_id.to_string(), server_id.to_string());
-    let mut servers = EXTERNAL.write();
-    if external {
-        servers.insert(key);
-    } else {
-        servers.remove(&key);
-    }
+/// How one server's calls are told apart at call time.
+pub(crate) struct CallProfile {
+    /// Its tools return outside content
+    /// ([`McpServerConfig::external`](workforce_common::settings::McpServerConfig::external)).
+    pub external: bool,
+    /// Which sign-in a refused call ran into.
+    pub sign_in: SignInCheck,
+}
+
+/// Record how `agent_id`'s server `server_id` is told apart at call time.
+pub(crate) fn set_profile(agent_id: &str, server_id: &str, profile: CallProfile) {
+    PROFILES.write().insert(
+        (agent_id.to_string(), server_id.to_string()),
+        Arc::new(profile),
+    );
+}
+
+fn profile(agent_id: &str, server_id: &str) -> Option<Arc<CallProfile>> {
+    PROFILES
+        .read()
+        .get(&(agent_id.to_string(), server_id.to_string()))
+        .cloned()
 }
 
 fn is_external(agent_id: &str, server_id: &str) -> bool {
-    EXTERNAL
-        .read()
-        .contains(&(agent_id.to_string(), server_id.to_string()))
+    profile(agent_id, server_id).is_some_and(|profile| profile.external)
 }
 
 /// `result` with each of its text content blocks fenced as outside content
@@ -185,8 +198,12 @@ impl Tool for McpTool {
             });
         }
 
-        if matches!(result, Err(ref e) if e.is_auth()) {
-            warn!(server = %self.server_id, "MCP auth expired — operator should re-authorize");
+        let refusal = match &result {
+            Err(e) if e.is_auth() => self.refused_sign_in().as_ref().and_then(refusal_reason),
+            _ => None,
+        };
+        if let Some(reason) = refusal {
+            return Ok(ToolResult::failure(reason, duration_ms));
         }
         let result = match is_external(&self.agent_id, &self.server_id) {
             true => result.map(|value| fenced(value, &self.name)),
@@ -194,6 +211,43 @@ impl Tool for McpTool {
         };
         Ok(map_call_result(result, duration_ms))
     }
+}
+
+impl McpTool {
+    /// The sign-in the calling person's refused call ran into, logged for
+    /// operators.
+    fn refused_sign_in(&self) -> Option<ServerSignIn> {
+        let user = current_identity_id();
+        let sign_in = profile(&self.agent_id, &self.server_id)
+            .and_then(|profile| profile.sign_in.sign_in(&self.server_id, user.as_deref()));
+        let user = user.as_deref().unwrap_or_default();
+        match sign_in
+            .as_ref()
+            .map(|sign_in| &sign_in.state)
+            .filter(|state| **state != SignIn::Active)
+        {
+            Some(state) => warn!(
+                server = %self.server_id,
+                user,
+                state = state.label(),
+                "MCP sign-in not active — person must sign in again"
+            ),
+            None => warn!(
+                server = %self.server_id,
+                user,
+                "MCP auth refused — operator should check the server's credentials"
+            ),
+        }
+        sign_in
+    }
+}
+
+/// What a refused call tells the agent instead of the auth error: the
+/// sign-in's reason, for a server that routes by sign-in and a sign-in that
+/// isn't active.
+fn refusal_reason(sign_in: &ServerSignIn) -> Option<String> {
+    (!sign_in.plan.patterns.is_empty() && sign_in.state != SignIn::Active)
+        .then(|| block_reason(sign_in))
 }
 
 fn map_call_result(result: Result<Value, McpError>, duration_ms: u64) -> ToolResult {
@@ -214,6 +268,11 @@ fn map_call_result(result: Result<Value, McpError>, duration_ms: u64) -> ToolRes
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp_servers::server::{ShadowPlan, TokenProbe};
+    use crate::vault::Vault;
+    use workforce_agent::tools::registry::ToolRegistry;
+    use workforce_common::settings::McpAuthBinding;
+    use workforce_mcp_client::AuthProvider;
 
     #[test]
     fn a_rate_limited_mcp_call_carries_the_typed_signal() {
@@ -232,21 +291,173 @@ mod tests {
         assert!(result.error.unwrap().contains("rate limited: HTTP 429"));
     }
 
+    fn call_profile(
+        external: bool,
+        plan: ShadowPlan,
+        tools: &Arc<ToolRegistry>,
+        vault: &Option<Arc<Vault>>,
+    ) -> CallProfile {
+        CallProfile {
+            external,
+            sign_in: SignInCheck::new(
+                Arc::new(parking_lot::RwLock::new(plan)),
+                tools,
+                vault,
+                vault,
+            ),
+        }
+    }
+
+    fn user_plan(patterns: &[&str]) -> ShadowPlan {
+        ShadowPlan {
+            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+            fallback_to_builtin: true,
+            builtin_when_signed_in: true,
+            token_probe: TokenProbe::Oauth {
+                binding: McpAuthBinding::User,
+            },
+        }
+    }
+
     #[test]
     fn only_a_server_marked_external_returns_outside_content() {
+        let tools = Arc::new(ToolRegistry::new());
+        let mark = |external| {
+            set_profile(
+                "scout",
+                "mcp-test-forum",
+                call_profile(external, user_plan(&[]), &tools, &None),
+            )
+        };
         assert!(!is_external("scout", "mcp-test-forum"));
-        mark_external("scout", "mcp-test-forum", true);
+        mark(true);
         assert!(is_external("scout", "mcp-test-forum"));
         assert!(
             !is_external("kat", "mcp-test-forum"),
             "another agent's server of the same id is its own"
         );
-        mark_external("scout", "mcp-test-forum", true);
-        mark_external("scout", "mcp-test-forum", false);
+        mark(true);
+        mark(false);
         assert!(
             !is_external("scout", "mcp-test-forum"),
             "unmarked when it is set up again without it"
         );
+    }
+
+    struct Refused;
+
+    #[async_trait]
+    impl AuthProvider for Refused {
+        async fn authorization_header(&self) -> Result<String, McpError> {
+            Err(McpError::AuthExpired(
+                "OAuth refresh rejected with `invalid_grant`".into(),
+            ))
+        }
+    }
+
+    struct Builtin(&'static str);
+
+    #[async_trait]
+    impl Tool for Builtin {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(&self, _input: Value) -> Result<ToolResult> {
+            Ok(ToolResult::success(Value::Null, 0))
+        }
+    }
+
+    fn refused_tool(server_id: &str) -> McpTool {
+        let client = Arc::new(McpClient::new(
+            url::Url::parse("http://127.0.0.1:9/").unwrap(),
+            Arc::new(reqwest::Client::new()),
+            Arc::new(Refused),
+            workforce_mcp_client::McpLimits::default(),
+        ));
+        let def =
+            serde_json::from_value(serde_json::json!({"name": "search_conversations"})).unwrap();
+        McpTool::new(server_id, "scout", client, def, None)
+    }
+
+    fn lapsed_vault(server_id: &str) -> (tempfile::TempDir, Arc<Vault>) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault = Vault::open(&tmp.path().join("vault.json"), "test-key").unwrap();
+        vault
+            .set(&format!("users/u1/mcp/v1/{server_id}/refresh_token"), "rt")
+            .unwrap();
+        vault
+            .set(
+                &format!("users/u1/mcp/v1/{server_id}/lapsed_at"),
+                "1795795200",
+            )
+            .unwrap();
+        (tmp, Arc::new(vault))
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_names_the_lapsed_sign_in_and_the_shared_tools() {
+        let server_id = "mcp-test-crm";
+        let (_tmp, vault) = lapsed_vault(server_id);
+        let vault = Some(vault);
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register(Arc::new(Builtin("crm.ticket_get")));
+        set_profile(
+            "scout",
+            server_id,
+            call_profile(false, user_plan(&["crm_*"]), &tools, &vault),
+        );
+        let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+
+        let result = workforce_agent::runner::CURRENT_USER_ID
+            .scope(
+                "u1".to_string(),
+                refused_tool(server_id).execute(serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+
+        let error = result.error.unwrap();
+        assert!(
+            error.contains("this person's sign-in lapsed on 27 November 2026"),
+            "{error}"
+        );
+        assert!(error.contains("Use the shared `crm_*` tools"), "{error}");
+        let warned = lines.at("WARN", "MCP sign-in not active — person must sign in again");
+        assert_eq!(warned.len(), 1, "{}", lines.text());
+        assert!(warned[0].contains("user=\"u1\""), "{}", warned[0]);
+        assert!(warned[0].contains("state=\"lapsed\""), "{}", warned[0]);
+        assert!(!warned[0].contains("refresh_token"), "{}", warned[0]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_on_a_server_with_no_plan_keeps_its_error() {
+        let server_id = "mcp-test-plain";
+        let (_tmp, vault) = lapsed_vault(server_id);
+        let vault = Some(vault);
+        let tools = Arc::new(ToolRegistry::new());
+        set_profile(
+            "scout",
+            server_id,
+            call_profile(false, user_plan(&[]), &tools, &vault),
+        );
+
+        let result = workforce_agent::runner::CURRENT_USER_ID
+            .scope(
+                "u1".to_string(),
+                refused_tool(server_id).execute(serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+
+        let error = result.error.unwrap();
+        assert!(error.contains("invalid_grant"), "{error}");
+        assert!(!error.contains("lapsed on"), "{error}");
     }
 
     #[test]
