@@ -880,7 +880,7 @@ impl CrewHub {
             Level::Watch => "You only watch.",
             Level::Suggest => "You suggest: an answer you give becomes a draft the person sends.",
             Level::Act => "You may answer within what the person allowed; anything else becomes a draft for them.",
-            Level::Full => "You act fully, as the standing rule below says; your own limits stay the person's. A session's pull request is merged by you with crew.github_merge, never by the session.",
+            Level::Full => "You act fully, as the standing rule below says; your own limits stay the person's. A session merges its own pull request once Desk records a clean review and passing checks at its head, pinned to that head; you merge one with crew.github_merge only when its session can't.",
         }
     }
 

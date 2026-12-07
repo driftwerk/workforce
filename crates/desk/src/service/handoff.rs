@@ -955,6 +955,7 @@ impl Desk {
             .await?;
         let new = NewSession {
             fresh_worktree: false,
+            worktree_beside: false,
             engine: c.target,
             view: None,
             name: r.name.clone(),

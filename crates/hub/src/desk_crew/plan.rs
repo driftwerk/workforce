@@ -2745,7 +2745,9 @@ impl CrewHub {
     /// each thing that keeps it from starting; it is tried again after a
     /// wait that doubles each time; after [`FAILS_BEFORE_PAUSE`] tries the
     /// plan pauses, and the person reads why on the Floor. One no retry
-    /// changes (its worktree held by something else) pauses it at once.
+    /// changes (its worktree held by something else) pauses it at once,
+    /// unless its boss acts fully: what holds it may let go, so it is tried
+    /// again like any other.
     async fn start_failed(
         &self,
         p: &Plan,
@@ -2753,7 +2755,8 @@ impl CrewHub {
         scope: i32,
         e: workforce_desk::DeskError,
     ) {
-        let again = !matches!(e, workforce_desk::DeskError::WorktreeTaken { .. });
+        let again = self.desk.acts_fully(&p.boss)
+            || !matches!(e, workforce_desk::DeskError::WorktreeTaken { .. });
         let why = plain(e);
         let (ticket, key) = (t.id, t.name());
         let on = match (again, &t.machine) {

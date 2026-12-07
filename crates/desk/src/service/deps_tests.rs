@@ -86,6 +86,7 @@ impl Home {
 fn start(name: &str, cwd: &Path) -> NewSession {
     NewSession {
         fresh_worktree: false,
+        worktree_beside: false,
         engine: Engine::Claude,
         view: None,
         name: name.into(),

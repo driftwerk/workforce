@@ -2573,6 +2573,17 @@ mod tests {
     use crate::store::{build_pool, DeskStore};
     use crate::testing::{allow_all, options};
 
+    /// Going around a taken worktree is Desk's word, never a caller's.
+    #[test]
+    fn a_start_cant_ask_to_go_around_a_taken_worktree() {
+        let start: super::Start = serde_json::from_value(json!({
+            "engine": "claude", "name": "des-1", "cwd": "/x", "worktree": "des-1",
+            "worktreeBeside": true, "worktree_beside": true, "boss": "local:desk",
+        }))
+        .unwrap();
+        assert!(!start.new.worktree_beside);
+    }
+
     #[test]
     fn a_devin_hooks_event_header_is_taken_only_as_an_events_name() {
         let name =

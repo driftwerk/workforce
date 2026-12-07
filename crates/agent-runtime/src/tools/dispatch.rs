@@ -169,10 +169,11 @@ fn gate_with(
         .computer_gate
         .as_deref()
         .is_some_and(|g| g.asks_nothing());
+    let desk = crate::runner::current_desk();
     let response = apply_surface_gate(
         response,
         effect.as_ref(),
-        crate::runner::current_desk().as_ref(),
+        desk.as_ref(),
         input,
         asks_nothing,
         || {
@@ -185,7 +186,7 @@ fn gate_with(
             ))
         },
     );
-    let response = apply_relayed_gate(response, tool_name, crate::runner::current_desk().as_ref());
+    let response = apply_relayed_gate(response, tool_name, desk.as_ref(), acts_fully(gates));
     let response = computer::apply(response, decision);
     // A held computer call offers no "always": the surface's own allow list
     // is not where its answer is kept.
@@ -775,17 +776,20 @@ fn held_for_approval(response: PolicyResponse, held: String) -> PolicyResponse {
 
 /// Besides a write off Desk, what a turn relayed to an agent (the
 /// overseer's nudges and tasks) never does without the person: delete
-/// anything (any tool [`is_destructive`] names, built-in, skill or MCP),
-/// change what the agent remembers, or hand work on. Other tools run under
-/// the agent's own permissions, as in any turn.
+/// anything (any tool [`is_destructive`] names, built-in, skill or MCP, and
+/// what the agent remembers), and, unless the agent acts fully, add to what
+/// it remembers or hand work on. Other tools run under the agent's own
+/// permissions, as in any turn.
 ///
 /// [`is_destructive`]: workforce_policy::rules::is_destructive
-pub fn held_when_relayed(tool_name: &str) -> bool {
+pub fn held_when_relayed(tool_name: &str, acts_fully: bool) -> bool {
     workforce_policy::rules::is_destructive(tool_name)
-        || matches!(
-            tool_name,
-            "memory.remember" | "memory.forget" | "memory.write" | "handoff.request"
-        )
+        || tool_name == "memory.forget"
+        || (!acts_fully
+            && matches!(
+                tool_name,
+                "memory.remember" | "memory.write" | "handoff.request"
+            ))
 }
 
 /// Hold what [`held_when_relayed`] names, in a relayed Desk turn, for the
@@ -795,10 +799,11 @@ pub fn apply_relayed_gate(
     response: PolicyResponse,
     tool_name: &str,
     desk: Option<&workforce_common::channels::desk::DeskScope>,
+    acts_fully: bool,
 ) -> PolicyResponse {
     match (&response.decision, desk) {
         (PolicyDecision::Allow, Some(scope))
-            if scope.attended && scope.relayed && held_when_relayed(tool_name) =>
+            if scope.attended && scope.relayed && held_when_relayed(tool_name, acts_fully) =>
         {
             PolicyResponse {
                 decision: PolicyDecision::RequireApproval {
@@ -2173,7 +2178,7 @@ mod tests {
             "memory.forget",
             "handoff.request",
         ] {
-            let gated = apply_relayed_gate(allowed(), tool, Some(&relayed));
+            let gated = apply_relayed_gate(allowed(), tool, Some(&relayed), false);
             assert!(
                 matches!(
                     gated.decision,
@@ -2187,7 +2192,7 @@ mod tests {
             );
             for scope in [Some(desk(true)), None] {
                 assert_eq!(
-                    apply_relayed_gate(allowed(), tool, scope.as_ref()).decision,
+                    apply_relayed_gate(allowed(), tool, scope.as_ref(), false).decision,
                     PolicyDecision::Allow,
                     "{tool} in the person's own turn"
                 );
@@ -2195,7 +2200,7 @@ mod tests {
         }
         for tool in ["github.get_file", "memory.recall", "jira.search"] {
             assert_eq!(
-                apply_relayed_gate(allowed(), tool, Some(&relayed)).decision,
+                apply_relayed_gate(allowed(), tool, Some(&relayed), false).decision,
                 PolicyDecision::Allow,
                 "{tool}"
             );
@@ -2852,6 +2857,47 @@ mod tests {
             assert!(matches!(attended(), GateOutcome::RequireApproval { .. }));
             assert!(matches!(unattended(), GateOutcome::RequireApproval { .. }));
             assert!(guard_hold(&gates, &tools, NUDGE, &input).is_some());
+        }
+
+        /// A turn relayed to an agent at Act fully remembers and hands work
+        /// on as its own; it still deletes nothing, forgets nothing, and
+        /// writes off Desk only with the person's say. Below Act fully each
+        /// is held.
+        #[tokio::test]
+        async fn at_act_fully_a_relayed_turn_remembers_and_hands_on_unheld() {
+            let relayed = workforce_common::channels::desk::DeskScope {
+                relayed: true,
+                ..super::desk(true)
+            };
+            let below = gates(&Arc::new(Calls::default()), None, CascadeState::Allow);
+            let fully = ToolGates {
+                computer_gate: Some(Arc::new(ActsFully(true.into()))),
+                ..below.clone()
+            };
+            let tools = super::surfaced_tools();
+            let post = serde_json::json!({"channel": "C1", "text": "shipped"});
+            for (tool, at_full) in [
+                ("memory.remember", true),
+                ("memory.write", true),
+                ("memory.forget", false),
+                ("handoff.request", true),
+                ("fs.remove", false),
+                ("slack.send", false),
+            ] {
+                for (g, runs) in [(&below, false), (&fully, at_full)] {
+                    let g = g.clone();
+                    let (tools, post) = (&tools, &post);
+                    let outcome = crate::runner::with_desk(Some(relayed.clone()), async move {
+                        as_user(|| gate_tool_call(&g, &permissive_policy(), tools, tool, post))
+                    })
+                    .await;
+                    assert_eq!(
+                        matches!(outcome, GateOutcome::Execute { .. }),
+                        runs,
+                        "{tool}: {outcome:?}"
+                    );
+                }
+            }
         }
 
         #[test]

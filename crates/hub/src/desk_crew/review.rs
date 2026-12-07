@@ -1,7 +1,8 @@
 //! Act fully ships (DW-761), and every merge goes through review (DW-765):
 //! a pull request's review is recorded from its review session, as Desk
-//! reads it, and a green pull request with a clean review at its head is
-//! merged by the boss itself.
+//! reads it, and once Desk sees every check pass at a head with a clean
+//! review it keeps that and tells the session whose work it is to merge it,
+//! pinned to that head (DW-812); its boss merges it only when it can't.
 //!
 //! - **Desk starts the review** of a plan ticket's pull request once it is
 //!   green at a head with none ([`step`], from the plan watch), in a
@@ -16,9 +17,10 @@
 //!   final reply, read from its transcript, naming that head
 //!   ([`CrewHub::record_of`], which the plan watch records with too).
 //! - **`crew.github_merge(repo, number)`**, at Act fully only: its head is
-//!   the branch of a session the boss runs, in that session's own
-//!   repository; it is open, not a draft, mergeable, every check passed,
-//!   and a clean review is recorded at its head. Squash where the
+//!   in its own repository, the work of a session the boss runs or ran (on
+//!   its branch now, or the one its review was linked to); it is open, not
+//!   a draft, mergeable, every check passed, and a clean review is
+//!   recorded at its head. Squash where the
 //!   repository allows it, else a merge commit, never a rebase; GitHub is
 //!   asked to merge that reviewed head alone (`sha`). Every refusal says
 //!   why, and none is retried silently.
@@ -44,7 +46,7 @@ pub(super) const RECORD: &str = "crew.record_review";
 pub(super) const MERGE: &str = "crew.github_merge";
 
 pub(super) const RECORD_DESCRIPTION: &str = "Record the verdict of a review session (session_id), once its turn has ended: Desk reads its final reply's REVIEW line, and checks its folder is at the pull request's head. Desk records the reviews it starts itself; this is for one you started with crew.start_session and review_of. A clean review at the head is what crew.github_merge needs.";
-pub(super) const MERGE_DESCRIPTION: &str = "Merge a pull request (repo as owner/name, number), at Act fully: its head is the branch of a session you run, in that session's own repository; it is open, not a draft, mergeable, every check passed, and crew.record_review recorded a clean review at its head. Desk squashes where the repository allows it, else merges; you're told why when it won't.";
+pub(super) const MERGE_DESCRIPTION: &str = "Merge a pull request (repo as owner/name, number), at Act fully, when its session can't: Desk tells the session whose work it is to merge it once it is green with a clean review at its head. Its head is in its own repository and is the work of a session you run or ran; it is open, not a draft, mergeable, every check passed, and crew.record_review recorded a clean review at its head. Desk squashes where the repository allows it, else merges; you're told why when it won't.";
 
 /// A review session's final reply with no verdict line.
 pub(crate) const NO_VERDICT: &str = "Its final reply has no REVIEW line: nudge it to end with `REVIEW: clean|changes <sha>`, then record again.";
@@ -86,7 +88,8 @@ impl From<&str> for Unrecorded {
 /// What Desk does of a pull request green at a head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A clean review is recorded at its head: its boss merges it.
+    /// A clean review is recorded at its head: Desk clears its session to
+    /// merge it (`CrewHub::clear_reviewed`).
     Merge,
     /// Its review at its head asked for changes.
     Settled,
@@ -159,7 +162,7 @@ fn names_pull(t: &workforce_desk::board::Ticket, pr: &PrRef) -> bool {
 
 /// `owner/repo#number`.
 pub(crate) fn named(pr: &PrRef) -> String {
-    format!("{}#{}", full_name(pr), pr.number)
+    pr.to_string()
 }
 
 /// Whether `cwd` is the worktree Desk makes a review of `pr` at `head`
@@ -180,19 +183,63 @@ pub(crate) fn goal(pr: &PrRef, head: &str, key: &str) -> String {
     )
 }
 
-/// What a plan's turn is told once `pr` is green with a clean review at
-/// `head`, for ticket `key`.
-pub(crate) fn ready_line(key: &str, pr: &PrRef, head: &str, draft: bool) -> String {
+/// What a draft pull request `pr` needs before it merges.
+fn ready_first(pr: &PrRef, draft: bool) -> String {
+    match draft {
+        true => format!(
+            " It's a draft: mark it ready (gh pr ready {} -R {}) first.",
+            pr.number,
+            full_name(pr)
+        ),
+        false => String::new(),
+    }
+}
+
+/// What the session whose work `pr` is is told once it is green with a
+/// clean review at `head`: to merge it now, pinned to that head.
+pub(crate) fn merge_message(pr: &PrRef, head: &str, draft: bool) -> String {
     format!(
-        "{key}: Desk recorded a clean review of {} at {}, and its checks passed. Merge it yourself with {MERGE} (repo {}, number {}) unless one of the person's directives says otherwise, then move {key} to Done (crew.move_ticket). Never tell its session to merge it.{}",
+        "Desk recorded a clean review of {} at its head {}, and its checks passed: merge it now, pinned to that head:{}\n\n{}\n\n(--merge in place of --squash where the repository allows no squash.) If GitHub refuses it, say why on your Desk line.",
+        named(pr),
+        short(head),
+        ready_first(pr, draft),
+        workforce_desk::plan::merge_command(pr, head)
+    )
+}
+
+/// What the boss's decision call is asked before a session is told to
+/// merge `pr` at `head`, given `brief` (the session and the person's
+/// directives, as a decision on it reads them).
+pub(crate) fn merge_decision_prompt(pr: &PrRef, head: &str, brief: &str) -> String {
+    format!(
+        "{} Desk is about to tell a session to merge {} at its head {}: a clean review is recorded there and every check passed. Decide by the person's directives alone whether it may merge now: ALLOW when none bears on it; DENY naming the directive that holds it.\n\n{brief}",
+        super::decide::MARK,
+        named(pr),
+        short(head)
+    )
+}
+
+/// What the session whose work `pr` is is told when the person's
+/// directives hold its merge at `head` (`why`).
+pub(crate) fn held_message(pr: &PrRef, head: &str, why: &str) -> String {
+    format!(
+        "Desk holds the merge of {} at {}: {why} Don't merge it until the person says so; Desk tells you then.",
+        named(pr),
+        short(head)
+    )
+}
+
+/// What a plan's turn is told once `pr` is green with a clean review at
+/// `head`, for ticket `key`, when its session couldn't be told to merge
+/// it (`why`).
+pub(crate) fn ready_line(key: &str, pr: &PrRef, head: &str, draft: bool, why: &str) -> String {
+    format!(
+        "{key}: Desk recorded a clean review of {} at {}, and its checks passed, but couldn't tell its session to merge it ({why}). Merge it yourself with {MERGE} (repo {}, number {}) unless one of the person's directives says otherwise, then move {key} to Done (crew.move_ticket).{}",
         named(pr),
         short(head),
         full_name(pr),
         pr.number,
-        match draft {
-            true => format!(" It's a draft: have its session mark it ready (gh pr ready {}) first.", pr.number),
-            false => String::new(),
-        }
+        ready_first(pr, draft)
     )
 }
 
@@ -211,7 +258,7 @@ pub(crate) fn changes_line(key: &str, pr: &PrRef, head: &str) -> String {
 pub(crate) fn changes_message(pr: &PrRef, head: &str, said: &str) -> String {
     let quoted: Vec<String> = said.trim().lines().map(|l| format!("> {l}")).collect();
     format!(
-        "Desk's review of {} at {} asked for changes. Its reviewer said:\n\n{}\n\nMake them and push: Desk has the new head reviewed again, and your boss merges it once a review is clean. Don't merge it yourself.",
+        "Desk's review of {} at {} asked for changes. Its reviewer said:\n\n{}\n\nMake them and push: Desk has the new head reviewed again, and tells you to merge it once a review of it is clean. Don't merge it before then.",
         named(pr),
         short(head),
         quoted.join("\n")
@@ -308,13 +355,16 @@ pub(crate) enum Unready {
 }
 
 /// Whether `pull` (GitHub's `get_pull`, of `pr`) merges now in `repo`
-/// (its `get_repo`), with `review` the newest recorded of it and
-/// `branches` the `(origin, branch)` of each session the boss runs.
+/// (its `get_repo`), with `review` the newest recorded of it, `linked`
+/// whether that review was linked to the work of a session the boss runs
+/// or ran, and `branches` the `(origin, branch)` of each session the boss
+/// runs.
 pub(crate) fn ready(
     pr: &PrRef,
     pull: &Value,
     repo: &Value,
     review: Option<&PrReview>,
+    linked: bool,
     branches: &[(String, String)],
 ) -> Result<Ready, Unready> {
     let no = |why: String| Err(Unready::No(why));
@@ -343,12 +393,13 @@ pub(crate) fn ready(
         ));
     }
     let branch = pull["head"].as_str().unwrap_or_default();
-    if !branches
-        .iter()
-        .any(|(origin, b)| origin.eq_ignore_ascii_case(&named) && b == branch)
+    if !linked
+        && !branches
+            .iter()
+            .any(|(origin, b)| origin.eq_ignore_ascii_case(&named) && b == branch)
     {
         return no(format!(
-            "Its head branch {branch} isn't the branch of a session you run in {named}: only a session's own work is merged."
+            "Its head branch {branch} isn't the work of a session you run or ran in {named}: only your sessions' work is merged."
         ));
     }
     let head = pull["head_sha"].as_str().unwrap_or_default();
@@ -435,6 +486,7 @@ pub(crate) async fn merge(
     access: &GithubAccess<'_>,
     pr: &PrRef,
     review: Option<&PrReview>,
+    linked: bool,
     branches: &[(String, String)],
 ) -> Result<(Ready, Value), String> {
     let args = json!({ "owner": pr.owner, "repo": pr.repo, "number": pr.number });
@@ -449,7 +501,7 @@ pub(crate) async fn merge(
         )
         .await
         .map_err(|e| e.to_string())?;
-        match ready(pr, &got[0], &got[1], review, branches) {
+        match ready(pr, &got[0], &got[1], review, linked, branches) {
             Ok(r) => break r,
             Err(Unready::No(why)) => return Err(why),
             Err(Unready::Undecided) if tries == UNDECIDED_TRIES => return Err(UNDECIDED.into()),
@@ -602,6 +654,80 @@ impl CrewHub {
         out
     }
 
+    /// Why the person's directives for `service`'s boss (`words`) hold the
+    /// merge of `review`'s pull request at its head by `work`, as one
+    /// decision call reads them: none when they don't; an error when it
+    /// can't be told, never taken as no.
+    pub(super) async fn directives_hold(
+        &self,
+        service: &AgentService,
+        o: &workforce_common::oversight::Oversight,
+        review: &PrReview,
+        work: Option<Uuid>,
+        words: &str,
+    ) -> Result<Option<String>, String> {
+        let boss = service.agent_id.as_str();
+        let brief = match work.and_then(|w| self.desk.view(w).ok()) {
+            Some(view) => {
+                let (session, words) = self.session_brief(boss, &view, o).await;
+                format!(
+                    "{}{words}",
+                    super::watcher::reported(&session.to_string(), "the session")
+                )
+            }
+            None => words.to_string(),
+        };
+        let prompt = merge_decision_prompt(&review.pr, &review.head_sha, &brief);
+        let said = self
+            .decision_call(service, super::decide::SYSTEM, &prompt)
+            .await?;
+        match super::decide::verdict(&said) {
+            Some(super::decide::Verdict::Allow(_)) => Ok(None),
+            Some(super::decide::Verdict::Deny { why, .. } | super::decide::Verdict::Ask(why)) => {
+                Ok(Some(why))
+            }
+            None => Err(format!("its decision call answered no verdict: {said}")),
+        }
+    }
+
+    /// Whether the person has any standing directive for `boss`: one they
+    /// answered or wrote, or an order still open.
+    pub(super) async fn has_directives(
+        &self,
+        boss: &str,
+        o: &workforce_common::oversight::Oversight,
+    ) -> Result<bool, String> {
+        let store = self.desk.store();
+        let scope = workforce_desk::preference::boss_scope_of(o.scope.group());
+        let (view, named) = store
+            .directive_view(workforce_desk::rooms::YOU, &scope)
+            .await
+            .map_err(|e| format!("the person's directives couldn't be read: {e}"))?;
+        let items = store
+            .items_not_closed(Some(boss))
+            .await
+            .map_err(|e| format!("the person's orders couldn't be read: {e}"))?;
+        Ok(
+            workforce_desk::directive::context(&view, &named, false).is_some()
+                || items.iter().any(|i| {
+                    i.kind == workforce_desk::open_item::OpenKind::Order
+                        && i.state == workforce_desk::open_item::OpenState::Open
+                }),
+        )
+    }
+
+    /// Whether `boss`'s review session `by` was linked to the work of a
+    /// session `boss` runs or ran, one the person hasn't taken back:
+    /// whatever its folder is on now, or whether it is still open.
+    async fn linked_work(&self, boss: &str, by: Uuid) -> bool {
+        let Ok(Some(link)) = self.desk.store().pr_review_of(by).await else {
+            return false;
+        };
+        link.for_session
+            .and_then(|s| self.desk.charge_of(s))
+            .is_some_and(|c| c.boss == boss && !c.taken_back())
+    }
+
     /// The sessions whose work a review session `boss` runs reviews while
     /// it works: each holds its ticket's slot through it.
     pub(super) async fn reviewing(&self, boss: &str) -> std::collections::HashSet<String> {
@@ -701,13 +827,15 @@ impl CrewHub {
             clean,
             by_session: id,
             at: chrono::Utc::now(),
+            cleared: false,
         };
-        self.desk
+        let cleared = self
+            .desk
             .store()
             .pr_review_put(&review)
             .await
             .map_err(|e| format!("Desk couldn't keep the review: {e}"))?;
-        Ok((review, reply))
+        Ok((PrReview { cleared, ..review }, reply))
     }
 
     /// `crew.record_review`, for the boss `b`.
@@ -772,6 +900,10 @@ impl CrewHub {
             .pr_review_newest(boss, &pr)
             .await
             .map_err(|e| format!("Desk couldn't read its review: {e}"))?;
+        let linked = match &review {
+            Some(r) => self.linked_work(boss, r.by_session).await,
+            None => false,
+        };
         let branches: Vec<(String, String)> = self
             .sessions_of(boss)
             .await
@@ -783,7 +915,13 @@ impl CrewHub {
         let merged = self
             .as_person(
                 &b.service,
-                merge(&Self::access(&b.service), &pr, review.as_ref(), &branches),
+                merge(
+                    &Self::access(&b.service),
+                    &pr,
+                    review.as_ref(),
+                    linked,
+                    &branches,
+                ),
             )
             .await;
         match merged {
@@ -845,6 +983,7 @@ pub(super) mod tests {
             clean,
             by_session: Uuid::new_v4(),
             at: chrono::Utc::now(),
+            cleared: clean,
         }
     }
 
@@ -867,7 +1006,7 @@ pub(super) mod tests {
     }
 
     fn refused(pull: &Value, repo: &Value, r: Option<&PrReview>) -> String {
-        match ready(&pr(), pull, repo, r, &mine()) {
+        match ready(&pr(), pull, repo, r, false, &mine()) {
             Err(Unready::No(why)) => why,
             other => panic!("not refused: {other:?}"),
         }
@@ -877,7 +1016,7 @@ pub(super) mod tests {
     fn a_green_pull_request_with_a_clean_review_at_its_head_squashes_that_head() {
         let clean = review(HEAD, true);
         assert_eq!(
-            ready(&pr(), &pull(), &squash(), Some(&clean), &mine()),
+            ready(&pr(), &pull(), &squash(), Some(&clean), false, &mine()),
             Ok(Ready {
                 sha: HEAD.into(),
                 method: "squash"
@@ -885,7 +1024,7 @@ pub(super) mod tests {
         );
         let merge_only = json!({ "allow_squash_merge": false, "allow_merge_commit": true });
         assert_eq!(
-            ready(&pr(), &pull(), &merge_only, Some(&clean), &mine()).map(|r| r.method),
+            ready(&pr(), &pull(), &merge_only, Some(&clean), false, &mine()).map(|r| r.method),
             Ok("merge")
         );
         let rebase_only = json!({ "allow_squash_merge": false, "allow_merge_commit": false });
@@ -911,8 +1050,33 @@ pub(super) mod tests {
         );
         let theirs = refused(&with("head", json!("feature")), &squash(), Some(&clean));
         assert!(
-            theirs.contains("isn't the branch of a session you run"),
+            theirs.contains("isn't the work of a session you run or ran"),
             "{theirs}"
+        );
+        assert_eq!(
+            ready(
+                &pr(),
+                &with("head", json!("feature")),
+                &squash(),
+                Some(&clean),
+                true,
+                &[]
+            )
+            .map(|r| r.sha),
+            Ok(HEAD.to_string()),
+            "a branch no session of its is on now, its review linked to its work"
+        );
+        let fork_linked = ready(
+            &pr(),
+            &with("head_repo", json!("evil/web")),
+            &squash(),
+            Some(&clean),
+            true,
+            &[],
+        );
+        assert!(
+            matches!(&fork_linked, Err(Unready::No(why)) if why.contains("from a fork")),
+            "{fork_linked:?}"
         );
         let fork = refused(
             &with("head_repo", json!("evil/web")),
@@ -941,6 +1105,7 @@ pub(super) mod tests {
                 &with("mergeable", Value::Null),
                 &squash(),
                 Some(&clean),
+                false,
                 &mine()
             ),
             Err(Unready::Undecided)
@@ -1023,17 +1188,26 @@ pub(super) mod tests {
             "{asked}"
         );
         assert!(asked.contains("merge nothing"), "{asked}");
-        let ready = ready_line("DES-1", &pr(), HEAD, false);
+        let ready = ready_line("DES-1", &pr(), HEAD, false, "it's gone");
+        assert!(
+            ready.contains("couldn't tell its session to merge it (it's gone)"),
+            "{ready}"
+        );
         assert!(
             ready.contains("crew.github_merge (repo acme/web, number 7)"),
             "{ready}"
         );
-        assert!(
-            ready.contains("Never tell its session to merge it."),
-            "{ready}"
-        );
         assert!(!ready.contains("draft"), "{ready}");
-        assert!(ready_line("DES-1", &pr(), HEAD, true).contains("gh pr ready 7"));
+        assert!(ready_line("DES-1", &pr(), HEAD, true, "it's gone").contains("gh pr ready 7"));
+        let merge_now = merge_message(&pr(), HEAD, false);
+        assert!(
+            merge_now.contains(&format!(
+                "\n\ngh pr merge 7 -R acme/web --squash --match-head-commit {HEAD}\n\n"
+            )),
+            "{merge_now}"
+        );
+        assert!(!merge_now.contains("draft"), "{merge_now}");
+        assert!(merge_message(&pr(), HEAD, true).contains("gh pr ready 7 -R acme/web"));
         let told = changes_message(
             &pr(),
             HEAD,
@@ -1045,7 +1219,7 @@ pub(super) mod tests {
             ),
             "{told}"
         );
-        assert!(told.ends_with("Don't merge it yourself."), "{told}");
+        assert!(told.ends_with("Don't merge it before then."), "{told}");
     }
 
     /// GitHub as `get_pull`, `get_repo` and its checks read `acme/web#7`
@@ -1101,7 +1275,7 @@ pub(super) mod tests {
         let (ready, merged) = CURRENT_USER_ID
             .scope(
                 "ann".into(),
-                merge(&h.access(), &pr(), Some(&clean), &mine()),
+                merge(&h.access(), &pr(), Some(&clean), false, &mine()),
             )
             .await
             .unwrap();
@@ -1115,7 +1289,7 @@ pub(super) mod tests {
         let said = CURRENT_USER_ID
             .scope(
                 "ann".into(),
-                merge(&h.access(), &pr(), Some(&clean), &mine()),
+                merge(&h.access(), &pr(), Some(&clean), false, &mine()),
             )
             .await
             .unwrap_err();

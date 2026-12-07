@@ -45,6 +45,7 @@ async fn logging_desk(pool: workforce_postgres::PostgresPool, dir: &Path) -> Des
 fn claude_on(dir: &Path, model: Option<&str>) -> NewSession {
     NewSession {
         fresh_worktree: false,
+        worktree_beside: false,
         engine: Engine::Claude,
         view: None,
         name: "auth-fix".into(),

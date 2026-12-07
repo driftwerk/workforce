@@ -95,6 +95,7 @@ async fn a_devin_session_runs_on_its_hooks_and_resumes_its_conversation() {
             .create(
                 NewSession {
                     fresh_worktree: false,
+                    worktree_beside: false,
                     engine: Engine::Devin,
                     view: None,
                     name: "tests".into(),
@@ -455,6 +456,7 @@ async fn devin_session(d: &Desk, dir: &Path) -> SessionView {
         .create(
             NewSession {
                 fresh_worktree: false,
+                worktree_beside: false,
                 engine: Engine::Devin,
                 view: None,
                 name: "tests".into(),

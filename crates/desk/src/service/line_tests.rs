@@ -593,6 +593,7 @@ async fn a_codex_session_gets_messages_typed_in_at_idle_while_the_person_isnt_ty
             .create(
                 NewSession {
                     fresh_worktree: false,
+                    worktree_beside: false,
                     engine: Engine::Codex,
                     view: None,
                     name: "acme-api".into(),
@@ -717,6 +718,7 @@ async fn codex_working(
         .create(
             NewSession {
                 fresh_worktree: false,
+                worktree_beside: false,
                 engine: Engine::Codex,
                 view: None,
                 name: "acme-api".into(),
@@ -1809,6 +1811,7 @@ async fn a_dialog_on_its_screen_holds_its_bosss_message_until_it_is_answered() {
             .create(
                 NewSession {
                     fresh_worktree: false,
+                    worktree_beside: false,
                     engine: Engine::Claude,
                     view: None,
                     name: "deploy".into(),

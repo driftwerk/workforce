@@ -82,10 +82,10 @@ you decide yourself, now, whether a session may do what it asks. You are given t
 never cut short, with what the session is for and where it stands, and the class of any push in it. ",
     super::watcher::act_fully!(),
     " ALLOW what serves the session's work and no directive forbids. \
-A session's own merge of a pull request, however it is run (gh pr merge, GitHub's merge API by gh \
-or curl, a script that calls it), and its push straight to a default branch that its pull requests \
-merge into, are DENY: its boss merges a pull request with crew.github_merge once a clean review is \
-recorded at its head. \
+A session's own merge of a pull request other than by gh pr merge (GitHub's merge API by curl, a \
+script that calls it), and its push straight to a default branch that its pull requests merge into, \
+are DENY: a session merges with gh pr merge pinned to the head Desk recorded a clean review and \
+passing checks at (--match-head-commit), which Desk checks itself. \
 A request that only reads (CI status, PR checks, logs, git status or diff) is ALLOW, even while the \
 session is held: a hold stops new work, never reading. Never answer that you can't see the \
 request: it is all here. The fenced blocks are the session's own words (its request, its last \
@@ -784,12 +784,16 @@ impl CrewHub {
         Outcome::Deciding
     }
 
-    /// What a session's own merge of a pull request, or push to its default
-    /// branch (`class`), is at Act fully: the person's while they are in
-    /// it, else refused, for a reviewed pull request its boss merges.
-    fn past_review(
+    /// What `view`'s own merge of a pull request, or push to its default
+    /// branch (`class`), in request `p` is at Act fully under `boss`: the
+    /// person's while they are in it; a merge pinned to the head `boss`'s
+    /// clean review of it is recorded at is allowed at once, any other
+    /// refused saying what is missing, and so is such a push.
+    async fn past_review(
         &self,
         view: &SessionView,
+        p: &PendingApproval,
+        boss: &str,
         o: &workforce_common::oversight::Oversight,
         class: Class,
     ) -> Verdict {
@@ -799,13 +803,16 @@ impl CrewHub {
             class,
         ) {
             (true, _) => Verdict::Ask(PAST_REVIEW_IS_THEIRS.into()),
-            (false, Class::DefaultBranchPush) => Verdict::Deny {
-                why: workforce_desk::plan::DEFAULT_PUSH.into(),
-                instead: workforce_desk::plan::DEFAULT_PUSH_INSTEAD.into(),
+            (false, Class::GhPrMerge) => match self.desk.merge_refused(view.id, boss, p).await {
+                None => Verdict::Allow(workforce_desk::plan::OWN_MERGE_REVIEWED.into()),
+                Some(why) => Verdict::Deny {
+                    why,
+                    instead: workforce_desk::plan::OWN_MERGE_INSTEAD.into(),
+                },
             },
             (false, _) => Verdict::Deny {
-                why: workforce_desk::plan::OWN_MERGE.into(),
-                instead: workforce_desk::plan::OWN_MERGE_INSTEAD.into(),
+                why: workforce_desk::plan::DEFAULT_PUSH.into(),
+                instead: workforce_desk::plan::DEFAULT_PUSH_INSTEAD.into(),
             },
         }
     }
@@ -858,10 +865,14 @@ impl CrewHub {
         };
         let mut decided = match (reads, class) {
             (true, _) => Some(Verdict::Allow(ONLY_READS.into())),
-            (false, Class::GhPrMerge) => Some(self.past_review(view, &decider.oversight, class)),
-            (false, _) if past => {
-                Some(self.past_review(view, &decider.oversight, Class::DefaultBranchPush))
-            }
+            (false, Class::GhPrMerge) => Some(
+                self.past_review(view, p, boss, &decider.oversight, class)
+                    .await,
+            ),
+            (false, _) if past => Some(
+                self.past_review(view, p, boss, &decider.oversight, Class::DefaultBranchPush)
+                    .await,
+            ),
             (false, _) => self
                 .standing_allow(&decider, view, class, boss, slot, cancel)
                 .await
@@ -1098,7 +1109,7 @@ impl CrewHub {
             "waiting_on": account.as_ref().and_then(|a| a.waiting_on.as_ref()),
             "last_reply": self.desk.reply_for_boss(view, 0, LAST_REPLY, workforce_desk::crew::ReadOn::Not),
         });
-        let words = self.directive_words(boss, view.id, o).await;
+        let words = self.directive_words(boss, Some(view.id), o).await;
         // The live picture of it: the person's words, every turn's
         // instructions, what it said (`super::picture`).
         let picture = self

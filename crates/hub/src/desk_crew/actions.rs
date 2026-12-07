@@ -2603,6 +2603,7 @@ impl CrewHub {
             .create_for(
                 NewSession {
                     fresh_worktree: false,
+                    worktree_beside: self.desk.acts_fully(&boss.id),
                     engine,
                     view: Some(view),
                     name: label,
