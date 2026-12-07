@@ -1702,7 +1702,7 @@ impl Stance {
             Level::Watch => "it only watches this session. It won't answer what you ask \"desk\", allow your requests, nudge, interrupt or restart you, or hand you work: an ask to \"desk\" comes back at once. Ask the person in your own terminal when you need them, or carry on by your own judgment.",
             Level::Suggest => "it proposes answers and actions to the person and does nothing to this session itself. An answer to what you ask \"desk\" reaches you only once the person accepts it, so it may take a while or not come in time; your requests are the person's to allow.",
             Level::Act => "it answers what you ask \"desk\" within what the person allowed, and may nudge, interrupt, resume or restart you and allow your requests as far as their settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person.",
-            Level::Full => "it answers every question itself, allows your requests at once, and may merge, push, tag and deploy, with no restraints but the person's budget and Stop.",
+            Level::Full => "it answers every question itself and allows your requests at once, with no restraints but the person's budget and Stop. Merge your own pull request once Desk records a clean review and passing checks at its head; Desk merges it only when you can't.",
         };
         format!("Desk's boss, {name}, is on {}: {does}", level.title())
     }
@@ -2909,6 +2909,9 @@ mod tests {
             .said()
             .contains("only once the person accepts it"));
         assert!(at(Level::Full).said().contains("no restraints"));
+        assert!(at(Level::Full).said().contains(
+            "Merge your own pull request once Desk records a clean review and passing checks"
+        ));
         assert!(Stance::Person.answered() && Stance::Person.unanswered().is_none());
         assert!(Stance::Person
             .said()
