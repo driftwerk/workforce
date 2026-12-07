@@ -163,7 +163,7 @@ pub(crate) enum Action {
         done: bool,
     },
     /// Continue a session's work in a session of another engine, with a
-    /// brief of it: only ever suggested, as the brief goes to that
+    /// brief of it: suggested below Act fully, as the brief goes to that
     /// engine's vendor.
     Handoff {
         session: Uuid,
@@ -916,7 +916,8 @@ impl CrewHub {
             }
         }
         // Continuing a session in another engine sends its brief to that
-        // engine's vendor: the person's call, every time.
+        // engine's vendor: the person's call, for a local boss below Act
+        // fully and for a boss served from a grant at every level.
         if let Action::Handoff { .. } = action {
             return match o.level {
                 Level::Watch => Gate::Refuse,

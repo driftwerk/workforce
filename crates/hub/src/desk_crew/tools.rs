@@ -781,8 +781,12 @@ impl CrewTool {
         // of it or the gate weighs it.
         crew.in_scope(&action, &b.seen).await?;
         // Handing work to another engine is suggested only where the
-        // person switched it on.
-        if matches!(action, Action::Handoff { .. }) && !b.oversight.act.hand_off {
+        // person switched it on; at Act fully it runs, as every crew action
+        // does whatever the switches say.
+        if matches!(action, Action::Handoff { .. })
+            && !b.oversight.act.hand_off
+            && !crew.unbound(&b.oversight)
+        {
             return Err("The person hasn't let you suggest continuing sessions in another engine; tell them what you would suggest instead.".into());
         }
         // A preference it says it applies is checked before anything is
@@ -1320,7 +1324,7 @@ pub(crate) fn describe(name: &str) -> &'static str {
             LOGINS => "The person's logins for each engine (their Claude accounts, as Desk keeps them): each one's name, provider, id, whether it is the default, whether its sign-in can be used, how far into its plan's windows it was last read and when they reset, whether it is at its limit or turned away by the provider (and why, and until when), and which sessions run on it. Name a login by its name or id in crew.switch_login and crew.handoff.",
             SWITCH_LOGIN => "Move a Desk session (session_id) to another of the person's logins of the same provider (login: its name or id from crew.logins), its conversation kept: Desk checks first that the login serves, then starts the session again in place on it (one whose turn stopped on its old login's limit is told why and carries on; one working moves once its turn and the work it left running end). Use it when a session's login is at its limit or turned away and Desk hasn't moved it already; Desk never moves a session to another provider's login. Say why in reason.",
             "crew.set_mode" => "Change a Desk session's permission mode (session_id, mode): default (manual: it asks), acceptEdits, plan, auto (it decides what is safe) or bypassPermissions (it asks for nothing). Desk starts it again in place in that mode, its conversation kept, and says the mode it now runs in. Set it between turns, never while it works or waits on an answer: auto before routine work, default before work that will need your judgement. auto and bypassPermissions are for an unbound overseer only, on a session it runs (take it on first), and end with unbound: once you aren't unbound or don't run it, it starts in its own mode again, as it does when the person resumes it. Below unbound, only default, acceptEdits and plan, where the person switched it on.",
-            "crew.handoff" => "Suggest the person continue a session's work in another engine (session_id; engine: claude or codex; account optional: a login's name or id from crew.logins): Desk starts a session of that engine in the same folder and group with a brief of the work, and the two become one piece of work. It is only ever a suggestion the person accepts, because the brief goes to that engine's vendor, and only when they have switched it on for you.",
+            "crew.handoff" => "Suggest the person continue a session's work in another engine (session_id; engine: claude or codex; account optional: a login's name or id from crew.logins): Desk starts a session of that engine in the same folder and group with a brief of the work, and the two become one piece of work. Below Act fully it is a suggestion the person accepts, because the brief goes to that engine's vendor, and only when they have switched it on for you; at Act fully it runs.",
             _ => "",
         }
 }

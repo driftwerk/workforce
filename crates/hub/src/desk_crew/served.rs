@@ -812,7 +812,13 @@ impl CrewHub {
                 // Given, and still open past [`LEFT_AFTER`] while the boss
                 // has it: whatever became of it on the boss's hub, it is
                 // the person's now, as a local boss's work turn leaves it.
-                if !o.left && o.at.elapsed() >= LEFT_AFTER && c.wheel == Wheel::Boss {
+                // Not once the boss acts fully: its decision call has it
+                // ([`super::decide`]), and decides it again until it can't.
+                if !o.left
+                    && o.at.elapsed() >= LEFT_AFTER
+                    && c.wheel == Wheel::Boss
+                    && !self.desk.boss_unbound(&party)
+                {
                     o.left = true;
                     tracing::info!(session = %c.session, approval = %p.id, "a remote boss left a request open: it is the person's");
                     self.desk.leave_to_person(c.session, p.id);

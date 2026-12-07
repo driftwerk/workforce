@@ -6049,6 +6049,7 @@ async fn a_streamed_turn_answers_to_the_desk_scope_it_was_started_in() {
             owner: "owner-1".into(),
             attended: false,
             relayed: false,
+            relayed_by: None,
         }),
         service.process_message_with_progress(
             "desk",
@@ -6125,6 +6126,7 @@ async fn a_check_made_in_desk_checks_in_there_and_stays_its_creators_when_moved(
             owner: BOB.into(),
             attended: true,
             relayed: false,
+            relayed_by: None,
         }),
         heartbeat_check(&service, "inbox", Some(BOB)),
     )

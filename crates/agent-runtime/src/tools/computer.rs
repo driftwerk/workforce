@@ -136,6 +136,12 @@ pub trait ComputerGate: Send + Sync {
     fn acts_fully(&self) -> bool {
         self.unbound()
     }
+    /// Whether `boss`, whose message the turn in scope relays, acts fully
+    /// now: the agent then remembers and hands work on there as that boss
+    /// would in its own turn.
+    fn boss_acts_fully(&self, _boss: &str) -> bool {
+        false
+    }
     /// Keeps a session or lasting answer as Desk's grant, or as what the
     /// agent does on its own.
     fn keep(
