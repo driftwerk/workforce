@@ -161,8 +161,9 @@ fn unbound_now(state: &Arc<GatewayState>, agent: &str) -> bool {
     acts_fully(state, agent) && attended_by_holder(state)
 }
 
-/// Whether `agent`'s settings make it unbound (Act fully anywhere, every
-/// switch on) and its grant holds it so (its budget not spent), in any turn.
+/// Whether `agent` oversees its scope, its settings make it unbound (Act
+/// fully anywhere, every switch on) and its grant holds it so (its budget
+/// not spent), in any turn.
 fn acts_fully(state: &Arc<GatewayState>, agent: &str) -> bool {
     let Some(service) = state.registry.get(agent) else {
         return false;
@@ -180,7 +181,7 @@ fn acts_fully(state: &Arc<GatewayState>, agent: &str) -> bool {
     let Some(crew) = crate::desk_crew::for_service(&service) else {
         return false;
     };
-    crew.unbound_given(service.agent_id.as_str(), &o)
+    crew.oversees_unbound(service.agent_id.as_str(), &o)
 }
 
 /// Whether this turn may be unbound in the browser: the Desk holder's

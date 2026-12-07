@@ -226,17 +226,18 @@ fn render_panel_for_synth(question: Option<&str>, panel: &[(String, String)]) ->
 /// consultation, so WebSearch is offered only when the person it runs for
 /// has a Brave API key at some vault level (or the install has one). They
 /// run under the consultation's content guard ([`AdvisorTool`]'s branch of
-/// the asking turn's).
+/// the asking turn's), which holds nothing of an agent that acts fully.
 pub(crate) fn build_advisor_tools(service: &AgentService) -> Vec<Arc<dyn Tool>> {
     let brave =
         crate::credentials::brave_source(service.vault.clone(), service.global_vault.clone());
     let guard = workforce_agent::runner::caller_content_guard();
+    let gate = service.computer_gate();
     make_advisor_tool_set(
         service.workspace.clone(),
         current_key(&brave).is_some().then_some(brave),
     )
     .into_iter()
-    .map(|tool| GuardedTool::wrap(tool, guard.as_ref()))
+    .map(|tool| GuardedTool::wrap(tool, guard.as_ref(), gate.as_ref()))
     .collect()
 }
 

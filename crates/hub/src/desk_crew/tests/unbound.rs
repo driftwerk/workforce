@@ -1251,3 +1251,37 @@ async fn a_bosss_resume_keeps_the_mode_the_session_last_ran_in() {
     })
     .await;
 }
+
+/// An agent whose config still says Act fully while another oversees its
+/// scope (written since) is never unbound: only the overseer is.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_overseer_of_a_scope_is_unbound_by_its_config() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (former, _former_llm) = agent(&base, "former", "ok").await;
+        write_config(&former, UNBOUND);
+        std::fs::File::options()
+            .write(true)
+            .open(
+                former
+                    .workspace
+                    .join(workforce_common::config_files::WORKSPACE_CONFIG),
+            )
+            .and_then(|f| {
+                f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            })
+            .unwrap();
+        let (overseer, crew, _d, _llm) =
+            overseeing(&base, pool, "ok", UNBOUND, &[Arc::clone(&former)]).await;
+        let left = crew.oversight_of(&former);
+        assert!(
+            crew.unbound_given("former", &left),
+            "its config alone says so"
+        );
+        assert!(!crew.oversees_unbound("former", &left));
+        let o = crew.oversight_of(&overseer);
+        assert!(crew.oversees_unbound(overseer.agent_id.as_str(), &o));
+    })
+    .await;
+}

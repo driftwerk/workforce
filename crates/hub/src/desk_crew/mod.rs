@@ -1332,6 +1332,16 @@ impl CrewHub {
             })
     }
 
+    /// Whether `agent` oversees its scope and is unbound by `o` now: one
+    /// whose config still says Act fully while another oversees in its
+    /// place never is.
+    pub(crate) fn oversees_unbound(&self, agent: &str, o: &Oversight) -> bool {
+        self.overseeing()
+            .iter()
+            .any(|(s, _)| s.agent_id.as_str() == agent)
+            && self.unbound_given(agent, o)
+    }
+
     /// Whether the overseer of `o`'s scope is unbound now.
     pub(crate) fn unbound(&self, o: &Oversight) -> bool {
         self.overseer_for(&o.scope)
