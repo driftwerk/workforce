@@ -607,7 +607,7 @@ impl CrewHub {
                         "Desk checked GitHub: CI on #{n}'s head {} is green. That is CI's result only; carry on with your ticket as it stands.{}",
                         short(&head),
                         match full {
-                            true => " Desk has it reviewed at that head, and your boss merges it once the review is clean: don't merge it yourself.",
+                            true => " Desk has it reviewed at that head, and tells you to merge it once the review is clean: don't merge it before then.",
                             false => "",
                         }
                     ),
@@ -686,7 +686,7 @@ impl CrewHub {
 
     /// Ticket `key`'s session `v` rests with its own pull request (its
     /// folder's branch, in its origin) open and green: reviewed, merged by
-    /// its boss, or left as its review says ([`review::step`]).
+    /// it, or left as its review says ([`review::step`]).
     async fn review_green(
         &self,
         service: &Arc<AgentService>,
@@ -739,7 +739,10 @@ impl CrewHub {
         );
         let id = p.summary.plan.id;
         match review::step(&head, newest.as_ref(), at_head) {
-            Step::Merge => self.ready_once(id, key, &pr, &head, pull.draft),
+            Step::Merge => {
+                self.merge_ready(service, o, id, key, Some(v.id), &pr, &head, pull.draft)
+                    .await
+            }
             Step::Settled | Step::Underway => {}
             Step::Lost => {
                 self.unreviewed_once(id, key, &pr, &head, "its review ended with no verdict")
@@ -748,16 +751,51 @@ impl CrewHub {
         }
     }
 
-    /// Tells plan `id`'s turn, once a head, that ticket `key`'s `pr` is
-    /// green with a clean review at `head`, for its boss to merge.
-    fn ready_once(&self, id: Uuid, key: &str, pr: &PrRef, head: &str, draft: bool) {
-        if self
+    /// Tells ticket `key`'s session `work`, once a head, as its boss, to
+    /// merge its `pr` now that it is green with a clean review at `head`,
+    /// pinned to that head; plan `id`'s turn is told to merge it itself
+    /// only when its session can't be told.
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_ready(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        id: Uuid,
+        key: &str,
+        work: Option<Uuid>,
+        pr: &PrRef,
+        head: &str,
+        draft: bool,
+    ) {
+        if !self
             .plan_watch
             .lock()
             .done
             .insert(format!("merge:{}:{head}", review::named(pr)))
         {
-            self.wake_plan(id, review::ready_line(key, pr, head, draft));
+            return;
+        }
+        let told = match work {
+            Some(work) => {
+                let action = Action::Nudge {
+                    to: Target::Session(work),
+                    message: review::merge_message(pr, head, draft),
+                    reply_to: None,
+                };
+                match self.gate(&action, o) {
+                    Gate::Run => {
+                        let why = "Its pull request is green with a clean review at its head.";
+                        let by = self.by_at_level(self.by_boss(service, why), o);
+                        self.perform(&action, by).await.map(|_| ())
+                    }
+                    _ => Err("you may not tell sessions yourself".into()),
+                }
+            }
+            None => Err("no session of yours is linked to it".into()),
+        };
+        if let Err(why) = told {
+            tracing::info!(%key, pr = %review::named(pr), error = %why, "a session wasn't told to merge its pull request");
+            self.wake_plan(id, review::ready_line(key, pr, head, draft, &why));
         }
     }
 
@@ -855,8 +893,8 @@ impl CrewHub {
     /// still there: each whose turn ended, or that was closed, has its
     /// verdict recorded, and is closed and settled once Desk is done with
     /// it (its verdict kept, the head it read moved on, or its session
-    /// gone). A clean one is told its plan's boss to merge only at Act
-    /// fully; one asking for changes is given to the ticket's session.
+    /// gone). A clean one is told the ticket's session to merge only at
+    /// Act fully; one asking for changes is given to the ticket's session.
     pub(super) async fn sweep_reviews(&self, service: &Arc<AgentService>, o: &Oversight) {
         let boss = service.agent_id.as_str();
         let Ok(links) = self.desk.store().pr_reviews_unsettled(boss).await else {
@@ -913,7 +951,17 @@ impl CrewHub {
                                 )
                                 .await
                                 .is_some_and(|p| p.draft);
-                            self.ready_once(*id, key, &done.pr, &done.head_sha, draft);
+                            self.merge_ready(
+                                service,
+                                o,
+                                *id,
+                                key,
+                                l.for_session,
+                                &done.pr,
+                                &done.head_sha,
+                                draft,
+                            )
+                            .await;
                         }
                         (false, Some((id, key)), Some(work)) => {
                             self.changes_asked(

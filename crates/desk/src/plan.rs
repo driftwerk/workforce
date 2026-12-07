@@ -1867,6 +1867,12 @@ pub struct PrRef {
     pub number: i64,
 }
 
+impl std::fmt::Display for PrRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}#{}", self.owner, self.repo, self.number)
+    }
+}
+
 impl PrRef {
     /// `owner/repo#number`, its names in lowercase as GitHub matches them,
     /// so one pull request is one `PrRef` however it was spelled.
@@ -1915,28 +1921,120 @@ pub fn review_worktree(pr: &PrRef, head: &str) -> String {
     format!("review-{}-{}", pr.number, &head[..head.len().min(7)])
 }
 
-/// Why a session's own merge of a pull request is refused while a boss
-/// acting fully has it.
-pub const OWN_MERGE: &str = "At Act fully a pull request is merged only by your boss, with \
-crew.github_merge, once a clean review is recorded at its head.";
+/// What a session does instead of a merge refused while a boss acting
+/// fully has it.
+pub const OWN_MERGE_INSTEAD: &str = "Merge your pull request yourself once Desk has recorded a \
+clean review at its head, pinned to that head: gh pr merge <number> --squash --match-head-commit \
+<that head> (--merge where the repository allows no squash). Desk has it reviewed once its checks \
+pass, and tells you when it may merge.";
 
-/// What a session does instead of merging its own pull request.
-pub const OWN_MERGE_INSTEAD: &str = "Don't merge it yourself: tell your boss on your Desk line \
-that it is ready to merge; your boss merges it once it has a clean review at its head.";
+/// Why a session's merge is allowed at once while a boss acting fully has
+/// it.
+pub const OWN_MERGE_REVIEWED: &str =
+    "it merges each pull request pinned to the head a clean review is recorded at";
 
-/// [`OWN_MERGE`] and [`OWN_MERGE_INSTEAD`], as a refused call says them.
-pub fn own_merge_refused() -> String {
-    format!("{OWN_MERGE} {OWN_MERGE_INSTEAD}")
+/// Why a session's merge is refused (`why`), as a refused call says it,
+/// with [`OWN_MERGE_INSTEAD`].
+pub fn own_merge_refused(why: &str) -> String {
+    format!("{why} {OWN_MERGE_INSTEAD}")
+}
+
+/// The command a session merges `pr` with, pinned to `head`.
+pub fn merge_command(pr: &PrRef, head: &str) -> String {
+    format!(
+        "gh pr merge {} -R {}/{} --squash --match-head-commit {head}",
+        pr.number, pr.owner, pr.repo
+    )
+}
+
+/// The pull request a session's merge `m` merges, and the head it is
+/// pinned to: in the repository it names, else in `origin` (`owner/name`
+/// on GitHub, of where it runs); why not, when it can't be told or isn't
+/// pinned.
+pub fn merge_target(
+    m: &crate::computer::boss::PrMerge,
+    origin: impl FnOnce() -> Option<String>,
+) -> Result<(PrRef, String), String> {
+    if m.admin {
+        return Err("--admin skips the repository's own protections: merge without it.".into());
+    }
+    if m.rebase {
+        return Err("Desk never rebases: merge with --squash, or --merge.".into());
+    }
+    let said = m
+        .pull
+        .as_deref()
+        .ok_or("Name the pull request it merges by its number.")?;
+    let (repo, number) = match said.parse::<i64>().ok().filter(|n| *n > 0) {
+        Some(n) => (None, n),
+        None => pull_url(said)
+            .map(|(repo, n)| (Some(repo), n))
+            .ok_or_else(|| format!("{said} isn't a pull request's number or its URL."))?,
+    };
+    let repo = repo
+        .or_else(|| m.repo.as_deref().and_then(repo_on_github))
+        .or_else(|| origin().as_deref().and_then(repo_on_github))
+        .ok_or("Desk couldn't tell which repository it merges in: name it with -R owner/name.")?;
+    let (owner, name) = repo.split_once('/').unwrap_or_default();
+    let pin = m
+        .pin
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .filter(|p| is_sha(p))
+        .ok_or("It isn't pinned to the head it merges: add --match-head-commit with that head's full commit SHA.")?;
+    Ok((PrRef::new(owner, name, number), pin))
+}
+
+/// `owner/name` of `said` (`owner/name`, `github.com/owner/name`, or a
+/// GitHub address) on GitHub.
+fn repo_on_github(said: &str) -> Option<String> {
+    crate::charge::repo_name(said)
+        .filter(|r| r.host.as_deref().is_none_or(|h| h == "github.com"))
+        .map(|r| r.path)
+        .filter(|p| p.split('/').count() == 2)
+}
+
+/// `owner/name` and the number of a pull request's GitHub address
+/// (`https://github.com/owner/name/pull/7`).
+fn pull_url(said: &str) -> Option<(String, i64)> {
+    let said = said.trim_end_matches('/');
+    let path = said
+        .strip_prefix("https://github.com/")
+        .or_else(|| said.strip_prefix("github.com/"))?;
+    match path.split('/').collect::<Vec<_>>()[..] {
+        [owner, name, "pull", n] => Some((
+            format!("{owner}/{name}").to_ascii_lowercase(),
+            n.parse().ok().filter(|n| *n > 0)?,
+        )),
+        _ => None,
+    }
+}
+
+/// Whether a session's merge of `pr` pinned to `pin` runs, with `review`
+/// the newest review of it its boss recorded: only when that is clean, at
+/// that head; why not, else.
+pub fn merge_gate(pr: &PrRef, pin: &str, review: Option<&PrReview>) -> Result<(), String> {
+    match review {
+        None => Err(format!("No review of {pr} is recorded yet.")),
+        Some(r) if r.head_sha != pin => Err(format!(
+            "The newest review of {pr} was recorded at {}, not at {pin}: a head is merged only once a clean review is recorded at it.",
+            r.head_sha
+        )),
+        Some(r) if !r.clean => Err(format!(
+            "The review of {pr} at {pin} asked for changes: make them and push."
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Why a session's push straight to a default branch that pull requests
 /// merge into is refused while a boss acting fully has it.
-pub const DEFAULT_PUSH: &str = "At Act fully the default branch changes only by a pull request \
-your boss merges once a clean review is recorded at its head.";
+pub const DEFAULT_PUSH: &str = "At Act fully the default branch changes only by a pull request, \
+merged once a clean review is recorded at its head.";
 
 /// What a session does instead of pushing its default branch.
 pub const DEFAULT_PUSH_INSTEAD: &str = "Push your own branch and open a pull request for it; Desk \
-has it reviewed, and your boss merges it.";
+has it reviewed, and tells you when it may merge.";
 
 /// [`DEFAULT_PUSH`] and [`DEFAULT_PUSH_INSTEAD`], as a refused call says
 /// them.

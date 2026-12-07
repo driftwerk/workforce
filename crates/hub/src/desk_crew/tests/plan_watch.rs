@@ -116,7 +116,7 @@ pub(super) async fn turn_ends(d: &Desk, base: &Path, s: &SessionView, said: &str
 }
 
 /// `s`'s account names pull request `n`.
-async fn names_pr(d: &Desk, s: uuid::Uuid, n: u64) {
+pub(super) async fn names_pr(d: &Desk, s: uuid::Uuid, n: u64) {
     let mut a = Account::new(s, "", chrono::Utc::now());
     a.done.push(Done {
         text: format!("Opened #{n}"),

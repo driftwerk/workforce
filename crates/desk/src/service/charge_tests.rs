@@ -2001,28 +2001,39 @@ async fn a_review_that_doesnt_start_leaves_no_link_and_no_worktree_it_made() {
     .await;
 }
 
-/// A session's own merge is refused before it runs while a boss acting
-/// fully has it, in a mode that asks nothing too, and whatever else the
-/// command runs; not while the person is in it, nor under a boss that
-/// doesn't act fully, nor what only reads.
+/// A session's own merge runs while a boss acting fully has it only when
+/// it is pinned to the head that boss's clean review of it is recorded at,
+/// in its repository as its folder's `origin` names it or `-R` does; below
+/// that, or at another head, it is refused before it runs, in a mode that
+/// asks nothing too, saying what is missing. Not while the person is in
+/// it, nor under a boss that doesn't act fully, nor what only reads.
 #[tokio::test]
-async fn a_sessions_own_merge_is_refused_before_it_runs_under_a_boss_acting_fully() {
+async fn a_sessions_own_merge_runs_only_pinned_to_its_bosss_clean_review() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let d = desk(pool, dir.path()).await;
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let d = desk(pool, &base).await;
         let call = |command: &str| {
             json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
                 "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": command}})
         };
         let refused = |answer: &Value| answer["hookSpecificOutput"]["permissionDecision"] == "deny";
-        let s = d.create(start_in(dir.path(), None), None).await.unwrap();
+        let why = |answer: &Value| {
+            answer["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let s = d.create(start_in(&web, None), None).await.unwrap();
         idle(&d, s.id).await;
         d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
             .await
             .unwrap();
-        let merge = "git push && gh pr merge 7 --squash";
+        let (head, old) = ("1".repeat(40), "2".repeat(40));
+        let pinned = format!("git push && gh pr merge 7 --squash --match-head-commit {head}");
         assert!(
-            !refused(&hook(&d, s.id, call(merge)).await),
+            !refused(&hook(&d, s.id, call("gh pr merge 7 --squash")).await),
             "she doesn't act fully"
         );
 
@@ -2034,21 +2045,56 @@ async fn a_sessions_own_merge_is_refused_before_it_runs_under_a_boss_acting_full
                 ..Default::default()
             },
         )]));
-        let answer = hook(&d, s.id, call(merge)).await;
+        let answer = hook(&d, s.id, call(&pinned)).await;
         assert!(refused(&answer), "{answer}");
-        let why = answer["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            why.contains(crate::plan::OWN_MERGE) && why.contains(crate::plan::OWN_MERGE_INSTEAD),
-            "{why}"
+        assert_eq!(
+            why(&answer),
+            crate::plan::own_merge_refused("No review of acme/web#7 is recorded yet.")
         );
+        let unpinned = hook(&d, s.id, call("gh pr merge 7 --squash")).await;
+        assert!(why(&unpinned).contains("--match-head-commit"), "{unpinned}");
+
+        let reviewed = |at: &str, clean: bool| crate::plan::PrReview {
+            boss: sarah().id,
+            pr: crate::plan::PrRef::new("acme", "web", 7),
+            head_sha: at.to_string(),
+            clean,
+            by_session: Uuid::new_v4(),
+            at: Utc::now(),
+        };
+        d.store().pr_review_put(&reviewed(&old, true)).await.unwrap();
+        let stale = hook(&d, s.id, call(&pinned)).await;
+        assert!(
+            why(&stale).contains(&format!("recorded at {old}, not at {head}")),
+            "{stale}"
+        );
+        d.store().pr_review_put(&reviewed(&head, false)).await.unwrap();
+        assert!(why(&hook(&d, s.id, call(&pinned)).await).contains("asked for changes"));
+
+        d.store().pr_review_put(&reviewed(&head, true)).await.unwrap();
+        assert!(!refused(&hook(&d, s.id, call(&pinned)).await), "reviewed clean at its pin");
+        let other_repo =
+            format!("gh pr merge 7 -R globex/api --match-head-commit {head}");
+        assert!(
+            why(&hook(&d, s.id, call(&other_repo)).await).contains("No review of globex/api#7"),
+            "another repository's #7 has no review"
+        );
+        let by_api = format!("gh pr merge 7 --match-head-commit {head} && gh api -X PUT repos/acme/web/pulls/7/merge");
+        assert!(why(&hook(&d, s.id, call(&by_api)).await).contains("GitHub's merge API"));
         assert!(!refused(&hook(&d, s.id, call("gh pr view 7")).await));
         let token = d.0.state.lock().live[&s.id].token.clone();
         assert_eq!(
+            d.gh_asked(s.id, &token, &format!("gh 'pr' 'merge' '7' '--match-head-commit' '{head}'"))
+                .await,
+            Some(None),
+            "a Codex session's gh merges the reviewed head too"
+        );
+        assert_eq!(
             d.gh_asked(s.id, &token, "gh 'pr' 'merge' '7'").await,
-            Some(Some(crate::plan::own_merge_refused())),
-            "a Codex session's gh is told the same"
+            Some(Some(crate::plan::own_merge_refused(
+                "It isn't pinned to the head it merges: add --match-head-commit with that head's full commit SHA."
+            ))),
+            "and is told the same"
         );
         assert_eq!(
             d.gh_asked(s.id, "not-its-token", "gh pr merge 7").await,
@@ -2057,7 +2103,7 @@ async fn a_sessions_own_merge_is_refused_before_it_runs_under_a_boss_acting_full
 
         d.person_typing(s.id).unwrap();
         assert!(
-            !refused(&hook(&d, s.id, call(merge)).await),
+            !refused(&hook(&d, s.id, call("gh pr merge 7")).await),
             "the person is in it"
         );
     })
