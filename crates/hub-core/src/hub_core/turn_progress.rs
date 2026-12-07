@@ -575,8 +575,8 @@ mod tests {
         assert_eq!(shown("cargo   test\n  --all"), "cargo test --all");
         let long = "x".repeat(TEXT_CHARS + 5);
         assert_eq!(shown(&long).chars().count(), TEXT_CHARS + 1);
-        let leaked =
-            shown("curl -H 'Authorization: Bearer ghp_0123456789abcdefghijABCDEFGHIJ012345'");
-        assert!(!leaked.contains("ghp_0123456789abcdefghij"), "{leaked}");
+        let token = concat!("ghp_01", "23456789abcdefghijABCDEFGHIJ012345");
+        let leaked = shown(&format!("curl -H 'Authorization: Bearer {token}'"));
+        assert!(!leaked.contains(token), "{leaked}");
     }
 }

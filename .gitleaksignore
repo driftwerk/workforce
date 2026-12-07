@@ -17,3 +17,6 @@ d0efbcd261193010d97bffe525b00be72bc6a463:crates/hub/src/desk_connections/tests.r
 74c5ee224ad9f6cdbdf55b6d09d86a76be544763:crates/hub/src/monitor/tool.rs:generic-api-key:1034
 # The squash merge of #563 carries the trace id once more.
 51fe494bdd4e5b0cb1cc775a4699b8dff30b5b0d:crates/skills/src/adapters/grafana/loki.rs:generic-api-key:483
+# DW-816's first commit wrote its redaction test's fabricated token whole.
+bd799ff4795c32da9333767b5880dc8d6c08e39d:crates/hub-core/src/hub_core/turn_progress.rs:curl-auth-header:579
+bd799ff4795c32da9333767b5880dc8d6c08e39d:crates/hub-core/src/hub_core/turn_progress.rs:github-pat:579
