@@ -133,7 +133,7 @@ uuid = { version = "1.12.1", features = ["v4", "fast-rng", "serde"] }
 chrono = { version = "0.4.39", features = ["serde"] }
 strum = { version = "0.26.3", features = ["derive"] }
 strum_macros = "0.26.4"
-reqwest = { version = "0.12.12", features = ["json", "stream", "multipart"] }
+reqwest = { version = "0.12.12", default-features = false, features = ["json", "stream", "multipart", "http2", "charset", "macos-system-configuration", "rustls-tls-native-roots"] }
 htmd = "0.1"
 url = "2.5"
 itertools = "0.14.0"

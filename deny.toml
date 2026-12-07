@@ -38,3 +38,18 @@ license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
 
 [licenses.private]
 ignore = true
+
+[bans]
+multiple-versions = "allow"
+deny = [
+    { crate = "hyper-tls", reason = "native-tls on macOS is SecureTransport, capped at TLS 1.2: build reqwest on rustls" },
+    { crate = "tokio-native-tls", reason = "native-tls on macOS is SecureTransport, capped at TLS 1.2: build tokio-tungstenite on rustls" },
+]
+
+[[bans.features]]
+crate = "ureq"
+deny = ["native-tls"]
+
+[[bans.features]]
+crate = "ort"
+deny = ["tls-native", "tls-native-vendored"]
