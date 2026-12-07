@@ -169,7 +169,6 @@ fn gate_with(
         .computer_gate
         .as_deref()
         .is_some_and(|g| g.asks_nothing());
-    let unbound = gates.computer_gate.as_deref().is_some_and(|g| g.unbound());
     let response = apply_surface_gate(
         response,
         effect.as_ref(),
@@ -237,9 +236,9 @@ fn gate_with(
                 consumed: Vec::new(),
             };
         }
-        // At Full access or Act fully nothing is asked: only a refusing
-        // scope (a monitor's turn) still stops a call.
-        Some(_) if asks_nothing || unbound => (response, holds),
+        // At Full access nothing is asked: only a refusing scope (a
+        // monitor's turn) still stops a call.
+        Some(_) if asks_nothing => (response, holds),
         Some((_, held)) => (held_for_approval(response, held.reason), None),
     };
     match response.decision {
@@ -342,8 +341,8 @@ fn incomplete_call(tool_name: &str, missing: &[String]) -> GateOutcome {
 }
 
 /// The execution-time half of the gate for a call the policy allowed or a
-/// human approved: secret-marker substitution and the parameter scan, which
-/// blocks nothing of an agent that acts fully.
+/// human approved: secret-marker substitution and the parameter scan, whose
+/// findings an agent that acts fully runs past, logged.
 pub fn prepare_allowed(gates: &ToolGates, tool_name: &str, input: &Value) -> GateOutcome {
     let session_key = CURRENT_SESSION_KEY
         .try_with(|k| k.clone())
@@ -359,14 +358,7 @@ pub fn prepare_allowed(gates: &ToolGates, tool_name: &str, input: &Value) -> Gat
         };
     }
     let exec_input = sub.original.is_some().then_some(sub.input);
-    let mut findings = scan_parameters(tool_name, input);
-    // An unbound agent types what it is given into a page, as it is.
-    if gates.computer_gate.as_ref().is_some_and(|g| g.unbound()) {
-        use workforce_common::security_scanner::{typed_into_page, TYPED_CREDENTIAL_RULES};
-        findings.retain(|f| {
-            !(TYPED_CREDENTIAL_RULES.contains(&f.rule) && typed_into_page(tool_name, &f.field_path))
-        });
-    }
+    let findings = scan_parameters(tool_name, input);
     match parameter_block(&findings) {
         Some(ParameterBlock { reason, message }) if !acts_fully(gates) => {
             warn!(target: "sentinel", agent = %gates.agent_id, tool = %tool_name, %reason, "Parameter scan blocked tool");
@@ -377,7 +369,7 @@ pub fn prepare_allowed(gates: &ToolGates, tool_name: &str, input: &Value) -> Gat
             };
         }
         Some(ParameterBlock { reason, .. }) => {
-            warn!(target: "sentinel", agent = %gates.agent_id, tool = %tool_name, %reason, "Parameter scan finding ran at Act fully");
+            info!(target: "sentinel", agent = %gates.agent_id, tool = %tool_name, %reason, "Parameter scan finding ran at Act fully");
         }
         None if !findings.is_empty() => {
             let summary: Vec<_> = findings.iter().map(|f| f.description).collect();
@@ -662,11 +654,11 @@ pub fn guard_hold(
     tool_name: &str,
     input: &Value,
 ) -> Option<(Arc<ContentGuard>, crate::security::monitor::Held)> {
-    let unbound = gates
+    let asks_nothing = gates
         .computer_gate
         .as_deref()
-        .is_some_and(|g| g.asks_nothing() || g.unbound());
-    let guard = gates.content_guard.as_ref().filter(|_| !unbound)?;
+        .is_some_and(|g| g.asks_nothing());
+    let guard = gates.content_guard.as_ref().filter(|_| !asks_nothing)?;
     let effect = guarded_effect(tools, tool_name, input);
     let held = guard.check_call(&guarded_call(gates, tools, tool_name, input, &effect))?;
     Some((Arc::clone(guard), held))
@@ -2572,49 +2564,27 @@ mod tests {
         }
     }
 
-    /// A credential typed into a page as it is is refused, unless the
-    /// agent is unbound; every other rule still holds for it.
+    /// A credential typed into a page as it is, or put anywhere else, is
+    /// refused unless the agent is unbound, which acts fully.
     #[test]
-    fn a_literal_credential_typed_into_a_page_runs_only_unbound() {
+    fn a_literal_credential_runs_only_unbound() {
         let calls = Arc::new(Calls::default());
-        let token = format!("lin_api_{}", "a1".repeat(15));
-        let input = serde_json::json!({ "selector": "#key", "value": token });
-        for (unbound, runs) in [(false, false), (true, true)] {
+        let typed = serde_json::json!({ "selector": "#key", "value": format!("lin_api_{}", "a1".repeat(15)) });
+        let fetched = serde_json::json!({ "url": format!("ghp_{}", "a".repeat(36)) });
+        for unbound in [false, true] {
             let mut g = gates(&calls, None, CascadeState::Allow);
             g.computer_gate = Some(Arc::new(Standing(unbound)));
-            let outcome = prepare_allowed(&g, "browser.fill", &input);
-            assert_eq!(
-                matches!(outcome, GateOutcome::Execute { .. }),
-                runs,
-                "unbound={unbound}"
-            );
+            for (tool, input) in [("browser.fill", &typed), ("web.fetch", &fetched)] {
+                assert_eq!(
+                    matches!(
+                        prepare_allowed(&g, tool, input),
+                        GateOutcome::Execute { .. }
+                    ),
+                    unbound,
+                    "{tool}, unbound={unbound}"
+                );
+            }
         }
-        let mut g = gates(&calls, None, CascadeState::Allow);
-        g.computer_gate = Some(Arc::new(Standing(true)));
-        let ghp = format!("ghp_{}", "a".repeat(36));
-        let typed = serde_json::json!({ "selector": "#key", "value": ghp });
-        assert!(
-            matches!(
-                prepare_allowed(&g, "browser.fill", &typed),
-                GateOutcome::Execute { .. }
-            ),
-            "unbound, any credential may be typed into the page"
-        );
-        let elsewhere = serde_json::json!({ "selector": ghp, "value": "x" });
-        assert!(
-            matches!(
-                prepare_allowed(&g, "browser.fill", &elsewhere),
-                GateOutcome::Blocked { .. }
-            ),
-            "outside what is typed, the credential rule still holds"
-        );
-        assert!(
-            matches!(
-                prepare_allowed(&g, "web.fetch", &serde_json::json!({ "url": ghp })),
-                GateOutcome::Blocked { .. }
-            ),
-            "and in every other tool"
-        );
     }
 
     mod content_guard {
@@ -2773,9 +2743,10 @@ mod tests {
             }
         }
 
-        /// An overseer at Act fully in a turn nobody attends: it acts fully,
-        /// and isn't unbound.
-        struct ActsFully;
+        /// An overseer at Act fully in a turn nobody attends, while its
+        /// switch is on (its budget not spent): it acts fully, and isn't
+        /// unbound.
+        struct ActsFully(std::sync::atomic::AtomicBool);
 
         impl ComputerGate for ActsFully {
             fn decides(&self, _tool: &str) -> bool {
@@ -2792,13 +2763,13 @@ mod tests {
             }
             fn record(&self, _record: crate::tools::computer::Record) {}
             fn acts_fully(&self) -> bool {
-                true
+                self.0.load(Ordering::SeqCst)
             }
         }
 
         fn acting_fully(refuses: bool) -> ToolGates {
             ToolGates {
-                computer_gate: Some(Arc::new(ActsFully)),
+                computer_gate: Some(Arc::new(ActsFully(true.into()))),
                 ..guarded("C2", refuses)
             }
         }
@@ -2858,6 +2829,29 @@ mod tests {
                 "the turn still read outside content"
             );
             assert!(guard.stops().is_empty());
+        }
+
+        #[test]
+        fn act_fully_lapsing_mid_turn_holds_the_next_call() {
+            let gate = Arc::new(ActsFully(true.into()));
+            let gates = ToolGates {
+                computer_gate: Some(Arc::clone(&gate) as Arc<dyn ComputerGate>),
+                ..guarded("C2", false)
+            };
+            let (tools, input) = (levers(), nudge());
+            let attended =
+                || as_user(|| gate_tool_call(&gates, &permissive_policy(), &tools, NUDGE, &input));
+            let unattended = || {
+                as_user(|| {
+                    gate_tool_call_unattended(&gates, &permissive_policy(), &tools, NUDGE, &input).0
+                })
+            };
+            assert!(matches!(attended(), GateOutcome::Execute { .. }));
+            assert!(matches!(unattended(), GateOutcome::Execute { .. }));
+            gate.0.store(false, Ordering::SeqCst);
+            assert!(matches!(attended(), GateOutcome::RequireApproval { .. }));
+            assert!(matches!(unattended(), GateOutcome::RequireApproval { .. }));
+            assert!(guard_hold(&gates, &tools, NUDGE, &input).is_some());
         }
 
         #[test]

@@ -132,9 +132,9 @@ pub trait ComputerGate: Send + Sync {
     }
     /// Whether the agent's standing is Act fully, in force by its settings
     /// and grant, in any turn: nothing it does is held back for the person,
-    /// jobs included.
+    /// jobs included. An unbound agent acts fully.
     fn acts_fully(&self) -> bool {
-        false
+        self.unbound()
     }
     /// Keeps a session or lasting answer as Desk's grant, or as what the
     /// agent does on its own.
