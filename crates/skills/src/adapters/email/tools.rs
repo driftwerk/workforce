@@ -35,6 +35,7 @@ use workforce_agent::tools::image_view::{
     stage_for_view, view_pending_note, within_view_cap, MAX_VIEW_BYTES, VIEWED_IMAGES_KEY,
 };
 use workforce_agent::tools::{Tool, ToolResult};
+use workforce_common::text::format_size;
 
 use super::client::ImapSession;
 use super::connector::ImapConnector;
@@ -44,8 +45,7 @@ use super::session::MailSession;
 
 use crate::adapters::outbound_mail::{assemble, MailPart};
 use crate::adapters::utils::{
-    artifact_attachments_schema, coerce_to_id_string, coerce_to_u64, format_size,
-    resolve_artifact_attachments,
+    artifact_attachments_schema, coerce_to_id_string, coerce_to_u64, resolve_artifact_attachments,
 };
 
 // ── Shared state types ──────────────────────────────────────────────

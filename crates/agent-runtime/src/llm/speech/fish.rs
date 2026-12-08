@@ -71,12 +71,11 @@ impl FishAudioSpeech {
             speed: cfg.speed,
         }
     }
-}
 
-#[async_trait::async_trait]
-impl SpeechProvider for FishAudioSpeech {
-    async fn synthesize(&self, req: &SpeechRequest<'_>) -> Result<SpeechOutput> {
-        let api_key = self.api_key.get()?;
+    /// The `/v1/tts` request for `req`. Fish's `prosody.speed` takes
+    /// 0.5–2.0, so a speed outside it is clamped and one that isn't above
+    /// zero is left to Fish.
+    fn body(&self, req: &SpeechRequest<'_>) -> serde_json::Value {
         let mut body = json!({
             "text": req.text,
             "format": self.format,
@@ -88,10 +87,18 @@ impl SpeechProvider for FishAudioSpeech {
         if let Some(reference_id) = req.voice.as_deref().or(self.reference_id.as_deref()) {
             body["reference_id"] = json!(reference_id);
         }
-        // Fish prosody.speed accepts 0.5–2.0.
         if let Some(speed) = req.speed.or(self.speed).filter(|s| *s > 0.0) {
             body["prosody"] = json!({ "speed": speed.clamp(0.5, 2.0) });
         }
+        body
+    }
+}
+
+#[async_trait::async_trait]
+impl SpeechProvider for FishAudioSpeech {
+    async fn synthesize(&self, req: &SpeechRequest<'_>) -> Result<SpeechOutput> {
+        let api_key = self.api_key.get()?;
+        let body = self.body(req);
 
         let url = format!("{}/v1/tts", self.base_url);
         let response = self
@@ -233,25 +240,66 @@ mod tests {
         assert!(err.is::<workforce_common::secret::NoKey>(), "{err}");
     }
 
+    fn fish(speed: Option<f32>, url: Option<String>) -> FishAudioSpeech {
+        FishAudioSpeech::from_config(
+            &LlmSpeechConfig {
+                provider: "fish_audio".into(),
+                speed,
+                url,
+                ..Default::default()
+            },
+            KeySlot::fixed("k"),
+        )
+    }
+
+    fn said(speed: Option<f32>) -> SpeechRequest<'static> {
+        SpeechRequest {
+            text: "olá",
+            speed,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn request_speed_overrides_config_speed() {
-        let cfg = LlmSpeechConfig {
-            provider: "fish_audio".into(),
-            speed: Some(1.0),
-            ..Default::default()
-        };
-        let p = FishAudioSpeech::from_config(&cfg, KeySlot::fixed("k"));
-        // Same precedence expression the providers use at request time.
-        let req = SpeechRequest {
-            text: "olá",
-            speed: Some(0.8),
-            ..Default::default()
-        };
-        assert_eq!(req.speed.or(p.speed), Some(0.8));
-        let req = SpeechRequest {
-            text: "olá",
-            ..Default::default()
-        };
-        assert_eq!(req.speed.or(p.speed), Some(1.0));
+    fn a_speed_is_sent_as_prosody_speed_within_fishs_range() {
+        let p = fish(None, None);
+        for (asked, sent) in [(0.75, 0.75), (1.5, 1.5), (0.2, 0.5), (3.0, 2.0)] {
+            assert_eq!(
+                p.body(&said(Some(asked)))["prosody"],
+                json!({ "speed": sent }),
+                "{asked}"
+            );
+        }
+        for unset in [None, Some(0.0), Some(-1.0)] {
+            assert!(p.body(&said(unset)).get("prosody").is_none(), "{unset:?}");
+        }
+    }
+
+    #[test]
+    fn the_requests_speed_comes_before_the_configured_one() {
+        let p = fish(Some(1.25), None);
+        assert_eq!(p.body(&said(Some(0.75)))["prosody"]["speed"], json!(0.75));
+        assert_eq!(p.body(&said(None))["prosody"]["speed"], json!(1.25));
+    }
+
+    #[tokio::test]
+    async fn a_spoken_reply_reaches_fish_at_its_speed() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tts"))
+            .and(body_partial_json(
+                json!({ "text": "olá", "prosody": { "speed": 0.75 } }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"mp3".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let spoken = fish(None, Some(server.uri()))
+            .synthesize(&said(Some(0.75)))
+            .await
+            .unwrap();
+        assert_eq!(spoken.bytes, b"mp3");
     }
 }

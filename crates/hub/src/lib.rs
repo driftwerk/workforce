@@ -125,6 +125,7 @@ pub mod desk_driver;
 pub mod desk_folder;
 #[cfg(feature = "postgres")]
 pub(crate) mod desk_issues;
+pub mod desk_jobs;
 #[cfg(feature = "postgres")]
 pub(crate) mod desk_key_check;
 pub mod desk_key_copies;
@@ -153,6 +154,7 @@ pub mod desk_ticket_files;
 pub mod desk_tools;
 #[cfg(feature = "postgres")]
 pub mod desk_uplink;
+pub mod desk_voice;
 pub(crate) mod device_link;
 pub mod games_driver;
 pub mod gateway;

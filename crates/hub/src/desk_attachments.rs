@@ -1652,6 +1652,27 @@ impl SessionFiles {
                     .is_ok()
             })
     }
+
+    /// How many bytes the stored file `id` is, when its store says.
+    fn stored_size(&self, id: &str) -> Option<u64> {
+        ArtifactId::parse(id)
+            .ok()
+            .zip(global_store())
+            .and_then(|(id, store)| store.body_size(&self.agent_id, &id).ok().flatten())
+    }
+}
+
+/// How many bytes a file carried in its message is: its text, or what its
+/// base64 decodes to.
+fn inline_size(attachment: &SessionAttachment) -> u64 {
+    let data = attachment.data.as_bytes();
+    match workforce_common::session::is_text_like_mime(&attachment.mime_type) {
+        true => data.len() as u64,
+        false => {
+            let padding = data.iter().rev().take_while(|b| **b == b'=').count();
+            (data.len() / 4 * 3).saturating_sub(padding) as u64
+        }
+    }
 }
 
 const INLINE: &str = "inline:";
@@ -1676,12 +1697,15 @@ impl workforce_skills::adapters::image_view::ConversationFiles for SessionFiles 
             {
                 let sender = message.actor.as_deref().unwrap_or(&session.owner);
                 for (i, a) in message.attachments.iter().flatten().enumerate() {
-                    let id = match &a.artifact_id {
-                        Some(id) if self.attached(id, sender, &session.id) => id.clone(),
-                        Some(_) => continue,
-                        None if !a.data.is_empty() => {
-                            format!("{INLINE}{}:{}:{i}", session.id, message.id)
+                    let (id, size) = match &a.artifact_id {
+                        Some(id) if self.attached(id, sender, &session.id) => {
+                            (id.clone(), self.stored_size(id))
                         }
+                        Some(_) => continue,
+                        None if !a.data.is_empty() => (
+                            format!("{INLINE}{}:{}:{i}", session.id, message.id),
+                            Some(inline_size(a)),
+                        ),
                         None => continue,
                     };
                     files.push(ConversationFile {
@@ -1689,7 +1713,7 @@ impl workforce_skills::adapters::image_view::ConversationFiles for SessionFiles 
                         name: a.filename.clone(),
                         mime_type: a.mime_type.clone(),
                         at: message.timestamp,
-                        size: None,
+                        size,
                     });
                 }
             }

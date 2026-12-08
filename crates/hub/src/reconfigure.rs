@@ -178,6 +178,11 @@ pub(crate) async fn apply_config(service: &AgentService) -> eyre::Result<Vec<Str
         );
     }
 
+    let saves = crate::serve::save_folders(
+        &service.config,
+        &service.workspace,
+        service.agent_id.as_str(),
+    );
     // Hot-swap the `generate_image` tool when `[llm.image]` changes, then
     // record the config it is now built from (see `ImageReload::recorded`).
     let next_image = effective.image.clone();
@@ -185,6 +190,7 @@ pub(crate) async fn apply_config(service: &AgentService) -> eyre::Result<Vec<Str
     let outcome = workforce_agent::tools::image_gen::install_image_tool(
         &service.tools,
         service.agent_id.as_str(),
+        &saves,
         image_guard.as_ref(),
         next_image.as_ref(),
         crate::credentials::image_keys(next_image.as_ref(), &service.vault, &service.global_vault),
@@ -199,6 +205,7 @@ pub(crate) async fn apply_config(service: &AgentService) -> eyre::Result<Vec<Str
     let v_outcome = workforce_agent::tools::video_gen::install_video_tool(
         &service.tools,
         service.agent_id.as_str(),
+        &saves,
         video_guard.as_ref(),
         next_video.as_ref(),
         crate::credentials::video_keys(next_video.as_ref(), &service.vault, &service.global_vault),
