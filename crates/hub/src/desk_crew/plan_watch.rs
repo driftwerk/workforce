@@ -1504,10 +1504,13 @@ impl CrewHub {
             return;
         }
         let settle = *self.close_settle.lock();
-        let rests = self.desk.view(r.id).is_ok_and(|now| {
-            now.updated_at == r.updated_at && super::closing::at_rest(&now, Utc::now(), settle)
+        // Closed meanwhile (by its boss's closer), Desk is done with it too.
+        let done = self.desk.view(r.id).map_or(true, |now| {
+            now.state == SessionState::Closed
+                || (now.updated_at == r.updated_at
+                    && super::closing::at_rest(&now, Utc::now(), settle))
         });
-        if !rests {
+        if !done {
             if let Err(e) = self.desk.store().pr_review_unsettle(r.id).await {
                 tracing::info!(session = %r.id, error = %e, "a review whose close was refused stays settled");
             }
