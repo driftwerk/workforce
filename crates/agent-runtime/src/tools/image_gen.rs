@@ -20,6 +20,7 @@ use workforce_common::secret::KeySlot;
 use workforce_common::settings::LlmImageGenerationConfig;
 
 use super::registry::ToolRegistry;
+use super::save_to::{SaveFolders, SavesOutput};
 use super::{Tool, ToolResult};
 use crate::artifacts::store::global_store;
 use crate::artifacts::types::{ArtifactBody, ArtifactDescriptor, ArtifactId, ContentType};
@@ -109,6 +110,9 @@ pub fn noop_reload_image_tool() -> ReloadImageTool {
 /// Marker key in a tool result whose presence tells the runner this turn
 /// produced images that must be delivered to the channel surface.
 pub const GENERATED_IMAGES_KEY: &str = "generated_images";
+
+/// Key of the images a call staged without delivering them (`deliver=false`).
+pub const STAGED_IMAGES_KEY: &str = "staged_images";
 
 /// A staged attachment referenced from a tool result: the bytes live in the
 /// artifact store, this is the handle the delivery layer resolves. Despite the
@@ -419,7 +423,7 @@ impl Tool for ImageGenerationTool {
             output.insert(GENERATED_IMAGES_KEY.to_string(), Value::Array(entries));
             "Generated. The system is delivering the image(s) to this conversation automatically — it happens outside your context, so you will NOT see the attachment and the artifact is not visible to you. This is expected, NOT a failure: do not re-upload, attach, verify, or claim it failed. Just briefly tell the user what you made. (To ALSO send it to another channel or DM someone, call messaging.send_file with the artifact_id above.)"
         } else {
-            output.insert("staged_images".to_string(), Value::Array(entries));
+            output.insert(STAGED_IMAGES_KEY.to_string(), Value::Array(entries));
             "Generated and staged, but NOT posted to this conversation (deliver=false). It is not visible to you. To deliver it, call messaging.send_file with the artifact_id above and a `channel` or `user`."
         };
         output.insert("count".to_string(), json!(count));
@@ -486,6 +490,7 @@ impl ImageReload {
 pub fn install_image_tool(
     tools: &ToolRegistry,
     agent_id: &str,
+    saves: &SaveFolders,
     current: Option<&LlmImageGenerationConfig>,
     next: Option<&LlmImageGenerationConfig>,
     key: impl Fn(ProviderKind) -> KeySlot,
@@ -493,7 +498,7 @@ pub fn install_image_tool(
     if current == next {
         return ImageReload::Unchanged;
     }
-    reinstall_image_tool(tools, agent_id, next, key)
+    reinstall_image_tool(tools, agent_id, saves, next, key)
 }
 
 /// Rebuild the `generate_image` tool from `cfg` unconditionally. Used when the
@@ -504,17 +509,22 @@ pub fn install_image_tool(
 pub fn reinstall_image_tool(
     tools: &ToolRegistry,
     agent_id: &str,
+    saves: &SaveFolders,
     cfg: Option<&LlmImageGenerationConfig>,
     key: impl Fn(ProviderKind) -> KeySlot,
 ) -> ImageReload {
     match cfg.filter(|c| c.enabled) {
         Some(cfg) => match provider_from_config(cfg, key) {
             Ok(provider) => {
-                tools.register(Arc::new(ImageGenerationTool::new(
-                    Arc::from(provider),
+                tools.register(Arc::new(SavesOutput::new(
+                    ImageGenerationTool::new(
+                        Arc::from(provider),
+                        agent_id,
+                        cfg.size.clone(),
+                        cfg.n,
+                    ),
+                    saves.clone(),
                     agent_id,
-                    cfg.size.clone(),
-                    cfg.n,
                 )));
                 ImageReload::Installed {
                     model: cfg.model.clone(),
@@ -536,6 +546,10 @@ pub fn reinstall_image_tool(
 mod tests {
     use super::*;
     use crate::artifacts::types::ArtifactId;
+
+    fn saves() -> SaveFolders {
+        SaveFolders::new(Vec::new(), || 0)
+    }
 
     #[tokio::test]
     async fn a_heic_reference_image_is_sent_as_a_jpeg_and_an_unknown_one_is_refused() {
@@ -652,8 +666,9 @@ mod tests {
     fn install_registers_enabled_provider() {
         let tools = ToolRegistry::new();
         let cfg = gemini_cfg("gemini:standard");
-        let outcome =
-            install_image_tool(&tools, "agent", None, Some(&cfg), |_| KeySlot::fixed("k"));
+        let outcome = install_image_tool(&tools, "agent", &saves(), None, Some(&cfg), |_| {
+            KeySlot::fixed("k")
+        });
         assert!(matches!(outcome, ImageReload::Installed { .. }));
         assert!(tools.has(IMAGE_TOOL_NAME));
     }
@@ -662,7 +677,7 @@ mod tests {
     fn install_asks_for_the_key_of_the_provider_the_config_routes_to() {
         let tools = ToolRegistry::new();
         let cfg = gemini_cfg("gemini:standard");
-        let outcome = install_image_tool(&tools, "agent", None, Some(&cfg), |kind| {
+        let outcome = install_image_tool(&tools, "agent", &saves(), None, Some(&cfg), |kind| {
             assert_eq!(kind, ProviderKind::Gemini);
             KeySlot::fixed("k")
         });
@@ -674,7 +689,7 @@ mod tests {
     fn install_removes_tool_when_disabled() {
         let tools = ToolRegistry::new();
         let enabled = gemini_cfg("gemini:standard");
-        install_image_tool(&tools, "agent", None, Some(&enabled), |_| {
+        install_image_tool(&tools, "agent", &saves(), None, Some(&enabled), |_| {
             KeySlot::fixed("k")
         });
 
@@ -682,9 +697,14 @@ mod tests {
             enabled: false,
             ..enabled.clone()
         };
-        let outcome = install_image_tool(&tools, "agent", Some(&enabled), Some(&disabled), |_| {
-            KeySlot::fixed("k")
-        });
+        let outcome = install_image_tool(
+            &tools,
+            "agent",
+            &saves(),
+            Some(&enabled),
+            Some(&disabled),
+            |_| KeySlot::fixed("k"),
+        );
         assert!(matches!(outcome, ImageReload::Disabled));
         assert!(!tools.has(IMAGE_TOOL_NAME));
     }
@@ -693,11 +713,11 @@ mod tests {
     fn install_removes_tool_when_block_absent() {
         let tools = ToolRegistry::new();
         let enabled = gemini_cfg("gemini:standard");
-        install_image_tool(&tools, "agent", None, Some(&enabled), |_| {
+        install_image_tool(&tools, "agent", &saves(), None, Some(&enabled), |_| {
             KeySlot::fixed("k")
         });
 
-        let outcome = install_image_tool(&tools, "agent", Some(&enabled), None, |_| {
+        let outcome = install_image_tool(&tools, "agent", &saves(), Some(&enabled), None, |_| {
             KeySlot::fixed("k")
         });
         assert!(matches!(outcome, ImageReload::Disabled));
@@ -708,9 +728,11 @@ mod tests {
     fn install_is_noop_when_unchanged() {
         let tools = ToolRegistry::new();
         let cfg = gemini_cfg("gemini:standard");
-        install_image_tool(&tools, "agent", None, Some(&cfg), |_| KeySlot::fixed("k"));
+        install_image_tool(&tools, "agent", &saves(), None, Some(&cfg), |_| {
+            KeySlot::fixed("k")
+        });
 
-        let outcome = install_image_tool(&tools, "agent", Some(&cfg), Some(&cfg), |_| {
+        let outcome = install_image_tool(&tools, "agent", &saves(), Some(&cfg), Some(&cfg), |_| {
             KeySlot::fixed("k")
         });
         assert!(matches!(outcome, ImageReload::Unchanged));
@@ -721,8 +743,9 @@ mod tests {
     fn install_removes_tool_on_build_failure() {
         let tools = ToolRegistry::new();
         let bad = gemini_cfg("");
-        let outcome =
-            install_image_tool(&tools, "agent", None, Some(&bad), |_| KeySlot::fixed("k"));
+        let outcome = install_image_tool(&tools, "agent", &saves(), None, Some(&bad), |_| {
+            KeySlot::fixed("k")
+        });
         assert!(matches!(outcome, ImageReload::BuildFailed(_)));
         assert!(!tools.has(IMAGE_TOOL_NAME));
     }
@@ -747,11 +770,14 @@ mod tests {
     fn install_swaps_provider_in_place() {
         let tools = ToolRegistry::new();
         let a = gemini_cfg("gemini:standard");
-        install_image_tool(&tools, "agent", None, Some(&a), |_| KeySlot::fixed("k"));
+        install_image_tool(&tools, "agent", &saves(), None, Some(&a), |_| {
+            KeySlot::fixed("k")
+        });
 
         let b = gemini_cfg("gemini:powerful");
-        let outcome =
-            install_image_tool(&tools, "agent", Some(&a), Some(&b), |_| KeySlot::fixed("k"));
+        let outcome = install_image_tool(&tools, "agent", &saves(), Some(&a), Some(&b), |_| {
+            KeySlot::fixed("k")
+        });
         assert!(matches!(outcome, ImageReload::Installed { .. }));
         assert!(tools.has(IMAGE_TOOL_NAME));
     }

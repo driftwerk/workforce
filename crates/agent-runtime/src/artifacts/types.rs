@@ -235,6 +235,33 @@ pub enum MaybeArtifact {
     Stored(ArtifactHandle),
 }
 
+/// File extension (no dot) for a MIME type, covering the staged-artifact and
+/// sniffed types. The single source for naming a shipped-out file.
+pub fn extension_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/heic" => "heic",
+        "image/avif" => "avif",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "text/csv" => "csv",
+        "application/json" => "json",
+        "text/plain" => "txt",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/mp4" => "m4a",
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/flac" => "flac",
+        _ => "bin",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +366,16 @@ mod tests {
             ArtifactBody::Bytes(Vec::new()).content_type(),
             ContentType::OctetStream
         );
+    }
+
+    #[test]
+    fn extension_for_mime_maps_known_and_falls_back() {
+        assert_eq!(extension_for_mime("image/png"), "png");
+        assert_eq!(extension_for_mime("application/pdf"), "pdf");
+        assert_eq!(extension_for_mime("text/csv"), "csv");
+        assert_eq!(extension_for_mime("application/octet-stream"), "bin");
+        assert_eq!(extension_for_mime("who/knows"), "bin");
+        assert_eq!(extension_for_mime("video/quicktime"), "mov");
+        assert_eq!(extension_for_mime("audio/mpeg"), "mp3");
     }
 }

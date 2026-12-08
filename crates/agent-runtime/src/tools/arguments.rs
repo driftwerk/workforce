@@ -38,6 +38,11 @@ pub struct ArgumentReport {
     pub unknown_keys: Vec<String>,
 }
 
+/// The trimmed string `input[key]`, when it says something.
+pub fn named<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// Check `input` against `schema`, or `None` when the schema does not
 /// compile.
 ///

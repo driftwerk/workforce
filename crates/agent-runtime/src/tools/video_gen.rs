@@ -18,6 +18,7 @@ use workforce_common::settings::LlmVideoGenerationConfig;
 
 use super::image_gen::{resolve_reference_images, GENERATED_IMAGES_KEY};
 use super::registry::ToolRegistry;
+use super::save_to::{SaveFolders, SavesOutput};
 use super::{Tool, ToolResult};
 use crate::artifacts::store::global_store;
 use crate::artifacts::types::{ArtifactBody, ArtifactDescriptor, ContentType};
@@ -264,6 +265,7 @@ impl VideoReload {
 pub fn install_video_tool(
     tools: &ToolRegistry,
     agent_id: &str,
+    saves: &SaveFolders,
     current: Option<&LlmVideoGenerationConfig>,
     next: Option<&LlmVideoGenerationConfig>,
     key: KeySlot,
@@ -271,7 +273,7 @@ pub fn install_video_tool(
     if current == next {
         return VideoReload::Unchanged;
     }
-    reinstall_video_tool(tools, agent_id, next, key)
+    reinstall_video_tool(tools, agent_id, saves, next, key)
 }
 
 /// Rebuild the `generate_video` tool from `cfg` unconditionally; the provider
@@ -279,17 +281,22 @@ pub fn install_video_tool(
 pub fn reinstall_video_tool(
     tools: &ToolRegistry,
     agent_id: &str,
+    saves: &SaveFolders,
     cfg: Option<&LlmVideoGenerationConfig>,
     key: KeySlot,
 ) -> VideoReload {
     match cfg.filter(|c| c.enabled) {
         Some(cfg) => match route(cfg) {
             Ok(route) => {
-                tools.register(Arc::new(VideoGenerationTool::new(
-                    Arc::from(provider_for(&route, key)),
+                tools.register(Arc::new(SavesOutput::new(
+                    VideoGenerationTool::new(
+                        Arc::from(provider_for(&route, key)),
+                        agent_id,
+                        route.aspect_ratio,
+                        cfg.duration_secs,
+                    ),
+                    saves.clone(),
                     agent_id,
-                    route.aspect_ratio,
-                    cfg.duration_secs,
                 )));
                 VideoReload::Installed {
                     model: cfg.model.clone(),
@@ -311,6 +318,10 @@ pub fn reinstall_video_tool(
 mod tests {
     use super::*;
 
+    fn saves() -> SaveFolders {
+        SaveFolders::new(Vec::new(), || 0)
+    }
+
     fn video_cfg(model: &str) -> LlmVideoGenerationConfig {
         LlmVideoGenerationConfig {
             model: model.to_string(),
@@ -324,6 +335,7 @@ mod tests {
         let outcome = install_video_tool(
             &tools,
             "agent",
+            &saves(),
             None,
             Some(&video_cfg("gemini:standard")),
             KeySlot::fixed("k"),
@@ -336,7 +348,14 @@ mod tests {
     fn install_removes_tool_when_disabled() {
         let tools = ToolRegistry::new();
         let enabled = video_cfg("gemini:standard");
-        install_video_tool(&tools, "agent", None, Some(&enabled), KeySlot::fixed("k"));
+        install_video_tool(
+            &tools,
+            "agent",
+            &saves(),
+            None,
+            Some(&enabled),
+            KeySlot::fixed("k"),
+        );
         let disabled = LlmVideoGenerationConfig {
             enabled: false,
             ..enabled.clone()
@@ -344,6 +363,7 @@ mod tests {
         let outcome = install_video_tool(
             &tools,
             "agent",
+            &saves(),
             Some(&enabled),
             Some(&disabled),
             KeySlot::fixed("k"),
@@ -356,9 +376,22 @@ mod tests {
     fn install_is_noop_when_unchanged() {
         let tools = ToolRegistry::new();
         let cfg = video_cfg("gemini:standard");
-        install_video_tool(&tools, "agent", None, Some(&cfg), KeySlot::fixed("k"));
-        let outcome =
-            install_video_tool(&tools, "agent", Some(&cfg), Some(&cfg), KeySlot::fixed("k"));
+        install_video_tool(
+            &tools,
+            "agent",
+            &saves(),
+            None,
+            Some(&cfg),
+            KeySlot::fixed("k"),
+        );
+        let outcome = install_video_tool(
+            &tools,
+            "agent",
+            &saves(),
+            Some(&cfg),
+            Some(&cfg),
+            KeySlot::fixed("k"),
+        );
         assert!(matches!(outcome, VideoReload::Unchanged));
         assert!(tools.has(VIDEO_TOOL_NAME));
     }
@@ -464,6 +497,7 @@ mod tests {
         let outcome = install_video_tool(
             &tools,
             "agent",
+            &saves(),
             None,
             Some(&video_cfg("")),
             KeySlot::fixed("k"),

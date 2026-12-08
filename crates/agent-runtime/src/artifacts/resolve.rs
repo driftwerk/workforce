@@ -63,6 +63,28 @@ pub fn read_session_scoped(
     agent_id: &str,
     id: &ArtifactId,
 ) -> Result<(ArtifactBody, Option<ArtifactDescriptor>)> {
+    let descriptor = session_scoped_metadata(store, agent_id, id)?;
+    Ok((store.read(agent_id, id)?, descriptor))
+}
+
+/// How many bytes the artifact's body is, held to the same session and user
+/// as [`read_session_scoped`], so a size never tells of another's artifact.
+pub fn session_scoped_size(
+    store: &dyn ArtifactStore,
+    agent_id: &str,
+    id: &ArtifactId,
+) -> Result<Option<u64>> {
+    session_scoped_metadata(store, agent_id, id)?;
+    store.body_size(agent_id, id)
+}
+
+/// The artifact's descriptor, held to the same session and user as
+/// [`read_session_scoped`], without reading its body.
+pub fn session_scoped_metadata(
+    store: &dyn ArtifactStore,
+    agent_id: &str,
+    id: &ArtifactId,
+) -> Result<Option<ArtifactDescriptor>> {
     let descriptor = store.metadata(agent_id, id)?;
     if let Some(owner) = descriptor.as_ref().and_then(|d| d.session_id.as_deref()) {
         let ambient = ambient_artifact_scope();
@@ -79,7 +101,7 @@ pub fn read_session_scoped(
             return Err(eyre!("artifact {id} not found or expired"));
         }
     }
-    Ok((store.read(agent_id, id)?, descriptor))
+    Ok(descriptor)
 }
 
 /// Cap on each object key quoted in a shape description.
