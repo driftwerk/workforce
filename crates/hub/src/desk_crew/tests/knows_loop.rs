@@ -1131,15 +1131,12 @@ async fn allan_reading_a_boss_run_session_of_the_persons_own_tickets_then_works_
             "the caveated exchange: {}",
             answered[0]
         );
-        for (said, (tool, _)) in answered[1..5].iter().zip(own_work("caveated")) {
+        // The agent's own note runs too, tagged with what the turn read
+        // (DW-826).
+        for (said, (tool, _)) in answered[1..].iter().zip(own_work("caveated")) {
             assert!(unheld(said), "{tool} is held after a caveated read: {said}");
             assert!(ran(tool, said), "{tool} ran after a caveated read: {said}");
         }
-        assert!(
-            answered[5].contains("later turns trust"),
-            "a note after outside content is held as persistence: {}",
-            answered[5]
-        );
     })
     .await;
 }

@@ -1,4 +1,5 @@
 pub mod classifier;
+mod commands;
 pub mod credential_refs;
 pub mod external_content;
 pub mod guarded_tool;

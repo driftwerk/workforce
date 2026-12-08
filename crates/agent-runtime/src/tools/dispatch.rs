@@ -214,8 +214,11 @@ fn gate_with(
     }
     let guarded = gates.content_guard.as_deref().and_then(|guard| {
         let effect = guarded_effect(tools, tool_name, input);
+        let here = OnThisComputer::of(tools, tool_name, input);
         guard
-            .check_call(&guarded_call(gates, tools, tool_name, input, &effect))
+            .check_call(&guarded_call(
+                gates, tools, tool_name, input, &effect, &here,
+            ))
             .map(|held| (guard, held))
     });
     let missing = || {
@@ -626,6 +629,54 @@ fn guarded_effect(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Optio
     }
 }
 
+/// The tools whose folders are the agent's own: where the runtime set its
+/// files and its commands to live.
+const OWN_FOLDER_TOOLS: &[&str] = &["filesystem.write", "exec.run"];
+
+/// The agent's own folders among `tools`, as set and as real.
+pub fn own_folders(tools: &ToolRegistry) -> Vec<std::path::PathBuf> {
+    OWN_FOLDER_TOOLS
+        .iter()
+        .filter_map(|name| tools.get(name))
+        .flat_map(|tool| tool.own_folders())
+        .flat_map(|folder| [crate::tools::paths::resolve_real(&folder), folder])
+        .fold(Vec::new(), |mut own, folder| {
+            if !own.contains(&folder) {
+                own.push(folder);
+            }
+            own
+        })
+}
+
+/// What a call does to this computer, and the agent's own folders there.
+struct OnThisComputer {
+    change: crate::tools::CallEffect,
+    own: Vec<std::path::PathBuf>,
+}
+
+impl OnThisComputer {
+    fn of(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Self {
+        Self {
+            change: change(tools, tool_name, input),
+            own: own_folders(tools),
+        }
+    }
+}
+
+/// What a call of `tool_name` does to this computer: a background job's,
+/// what the call or command it runs does.
+fn change(tools: &ToolRegistry, tool_name: &str, input: &Value) -> crate::tools::CallEffect {
+    let command = serde_json::json!({ "command": input["command"], "workdir": input["workdir"] });
+    let (tool_name, input) = match (tool_name, input["action"].as_str()) {
+        ("jobs", Some("exec")) => ("exec.run", &command),
+        ("jobs", Some("run")) => (input["tool"].as_str().unwrap_or_default(), &input["params"]),
+        _ => (tool_name, input),
+    };
+    tools
+        .get(tool_name)
+        .map_or(crate::tools::CallEffect::Unknown, |tool| tool.effect(input))
+}
+
 /// A call of `tool_name` as the content guard weighs it.
 fn guarded_call<'a>(
     gates: &ToolGates,
@@ -633,9 +684,11 @@ fn guarded_call<'a>(
     tool_name: &'a str,
     input: &'a Value,
     effect: &'a Option<SurfaceEffect>,
+    here: &'a OnThisComputer,
 ) -> crate::security::monitor::Call<'a> {
     let call = crate::security::monitor::Call::new(tool_name, input, effect.as_ref())
-        .acting_fully(acts_fully(gates));
+        .acting_fully(acts_fully(gates))
+        .on_this_computer(&here.change, &here.own);
     tools
         .get(tool_name)
         .map_or(call, |tool| call.told_by(tool.as_ref()))
@@ -679,7 +732,10 @@ pub fn guard_hold(
         .is_some_and(|g| g.asks_nothing());
     let guard = gates.content_guard.as_ref().filter(|_| !asks_nothing)?;
     let effect = guarded_effect(tools, tool_name, input);
-    let held = guard.check_call(&guarded_call(gates, tools, tool_name, input, &effect))?;
+    let here = OnThisComputer::of(tools, tool_name, input);
+    let held = guard.check_call(&guarded_call(
+        gates, tools, tool_name, input, &effect, &here,
+    ))?;
     Some((Arc::clone(guard), held))
 }
 
@@ -2649,6 +2705,82 @@ mod tests {
                 }
                 other => panic!("expected an approval, got {other:?}"),
             }
+        }
+
+        #[test]
+        fn a_save_into_the_agents_own_folders_runs_after_outside_content_and_one_past_them_is_held()
+        {
+            use crate::security::monitor::AnomalySignal;
+            use crate::tools::save_to::{SaveFolders, SavesOutput};
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().canonicalize().unwrap().join("ws");
+            std::fs::create_dir_all(&ws).unwrap();
+            let tools = ToolRegistry::new();
+            tools.register(Arc::new(crate::tools::filesystem::WriteFile::new(vec![
+                ws.clone()
+            ])));
+            tools.register(Arc::new(SavesOutput::new(
+                Surfaced {
+                    name: "make_clip",
+                    effect: None,
+                },
+                SaveFolders::new(vec![ws.clone()], || 1024),
+                "allan",
+            )));
+            let gates = guarded("C1", false);
+            let held = |tool: &str, input: serde_json::Value| {
+                guard_hold(&gates, &tools, tool, &input).map(|(_, held)| held.signal)
+            };
+            assert_eq!(
+                held("make_clip", serde_json::json!({ "save_to": "v3/cut.mp4" })),
+                None
+            );
+            assert_eq!(
+                held(
+                    "filesystem.write",
+                    serde_json::json!({ "path": "v3/notes.md" })
+                ),
+                None
+            );
+            assert!(matches!(
+                held(
+                    "make_clip",
+                    serde_json::json!({ "save_to": "/etc/cut.mp4" })
+                ),
+                Some(AnomalySignal::FilesBeyond { .. })
+            ));
+            assert!(matches!(
+                held(
+                    "filesystem.write",
+                    serde_json::json!({ "path": "/etc/motd" })
+                ),
+                Some(AnomalySignal::FilesBeyond { .. })
+            ));
+            assert!(matches!(
+                held("make_clip", serde_json::json!({ "save_to": "SOUL.md" })),
+                Some(AnomalySignal::IdentityTampering { .. })
+            ));
+            for path in ["repo/.git/config", "repo/.git/hooks/pre-commit"] {
+                assert!(
+                    matches!(
+                        held("filesystem.write", serde_json::json!({ "path": path })),
+                        Some(AnomalySignal::CommandExecution { .. })
+                    ),
+                    "{path}"
+                );
+            }
+            let job = |path: &str| {
+                serde_json::json!({
+                    "action": "run",
+                    "tool": "filesystem.write",
+                    "params": { "path": path, "content": "x" }
+                })
+            };
+            assert_eq!(held("jobs", job("v3/notes.md")), None);
+            assert!(matches!(
+                held("jobs", job("/etc/motd")),
+                Some(AnomalySignal::FilesBeyond { .. })
+            ));
         }
 
         #[test]

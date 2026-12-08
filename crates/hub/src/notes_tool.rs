@@ -293,6 +293,16 @@ pub struct NotesTool {
     resolved: Option<crate::resolved_config::ConfigCell>,
 }
 
+/// `content` as a note file keeps it: marked with what outside content the
+/// turn had read ([`provenance_tag`](workforce_agent::security::monitor::provenance_tag)),
+/// as a stored note is tagged with it.
+fn marked(content: &str) -> String {
+    match workforce_agent::security::monitor::provenance_tag() {
+        Some(tag) => format!("{content} [{tag}]"),
+        None => content.to_string(),
+    }
+}
+
 impl NotesTool {
     pub fn new(workspace: PathBuf) -> Self {
         Self {
@@ -401,10 +411,13 @@ impl NotesTool {
         };
 
         let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let tags = vec![
+        let tags = [
             format!("source:{}", source.as_str()),
-            format!("date:{}", date),
-        ];
+            format!("date:{date}"),
+        ]
+        .into_iter()
+        .chain(workforce_agent::security::monitor::provenance_tag())
+        .collect();
 
         let mut memory = Memory::new(content, layer, self.agent_id.clone())
             .with_tags(tags)
@@ -559,7 +572,7 @@ impl Tool for NotesTool {
                     .await;
 
                 if !stored {
-                    mgr.append_daily(&content)?;
+                    mgr.append_daily(&marked(&content))?;
                 }
 
                 Ok(ToolResult::success(
@@ -733,7 +746,7 @@ impl Tool for NotesTool {
                     .await;
 
                 if !stored {
-                    mgr.append_daily(&content)?;
+                    mgr.append_daily(&marked(&content))?;
                 }
 
                 Ok(ToolResult::success(
@@ -1393,6 +1406,62 @@ mod tests {
             )
             .await,
             EpisodicDay::Absent
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_kept_after_outside_content_is_tagged_with_what_the_turn_read() {
+        use workforce_agent::security::monitor::{ContentGuard, PROVENANCE_TAG};
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn MemoryStore> = Arc::new(InMemoryStore::new());
+        let tool = NotesTool::with_store(
+            dir.path().to_path_buf(),
+            Arc::clone(&store),
+            AgentId::new("allan"),
+        );
+        let write = |content: &str| {
+            tool.execute(serde_json::json!({ "action": "write_daily", "content": content }))
+        };
+        let guard = Arc::new(ContentGuard::default());
+        workforce_agent::runner::with_content_guard(Some(Arc::clone(&guard)), write("before"))
+            .await
+            .unwrap();
+        guard.on_untrusted_content("web.search");
+        workforce_agent::runner::with_content_guard(Some(guard), write("after"))
+            .await
+            .unwrap();
+        let kept = store.list(MemoryFilter::system_unscoped()).await.unwrap();
+        let tags = |content: &str| {
+            kept.iter()
+                .find(|memory| memory.content == content)
+                .map(|memory| memory.tags.clone())
+                .unwrap_or_else(|| panic!("{content} was not kept"))
+        };
+        assert!(!tags("before")
+            .iter()
+            .any(|tag| tag.starts_with(PROVENANCE_TAG)));
+        assert!(tags("after").contains(&"after_outside:web.search".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_note_kept_in_a_file_after_outside_content_is_marked_with_what_the_turn_read() {
+        use workforce_agent::security::monitor::ContentGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = NotesTool::new(dir.path().to_path_buf());
+        let guard = Arc::new(ContentGuard::default());
+        guard.on_untrusted_content("web.search");
+        let written = workforce_agent::runner::with_content_guard(
+            Some(guard),
+            tool.execute(serde_json::json!({ "action": "write_daily", "content": "as it said" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.output["store"], "file");
+        let path = MemoryManager::new(dir.path()).daily_note_path();
+        let kept = std::fs::read_to_string(path).unwrap();
+        assert!(
+            kept.contains("as it said [after_outside:web.search]"),
+            "{kept}"
         );
     }
 
