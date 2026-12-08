@@ -2058,7 +2058,11 @@ impl CrewHub {
                 .as_ref()
                 .and_then(|v| v.pending.as_ref())
                 .is_some_and(|p| p.id == approval);
-            return (!open).then(|| (ClosedBy::Session, "Its request was answered.".into()));
+            return (!open).then(|| {
+                self.desk
+                    .answered_by(approval)
+                    .unwrap_or_else(|| (ClosedBy::Session, "Its request was answered.".into()))
+            });
         }
         let accounts = o.is_some_and(|o| o.updates.close_from_accounts);
         if accounts && i.said() && matches!(i.kind, OpenKind::Ask | OpenKind::Confirm) {

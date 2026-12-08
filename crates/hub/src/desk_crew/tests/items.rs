@@ -671,17 +671,21 @@ async fn a_request_left_to_the_person_closes_as_they_answer_it() {
             .into_iter()
             .find(|i| i.dedupe_key == key)
             .unwrap();
-        d.decide(s.id, pending.id, workforce_desk::model::Decision::Deny, Some(By::you()))
-            .unwrap();
-        asked.await.unwrap();
-        let closed = eventually("closed as answered", async || {
-            d.store()
-                .open_item(item.id)
-                .await
+        // Answered off the runtime, so Desk's own close of its item never
+        // runs: the crew's look, seeing the request cleared first, closes
+        // it as the person's answer.
+        let answering = d.clone();
+        std::thread::spawn(move || {
+            answering
+                .decide(s.id, pending.id, workforce_desk::model::Decision::Deny, Some(By::you()))
                 .unwrap()
-                .filter(|i| i.state == OpenState::Closed)
         })
-        .await;
+        .join()
+        .unwrap();
+        crew.look_at_items().await;
+        asked.await.unwrap();
+        let closed = d.store().open_item(item.id).await.unwrap().unwrap();
+        assert_eq!(closed.state, OpenState::Closed);
         assert_eq!(
             (closed.closed_by, closed.closed_why.as_deref()),
             (Some(ClosedBy::Person), Some("You answered it."))

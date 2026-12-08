@@ -18,6 +18,7 @@ use crate::crew::By;
 use crate::floor::{Answer, DecideRef, TurnOp};
 use crate::limit::TurnFailure;
 use crate::model::{Decision, Engine, NewSession, SessionState};
+use crate::open_item::ClosedBy;
 use crate::store::{build_pool, DeskStore};
 
 /// A stand-in `codex`: as `app-server --listen unix://…` it says where it
@@ -221,6 +222,7 @@ async fn codex_asks_are_answered_from_desk_and_go_when_answered_anywhere() {
         let answer = next_sent(&mut ws, |v| v.get("result").is_some()).await;
         assert_eq!(answer, json!({"id": 0, "result": {"decision": "cancel"}}));
         assert!(d.view(s.id).unwrap().pending.is_none());
+        assert_eq!(d.answered_by(p.id), Some((ClosedBy::Boss, "Crew answered it.".into())));
         assert!(
             matches!(d.decide(s.id, p.id, Decision::Allow, you()), Err(DeskError::Conflict(_))),
             "answered once"
@@ -250,6 +252,7 @@ async fn codex_asks_are_answered_from_desk_and_go_when_answered_anywhere() {
                 "request {n}"
             );
             d.decide(s.id, p.id, Decision::Cancel, you()).unwrap();
+            assert_eq!(d.answered_by(p.id), Some((ClosedBy::Person, "You answered it.".into())));
             next_sent(&mut ws, |v| v["id"] == n).await;
             say(&mut ws, json!({"method": "serverRequest/resolved",
                 "params": {"threadId": "t1", "requestId": n}})).await;
@@ -259,10 +262,12 @@ async fn codex_asks_are_answered_from_desk_and_go_when_answered_anywhere() {
         // Answered in the terminal: it goes from Desk too.
         say(&mut ws, ask(1, None)).await;
         until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.answerable)).await;
-        assert_eq!(d.view(s.id).unwrap().pending.unwrap().choices.len(), 4, "unlisted: all four");
+        let p = d.view(s.id).unwrap().pending.unwrap();
+        assert_eq!(p.choices.len(), 4, "unlisted: all four");
         say(&mut ws, json!({"method": "serverRequest/resolved",
             "params": {"threadId": "t1", "requestId": 1}})).await;
         until(|| d.view(s.id).unwrap().pending.is_none()).await;
+        assert_eq!(d.answered_by(p.id), None, "not answered here");
         assert_eq!(d.view(s.id).unwrap().state, SessionState::Working);
 
         // Two at once: each goes when its own is answered.
@@ -508,6 +513,7 @@ async fn a_codex_question_shows_its_words_until_the_terminal_answers_it() {
                 "note": {"answers": ["Fixes the invite emails."]}}}})
         );
         assert!(d.view(s.id).unwrap().pending.is_none(), "answered");
+        assert_eq!(d.answered_by(p.id), Some((ClosedBy::Boss, "Crew answered it.".into())));
         say(&mut ws, json!({"method": "serverRequest/resolved", "params": {"threadId": "t1", "requestId": 6}})).await;
 
         // A secret is the person's to type, always.
