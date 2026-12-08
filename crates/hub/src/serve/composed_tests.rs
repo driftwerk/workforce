@@ -6450,14 +6450,7 @@ async fn after_a_web_read_everyday_tools_run_and_ways_out_are_still_held() {
     register_advisor_tool(&service);
     let guard = ContentGuard::new(ContentScope::delivering_to(Some("C1")));
     guard.read_outside("see https://docs.example/page", "web.fetch");
-    // The agent's own folders, as the gate takes them from its file and
-    // command tools.
-    let own = ["filesystem.write", "exec.run"]
-        .into_iter()
-        .filter_map(|tool| service.tools.get(tool))
-        .flat_map(|tool| tool.own_folders())
-        .flat_map(|folder| [workforce_agent::tools::paths::resolve_real(&folder), folder])
-        .collect::<Vec<_>>();
+    let own = workforce_agent::tools::dispatch::own_folders(&service.tools);
     let workspace = own.first().cloned().expect("exec.run has a workspace");
     let weigh = |tool: &str, input: serde_json::Value| {
         let registered = service.tools.get(tool).unwrap_or_else(|| panic!("{tool}"));

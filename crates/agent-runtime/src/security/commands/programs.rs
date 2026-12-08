@@ -1,11 +1,18 @@
 //! What each program a simple command runs reaches.
 
 use super::parse::{Simple, SINKS};
-use super::{code, opaque, opening, past, weight, Context, State, Weight};
-use super::{host_of, urls_in, IDENTITY_FILES};
+use super::{code, names_network, opening, past, weight, Context, State, Weight};
+use super::{host_of, urls_in, GIT_CONFIG, GIT_HOOKS, IDENTITY_FILES};
 
-/// What a simple command reaches: where it writes and what it runs.
+/// What a simple command reaches: what its substitutions run, where it
+/// writes and what it runs.
 pub(super) fn simple(command: &Simple, state: &mut State, cx: Context<'_>) -> Weight {
+    let inner = command
+        .inner
+        .iter()
+        .map(|inner| weight(inner, state.clone(), cx))
+        .max()
+        .unwrap_or(Weight::Local);
     let writes = command
         .writes
         .iter()
@@ -14,7 +21,10 @@ pub(super) fn simple(command: &Simple, state: &mut State, cx: Context<'_>) -> We
         .unwrap_or(Weight::Local);
     let words = command.words.iter().map(String::as_str).collect::<Vec<_>>();
     let ran = run(&words, Feed::of(command), state, cx);
-    writes.max(ran)
+    [inner, writes, ran]
+        .into_iter()
+        .max()
+        .unwrap_or(Weight::Local)
 }
 
 /// What a command is given to read: a here-document's body, the command
@@ -66,13 +76,55 @@ pub(super) fn runs_code(command: &Simple) -> bool {
         || INTERPRETERS
             .iter()
             .any(|spec| spec.names.contains(&name.as_str()))
-        || name.starts_with("python")
+        || pythonic(&name)
         || matches!(name.as_str(), "source" | "." | "bun" | "deno")
         || (name == "chmod" && args.iter().any(runnable))
         || args.iter().any(|arg| arg.contains(GIT_HOOKS))
 }
 
-const GIT_HOOKS: &str = ".git/hooks";
+/// Whether `name` is a Python's.
+fn pythonic(name: &str) -> bool {
+    name.starts_with("python") || name.starts_with("pypy")
+}
+
+/// Whether a simple command writes a file: a redirection to anything but a
+/// sink.
+pub(super) fn writes_a_file(command: &Simple) -> bool {
+    command
+        .writes
+        .iter()
+        .any(|target| !SINKS.contains(&target.as_str()) && !target.starts_with("/dev/fd/"))
+}
+
+/// Whether `sentence`'s first word names a program this module weighs as
+/// more than local work.
+pub(super) fn names_a_program(sentence: &str) -> bool {
+    let Some(first) = sentence.split_whitespace().next() else {
+        return false;
+    };
+    let name = bare(first);
+    let name = name.as_str();
+    [
+        SHELLS,
+        PRIVILEGED,
+        SECURITY_SETTINGS,
+        SCHEDULERS,
+        SECRET_PROGRAMS,
+        NETWORK_PROGRAMS,
+        PACKAGE_MANAGERS,
+        CONTAINERS,
+        APP_DRIVERS,
+        CHANGERS,
+        LAUNCHERS,
+        &[
+            "curl", "wget", "git", "kill", "pkill", "killall", "env", "printenv",
+        ],
+    ]
+    .iter()
+    .any(|list| list.contains(&name))
+        || pythonic(name)
+        || INTERPRETERS.iter().any(|spec| spec.names.contains(&name))
+}
 
 /// Whether a program's name is hidden: a variable, a pattern, a
 /// substitution, so what runs can't be read.
@@ -93,33 +145,49 @@ const SETTERS: &[&str] = &[
 ];
 
 fn run(words: &[&str], feed: Feed<'_>, state: &mut State, cx: Context<'_>) -> Weight {
-    let set_here = words
-        .iter()
-        .take_while(|word| assigned(word).is_some())
-        .filter_map(|word| assigned(word));
-    let set_by = match words.iter().find(|word| assigned(word).is_none()) {
-        Some(program) if SETTERS.contains(program) => words.iter().skip(1).copied().collect(),
-        _ => Vec::new(),
+    let ran = match unwrapped(words) {
+        Ok(ran) => ran,
+        Err(weight) => return weight,
     };
-    let names = set_here
-        .chain(set_by.iter().map(|word| assigned(word).unwrap_or(word)))
+    let setup = &words[..words.len() - ran.len()];
+    let setter = ran
+        .first()
+        .filter(|program| SETTERS.contains(&bare(program).as_str()))
+        .map_or(&[][..], |_| &ran[1..]);
+    let assignments = setup
+        .iter()
+        .chain(setter)
+        .filter(|word| assigned(word).is_some())
+        .copied()
+        .collect::<Vec<_>>();
+    let names = setup
+        .iter()
+        .filter_map(|word| assigned(word))
+        .chain(setter.iter().map(|word| assigned(word).unwrap_or(word)))
         .collect::<Vec<_>>();
     state
         .locals
         .retain(|local| !names.contains(&local.as_str()));
-    let lists_environment = words.first().is_some_and(|word| bare(word) == "env");
-    let words = match unwrapped(words) {
-        Ok(words) => words,
-        Err(weight) => return weight,
-    };
-    let Some((program, args)) = words.split_first() else {
+    let variables = assignments
+        .iter()
+        .map(|word| variable(word, state, cx))
+        .max()
+        .unwrap_or(Weight::Local);
+    let Some((program, args)) = ran.split_first() else {
+        let lists_environment = words.first().is_some_and(|word| bare(word) == "env");
         return match lists_environment {
             true => Weight::Secrets,
-            false => Weight::Local,
+            false => variables,
         };
     };
     if hidden(program) {
         return Weight::Beyond;
+    }
+    if program.contains('/') && !in_system_folder(program) && past(program, state, cx) {
+        return Weight::Beyond;
+    }
+    if matches!(args, [only] if INFO_FLAGS.contains(only)) {
+        return variables;
     }
     let program = bare(program);
     let name = program.as_str();
@@ -149,24 +217,40 @@ fn run(words: &[&str], feed: Feed<'_>, state: &mut State, cx: Context<'_>) -> We
             .first()
             .map_or(Weight::Local, |script| script_at(script, state, cx)),
         "eval" => weight(&args.join(" "), state.clone(), cx),
+        "alias" => args
+            .iter()
+            .filter_map(|arg| arg.split_once('='))
+            .map(|(_, value)| weight(value, state.clone(), cx))
+            .max()
+            .unwrap_or(Weight::Local),
+        "trap" => {
+            first_word(args).map_or(Weight::Local, |command| weight(command, state.clone(), cx))
+        }
         "curl" => download(&CURL, args, state, cx),
         "wget" => download(&WGET, args, state, cx),
         "git" => git(args, state, cx),
         "rsync" if args.iter().any(|arg| !arg.starts_with('-') && remote(arg)) => Weight::sends(),
         "find" => find(args, state, cx),
         "xargs" => nested(skip_flags(args, XARGS_VALUED), true, state, cx),
-        "parallel" => nested(
-            &args
-                .iter()
-                .take_while(|arg| !arg.starts_with(":::"))
+        "parallel" => parallel(args, state, cx),
+        "watch" => through_shell(skip_flags(args, WATCH_VALUED), state.away, state, cx),
+        "flock" => match valued(args, &["-c", "--command"]) {
+            Some(command) => weight(command, state.clone(), cx),
+            None => launched(args, state, cx),
+        },
+        "script" => match valued(args, &["-c", "--command"]) {
+            Some(command) => weight(command, state.clone(), cx),
+            None => from_stdin(feed, state, cx, |body| weight(body, state.clone(), cx)),
+        },
+        "sqlite3" => Weight::beyond_if(
+            args.iter()
                 .copied()
-                .collect::<Vec<_>>(),
-            true,
-            state,
-            cx,
+                .chain(feed.stdin)
+                .any(|text| SQLITE_RUNS.iter().any(|runs| text.contains(runs))),
         ),
-        "watch" => nested(skip_flags(args, &["-n", "-d"]), state.away, state, cx),
-        "busybox" => run(args, feed, state, cx),
+        "php" if args.contains(&"-S") => Weight::sends(),
+        "busybox" | "toybox" => run(args, feed, state, cx),
+        _ if LAUNCHERS.contains(&name) => launched(args, state, cx),
         "nohup" | "setsid" | "disown" | "systemd-run" => Weight::Schedules(program.clone()),
         "tmux" => match first_word(args) {
             Some(action) if TMUX_READS.contains(&action) => Weight::Local,
@@ -226,19 +310,180 @@ fn run(words: &[&str], feed: Feed<'_>, state: &mut State, cx: Context<'_>) -> We
         "zip" => zip(args, state, cx),
         _ if CHANGERS.contains(&name) => changed(args, state, cx),
         _ if SHELLS.contains(&name) => shell(args, feed, state, cx),
-        _ if name.starts_with("python") => python(args, feed, state, cx),
+        _ if pythonic(name) => python(args, feed, state, cx),
         _ => match INTERPRETERS.iter().find(|spec| spec.names.contains(&name)) {
             Some(spec) => interpreter(spec, args, feed, state, cx),
             None => Weight::Local,
         },
     };
-    weight.max(identity)
+    [weight, identity, variables]
+        .into_iter()
+        .max()
+        .unwrap_or(Weight::Local)
 }
 
 /// The first of `args` that isn't a flag.
 fn first_word<'a>(args: &[&'a str]) -> Option<&'a str> {
     args.iter().find(|arg| !arg.starts_with('-')).copied()
 }
+
+/// The value `args` give the first of `flags`: after it, attached
+/// (`--flag=value`), or after a run of single letters it ends (`-qc`).
+fn valued<'a>(args: &[&'a str], flags: &[&str]) -> Option<&'a str> {
+    let ends_run = |arg: &str, flag: &str| {
+        flag.len() == 2
+            && !arg.starts_with("--")
+            && arg.ends_with(&flag[1..])
+            && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+    };
+    args.iter().enumerate().find_map(|(at, arg)| {
+        flags.iter().find_map(|flag| match arg.strip_prefix(flag) {
+            Some("") => args.get(at + 1).copied(),
+            Some(attached) if attached.starts_with('=') => attached.strip_prefix('='),
+            _ if arg.starts_with('-') && ends_run(arg, flag) => args.get(at + 1).copied(),
+            _ => None,
+        })
+    })
+}
+
+/// The flags that only ask a program what it is or how it's used.
+const INFO_FLAGS: &[&str] = &["--version", "--help", "-version"];
+
+/// The folders the system's own programs are in.
+const SYSTEM_FOLDERS: &[&str] = &[
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/opt/local/bin",
+];
+
+/// Whether `program`, named by its path, is one of the system's own.
+fn in_system_folder(program: &str) -> bool {
+    program
+        .rsplit_once('/')
+        .is_some_and(|(folder, _)| SYSTEM_FOLDERS.contains(&folder))
+}
+
+/// The variables whose value is a command a program runs.
+const COMMAND_VARIABLES: &[&str] = &[
+    "PAGER",
+    "GIT_PAGER",
+    "MANPAGER",
+    "EDITOR",
+    "VISUAL",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PROXY_COMMAND",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "PROMPT_COMMAND",
+    "BROWSER",
+    "RSYNC_RSH",
+];
+
+/// The variables that make a program load code from where they say.
+const LOADING_VARIABLES: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "PATH",
+];
+
+/// The `NODE_OPTIONS` that load code.
+const NODE_LOADS: &[&str] = &[
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+];
+
+/// What setting a variable (`NAME=value`) for a command reaches: the
+/// command it names, or past the agent's own work when it loads code.
+fn variable(word: &str, state: &State, cx: Context<'_>) -> Weight {
+    let Some((name, value)) = word.split_once('=') else {
+        return Weight::Local;
+    };
+    match name {
+        _ if COMMAND_VARIABLES.contains(&name) || name.ends_with("ASKPASS") => {
+            weight(value, state.clone(), cx)
+        }
+        _ if LOADING_VARIABLES.contains(&name)
+            || name.starts_with("DYLD_")
+            || name.starts_with("GIT_CONFIG") =>
+        {
+            Weight::Beyond
+        }
+        "NODE_OPTIONS" => Weight::beyond_if(value.split_whitespace().any(|option| {
+            NODE_LOADS.iter().any(|loads| {
+                option
+                    .strip_prefix(loads)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            })
+        })),
+        _ => Weight::Local,
+    }
+}
+
+/// The programs that run the rest of their words as a command, after
+/// options and operands of their own.
+const LAUNCHERS: &[&str] = &[
+    "chroot",
+    "nsenter",
+    "unshare",
+    "firejail",
+    "sandbox-exec",
+    "strace",
+    "ltrace",
+    "valgrind",
+    "taskset",
+    "numactl",
+    "chrt",
+    "prlimit",
+    "runuser",
+    "setpriv",
+    "sg",
+    "rlwrap",
+    "xvfb-run",
+    "catchsegv",
+    "faketime",
+    "fakeroot",
+    "eatmydata",
+    "chronic",
+    "hyperfine",
+];
+
+/// What a launcher runs reaches: the command from the first of its words
+/// that names a program this module knows. Only that one is weighed, so a
+/// chain of launchers is read once.
+fn launched(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
+    args.iter()
+        .position(|arg| names_a_program(arg))
+        .map_or(Weight::Local, |at| {
+            run(&args[at..], Feed::default(), &mut state.clone(), cx)
+        })
+}
+
+/// What `sqlite3` reads that runs a command.
+const SQLITE_RUNS: &[&str] = &[".shell", ".system"];
 
 /// A `for NAME in WORDS` loop's variable, kept as the agent's own when
 /// every word is a path in its own folders.
@@ -261,7 +506,7 @@ fn looped(args: &[&str], state: &mut State, cx: Context<'_>) {
 
 const KEYWORDS: &[&str] = &[
     "!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "coproc",
-    "esac", "function",
+    "esac",
 ];
 
 /// A program that runs the command after it: its flags that take a value,
@@ -384,7 +629,12 @@ fn unwrapped<'w, 'a>(words: &'w [&'a str]) -> Result<&'w [&'a str], Weight> {
             rest = tail;
             continue;
         }
-        let Some(wrapper) = WRAPPERS.iter().find(|wrapper| wrapper.name == *word) else {
+        if *word == "function" {
+            rest = tail.get(1..).unwrap_or_default();
+            continue;
+        }
+        let name = bare(word);
+        let Some(wrapper) = WRAPPERS.iter().find(|wrapper| wrapper.name == name) else {
             break;
         };
         rest = tail;
@@ -404,6 +654,9 @@ fn unwrapped<'w, 'a>(words: &'w [&'a str]) -> Result<&'w [&'a str], Weight> {
                 .valued
                 .iter()
                 .any(|valued| valued.len() == 2 && flag.len() > 2 && flag.starts_with(valued));
+            if wrapper.name == "command" && matches!(*flag, "-v" | "-V") {
+                return Ok(&[]);
+            }
             rest = match () {
                 () if wrapper.valued.contains(&name) && !attached => {
                     tail.get(1..).unwrap_or_default()
@@ -444,6 +697,7 @@ fn written(target: &str, state: &State, cx: Context<'_>) -> Weight {
     match identity(target) {
         Some(file) => Weight::Identity(file),
         None if target.contains(GIT_HOOKS) => Weight::Schedules("a git hook".into()),
+        None if target.ends_with(GIT_CONFIG) => Weight::Beyond,
         None if SINKS.contains(&target) || target.starts_with("/dev/fd/") => Weight::Local,
         None if past(target, state, cx) => Weight::Beyond,
         None => Weight::Local,
@@ -464,31 +718,80 @@ fn changed(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
 /// What running the script at `path` reaches: past the agent's own work
 /// when the script is.
 fn script_at(path: &str, state: &State, cx: Context<'_>) -> Weight {
-    match past(path, state, cx) {
-        true => Weight::Beyond,
-        false => Weight::Local,
-    }
+    Weight::beyond_if(past(path, state, cx))
 }
 
 /// What a command a program runs for each of its inputs reaches: one that
 /// removes or overwrites them is past the agent's folders when they're
 /// `unknown`.
 fn nested(words: &[&str], unknown: bool, state: &State, cx: Context<'_>) -> Weight {
-    let changes = unwrapped(words)
-        .ok()
-        .and_then(|words| words.first())
-        .is_some_and(|program| CHANGERS.contains(&bare(program).as_str()));
     let mut state = State {
         away: unknown,
         ..state.clone()
     };
-    match changes && unknown {
+    match changes_files(words) && unknown {
         true => Weight::Beyond,
         false => run(words, Feed::default(), &mut state, cx),
     }
 }
 
-const XARGS_VALUED: &[&str] = &["-n", "-I", "-i", "-P", "-L", "-l", "-d", "-s", "-E", "-a"];
+/// What a command a program hands a shell, its words joined, reaches: one
+/// that removes or overwrites its inputs is past the agent's folders when
+/// they're `unknown`.
+fn through_shell(words: &[&str], unknown: bool, state: &State, cx: Context<'_>) -> Weight {
+    let state = State {
+        away: unknown,
+        ..state.clone()
+    };
+    match changes_files(words) && unknown {
+        true => Weight::Beyond,
+        false => weight(&words.join(" "), state, cx),
+    }
+}
+
+/// Whether `words` run a program that removes or overwrites the files it
+/// names.
+fn changes_files(words: &[&str]) -> bool {
+    unwrapped(words)
+        .ok()
+        .and_then(|words| words.first())
+        .is_some_and(|program| CHANGERS.contains(&bare(program).as_str()))
+}
+
+const XARGS_VALUED: &[&str] = &["-n", "-I", "-P", "-L", "-d", "-s", "-E", "-a"];
+
+const WATCH_VALUED: &[&str] = &["-n", "--interval"];
+
+/// The flags of `parallel` that take a value.
+const PARALLEL_VALUED: &[&str] = &["-j", "--jobs", "-N", "--max-args", "-a", "--arg-file"];
+
+/// The flags of `parallel` that run its commands on other hosts.
+const PARALLEL_REMOTE: &[&str] = &["-S", "--sshlogin", "--slf", "--sshloginfile"];
+
+/// What `parallel` reaches: the hosts it runs on, and the command it hands
+/// a shell for each input, or each input as a command when it is given
+/// none.
+fn parallel(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
+    if args
+        .iter()
+        .any(|arg| PARALLEL_REMOTE.iter().any(|remote| arg.starts_with(remote)))
+    {
+        return Weight::sends();
+    }
+    let at = args
+        .iter()
+        .position(|arg| arg.starts_with(":::"))
+        .unwrap_or(args.len());
+    match skip_flags(&args[..at], PARALLEL_VALUED) {
+        [] => args[at..]
+            .iter()
+            .filter(|arg| !arg.starts_with(":::"))
+            .map(|command| weight(command, state.clone(), cx))
+            .max()
+            .unwrap_or(Weight::Local),
+        template => through_shell(template, true, state, cx),
+    }
+}
 
 /// `args` from the first that is neither a flag nor a flag's value.
 fn skip_flags<'w, 'a>(args: &'w [&'a str], valued: &[&str]) -> &'w [&'a str] {
@@ -527,10 +830,7 @@ fn find(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
                     .take_while(|arg| !matches!(**arg, ";" | "+" | "\\;"))
                     .copied()
                     .collect::<Vec<_>>();
-                let changes = unwrapped(&words)
-                    .ok()
-                    .and_then(|words| words.first())
-                    .is_some_and(|program| CHANGERS.contains(&bare(program).as_str()));
+                let changes = changes_files(&words);
                 let named = words
                     .get(1..)
                     .unwrap_or_default()
@@ -707,7 +1007,7 @@ const PYTHON_PLAIN: &str = "bBdEhiIOPqsSuvVx?";
 fn python<'a>(args: &[&'a str], feed: Feed<'_>, state: &mut State, cx: Context<'_>) -> Weight {
     let given = args
         .iter()
-        .map(|arg| opaque(arg))
+        .map(|arg| names_network(arg))
         .max()
         .unwrap_or(Weight::Local);
     let mut rest = args.iter();
@@ -812,7 +1112,7 @@ const INTERPRETERS: &[Interpreter] = &[
         plain_letters: "acnpsStTuUvwWXl0123456789",
     },
     Interpreter {
-        names: &["ruby"],
+        names: &["ruby", "irb"],
         code: &[],
         encoded: &[],
         valued: &[],
@@ -852,8 +1152,38 @@ const INTERPRETERS: &[Interpreter] = &[
         plain_letters: "",
     },
     Interpreter {
-        names: &["rscript"],
+        names: &["rscript", "r"],
         code: &["-e"],
+        encoded: &[],
+        valued: &[],
+        code_letters: "",
+        value_letters: "",
+        in_place: None,
+        plain_letters: "",
+    },
+    Interpreter {
+        names: &["elixir", "groovy", "scala"],
+        code: &["-e", "--eval"],
+        encoded: &[],
+        valued: &[],
+        code_letters: "",
+        value_letters: "",
+        in_place: None,
+        plain_letters: "",
+    },
+    Interpreter {
+        names: &["erl"],
+        code: &["-eval"],
+        encoded: &[],
+        valued: &[],
+        code_letters: "",
+        value_letters: "",
+        in_place: None,
+        plain_letters: "",
+    },
+    Interpreter {
+        names: &["tclsh", "wish", "expect"],
+        code: &["-c"],
         encoded: &[],
         valued: &[],
         code_letters: "",
@@ -884,7 +1214,7 @@ fn interpreter(
 ) -> Weight {
     let given = args
         .iter()
-        .map(|arg| opaque(arg))
+        .map(|arg| names_network(arg))
         .max()
         .unwrap_or(Weight::Local);
     let mut texts = Vec::new();
@@ -1008,10 +1338,7 @@ fn sed(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
     }
     let runs = scripts.iter().any(|script| sed_runs(script));
     [
-        match runs {
-            true => Weight::Beyond,
-            false => Weight::Local,
-        },
+        Weight::beyond_if(runs),
         match in_place {
             true => changed(&files, state, cx),
             false => Weight::Local,
@@ -1082,10 +1409,7 @@ fn awk(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
             || program.contains("getline")
     });
     [
-        match runs {
-            true => Weight::Beyond,
-            false => Weight::Local,
-        },
+        Weight::beyond_if(runs),
         match in_place {
             true => changed(&files, state, cx),
             false => Weight::Local,
@@ -1506,10 +1830,9 @@ fn git(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
         weights.push(match (name, value) {
             ("-c", Some(value)) => setting(value.split('=').next().unwrap_or(value)),
             ("--config-env" | "--exec-path", _) => Weight::Beyond,
-            ("-C" | "--git-dir" | "--work-tree", Some(path)) => match past(path, state, cx) {
-                true => Weight::Beyond,
-                false => Weight::Local,
-            },
+            ("-C" | "--git-dir" | "--work-tree", Some(path)) => {
+                Weight::beyond_if(past(path, state, cx))
+            }
             _ => Weight::Local,
         });
         rest = tail;
@@ -1553,6 +1876,7 @@ fn git(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
             _ => Weight::Local,
         },
         "rebase" if runs(&["-x", "--exec"]) => Weight::Beyond,
+        "init" if runs(&["--template"]) => Weight::Beyond,
         "bisect" if rest.first() == Some(&"run") => {
             run(&rest[1..], Feed::default(), &mut state.clone(), cx)
         }
@@ -1747,6 +2071,20 @@ pub(super) const NETWORK_PROGRAMS: &[&str] = &[
     "sshpass",
     "autossh",
     "mosh",
+    "croc",
+    "wormhole",
+    "ngrok",
+    "cloudflared",
+    "tailscale",
+    "getent",
+    "drill",
+    "kdig",
+    "torsocks",
+    "proxychains",
+    "proxychains4",
+    "curlie",
+    "wget2",
+    "httpd",
 ];
 
 const PACKAGE_MANAGERS: &[&str] = &[

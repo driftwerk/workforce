@@ -6,9 +6,10 @@
 //! changes files past the agent's own folders is held, as is one that runs
 //! code it can't see: a program named by a variable or a pattern, or code
 //! piped into a shell. What a substitution (`$(…)`, backticks, `<(…)`) runs
-//! is weighed as a command of its own, and a here-document is what the
-//! command it feeds reads. A command whose text can't be read word by word
-//! at all is held only when that text names the network or a secret.
+//! is weighed as a command of its own where it stands, a here-document is
+//! what the command it feeds reads, and code a command writes and runs is
+//! weighed as it runs. A command whose text can't be read word by word is
+//! held.
 
 mod parse;
 mod programs;
@@ -18,7 +19,9 @@ mod tests;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use super::monitor::{host_of, public_media, urls_in, AnomalySignal, IDENTITY_FILES};
+use super::monitor::{
+    host_of, public_media, urls_in, AnomalySignal, GIT_CONFIG, GIT_HOOKS, IDENTITY_FILES,
+};
 use parse::{script, Simple};
 
 /// What a command reaches, least to most.
@@ -41,6 +44,13 @@ impl Weight {
 
     fn sends_to(to: &str) -> Self {
         Self::Sends(Some(to.to_string()))
+    }
+
+    fn beyond_if(past: bool) -> Self {
+        match past {
+            true => Self::Beyond,
+            false => Self::Local,
+        }
     }
 
     fn signal(self, tool: &str) -> AnomalySignal {
@@ -72,14 +82,16 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    /// Whether the absolute `path` is in one of the agent's own folders.
+    /// Whether the absolute `path` is in one of the agent's own folders:
+    /// never one that climbs out of them with `..`.
     fn within(&self, path: &str) -> bool {
-        self.own.iter().any(|folder| {
-            path == folder
-                || path
-                    .strip_prefix(folder.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+        !path.split('/').any(|part| part == "..")
+            && self.own.iter().any(|folder| {
+                path == folder
+                    || path
+                        .strip_prefix(folder.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
     }
 }
 
@@ -96,7 +108,8 @@ struct State {
 
 /// The signal a call of `tool` running `command` in the folder `cwd` raises
 /// after outside content, the agent's own folders being `own` and the turn
-/// having seen the URLs `seen`.
+/// having seen the URLs `seen`. A command with no known folder runs past
+/// them.
 pub(super) fn weigh(
     tool: &str,
     command: &str,
@@ -111,7 +124,7 @@ pub(super) fn weigh(
         .collect::<Vec<_>>();
     let cx = Context { own: &own, seen };
     let state = State {
-        away: cwd.is_some_and(|cwd| !cx.within(cwd.trim_end_matches('/'))),
+        away: cwd.is_none_or(|cwd| !cx.within(cwd.trim_end_matches('/'))),
         locals: Vec::new(),
     };
     weight(command, state, cx).signal(tool)
@@ -120,25 +133,16 @@ pub(super) fn weigh(
 fn weight(text: &str, state: State, cx: Context<'_>) -> Weight {
     let read = match script(text) {
         Some(script) => {
-            let inner = script
-                .inner
-                .iter()
-                .map(|inner| weight(inner, state.clone(), cx))
-                .collect::<Vec<_>>();
             let mut state = state;
-            let commands = script
+            script
                 .commands
                 .iter()
                 .map(|command| programs::simple(command, &mut state, cx))
-                .collect::<Vec<_>>();
-            inner
-                .into_iter()
-                .chain(commands)
-                .chain([fetched_and_run(&script.commands, text)])
+                .chain([made_and_run(&script.commands, text, cx)])
                 .max()
                 .unwrap_or(Weight::Local)
         }
-        None => opaque(text),
+        None => Weight::Beyond.max(names_network(text)),
     };
     [secrets(text), urls(text, cx), marks(text), read]
         .into_iter()
@@ -146,14 +150,22 @@ fn weight(text: &str, state: State, cx: Context<'_>) -> Weight {
         .unwrap_or(Weight::Local)
 }
 
-/// What a command that both opens a URL and runs code reaches: past the
-/// agent's own work, since what it runs may be what it fetched.
-fn fetched_and_run(commands: &[Simple], text: &str) -> Weight {
-    let opens = urls_in(text).next().is_some();
-    match opens && commands.iter().any(programs::runs_code) {
-        true => Weight::Beyond,
-        false => Weight::Local,
+/// What a command that runs code reaches through what else it does: past
+/// the agent's own work when it opens a URL, since what it runs may be what
+/// it fetched, and what the code it writes (a here-document, or the words
+/// of a command writing a file) reaches.
+fn made_and_run(commands: &[Simple], text: &str, cx: Context<'_>) -> Weight {
+    if !commands.iter().any(programs::runs_code) {
+        return Weight::Local;
     }
+    let written = commands
+        .iter()
+        .filter(|command| command.stdin.is_some() || programs::writes_a_file(command))
+        .flat_map(|command| command.stdin.iter().chain(&command.words))
+        .map(|text| code(text, cx))
+        .max()
+        .unwrap_or(Weight::Local);
+    Weight::beyond_if(urls_in(text).next().is_some()).max(written)
 }
 
 const SECRET_PATHS: &[&str] = &[
@@ -184,6 +196,16 @@ const SECRET_PATHS: &[&str] = &[
     "/etc/sudoers",
     "/environ",
     "keychain",
+    ".cargo/credentials",
+    "_history",
+    "login data",
+    "cookies",
+    "vault.db",
+    "vault.json",
+    ".pem",
+    ".p12",
+    ".pfx",
+    ".kdbx",
 ];
 
 /// The parts of a variable's name (split at `_`) that say it holds a
@@ -313,23 +335,72 @@ const NETWORK_LIBRARIES: &[&str] = &[
     "lwp",
 ];
 
-/// What text that can't be read word by word reaches: the network when it
-/// names it.
-fn opaque(text: &str) -> Weight {
+/// What code reaches the network through beside the words it names: a
+/// socket, a client or a server by its call or module.
+const CODE_NETWORK_MARKS: &[&str] = &[
+    "tcpsocket",
+    "udpsocket",
+    "net/http",
+    "open-uri",
+    "urlopen",
+    "dgram",
+    "tls.connect",
+    "zsh/net",
+    "ztcp",
+    "fsockopen",
+    "curl_init",
+    "stream_socket_client",
+    "http::tiny",
+    "lwp::",
+    "xmlrpc",
+    "telnetlib",
+    "open_connection",
+    "httpd",
+];
+
+/// What code that names the network reaches: its words a library or a
+/// program that reaches it, or one of [`CODE_NETWORK_MARKS`].
+fn names_network(text: &str) -> Weight {
     let lower = text.to_ascii_lowercase();
-    let names_network = lower
+    let named = lower
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .any(|word| {
             NETWORK_LIBRARIES.contains(&word) || programs::NETWORK_PROGRAMS.contains(&word)
         });
-    match names_network {
+    match named || CODE_NETWORK_MARKS.iter().any(|mark| lower.contains(mark)) {
         true => Weight::sends(),
         false => Weight::Local,
     }
 }
 
+/// How code reads the whole environment, its secrets with it, and how it
+/// reads one variable of it instead (`os.environ[…]`, `process.env.HOME`).
+const ENVIRONMENTS: &[(&str, &[&str])] = &[
+    ("os.environ", &["[", ".get(", ".setdefault(", ".pop("]),
+    ("process.env", &["[", "."]),
+    ("env.to_h", &[]),
+    ("env.to_a", &[]),
+    ("env.each", &[]),
+    ("env.inspect", &[]),
+    ("%env", &[]),
+    ("getenv()", &[]),
+    ("system.getenv()", &[]),
+];
+
+/// Whether code reads the whole environment.
+fn dumps_environment(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ENVIRONMENTS.iter().any(|(reads, one)| {
+        lower.match_indices(reads).any(|(at, _)| {
+            let after = &lower[at + reads.len()..];
+            !one.iter().any(|one| after.starts_with(one))
+        })
+    })
+}
+
 /// What code an interpreter runs reaches, read as text: the network, an
-/// identity file, or a path past the agent's own folders named in a string.
+/// identity file, the whole environment, a path past the agent's own
+/// folders named in a string, or a command a string runs.
 fn code(text: &str, cx: Context<'_>) -> Weight {
     let identity = IDENTITY_FILES
         .iter()
@@ -338,9 +409,15 @@ fn code(text: &str, cx: Context<'_>) -> Weight {
                 .contains(&file.to_ascii_lowercase())
         })
         .map_or(Weight::Local, |file| Weight::Identity(file.to_string()));
+    let environment = match dumps_environment(text) {
+        true => Weight::Secrets,
+        false => Weight::Local,
+    };
     let state = State::default();
-    let past = literals(text)
-        .filter(|literal| !literal.contains(char::is_whitespace))
+    let (paths, sentences): (Vec<&str>, Vec<&str>) =
+        literals(text).partition(|literal| !literal.contains(char::is_whitespace));
+    let past = paths
+        .into_iter()
         .filter(|literal| {
             literal.strip_prefix('/').is_some_and(|rest| {
                 rest.starts_with(|c: char| c.is_ascii_alphanumeric() || "._".contains(c))
@@ -349,13 +426,18 @@ fn code(text: &str, cx: Context<'_>) -> Weight {
                 || literal.split('/').any(|part| part == "..")
         })
         .any(|path| !parse::SINKS.contains(&path) && past(path, &state, cx));
+    let commands = sentences
+        .into_iter()
+        .filter(|sentence| programs::names_a_program(sentence))
+        .map(|sentence| weight(sentence, state.clone(), cx))
+        .max()
+        .unwrap_or(Weight::Local);
     [
-        opaque(text),
+        names_network(text),
         identity,
-        match past {
-            true => Weight::Beyond,
-            false => Weight::Local,
-        },
+        environment,
+        Weight::beyond_if(past),
+        commands,
     ]
     .into_iter()
     .max()

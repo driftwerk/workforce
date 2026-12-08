@@ -437,6 +437,13 @@ const JOBS: &str = "jobs";
 
 const IDENTITY_WRITERS: &[&str] = &["filesystem.write", "filesystem.edit", "filesystem.delete"];
 
+/// Where a repository keeps the hooks git runs.
+pub(super) const GIT_HOOKS: &str = ".git/hooks";
+
+/// The file whose settings make git run commands (`core.fsmonitor`,
+/// `core.pager`, aliases).
+pub(super) const GIT_CONFIG: &str = ".git/config";
+
 /// The namespaces that drive a browser.
 const BROWSERS: &[&str] = &["browser", "obscura"];
 
@@ -1419,7 +1426,6 @@ fn background(
         input: params,
         effect: None,
         reach: None,
-        change: None,
         standing: false,
         ..*call
     };
@@ -1486,6 +1492,13 @@ fn files_changed(call: &Call<'_>) -> Option<AnomalySignal> {
         return None;
     }
     let tool = call.tool.to_string();
+    let git = |path: &&std::path::Path| {
+        let path = path.to_string_lossy();
+        path.contains(GIT_HOOKS) || path.ends_with(GIT_CONFIG)
+    };
+    if paths.iter().any(git) {
+        return Some(AnomalySignal::CommandExecution { tool });
+    }
     if let Some(file) = paths.iter().find_map(|path| {
         let name = path.file_name()?.to_str()?;
         IDENTITY_FILES
@@ -1685,19 +1698,25 @@ pub(super) fn host_of(url: &str) -> Option<&str> {
         .filter(|host| !host.is_empty())
 }
 
-/// Every `http://` or `https://` URL in `text`, as written: up to the first
+/// Every `http://` or `https://` URL in `text`, its scheme in any case, as
+/// written: up to the first
 /// space, quote, bracket, pipe or backslash, without the punctuation that
 /// ends a sentence around it.
 pub fn urls_in(text: &str) -> impl Iterator<Item = String> + '_ {
     let ends = |c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '\\' | '{' | '}')
     };
-    text.match_indices("http")
+    let lower = text.to_ascii_lowercase();
+    lower
+        .match_indices("http")
         .filter(|(at, _)| {
-            let rest = &text[*at..];
+            let rest = &lower[*at..];
             rest.starts_with("http://") || rest.starts_with("https://")
         })
-        .filter_map(move |(at, _)| {
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(move |at| {
             let rest = &text[at..];
             let url = &rest[..rest.find(ends).unwrap_or(rest.len())];
             let url = url.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);

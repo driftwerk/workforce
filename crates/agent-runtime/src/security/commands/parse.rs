@@ -7,8 +7,6 @@ pub(super) const SINKS: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "
 #[derive(Debug, Default)]
 pub(super) struct Script {
     pub commands: Vec<Simple>,
-    /// What its substitutions run (`$(…)`, backticks, `<(…)`, `>(…)`).
-    pub inner: Vec<String>,
 }
 
 /// One simple command: its words, where it writes and reads, and what it
@@ -23,6 +21,8 @@ pub(super) struct Simple {
     pub stdin: Option<String>,
     /// It reads what the command before it writes (`a | b`).
     pub piped: bool,
+    /// What its substitutions run (`$(…)`, backticks, `<(…)`, `>(…)`).
+    pub inner: Vec<String>,
 }
 
 impl Simple {
@@ -31,6 +31,7 @@ impl Simple {
             && self.writes.is_empty()
             && self.reads.is_empty()
             && self.stdin.is_none()
+            && self.inner.is_empty()
     }
 }
 
@@ -55,22 +56,19 @@ const SUBSTITUTION: &str = "$()";
 /// `text` as simple commands: `None` when it can't be read word by word (an
 /// unclosed quote or substitution, a here-document with no delimiter).
 pub(super) fn script(text: &str) -> Option<Script> {
-    Reader {
-        chars: text.chars().collect(),
-        at: 0,
-        script: Script::default(),
-        current: Simple::default(),
-        word: String::new(),
-        in_word: false,
-        pending: None,
-        documents: Vec::new(),
-    }
-    .read()
+    let chars = text.chars().collect::<Vec<_>>();
+    Reader::new(&chars, 0, false)
+        .read()
+        .map(|(script, _)| script)
 }
 
-struct Reader {
-    chars: Vec<char>,
+struct Reader<'a> {
+    chars: &'a [char],
     at: usize,
+    /// It reads a substitution, which its unmatched `)` ends.
+    nested: bool,
+    /// How many `(` it has read and not yet closed.
+    depth: usize,
     script: Script,
     current: Simple,
     word: String,
@@ -79,7 +77,22 @@ struct Reader {
     documents: Vec<HereDocument>,
 }
 
-impl Reader {
+impl<'a> Reader<'a> {
+    fn new(chars: &'a [char], at: usize, nested: bool) -> Self {
+        Self {
+            chars,
+            at,
+            nested,
+            depth: 0,
+            script: Script::default(),
+            current: Simple::default(),
+            word: String::new(),
+            in_word: false,
+            pending: None,
+            documents: Vec::new(),
+        }
+    }
+
     fn next(&mut self) -> Option<char> {
         let c = self.chars.get(self.at).copied();
         self.at += usize::from(c.is_some());
@@ -96,7 +109,9 @@ impl Reader {
         is
     }
 
-    fn read(mut self) -> Option<Script> {
+    /// The script read, and where its reading stopped: past a nested
+    /// reader's closing `)`, or at the end of the text.
+    fn read(mut self) -> Option<(Script, usize)> {
         while let Some(c) = self.next() {
             match c {
                 '\'' => {
@@ -187,7 +202,18 @@ impl Reader {
                     self.end_command(false);
                     self.here_documents();
                 }
-                '&' | ';' | '(' | ')' => {
+                ')' if self.nested && self.depth == 0 => {
+                    self.end_command(false);
+                    return Some((self.script, self.at));
+                }
+                '(' | ')' => {
+                    self.depth = match c {
+                        '(' => self.depth + 1,
+                        _ => self.depth.saturating_sub(1),
+                    };
+                    self.end_command(false);
+                }
+                '&' | ';' => {
                     self.next_if(c);
                     self.end_command(false);
                 }
@@ -198,50 +224,23 @@ impl Reader {
                 }
             }
         }
+        if self.nested {
+            return None;
+        }
         self.end_command(false);
         self.here_documents();
-        Some(self.script)
+        Some((self.script, self.at))
     }
 
     /// Read a `$(…)` (or `<(…)`, `>(…)`) whose `(` was just read, to its
-    /// closing `)`, keeping what it runs.
+    /// closing `)`, as a shell reads it, keeping what it runs.
     fn substitution(&mut self) -> Option<()> {
-        let mut depth = 1usize;
-        let mut inner = String::new();
-        loop {
-            let c = self.next()?;
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                '\'' | '"' => {
-                    inner.push(c);
-                    loop {
-                        let q = self.next()?;
-                        inner.push(q);
-                        if q == c {
-                            break;
-                        }
-                        if q == '\\' && c == '"' {
-                            inner.push(self.next()?);
-                        }
-                    }
-                    continue;
-                }
-                '\\' => {
-                    inner.push(c);
-                    inner.push(self.next()?);
-                    continue;
-                }
-                _ => {}
-            }
-            inner.push(c);
-        }
-        self.script.inner.push(inner);
+        let start = self.at;
+        let (_, end) = Reader::new(self.chars, start, true).read()?;
+        self.at = end;
+        self.current
+            .inner
+            .push(self.chars[start..end - 1].iter().collect());
         self.word.push_str(SUBSTITUTION);
         Some(())
     }
@@ -256,7 +255,7 @@ impl Reader {
                 c => inner.push(c),
             }
         }
-        self.script.inner.push(inner);
+        self.current.inner.push(inner);
         self.word.push_str(SUBSTITUTION);
         Some(())
     }

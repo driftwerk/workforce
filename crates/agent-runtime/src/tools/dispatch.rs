@@ -633,6 +633,21 @@ fn guarded_effect(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Optio
 /// files and its commands to live.
 const OWN_FOLDER_TOOLS: &[&str] = &["filesystem.write", "exec.run"];
 
+/// The agent's own folders among `tools`, as set and as real.
+pub fn own_folders(tools: &ToolRegistry) -> Vec<std::path::PathBuf> {
+    OWN_FOLDER_TOOLS
+        .iter()
+        .filter_map(|name| tools.get(name))
+        .flat_map(|tool| tool.own_folders())
+        .flat_map(|folder| [crate::tools::paths::resolve_real(&folder), folder])
+        .fold(Vec::new(), |mut own, folder| {
+            if !own.contains(&folder) {
+                own.push(folder);
+            }
+            own
+        })
+}
+
 /// What a call does to this computer, and the agent's own folders there.
 struct OnThisComputer {
     change: crate::tools::CallEffect,
@@ -641,25 +656,25 @@ struct OnThisComputer {
 
 impl OnThisComputer {
     fn of(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Self {
-        let mut own = Vec::new();
-        for folder in OWN_FOLDER_TOOLS
-            .iter()
-            .filter_map(|name| tools.get(name))
-            .flat_map(|tool| tool.own_folders())
-        {
-            for folder in [crate::tools::paths::resolve_real(&folder), folder] {
-                if !own.contains(&folder) {
-                    own.push(folder);
-                }
-            }
-        }
         Self {
-            change: tools
-                .get(tool_name)
-                .map_or(crate::tools::CallEffect::Unknown, |tool| tool.effect(input)),
-            own,
+            change: change(tools, tool_name, input),
+            own: own_folders(tools),
         }
     }
+}
+
+/// What a call of `tool_name` does to this computer: a background job's,
+/// what the call or command it runs does.
+fn change(tools: &ToolRegistry, tool_name: &str, input: &Value) -> crate::tools::CallEffect {
+    let command = serde_json::json!({ "command": input["command"], "workdir": input["workdir"] });
+    let (tool_name, input) = match (tool_name, input["action"].as_str()) {
+        ("jobs", Some("exec")) => ("exec.run", &command),
+        ("jobs", Some("run")) => (input["tool"].as_str().unwrap_or_default(), &input["params"]),
+        _ => (tool_name, input),
+    };
+    tools
+        .get(tool_name)
+        .map_or(crate::tools::CallEffect::Unknown, |tool| tool.effect(input))
 }
 
 /// A call of `tool_name` as the content guard weighs it.
@@ -2744,6 +2759,27 @@ mod tests {
             assert!(matches!(
                 held("make_clip", serde_json::json!({ "save_to": "SOUL.md" })),
                 Some(AnomalySignal::IdentityTampering { .. })
+            ));
+            for path in ["repo/.git/config", "repo/.git/hooks/pre-commit"] {
+                assert!(
+                    matches!(
+                        held("filesystem.write", serde_json::json!({ "path": path })),
+                        Some(AnomalySignal::CommandExecution { .. })
+                    ),
+                    "{path}"
+                );
+            }
+            let job = |path: &str| {
+                serde_json::json!({
+                    "action": "run",
+                    "tool": "filesystem.write",
+                    "params": { "path": path, "content": "x" }
+                })
+            };
+            assert_eq!(held("jobs", job("v3/notes.md")), None);
+            assert!(matches!(
+                held("jobs", job("/etc/motd")),
+                Some(AnomalySignal::FilesBeyond { .. })
             ));
         }
 
