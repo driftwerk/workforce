@@ -23,8 +23,8 @@ pub const NAME: &str = "voice.speed";
 
 /// The slowest and fastest Desk speaks an agent's replies, as multiples of
 /// the voice's own pace.
-pub const SLOWEST: f64 = 0.5;
-pub const FASTEST: f64 = 1.5;
+const SLOWEST: f64 = 0.5;
+const FASTEST: f64 = 1.5;
 
 pub static ERRAND: Errand = Errand {
     path: "/api/me/desk-voice-jobs",
@@ -239,6 +239,29 @@ mod tests {
         let r = calling.await.unwrap().unwrap();
         assert!(r.success);
         assert_eq!(r.output, json!({ "speed": 0.85, "was": 1 }));
+    }
+
+    #[tokio::test]
+    async fn the_hub_hands_a_persons_desk_its_voice_calls() {
+        use crate::remote_mcp::testing::{fixture_with_devices, pair_device};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+        use workforce_identity::store::IdentityStore;
+        use workforce_identity::types::{Identity, IdentityRole};
+        let (fx, devices) = fixture_with_devices(false);
+        let mut ann = Identity::new("Ann", IdentityRole::Member);
+        fx.identities.create(&ann).unwrap();
+        let (_, desk) = pair_device(&fx, &devices, &mut ann, "Ann's Mac");
+        let ask = Request::get(format!("{}?wait=0", ERRAND.path))
+            .header("authorization", format!("Bearer {desk}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::gateway::router(Arc::clone(&fx.state))
+            .oneshot(ask)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]

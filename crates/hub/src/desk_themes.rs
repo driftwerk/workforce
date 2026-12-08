@@ -28,7 +28,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use workforce_agent::tools::{Tool, ToolResult};
 
-use crate::desk_jobs::{current_session, Errand, Jobs};
+use crate::desk_jobs::{current_person, current_session, Errand, Jobs};
 use crate::gateway::GatewayState;
 
 /// The tools, the one that changes nothing first.
@@ -201,7 +201,9 @@ impl Tool for ThemeTool {
     }
 
     async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
-        if current_session().is_none() && self.name != "theme.current" {
+        // A turn that is no person's is refused by `call`, as such.
+        let outside_conversation = self.name != "theme.current" && current_session().is_none();
+        if outside_conversation && current_person().is_some() {
             return Ok(ToolResult::failure(
                 "A theme is proposed in the person's conversation with you, where its card shows.",
                 0,
@@ -228,7 +230,7 @@ mod tests {
             .execute(json!({ "name": "Moss" }))
             .await
             .unwrap();
-        assert!(!r.success);
+        assert_eq!(r.error.as_deref(), Some(ERRAND.no_person));
     }
 
     #[tokio::test]

@@ -22,6 +22,7 @@
 //! it. The hub reads nothing of what is asked beyond its size: Desk checks
 //! what it is given.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -242,31 +243,18 @@ impl Jobs {
 
     /// Answers call `id`, when it is `person`'s and still waits.
     pub fn answer(&self, person: &str, id: Uuid, answer: Answer) -> bool {
-        let mut inner = self.inner.lock();
-        match inner.waiting.get(&id) {
-            Some(w) if w.person == person => {}
-            _ => return false,
+        match self.inner.lock().waiting.entry(id) {
+            Entry::Occupied(w) if w.get().person == person => w.remove().tx.send(answer).is_ok(),
+            _ => false,
         }
-        let Some(w) = inner.waiting.remove(&id) else {
-            return false;
-        };
-        w.tx.send(answer).is_ok()
     }
 
     /// Carries call `kind` of `agent`'s, with `input`, to the person's Desk
     /// whose turn this is, and returns Desk's answer as the tool's result.
     pub async fn call(&self, agent: &str, kind: &'static str, input: Value) -> ToolResult {
-        use workforce_agent::runner::CURRENT_USER_ID;
         let started = Instant::now();
         let ms = || started.elapsed().as_millis() as u64;
-        // The person's identity, whose own Desk signs in as them: a turn of
-        // someone known only by a platform's id has no Desk to ask.
-        let Some(person) = CURRENT_USER_ID
-            .try_with(|u| u.clone())
-            .ok()
-            .and_then(|u| Uuid::parse_str(&u).ok())
-            .map(|u| u.to_string())
-        else {
+        let Some(person) = current_person() else {
             return ToolResult::failure(self.errand.no_person, ms());
         };
         if serde_json::to_vec(&input).map_or(usize::MAX, |b| b.len()) > MOST_INPUT {
@@ -295,6 +283,17 @@ impl Jobs {
             Err(e) => ToolResult::failure(e, ms()),
         }
     }
+}
+
+/// The person whose turn is running now, by their identity, whose own Desk
+/// signs in as them: a turn of someone known only by a platform's id has
+/// no Desk to ask.
+pub fn current_person() -> Option<String> {
+    workforce_agent::runner::CURRENT_USER_ID
+        .try_with(|u| Uuid::parse_str(u).ok())
+        .ok()
+        .flatten()
+        .map(|u| u.to_string())
 }
 
 /// The conversation the turn running now is in, if any.
