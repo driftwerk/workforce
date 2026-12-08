@@ -546,14 +546,7 @@ async fn served(State(s): S, h: HeaderMap, Query(q): Query<TokenQuery>, body: By
         return bad("a relayed call needs the home's link and its id");
     }
     use workforce_common::oversight::Level;
-    let level = match r.level.as_str() {
-        "watch" => Some(Level::Watch),
-        "suggest" => Some(Level::Suggest),
-        "act" => Some(Level::Act),
-        "full" => Some(Level::Full),
-        _ => None,
-    };
-    let Some(level) = level else {
+    let Some(level) = Level::parse(&r.level) else {
         return bad("a relayed call says its boss's level");
     };
     // A machine call is never a group's: an older Desk sent it here rather

@@ -1118,6 +1118,12 @@ impl CrewHub {
                     name: name_of(s),
                     scope: o.scope.clone(),
                     level: level(s, o).as_str().to_string(),
+                    takes_questions: line::straight_to_person(
+                        o,
+                        0,
+                        self.unbound_given(s.agent_id.as_str(), o),
+                    )
+                    .is_none(),
                 })
                 .collect(),
         );

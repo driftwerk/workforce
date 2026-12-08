@@ -12,18 +12,16 @@ use async_trait::async_trait;
 use uuid::Uuid;
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::{Tool, ToolResult};
-use workforce_desk::line::LineTool;
+use workforce_desk::line::{self, LineTool};
 use workforce_desk::{Desk, SessionMcp};
 
 use crate::mcp::{DirectExecutor, McpEndpoint, Surface};
-
-/// What a session's engine is told of the line when it connects.
-const INSTRUCTIONS: &str = "Desk's line: ask or tell Desk (the person's overseer), the person, or another session. Routine questions are answered by Desk; anything that pushes, deletes, deploys, spends or changes scope goes to the person.";
 
 /// One line tool, bound to the session calling it.
 struct LineToolHandle {
     caller: Uuid,
     def: &'static LineTool,
+    description: String,
     desk: Desk,
 }
 
@@ -34,7 +32,7 @@ impl Tool for LineToolHandle {
     }
 
     fn description(&self) -> &str {
-        self.def.description
+        &self.description
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -96,19 +94,26 @@ impl LineMcp {
         tools
     }
 
-    async fn endpoint(&self, caller: Uuid, fresh: bool) -> McpEndpoint {
+    /// The endpoint for `caller`'s request: one that lists its tools or
+    /// starts its connection (`listing`) says who answers it on "desk",
+    /// as it is told it.
+    async fn endpoint(&self, caller: Uuid, fresh: bool, listing: bool) -> McpEndpoint {
+        let stance = listing
+            .then(|| self.desk.line_stance_told(caller))
+            .flatten();
         let registry = ToolRegistry::new();
         for def in self.tools(caller, fresh).await {
             registry.register(Arc::new(LineToolHandle {
                 caller,
                 def,
+                description: def.described(stance.as_ref()),
                 desk: self.desk.clone(),
             }));
         }
         McpEndpoint::new(
             Surface::Fixed(Arc::new(registry)),
             "desk".into(),
-            Some(INSTRUCTIONS.into()),
+            Some(line::instructions(stance.as_ref())),
             Arc::new(DirectExecutor),
         )
     }
@@ -117,9 +122,16 @@ impl LineMcp {
 #[async_trait]
 impl SessionMcp for LineMcp {
     async fn answer(&self, caller: Uuid, body: &str) -> Option<String> {
-        let fresh = serde_json::from_str::<serde_json::Value>(body)
-            .map_or(true, |v| v["method"] == "tools/list");
-        self.endpoint(caller, fresh).await.handle(body).await
+        let method = serde_json::from_str::<serde_json::Value>(body)
+            .map(|v| v["method"].as_str().unwrap_or_default().to_string());
+        let fresh = method.as_ref().map_or(true, |m| m == "tools/list");
+        let listing = method
+            .as_ref()
+            .is_ok_and(|m| m == "tools/list" || m == "initialize");
+        self.endpoint(caller, fresh, listing)
+            .await
+            .handle(body)
+            .await
     }
 }
 
@@ -268,6 +280,58 @@ mod tests {
             let wrong = format!("{}nope", &url[..url.rfind('/').unwrap() + 1]);
             let (status, body) = rpc(&wrong, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})).await;
             assert_eq!((status, body), (reqwest::StatusCode::NOT_FOUND, Value::Null));
+        })
+        .await;
+    }
+
+    /// A session's engine is told its boss's level as it connects and
+    /// lists the tools.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_line_over_mcp_says_the_bosss_level() {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, _crew, d, _llm) = crate::desk_crew::tests::overseeing(
+                dir.path(),
+                pool,
+                "ok",
+                "[oversight]\nenabled = true\nlevel = \"watch\"\n",
+                &[],
+            )
+            .await;
+            let s = new_session(&d, dir.path(), "acme-web").await;
+            let url = hook_url(dir.path(), s.id).await.replace("/hook/", "/mcp/");
+            d.serve_lines(LineMcp::new(d.clone()));
+            let (_, init) = rpc(
+                &url,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                        "clientInfo": {"name": "codex", "version": "1"}}}),
+            )
+            .await;
+            let instructions = init["result"]["instructions"].as_str().unwrap_or_default();
+            assert!(
+                instructions.contains("is on Watch: it only watches"),
+                "{init}"
+            );
+            let (_, listed) = rpc(
+                &url,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            )
+            .await;
+            let ask = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "ask")
+                .unwrap()
+                .clone();
+            assert!(
+                ask["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("is on Watch: it only watches"),
+                "{ask}"
+            );
         })
         .await;
     }

@@ -67,8 +67,11 @@ type P = Path<HashMap<String, String>>;
 async fn tools(State(desk): State<Desk>, Path(p): P) -> Response {
     let caller = caller!(desk, p);
     let tools = desk.line_tools(caller).await;
-    Json(json!({ "tools": tools.iter().map(|t| t.definition()).collect::<Vec<_>>() }))
-        .into_response()
+    let stance = desk.line_stance_told(caller);
+    Json(
+        json!({ "tools": tools.iter().map(|t| t.definition(stance.as_ref())).collect::<Vec<_>>() }),
+    )
+    .into_response()
 }
 
 #[derive(Deserialize)]

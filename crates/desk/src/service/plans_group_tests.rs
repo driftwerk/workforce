@@ -19,6 +19,7 @@ pub(super) fn boss(agent: &str, name: &str, group: Option<&str>) -> Boss {
         name: name.into(),
         scope: Scope::of(group),
         level: "act".into(),
+        takes_questions: true,
     }
 }
 

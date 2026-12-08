@@ -1682,12 +1682,14 @@ mod tests {
                     name: "Desk".into(),
                     scope: crate::scope::Scope::Ungrouped,
                     level: "suggest".into(),
+                    takes_questions: true,
                 },
                 crate::Boss {
                     agent: "sarah".into(),
                     name: "Sarah".into(),
                     scope: crate::scope::Scope::Group("g-acme".into()),
                     level: "act".into(),
+                    takes_questions: true,
                 },
             ]);
             // Globex is named for a boss that oversees nothing now: sealed.
