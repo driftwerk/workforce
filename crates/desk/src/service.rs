@@ -1,7 +1,7 @@
 //! The desk: every session the hub hosts or has seen, their live terminals,
 //! and the registry that lets them come back after a restart.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
@@ -768,11 +768,9 @@ pub type Answerer = (crate::open_item::ClosedBy, String);
 /// How many answered requests Desk remembers who answered.
 const ANSWERED_KEPT: usize = 256;
 
-/// The latest requests answered here, and who answered each: kept as each
-/// is cleared, so whatever closes its open item says who did, never that it
-/// went by itself.
+/// Who answered the latest requests answered here, kept as each is answered.
 #[derive(Default)]
-struct Answered(std::collections::VecDeque<(Uuid, Answerer)>);
+struct Answered(VecDeque<(Uuid, Answerer)>);
 
 impl Answered {
     fn keep(&mut self, approval: Uuid, by: Option<&By>) {
@@ -1321,8 +1319,7 @@ struct Inner {
     engine_reads: BTreeMap<Engine, Arc<tokio::sync::Mutex<Option<EngineRead>>>>,
     /// When every engine was last asked to be read again, in the last
     /// minute, by who asked ([`Desk::engines_read_now`]).
-    engines_read_asked:
-        Mutex<HashMap<Option<String>, std::collections::VecDeque<std::time::Instant>>>,
+    engines_read_asked: Mutex<HashMap<Option<String>, VecDeque<std::time::Instant>>>,
     /// While the sessions running at the last stop are restored: since
     /// when a read of an engine serves them all.
     restoring_since: Mutex<Option<std::time::Instant>>,
@@ -5124,7 +5121,6 @@ impl Desk {
                     live.open_question = None;
                     live.ask_ended();
                     st.decided.insert(approval);
-                    st.answered.keep(approval, by.as_ref());
                 }
                 // Anything else of a dialog's question: its dialog opens.
                 _ if question => {
@@ -5141,9 +5137,9 @@ impl Desk {
                     // Answered: what waits behind it shows next.
                     live.ask_ended();
                     st.decided.insert(approval);
-                    st.answered.keep(approval, by.as_ref());
                 }
             }
+            st.answered.keep(approval, by.as_ref());
             (answer, seen, question, plan)
         };
         // A boss's deny says why, and what to do instead, to the session.
@@ -5293,6 +5289,7 @@ impl Desk {
                 return Err(DeskError::Conflict(ASKED_IN_TERMINAL.into()));
             }
             let asked = live.codex_asks.remove(at);
+            st.decided.insert(approval);
             st.answered.keep(approval, Some(&by));
             live.codex_sent.insert(
                 request.to_string(),
@@ -5302,7 +5299,6 @@ impl Desk {
                     by,
                 },
             );
-            st.decided.insert(approval);
             seen
         };
         self.view_after(seen, id)
@@ -5353,6 +5349,7 @@ impl Desk {
                 if let Some(p) = live.pending.as_mut().filter(|p| p.id == approval) {
                     p.answerable = false;
                 }
+                st.answered.keep(approval, by.as_ref());
                 drop(guard);
                 return self.view_after(seen, id);
             };
