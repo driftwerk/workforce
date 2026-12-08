@@ -540,32 +540,27 @@ impl CostGovernor {
     /// spend that can't be read leaves its budget out, as admission does.
     pub fn left_today(&self, agent_id: &str, identity: Option<&str>) -> Option<f64> {
         let (_, from, to) = self.today_window();
-        let configured = if self.cfg.enabled {
+        let limits = if self.cfg.enabled {
             self.daily_limits(agent_id, identity)
         } else {
             Vec::new()
         };
-        let configured = configured.into_iter().filter_map(|(scope, limit)| {
+        let configured = limits.into_iter().filter_map(|(scope, limit)| {
             self.spent_today(&scope, from, to)
                 .ok()
                 .map(|spent| limit - spent)
         });
-        let day_budgets: Vec<f64> = self
+        let on_desk = self
             .ceilings()
             .map(|ceilings| ceilings.budgets(agent_id))
             .unwrap_or_default()
             .into_iter()
             .filter(|b| b.unit == Unit::Usd && b.period == Period::Day)
-            .map(|b| b.amount)
-            .collect();
-        let used = if day_budgets.is_empty() {
-            None
-        } else {
-            self.used_since(agent_id, Period::Day, to).ok()
-        };
-        let on_desk = used
-            .into_iter()
-            .flat_map(|(usd, _)| day_budgets.iter().map(move |amount| amount - usd));
+            .filter_map(|b| {
+                self.used_since(agent_id, Period::Day, to)
+                    .ok()
+                    .map(|(usd, _)| b.amount - usd)
+            });
         configured
             .chain(on_desk)
             .reduce(f64::min)

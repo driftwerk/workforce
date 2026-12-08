@@ -2426,105 +2426,59 @@ pub(crate) fn anchor_session(
     service.roll_stale_for_resume(channel, session)
 }
 
-/// How a Desk socket that fell behind the broadcast catches up: its
-/// session's running turn is asked for as it stands, after the `resync`
-/// frame it is sent. Asks made while one is on its way are folded into one
-/// more, so a snapshot lost to a further lag is asked for again. Its asks
-/// end with the socket's forwarder.
-struct CatchUp {
-    ask: Arc<tokio::sync::Notify>,
-    asker: AbortHandle,
-    recent: std::collections::VecDeque<std::time::Instant>,
-}
+/// How many times a Desk socket that fell behind the broadcast is resynced
+/// in place within [`RESYNC_WINDOW`] before it is taken as too slow to keep,
+/// and closed to reconnect.
+const RESYNCS: usize = 3;
+const RESYNC_WINDOW: Duration = Duration::from_secs(60);
 
-/// How many times a socket catches up in place within [`CATCH_UP_WINDOW`]
-/// before it is taken as too slow to keep, and closed to reconnect.
-const CATCH_UPS: usize = 3;
-const CATCH_UP_WINDOW: Duration = Duration::from_secs(60);
-
-impl CatchUp {
-    fn new(
-        state: Arc<GatewayState>,
-        agent_id: String,
-        session: Arc<tokio::sync::Mutex<Option<String>>>,
-    ) -> Self {
-        let ask = Arc::new(tokio::sync::Notify::new());
-        let asked = Arc::clone(&ask);
-        let asker = tokio::spawn(async move {
-            loop {
-                asked.notified().await;
-                let session_id = session.lock().await.clone();
-                if let (Some(session_id), Some(service)) =
-                    (session_id, state.registry.get(&agent_id))
-                {
-                    steer(
-                        state.nats.as_ref(),
-                        &service,
-                        &session_id,
-                        TurnControl::Snapshot,
-                    )
-                    .await;
-                }
-            }
-        })
-        .abort_handle();
-        Self {
-            ask,
-            asker,
-            recent: std::collections::VecDeque::new(),
-        }
-    }
-
-    /// Catches up at `now`, unless it has too often of late: then the
-    /// socket is better closed.
-    fn catch_up(&mut self, now: std::time::Instant) -> bool {
-        let keeps = room_to_catch_up(&mut self.recent, now);
-        if keeps {
-            self.ask.notify_one();
-        }
-        keeps
-    }
-}
-
-/// Whether a socket that caught up at `recent` may again at `now`, which is
+/// Whether a socket resynced at `recent` may be again at `now`, which is
 /// then noted.
-fn room_to_catch_up(
+fn room_to_resync(
     recent: &mut std::collections::VecDeque<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
-    recent.retain(|at| now.saturating_duration_since(*at) < CATCH_UP_WINDOW);
-    let room = recent.len() < CATCH_UPS;
+    recent.retain(|at| now.saturating_duration_since(*at) < RESYNC_WINDOW);
+    let room = recent.len() < RESYNCS;
     if room {
         recent.push_back(now);
     }
     room
 }
 
-#[cfg(test)]
-mod catch_up_tests {
-    use super::*;
-
-    #[test]
-    fn a_socket_catches_up_a_few_times_a_minute_and_is_closed_past_that() {
-        let t0 = std::time::Instant::now();
-        let mut recent = std::collections::VecDeque::new();
-        let at = |secs| t0 + Duration::from_secs(secs);
-        assert!((0..CATCH_UPS as u64).all(|i| room_to_catch_up(&mut recent, at(i))));
-        assert!(!room_to_catch_up(&mut recent, at(10)));
-        assert!(
-            room_to_catch_up(&mut recent, at(60)),
-            "the first has aged out"
-        );
-        assert!(
-            !room_to_catch_up(&mut recent, at(60)),
-            "the next two have not"
-        );
+/// Asks `agent_id`'s turn running in `session_id`, if any, for a snapshot of
+/// where it stands.
+async fn ask_for_snapshot(state: Arc<GatewayState>, agent_id: String, session_id: String) {
+    if let Some(service) = state.registry.get(&agent_id) {
+        steer(
+            state.nats.as_ref(),
+            &service,
+            &session_id,
+            TurnControl::Snapshot,
+        )
+        .await;
     }
 }
 
-impl Drop for CatchUp {
-    fn drop(&mut self) {
-        self.asker.abort();
+#[cfg(test)]
+mod resync_tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_resyncs_a_few_times_a_minute_and_is_closed_past_that() {
+        let t0 = std::time::Instant::now();
+        let mut recent = std::collections::VecDeque::new();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        assert!((0..RESYNCS as u64).all(|i| room_to_resync(&mut recent, at(i))));
+        assert!(!room_to_resync(&mut recent, at(10)));
+        assert!(
+            room_to_resync(&mut recent, at(60)),
+            "the first has aged out"
+        );
+        assert!(
+            !room_to_resync(&mut recent, at(60)),
+            "the next two have not"
+        );
     }
 }
 
@@ -2658,13 +2612,11 @@ async fn handle_ws(
         steer(state.nats.as_ref(), &service, sid, TurnControl::Snapshot).await;
     }
 
-    let mut catch_up = resync.then(|| {
-        CatchUp::new(
-            Arc::clone(&state),
-            resolved_id.to_string(),
-            Arc::clone(&conn_session),
-        )
-    });
+    // A Desk that resyncs in place: when it last did, and what to ask a
+    // snapshot of.
+    let mut resyncs = resync.then(std::collections::VecDeque::new);
+    let resync_state = Arc::clone(&state);
+    let resync_agent = resolved_id.to_string();
 
     // Spawn broadcast forwarder — only forward messages for this connection's session.
     let mut send_task = tokio::spawn(async move {
@@ -2672,18 +2624,23 @@ async fn handle_ws(
             let msg = match broadcast_rx.recv().await {
                 Ok(msg) => msg,
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    let session = conn_session_send.lock().await.clone();
-                    let kept = session.filter(|_| {
-                        catch_up
-                            .as_mut()
-                            .is_some_and(|c| c.catch_up(std::time::Instant::now()))
-                    });
+                    let kept = match (conn_session_send.lock().await.clone(), resyncs.as_mut()) {
+                        (Some(session), Some(recent)) => {
+                            room_to_resync(recent, std::time::Instant::now()).then_some(session)
+                        }
+                        _ => None,
+                    };
                     match kept {
                         Some(session) => {
                             warn!(
                                 skipped,
                                 "A Desk WebSocket fell behind; resyncing it in place"
                             );
+                            tokio::spawn(ask_for_snapshot(
+                                Arc::clone(&resync_state),
+                                resync_agent.clone(),
+                                session.clone(),
+                            ));
                             BroadcastMessage::new(session, crate::broadcast::RESYNC, "")
                         }
                         None => {

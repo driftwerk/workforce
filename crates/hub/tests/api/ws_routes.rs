@@ -489,9 +489,38 @@ async fn a_desk_reconnecting_mid_turn_is_told_where_the_turn_is() {
     assert_eq!(rest.last().unwrap()["id"], reply_id);
 }
 
-/// Frames for another conversation, sent before a socket reads one: more
-/// than the test gateway's broadcast holds, so every socket falls behind.
-fn flood(gateway: &Gateway) {
+/// What a Desk falling behind mid-turn holds: its socket, kept open as
+/// long as the hub keeps it, and what its agent runs on.
+struct FallenBehind {
+    desk: Socket,
+    _gateway: Gateway,
+    _llm: wiremock::MockServer,
+    _data: tempfile::TempDir,
+}
+
+/// A Desk connected with `query`, mid-turn, sent more frames of another
+/// conversation than the test gateway's broadcast holds before it reads
+/// one: it falls behind.
+async fn falls_behind_mid_turn(query: &str) -> FallenBehind {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) =
+        crate::support::agent_on_slow_mock_llm(data.path(), std::time::Duration::from_secs(2))
+            .await;
+    let gateway = Gateway::new(vec![("default", service)], None);
+    let token = gateway.admin_token();
+    let addr = serve(gateway.state.clone()).await;
+    let (mut desk, _) = connect(
+        addr,
+        &format!("token={token}&channel=desk&desk=1&card=1{query}"),
+    )
+    .await;
+    send(
+        &mut desk,
+        json!({"type": "chat", "content": "what's next?", "turn_ref": "ref-1",
+               "desk": {"place": {"kind": "dm"}, "speaker": {"kind": "person"}}}),
+    )
+    .await;
+    frames_until(&mut desk, "turn_snapshot").await;
     (0..256).for_each(|i| {
         let _ = gateway
             .state
@@ -502,6 +531,12 @@ fn flood(gateway: &Gateway) {
                 format!("{i}"),
             ));
     });
+    FallenBehind {
+        desk,
+        _gateway: gateway,
+        _llm: llm,
+        _data: data,
+    }
 }
 
 /// A Desk that catches up in place and falls behind mid-turn is told to
@@ -509,44 +544,22 @@ fn flood(gateway: &Gateway) {
 /// day's budget, then hears it out on the same socket.
 #[tokio::test]
 async fn a_desk_that_falls_behind_mid_turn_is_resynced_and_kept_open() {
-    let data = tempfile::tempdir().unwrap();
-    let (service, _llm) =
-        crate::support::agent_on_slow_mock_llm(data.path(), std::time::Duration::from_secs(2))
-            .await;
-    let gateway = Gateway::new(vec![("default", service.clone())], None);
-    let token = gateway.admin_token();
-    let addr = serve(gateway.state.clone()).await;
-    let (mut desk, _) = connect(
-        addr,
-        &format!("token={token}&channel=desk&desk=1&card=1&resync=1"),
-    )
-    .await;
-    send(
-        &mut desk,
-        json!({"type": "chat", "content": "what's next?", "turn_ref": "ref-1",
-               "desk": {"place": {"kind": "dm"}, "speaker": {"kind": "person"}}}),
-    )
-    .await;
-    frames_until(&mut desk, "turn_snapshot").await;
-
-    flood(&gateway);
-    let caught_up = frames_until(&mut desk, "resync").await;
+    let mut behind = falls_behind_mid_turn("&resync=1").await;
+    let desk = &mut behind.desk;
+    let caught_up = frames_until(desk, "resync").await;
     assert!(
         caught_up
             .iter()
             .all(|f| f["session_id"] != "someone-elses-session"),
         "nothing of another conversation: {caught_up:?}"
     );
-    let snapshot = frames_until(&mut desk, "turn_snapshot")
-        .await
-        .pop()
-        .unwrap();
+    let snapshot = frames_until(desk, "turn_snapshot").await.pop().unwrap();
     assert_eq!(snapshot["turn_ref"], "ref-1");
     assert_eq!(
         snapshot["progress"]["budget_left_usd"], 50.0,
         "the card says what's left of the person's day budget: {snapshot}"
     );
-    let rest = frames_until(&mut desk, "turn_end").await;
+    let rest = frames_until(desk, "turn_end").await;
     assert!(rest.iter().any(|f| f["content"] == "done"), "{rest:?}");
 }
 
@@ -554,23 +567,8 @@ async fn a_desk_that_falls_behind_mid_turn_is_resynced_and_kept_open() {
 /// behind, as before, to reconnect and read what it missed.
 #[tokio::test]
 async fn a_desk_that_falls_behind_without_resyncing_is_closed_to_reconnect() {
-    let data = tempfile::tempdir().unwrap();
-    let (service, _llm) =
-        crate::support::agent_on_slow_mock_llm(data.path(), std::time::Duration::from_secs(2))
-            .await;
-    let gateway = Gateway::new(vec![("default", service.clone())], None);
-    let token = gateway.admin_token();
-    let addr = serve(gateway.state.clone()).await;
-    let (mut desk, _) = connect(addr, &format!("token={token}&channel=desk&desk=1&card=1")).await;
-    send(
-        &mut desk,
-        json!({"type": "chat", "content": "what's next?", "turn_ref": "ref-1",
-               "desk": {"place": {"kind": "dm"}, "speaker": {"kind": "person"}}}),
-    )
-    .await;
-    frames_until(&mut desk, "turn_snapshot").await;
-
-    flood(&gateway);
+    let mut behind = falls_behind_mid_turn("").await;
+    let desk = &mut behind.desk;
     let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
             match desk.next().await {
