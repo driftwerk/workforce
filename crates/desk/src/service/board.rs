@@ -227,6 +227,10 @@ fn stale(e: TicketWrite) -> DeskError {
     }
 }
 
+/// How many times a move reads its ticket, while each read is written
+/// over before the move's own write ([`Desk::move_ticket`]).
+const MOVE_READS: usize = 3;
+
 fn now() -> DateTime<Utc> {
     crew::now()
 }
@@ -876,10 +880,18 @@ impl Desk {
             .await
     }
 
-    /// A drop anywhere in a column.
+    /// A drop anywhere in a column, of the ticket as it is now: one written
+    /// between its read and the move's write (a plan's start giving it to
+    /// its session) is read again, up to [`MOVE_READS`] times.
     pub async fn move_ticket(&self, id: Uuid, mv: Move, by: &By) -> Result<TicketView, DeskError> {
-        let t = self.ticket_of(id).await?;
-        self.move_read(t, mv, by).await
+        for _ in 1..MOVE_READS {
+            let t = self.ticket_of(id).await?;
+            let from = t.state;
+            if let Some((t, off)) = self.move_written(t, &mv, by, None).await? {
+                return self.ticket_moved_off(t, from, by, off).await;
+            }
+        }
+        self.move_read(self.ticket_of(id).await?, mv, by).await
     }
 
     /// Moves `t` as it was read: a change made to it since is never undone.
@@ -898,17 +910,34 @@ impl Desk {
     /// says, in the same write.
     pub(super) async fn move_holding(
         &self,
-        mut t: Ticket,
+        t: Ticket,
         mv: Move,
         by: &By,
         held_back: Option<&str>,
     ) -> Result<TicketView, DeskError> {
-        let rank = self.drop_rank(&t, &mv).await?;
         let from = t.state;
+        let (t, off) = self
+            .move_written(t, &mv, by, held_back)
+            .await?
+            .ok_or_else(|| stale(TicketWrite::Stale))?;
+        self.ticket_moved_off(t, from, by, off).await
+    }
+
+    /// Writes `t` moved as `mv` says, held back with `held_back`: the
+    /// ticket as written, with whoever it was taken off. None when it
+    /// changed since it was read, and nothing was written.
+    async fn move_written(
+        &self,
+        mut t: Ticket,
+        mv: &Move,
+        by: &By,
+        held_back: Option<&str>,
+    ) -> Result<Option<(Ticket, Option<Party>)>, DeskError> {
+        let rank = self.drop_rank(&t, mv).await?;
         // Within its column, a synced ticket's issue moves there too; to
         // another, only its state goes, as ever.
-        if from == mv.state {
-            self.order_upstream(&mut t, &mv, by).await?;
+        if t.state == mv.state {
+            self.order_upstream(&mut t, mv, by).await?;
         }
         set_state(&mut t, mv.state, now());
         t.rank = rank;
@@ -916,11 +945,22 @@ impl Desk {
             true => t.assignee.take(),
             false => None,
         };
-        self.0
-            .store
-            .put_ticket_holding(&mut t, held_back)
-            .await
-            .map_err(stale)?;
+        match self.0.store.put_ticket_holding(&mut t, held_back).await {
+            Ok(()) => Ok(Some((t, off))),
+            Err(TicketWrite::Stale) => Ok(None),
+            Err(e) => Err(stale(e)),
+        }
+    }
+
+    /// `t`, moved from `from`, said; the session it was taken off (`off`)
+    /// is told it is no longer theirs.
+    async fn ticket_moved_off(
+        &self,
+        t: Ticket,
+        from: TicketState,
+        by: &By,
+        off: Option<Party>,
+    ) -> Result<TicketView, DeskError> {
         if let Some(session) = off.as_ref().and_then(crate::line::session_of) {
             let key = self.key_of(&t).await?;
             let text = format!(

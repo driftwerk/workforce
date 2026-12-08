@@ -792,14 +792,10 @@ impl Answered {
 /// answered closes.
 fn answerer(by: Option<&By>) -> Answerer {
     match by {
-        Some(b) if b.party.kind == crew::PartyKind::Manager => (
-            crate::open_item::ClosedBy::Boss,
-            format!("{} answered it.", b.party.name),
-        ),
-        _ => (
-            crate::open_item::ClosedBy::Person,
-            "You answered it.".to_string(),
-        ),
+        Some(b) if b.party.kind == crew::PartyKind::Manager => {
+            crate::open_item::answered_by(&b.party)
+        }
+        _ => crate::open_item::answered_by(&crew::Party::you()),
     }
 }
 
