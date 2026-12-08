@@ -99,6 +99,13 @@ pub struct BroadcastMessage {
     /// nowhere ([`workforce_core::desk::TurnEnd::command`]).
     #[serde(skip_serializing)]
     pub command: bool,
+    /// On a `turn_progress`, the live Desk turn's card.
+    #[serde(skip_serializing)]
+    pub progress: Option<workforce_core::desk::TurnProgress>,
+    /// A long turn's check-in message: a Desk that shows the turn's card
+    /// shows this there, and is not sent it.
+    #[serde(skip_serializing)]
+    pub check_in: bool,
 }
 
 /// The frame that closes a Desk turn's frames.
@@ -106,6 +113,9 @@ pub const TURN_END: &str = "turn_end";
 
 /// The frame a Desk that connects mid-turn is sent the turn's state in.
 pub const TURN_SNAPSHOT: &str = "turn_snapshot";
+
+/// The frame a live Desk turn's card comes in, whenever it changes.
+pub const TURN_PROGRESS: &str = "turn_progress";
 
 /// The frame telling a person's Desk that a conversation of theirs gained a
 /// message outside a live turn.
@@ -145,6 +155,8 @@ impl BroadcastMessage {
             delivered: None,
             snapshot: None,
             command: false,
+            progress: None,
+            check_in: false,
         }
     }
 
@@ -217,6 +229,8 @@ impl BroadcastMessage {
             delivered: None,
             snapshot: None,
             command: false,
+            progress: None,
+            check_in: false,
         }
     }
 
@@ -254,6 +268,26 @@ impl BroadcastMessage {
             ..Self::silent(session_id, TURN_SNAPSHOT, String::new())
         }
         .stamped(Some(&stamp))
+    }
+
+    /// Build the frame carrying a live Desk turn's card to `session_id`'s
+    /// watchers.
+    pub fn turn_progress(
+        session_id: impl Into<String>,
+        progress: workforce_core::desk::TurnProgress,
+    ) -> Self {
+        Self {
+            progress: Some(progress),
+            ..Self::silent(session_id, TURN_PROGRESS, String::new())
+        }
+    }
+
+    /// Build a long turn's check-in message for `session_id`.
+    pub fn check_in(session_id: impl Into<String>, note: impl Into<String>) -> Self {
+        Self {
+            check_in: true,
+            ..Self::new(session_id, "message", note)
+        }
     }
 
     /// Build the frame closing a Desk turn in `session_id`; its `id` is the

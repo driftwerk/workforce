@@ -464,6 +464,10 @@ pub struct ServerMessage {
     /// answer is kept, and the client shows both as settled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command: bool,
+    /// On a `turn_progress`, and a `turn_snapshot` from a hub that sends
+    /// them: what the live turn has done and is doing, for its card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<workforce_core::desk::TurnProgress>,
 }
 
 fn default_speakable() -> bool {
@@ -603,6 +607,7 @@ impl ServerMessage {
             since: None,
             text: None,
             command: false,
+            progress: None,
         }
     }
 }
