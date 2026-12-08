@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tracing::warn;
 use workforce_agent::artifacts::{stage_table, staged_to_output, ArtifactStore};
 use workforce_agent::runner::ToolInvocation;
-use workforce_agent::tools::{Tool, ToolResult};
+use workforce_agent::tools::{Reach, Tool, ToolResult};
 use workforce_common::text::truncate_with_ellipsis;
 
 use crate::claim_verifier::{RawTier, Tier};
@@ -577,6 +577,10 @@ impl Tool for ReportFindingsTool {
              the same claim again with a citation replaces it. When you are challenging another \
              worker's findings, also set `target` (the finding's id) and `verdict`."
         )
+    }
+
+    fn reach(&self, _input: &Value) -> Option<Reach> {
+        Some(Reach::Stays)
     }
 
     fn input_schema(&self) -> Value {

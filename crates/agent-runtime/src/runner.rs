@@ -13616,7 +13616,7 @@ mod tests {
         .await;
         assert_eq!(guard.armed().as_deref(), Some("a follow-up"));
         assert!(guard
-            .check("exec.run", &serde_json::json!({ "command": "ls" }), None)
+            .check("vault.get", &serde_json::json!({ "key": "k" }), None)
             .is_some());
     }
 

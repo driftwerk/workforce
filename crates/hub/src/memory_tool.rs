@@ -371,7 +371,12 @@ impl MemoryTool {
             memory = memory.with_importance(importance);
         }
 
-        if let Some(tags) = tags {
+        let tags: Vec<String> = tags
+            .into_iter()
+            .flatten()
+            .chain(workforce_agent::security::monitor::provenance_tag())
+            .collect();
+        if !tags.is_empty() {
             memory = memory.with_tags(tags);
         }
 
