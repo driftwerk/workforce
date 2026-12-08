@@ -673,6 +673,10 @@ impl StreamGrammar for ThreadCapture {
                     .collect()
             }
             Some("item.started") if coding => self.item_started(event),
+            Some("item.updated") if coding => crate::session_feed::codex_plan(&event["item"])
+                .map(ProgressEvent::Session)
+                .into_iter()
+                .collect(),
             Some("item.completed") => self.item_completed(event),
             Some("turn.completed") => {
                 self.used = Some(Usage::from_event(event));
@@ -751,14 +755,21 @@ impl ThreadCapture {
                     .collect::<Vec<_>>()
                     .join(", "),
             ),
-            _ => return Vec::new(),
+            _ => {
+                return crate::session_feed::codex_started(item)
+                    .map(ProgressEvent::Session)
+                    .into_iter()
+                    .collect()
+            }
         };
         info!(target: "codex", tool = %name, "codex tool call");
-        vec![ProgressEvent::ToolStart {
+        std::iter::once(ProgressEvent::ToolStart {
             name,
             round: self.turns,
             detail,
-        }]
+        })
+        .chain(crate::session_feed::codex_started(item).map(ProgressEvent::Session))
+        .collect()
     }
 
     fn item_completed(&mut self, event: &serde_json::Value) -> Vec<ProgressEvent> {
@@ -792,6 +803,10 @@ impl ThreadCapture {
                 );
                 Vec::new()
             }
+            _ if self.shape == ProgressShape::Coding => crate::session_feed::codex_completed(item)
+                .map(ProgressEvent::Session)
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -1338,13 +1353,18 @@ impl CodexEngine {
             });
         }
         let start = Instant::now();
-        let run = claude_code::run_cli(
-            invocation,
-            ThreadCapture::shaped(self.policy.shape(), used_before),
-            cancel,
-            progress,
-        )
-        .await;
+        let grammar = ThreadCapture::shaped(self.policy.shape(), used_before);
+        let run = match progress {
+            Some(progress) => {
+                claude_code::run_cli(invocation, grammar, cancel, Some(progress)).await
+            }
+            None => {
+                claude_code::with_subactivity(self.label(), |inner| {
+                    claude_code::run_cli(invocation, grammar, cancel, Some(inner))
+                })
+                .await
+            }
+        };
         drop(local);
         let ran_to_end = run.is_ok();
         let outcome = async {
@@ -3382,6 +3402,43 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
     }
 
     const RECONNECTING: &str = r#"{"type":"error","message":"Reconnecting... 1/5 (stream disconnected before completion)"}"#;
+
+    /// A coding round's items read as its session's actions, their ends and
+    /// its plan, beside the tool calls it reports.
+    #[test]
+    fn a_coding_round_feeds_its_session_s_actions_and_plan() {
+        use workforce_agent::runner::SessionEvent;
+        use workforce_common::channels::desk::PlanState;
+        let (_, progress) = capture_of(&[
+            r#"{"type":"item.started","item":{"id":"c","type":"command_execution","command":"cargo test"}}"#,
+            r#"{"type":"item.completed","item":{"id":"c","type":"command_execution","exit_code":0}}"#,
+            r#"{"type":"item.updated","item":{"id":"p","type":"todo_list","items":[{"text":"Build","completed":true},{"text":"Ship","completed":false}]}}"#,
+        ]);
+        let session: Vec<SessionEvent> = progress
+            .into_iter()
+            .filter_map(|p| match p {
+                ProgressEvent::Session(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            session,
+            [
+                SessionEvent::Began {
+                    id: "c".into(),
+                    action: "Ran cargo test".into(),
+                },
+                SessionEvent::Ended {
+                    id: "c".into(),
+                    ok: true,
+                },
+                SessionEvent::Planned(vec![
+                    ("Build".into(), PlanState::Done),
+                    ("Ship".into(), PlanState::Active),
+                ]),
+            ]
+        );
+    }
 
     #[test]
     fn a_resumed_round_reports_what_it_added_to_its_thread() {

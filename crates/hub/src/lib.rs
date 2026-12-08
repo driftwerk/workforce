@@ -300,6 +300,7 @@ pub mod self_learning;
 pub mod self_learning_handlers;
 pub mod serve;
 pub mod session_digest;
+pub(crate) mod session_feed;
 pub mod session_handlers;
 pub mod session_lifecycle;
 pub mod session_redaction;

@@ -164,6 +164,7 @@ mod tests {
                 channel: None,
                 rich: None,
                 desk: None,
+                card: None,
                 accept: None,
             })
         };
@@ -240,6 +241,7 @@ mod tests {
                 channel: None,
                 rich: None,
                 desk: None,
+                card: None,
                 accept: None,
             })
         };
@@ -293,6 +295,7 @@ mod tests {
                 channel: None,
                 rich: None,
                 desk: None,
+                card: None,
                 accept: None,
             })
         };
