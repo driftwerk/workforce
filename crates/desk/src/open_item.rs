@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::crew::{Party, PartyKind};
 use crate::model::text_enum;
 
 text_enum!(OpenKind {
@@ -58,6 +59,16 @@ pub const DONE_WHY: &str = "You did it.";
 /// How an ask closed with the person's answer begins, then the answer:
 /// "You answered: …" from Desk, "They answered: …" from their boss.
 pub const ANSWERED_WHY: [&str; 2] = ["You answered: ", "They answered: "];
+
+/// Who closes the item on a question or request `party` answered, and why:
+/// its boss, its session, or else the person.
+pub fn answered_by(party: &Party) -> (ClosedBy, String) {
+    match party.kind {
+        PartyKind::Manager => (ClosedBy::Boss, format!("{} answered it.", party.name)),
+        PartyKind::Session => (ClosedBy::Session, "The session answered it.".into()),
+        _ => (ClosedBy::Person, "You answered it.".into()),
+    }
+}
 
 /// Whether an item the person closed for `why` was settled by them (their
 /// answer, wherever given, settling it in its session, or their Done), not
