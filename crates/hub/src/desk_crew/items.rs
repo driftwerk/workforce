@@ -35,7 +35,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
 use workforce_desk::crew::By;
 use workforce_desk::crew::{self, Extras, ItemRefused, MentionedApproval};
-use workforce_desk::line::{Asked, Delivery, LineKind};
+use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
 use workforce_desk::open_item::{
     self, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DONE_WHY, FIRST_RESTATE, LAPSE_AFTER,
@@ -242,11 +242,19 @@ fn approval_of_key(key: &str) -> Option<(Uuid, Uuid)> {
 }
 
 /// What a session question's state says of the item on it, once it no
-/// longer waits on the person.
-fn line_closed(asked: Option<Asked>, session: &str) -> Option<(ClosedBy, String)> {
+/// longer waits on the person: one answered closes as whoever gave its
+/// `answer` ([`open_item::answered_by`]).
+fn line_closed(
+    asked: Option<Asked>,
+    session: &str,
+    answer: Option<&LineMessage>,
+) -> Option<(ClosedBy, String)> {
     match asked? {
         Asked::Open | Asked::Escalated => None,
-        Asked::Answered => Some((ClosedBy::Session, "It was answered.".into())),
+        Asked::Answered => Some(answer.map_or_else(
+            || (ClosedBy::Session, "It was answered.".into()),
+            |a| open_item::answered_by(&a.from),
+        )),
         Asked::Lapsed => Some((
             ClosedBy::Session,
             format!("{session} went ahead without your answer."),
@@ -889,7 +897,7 @@ impl CrewHub {
 
     /// A session's message on its line to its boss keeps the boss's promise
     /// to report what it says: closed, and its reply said once.
-    pub(super) async fn replied(&self, m: &workforce_desk::line::LineMessage) {
+    pub(super) async fn replied(&self, m: &LineMessage) {
         let (Some(session), true) = (m.from_session(), m.to.kind == crew::PartyKind::Manager)
         else {
             return;
@@ -1987,6 +1995,24 @@ impl CrewHub {
         }
     }
 
+    /// What closes the item on session question `q` (asked by `session`),
+    /// once it no longer waits on the person ([`line_closed`]): one answered
+    /// as its answer was given, whatever closes the item first; none while
+    /// that answer can't be read.
+    async fn question_closed(&self, q: &LineMessage, session: &str) -> Option<(ClosedBy, String)> {
+        let answer = match q.asked {
+            Some(Asked::Answered) => match self.desk.store().line_reply_to(q.id).await {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::info!(error = %e, "an answered question's answer couldn't be read");
+                    return None;
+                }
+            },
+            _ => None,
+        };
+        line_closed(q.asked, session, answer.as_ref())
+    }
+
     /// Why item `i` no longer applies, if it doesn't: the watcher's mark
     /// over a day old; for what was said to the person, its session ended or
     /// gone, its question no longer waiting on the person, its request
@@ -2045,7 +2071,7 @@ impl CrewHub {
         if let Some(ask) = i.line_message {
             let name = view.as_ref().map_or("The session", |v| v.label());
             return match self.desk.store().line_message(ask).await {
-                Ok(Some(q)) if q.kind == LineKind::Ask => line_closed(q.asked, name),
+                Ok(Some(q)) if q.kind == LineKind::Ask => self.question_closed(&q, name).await,
                 Ok(_) => Some((ClosedBy::Session, "Its question is gone.".into())),
                 Err(e) => {
                     tracing::info!(error = %e, "an open item's question couldn't be read");
@@ -2338,8 +2364,8 @@ pub(super) fn items_loop(
                         crew.replied(&message).await;
                     }
                     Ok(DeskEvent::Line { message, .. }) if message.kind == LineKind::Ask => {
-                        let name = message.from.name.clone();
-                        if let Some((by, why)) = line_closed(message.asked, &name) {
+                        let closed = crew.question_closed(&message, &message.from.name).await;
+                        if let Some((by, why)) = closed {
                             if let Err(e) = crew.desk.store().item_close_of_line(message.id, by, &why).await {
                                 tracing::warn!(error = %e, "closing a question's open item failed");
                             }
@@ -2650,15 +2676,36 @@ mod tests {
 
     #[test]
     fn a_question_closes_its_item_once_it_no_longer_waits_on_the_person() {
-        assert_eq!(line_closed(Some(Asked::Escalated), "web"), None);
-        assert_eq!(line_closed(Some(Asked::Open), "web"), None);
+        use workforce_desk::crew::Party;
+        assert_eq!(line_closed(Some(Asked::Escalated), "web", None), None);
+        assert_eq!(line_closed(Some(Asked::Open), "web", None), None);
         assert_eq!(
-            line_closed(Some(Asked::Lapsed), "web").map(|c| c.0),
+            line_closed(Some(Asked::Lapsed), "web", None).map(|c| c.0),
             Some(ClosedBy::Session)
         );
         assert_eq!(
-            line_closed(Some(Asked::Dismissed), "web").map(|c| c.0),
+            line_closed(Some(Asked::Dismissed), "web", None).map(|c| c.0),
             Some(ClosedBy::Person)
+        );
+        let answer = |from: Party| {
+            let to = Party::manager("desk", "Desk");
+            LineMessage::new(from, to, LineKind::Answer, "Not yet".into(), 0)
+        };
+        assert_eq!(
+            line_closed(Some(Asked::Answered), "web", Some(&answer(Party::you()))),
+            Some((ClosedBy::Person, "You answered it.".into()))
+        );
+        assert_eq!(
+            line_closed(
+                Some(Asked::Answered),
+                "web",
+                Some(&answer(Party::manager("sarah", "Sarah")))
+            ),
+            Some((ClosedBy::Boss, "Sarah answered it.".into()))
+        );
+        assert_eq!(
+            line_closed(Some(Asked::Answered), "web", None),
+            Some((ClosedBy::Session, "It was answered.".into()))
         );
     }
 }

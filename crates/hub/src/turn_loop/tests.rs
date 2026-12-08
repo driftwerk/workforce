@@ -399,6 +399,18 @@ fn an_unknown_surface_is_assumed_to_have_no_screen() {
     assert_eq!(VoiceSurface::of("desk:release"), VoiceSurface::Desk);
 }
 
+/// "Fala mais devagar" changed nothing: Desk sets how fast an agent speaks,
+/// so only on Desk is the agent told it can change it, and with what.
+#[test]
+fn only_desk_is_told_how_to_change_the_speed_it_speaks_at() {
+    let desk = voice_mode_directive("fish_audio", None, "desk");
+    assert!(desk.contains(crate::desk_voice::NAME), "{desk}");
+    for channel in ["ios", "voice-pe"] {
+        let other = voice_mode_directive("fish_audio", None, channel);
+        assert!(!other.contains(crate::desk_voice::NAME), "{channel}");
+    }
+}
+
 /// Surface and TTS provider are independent: the same device can change
 /// synthesizer, and the same synthesizer serves both surfaces.
 #[test]

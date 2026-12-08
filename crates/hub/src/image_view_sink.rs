@@ -586,4 +586,49 @@ mod tests {
              so there is no closer look to take."
         );
     }
+
+    /// A Slack file saved by `view_attachment` lands in the agent's
+    /// workspace and nowhere in its view; one over the limit is refused
+    /// before it is downloaded.
+    #[tokio::test]
+    async fn a_slack_attachment_is_saved_into_the_workspace() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let ws = dir.path().canonicalize().expect("canonical").join("ws");
+        std::fs::create_dir_all(&ws).expect("workspace");
+        let save = |file: OneFile| {
+            let mut surfaces = SurfaceRegistry::new();
+            surfaces.register(SurfaceKey::platform("slack"), Arc::new(file));
+            ViewAttachmentTool::new(Arc::new(RwLock::new(surfaces))).with_save_folders(
+                workforce_agent::tools::save_to::SaveFolders::new(vec![ws.clone()], || 1024),
+            )
+        };
+        let in_channel = |tool: ViewAttachmentTool, input: serde_json::Value| async move {
+            CURRENT_CHANNEL_ID
+                .scope("C1".to_string(), tool.execute(input))
+                .await
+                .expect("the tool never errors")
+        };
+
+        let saved = in_channel(
+            save(video(b"v3 footage".to_vec())),
+            serde_json::json!({ "reference": "pan.mp4", "save_to": "v3/" }),
+        )
+        .await;
+        assert!(saved.success, "{saved:?}");
+        assert_eq!(saved.output["saved_to"], serde_json::json!(["v3/pan.mp4"]));
+        assert!(saved.output["viewed_images"].is_null());
+        assert_eq!(
+            std::fs::read(ws.join("v3/pan.mp4")).expect("saved"),
+            b"v3 footage"
+        );
+
+        let mut big = video(vec![0; 2048]);
+        big.file.size = Some(2048);
+        let refused = in_channel(save(big), serde_json::json!({ "save_to": "big.mp4" })).await;
+        assert_eq!(
+            refused.error.as_deref(),
+            Some("'pan.mp4' is 2 KB, over the 1 KB limit for saving a file, so it wasn't saved.")
+        );
+        assert!(!ws.join("big.mp4").exists());
+    }
 }

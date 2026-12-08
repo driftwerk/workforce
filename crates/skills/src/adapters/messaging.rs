@@ -11,6 +11,7 @@ use eyre::Result;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 
+use workforce_agent::tools::arguments::named;
 use workforce_agent::tools::{SurfaceEffect, Tool, ToolResult};
 use workforce_common::channels::{
     ChannelMessage, ChannelSurface, OutboundMessage, SurfaceRegistry,
@@ -1445,11 +1446,6 @@ impl std::fmt::Display for FileSource<'_> {
 
 const ONE_SOURCE: &str =
     "send_file needs exactly one of 'artifact_id' (a staged file) or 'path' (a file in your workspace)";
-
-/// The trimmed string `input[key]`, when it says something.
-fn named<'a>(input: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    input[key].as_str().map(str::trim).filter(|s| !s.is_empty())
-}
 
 impl MessagingSendFileTool {
     pub fn new(surfaces: Arc<RwLock<SurfaceRegistry>>, agent_id: impl Into<String>) -> Self {
