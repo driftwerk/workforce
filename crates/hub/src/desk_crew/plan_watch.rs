@@ -1476,15 +1476,10 @@ impl CrewHub {
             }
         };
         match closed {
-            Ok(()) if review::made_for(&r.cwd, pr, head) => {
-                if let Err(e) =
-                    workforce_desk::worktree::remove(std::path::Path::new(&r.cwd), head).await
-                {
-                    tracing::info!(session = %r.id, error = %e, "a closed review's worktree stays");
-                }
+            Ok(()) => {
+                drop_review_worktree(r, pr, head).await;
                 true
             }
-            Ok(()) => true,
             Err(why) => {
                 tracing::info!(session = %r.id, %why, "a review session stays open");
                 false
@@ -1568,6 +1563,21 @@ impl CrewHub {
         );
         tracing::info!(plan = %p.summary.plan.id, "a plan stalled: the person was told");
         self.tell_dm(boss, &text).await;
+    }
+}
+
+/// Removes the worktree Desk made closed review session `r` read `pr` in
+/// at `head`: none other, and kept while it holds work.
+pub(super) async fn drop_review_worktree(
+    r: &workforce_desk::model::SessionView,
+    pr: &PrRef,
+    head: &str,
+) {
+    if !review::made_for(&r.cwd, pr, head) {
+        return;
+    }
+    if let Err(e) = workforce_desk::worktree::remove(std::path::Path::new(&r.cwd), head).await {
+        tracing::info!(session = %r.id, error = %e, "a closed review's worktree stays");
     }
 }
 

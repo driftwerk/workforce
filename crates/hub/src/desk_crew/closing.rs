@@ -545,6 +545,13 @@ impl CrewHub {
                     Ok(done) => {
                         tracing::info!(session = %v.id, %boss, %done, "a boss closed a finished session");
                         self.closing.lock().said_done.remove(&v.id);
+                        if let Some((l, head)) = of
+                            .as_ref()
+                            .and_then(StartedFor::review)
+                            .and_then(|l| Some((l, l.head_sha.as_deref()?)))
+                        {
+                            super::plan_watch::drop_review_worktree(v, &l.pr, head).await;
+                        }
                     }
                     Err(refused) => {
                         tracing::info!(session = %v.id, %boss, %refused, "a finished session couldn't be closed");
