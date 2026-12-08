@@ -10142,6 +10142,7 @@ mod tests {
                     name: "Sarah".into(),
                     scope: crate::scope::Scope::Ungrouped,
                     level: "act".into(),
+                    takes_questions: true,
                 }]);
                 By::manager("sarah", "Sarah", "Next step.")
             };

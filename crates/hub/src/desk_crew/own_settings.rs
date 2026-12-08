@@ -94,13 +94,12 @@ impl Change {
     pub(crate) fn parse(input: &Value) -> Result<Self, String> {
         let mut c = Self::default();
         if let Some(l) = input.get("level").filter(|v| !v.is_null()) {
-            c.level = Some(match l.as_str().map(str::trim) {
-                Some("watch") => Level::Watch,
-                Some("suggest") => Level::Suggest,
-                Some("act") => Level::Act,
-                Some("full") => Level::Full,
-                _ => return Err("level must be watch, suggest, act or full.".into()),
-            });
+            c.level = Some(
+                l.as_str()
+                    .map(str::trim)
+                    .and_then(Level::parse)
+                    .ok_or("level must be watch, suggest, act or full.")?,
+            );
         }
         let remove = input["remove_budget"].as_bool().unwrap_or(false);
         match input.get("budget_usd_per_day").filter(|v| !v.is_null()) {
@@ -186,15 +185,7 @@ impl Change {
     pub(crate) fn describe(&self) -> String {
         let mut parts = Vec::new();
         if let Some(l) = self.level {
-            parts.push(format!(
-                "run at {}",
-                match l {
-                    Level::Watch => "Watch",
-                    Level::Suggest => "Suggest",
-                    Level::Act => "Act",
-                    Level::Full => "Act fully",
-                }
-            ));
+            parts.push(format!("run at {}", l.title()));
         }
         match self.budget_cents {
             Some(Some(c)) => parts.push(format!(

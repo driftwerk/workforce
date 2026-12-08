@@ -135,6 +135,7 @@ async fn an_urgent_order_the_person_took_the_wheel_from_as_its_call_took_it_wait
             name: "Sarah".into(),
             scope: crate::scope::Scope::Ungrouped,
             level: "act".into(),
+            takes_questions: true,
         }]);
         let s = working(&d, dir.path()).await;
         d.take_on(
