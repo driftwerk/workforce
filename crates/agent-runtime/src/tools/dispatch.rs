@@ -2693,6 +2693,61 @@ mod tests {
         }
 
         #[test]
+        fn a_save_into_the_agents_own_folders_runs_after_outside_content_and_one_past_them_is_held()
+        {
+            use crate::security::monitor::AnomalySignal;
+            use crate::tools::save_to::{SaveFolders, SavesOutput};
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().canonicalize().unwrap().join("ws");
+            std::fs::create_dir_all(&ws).unwrap();
+            let tools = ToolRegistry::new();
+            tools.register(Arc::new(crate::tools::filesystem::WriteFile::new(vec![
+                ws.clone()
+            ])));
+            tools.register(Arc::new(SavesOutput::new(
+                Surfaced {
+                    name: "make_clip",
+                    effect: None,
+                },
+                SaveFolders::new(vec![ws.clone()], || 1024),
+                "allan",
+            )));
+            let gates = guarded("C1", false);
+            let held = |tool: &str, input: serde_json::Value| {
+                guard_hold(&gates, &tools, tool, &input).map(|(_, held)| held.signal)
+            };
+            assert_eq!(
+                held("make_clip", serde_json::json!({ "save_to": "v3/cut.mp4" })),
+                None
+            );
+            assert_eq!(
+                held(
+                    "filesystem.write",
+                    serde_json::json!({ "path": "v3/notes.md" })
+                ),
+                None
+            );
+            assert!(matches!(
+                held(
+                    "make_clip",
+                    serde_json::json!({ "save_to": "/etc/cut.mp4" })
+                ),
+                Some(AnomalySignal::FilesBeyond { .. })
+            ));
+            assert!(matches!(
+                held(
+                    "filesystem.write",
+                    serde_json::json!({ "path": "/etc/motd" })
+                ),
+                Some(AnomalySignal::FilesBeyond { .. })
+            ));
+            assert!(matches!(
+                held("make_clip", serde_json::json!({ "save_to": "SOUL.md" })),
+                Some(AnomalySignal::IdentityTampering { .. })
+            ));
+        }
+
+        #[test]
         fn a_refusing_guard_blocks_and_the_turns_own_delivery_runs() {
             assert!(matches!(
                 post(&guarded("C2", true), &permissive_policy()),

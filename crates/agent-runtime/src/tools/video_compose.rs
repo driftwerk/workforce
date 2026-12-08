@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 
 use super::image_gen::GENERATED_IMAGES_KEY;
 use super::registry::ToolRegistry;
+use super::save_to::{SaveFolders, SavesOutput};
 use super::{Tool, ToolResult};
 use crate::artifacts::resolve::{resolve_bytes_input, BytesRequest};
 use crate::artifacts::store::{global_store, ArtifactStore};
@@ -127,9 +128,10 @@ struct Target {
 }
 
 /// Register the ffmpeg-backed video tools for `agent_id` when the binaries are
-/// present. Returns whether they were registered; needs no config or
-/// hot-reload (the only dependency is a binary).
-pub fn install_video_tools(tools: &ToolRegistry, agent_id: &str) -> bool {
+/// present, `compose_video` saving into `saves`. Returns whether they were
+/// registered; needs no config or hot-reload (the only dependency is a
+/// binary).
+pub fn install_video_tools(tools: &ToolRegistry, agent_id: &str, saves: &SaveFolders) -> bool {
     if !ffmpeg_available() {
         tracing::info!(
             agent = %agent_id,
@@ -137,7 +139,11 @@ pub fn install_video_tools(tools: &ToolRegistry, agent_id: &str) -> bool {
         );
         return false;
     }
-    tools.register(Arc::new(VideoComposeTool::new(agent_id)));
+    tools.register(Arc::new(SavesOutput::new(
+        VideoComposeTool::new(agent_id),
+        saves.clone(),
+        agent_id,
+    )));
     tools.register(Arc::new(TrimVideoTool {
         agent_id: agent_id.to_string(),
     }));

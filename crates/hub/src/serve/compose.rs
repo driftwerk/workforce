@@ -272,6 +272,31 @@ fn coding_session_roots(config: &WorkforceConfig, agent_id: &str) -> impl Iterat
     )
 }
 
+/// The folders an agent's files are sent from and saved into by path: its
+/// workspace first, then where its coding sessions work.
+fn agent_file_roots(config: &WorkforceConfig, workspace: &Path, agent_id: &str) -> Vec<PathBuf> {
+    std::iter::once(workspace.to_path_buf())
+        .chain(coding_session_roots(config, agent_id))
+        .collect()
+}
+
+/// The largest file an agent sends or saves: a conversation file's limit.
+fn file_max_bytes() -> u64 {
+    crate::desk_attachments::limits().max_bytes
+}
+
+/// Where an agent's tools save a file asked saved (`save_to`).
+pub(crate) fn save_folders(
+    config: &WorkforceConfig,
+    workspace: &Path,
+    agent_id: &str,
+) -> workforce_agent::tools::save_to::SaveFolders {
+    workforce_agent::tools::save_to::SaveFolders::new(
+        agent_file_roots(config, workspace, agent_id),
+        file_max_bytes,
+    )
+}
+
 /// Building an [`AgentService`]: the constructors the hub, the registry and
 /// the tests compose a service with.
 #[async_trait::async_trait]
@@ -1899,6 +1924,7 @@ struct Toolbox {
     speech_config: Arc<parking_lot::RwLock<Option<LlmSpeechConfig>>>,
     speech_home: PathBuf,
     reload_image_tool: workforce_agent::tools::image_gen::ReloadImageTool,
+    saves: workforce_agent::tools::save_to::SaveFolders,
 }
 
 /// The stores opened at build (memory, training, citations, self-learning,
@@ -2463,6 +2489,7 @@ impl Toolbox {
             Arc::new(parking_lot::RwLock::new(None));
         // Default download dir for the builtin (Piper) speech backend.
         let speech_home = workspace.join("piper");
+        let saves = save_folders(config, workspace, agent_id.as_str());
         // One shared media-reload callback rebuilds BOTH the image and video
         // tools from the live vault — they share the credential namespace
         // (`llm/accounts/gemini`), so a single hook keeps the wiring (vault
@@ -2476,10 +2503,12 @@ impl Toolbox {
             let speech_home_for_reload = speech_home.clone();
             let vault_for_reload = vault.clone();
             let global_for_reload = global_vault.clone();
+            let saves = saves.clone();
             Arc::new(move || {
                 let img = workforce_agent::tools::image_gen::reinstall_image_tool(
                     &tools,
                     agent_id.as_str(),
+                    &saves,
                     image_config.read().clone().as_ref(),
                     crate::credentials::image_keys(
                         image_config.read().as_ref(),
@@ -2491,6 +2520,7 @@ impl Toolbox {
                 let vid = workforce_agent::tools::video_gen::reinstall_video_tool(
                     &tools,
                     agent_id.as_str(),
+                    &saves,
                     video_config.read().clone().as_ref(),
                     crate::credentials::video_keys(
                         video_config.read().as_ref(),
@@ -2528,6 +2558,7 @@ impl Toolbox {
             speech_config,
             speech_home,
             reload_image_tool,
+            saves,
         }
     }
 }
@@ -3352,6 +3383,7 @@ fn install_media_tools(setup: &Setup, credentials: &Credentials, toolbox: &Toolb
         video_config,
         speech_config,
         speech_home,
+        saves,
         ..
     } = toolbox;
     // Register the image-generation tool only when [llm.image] is present
@@ -3364,6 +3396,7 @@ fn install_media_tools(setup: &Setup, credentials: &Credentials, toolbox: &Toolb
     let image_outcome = workforce_agent::tools::image_gen::install_image_tool(
         tools,
         agent_id.as_str(),
+        saves,
         None,
         effective_llm.image.as_ref(),
         crate::credentials::image_keys(effective_llm.image.as_ref(), vault, global_vault),
@@ -3374,6 +3407,7 @@ fn install_media_tools(setup: &Setup, credentials: &Credentials, toolbox: &Toolb
     let video_outcome = workforce_agent::tools::video_gen::install_video_tool(
         tools,
         agent_id.as_str(),
+        saves,
         None,
         effective_llm.video.as_ref(),
         crate::credentials::video_keys(effective_llm.video.as_ref(), vault, global_vault),
@@ -3397,7 +3431,7 @@ fn install_media_tools(setup: &Setup, credentials: &Credentials, toolbox: &Toolb
     speech_outcome.log(agent_id.as_str());
     *speech_config.write() = speech_outcome.recorded(effective_llm.speech.clone());
 
-    workforce_agent::tools::video_compose::install_video_tools(tools, agent_id.as_str());
+    workforce_agent::tools::video_compose::install_video_tools(tools, agent_id.as_str(), saves);
 }
 
 fn register_messaging_tools(
@@ -3414,7 +3448,7 @@ fn register_messaging_tools(
         ..
     } = setup;
     let Stores { sessions, .. } = stores;
-    let Toolbox { tools, .. } = toolbox;
+    let Toolbox { tools, saves, .. } = toolbox;
     let Admin {
         identity_store_handle,
         ..
@@ -3436,9 +3470,12 @@ fn register_messaging_tools(
         surface_registry,
     ))));
     tools.register(Arc::new(
-        ViewAttachmentTool::new(Arc::clone(surface_registry)).with_conversation_files(Arc::new(
-            crate::desk_attachments::SessionFiles::new(agent_id.as_str(), Arc::clone(sessions)),
-        )),
+        ViewAttachmentTool::new(Arc::clone(surface_registry))
+            .with_conversation_files(Arc::new(crate::desk_attachments::SessionFiles::new(
+                agent_id.as_str(),
+                Arc::clone(sessions),
+            )))
+            .with_save_folders(saves.clone()),
     ));
     tools.register(Arc::new(GetUserPhotoTool::new(Arc::clone(
         surface_registry,
@@ -3466,10 +3503,8 @@ fn register_messaging_tools(
     tools.register(Arc::new(
         MessagingSendFileTool::new(Arc::clone(surface_registry), agent_id.as_str())
             .with_workspace_files(
-                std::iter::once(workspace.clone())
-                    .chain(coding_session_roots(shared_config, agent_id.as_str()))
-                    .collect(),
-                || crate::desk_attachments::limits().max_bytes,
+                agent_file_roots(shared_config, workspace, agent_id.as_str()),
+                file_max_bytes,
             ),
     ));
     tools.register(Arc::new(MessagingChannelInfoTool::new(Arc::clone(

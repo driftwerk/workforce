@@ -23,6 +23,7 @@ pub mod paths;
 pub mod program;
 pub mod registry;
 pub mod report;
+pub mod save_to;
 pub mod security;
 pub mod speech_gen;
 pub mod time;
@@ -377,6 +378,23 @@ pub use workforce_core::computer::Effect as CallEffect;
 #[macro_export]
 macro_rules! delegate_call_facts {
     ($($inner:tt)+) => {
+        $crate::delegate_call_facts_but_where!($($inner)+);
+
+        fn reach(&self, input: &serde_json::Value) -> Option<$crate::tools::Reach> {
+            self.$($inner)+.reach(input)
+        }
+
+        fn effect(&self, input: &serde_json::Value) -> $crate::tools::CallEffect {
+            self.$($inner)+.effect(input)
+        }
+    };
+}
+
+/// [`delegate_call_facts`] for a wrapper that says itself where a call
+/// reaches and what it does to this computer.
+#[macro_export]
+macro_rules! delegate_call_facts_but_where {
+    ($($inner:tt)+) => {
         fn surface_effect(
             &self,
             input: &serde_json::Value,
@@ -398,14 +416,6 @@ macro_rules! delegate_call_facts {
 
         fn own_folders(&self) -> Vec<std::path::PathBuf> {
             self.$($inner)+.own_folders()
-        }
-
-        fn reach(&self, input: &serde_json::Value) -> Option<$crate::tools::Reach> {
-            self.$($inner)+.reach(input)
-        }
-
-        fn effect(&self, input: &serde_json::Value) -> $crate::tools::CallEffect {
-            self.$($inner)+.effect(input)
         }
     };
 }

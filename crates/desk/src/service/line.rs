@@ -1456,11 +1456,7 @@ impl Desk {
             Err(NotAnswered::NoSuchAsk) => return Err(Refusal::NoSuchAsk(ask).into()),
         };
         // What the boss owed the person on it is settled in this request.
-        let (closer, why) = match &by {
-            Sender::Person => (ClosedBy::Person, "You answered it.".to_string()),
-            Sender::Overseer(b) => (ClosedBy::Boss, format!("{} answered it.", b.party.name)),
-            Sender::Session(_) => (ClosedBy::Session, "The session answered it.".to_string()),
-        };
+        let (closer, why) = crate::open_item::answered_by(&a.from);
         self.close_line_item(question.id, closer, &why).await;
         match (&by, &asker) {
             (Sender::Person, Some(v)) => {
