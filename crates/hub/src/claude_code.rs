@@ -403,6 +403,48 @@ pub trait StreamGrammar: Default + Send + 'static {
     fn compacted(&self) -> bool {
         false
     }
+
+    /// The CLI started a command, an edit or a tool call in the stream.
+    fn acted(&self) -> bool {
+        false
+    }
+}
+
+/// An error that ended a round after its CLI had already done something:
+/// it reads exactly as the error it wraps, and says the round must never be
+/// run again elsewhere.
+#[derive(Debug)]
+pub(crate) struct AfterActing(eyre::Report);
+
+impl AfterActing {
+    pub(crate) fn marked(error: eyre::Report) -> eyre::Report {
+        eyre::Report::new(Self(error))
+    }
+}
+
+impl std::fmt::Display for AfterActing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for AfterActing {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&*self.0)
+    }
+}
+
+/// `error`, marked when the stream `capture` read had the CLI act before it.
+fn after_acting(error: eyre::Report, capture: &impl StreamGrammar) -> eyre::Report {
+    match capture.acted() {
+        true => AfterActing::marked(error),
+        false => error,
+    }
+}
+
+/// Whether `error` ended a round after its CLI had done something.
+pub(crate) fn acted_before(error: &eyre::Report) -> bool {
+    error.downcast_ref::<AfterActing>().is_some()
 }
 
 /// A CLI run the transport carries: the command, its stdin, its wall clock,
@@ -815,6 +857,10 @@ impl StreamGrammar for StreamCapture {
 
     fn compacted(&self) -> bool {
         self.compacted
+    }
+
+    fn acted(&self) -> bool {
+        self.acted
     }
 }
 
@@ -2658,7 +2704,7 @@ async fn dispatch_and_capture<G: StreamGrammar>(
         stream_task.abort();
         return Err(Interrupted::of(program, &*lock(&capture)).into());
     }
-    let (summary, ended) = settled?;
+    let (summary, ended) = settled.map_err(|e| after_acting(e, &*lock(&capture)))?;
 
     drain_or_abort(relay_task, "relay").await;
     drain_or_abort(stream_task, "stdout").await;

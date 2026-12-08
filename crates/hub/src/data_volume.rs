@@ -1,7 +1,8 @@
 //! How full the volume holding an agent's data is. Past [`FULL_PERCENT`] a
 //! warning is logged with what is free and the agent's largest folders, and
-//! the person is given one needs-you item in Desk, where the hub runs Desk;
-//! the item closes once the volume has room again.
+//! the person is given one needs-you item in Desk, where the hub runs Desk
+//! (a server hub has no such item: there the warning is the signal); the
+//! item closes once the volume has room again.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -152,6 +153,18 @@ fn filling_words(agent: &str, usage: Usage, largest: &[(PathBuf, u64)]) -> (Stri
     (headline, text)
 }
 
+/// Where `service`'s data is: its folder under the hub's data directory,
+/// which holds its projects and their checkouts, else its workspace.
+fn agent_root(service: &AgentService) -> PathBuf {
+    Some(
+        Path::new(&service.config.hub.data_dir)
+            .join("agents")
+            .join(service.agent_id.as_str()),
+    )
+    .filter(|dir| dir.is_dir())
+    .unwrap_or_else(|| service.workspace.clone())
+}
+
 /// Gives the person the needs-you item keyed `key`, where the hub runs Desk.
 async fn raise(service: &AgentService, key: &str, headline: String, text: String) {
     #[cfg(feature = "postgres")]
@@ -183,7 +196,7 @@ pub(crate) async fn watch(service: Arc<AgentService>) {
         if !service.leader_gate.is_leader() {
             continue;
         }
-        let root = service.workspace.clone();
+        let root = agent_root(&service);
         let usage = match tokio::task::spawn_blocking({
             let root = root.clone();
             move || usage(&root)

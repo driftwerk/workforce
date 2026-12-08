@@ -64,20 +64,24 @@ fn plain(line: &str) -> std::borrow::Cow<'_, str> {
         .replace_all(line, "")
 }
 
-/// The log level a line opens with, if it opens with one.
-fn level(line: &str) -> Option<&str> {
+/// The log level a line opens with, if it opens with one: in capitals, as
+/// a logger prints it, or as logfmt's `level=`.
+fn level(line: &str) -> Option<&'static str> {
     line.split_whitespace().take(3).find_map(|token| {
         let token = token.trim_matches(|c: char| c == '[' || c == ']' || c == ':');
-        let token = token.strip_prefix("level=").unwrap_or(token);
+        let named = |l: &&str| match token.strip_prefix("level=") {
+            Some(value) => value.eq_ignore_ascii_case(l),
+            None => token == *l,
+        };
         ["ERROR", "WARN", "WARNING", "INFO", "DEBUG", "TRACE"]
             .into_iter()
-            .find(|l| token.eq_ignore_ascii_case(l))
+            .find(named)
     })
 }
 
 /// Whether a line is a CLI's routine chatter rather than anything gone wrong.
 fn noise(line: &str) -> bool {
-    matches!(level(line), Some("INFO" | "DEBUG" | "TRACE"))
+    matches!(level(line), Some("INFO" | "DEBUG" | "TRACE")) && !error_line(line)
 }
 
 /// Whether a line says what went wrong.
@@ -430,6 +434,11 @@ mod tests {
             "Error: thread 'main' panicked at the config\nWARN still going 37\nWARN still going 38\nWARN still going 39"
         );
         assert_eq!(super::said("INFO only chatter\n\n", 4), "");
+        assert_eq!(
+            super::said("fatal: trace file missing\nError: info not found", 4),
+            "fatal: trace file missing\nError: info not found",
+            "a line that says what went wrong is never chatter"
+        );
     }
 
     #[test]

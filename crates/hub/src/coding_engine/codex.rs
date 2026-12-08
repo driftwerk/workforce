@@ -741,6 +741,10 @@ impl StreamGrammar for ThreadCapture {
     fn thread(&self) -> Option<String> {
         self.thread_id.clone()
     }
+
+    fn acted(&self) -> bool {
+        self.acted
+    }
 }
 
 /// Whether an item event is the CLI doing something: a command, an edit, a

@@ -16,7 +16,7 @@ use workforce_orchestrator::workflow::instance::EngineAttempt;
 use super::{
     CliRoundResult, CodingEngine, CodingRound, Continuity, ModelChoices, Refusal, RoundContext,
 };
-use crate::claude_code::{headline, is_cancelled, CliHealth, Completion};
+use crate::claude_code::{acted_before, headline, is_cancelled, CliHealth, Completion};
 use crate::coding_sandbox::CodingSandbox;
 use crate::subscription::limits::is_rate_limited;
 
@@ -198,7 +198,7 @@ fn trigger_of(
             }
         }
         Ok(_) => None,
-        Err(e) if is_cancelled(e) => None,
+        Err(e) if is_cancelled(e) || acted_before(e) => None,
         Err(e) if is_rate_limited(&e.to_string()) => Some(FallbackTrigger::RateLimited),
         Err(_) => Some(FallbackTrigger::Failure),
     }
@@ -973,6 +973,16 @@ mod tests {
         );
         let err = plan(&[no_token(), ok()], false, third_takes_no_token).unwrap_err();
         assert_eq!(err.reason, "no token");
+    }
+
+    #[test]
+    fn an_error_after_the_cli_acted_never_hands_over() {
+        let dropped =
+            || eyre::eyre!("output consumer dropped").wrap_err("secure command runner unavailable");
+        let acted = crate::claude_code::AfterActing::marked(dropped());
+        assert_eq!(format!("{acted:#}"), format!("{:#}", dropped()));
+        assert_eq!(trigger_of(&Err(acted)), None);
+        assert_eq!(trigger_of(&Err(dropped())), Some(FallbackTrigger::Failure));
     }
 
     #[test]
