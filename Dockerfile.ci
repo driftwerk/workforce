@@ -4,9 +4,9 @@ FROM debian:trixie-slim
 # Every layer down to "Application" is cached in the registry
 # (the release pipeline's build cache) and only rebuilds when its instruction
 # changes. That FREEZES the unpinned installs below (apt packages, claude-code,
-# chromium) at whatever version the cache holds — bump CACHE_EPOCH to force a
-# full tooling rebuild and pick up new versions.
-ARG CACHE_EPOCH=2026-06-04
+# chromium) at whatever version the cache holds. The image workflow passes the
+# ISO week as CACHE_EPOCH, so the tooling rebuilds weekly with security fixes.
+ARG CACHE_EPOCH=2026-W50
 
 # ─── System packages + dev tools ─────────────────────────────────────────────
 RUN echo "cache epoch: ${CACHE_EPOCH}" && apt-get update && apt-get install -y --no-install-recommends \
