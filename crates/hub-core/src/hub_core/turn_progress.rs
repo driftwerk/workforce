@@ -63,6 +63,7 @@ pub struct ProgressFold {
     plan: Vec<Planned>,
     resumes_at: Option<Instant>,
     tokens: Option<TokenTally>,
+    budget_left: Option<f64>,
     heard: Instant,
     pricing: Option<Arc<CostTracker>>,
 }
@@ -72,6 +73,7 @@ struct TokenTally {
     input: u64,
     output: u64,
     cost: f64,
+    metered: f64,
     plan_paid: bool,
 }
 
@@ -85,6 +87,7 @@ impl ProgressFold {
             plan: Vec::new(),
             resumes_at: None,
             tokens: None,
+            budget_left: None,
             heard: now,
             pricing: None,
         }
@@ -155,8 +158,13 @@ impl ProgressFold {
                     input: tally.input + tokens.input + tokens.cache_creation + tokens.cache_read,
                     output: tally.output + tokens.output,
                     cost: tally.cost + cost,
+                    metered: tally.metered + if *plan { 0.0 } else { cost },
                     plan_paid: tally.plan_paid || *plan,
                 });
+                true
+            }
+            ProgressEvent::Budget { left_usd } => {
+                self.budget_left = Some(*left_usd);
                 true
             }
             ProgressEvent::StreamStart
@@ -320,6 +328,9 @@ impl ProgressFold {
                 output_tokens: t.output,
                 cost_usd: (self.pricing.is_some() && !t.plan_paid).then_some(t.cost),
             }),
+            budget_left_usd: self
+                .budget_left
+                .map(|left| (left - self.tokens.map_or(0.0, |t| t.metered)).max(0.0)),
             quiet_ms: ms(now, self.heard),
         }
     }
@@ -564,6 +575,44 @@ mod tests {
         assert!(spent.cost_usd.is_some_and(|c| c > 0.0));
         priced.observe(&usage(true), t0);
         assert_eq!(priced.progress(t0).usage.unwrap().cost_usd, None);
+    }
+
+    #[test]
+    fn the_budget_left_falls_by_what_the_turn_spends_on_money_alone_and_stops_at_nothing() {
+        let t0 = Instant::now();
+        let usage = |plan| ProgressEvent::Usage {
+            model: "unpriced-model".into(),
+            tokens: TokenCounts {
+                input: 1_000_000,
+                output: 0,
+                cache_creation: 0,
+                cache_read: 0,
+            },
+            plan,
+        };
+        let mut fold = ProgressFold::new(t0).priced(Some(Arc::new(CostTracker::new())));
+        assert_eq!(fold.progress(t0).budget_left_usd, None);
+        assert!(fold.observe(&ProgressEvent::Budget { left_usd: 1_000.0 }, t0));
+        assert_eq!(fold.progress(t0).budget_left_usd, Some(1_000.0));
+        fold.observe(&usage(false), t0);
+        let spent = fold.progress(t0).usage.unwrap().cost_usd.unwrap();
+        assert!(spent > 0.0);
+        assert_eq!(fold.progress(t0).budget_left_usd, Some(1_000.0 - spent));
+        fold.observe(&usage(true), t0);
+        assert_eq!(
+            fold.progress(t0).budget_left_usd,
+            Some(1_000.0 - spent),
+            "a plan's calls are no money"
+        );
+        let mut short = ProgressFold::new(t0).priced(Some(Arc::new(CostTracker::new())));
+        short.observe(
+            &ProgressEvent::Budget {
+                left_usd: spent / 2.0,
+            },
+            t0,
+        );
+        short.observe(&usage(false), t0);
+        assert_eq!(short.progress(t0).budget_left_usd, Some(0.0));
     }
 
     #[test]

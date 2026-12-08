@@ -224,6 +224,10 @@ pub struct WsQuery {
     /// `1`, with `desk`, declares a Desk that shows a live turn's card: it
     /// is sent `turn_progress` frames, and not the check-ins they replace.
     pub card: Option<u8>,
+    /// `1`, with `desk`, declares a Desk that catches up in place: a socket
+    /// that falls behind is sent `resync` and its running turn's snapshot,
+    /// and kept open rather than closed.
+    pub resync: Option<u8>,
     /// The media types a `/ws` client shows, comma-separated
     /// (`image/*,application/pdf,video/*`, or `*/*`): the files agents
     /// deliver that it is sent. Images alone, inline, when omitted. See
@@ -1570,6 +1574,7 @@ async fn ws_handler(
     let declared =
         query.desk == Some(1) && workforce_common::channels::is_desk_conversation(&anchor_channel);
     let card = declared && query.card == Some(1);
+    let resync = declared && query.resync == Some(1);
     let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
     let token = ws_token(&headers, query.token.as_deref());
     let (caller, slot) = match crate::socket_limits::admit(&state, "/ws", origin, &token).await {
@@ -1611,6 +1616,7 @@ async fn ws_handler(
                 accept,
                 declared,
                 card,
+                resync,
                 agent_id,
                 caller,
             )
@@ -1714,6 +1720,7 @@ const DESK_ONLY_FRAMES: &[&str] = &[
     crate::broadcast::TURN_END,
     crate::broadcast::TURN_SNAPSHOT,
     crate::broadcast::TURN_PROGRESS,
+    crate::broadcast::RESYNC,
     crate::broadcast::DESK_DELIVERED,
 ];
 
@@ -2419,6 +2426,62 @@ pub(crate) fn anchor_session(
     service.roll_stale_for_resume(channel, session)
 }
 
+/// How many times a Desk socket that fell behind the broadcast is resynced
+/// in place within [`RESYNC_WINDOW`] before it is taken as too slow to keep,
+/// and closed to reconnect.
+const RESYNCS: usize = 3;
+const RESYNC_WINDOW: Duration = Duration::from_secs(60);
+
+/// Whether a socket resynced at `recent` may be again at `now`, which is
+/// then noted.
+fn room_to_resync(
+    recent: &mut std::collections::VecDeque<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    recent.retain(|at| now.saturating_duration_since(*at) < RESYNC_WINDOW);
+    let room = recent.len() < RESYNCS;
+    if room {
+        recent.push_back(now);
+    }
+    room
+}
+
+/// Asks `agent_id`'s turn running in `session_id`, if any, for a snapshot of
+/// where it stands.
+async fn ask_for_snapshot(state: Arc<GatewayState>, agent_id: String, session_id: String) {
+    if let Some(service) = state.registry.get(&agent_id) {
+        steer(
+            state.nats.as_ref(),
+            &service,
+            &session_id,
+            TurnControl::Snapshot,
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod resync_tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_resyncs_a_few_times_a_minute_and_is_closed_past_that() {
+        let t0 = std::time::Instant::now();
+        let mut recent = std::collections::VecDeque::new();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        assert!((0..RESYNCS as u64).all(|i| room_to_resync(&mut recent, at(i))));
+        assert!(!room_to_resync(&mut recent, at(10)));
+        assert!(
+            room_to_resync(&mut recent, at(60)),
+            "the first has aged out"
+        );
+        assert!(
+            !room_to_resync(&mut recent, at(60)),
+            "the next two have not"
+        );
+    }
+}
+
 /// Handle an authenticated WebSocket connection.
 async fn handle_ws(
     socket: WebSocket,
@@ -2428,6 +2491,7 @@ async fn handle_ws(
     accept: workforce_gateway_client::protocol::MediaAccept,
     declared: bool,
     card: bool,
+    resync: bool,
     agent_id: Option<String>,
     caller: WsCaller,
 ) {
@@ -2548,9 +2612,45 @@ async fn handle_ws(
         steer(state.nats.as_ref(), &service, sid, TurnControl::Snapshot).await;
     }
 
+    // A Desk that resyncs in place: when it last did, and what to ask a
+    // snapshot of.
+    let mut resyncs = resync.then(std::collections::VecDeque::new);
+    let resync_state = Arc::clone(&state);
+    let resync_agent = resolved_id.to_string();
+
     // Spawn broadcast forwarder — only forward messages for this connection's session.
     let mut send_task = tokio::spawn(async move {
-        while let Ok(msg) = broadcast_rx.recv().await {
+        loop {
+            let msg = match broadcast_rx.recv().await {
+                Ok(msg) => msg,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    let kept = match (conn_session_send.lock().await.clone(), resyncs.as_mut()) {
+                        (Some(session), Some(recent)) => {
+                            room_to_resync(recent, std::time::Instant::now()).then_some(session)
+                        }
+                        _ => None,
+                    };
+                    match kept {
+                        Some(session) => {
+                            warn!(
+                                skipped,
+                                "A Desk WebSocket fell behind; resyncing it in place"
+                            );
+                            tokio::spawn(ask_for_snapshot(
+                                Arc::clone(&resync_state),
+                                resync_agent.clone(),
+                                session.clone(),
+                            ));
+                            BroadcastMessage::new(session, crate::broadcast::RESYNC, "")
+                        }
+                        None => {
+                            warn!(skipped, "A WebSocket fell behind; closing it to reconnect");
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
             // Filter: targeted announcements go only to the voice-bridge
             // connection(s) that registered their channel; otherwise only
             // forward messages for this connection's session. Session-less
@@ -3816,7 +3916,9 @@ pub(crate) async fn forward_local_progress(
             ProgressEvent::Progress(progress) => {
                 Some(BroadcastMessage::turn_progress(sid.clone(), progress))
             }
-            ProgressEvent::Session(_) | ProgressEvent::Usage { .. } => None,
+            ProgressEvent::Session(_)
+            | ProgressEvent::Usage { .. }
+            | ProgressEvent::Budget { .. } => None,
             ProgressEvent::File(file) => Some(crate::desk_attachments::frame(
                 &sid,
                 std::slice::from_ref(&file),
@@ -16413,6 +16515,7 @@ mod session_visibility_tests {
             rich: None,
             desk: None,
             card: None,
+            resync: None,
             accept: None,
         });
         chat_handler(
