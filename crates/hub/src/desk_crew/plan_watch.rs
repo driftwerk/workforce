@@ -30,9 +30,10 @@
 //!   Desk starts its review itself, as its boss, in a worktree detached at
 //!   that head ([`super::review::step`]); once the review's turn ends its
 //!   verdict is recorded and the review closed. Clean, once every check
-//!   passed at that head Desk keeps that and tells the session whose work
-//!   it is to merge it, pinned there ([`CrewHub::clear_reviewed`]); changes
-//!   asked for, the ticket's session is given them.
+//!   passed at that head Desk approves its merge there, and the session
+//!   whose work it is merges it, pinned to that head
+//!   ([`CrewHub::clear_reviewed`]); Desk never merges. Changes asked for,
+//!   the ticket's session is given them.
 //! - **Nothing moved** for `stall_minutes` while a ticket is ready or in
 //!   Doing and none works: the person is told once, in plain words, what
 //!   is stuck and why. A plan whose goal the person agreed is its goal's
@@ -58,7 +59,7 @@ use workforce_desk::plan::{PrRef, PrReview, ReviewOf};
 
 use super::actions::{Action, Gate, Target};
 use super::github_seen::Pull;
-use super::review::{self, short, Reviewing, Step, Unrecorded};
+use super::review::{self, short, Merger, Reviewing, Step, Unrecorded};
 use super::workspace::{self, Workspace};
 use super::{AgentService, CrewHub};
 
@@ -72,6 +73,19 @@ const STOPPED_KEY: &str = "plan-stopped:";
 /// How long after a clean review Desk still looks for its head green on
 /// GitHub ([`CrewHub::clear_reviewed`]).
 const CLEAR_WITHIN: chrono::Duration = chrono::Duration::days(7);
+
+/// What came of handing an approved merge ([`CrewHub::hand_merge`]).
+enum Handed {
+    /// To its session, or one started for it: who merges it, for its plan's
+    /// turn; none when its own running session was told.
+    To(Option<String>),
+    /// The person's to merge: why.
+    Person(String),
+    /// No one could be given it yet: why. Tried again next look.
+    NotYet(String),
+    /// Nothing to hand, its pull request moved on: why.
+    Moot(String),
+}
 
 /// What the watchdog did, once each, by what it was about.
 #[derive(Default)]
@@ -618,7 +632,7 @@ impl CrewHub {
                         "Desk checked GitHub: CI on #{n}'s head {} is green. That is CI's result only; carry on with your ticket as it stands.{}",
                         short(&head),
                         match full {
-                            true => " Desk has it reviewed at that head, and tells you to merge it once the review is clean: don't merge it before then.",
+                            true => " Desk has it reviewed at that head and approves its merge once the review is clean; then you merge it. Don't merge it before then.",
                             false => "",
                         }
                     ),
@@ -760,17 +774,19 @@ impl CrewHub {
     }
 
     /// One look at each pull request whose newest review `boss` recorded
-    /// within [`CLEAR_WITHIN`] is clean and not yet cleared, at Act fully:
-    /// each open with every check passed at that head is cleared to merge
-    /// ([`Self::clear_to_merge`]). Whatever session's folder is on it now,
-    /// or whether a plan has it, no boss turn waits on it.
+    /// within [`CLEAR_WITHIN`] is clean and its merge not yet handed, at Act
+    /// fully, open with every check passed at that head: one not yet
+    /// cleared is cleared to merge ([`Self::clear_to_merge`]), and one
+    /// cleared has its merge handed again ([`Self::have_merged`]) until it
+    /// is. Whatever session's folder is on it now, or whether a plan has
+    /// it, no boss turn waits on it.
     pub(super) async fn clear_reviewed(&self, service: &Arc<AgentService>, o: &Oversight) {
         let boss = service.agent_id.as_str();
         if self.level_now(boss, o).0 != Level::Full {
             return;
         }
         let since = Utc::now() - CLEAR_WITHIN;
-        let Ok(reviews) = self.desk.store().pr_reviews_uncleared(boss, since).await else {
+        let Ok(reviews) = self.desk.store().pr_reviews_unhanded(boss, since).await else {
             return;
         };
         for r in reviews {
@@ -778,34 +794,38 @@ impl CrewHub {
             let Some(pull) = self.pull(service, &repo, r.pr.number.unsigned_abs()).await else {
                 continue;
             };
-            if green_at(&pull, &r.head_sha) {
-                self.clear_to_merge(service, o, &r, pull.draft).await;
+            if !green_at(&pull, &r.head_sha) {
+                continue;
+            }
+            let work = match self.desk.store().pr_review_of(r.by_session).await {
+                Ok(link) => link.and_then(|l| l.for_session),
+                Err(e) => {
+                    tracing::info!(pr = %r.pr, error = %e, "a review's work couldn't be read; looked at again next look");
+                    continue;
+                }
+            };
+            match r.cleared {
+                true => self.have_merged(service, o, &r, work, pull.draft).await,
+                false => self.clear_to_merge(service, o, &r, work, pull.draft).await,
             }
         }
     }
 
-    /// Keeps that `review`, clean, has every check passed at its head, and
-    /// tells the session whose work it was linked to, as its boss, to
-    /// merge it now, pinned to that head; that session's plan turn is told
-    /// to merge it itself only when the session can't be told. When the
-    /// person has directives and they hold it
-    /// ([`CrewHub::directives_hold`]), it stays uncleared, said once as
-    /// they read; when they can't be read, it is looked at next look.
+    /// Keeps that `review`, clean, has every check passed at its head: Desk
+    /// approves its merge there, and hands it to whoever [`review::merger`]
+    /// says ([`Self::have_merged`]). When the person has directives and
+    /// they hold it ([`CrewHub::directives_hold`]), it stays uncleared,
+    /// said once as they read; when they can't be read, it is looked at
+    /// next look.
     async fn clear_to_merge(
         &self,
         service: &Arc<AgentService>,
         o: &Oversight,
         review: &PrReview,
+        work: Option<Uuid>,
         draft: bool,
     ) {
         let (pr, head) = (&review.pr, review.head_sha.as_str());
-        let store = self.desk.store();
-        let work = store
-            .pr_review_of(review.by_session)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|l| l.for_session);
         let boss = service.agent_id.as_str();
         let directed = match self.has_directives(boss, o).await {
             Ok(d) => d,
@@ -841,7 +861,7 @@ impl CrewHub {
                 }
             }
         }
-        match store.pr_review_clear(boss, pr, head).await {
+        match self.desk.store().pr_review_clear(boss, pr, head).await {
             Ok(true) => {}
             Ok(false) => return,
             Err(e) => {
@@ -849,29 +869,216 @@ impl CrewHub {
                 return;
             }
         }
-        let told = match work {
-            Some(work) => {
-                self.tell_as_boss(
-                    service,
-                    o,
-                    work,
-                    review::merge_message(pr, head, draft),
-                    "Its pull request is green with a clean review at its head.",
-                )
-                .await
-            }
-            None => Err("no session's work is linked to its review".into()),
-        };
-        let Err(why) = told else {
+        self.have_merged(service, o, review, work, draft).await;
+    }
+
+    /// Hands the merge of `review`'s pull request, approved at its head, to
+    /// whoever [`review::merger`] says ([`Self::hand_merge`]), and keeps
+    /// that it did; `work`'s plan's turn is told who merges it. When it is
+    /// the person's, they are told in one line. When no one could be given
+    /// it yet, the person is told once that it's ready for them, and each
+    /// look tries again.
+    async fn have_merged(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        review: &PrReview,
+        work: Option<Uuid>,
+        draft: bool,
+    ) {
+        let (pr, head) = (&review.pr, review.head_sha.as_str());
+        let boss = service.agent_id.as_str();
+        let key = format!("{}:{head}", review::named(pr));
+        // Taken while it is handed, so a look that overlaps leaves it be.
+        let handing = format!("handing:{key}");
+        if !self.plan_watch.lock().done.insert(handing.clone()) {
             return;
-        };
-        tracing::info!(pr = %pr, error = %why, "a session wasn't told to merge its pull request");
-        if let Some((id, _, key)) = match work {
-            Some(w) => self.plan_ticket_of(w).await,
-            None => None,
-        } {
-            self.wake_plan(id, review::ready_line(&key, pr, head, draft, &why));
         }
+        let handed = self.hand_merge(service, o, review, work, draft).await;
+        self.plan_watch.lock().done.remove(&handing);
+        let by = match handed {
+            Handed::To(by) => by,
+            Handed::Person(why) => {
+                tracing::info!(pr = %pr, %why, "an approved pull request is the person's to merge");
+                self.tell_dm(boss, &review::approved_line(pr, head)).await;
+                Some("the person".to_string())
+            }
+            Handed::NotYet(why) => {
+                tracing::info!(pr = %pr, error = %why, "an approved pull request's merge wasn't handed; tried again next look");
+                if self
+                    .plan_watch
+                    .lock()
+                    .done
+                    .insert(format!("unhanded:{key}"))
+                {
+                    self.tell_dm(boss, &review::unhanded_line(pr, head, &why))
+                        .await;
+                }
+                return;
+            }
+            Handed::Moot(why) => {
+                tracing::info!(pr = %pr, %why, "an approved pull request's merge has nothing to hand");
+                return;
+            }
+        };
+        if let Err(e) = self.desk.store().pr_review_handed(boss, pr, head).await {
+            tracing::info!(pr = %pr, error = %e, "a merge's handing couldn't be kept; handed again next look");
+        }
+        if let (Some(by), Some(w)) = (by, work) {
+            if let Some((id, _, key)) = self.plan_ticket_of(w).await {
+                self.wake_plan(id, review::merging_line(&key, pr, head, &by));
+            }
+        }
+    }
+
+    /// Hands the merge of `review`'s pull request to whoever
+    /// [`review::merger`] says: `work`, the session whose work it is, told
+    /// while it runs, else resumed; a session started for the merge when it
+    /// is gone, or can't be resumed; the person when it is theirs. A told
+    /// session that couldn't be is tried again next look, never doubled.
+    async fn hand_merge(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        review: &PrReview,
+        work: Option<Uuid>,
+        draft: bool,
+    ) -> Handed {
+        let (pr, head) = (&review.pr, review.head_sha.as_str());
+        let view = work.and_then(|w| self.desk.view(w).ok());
+        let route = review::merger(
+            service.agent_id.as_str(),
+            work,
+            work.and_then(|w| self.desk.charge_of(w)).as_ref(),
+            view.as_ref()
+                .map(|v| v.live && v.state != SessionState::Closed),
+        );
+        let why =
+            "Desk approved its merge: a clean review and passing checks are recorded at its head.";
+        match route {
+            Merger::Tell(w) => {
+                let message = review::merge_message(pr, head, draft);
+                match self.tell_as_boss(service, o, w, message, why).await {
+                    Ok(()) => Handed::To(None),
+                    Err(e) => Handed::NotYet(e),
+                }
+            }
+            Merger::Resume(w) => {
+                let resume = Action::Resume {
+                    session: w,
+                    prompt: Some(review::merge_message(pr, head, draft)),
+                };
+                match self.as_boss(service, o, &resume, why).await {
+                    Ok(_) => Handed::To(Some("its session, resumed,".into())),
+                    Err(e) => {
+                        tracing::info!(pr = %pr, error = %e, "a session wasn't resumed to merge its pull request");
+                        self.start_merge(service, o, review, draft, view.as_ref())
+                            .await
+                    }
+                }
+            }
+            Merger::Start => {
+                self.start_merge(service, o, review, draft, view.as_ref())
+                    .await
+            }
+            Merger::Person => Handed::Person("its session is the person's, or none's".into()),
+        }
+    }
+
+    /// Starts a session, as `service`'s boss, only to merge `review`'s pull
+    /// request at its head, approved there ([`Self::merge_folder`]); one
+    /// started already is it. A fork's is the person's.
+    async fn start_merge(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        review: &PrReview,
+        draft: bool,
+        was: Option<&workforce_desk::model::SessionView>,
+    ) -> Handed {
+        let (pr, head) = (&review.pr, review.head_sha.as_str());
+        let started =
+            |name: &str| Handed::To(Some(format!("“{name}”, a session Desk started for it,")));
+        let command = workforce_desk::plan::merge_command(pr, head);
+        if let Some(s) = self
+            .desk
+            .list()
+            .into_iter()
+            .find(|v| v.state != SessionState::Closed && v.goal.contains(&command))
+        {
+            return started(&s.name);
+        }
+        let pull = match self.pull_now(service, pr).await {
+            Ok(p) => p,
+            Err(e) => return Handed::NotYet(e),
+        };
+        if !pull["head_repo"]
+            .as_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&review::full_name(pr)))
+        {
+            return Handed::Person("its head is in another repository".into());
+        }
+        if pull["state"].as_str() != Some("open") || pull["head_sha"].as_str() != Some(head) {
+            return Handed::Moot("it is no longer open at that head".into());
+        }
+        let folder = match self.merge_folder(pr, head, was).await {
+            Ok(f) => f,
+            Err(e) => return Handed::NotYet(e),
+        };
+        let name = format!("Merge {}", review::named(pr));
+        let action = Action::StartSession {
+            folder,
+            goal: review::merge_goal(pr, head, draft),
+            name: Some(name.clone()),
+            engine: None,
+            model: None,
+            view: None,
+            worktree: None,
+            fresh: true,
+            review_of: None,
+        };
+        let why = "Desk approved its merge, and the session whose work it is is gone.";
+        match self.as_boss(service, o, &action, why).await {
+            Ok(_) => started(&name),
+            Err(e) => Handed::NotYet(e),
+        }
+    }
+
+    /// Where a session merging `pr`, approved at `head`, starts: `was`'s
+    /// folder, the session whose work it was, when it is at that head; else
+    /// a worktree of this computer's checkout of its repository, detached
+    /// at that head ([`workforce_desk::plan::merge_worktree`]).
+    async fn merge_folder(
+        &self,
+        pr: &PrRef,
+        head: &str,
+        was: Option<&workforce_desk::model::SessionView>,
+    ) -> Result<String, String> {
+        if let Some(v) = was {
+            if matches!(workspace::workspace_of(&v.cwd).await, Workspace::Repo(r) if r.head.as_deref() == Some(head))
+            {
+                return Ok(v.cwd.clone());
+            }
+        }
+        let named = review::full_name(pr);
+        let repo = workforce_desk::repos::repo_of(&named)
+            .ok_or_else(|| format!("{named} isn't a repository Desk can find"))?;
+        let desk = self.desk.clone();
+        let checkout = tokio::task::spawn_blocking(move || desk.repo_checkouts(&repo))
+            .await
+            .map_err(|e| format!("Desk couldn't look for {named}'s checkout: {e}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("this computer has no checkout of {named}"))?;
+        let (path, _) = workforce_desk::worktree::detached(
+            std::path::Path::new(&checkout.path),
+            &workforce_desk::plan::merge_worktree(pr, head),
+            head,
+            &format!("refs/pull/{}/head", pr.number),
+        )
+        .await
+        .map_err(|e| format!("Desk couldn't make a worktree of {named} at its head: {e}"))?;
+        Ok(path.to_string_lossy().into_owned())
     }
 
     /// Records that the person's directives hold `review`'s merge (`why`),
@@ -929,12 +1136,24 @@ impl CrewHub {
             message,
             reply_to: None,
         };
-        match self.gate(&action, o) {
+        self.as_boss(service, o, &action, why).await.map(drop)
+    }
+
+    /// Does `action` for `why` as `service`'s boss would at its level: only
+    /// what runs there, never a suggestion.
+    async fn as_boss(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        action: &Action,
+        why: &str,
+    ) -> Result<String, String> {
+        match self.gate(action, o) {
             Gate::Run => {
                 let by = self.by_at_level(self.by_boss(service, why), o);
-                self.perform(&action, by).await.map(|_| ())
+                self.perform(action, by).await
             }
-            _ => Err("you may not tell sessions yourself".into()),
+            _ => Err("its boss may not do that itself at its level".into()),
         }
     }
 
@@ -989,14 +1208,7 @@ impl CrewHub {
             }),
         };
         let why = format!("{key}'s pull request is green at a head no one has reviewed.");
-        let started = match self.gate(&action, o) {
-            Gate::Run => {
-                let by = self.by_at_level(self.by_boss(service, &why), o);
-                self.perform(&action, by).await
-            }
-            _ => Err("you may not start sessions yourself".into()),
-        };
-        match started {
+        match self.as_boss(service, o, &action, &why).await {
             Ok(done) => {
                 tracing::info!(%key, pr = %review::named(&pr), %done, "a pull request's review started")
             }

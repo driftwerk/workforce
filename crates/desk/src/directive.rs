@@ -1,9 +1,9 @@
 //! Act fully's directives: a few standing questions the boss asks the
-//! person when Act fully goes on ("Can I merge pull requests?"), so it has
-//! a baseline to decide from when no one is there. Each answer is one of
-//! the person's preferences ([`crate::preference`]), marked with the
-//! directive it answers, so it is read, cited, paused and forgotten as
-//! every preference is. The person can add their own in their own words.
+//! person when Act fully goes on ("May sessions merge pull requests Desk
+//! approves?"), so it has a baseline to decide from when no one is there.
+//! Each answer is one of the person's preferences ([`crate::preference`]),
+//! marked with the directive it answers, so it is read, cited, paused and
+//! forgotten as every preference is. The person can add their own in their own words.
 //!
 //! Nothing waits on a directive: Act fully acts whatever is answered. An
 //! unanswered one is decided by the boss's own judgment, which it says.
@@ -61,19 +61,23 @@ pub const DIRECTIVES: &[Directive] = &[
     Directive {
         key: "merge",
         topic: "merging PRs",
-        question: "Can I merge pull requests?",
+        question: "May sessions merge pull requests Desk approves?",
         when: "a session's pull request is ready to merge",
         answers: &[
-            a("yes", "Yes", "merge it when the work is done"),
+            a(
+                "yes",
+                "Yes",
+                "its session merges it once Desk approves it",
+            ),
             a(
                 "checks",
                 "After checks pass",
-                "merge only once CI is green on its head and an independent review of that head is clean; nothing more is needed",
+                "its session merges it only once CI is green on its head and an independent review of that head is clean; nothing more is needed",
             ),
             a(
                 "no",
                 "No, leave it to me",
-                "never merge; leave merging to me",
+                "no session merges it; leave merging to me",
             ),
         ],
     },
@@ -617,7 +621,7 @@ mod tests {
         let s = context(&v, &prefs, true).unwrap();
         assert!(s.contains("they win over your own judgment"), "{s}");
         assert!(
-            s.contains("Merging PRs: merge only once CI is green"),
+            s.contains("Merging PRs: its session merges it only once CI is green"),
             "{s}"
         );
         assert!(s.contains(&prefs[0].id.to_string()));

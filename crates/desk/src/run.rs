@@ -1,8 +1,9 @@
 //! A boss's check on one of the person's machines (`crew.machine_run`), as
 //! the machine runs it: `POST /api/desk/run`, Desk's native side's alone.
 //!
-//! - **Never what no boss does:** [`crate::never::command`], unless the
-//!   person said to run it.
+//! - **Never what no boss does:** [`crate::never::command`], nor a merge of
+//!   a pull request ([`crate::plan::NEVER_MERGES`]), unless the person said
+//!   to run it.
 //! - **Judged first** unless the person's word (or an unbound boss) says
 //!   otherwise: [`crate::computer::boss::judge`] reads the command as it
 //!   reads a session's request, with the folder it runs in as its own (none
@@ -404,6 +405,9 @@ impl crate::Desk {
                 return Ran::NeedsPerson {
                     why: format!("it {}; that is always the person's", n.why()),
                 };
+            }
+            if crate::computer::boss::merges_a_pull(command) {
+                return refused(crate::plan::NEVER_MERGES.into());
             }
         }
         if check.judged && !check.by_person {

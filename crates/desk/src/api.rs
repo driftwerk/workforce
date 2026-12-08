@@ -3006,6 +3006,16 @@ mod tests {
             .await;
             assert_eq!(ran["outcome"], "needs_person", "{ran}");
             assert!(home.join("app").is_dir());
+            // No boss merges a pull request, unjudged too.
+            let (_, ran) = call(
+                &app,
+                "POST",
+                "/api/desk/run",
+                Some(json!({"command": "gh pr merge 7 -R acme/web --squash", "judged": false})),
+            )
+            .await;
+            assert_eq!(ran["outcome"], "refused", "{ran}");
+            assert_eq!(ran["why"], crate::plan::NEVER_MERGES, "{ran}");
             let (_, ran) = call(
                 &app,
                 "POST",

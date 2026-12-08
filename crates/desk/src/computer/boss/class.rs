@@ -976,6 +976,13 @@ pub fn merges_a_pull(command: &str) -> bool {
     })
 }
 
+/// Whether a call of GitHub's API, `method` on `endpoint` with `body`,
+/// merges a pull request: its REST merge, or GraphQL's `mergePullRequest`.
+pub fn api_merges(method: &str, endpoint: &str, body: &str) -> bool {
+    (!method.eq_ignore_ascii_case("GET") && merges(endpoint))
+        || (endpoint.trim_matches('/') == "graphql" && body.contains("mergePullRequest"))
+}
+
 /// A `gh pr merge` as its words say it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrMerge {
@@ -1634,6 +1641,27 @@ mod tests {
         assert!(pull_merges("gh pr view 7 && echo gh pr merge 7").is_empty());
         assert!(pull_merges("gh pr merge 7 --disable-auto").is_empty());
         assert!(!super::merges_a_pull("gh pr merge 7 --disable-auto"));
+    }
+
+    /// GitHub's API merges by its REST merge, never read by a GET, or by
+    /// GraphQL's mutation.
+    #[test]
+    fn an_api_call_merges_by_its_rest_merge_or_graphqls_mutation() {
+        use super::api_merges;
+        assert!(api_merges("PUT", "/repos/acme/web/pulls/7/merge", "{}"));
+        assert!(api_merges("put", "repos/acme/web/pulls/7/merge/", "null"));
+        assert!(!api_merges("GET", "/repos/acme/web/pulls/7/merge", "null"));
+        assert!(!api_merges("PUT", "/repos/acme/web/pulls/7", "{}"));
+        assert!(!api_merges("PUT", "/repos/acme/web/pulls/x/merge", "{}"));
+        let mutation =
+            r#"{"query":"mutation { mergePullRequest(input: {}) { clientMutationId } }"}"#;
+        assert!(api_merges("POST", "/graphql", mutation));
+        assert!(!api_merges(
+            "POST",
+            "/graphql",
+            r#"{"query":"{ viewer { login } }"}"#
+        ));
+        assert!(!api_merges("POST", "/repos/acme/web/issues", mutation));
     }
 
     /// A wrapped command is classed by what it runs when that is a risk

@@ -2100,7 +2100,7 @@ mod tests {
             "Don't wait for me: push it.",
             "The upload paused mid-way; retry it.",
             "Wait until CI is green, then merge.",
-            "Don't merge it yourself: I merge it with crew.github_merge.",
+            "Merge it once Desk approves it.",
             "Don't push until the tests pass.",
             "Pause the watcher, then rerun the migration.",
             "Wait until the release window opens.",

@@ -148,7 +148,7 @@ async fn the_boss_is_told_its_directives_as_orders_and_answers_them_from_the_cha
         };
         let said =
             run(json!({ "action": "answer", "key": "merge", "answer": "After checks pass" })).await;
-        assert!(said.contains("merge only once CI is green"), "{said}");
+        assert!(said.contains("merges it only once CI is green"), "{said}");
         let said = run(json!({ "action": "add", "text": "Never touch billing" })).await;
         assert!(said.contains("Never touch billing"), "{said}");
         let listed = run(json!({})).await;
@@ -169,7 +169,7 @@ async fn the_boss_is_told_its_directives_as_orders_and_answers_them_from_the_cha
         );
         assert!(
             ctx.listed
-                .contains("Merging PRs: merge only once CI is green"),
+                .contains("Merging PRs: its session merges it only once CI is green"),
             "{}",
             ctx.listed
         );
