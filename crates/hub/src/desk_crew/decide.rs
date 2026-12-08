@@ -415,6 +415,16 @@ pub(super) fn decide_loop(
                     again.remove(&a);
                 }
             }
+            // A relayed boss bound while what it failed to decide waits to be
+            // decided again: the person's.
+            if swept && !again_at.is_empty() {
+                for (view, p, boss) in crew.retries_lapsed(&again_at) {
+                    again_at.remove(&p.id);
+                    let failed = super::relayed_decide::not_in_force().said();
+                    let left = crew.left_not_in_force(&boss, &view, &p, &failed).await;
+                    crew.tell(&tx, &view, &p, boss, left);
+                }
+            }
             // A request whose decision call failed is decided again once its
             // wait is up.
             if swept {
@@ -700,57 +710,108 @@ impl CrewHub {
                     crew.decide_request(&view, &p, &boss, &slot, &cancel).await
                 } => d,
             };
-            // However it ended but a retry, it is no longer its decision
-            // call's.
-            if !matches!(decided, Outcome::Retry(_)) {
-                crew.undecided.lock().remove(&p.id);
-            }
-            let (why, again, retry) = match decided {
-                Outcome::Waits(why) => (why, None, false),
-                Outcome::Retry(why) => (why, None, true),
-                Outcome::Refused(why, again) => (why, Some(*again), false),
-                Outcome::Handed => {
-                    let _ = tx.send(Said {
-                        session: view.id,
-                        approval: p.id,
-                        boss,
-                        why: String::new(),
-                        left: None,
-                        again: None,
-                        answerable: p.answerable,
-                        retry: false,
-                    });
-                    return;
-                }
-                _ => return,
-            };
-            let (session, ask) = (view.label().to_string(), quoted(&shown(&p)));
-            let left = match retry {
-                // Still the boss's: the person only hears why it is slow.
-                true => Left::Slow {
-                    session,
-                    ask,
-                    why: why.clone(),
-                    given_up: false,
-                },
-                false => Left::Waits {
-                    session,
-                    ask,
-                    why: why.clone(),
-                },
-            };
-            let _ = tx.send(Said {
-                session: view.id,
-                approval: p.id,
-                boss,
-                left: Some(left),
-                why,
-                again,
-                answerable: p.answerable,
-                retry,
-            });
+            crew.tell(&tx, &view, &p, boss, decided);
         });
         Outcome::Deciding
+    }
+
+    /// Tells the decide loop how `boss`'s decision on `view`'s request `p`
+    /// ended (`decided`), to say in its DM or do again.
+    fn tell(
+        &self,
+        tx: &mpsc::UnboundedSender<Said>,
+        view: &SessionView,
+        p: &PendingApproval,
+        boss: String,
+        decided: Outcome,
+    ) {
+        // However it ended but a retry, it is no longer its decision call's.
+        if !matches!(decided, Outcome::Retry(_)) {
+            self.undecided.lock().remove(&p.id);
+        }
+        let (why, again, retry) = match decided {
+            Outcome::Waits(why) => (why, None, false),
+            Outcome::Retry(why) => (why, None, true),
+            Outcome::Refused(why, again) => (why, Some(*again), false),
+            Outcome::Handed => {
+                let _ = tx.send(Said {
+                    session: view.id,
+                    approval: p.id,
+                    boss,
+                    why: String::new(),
+                    left: None,
+                    again: None,
+                    answerable: p.answerable,
+                    retry: false,
+                });
+                return;
+            }
+            _ => return,
+        };
+        let (session, ask) = (view.label().to_string(), quoted(&shown(p)));
+        let left = match retry {
+            // Still the boss's: the person only hears why it is slow.
+            true => Left::Slow {
+                session,
+                ask,
+                why: why.clone(),
+                given_up: false,
+            },
+            false => Left::Waits {
+                session,
+                ask,
+                why: why.clone(),
+            },
+        };
+        let _ = tx.send(Said {
+            session: view.id,
+            approval: p.id,
+            boss,
+            left: Some(left),
+            why,
+            again,
+            answerable: p.answerable,
+            retry,
+        });
+    }
+
+    /// The requests waiting to be decided again (`again_at`) whose boss,
+    /// relayed from the home, is bound now: no call will come for them.
+    fn retries_lapsed(
+        &self,
+        again_at: &HashMap<Uuid, tokio::time::Instant>,
+    ) -> Vec<(SessionView, PendingApproval, String)> {
+        self.desk
+            .list()
+            .into_iter()
+            .filter_map(|v| {
+                let p = v.pending.clone().filter(|p| again_at.contains_key(&p.id))?;
+                let boss = self.boss_over(&v).filter(|b| {
+                    super::relayed_decide::relayed_party(b) && !self.desk.boss_unbound(b)
+                })?;
+                Some((v, p, boss))
+            })
+            .collect()
+    }
+
+    /// Leaves `view`'s request `p` to the person: Act fully isn't in force
+    /// for `boss` where it decides, as `failed` says.
+    async fn left_not_in_force(
+        &self,
+        boss: &str,
+        view: &SessionView,
+        p: &PendingApproval,
+        failed: &str,
+    ) -> Outcome {
+        tracing::warn!(session = %view.id, %boss, failed, "the boss couldn't decide a request");
+        // Held for the boss where the terminal asks it: it goes to the
+        // terminal, where the person answers.
+        self.desk.let_go(view.id, p.id);
+        self.record_left(boss, view, p, &format!("couldn't decide: {failed}"))
+            .await;
+        Outcome::Waits(format!(
+            "I couldn't decide it, as {failed}. It's yours to answer"
+        ))
     }
 
     /// Says `s` in its boss's DM, unless that reason was said already for
@@ -1008,15 +1069,7 @@ impl CrewHub {
                     }));
                 }
                 if undecided == Undecided::NotInForce || remote {
-                    tracing::warn!(session = %view.id, %boss, failed, "the boss couldn't decide a request");
-                    // Held for the boss where the terminal asks it: it goes
-                    // to the terminal, where the person answers.
-                    self.desk.let_go(view.id, p.id);
-                    self.record_left(boss, view, p, &format!("couldn't decide: {failed}"))
-                        .await;
-                    return Outcome::Waits(format!(
-                        "I couldn't decide it, as {failed}. It's yours to answer"
-                    ));
+                    return self.left_not_in_force(boss, view, p, &failed).await;
                 }
                 tracing::warn!(session = %view.id, %boss, failed, "the boss couldn't decide a request: its session goes on without it");
                 Verdict::Deny {
