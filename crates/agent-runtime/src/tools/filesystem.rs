@@ -144,6 +144,10 @@ impl Tool for WriteFile {
         "filesystem.write"
     }
 
+    fn own_folders(&self) -> Vec<PathBuf> {
+        self.allowed_paths.clone()
+    }
+
     fn effect(&self, input: &serde_json::Value) -> workforce_core::computer::Effect {
         workforce_core::computer::Effect::Write {
             paths: crate::tools::computer::paths_in(input, "path", &self.allowed_paths),
@@ -242,6 +246,10 @@ struct EditFileInput {
 impl Tool for EditFile {
     fn name(&self) -> &str {
         "filesystem.edit"
+    }
+
+    fn own_folders(&self) -> Vec<PathBuf> {
+        self.allowed_paths.clone()
     }
 
     fn effect(&self, input: &serde_json::Value) -> workforce_core::computer::Effect {
@@ -874,6 +882,10 @@ fn trash_refusal(
 impl Tool for TrashFiles {
     fn name(&self) -> &str {
         "filesystem.trash"
+    }
+
+    fn own_folders(&self) -> Vec<PathBuf> {
+        self.allowed_paths.clone()
     }
 
     fn effect(&self, input: &serde_json::Value) -> workforce_core::computer::Effect {

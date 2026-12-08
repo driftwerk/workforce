@@ -418,7 +418,9 @@ fn chat_progress(
         }
         ProgressEvent::Snapshot(snapshot) => desk.then_some(ChatProgress::Snapshot(snapshot)),
         ProgressEvent::Progress(progress) => desk.then_some(ChatProgress::Progress(progress)),
-        ProgressEvent::Session(_) | ProgressEvent::Usage { .. } => None,
+        ProgressEvent::Session(_) | ProgressEvent::Usage { .. } | ProgressEvent::Budget { .. } => {
+            None
+        }
         ProgressEvent::File(file) => desk.then_some(ChatProgress::File(file)),
         ProgressEvent::SecretConsumed { .. } => None,
         ProgressEvent::ApprovalResolved { .. } => None,

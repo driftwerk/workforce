@@ -1640,6 +1640,9 @@ pub enum ProgressEvent {
         tokens: workforce_common::cost::TokenCounts,
         plan: bool,
     },
+    /// What is left today of the tightest daily dollar budget the turn
+    /// counts against, as it was admitted.
+    Budget { left_usd: f64 },
     /// A live Desk turn's card as it stands, folded by the turn's relay.
     Progress(workforce_common::channels::desk::TurnProgress),
 }
@@ -11341,6 +11344,7 @@ mod tests {
                 ProgressEvent::OutsideContent { .. } => "outside_content",
                 ProgressEvent::Session(_) => "session",
                 ProgressEvent::Usage { .. } => "usage",
+                ProgressEvent::Budget { .. } => "budget",
                 ProgressEvent::Progress(_) => "progress",
             })
             .collect();
@@ -13616,7 +13620,7 @@ mod tests {
         .await;
         assert_eq!(guard.armed().as_deref(), Some("a follow-up"));
         assert!(guard
-            .check("exec.run", &serde_json::json!({ "command": "ls" }), None)
+            .check("vault.get", &serde_json::json!({ "key": "k" }), None)
             .is_some());
     }
 
