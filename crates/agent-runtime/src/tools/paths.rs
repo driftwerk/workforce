@@ -8,6 +8,8 @@
 //!.
 
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use workforce_common::private_fs::{
@@ -262,6 +264,74 @@ impl CanonicalRoots {
         let real = resolve_real(path);
         self.holds(&real).then_some(real)
     }
+
+    /// The regular file at `real`, a location these roots resolved, open to
+    /// read as [`open_regular`] opens it, and refused when what opened lies
+    /// outside them: a folder on the way the agent's user swapped for a link
+    /// since `real` was resolved leads somewhere else.
+    pub fn open_held(&self, real: &Path) -> io::Result<File> {
+        let file = open_regular(real, false)?;
+        match self.holds(&opened_path(&file, real)?) {
+            true => Ok(file),
+            false => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} led outside the allowed directories", real.display()),
+            )),
+        }
+    }
+}
+
+/// Open the regular file at `path` itself: never the target of a symlink
+/// there, and never a pipe or device, which is not waited on either.
+pub fn open_regular(path: &Path, write: bool) -> io::Result<File> {
+    let not_regular = || io::Error::other("not a regular file");
+    let mut options = File::options();
+    options.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| match e.raw_os_error() {
+        #[cfg(unix)]
+        Some(libc::ELOOP) => not_regular(),
+        _ => e,
+    })?;
+    match file.metadata()?.is_file() {
+        true => Ok(file),
+        false => Err(not_regular()),
+    }
+}
+
+/// Where the open `file` sits now.
+#[cfg(target_os = "linux")]
+pub(crate) fn opened_path(file: &File, _path: &Path) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn opened_path(file: &File, _path: &Path) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL-terminated,
+    // into `buf`, which is that long.
+    match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            buf.truncate(len);
+            Ok(std::ffi::OsString::from_vec(buf).into())
+        }
+    }
+}
+
+/// Where nothing reports an open file's location, the path it was opened
+/// by.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn opened_path(_file: &File, path: &Path) -> io::Result<PathBuf> {
+    Ok(path.to_path_buf())
 }
 
 /// Whether `resolved` stays inside `roots`. No roots means unrestricted — the

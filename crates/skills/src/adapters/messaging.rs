@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,9 @@ use crate::adapters::messaging_routing::{
     channel_arg, channel_hint_from_input, invalidate_if_channel_not_found, platform_arg,
     schema_platform_property, schema_workspace_property, writes,
 };
-use crate::adapters::utils::{coerce_to_u64, decode_upload_content};
+use crate::adapters::utils::{
+    coerce_to_u64, decode_upload_content, resolve_staged_file, StagedFile, WorkspaceFile,
+};
 
 /// The messaging tools that only look.
 pub const READS: &[&str] = &[
@@ -1403,9 +1406,10 @@ impl Tool for MessagingUploadFileTool {
     }
 }
 
-/// Send a previously staged artifact (a generated image, a viewed/downloaded
-/// file, an export) to a channel or a user's DM. Delivers a file OUT of the
-/// current conversation; allow by default, gate via policy if desired.
+/// Send a file to a channel or a user's DM: a previously staged artifact (a
+/// generated image, a viewed/downloaded file, an export), or a file in the
+/// agent's own workspace by path. Delivers a file OUT of the current
+/// conversation; allow by default, gate via policy if desired.
 ///
 /// `agent_id` is captured at construction (per-agent, like `generate_image` and
 /// the image sink) because the artifact store is partitioned by agent and a
@@ -1414,6 +1418,37 @@ impl Tool for MessagingUploadFileTool {
 pub struct MessagingSendFileTool {
     surfaces: Arc<RwLock<SurfaceRegistry>>,
     agent_id: String,
+    workspace: Option<WorkspaceFiles>,
+}
+
+/// The folders a file is sent from by path, the workspace first, and the
+/// largest file sent, read when one is.
+struct WorkspaceFiles {
+    roots: Vec<PathBuf>,
+    max_bytes: fn() -> u64,
+}
+
+/// What `messaging.send_file` sends.
+enum FileSource<'a> {
+    Artifact(&'a str),
+    Path(&'a str),
+}
+
+impl std::fmt::Display for FileSource<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Artifact(id) => write!(f, "artifact {id}"),
+            Self::Path(path) => write!(f, "path {path}"),
+        }
+    }
+}
+
+const ONE_SOURCE: &str =
+    "send_file needs exactly one of 'artifact_id' (a staged file) or 'path' (a file in your workspace)";
+
+/// The trimmed string `input[key]`, when it says something.
+fn named<'a>(input: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    input[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl MessagingSendFileTool {
@@ -1421,6 +1456,32 @@ impl MessagingSendFileTool {
         Self {
             surfaces,
             agent_id: agent_id.into(),
+            workspace: None,
+        }
+    }
+
+    /// Sends a file by path from inside `roots` (the first, the agent's
+    /// workspace, anchors a relative path), none larger than `max_bytes`.
+    pub fn with_workspace_files(mut self, roots: Vec<PathBuf>, max_bytes: fn() -> u64) -> Self {
+        self.workspace = Some(WorkspaceFiles { roots, max_bytes });
+        self
+    }
+
+    async fn staged(&self, source: &FileSource<'_>) -> std::result::Result<StagedFile, String> {
+        match source {
+            FileSource::Artifact(id) => resolve_staged_file(&self.agent_id, id)
+                .map_err(|e| format!("could not read artifact {id}: {e}")),
+            FileSource::Path(path) => {
+                let Some(ws) = &self.workspace else {
+                    return Err(format!(
+                        "could not send '{path}': this agent has no workspace to send a file from"
+                    ));
+                };
+                let (file, max_bytes) = (WorkspaceFile::find(path, &ws.roots)?, (ws.max_bytes)());
+                tokio::task::spawn_blocking(move || file.read(max_bytes))
+                    .await
+                    .map_err(|e| format!("could not read '{path}': {e}"))?
+            }
         }
     }
 }
@@ -1436,10 +1497,13 @@ impl Tool for MessagingSendFileTool {
     }
 
     fn description(&self) -> &str {
-        "Send a file that is already staged as an artifact — e.g. the artifact_id from a \
-         generate_image, view_attachment, or export_xlsx result — to a Slack channel, a user's \
-         DM, or a Desk conversation. Use this to DM a generated image to someone, or post a file \
-         in another channel. Provide exactly one of `channel` (a channel id) or `user` (a Slack \
+        "Send a file to a Slack channel, a user's DM, or a Desk conversation: either a file in \
+         your workspace by `path` (e.g. a video or report you rendered there, or one in a coding \
+         session's folder), or one already staged as an artifact by `artifact_id` (from a \
+         generate_image, view_attachment, or export_xlsx result). Give exactly one of the two. A \
+         file over the size limit is refused with the limit; compress it and send that. Use this \
+         to DM a generated image to someone, or post a file in another channel. Provide exactly \
+         one of `channel` (a channel id) or `user` (a Slack \
          user id or an email to DM); in a Desk conversation, with no platform it posts to Desk: \
          no destination is this conversation, \"dm\" the person's DM, \"#<room name>\" one of \
          their rooms. Sending a file outside the current conversation asks the user for approval \
@@ -1453,7 +1517,14 @@ impl Tool for MessagingSendFileTool {
                 "artifact_id": {
                     "type": "string",
                     "description": "Artifact id (art_…) of the staged file to send, from a \
-                                    generate_image / view_attachment / export_xlsx result."
+                                    generate_image / view_attachment / export_xlsx result. \
+                                    Mutually exclusive with `path`."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Path of a file in your workspace to send, relative to the \
+                                    workspace or absolute inside it (a coding session's folder \
+                                    included). Mutually exclusive with `artifact_id`."
                 },
                 "channel": {
                     "type": "string",
@@ -1468,7 +1539,7 @@ impl Tool for MessagingSendFileTool {
                 "filename": {
                     "type": "string",
                     "description": "Optional name for the delivered file; derived from the artifact \
-                                    if omitted."
+                                    or the path if omitted."
                 },
                 "message": {
                     "type": "string",
@@ -1480,8 +1551,7 @@ impl Tool for MessagingSendFileTool {
                 },
                 "platform": schema_platform_property(),
                 "workspace_id": schema_workspace_property()
-            },
-            "required": ["artifact_id"]
+            }
         })
     }
 
@@ -1489,24 +1559,13 @@ impl Tool for MessagingSendFileTool {
         let start = Instant::now();
         let ms = || start.elapsed().as_millis() as u64;
 
-        let Some(artifact_id) = input["artifact_id"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(ToolResult::failure(
-                "send_file requires 'artifact_id'",
-                ms(),
-            ));
+        let source = match (named(&input, "artifact_id"), named(&input, "path")) {
+            (Some(id), None) => FileSource::Artifact(id),
+            (None, Some(path)) => FileSource::Path(path),
+            _ => return Ok(ToolResult::failure(ONE_SOURCE, ms())),
         };
-        let user_in = input["user"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let channel_in = input["channel"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let user_in = named(&input, "user");
+        let channel_in = named(&input, "channel")
             .or_else(|| user_in.is_none().then(|| channel_arg(&input)).flatten());
         if channel_in.is_some() == user_in.is_some() {
             return Ok(ToolResult::failure(
@@ -1515,15 +1574,9 @@ impl Tool for MessagingSendFileTool {
             ));
         }
 
-        let staged = match crate::adapters::utils::resolve_staged_file(&self.agent_id, artifact_id)
-        {
+        let staged = match self.staged(&source).await {
             Ok(f) => f,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("could not read artifact {artifact_id}: {e}"),
-                    ms(),
-                ))
-            }
+            Err(e) => return Ok(ToolResult::failure(e, ms())),
         };
         let filename = input["filename"]
             .as_str()
@@ -1595,11 +1648,11 @@ impl Tool for MessagingSendFileTool {
         {
             Ok(permalink) => {
                 info!(
-                    artifact = %artifact_id,
+                    source = %source,
                     dest = %dest_label,
                     filename = %filename,
                     platform = %surface.platform(),
-                    "Artifact sent to destination"
+                    "File sent to destination"
                 );
                 Ok(ToolResult::success(
                     serde_json::json!({
@@ -1725,12 +1778,14 @@ mod tests {
 
     struct MockSurface {
         platform_name: String,
+        uploads: std::sync::Mutex<Vec<(String, String, Vec<u8>)>>,
     }
 
     impl MockSurface {
         fn new(platform: &str) -> Arc<Self> {
             Arc::new(Self {
                 platform_name: platform.to_string(),
+                uploads: Default::default(),
             })
         }
     }
@@ -1888,12 +1943,17 @@ mod tests {
 
         async fn upload_file(
             &self,
-            _channel: &str,
+            channel: &str,
             filename: &str,
-            _content: &[u8],
+            content: &[u8],
             _message: Option<&str>,
             _thread_id: Option<&str>,
         ) -> Result<String> {
+            self.uploads.lock().unwrap().push((
+                channel.to_string(),
+                filename.to_string(),
+                content.to_vec(),
+            ));
             Ok(format!("https://example.com/files/{}", filename))
         }
 
@@ -2726,18 +2786,145 @@ mod tests {
         let tool = MessagingSendFileTool::new(registry, "test-agent");
         assert_eq!(tool.name(), "messaging.send_file");
         let schema = tool.input_schema();
-        assert_eq!(schema["required"], serde_json::json!(["artifact_id"]));
+        assert!(schema["required"].is_null());
+        assert!(schema["properties"]["artifact_id"].is_object());
+        assert!(schema["properties"]["path"].is_object());
     }
 
     #[tokio::test]
-    async fn messaging_send_file_missing_artifact_id_fails() {
+    async fn messaging_send_file_needs_exactly_one_of_artifact_id_or_path() {
         let registry = make_registry_with_surface("slack");
         let tool = MessagingSendFileTool::new(registry, "test-agent");
+        for input in [
+            serde_json::json!({ "channel": "C123" }),
+            serde_json::json!({ "channel": "C123", "artifact_id": " ", "path": "" }),
+            serde_json::json!({ "channel": "C123", "artifact_id": "art_x", "path": "out/a.mp4" }),
+        ] {
+            let result = tool.execute(input.clone()).await.unwrap();
+            assert!(!result.success, "{input}");
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("exactly one of 'artifact_id'"),
+                "{input}"
+            );
+        }
+    }
+
+    /// A Slack surface that keeps what was uploaded to it, and
+    /// `messaging.send_file` over it sending from `ws` with a 1 MB limit.
+    fn workspace_send_file(ws: &std::path::Path) -> (Arc<MockSurface>, MessagingSendFileTool) {
+        let surface = MockSurface::new("slack");
+        let mut registry = SurfaceRegistry::new();
+        registry.register(
+            SurfaceKey::workspace("slack", "test-ws"),
+            Arc::clone(&surface) as Arc<dyn ChannelSurface>,
+        );
+        let tool = MessagingSendFileTool::new(Arc::new(RwLock::new(registry)), "test-agent")
+            .with_workspace_files(vec![ws.to_path_buf()], || 1024 * 1024);
+        (surface, tool)
+    }
+
+    #[tokio::test]
+    async fn a_workspace_file_is_sent_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("out")).unwrap();
+        let video = b"\0\0\0\x20ftypisom\0\0\0\x01isomavc1".to_vec();
+        std::fs::write(ws.join("out/tower-bridge.mp4"), &video).unwrap();
+        let (surface, tool) = workspace_send_file(&ws);
+        let sent = tool
+            .execute(serde_json::json!({ "path": "out/tower-bridge.mp4", "channel": "C123" }))
+            .await
+            .unwrap();
+        assert!(sent.success, "{:?}", sent.error);
+        assert_eq!(sent.output["filename"], "tower-bridge.mp4");
+        assert_eq!(sent.output["channel"], "C123");
+        let renamed = tool
+            .execute(serde_json::json!({
+                "path": ws.join("out/tower-bridge.mp4").display().to_string(),
+                "channel": "C456",
+                "filename": "pilot.mp4"
+            }))
+            .await
+            .unwrap();
+        assert!(renamed.success, "{:?}", renamed.error);
+        assert_eq!(
+            *surface.uploads.lock().unwrap(),
+            [
+                (
+                    "C123".to_string(),
+                    "tower-bridge.mp4".to_string(),
+                    video.clone()
+                ),
+                ("C456".to_string(), "pilot.mp4".to_string(), video),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_outside_the_workspace_is_never_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"not yours").unwrap();
+        let mut refused = vec!["../secret.txt".to_string(), secret.display().to_string()];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, ws.join("link.txt")).unwrap();
+            refused.push("link.txt".to_string());
+        }
+        let (surface, tool) = workspace_send_file(&ws);
+        for path in refused {
+            let result = tool
+                .execute(serde_json::json!({ "path": path, "channel": "C123" }))
+                .await
+                .unwrap();
+            assert!(!result.success, "{path}");
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("outside the allowed directories"),
+                "{path}: {:?}",
+                result.error
+            );
+        }
+        let bare = MessagingSendFileTool::new(make_registry_with_surface("slack"), "test-agent");
+        let result = bare
+            .execute(serde_json::json!({ "path": "link.txt", "channel": "C123" }))
+            .await
+            .unwrap();
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("no workspace to send a file from"));
+        assert!(surface.uploads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_workspace_file_says_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("render.mp4"), vec![0u8; 3 * 1024 * 1024]).unwrap();
+        let (surface, tool) = workspace_send_file(dir.path());
         let result = tool
-            .execute(serde_json::json!({ "channel": "C123" }))
+            .execute(serde_json::json!({ "path": "render.mp4", "channel": "C123" }))
             .await
             .unwrap();
         assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "'render.mp4' is 3 MB, over the 1 MB limit for sending a file. Make it smaller \
+                 (compress it, or lower a video's bitrate or resolution) and send that."
+            )
+        );
+        assert!(surface.uploads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

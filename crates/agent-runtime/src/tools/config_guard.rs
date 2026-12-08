@@ -145,6 +145,7 @@ mod imp {
 
     use workforce_common::config_files;
 
+    use super::super::paths::opened_path;
     use super::{fill, CanonicalRoots, Mode, WriteError};
 
     /// A file's identity on disk, whatever name reaches it.
@@ -245,35 +246,6 @@ mod imp {
                 _ => Err(io::Error::last_os_error()),
             }
         }
-    }
-
-    /// Where the open directory `dir` sits now.
-    #[cfg(target_os = "linux")]
-    fn opened_path(dir: &File, _parent: &Path) -> io::Result<std::path::PathBuf> {
-        std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn opened_path(dir: &File, _parent: &Path) -> io::Result<std::path::PathBuf> {
-        use std::os::unix::ffi::OsStringExt;
-        let mut buf = vec![0u8; libc::PATH_MAX as usize];
-        // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL-terminated,
-        // into `buf`, which is that long.
-        match unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } {
-            -1 => Err(io::Error::last_os_error()),
-            _ => {
-                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                buf.truncate(len);
-                Ok(std::ffi::OsString::from_vec(buf).into())
-            }
-        }
-    }
-
-    /// Where nothing reports an open directory's location, the path it was
-    /// opened by; the inode comparison still holds.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn opened_path(_dir: &File, parent: &Path) -> io::Result<std::path::PathBuf> {
-        Ok(parent.to_path_buf())
     }
 
     fn c_name(name: &OsStr) -> io::Result<CString> {
