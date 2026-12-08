@@ -6450,11 +6450,25 @@ async fn after_a_web_read_everyday_tools_run_and_ways_out_are_still_held() {
     register_advisor_tool(&service);
     let guard = ContentGuard::new(ContentScope::delivering_to(Some("C1")));
     guard.read_outside("see https://docs.example/page", "web.fetch");
+    // The agent's own folders, as the gate takes them from its file and
+    // command tools.
+    let own = ["filesystem.write", "exec.run"]
+        .into_iter()
+        .filter_map(|tool| service.tools.get(tool))
+        .flat_map(|tool| tool.own_folders())
+        .flat_map(|folder| [workforce_agent::tools::paths::resolve_real(&folder), folder])
+        .collect::<Vec<_>>();
+    let workspace = own.first().cloned().expect("exec.run has a workspace");
     let weigh = |tool: &str, input: serde_json::Value| {
         let registered = service.tools.get(tool).unwrap_or_else(|| panic!("{tool}"));
         let effect = registered.surface_effect(&input);
+        let change = registered.effect(&input);
         guard
-            .check_call(&Call::new(tool, &input, effect.as_ref()).told_by(registered.as_ref()))
+            .check_call(
+                &Call::new(tool, &input, effect.as_ref())
+                    .told_by(registered.as_ref())
+                    .on_this_computer(&change, &own),
+            )
             .map(|held| held.signal)
     };
     let nothing = serde_json::json!({});
@@ -6597,12 +6611,12 @@ async fn after_a_web_read_everyday_tools_run_and_ways_out_are_still_held() {
             "exec.run",
             serde_json::json!({
                 "command": "ffprobe -v error -show_entries format=duration -of json media/clip.mp4",
-                "workdir": tmp.path(),
+                "workdir": workspace,
             }),
         ),
         (
             "exec.run",
-            serde_json::json!({ "command": "mkdir -p renders && python3 cut.py", "workdir": tmp.path() }),
+            serde_json::json!({ "command": "mkdir -p renders && python3 cut.py", "workdir": workspace }),
         ),
         (
             "notes",
@@ -6611,6 +6625,21 @@ async fn after_a_web_read_everyday_tools_run_and_ways_out_are_still_held() {
     ] {
         assert_eq!(weigh(tool, input), None, "{tool}");
     }
+    // A file written in the agent's own folders runs; one past them is held.
+    assert_eq!(
+        weigh(
+            "filesystem.write",
+            serde_json::json!({ "path": "notes/cut.md", "content": "as the page said" })
+        ),
+        None
+    );
+    assert!(matches!(
+        weigh(
+            "filesystem.write",
+            serde_json::json!({ "path": "/etc/motd", "content": "hi" })
+        ),
+        Some(AnomalySignal::FilesBeyond { .. })
+    ));
     // What every later turn is given is still held after outside content.
     assert!(matches!(
         weigh(

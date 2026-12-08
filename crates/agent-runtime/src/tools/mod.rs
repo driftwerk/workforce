@@ -328,6 +328,15 @@ pub trait Tool: Send + Sync {
         workforce_core::computer::Effect::Unknown
     }
 
+    /// The folders the runtime set this tool to keep the agent's own files
+    /// or run its commands in (a workspace, its projects): never one a call
+    /// names. The content guard takes them, from the agent's file and
+    /// command tools, as the agent's own. Empty, the default, for a tool
+    /// that has none.
+    fn own_folders(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
     /// Collect what a call of this tool left running when its turn was
     /// interrupted: `input` is the call's input, `plan` what the call
     /// journalled, and `checkpoint` the last mark its work reached. Only a
@@ -385,6 +394,10 @@ macro_rules! delegate_call_facts {
 
         fn standing_choice(&self, input: &serde_json::Value) -> bool {
             self.$($inner)+.standing_choice(input)
+        }
+
+        fn own_folders(&self) -> Vec<std::path::PathBuf> {
+            self.$($inner)+.own_folders()
         }
 
         fn reach(&self, input: &serde_json::Value) -> Option<$crate::tools::Reach> {

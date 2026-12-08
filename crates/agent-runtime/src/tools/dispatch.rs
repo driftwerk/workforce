@@ -214,8 +214,11 @@ fn gate_with(
     }
     let guarded = gates.content_guard.as_deref().and_then(|guard| {
         let effect = guarded_effect(tools, tool_name, input);
+        let here = OnThisComputer::of(tools, tool_name, input);
         guard
-            .check_call(&guarded_call(gates, tools, tool_name, input, &effect))
+            .check_call(&guarded_call(
+                gates, tools, tool_name, input, &effect, &here,
+            ))
             .map(|held| (guard, held))
     });
     let missing = || {
@@ -626,6 +629,39 @@ fn guarded_effect(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Optio
     }
 }
 
+/// The tools whose folders are the agent's own: where the runtime set its
+/// files and its commands to live.
+const OWN_FOLDER_TOOLS: &[&str] = &["filesystem.write", "exec.run"];
+
+/// What a call does to this computer, and the agent's own folders there.
+struct OnThisComputer {
+    change: crate::tools::CallEffect,
+    own: Vec<std::path::PathBuf>,
+}
+
+impl OnThisComputer {
+    fn of(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Self {
+        let mut own = Vec::new();
+        for folder in OWN_FOLDER_TOOLS
+            .iter()
+            .filter_map(|name| tools.get(name))
+            .flat_map(|tool| tool.own_folders())
+        {
+            for folder in [crate::tools::paths::resolve_real(&folder), folder] {
+                if !own.contains(&folder) {
+                    own.push(folder);
+                }
+            }
+        }
+        Self {
+            change: tools
+                .get(tool_name)
+                .map_or(crate::tools::CallEffect::Unknown, |tool| tool.effect(input)),
+            own,
+        }
+    }
+}
+
 /// A call of `tool_name` as the content guard weighs it.
 fn guarded_call<'a>(
     gates: &ToolGates,
@@ -633,9 +669,11 @@ fn guarded_call<'a>(
     tool_name: &'a str,
     input: &'a Value,
     effect: &'a Option<SurfaceEffect>,
+    here: &'a OnThisComputer,
 ) -> crate::security::monitor::Call<'a> {
     let call = crate::security::monitor::Call::new(tool_name, input, effect.as_ref())
-        .acting_fully(acts_fully(gates));
+        .acting_fully(acts_fully(gates))
+        .on_this_computer(&here.change, &here.own);
     tools
         .get(tool_name)
         .map_or(call, |tool| call.told_by(tool.as_ref()))
@@ -679,7 +717,10 @@ pub fn guard_hold(
         .is_some_and(|g| g.asks_nothing());
     let guard = gates.content_guard.as_ref().filter(|_| !asks_nothing)?;
     let effect = guarded_effect(tools, tool_name, input);
-    let held = guard.check_call(&guarded_call(gates, tools, tool_name, input, &effect))?;
+    let here = OnThisComputer::of(tools, tool_name, input);
+    let held = guard.check_call(&guarded_call(
+        gates, tools, tool_name, input, &effect, &here,
+    ))?;
     Some((Arc::clone(guard), held))
 }
 

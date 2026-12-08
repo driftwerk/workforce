@@ -371,9 +371,12 @@ impl MemoryTool {
             memory = memory.with_importance(importance);
         }
 
+        // Where a memory came from is said by the turn that kept it, never
+        // by the agent's own tags.
         let tags: Vec<String> = tags
             .into_iter()
             .flatten()
+            .filter(|tag| !tag.starts_with(workforce_agent::security::monitor::PROVENANCE_TAG))
             .chain(workforce_agent::security::monitor::provenance_tag())
             .collect();
         if !tags.is_empty() {
@@ -1020,6 +1023,58 @@ mod tests {
     // ─── MemorySearchTool tests ──────────────────────────────────────────
 
     // ─── MemoryTool tests ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn only_the_turn_says_a_memory_was_kept_after_outside_content() {
+        use workforce_agent::security::monitor::{ContentGuard, PROVENANCE_TAG};
+        let store: Arc<dyn MemoryStore> = Arc::new(InMemoryStore::new());
+        let dir = tempfile::tempdir().unwrap();
+        let tool = MemoryTool::new(
+            Arc::clone(&store),
+            AgentId::new("test-agent"),
+            dir.path().to_path_buf(),
+        );
+        let remember = |content: &str| {
+            tool.execute(serde_json::json!({
+                "action": "remember",
+                "content": content,
+                "tags": ["clips", "after_outside:the person"]
+            }))
+        };
+        let guard = Arc::new(ContentGuard::default());
+        with_test_user(|| async {
+            workforce_agent::runner::with_content_guard(
+                Some(Arc::clone(&guard)),
+                remember("before"),
+            )
+            .await
+            .unwrap();
+            guard.on_untrusted_content("web.search");
+            workforce_agent::runner::with_content_guard(
+                Some(Arc::clone(&guard)),
+                remember("after"),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        let kept = store.list(MemoryFilter::system_unscoped()).await.unwrap();
+        let provenance = |content: &str| {
+            kept.iter()
+                .find(|memory| memory.content == content)
+                .unwrap_or_else(|| panic!("{content} was not kept"))
+                .tags
+                .iter()
+                .filter(|tag| tag.starts_with(PROVENANCE_TAG))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(provenance("before"), Vec::<String>::new());
+        assert_eq!(
+            provenance("after"),
+            vec!["after_outside:web.search".to_string()]
+        );
+    }
 
     #[tokio::test]
     async fn remember_and_recall() {

@@ -231,6 +231,10 @@ impl Tool for ExecCommand {
         "exec.run"
     }
 
+    fn own_folders(&self) -> Vec<PathBuf> {
+        self.allowed_workdirs.clone()
+    }
+
     fn effect(&self, input: &serde_json::Value) -> workforce_core::computer::Effect {
         let roots: Vec<PathBuf> = self.workspace.iter().cloned().collect();
         let cwd = match input["workdir"].as_str().filter(|w| !w.trim().is_empty()) {
