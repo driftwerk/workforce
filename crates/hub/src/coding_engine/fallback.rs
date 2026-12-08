@@ -1,6 +1,6 @@
 //! A chain of engines tried in order: the primary, then each fallback entry
-//! when the round cannot run or fails for a reason the install lets it move
-//! on from.
+//! when the round cannot run, or fails before it did anything, for a reason
+//! that entry takes a round over on.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -13,7 +13,9 @@ use workforce_agent::runner::ProgressEvent;
 use workforce_common::settings::FallbackTrigger;
 use workforce_orchestrator::workflow::instance::EngineAttempt;
 
-use super::{CliRoundResult, CodingEngine, CodingRound, ModelChoices, Refusal, RoundContext};
+use super::{
+    CliRoundResult, CodingEngine, CodingRound, Continuity, ModelChoices, Refusal, RoundContext,
+};
 use crate::claude_code::{headline, is_cancelled, CliHealth, Completion};
 use crate::coding_sandbox::CodingSandbox;
 use crate::subscription::limits::is_rate_limited;
@@ -83,10 +85,28 @@ pub fn with_handed_over(
     }
 }
 
+/// One entry of a chain: its engine, the model it runs a round on when it
+/// names one, and what it takes a round over from the entries before it on.
+pub struct Link {
+    pub engine: Arc<dyn CodingEngine>,
+    pub model: Option<String>,
+    pub on: Vec<FallbackTrigger>,
+}
+
+impl Link {
+    /// The entry a chain starts with: it takes nothing over.
+    pub fn lead(engine: Arc<dyn CodingEngine>) -> Self {
+        Self {
+            engine,
+            model: None,
+            on: Vec::new(),
+        }
+    }
+}
+
 pub struct FallbackEngine {
-    chain: Vec<(Arc<dyn CodingEngine>, Option<String>)>,
+    chain: Vec<Link>,
     allow_metered: bool,
-    fallback_on: Vec<FallbackTrigger>,
 }
 
 /// A chain entry as this round runs it: the engine, the round placed on it,
@@ -104,26 +124,36 @@ struct Candidate {
 }
 
 /// The entries a round may try, in order, or why none can run. A primary the
-/// caller cannot use now is final unless the chain `advances` on why: no
-/// login of theirs at all, or one at its limit. When none can run, the
-/// refusal carries the first entry's trigger.
+/// caller cannot use now hands over only to an entry that `takes` a round
+/// over on why (no login of theirs at all, or one at its limit); the entries
+/// that don't are passed over until one can run. When none can, the refusal
+/// carries the first entry's trigger.
 fn plan(
     candidates: &[Candidate],
     allow_metered: bool,
-    advances: impl Fn(FallbackTrigger) -> bool,
+    takes: impl Fn(usize, FallbackTrigger) -> bool,
 ) -> Result<Vec<usize>, Refusal> {
     let mut eligible = Vec::new();
     let mut refusals = Vec::new();
     let mut metered_skipped = false;
+    let mut lead_refused = None;
     for (index, candidate) in candidates.iter().enumerate() {
         if candidate.metered && !allow_metered {
             metered_skipped = true;
             continue;
         }
+        let passed_over = lead_refused
+            .filter(|_| eligible.is_empty())
+            .is_some_and(|trigger| !takes(index, trigger));
+        if passed_over {
+            continue;
+        }
         match &candidate.preflight {
             Ok(()) => eligible.push(index),
-            Err(refusal) if index == 0 && !advances(refusal.trigger) => return Err(refusal.clone()),
-            Err(refusal) => refusals.push(refusal.clone()),
+            Err(refusal) => {
+                lead_refused = lead_refused.or((index == 0).then_some(refusal.trigger));
+                refusals.push(refusal.clone());
+            }
         }
     }
     if !eligible.is_empty() {
@@ -153,13 +183,14 @@ fn plan(
 
 /// Why a finished attempt should hand over to the next entry, if it should.
 /// The engine that ran it says whether its failure text is a spent limit; a
-/// cancelled round hands over to nothing, since the caller asked it to stop.
+/// cancelled round hands over to nothing, since the caller asked it to stop,
+/// and nor does one that did anything, which must never be run twice.
 fn trigger_of(
     engine: &dyn CodingEngine,
     result: &Result<CliRoundResult>,
 ) -> Option<FallbackTrigger> {
     match result {
-        Ok(r) if r.completion == Completion::Failed => {
+        Ok(r) if r.completion == Completion::Failed && !r.acted => {
             if engine.limit_reached(&r.text) {
                 Some(FallbackTrigger::RateLimited)
             } else {
@@ -173,44 +204,44 @@ fn trigger_of(
     }
 }
 
-/// Try `attempts` in order, moving on only when `advances` allows the trigger
-/// the last attempt raised; the final attempt's result stands whatever it is,
-/// carrying every attempt it handed over from, what each spent and why it was
-/// left.
+/// Try `attempts` in order, each attempt that fails handing over to the next
+/// that `takes` a round over on the trigger it raised, past those that don't;
+/// the result of one nothing takes over from stands whatever it is, carrying
+/// every attempt it handed over from, what each spent and why it was left.
 async fn run_chain<F, Fut>(
     entries: &[Entry<'_>],
     attempts: &[usize],
-    advances: impl Fn(FallbackTrigger) -> bool,
+    takes: impl Fn(usize, FallbackTrigger) -> bool,
     mut attempt: F,
 ) -> Result<CliRoundResult>
 where
     F: FnMut(usize) -> Fut,
     Fut: Future<Output = Result<CliRoundResult>>,
 {
-    let (last, earlier) = attempts
-        .split_last()
-        .expect("a chain has at least one entry");
+    let mut later = attempts.iter().copied();
+    let mut index = later.next().expect("a chain has at least one entry");
     let mut handed_over = Vec::new();
-    for &index in earlier {
+    loop {
         let entry = &entries[index];
         let result = attempt(index).await;
-        match trigger_of(entry.engine, &result) {
-            Some(trigger) if advances(trigger) => {
-                let handed = handed_over_from(entry, &result);
-                warn!(
-                    entry = index,
-                    engine = %handed.engine,
-                    model = handed.model.as_deref().unwrap_or(""),
-                    ?trigger,
-                    error = handed.error.as_deref().unwrap_or(""),
-                    "coding engine handing over to the next in the chain"
-                );
-                handed_over.push(handed);
-            }
-            _ => return with_handed_over(result, handed_over),
-        }
+        let next = trigger_of(entry.engine, &result)
+            .and_then(|trigger| later.find(|&at| takes(at, trigger)).map(|at| (at, trigger)));
+        let Some((next, trigger)) = next else {
+            return with_handed_over(result, handed_over);
+        };
+        let handed = handed_over_from(entry, &result);
+        warn!(
+            entry = index,
+            to = next,
+            engine = %handed.engine,
+            model = handed.model.as_deref().unwrap_or(""),
+            ?trigger,
+            error = handed.error.as_deref().unwrap_or(""),
+            "coding engine handing over to the next in the chain"
+        );
+        handed_over.push(handed);
+        index = next;
     }
-    with_handed_over(attempt(*last).await, handed_over)
 }
 
 /// The one entry of a chain of `entries` a round pinned to a recorded job
@@ -227,11 +258,24 @@ fn pinned_entry(round: &CodingRound, entries: usize) -> Option<Result<usize>> {
 }
 
 /// The round as the chain's entry at `index` runs it: on that entry's model
-/// when it names one, and under job ids of its own, so one entry never
-/// attaches to another's job.
-fn placed(round: &CodingRound, index: usize, model: Option<&String>) -> CodingRound {
+/// when it names one, else on the round's when it is the primary or its
+/// engine takes that model; under job ids of its own, so one entry never
+/// attaches to another's job; and, on an engine other than the `lead`'s, as
+/// a thread of its own in the same workspace, since it cannot resume the
+/// lead's.
+fn placed(round: &CodingRound, index: usize, link: &Link, lead: &str) -> CodingRound {
+    let accepted = |model: &String| index == 0 || link.engine.model_choices().accepts_model(model);
     CodingRound {
-        model: model.cloned().or_else(|| round.model.clone()),
+        model: link
+            .model
+            .clone()
+            .or_else(|| round.model.clone().filter(accepted)),
+        continuity: match round.continuity {
+            Continuity::Session { id, .. } if link.engine.label() != lead => {
+                Continuity::Session { id, resume: false }
+            }
+            continuity => continuity,
+        },
         jobs: round.jobs.as_ref().map(|jobs| jobs.for_engine(index)),
         ..round.clone()
     }
@@ -255,33 +299,29 @@ fn handed_over_from(entry: &Entry<'_>, result: &Result<CliRoundResult>) -> Engin
 }
 
 impl FallbackEngine {
-    pub fn new(
-        chain: Vec<(Arc<dyn CodingEngine>, Option<String>)>,
-        allow_metered: bool,
-        fallback_on: Vec<FallbackTrigger>,
-    ) -> Self {
+    /// A chain of `chain`'s entries, the first leading.
+    pub fn new(chain: Vec<Link>, allow_metered: bool) -> Self {
         Self {
             chain,
             allow_metered,
-            fallback_on,
         }
     }
 
-    fn advances(&self, trigger: FallbackTrigger) -> bool {
-        self.fallback_on.contains(&trigger)
+    fn takes(&self, index: usize, trigger: FallbackTrigger) -> bool {
+        self.chain[index].on.contains(&trigger)
     }
 
     fn eligible(&self, ctx: &RoundContext<'_>) -> Result<Vec<usize>, Refusal> {
         let candidates: Vec<Candidate> = self
             .chain
             .iter()
-            .map(|(engine, _)| Candidate {
-                metered: engine.metered(),
-                preflight: engine.preflight(ctx),
+            .map(|link| Candidate {
+                metered: link.engine.metered(),
+                preflight: link.engine.preflight(ctx),
             })
             .collect();
-        plan(&candidates, self.allow_metered, |trigger| {
-            self.advances(trigger)
+        plan(&candidates, self.allow_metered, |index, trigger| {
+            self.takes(index, trigger)
         })
     }
 }
@@ -289,11 +329,11 @@ impl FallbackEngine {
 #[async_trait]
 impl CodingEngine for FallbackEngine {
     fn label(&self) -> &'static str {
-        self.chain[0].0.label()
+        self.chain[0].engine.label()
     }
 
     fn metered(&self) -> bool {
-        self.chain[0].0.metered()
+        self.chain[0].engine.metered()
     }
 
     fn preflight(&self, ctx: &RoundContext<'_>) -> Result<(), Refusal> {
@@ -303,15 +343,15 @@ impl CodingEngine for FallbackEngine {
     fn limit_reached(&self, text: &str) -> bool {
         self.chain
             .iter()
-            .any(|(engine, _)| engine.limit_reached(text))
+            .any(|link| link.engine.limit_reached(text))
     }
 
     fn model_choices(&self) -> ModelChoices {
-        self.chain[0].0.model_choices()
+        self.chain[0].engine.model_choices()
     }
 
     async fn cli_health(&self) -> Option<CliHealth> {
-        self.chain[0].0.cli_health().await
+        self.chain[0].engine.cli_health().await
     }
 
     async fn run(
@@ -328,15 +368,16 @@ impl CodingEngine for FallbackEngine {
                 .eligible(ctx)
                 .map_err(|refusal| eyre::eyre!(refusal.reason))?,
         };
+        let lead = self.label();
         let entries: Vec<Entry<'_>> = self
             .chain
             .iter()
             .enumerate()
-            .map(|(index, (engine, model))| {
-                let placed = placed(round, index, model.as_ref());
+            .map(|(index, link)| {
+                let placed = placed(round, index, link, lead);
                 Entry {
-                    engine: engine.as_ref(),
-                    model: engine.model_for(placed.model.as_deref(), ctx),
+                    engine: link.engine.as_ref(),
+                    model: link.engine.model_for(placed.model.as_deref(), ctx),
                     round: placed,
                 }
             })
@@ -345,7 +386,7 @@ impl CodingEngine for FallbackEngine {
         run_chain(
             entries,
             &attempts,
-            |t| self.advances(t),
+            |index, trigger| self.takes(index, trigger),
             |index| {
                 let sandbox = Arc::clone(&sandbox);
                 let cancel = cancel.clone();
@@ -381,6 +422,13 @@ mod tests {
         assert!(pinned_entry(&CodingRound::one_shot(String::new(), Duration::ZERO), 2).is_none());
     }
 
+    fn link(engine: impl CodingEngine + 'static, model: Option<&str>) -> Link {
+        Link {
+            model: model.map(str::to_string),
+            ..Link::lead(Arc::new(engine))
+        }
+    }
+
     #[test]
     fn each_entry_runs_the_round_under_job_ids_of_its_own() {
         let round = CodingRound {
@@ -391,8 +439,8 @@ mod tests {
             )),
             ..CodingRound::one_shot(String::new(), Duration::ZERO)
         };
-        let first = placed(&round, 0, None);
-        let second = placed(&round, 1, Some(&"gpt-5".to_string()));
+        let first = placed(&round, 0, &link(Claude, None), "claude-code");
+        let second = placed(&round, 1, &link(Claude, Some("gpt-5")), "claude-code");
         assert_eq!(first.jobs.unwrap().job().as_str(), "r1.0.0");
         assert_eq!(second.jobs.unwrap().job().as_str(), "r1.1.0");
         assert_eq!(first.model.as_deref(), Some("opus"));
@@ -400,10 +448,64 @@ mod tests {
         assert!(placed(
             &CodingRound::one_shot(String::new(), Duration::ZERO),
             1,
-            None
+            &link(Claude, None),
+            "claude-code"
         )
         .jobs
         .is_none());
+    }
+
+    #[test]
+    fn another_engine_starts_a_thread_of_its_own_on_a_model_it_takes() {
+        let id = uuid::Uuid::new_v4();
+        let resuming = |model: &str| CodingRound {
+            model: Some(model.into()),
+            continuity: Continuity::Session { id, resume: true },
+            ..CodingRound::one_shot(String::new(), Duration::ZERO)
+        };
+        let lead = placed(&resuming("sol"), 0, &link(Codex, None), "codex");
+        assert_eq!(lead.continuity, Continuity::Session { id, resume: true });
+        assert_eq!(lead.model.as_deref(), Some("sol"));
+        let other = placed(&resuming("sol"), 1, &link(Claude, None), "codex");
+        assert_eq!(other.continuity, Continuity::Session { id, resume: false });
+        assert_eq!(
+            other.model, None,
+            "Claude Code is never asked for a Codex model"
+        );
+        let taken = placed(&resuming("opus"), 1, &link(Claude, None), "codex");
+        assert_eq!(taken.model.as_deref(), Some("opus"));
+        let same = placed(&resuming("opus"), 1, &link(Claude, None), "claude-code");
+        assert_eq!(same.continuity, Continuity::Session { id, resume: true });
+    }
+
+    /// An engine labelled as Codex that takes only its own model names.
+    struct Codex;
+
+    #[async_trait]
+    impl CodingEngine for Codex {
+        fn label(&self) -> &'static str {
+            "codex"
+        }
+        fn preflight(&self, _: &RoundContext<'_>) -> Result<(), Refusal> {
+            Ok(())
+        }
+        fn model_choices(&self) -> ModelChoices {
+            ModelChoices {
+                models: vec!["sol".into()],
+                efforts: &[],
+                raw_id_prefixes: &["gpt-"],
+            }
+        }
+        async fn run(
+            &self,
+            _: Arc<dyn CodingSandbox>,
+            _: &CodingRound,
+            _: &RoundContext<'_>,
+            _: Option<CancellationToken>,
+            _: Option<tokio::sync::mpsc::Sender<ProgressEvent>>,
+        ) -> Result<CliRoundResult> {
+            unreachable!()
+        }
     }
 
     /// An engine that knows only Claude's limit messages.
@@ -441,7 +543,7 @@ mod tests {
 
     async fn run_chain<F, Fut>(
         attempts: &[usize],
-        advances: impl Fn(FallbackTrigger) -> bool,
+        takes: impl Fn(usize, FallbackTrigger) -> bool,
         attempt: F,
     ) -> Result<CliRoundResult>
     where
@@ -459,7 +561,7 @@ mod tests {
                 round: round.clone(),
             })
             .collect();
-        super::run_chain(&entries, attempts, advances, attempt).await
+        super::run_chain(&entries, attempts, takes, attempt).await
     }
 
     fn ok() -> Candidate {
@@ -486,9 +588,10 @@ mod tests {
         }
     }
 
-    /// Whether a chain moving on for `triggers` moves on for `trigger`.
-    fn on(triggers: &[FallbackTrigger]) -> impl Fn(FallbackTrigger) -> bool + '_ {
-        move |trigger| triggers.contains(&trigger)
+    /// Whether every entry of a chain taking a round over on `triggers` takes
+    /// it over on `trigger`.
+    fn on(triggers: &[FallbackTrigger]) -> impl Fn(usize, FallbackTrigger) -> bool + '_ {
+        move |_, trigger| triggers.contains(&trigger)
     }
 
     fn metered() -> Candidate {
@@ -607,7 +710,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_chain_hands_over_on_allowed_triggers_only() {
-        let advances = |t: FallbackTrigger| t == FallbackTrigger::RateLimited;
+        let advances = |_, t: FallbackTrigger| t == FallbackTrigger::RateLimited;
         let scripted = |index: usize| async move {
             match index {
                 0 => failed("You've reached your Fable limit."),
@@ -630,7 +733,7 @@ mod tests {
 
         let last = run_chain(
             &[0, 1],
-            |_| true,
+            |_, _| true,
             |_| async { failed("limit reached your") },
         )
         .await
@@ -673,7 +776,7 @@ mod tests {
     async fn the_chain_itemises_the_attempts_it_handed_over_from() {
         let result = run_chain(
             &[0, 1, 2],
-            |_| true,
+            |_, _| true,
             |index| async move {
                 match index {
                     0 => spent("", FABLE_LIMIT, 0.75),
@@ -698,7 +801,7 @@ mod tests {
     async fn an_attempt_that_errored_is_itemised_with_its_error() {
         let result = run_chain(
             &[0, 1],
-            |_| true,
+            |_, _| true,
             |index| async move {
                 match index {
                     0 => Err(eyre::eyre!("output consumer dropped")
@@ -726,7 +829,7 @@ mod tests {
         let secret = concat!("ghp_EX", "AMPLE00000000000000000000000000000");
         let handed = run_chain(
             &[0, 1, 2],
-            |_| true,
+            |_, _| true,
             |index| async move {
                 match index {
                     0 => Err(eyre::eyre!("boom\nsecond line {secret}")),
@@ -758,7 +861,7 @@ mod tests {
         let last_error = || eyre::eyre!("socket closed").wrap_err("API Error (429) rate limit");
         let e = run_chain(
             &[0, 1],
-            |_| true,
+            |_, _| true,
             |index| async move {
                 match index {
                     0 => spent("claude-code", "You've reached your Fable limit.", 0.5),
@@ -792,7 +895,7 @@ mod tests {
 
         let cancelled = run_chain(
             &[0, 1],
-            |_| true,
+            |_, _| true,
             |index| async move {
                 match index {
                     0 => spent("claude-code", "You've reached your Fable limit.", 0.5),
@@ -810,7 +913,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_chain_that_stops_early_keeps_what_it_handed_over() {
-        let advances = |t: FallbackTrigger| t == FallbackTrigger::RateLimited;
+        let advances = |_, t: FallbackTrigger| t == FallbackTrigger::RateLimited;
         let stopped = run_chain(&[0, 1, 2], advances, |index| async move {
             match index {
                 0 => spent("claude-code", "You've reached your Fable limit.", 0.5),
@@ -843,14 +946,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_single_attempt_is_untouched() {
-        let served = run_chain(&[0], |_| true, |_| async { done("claude-code") })
+        let served = run_chain(&[0], |_, _| true, |_| async { done("claude-code") })
             .await
             .unwrap();
         assert!(served.handed_over.is_empty());
 
         let e = run_chain(
             &[0],
-            |_| true,
+            |_, _| true,
             |_| async { Err(eyre::eyre!("spawn failed")) },
         )
         .await
@@ -859,5 +962,91 @@ mod tests {
         assert!(e.downcast_ref::<HandedOver>().is_none());
         assert!(handed_over(&e).is_empty());
         assert_eq!(e.to_string(), "spawn failed");
+    }
+
+    #[test]
+    fn a_refused_lead_hands_over_only_to_an_entry_that_takes_its_refusal() {
+        let third_takes_no_token = |at: usize, t| at == 2 && t == FallbackTrigger::NoToken;
+        assert_eq!(
+            plan(&[no_token(), ok(), ok()], false, third_takes_no_token).unwrap(),
+            vec![2]
+        );
+        let err = plan(&[no_token(), ok()], false, third_takes_no_token).unwrap_err();
+        assert_eq!(err.reason, "no token");
+    }
+
+    #[test]
+    fn a_failed_round_that_acted_never_hands_over() {
+        let acted = |text: &str| {
+            Ok(CliRoundResult {
+                acted: true,
+                ..failed(text).unwrap()
+            })
+        };
+        assert_eq!(trigger_of(&acted("segfault")), None);
+        assert_eq!(trigger_of(&acted(FABLE_LIMIT)), None);
+    }
+
+    #[tokio::test]
+    async fn a_round_that_failed_at_start_runs_on_the_next_engine() {
+        let failure = on(&[FallbackTrigger::Failure]);
+        let served = run_chain(&[0, 1], &failure, |index| async move {
+            match index {
+                0 => spent("codex", "exit 1", 0.0),
+                _ => done("claude-code"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(served.engine, "claude-code");
+        assert_eq!(served.handed_over.len(), 1);
+        assert_eq!(served.handed_over[0].engine, "codex");
+    }
+
+    #[tokio::test]
+    async fn a_round_that_did_work_before_failing_is_not_run_again() {
+        let failure = on(&[FallbackTrigger::Failure]);
+        let stayed = run_chain(&[0, 1], &failure, |index| async move {
+            match index {
+                0 => Ok(CliRoundResult {
+                    acted: true,
+                    ..spent("codex", "stream disconnected", 0.0).unwrap()
+                }),
+                _ => unreachable!("a round that changed files is never run twice"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(stayed.engine, "codex");
+        assert_eq!(stayed.completion, Completion::Failed);
+        assert!(stayed.handed_over.is_empty());
+    }
+
+    #[tokio::test]
+    async fn each_entry_takes_a_round_over_only_on_its_own_triggers() {
+        let takes = |at: usize, t| match at {
+            1 => t == FallbackTrigger::Failure,
+            _ => t == FallbackTrigger::RateLimited,
+        };
+        let limited = run_chain(&[0, 1, 2], takes, |index| async move {
+            match index {
+                0 => failed(FABLE_LIMIT),
+                1 => unreachable!("the entry for failures never takes a limit over"),
+                _ => done("codex"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(limited.engine, "codex");
+        let broke = run_chain(&[0, 1, 2], takes, |index| async move {
+            match index {
+                0 => failed("segfault"),
+                1 => done("claude-code"),
+                _ => unreachable!("the first entry that takes it over runs it"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(broke.engine, "claude-code");
     }
 }

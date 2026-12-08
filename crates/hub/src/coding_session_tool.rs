@@ -874,10 +874,19 @@ impl CodingSessionTool {
 
         match &ran.result {
             Ok(r) if r.completion.is_usable() => {
+                // A thread handed over to another engine now lives there, so
+                // its later rounds resume it on that one.
+                let moved_to = plan
+                    .engine
+                    .filter(|_| !r.handed_over.is_empty())
+                    .and_then(|_| crate::coding_engine::kind_of_label(&r.engine));
                 // Count the completed round (drives rotation). Best-effort: a
                 // failed save only skews rotation timing, not correctness.
                 if let Ok(mut session) = self.session(session_id) {
                     session.record_driver_chat_turn(Utc::now(), &project.name);
+                    if let Some(kind) = moved_to {
+                        session.set_driver_engine(&project.name, kind);
+                    }
                     let _ = self.sessions.save(&session);
                 }
                 let mut result = serde_json::json!({
@@ -886,7 +895,7 @@ impl CodingSessionTool {
                     "model": r.model,
                     "project": project.name,
                     "session_uuid": uuid.to_string(),
-                    "resumed": resumed,
+                    "resumed": resumed && r.handed_over.is_empty(),
                     "turns": r.num_turns,
                     "duration_secs": r.duration.as_secs(),
                     "completion": r.completion.as_str(),
@@ -895,6 +904,11 @@ impl CodingSessionTool {
                     "branch": parse_sentinel(&r.text, "BRANCH:"),
                     "pr_url": parse_sentinel(&r.text, "PR_URL:"),
                 });
+                if let Some(line) =
+                    crate::coding_engine::handed_over_line(&r.handed_over, &r.engine)
+                {
+                    result["note"] = serde_json::json!(line);
+                }
                 if !ran.sandbox.setup().is_empty() {
                     result["setup"] = serde_json::json!(ran.sandbox.setup());
                 }
@@ -1376,6 +1390,90 @@ mod tests {
         assert!(r.success);
         assert_eq!((claude.runs().len(), codex.runs().len()), (1, 2));
         assert_eq!(b.driver_engine(), Some(CodingEngineKind::ClaudeCode));
+    }
+
+    /// A bench whose agent is on a ChatGPT plan, each of its engines handing
+    /// a round it failed before doing anything over to the other.
+    async fn paired_bench(claude: &Arc<Rounds>, codex: &Arc<Rounds>) -> Bench {
+        use crate::coding_engine::{FallbackEngine, Link};
+        let pair = |lead: &Arc<Rounds>, other: &Arc<Rounds>| -> Arc<dyn CodingEngine> {
+            Arc::new(FallbackEngine::new(
+                vec![
+                    Link::lead(Arc::clone(lead) as Arc<dyn CodingEngine>),
+                    Link {
+                        on: vec![workforce_common::settings::FallbackTrigger::Failure],
+                        ..Link::lead(Arc::clone(other) as Arc<dyn CodingEngine>)
+                    },
+                ],
+                false,
+            ))
+        };
+        let (on_claude, on_codex) = (pair(claude, codex), pair(codex, claude));
+        let b = bench_running(
+            Arc::clone(codex),
+            Seats::default(),
+            ProgramsMode::OptIn,
+            move |s| crate::coding_engine::provider_led(s, on_claude, on_codex),
+        )
+        .await;
+        *b.tool.service.provider_kind.write() =
+            workforce_agent::llm::provider::ProviderKind::ChatGpt;
+        *b.tool.service.current_default_model.write() = "default".into();
+        b
+    }
+
+    /// A round Codex couldn't start runs on Claude Code by itself: the turn
+    /// is told so in one line, and the thread lives on Claude Code after.
+    #[tokio::test]
+    async fn a_round_codex_could_not_start_runs_on_claude_code_and_stays_there() {
+        let claude = Arc::new(Rounds::default());
+        let codex = Arc::new(Rounds {
+            label: Some(crate::coding_engine::codex::LABEL),
+            failing: true,
+            ..Default::default()
+        });
+        let b = paired_bench(&claude, &codex).await;
+        let r = b.run().await;
+        assert!(r.success, "{:?}", r.error);
+        let note = r.output["note"].as_str().unwrap();
+        assert!(
+            note.starts_with("Codex couldn't start (")
+                && note.ends_with("so this ran on Claude Code instead."),
+            "{note}"
+        );
+        assert_eq!(r.output["resumed"], false);
+        assert_eq!((claude.runs().len(), codex.runs().len()), (1, 1));
+        assert_eq!(b.driver_engine(), Some(CodingEngineKind::ClaudeCode));
+
+        assert!(b.run().await.success);
+        assert_eq!(
+            (claude.runs().len(), codex.runs().len()),
+            (2, 1),
+            "its next round resumes it on Claude Code"
+        );
+    }
+
+    /// A round that did something before it failed is never run again on
+    /// the other engine: its failure is said as it is.
+    #[tokio::test]
+    async fn a_round_that_did_work_before_failing_is_not_run_again() {
+        let claude = Arc::new(Rounds::default());
+        let codex = Arc::new(Rounds {
+            label: Some(crate::coding_engine::codex::LABEL),
+            failing: true,
+            acting: true,
+            ..Default::default()
+        });
+        let b = paired_bench(&claude, &codex).await;
+        let r = b.run().await;
+        assert!(!r.success);
+        let error = r.error.unwrap_or_default();
+        assert!(
+            error.starts_with("Codex stopped with an error (exit 1)."),
+            "{error}"
+        );
+        assert_eq!((claude.runs().len(), codex.runs().len()), (0, 1));
+        assert_eq!(b.driver_engine(), Some(CodingEngineKind::Codex));
     }
 
     /// A round a runner turn's `coding.session` starts belongs to that

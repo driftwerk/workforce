@@ -44,6 +44,8 @@ pub(super) async fn start_sweeps(service: &Arc<AgentService>) {
             ));
     }
 
+    tokio::spawn(crate::data_volume::watch(Arc::clone(service)));
+
     // Background session scanning for memory consolidation. Always running,
     // and reading the agent's `[memory]` on every pass, so that turning
     // consolidation on or off, or changing how often, in the agent's own

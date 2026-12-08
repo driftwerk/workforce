@@ -11,6 +11,7 @@ use workforce_desk::open_item_store::Opened;
 
 use super::CrewHub;
 use crate::hub_core::live_turns::TurnBusy;
+use crate::serve::AgentService;
 
 /// How many of a boss's turns fail in a row before it is down.
 pub(super) const DOWN_AFTER: u32 = 3;
@@ -120,5 +121,33 @@ impl CrewHub {
         {
             tracing::info!(key, error = %format!("{e:#}"), "an item saying a boss was stuck wasn't closed");
         }
+    }
+}
+
+/// Gives the person the item keyed `key` saying `service`'s data volume is
+/// filling up, as `headline` and `text` say, when Desk is on for its hub.
+pub(crate) async fn data_volume_filling(
+    service: &AgentService,
+    key: &str,
+    headline: String,
+    text: String,
+) {
+    if let Some(crew) = super::for_service(service) {
+        let stuck = Stuck {
+            key: key.to_string(),
+            headline,
+            text,
+            holding_up: format!("{}'s sessions, builds and saves", super::name_of(service)),
+            why: "Only you can free space on the volume or give it more.".to_string(),
+        };
+        crew.raise_stuck(service.agent_id.as_str(), stuck).await;
+    }
+}
+
+/// Closes the item keyed `key` saying `service`'s data volume was filling
+/// up, as `why`, when Desk is on for its hub.
+pub(crate) async fn data_volume_ok(service: &AgentService, key: &str, why: &str) {
+    if let Some(crew) = super::for_service(service) {
+        crew.unstuck(key, why).await;
     }
 }

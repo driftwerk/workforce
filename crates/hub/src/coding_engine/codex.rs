@@ -29,8 +29,9 @@ use super::{
     CliRoundResult, CodingEngine, CodingRound, Continuity, ModelChoices, Refusal, RoundContext,
 };
 use crate::claude_code::{
-    self, crash_kind_for, exit_code_for, segment, stderr_tail_for, CapturedRun, CliHealth,
-    CliInvocation, Completion, Interrupted, ProgressShape, RemotePlacement, StreamGrammar,
+    self, crash_kind_for, exit_code_for, log_subprocess_end, segment, stderr_tail_for, CapturedRun,
+    CliHealth, CliInvocation, Completion, Interrupted, ProgressShape, RemotePlacement,
+    StreamGrammar,
 };
 use crate::coding_sandbox::{CodingSandbox, SandboxCommand};
 use crate::mcp::MCP_SERVER_KEY;
@@ -573,6 +574,8 @@ pub(crate) struct ThreadCapture {
     completed: bool,
     turns: u32,
     messages: u32,
+    /// It started a command, an edit or a tool call.
+    acted: bool,
 }
 
 impl ThreadCapture {
@@ -672,8 +675,17 @@ impl StreamGrammar for ThreadCapture {
                     .into_iter()
                     .collect()
             }
-            Some("item.started") if coding => self.item_started(event),
-            Some("item.completed") => self.item_completed(event),
+            Some("item.started") => {
+                self.acted |= acts(event);
+                match coding {
+                    true => self.item_started(event),
+                    false => Vec::new(),
+                }
+            }
+            Some("item.completed") => {
+                self.acted |= acts(event);
+                self.item_completed(event)
+            }
             Some("turn.completed") => {
                 self.used = Some(Usage::from_event(event));
                 self.failure = None;
@@ -729,6 +741,15 @@ impl StreamGrammar for ThreadCapture {
     fn thread(&self) -> Option<String> {
         self.thread_id.clone()
     }
+}
+
+/// Whether an item event is the CLI doing something: a command, an edit, a
+/// tool call.
+fn acts(event: &serde_json::Value) -> bool {
+    matches!(
+        event.pointer("/item/type").and_then(|v| v.as_str()),
+        Some("command_execution" | "file_change" | "mcp_tool_call")
+    )
 }
 
 impl ThreadCapture {
@@ -850,13 +871,13 @@ fn result_of(
     let spent = run.capture.spent();
     let stderr_tail = stderr_tail_for(completion, &stderr);
     let notice = run.capture.failure.clone().unwrap_or_default();
-    info!(
-        target: "codex",
+    log_subprocess_end(
+        "codex",
         exit_code,
-        completion = completion.as_str(),
-        duration_ms = duration.as_millis() as u64,
-        stderr_head = %stderr.chars().take(500).collect::<String>(),
-        "codex subprocess complete"
+        completion,
+        run.ended,
+        duration,
+        &stderr_tail,
     );
     CliRoundResult {
         text,
@@ -872,6 +893,7 @@ fn result_of(
         compacted: false,
         cost_usd: 0.0,
         num_turns: run.capture.turns.max(1),
+        acted: run.capture.acted,
         completion,
         crash_kind: crash_kind_for(completion, run.ended, exit_code, timeout),
         stderr_tail,
@@ -1839,6 +1861,34 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
             ended,
             capture,
             stderr: b"warn: something\n".to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_round_acted_once_it_ran_a_command_changed_a_file_or_called_a_tool() {
+        let error = r#"{"type":"error","message":"unexpected status 400 Bad Request"}"#;
+        let (capture, _) = capture_of(&[STARTED, error]);
+        let failed = result_of(
+            run_with(capture, Some(1), Ended::Exited),
+            "gpt-6.1-sol",
+            false,
+            None,
+            Duration::from_secs(60),
+            Duration::from_secs(14),
+        );
+        assert_eq!(failed.completion, Completion::Failed);
+        assert!(
+            !failed.acted,
+            "a round that failed at its start did nothing"
+        );
+        assert!(!capture_of(&[STARTED, TURN, &message("thinking")]).0.acted);
+        for item in [
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"ls"}}"#,
+            r#"{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"a.rs"}]}}"#,
+            r#"{"type":"item.started","item":{"type":"mcp_tool_call","server":"hub","tool":"x"}}"#,
+        ] {
+            let (capture, _) = capture_of(&[STARTED, TURN, item]);
+            assert!(capture.acted, "{item}");
         }
     }
 
