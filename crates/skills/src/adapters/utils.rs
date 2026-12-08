@@ -8,9 +8,9 @@ use std::sync::Arc;
 use base64::Engine;
 use serde_json::{json, Value};
 use tracing::{debug, warn};
-pub use workforce_agent::artifacts::extension_for_mime;
+use workforce_agent::artifacts::extension_for_mime;
 use workforce_agent::security::external_content::wrap_external_content;
-pub use workforce_common::text::format_size;
+use workforce_common::text::format_size;
 
 fn selector(configured: Option<&str>) -> Option<&str> {
     configured.map(str::trim).filter(|name| !name.is_empty())

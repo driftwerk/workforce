@@ -16,11 +16,15 @@ use eyre::Result;
 use serde_json::{json, Value};
 use workforce_common::text::format_size;
 
+use super::arguments::named;
 use super::config_guard::{self, WriteError};
 use super::image_gen::{GENERATED_IMAGES_KEY, STAGED_IMAGES_KEY};
 use super::paths::{refusal, resolve_in_roots, CanonicalRoots};
 use super::{Tool, ToolResult};
-use crate::artifacts::{extension_for_mime, global_store, resolve_bytes_input, BytesRequest};
+use crate::artifacts::{
+    extension_for_mime, global_store, resolve_bytes_input, session_scoped_size, ArtifactId,
+    BytesRequest,
+};
 
 pub const SAVE_TO_KEY: &str = "save_to";
 const OVERWRITE_KEY: &str = "overwrite";
@@ -49,14 +53,7 @@ pub fn with_save_properties(mut schema: Value, what: &str) -> Value {
 
 /// Whether `input` asks for a save.
 pub fn asks_to_save(input: &Value) -> bool {
-    named(input).is_some()
-}
-
-fn named(input: &Value) -> Option<&str> {
-    input[SAVE_TO_KEY]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    named(input, SAVE_TO_KEY).is_some()
 }
 
 fn overwrite(input: &Value) -> Result<bool, String> {
@@ -82,13 +79,21 @@ impl SaveFolders {
         Self { roots, max_bytes }
     }
 
+    /// What a save `input` asks for does to this computer: a write of the
+    /// path it names.
+    pub fn write_effect(&self, input: &Value) -> workforce_core::computer::Effect {
+        workforce_core::computer::Effect::Write {
+            paths: super::computer::paths_in(input, SAVE_TO_KEY, &self.roots),
+        }
+    }
+
     /// Where `input` asks its files saved, resolved and held inside the
     /// folders in the turn (a blocking thread does not carry its person),
     /// or `None` when it asks for no save. A file already there, unless it
     /// is to be overwritten, is refused now, before anything is fetched or
     /// made.
     pub fn target(&self, input: &Value) -> Result<Option<SaveTarget>, String> {
-        let Some(raw) = named(input) else {
+        let Some(raw) = named(input, SAVE_TO_KEY) else {
             return Ok(None);
         };
         let overwrite = overwrite(input)?;
@@ -127,21 +132,22 @@ pub struct SaveTarget {
 
 impl SaveTarget {
     /// Refuse a file of `size` bytes named `name` over the limit, before it
-    /// is fetched.
-    pub fn admits(&self, name: &str, size: u64) -> Result<(), String> {
-        match size > self.max_bytes {
-            true => Err(format!(
+    /// is fetched when its size is known.
+    pub fn admits(&self, name: &str, size: Option<u64>) -> Result<(), String> {
+        match size.filter(|size| *size > self.max_bytes) {
+            Some(size) => Err(format!(
                 "'{name}' is {}, over the {} limit for saving a file, so it wasn't saved.",
                 format_size(size),
                 format_size(self.max_bytes)
             )),
-            false => Ok(()),
+            None => Ok(()),
         }
     }
 
     /// Write `files`, creating missing folders: where each was saved, as the
     /// agent names it. Nothing is written when one is over the limit or,
-    /// unless asked to overwrite, already there.
+    /// unless asked to overwrite, already there; a write that fails says
+    /// which were saved before it.
     pub async fn save(self, files: Vec<SaveFile>) -> Result<Vec<String>, String> {
         tokio::task::spawn_blocking(move || self.write_all(files))
             .await
@@ -151,7 +157,7 @@ impl SaveTarget {
     fn write_all(&self, files: Vec<SaveFile>) -> Result<Vec<String>, String> {
         files
             .iter()
-            .try_for_each(|file| self.admits(&file.name, file.bytes.len() as u64))?;
+            .try_for_each(|file| self.admits(&file.name, Some(file.bytes.len() as u64)))?;
         let destinations = self.destinations(&files)?;
         if !self.overwrite {
             destinations.iter().try_for_each(|dest| self.vacant(dest))?;
@@ -159,8 +165,16 @@ impl SaveTarget {
         files
             .iter()
             .zip(&destinations)
-            .map(|(file, dest)| self.write(dest, &file.bytes))
-            .collect()
+            .try_fold(Vec::new(), |mut saved, (file, dest)| {
+                let path = self
+                    .write(dest, &file.bytes)
+                    .map_err(|e| match saved.is_empty() {
+                        true => e,
+                        false => format!("{e} Saved before it: {}.", saved.join(", ")),
+                    })?;
+                saved.push(path);
+                Ok(saved)
+            })
     }
 
     /// Where each of `files` goes: under its own name in a folder, or at
@@ -277,8 +291,9 @@ impl<T: Tool> SavesOutput<T> {
         }
     }
 
-    /// The files `output` says were made, read back from the store.
-    fn made(&self, output: &Value) -> Result<Vec<SaveFile>, String> {
+    /// The files `output` says were made, read back from the store unless
+    /// one is over `target`'s limit.
+    fn made(&self, output: &Value, target: &SaveTarget) -> Result<Vec<SaveFile>, String> {
         let store = global_store().ok_or("artifact store is not configured")?;
         [GENERATED_IMAGES_KEY, STAGED_IMAGES_KEY]
             .iter()
@@ -300,6 +315,11 @@ impl<T: Tool> SavesOutput<T> {
                     },
                     str::to_string,
                 );
+                let unreadable = |e: eyre::Report| format!("could not read artifact {id}: {e}");
+                let size = ArtifactId::parse(id)
+                    .and_then(|parsed| session_scoped_size(store.as_ref(), &self.agent_id, &parsed))
+                    .map_err(unreadable)?;
+                target.admits(&name, size)?;
                 let request = BytesRequest {
                     artifact_id: Some(id),
                     ..Default::default()
@@ -309,13 +329,14 @@ impl<T: Tool> SavesOutput<T> {
                         name,
                         bytes: resolved.bytes,
                     })
-                    .map_err(|e| format!("could not read artifact {id}: {e}"))
+                    .map_err(unreadable)
             })
             .collect()
     }
 
     async fn save(&self, target: SaveTarget, output: &Value) -> Result<Vec<String>, String> {
-        target.save(self.made(output)?).await
+        let made = self.made(output, &target)?;
+        target.save(made).await
     }
 }
 
@@ -333,10 +354,51 @@ impl<T: Tool> Tool for SavesOutput<T> {
         with_save_properties(self.inner.input_schema(), "what this makes")
     }
 
-    crate::delegate_call_facts!(inner);
+    crate::delegate_call_facts_but_where!(inner);
+
+    /// A save writes into the agent's folders, held as `filesystem.write`
+    /// is.
+    fn reach(&self, input: &Value) -> Option<super::Reach> {
+        match asks_to_save(input) {
+            true => None,
+            false => self.inner.reach(input),
+        }
+    }
+
+    fn effect(&self, input: &Value) -> workforce_core::computer::Effect {
+        match asks_to_save(input) {
+            true => self.folders.write_effect(input),
+            false => self.inner.effect(input),
+        }
+    }
 
     fn soft_deadline(&self) -> Option<std::time::Duration> {
         self.inner.soft_deadline()
+    }
+
+    fn approval_summary(&self, input: &Value) -> Option<String> {
+        self.inner.approval_summary(input)
+    }
+
+    fn approval_requirement(&self) -> Option<String> {
+        self.inner.approval_requirement()
+    }
+
+    fn approval_notice(&self) -> Option<String> {
+        self.inner.approval_notice()
+    }
+
+    async fn collect(
+        &self,
+        input: Value,
+        plan: Value,
+        checkpoint: Option<String>,
+    ) -> Result<ToolResult> {
+        self.inner.collect(input, plan, checkpoint).await
+    }
+
+    async fn abandon(&self, plan: Value, checkpoint: Option<String>) {
+        self.inner.abandon(plan, checkpoint).await
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
@@ -584,6 +646,20 @@ mod tests {
             agent,
         );
         assert!(tool.input_schema()["properties"]["save_to"].is_object());
+        assert_eq!(
+            tool.reach(&json!({ "prompt": "p" })),
+            Some(super::super::Reach::Stays)
+        );
+        assert_eq!(
+            tool.reach(&json!({ "prompt": "p", "save_to": "v3/" })),
+            None
+        );
+        assert_eq!(
+            tool.effect(&json!({ "prompt": "p", "save_to": "v3/cut.mp4" })),
+            workforce_core::computer::Effect::Write {
+                paths: vec![ws.join("v3/cut.mp4")]
+            }
+        );
         assert!(tool.description().contains("pass `save_to`"));
 
         let made = tool

@@ -28,6 +28,7 @@ use workforce_agent::attachments::FrameSelection;
 use workforce_agent::runner::{
     CURRENT_AGENT_ID, CURRENT_CHANNEL_ID, CURRENT_SESSION_ID, CURRENT_THREAD_ID,
 };
+use workforce_agent::tools::arguments::named;
 use workforce_agent::tools::image_view::{
     stage_for_view, view_pending_note, viewed_image_entry, StagedView, VIEWED_IMAGES_KEY,
 };
@@ -47,11 +48,6 @@ const NO_FILES: &str = "no files found in this conversation";
 /// Read a task-local string, treating empty as absent.
 fn task_local(key: &'static tokio::task::LocalKey<String>) -> Option<String> {
     key.try_with(|v| v.clone()).ok().filter(|s| !s.is_empty())
-}
-
-/// The trimmed string `input[key]`, when it says something.
-fn named<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
-    input[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// A file attachment paired with the timestamp of the message it came from,
@@ -127,9 +123,7 @@ fn choose<'a>(files: &'a [Candidate], input: &Value) -> Result<&'a ChannelFile, 
 /// Refuse a file of `size` bytes over the limit of a save, before it is
 /// downloaded.
 fn admit(target: Option<&SaveTarget>, name: &str, size: Option<u64>) -> Result<(), String> {
-    target
-        .zip(size)
-        .map_or(Ok(()), |(target, size)| target.admits(name, size))
+    target.map_or(Ok(()), |target| target.admits(name, size))
 }
 
 /// A file of a conversation that has no channel surface to read it from:
@@ -238,7 +232,7 @@ impl ViewAttachmentTool {
         let explicit_channel = named(input, "channel");
         if let Some(id) = named(input, "artifact_id") {
             return match (named(input, "reference"), explicit_channel) {
-                (None, None) => from_artifact(id),
+                (None, None) => from_artifact(id, target),
                 _ => Err(
                     "pass `artifact_id` or a conversation's `reference`/`channel`, not both"
                         .to_string()
@@ -334,12 +328,21 @@ impl ViewAttachmentTool {
     }
 }
 
-/// The staged artifact `id` of the agent the turn runs for.
-fn from_artifact(id: &str) -> Result<Fetched, NotFetched> {
+/// The staged artifact `id` of the agent the turn runs for, held to
+/// `target`'s limit before it is read.
+fn from_artifact(id: &str, target: Option<&SaveTarget>) -> Result<Fetched, NotFetched> {
+    use workforce_agent::artifacts::{global_store, session_scoped_size, ArtifactId};
     let agent = task_local(&CURRENT_AGENT_ID)
         .ok_or_else(|| format!("no agent context for this call; cannot read artifact {id}"))?;
-    let staged = resolve_staged_file(&agent, id)
-        .map_err(|e| format!("could not read artifact {id}: {e}"))?;
+    let unreadable = |e: eyre::Report| format!("could not read artifact {id}: {e}");
+    if target.is_some() {
+        let store = global_store().ok_or_else(|| unreadable(eyre::eyre!("no artifact store")))?;
+        let size = ArtifactId::parse(id)
+            .and_then(|parsed| session_scoped_size(store.as_ref(), &agent, &parsed))
+            .map_err(unreadable)?;
+        admit(target, id, size)?;
+    }
+    let staged = resolve_staged_file(&agent, id).map_err(unreadable)?;
     Ok(Fetched {
         name: staged.filename,
         mime: staged.mime,
@@ -540,11 +543,17 @@ impl Tool for ViewAttachmentTool {
         )
     }
 
+    /// A save writes into the agent's folders, held as `filesystem.write`
+    /// is.
     fn reach(&self, input: &Value) -> Option<workforce_agent::tools::Reach> {
-        Some(match asks_to_save(input) {
-            true => workforce_agent::tools::Reach::Stays,
-            false => workforce_agent::tools::Reach::Reads,
-        })
+        (!asks_to_save(input)).then_some(workforce_agent::tools::Reach::Reads)
+    }
+
+    fn effect(&self, input: &Value) -> workforce_agent::tools::CallEffect {
+        match (&self.saves, asks_to_save(input)) {
+            (Some(folders), true) => folders.write_effect(input),
+            _ => workforce_agent::tools::CallEffect::Unknown,
+        }
     }
 
     /// An attachment is what someone else sent or made.
@@ -565,9 +574,16 @@ impl Tool for ViewAttachmentTool {
             Ok(selection) => selection,
             Err(msg) => return Ok(ToolResult::failure(msg, elapsed())),
         };
-        let target = match self.save_target(&input) {
-            Ok(target) => target,
-            Err(msg) => return Ok(ToolResult::failure(msg, elapsed())),
+        let target = match (self.save_target(&input), &selection) {
+            (Ok(Some(_)), Some(_)) => {
+                return Ok(ToolResult::failure(
+                    "`from`, `to`, `at`, `frames` and `detail` pick what to look at; a save \
+                     takes the whole file, so pass `save_to` without them.",
+                    elapsed(),
+                ))
+            }
+            (Ok(target), _) => target,
+            (Err(msg), _) => return Ok(ToolResult::failure(msg, elapsed())),
         };
         let file = match self.fetch(&input, target.as_ref()).await {
             Ok(file) => file,
@@ -816,6 +832,20 @@ mod tests {
     async fn a_conversation_file_is_saved_into_the_workspace_instead_of_viewed() {
         let files = quarter_reports();
         let (_dir, ws, tool) = saving(Arc::clone(&files));
+        assert_eq!(
+            tool.effect(&json!({ "save_to": "reports/q2.pdf" })),
+            workforce_agent::tools::CallEffect::Write {
+                paths: vec![ws.join("reports/q2.pdf")]
+            }
+        );
+        let closer = in_session(&tool, json!({ "save_to": "reports/", "at": 3 })).await;
+        assert!(closer
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("takes the whole file"));
+        assert!(files.read.lock().unwrap().is_empty());
+
         let saved = in_session(&tool, json!({ "reference": "q2", "save_to": "reports/" })).await;
         assert!(saved.success, "{saved:?}");
         assert_eq!(saved.output["saved_to"], json!(["reports/q2.pdf"]));
@@ -928,14 +958,39 @@ mod tests {
             .await
             .unwrap();
         assert!(!both.success);
+
+        let big = global_store()
+            .unwrap()
+            .write(
+                &agent,
+                ArtifactDescriptor::from_context(
+                    "compose_video",
+                    ContentType::OctetStream,
+                    agent.clone(),
+                ),
+                ArtifactBody::Bytes(vec![0; 2048]),
+            )
+            .unwrap()
+            .id;
+        let refused = as_agent(json!({ "artifact_id": big.as_str(), "save_to": "big.mp4" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.error,
+            Some(format!(
+                "'{big}' is 2 KB, over the 1 KB limit for saving a file, so it wasn't saved."
+            ))
+        );
+        assert!(!ws.join("big.mp4").exists());
     }
 
     #[test]
-    fn a_save_stays_with_the_agent_and_a_view_only_reads() {
+    fn a_save_is_held_as_a_write_and_a_view_only_reads() {
         let tool = ViewAttachmentTool::new(Arc::new(RwLock::new(SurfaceRegistry::new())));
+        assert_eq!(tool.reach(&json!({ "save_to": "v3/" })), None);
         assert_eq!(
-            tool.reach(&json!({ "save_to": "v3/" })),
-            Some(workforce_agent::tools::Reach::Stays)
+            tool.effect(&json!({ "save_to": "v3/" })),
+            workforce_agent::tools::CallEffect::Unknown
         );
         assert_eq!(
             tool.reach(&json!({ "reference": "1" })),

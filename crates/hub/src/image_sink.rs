@@ -122,7 +122,7 @@ pub(crate) fn delivered_name(filename: Option<&str>, media_type: &str) -> String
         .unwrap_or_else(|| {
             format!(
                 "generated.{}",
-                workforce_skills::adapters::utils::extension_for_mime(media_type)
+                workforce_agent::artifacts::extension_for_mime(media_type)
             )
         })
 }
