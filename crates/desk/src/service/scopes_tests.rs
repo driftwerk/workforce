@@ -29,18 +29,21 @@ fn bosses() -> Vec<Boss> {
             name: "Desk".into(),
             scope: Scope::Ungrouped,
             level: "act".into(),
+            takes_questions: true,
         },
         Boss {
             agent: "sarah".into(),
             name: "Sarah".into(),
             scope: acme(),
             level: "act".into(),
+            takes_questions: true,
         },
         Boss {
             agent: "mia".into(),
             name: "Mia".into(),
             scope: Scope::Group("atlas".into()),
             level: "act".into(),
+            takes_questions: true,
         },
     ]
 }

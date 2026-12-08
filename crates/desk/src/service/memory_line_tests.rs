@@ -447,7 +447,7 @@ async fn what_a_session_recalls_is_wrapped_and_every_read_is_kept() {
             .keys()
             .map(String::as_str)
             .collect();
-        assert!(fields.is_subset(&["recalled", "found", "reach", "note"].into()));
+        assert!(fields.is_subset(&["recalled", "found", "reach", "note", "desk_now"].into()));
         for (k, v) in answer.as_object().unwrap() {
             if k != "recalled" {
                 assert!(

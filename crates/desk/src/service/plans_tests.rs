@@ -1787,6 +1787,7 @@ async fn a_plan_is_on_the_floor_in_its_own_group_whoever_its_boss_is_now() {
             name: name.into(),
             scope: Scope::of(group),
             level: "act".into(),
+            takes_questions: true,
         };
         d.set_bosses(vec![
             boss("desk", "Desk", None),
