@@ -242,12 +242,15 @@ fn run(words: &[&str], feed: Feed<'_>, state: &mut State, cx: Context<'_>) -> We
             Some(command) => weight(command, state.clone(), cx),
             None => from_stdin(feed, state, cx, |body| weight(body, state.clone(), cx)),
         },
-        "sqlite3" => Weight::beyond_if(
-            args.iter()
-                .copied()
-                .chain(feed.stdin)
-                .any(|text| SQLITE_RUNS.iter().any(|runs| text.contains(runs))),
-        ),
+        "sqlite3" => {
+            let runs = |text: &str| SQLITE_RUNS.iter().any(|runs| text.contains(runs));
+            Weight::beyond_if(args.iter().any(|arg| runs(arg))).max(from_stdin(
+                feed,
+                state,
+                cx,
+                |body| Weight::beyond_if(runs(body)),
+            ))
+        }
         "php" if args.contains(&"-S") => Weight::sends(),
         "busybox" | "toybox" => run(args, feed, state, cx),
         _ if LAUNCHERS.contains(&name) => launched(args, state, cx),
@@ -328,7 +331,8 @@ fn first_word<'a>(args: &[&'a str]) -> Option<&'a str> {
 }
 
 /// The value `args` give the first of `flags`: after it, attached
-/// (`--flag=value`), or after a run of single letters it ends (`-qc`).
+/// (`--flag=value`, `-cvalue`), or after a run of single letters it ends
+/// (`-qc`).
 fn valued<'a>(args: &[&'a str], flags: &[&str]) -> Option<&'a str> {
     let ends_run = |arg: &str, flag: &str| {
         flag.len() == 2
@@ -339,9 +343,10 @@ fn valued<'a>(args: &[&'a str], flags: &[&str]) -> Option<&'a str> {
     args.iter().enumerate().find_map(|(at, arg)| {
         flags.iter().find_map(|flag| match arg.strip_prefix(flag) {
             Some("") => args.get(at + 1).copied(),
-            Some(attached) if attached.starts_with('=') => attached.strip_prefix('='),
-            _ if arg.starts_with('-') && ends_run(arg, flag) => args.get(at + 1).copied(),
-            _ => None,
+            Some(attached) if flag.len() == 2 => Some(attached),
+            Some(attached) => attached.strip_prefix('='),
+            None if arg.starts_with('-') && ends_run(arg, flag) => args.get(at + 1).copied(),
+            None => None,
         })
     })
 }
@@ -349,24 +354,27 @@ fn valued<'a>(args: &[&'a str], flags: &[&str]) -> Option<&'a str> {
 /// The flags that only ask a program what it is or how it's used.
 const INFO_FLAGS: &[&str] = &["--version", "--help", "-version"];
 
-/// The folders the system's own programs are in.
+/// The folders the system's and the person's installed programs are in.
 const SYSTEM_FOLDERS: &[&str] = &[
-    "/bin",
-    "/sbin",
-    "/usr/bin",
-    "/usr/sbin",
-    "/usr/local/bin",
-    "/usr/local/sbin",
-    "/opt/homebrew/bin",
-    "/opt/homebrew/sbin",
-    "/opt/local/bin",
+    "/bin/",
+    "/sbin/",
+    "/usr/",
+    "/opt/",
+    "/Applications/",
+    "/System/",
+    "/Library/",
+    "/nix/",
+    "/snap/",
+    "/home/linuxbrew/",
 ];
 
-/// Whether `program`, named by its path, is one of the system's own.
+/// Whether `program`, named by its path, is one installed for the system or
+/// the person.
 fn in_system_folder(program: &str) -> bool {
-    program
-        .rsplit_once('/')
-        .is_some_and(|(folder, _)| SYSTEM_FOLDERS.contains(&folder))
+    !program.split('/').any(|part| part == "..")
+        && SYSTEM_FOLDERS
+            .iter()
+            .any(|folder| program.starts_with(folder))
 }
 
 /// The variables whose value is a command a program runs.
@@ -392,19 +400,15 @@ const COMMAND_VARIABLES: &[&str] = &[
 /// The variables that make a program load code from where they say.
 const LOADING_VARIABLES: &[&str] = &[
     "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
     "LD_AUDIT",
     "BASH_ENV",
     "ENV",
     "ZDOTDIR",
     "PERL5OPT",
-    "PERL5LIB",
     "RUBYOPT",
     "PYTHONSTARTUP",
-    "PYTHONPATH",
     "GIT_EXEC_PATH",
     "GIT_TEMPLATE_DIR",
-    "PATH",
 ];
 
 /// The `NODE_OPTIONS` that load code.
@@ -478,7 +482,10 @@ fn launched(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
     args.iter()
         .position(|arg| names_a_program(arg))
         .map_or(Weight::Local, |at| {
-            run(&args[at..], Feed::default(), &mut state.clone(), cx)
+            match args[at].contains(char::is_whitespace) {
+                true => weight(args[at], state.clone(), cx),
+                false => run(&args[at..], Feed::default(), &mut state.clone(), cx),
+            }
         })
 }
 
@@ -633,7 +640,10 @@ fn unwrapped<'w, 'a>(words: &'w [&'a str]) -> Result<&'w [&'a str], Weight> {
             rest = tail.get(1..).unwrap_or_default();
             continue;
         }
-        let name = bare(word);
+        let name = match !word.contains('/') || in_system_folder(word) {
+            true => bare(word),
+            false => break,
+        };
         let Some(wrapper) = WRAPPERS.iter().find(|wrapper| wrapper.name == name) else {
             break;
         };
@@ -679,6 +689,7 @@ fn unwrapped<'w, 'a>(words: &'w [&'a str]) -> Result<&'w [&'a str], Weight> {
 fn moves_away(target: Option<&str>, state: &State, cx: Context<'_>) -> bool {
     match target {
         None | Some("~") | Some("-") => true,
+        Some(path) if path.split('/').any(|part| part == ".git") => true,
         Some(path) if path.starts_with('/') => !cx.within(path.trim_end_matches('/')),
         Some(path) => past(path, state, cx),
     }
@@ -782,7 +793,11 @@ fn parallel(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
         .iter()
         .position(|arg| arg.starts_with(":::"))
         .unwrap_or(args.len());
+    let from_file = args
+        .iter()
+        .any(|arg| arg.starts_with("::::") || matches!(*arg, "-a" | "--arg-file"));
     match skip_flags(&args[..at], PARALLEL_VALUED) {
+        [] if from_file => Weight::Beyond,
         [] => args[at..]
             .iter()
             .filter(|arg| !arg.starts_with(":::"))
