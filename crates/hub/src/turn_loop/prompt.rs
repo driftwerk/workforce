@@ -529,7 +529,9 @@ impl VoiceSurface {
                 "\
 - Desk, on their computer: your reply is on screen as it's spoken, from start to
   finish. A name, number or spelling they miss can be re-read; what is only
-  readable (a link, a path) is still never read out — see above."
+  readable (a link, a path) is still never read out — see above.
+- Asked to speak slower or faster, or at your normal speed, in any language,
+  change it with voice.speed before you answer: Desk keeps it for your voice."
             }
             Self::Screen => {
                 "\
