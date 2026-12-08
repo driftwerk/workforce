@@ -117,6 +117,10 @@ pub const TURN_SNAPSHOT: &str = "turn_snapshot";
 /// The frame a live Desk turn's card comes in, whenever it changes.
 pub const TURN_PROGRESS: &str = "turn_progress";
 
+/// The frame telling a Desk whose socket fell behind that frames were
+/// missed: its running turn, if any, follows as a `turn_snapshot`.
+pub const RESYNC: &str = "resync";
+
 /// The frame telling a person's Desk that a conversation of theirs gained a
 /// message outside a live turn.
 pub const DESK_DELIVERED: &str = "desk_delivered";

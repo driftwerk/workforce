@@ -224,6 +224,10 @@ pub struct WsQuery {
     /// `1`, with `desk`, declares a Desk that shows a live turn's card: it
     /// is sent `turn_progress` frames, and not the check-ins they replace.
     pub card: Option<u8>,
+    /// `1`, with `desk`, declares a Desk that catches up in place: a socket
+    /// that falls behind is sent `resync` and its running turn's snapshot,
+    /// and kept open rather than closed.
+    pub resync: Option<u8>,
     /// The media types a `/ws` client shows, comma-separated
     /// (`image/*,application/pdf,video/*`, or `*/*`): the files agents
     /// deliver that it is sent. Images alone, inline, when omitted. See
@@ -1569,6 +1573,7 @@ async fn ws_handler(
     let declared =
         query.desk == Some(1) && workforce_common::channels::is_desk_conversation(&anchor_channel);
     let card = declared && query.card == Some(1);
+    let resync = declared && query.resync == Some(1);
     let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
     let token = ws_token(&headers, query.token.as_deref());
     let (caller, slot) = match crate::socket_limits::admit(&state, "/ws", origin, &token).await {
@@ -1610,6 +1615,7 @@ async fn ws_handler(
                 accept,
                 declared,
                 card,
+                resync,
                 agent_id,
                 caller,
             )
@@ -1713,6 +1719,7 @@ const DESK_ONLY_FRAMES: &[&str] = &[
     crate::broadcast::TURN_END,
     crate::broadcast::TURN_SNAPSHOT,
     crate::broadcast::TURN_PROGRESS,
+    crate::broadcast::RESYNC,
     crate::broadcast::DESK_DELIVERED,
 ];
 
@@ -2418,6 +2425,108 @@ pub(crate) fn anchor_session(
     service.roll_stale_for_resume(channel, session)
 }
 
+/// How a Desk socket that fell behind the broadcast catches up: its
+/// session's running turn is asked for as it stands, after the `resync`
+/// frame it is sent. Asks made while one is on its way are folded into one
+/// more, so a snapshot lost to a further lag is asked for again. Its asks
+/// end with the socket's forwarder.
+struct CatchUp {
+    ask: Arc<tokio::sync::Notify>,
+    asker: AbortHandle,
+    recent: std::collections::VecDeque<std::time::Instant>,
+}
+
+/// How many times a socket catches up in place within [`CATCH_UP_WINDOW`]
+/// before it is taken as too slow to keep, and closed to reconnect.
+const CATCH_UPS: usize = 3;
+const CATCH_UP_WINDOW: Duration = Duration::from_secs(60);
+
+impl CatchUp {
+    fn new(
+        state: Arc<GatewayState>,
+        agent_id: String,
+        session: Arc<tokio::sync::Mutex<Option<String>>>,
+    ) -> Self {
+        let ask = Arc::new(tokio::sync::Notify::new());
+        let asked = Arc::clone(&ask);
+        let asker = tokio::spawn(async move {
+            loop {
+                asked.notified().await;
+                let session_id = session.lock().await.clone();
+                if let (Some(session_id), Some(service)) =
+                    (session_id, state.registry.get(&agent_id))
+                {
+                    steer(
+                        state.nats.as_ref(),
+                        &service,
+                        &session_id,
+                        TurnControl::Snapshot,
+                    )
+                    .await;
+                }
+            }
+        })
+        .abort_handle();
+        Self {
+            ask,
+            asker,
+            recent: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Catches up at `now`, unless it has too often of late: then the
+    /// socket is better closed.
+    fn catch_up(&mut self, now: std::time::Instant) -> bool {
+        let keeps = room_to_catch_up(&mut self.recent, now);
+        if keeps {
+            self.ask.notify_one();
+        }
+        keeps
+    }
+}
+
+/// Whether a socket that caught up at `recent` may again at `now`, which is
+/// then noted.
+fn room_to_catch_up(
+    recent: &mut std::collections::VecDeque<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    recent.retain(|at| now.saturating_duration_since(*at) < CATCH_UP_WINDOW);
+    let room = recent.len() < CATCH_UPS;
+    if room {
+        recent.push_back(now);
+    }
+    room
+}
+
+#[cfg(test)]
+mod catch_up_tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_catches_up_a_few_times_a_minute_and_is_closed_past_that() {
+        let t0 = std::time::Instant::now();
+        let mut recent = std::collections::VecDeque::new();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        assert!((0..CATCH_UPS as u64).all(|i| room_to_catch_up(&mut recent, at(i))));
+        assert!(!room_to_catch_up(&mut recent, at(10)));
+        assert!(
+            room_to_catch_up(&mut recent, at(60)),
+            "the first has aged out"
+        );
+        assert!(
+            !room_to_catch_up(&mut recent, at(60)),
+            "the next two have not"
+        );
+    }
+}
+
+impl Drop for CatchUp {
+    fn drop(&mut self) {
+        self.asker.abort();
+    }
+}
+
 /// Handle an authenticated WebSocket connection.
 async fn handle_ws(
     socket: WebSocket,
@@ -2427,6 +2536,7 @@ async fn handle_ws(
     accept: workforce_gateway_client::protocol::MediaAccept,
     declared: bool,
     card: bool,
+    resync: bool,
     agent_id: Option<String>,
     caller: WsCaller,
 ) {
@@ -2547,9 +2657,42 @@ async fn handle_ws(
         steer(state.nats.as_ref(), &service, sid, TurnControl::Snapshot).await;
     }
 
+    let mut catch_up = resync.then(|| {
+        CatchUp::new(
+            Arc::clone(&state),
+            resolved_id.to_string(),
+            Arc::clone(&conn_session),
+        )
+    });
+
     // Spawn broadcast forwarder — only forward messages for this connection's session.
     let mut send_task = tokio::spawn(async move {
-        while let Ok(msg) = broadcast_rx.recv().await {
+        loop {
+            let msg = match broadcast_rx.recv().await {
+                Ok(msg) => msg,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    let session = conn_session_send.lock().await.clone();
+                    let kept = session.filter(|_| {
+                        catch_up
+                            .as_mut()
+                            .is_some_and(|c| c.catch_up(std::time::Instant::now()))
+                    });
+                    match kept {
+                        Some(session) => {
+                            warn!(
+                                skipped,
+                                "A Desk WebSocket fell behind; resyncing it in place"
+                            );
+                            BroadcastMessage::new(session, crate::broadcast::RESYNC, "")
+                        }
+                        None => {
+                            warn!(skipped, "A WebSocket fell behind; closing it to reconnect");
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
             // Filter: targeted announcements go only to the voice-bridge
             // connection(s) that registered their channel; otherwise only
             // forward messages for this connection's session. Session-less
@@ -3815,7 +3958,9 @@ pub(crate) async fn forward_local_progress(
             ProgressEvent::Progress(progress) => {
                 Some(BroadcastMessage::turn_progress(sid.clone(), progress))
             }
-            ProgressEvent::Session(_) | ProgressEvent::Usage { .. } => None,
+            ProgressEvent::Session(_)
+            | ProgressEvent::Usage { .. }
+            | ProgressEvent::Budget { .. } => None,
             ProgressEvent::File(file) => Some(crate::desk_attachments::frame(
                 &sid,
                 std::slice::from_ref(&file),
@@ -16412,6 +16557,7 @@ mod session_visibility_tests {
             rich: None,
             desk: None,
             card: None,
+            resync: None,
             accept: None,
         });
         chat_handler(

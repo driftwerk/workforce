@@ -165,6 +165,7 @@ mod tests {
                 rich: None,
                 desk: None,
                 card: None,
+                resync: None,
                 accept: None,
             })
         };
@@ -242,6 +243,7 @@ mod tests {
                 rich: None,
                 desk: None,
                 card: None,
+                resync: None,
                 accept: None,
             })
         };
@@ -296,6 +298,7 @@ mod tests {
                 rich: None,
                 desk: None,
                 card: None,
+                resync: None,
                 accept: None,
             })
         };

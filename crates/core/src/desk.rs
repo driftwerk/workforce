@@ -1056,6 +1056,10 @@ pub struct TurnProgress {
     /// The tokens spent so far, where the turn's model calls say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
+    /// What is left today of the tightest daily dollar budget the turn
+    /// counts against; none where no such budget applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_left_usd: Option<f64>,
     /// How long since the turn, or the session it drives, last did anything.
     pub quiet_ms: u64,
 }

@@ -487,30 +487,8 @@ impl CostGovernor {
             return Admission::Proceed;
         }
         let (day, from, to) = self.today_window();
-        let effective = self.cfg.for_agent(agent_id);
-        let active = self.active_overrides();
-
-        let mut checks = vec![
-            (Scope::Hub, self.cfg.hub_daily_usd),
-            (
-                Scope::Agent(agent_id.to_string()),
-                effective.agent_daily_usd,
-            ),
-        ];
-        if let Some(id) = identity.filter(|id| !self.is_exempt(id)) {
-            checks.push((Scope::Identity(id.to_string()), self.cfg.identity_daily_usd));
-        }
-        for (scope, limit) in &mut checks {
-            if let Some(replacement) = Self::find_override(scope, &active) {
-                *limit = replacement.daily_usd;
-            }
-        }
-
         let mut warning = None;
-        for (scope, limit) in checks {
-            if limit <= 0.0 {
-                continue;
-            }
+        for (scope, limit) in self.daily_limits(agent_id, identity) {
             let spent = match self.spent_today(&scope, from, to) {
                 Ok(s) => s,
                 Err(e) => {
@@ -529,6 +507,69 @@ impl CostGovernor {
             }
         }
         warning.map_or(Admission::Proceed, Admission::Warn)
+    }
+
+    /// `[budget]`'s daily ceilings a turn of `agent_id` for `identity`
+    /// counts against, each as a runtime override replaces it: none for an
+    /// exempt identity, nor where a ceiling is off.
+    fn daily_limits(&self, agent_id: &str, identity: Option<&str>) -> Vec<(Scope, f64)> {
+        let active = self.active_overrides();
+        [
+            Some((Scope::Hub, self.cfg.hub_daily_usd)),
+            Some((
+                Scope::Agent(agent_id.to_string()),
+                self.cfg.for_agent(agent_id).agent_daily_usd,
+            )),
+            identity
+                .filter(|id| !self.is_exempt(id))
+                .map(|id| (Scope::Identity(id.to_string()), self.cfg.identity_daily_usd)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(scope, limit)| {
+            let limit = Self::find_override(&scope, &active).map_or(limit, |o| o.daily_usd);
+            (scope, limit)
+        })
+        .filter(|(_, limit)| *limit > 0.0)
+        .collect()
+    }
+
+    /// What is left today of the tightest daily dollar budget a turn of
+    /// `agent_id` for `identity` counts against: `[budget]`'s, and the
+    /// person's day budgets on Desk. None where no such budget applies; a
+    /// spend that can't be read leaves its budget out, as admission does.
+    pub fn left_today(&self, agent_id: &str, identity: Option<&str>) -> Option<f64> {
+        let (_, from, to) = self.today_window();
+        let configured = if self.cfg.enabled {
+            self.daily_limits(agent_id, identity)
+        } else {
+            Vec::new()
+        };
+        let configured = configured.into_iter().filter_map(|(scope, limit)| {
+            self.spent_today(&scope, from, to)
+                .ok()
+                .map(|spent| limit - spent)
+        });
+        let day_budgets: Vec<f64> = self
+            .ceilings()
+            .map(|ceilings| ceilings.budgets(agent_id))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.unit == Unit::Usd && b.period == Period::Day)
+            .map(|b| b.amount)
+            .collect();
+        let used = if day_budgets.is_empty() {
+            None
+        } else {
+            self.used_since(agent_id, Period::Day, to).ok()
+        };
+        let on_desk = used
+            .into_iter()
+            .flat_map(|(usd, _)| day_budgets.iter().map(move |amount| amount - usd));
+        configured
+            .chain(on_desk)
+            .reduce(f64::min)
+            .map(|left| left.max(0.0))
     }
 
     /// (local calendar day, UTC window start, UTC now).
@@ -874,6 +915,58 @@ mod tests {
         assert_eq!(g.admit_turn("a", Some("u")), Admission::Proceed);
         let g = governor(cfg(), &[record("a", Some("u"), 1.0)]);
         assert_eq!(g.admit_turn("a", Some("u")), Admission::Proceed);
+    }
+
+    #[test]
+    fn whats_left_today_is_the_tightest_daily_dollar_budget_less_its_money_spent() {
+        let close = |left: Option<f64>, expected: f64| {
+            assert!(
+                left.is_some_and(|l| (l - expected).abs() < 1e-9),
+                "{left:?} for {expected}"
+            )
+        };
+        let spend = [record("a", Some("u"), 4.0), record("b", Some("v"), 30.0)];
+        close(governor(cfg(), &spend).left_today("a", Some("u")), 6.0);
+        close(governor(cfg(), &spend).left_today("a", None), 46.0);
+        close(governor(cfg(), &spend).left_today("b", Some("v")), 0.0);
+
+        let mut exempt = cfg();
+        exempt.exempt_identities = vec!["u".into()];
+        close(governor(exempt, &spend).left_today("a", Some("u")), 46.0);
+
+        let off = BudgetConfig {
+            enabled: false,
+            ..cfg()
+        };
+        assert_eq!(
+            governor(off.clone(), &spend).left_today("a", Some("u")),
+            None
+        );
+
+        let mut plan = record("a", Some("u"), 400.0);
+        plan.billing = workforce_common::subscription::Billing::Subscription;
+        let on_desk = |budgets| {
+            governor(off.clone(), &[plan.clone(), record("a", Some("u"), 0.5)]).with_ceilings(
+                Arc::new(Budgets {
+                    budgets,
+                    stood: Mutex::new(Vec::new()),
+                }),
+            )
+        };
+        close(
+            on_desk(vec![day_budget(Unit::Usd, 3.0), day_budget(Unit::Usd, 2.0)])
+                .left_today("a", Some("u")),
+            1.5,
+        );
+        let weekly = Budget {
+            period: Period::Week,
+            ..day_budget(Unit::Usd, 1.0)
+        };
+        assert_eq!(
+            on_desk(vec![day_budget(Unit::Tokens, 5.0), weekly]).left_today("a", Some("u")),
+            None,
+            "a token budget or another period's is no dollars left today"
+        );
     }
 
     #[test]

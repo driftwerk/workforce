@@ -3184,8 +3184,7 @@ pub(crate) async fn admit_turn_or_deny(
         tracing::warn!(agent = %service.agent_id, person = %person.id, "Turn refused: the person it runs as is suspended");
         return Some(crate::hub_core::standing::refusal(&person));
     }
-    let identity = crate::user_config::current_billing_identity_id()
-        .or_else(|| identity.map(str::to_string).filter(|s| !s.is_empty()));
+    let identity = billed_identity(identity);
     // The plan the turn runs on: its own model's route.
     let login = plan_login(service, model).await;
     match service.cost_governor.admit_turn_on(
@@ -3228,6 +3227,13 @@ pub(crate) async fn admit_turn_or_deny(
             Some(reason)
         }
     }
+}
+
+/// Who a turn run as `principal` is billed to: the billing identity in
+/// force, else the principal.
+fn billed_identity(principal: Option<&str>) -> Option<String> {
+    crate::user_config::current_billing_identity_id()
+        .or_else(|| principal.map(str::to_string).filter(|s| !s.is_empty()))
 }
 
 /// The plan login background work's next turn on `model` (the agent's own
@@ -4940,6 +4946,14 @@ pub(crate) async fn stream_admitted(
         (Some(inbox.rx), inbox.self_serve, inbox.heard)
     });
     let (progress_tx, progress_rx) = tokio::sync::mpsc::channel(64);
+    if let Some(left_usd) = desk.and_then(|_| {
+        service.cost_governor.left_today(
+            service.agent_id.as_str(),
+            billed_identity(Some(principal)).as_deref(),
+        )
+    }) {
+        let _ = progress_tx.try_send(ProgressEvent::Budget { left_usd });
+    }
 
     // Setup cancellation checkpoints: a claimed-slot caller (Slack) may
     // hard-stop this turn while it is still assembling context — bail at
