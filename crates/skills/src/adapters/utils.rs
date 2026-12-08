@@ -8,7 +8,9 @@ use std::sync::Arc;
 use base64::Engine;
 use serde_json::{json, Value};
 use tracing::{debug, warn};
+pub use workforce_agent::artifacts::extension_for_mime;
 use workforce_agent::security::external_content::wrap_external_content;
+pub use workforce_common::text::format_size;
 
 fn selector(configured: Option<&str>) -> Option<&str> {
     configured.map(str::trim).filter(|name| !name.is_empty())
@@ -646,33 +648,6 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// File extension (no dot) for a MIME type, covering the staged-artifact and
-/// [`sniff_mime`] types. The single source for naming a shipped-out file.
-pub fn extension_for_mime(mime: &str) -> &'static str {
-    match mime {
-        "image/png" => "png",
-        "image/jpeg" | "image/jpg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/heic" => "heic",
-        "image/avif" => "avif",
-        "application/pdf" => "pdf",
-        "application/zip" => "zip",
-        "text/csv" => "csv",
-        "application/json" => "json",
-        "text/plain" => "txt",
-        "video/mp4" => "mp4",
-        "video/quicktime" => "mov",
-        "video/webm" => "webm",
-        "audio/mpeg" | "audio/mp3" => "mp3",
-        "audio/wav" | "audio/x-wav" => "wav",
-        "audio/mp4" => "m4a",
-        "audio/ogg" | "audio/opus" => "ogg",
-        "audio/flac" => "flac",
-        _ => "bin",
-    }
-}
-
 /// Read a staged artifact (owned by `agent_id`) and derive a MIME + default
 /// filename for shipping it out as a file (Slack upload, email attachment,
 /// browser file input). The MIME is the artifact's stored content type, or —
@@ -721,21 +696,6 @@ pub fn resolve_staged_file(agent_id: &str, artifact_id: &str) -> eyre::Result<St
         mime,
         filename,
     })
-}
-
-/// `bytes` as people read a size, rounded up so a size over a limit never
-/// reads as the limit: "500 B", "1.5 KB", "7.3 MB", "100 MB".
-pub fn format_size(bytes: u64) -> String {
-    let (value, unit) = match bytes {
-        b if b < 1024 => return format!("{b} B"),
-        b if b < 1024 * 1024 => (b as f64 / 1024.0, "KB"),
-        b => (b as f64 / (1024.0 * 1024.0), "MB"),
-    };
-    let tenths = (value * 10.0).ceil() / 10.0;
-    match tenths.fract() == 0.0 {
-        true => format!("{tenths:.0} {unit}"),
-        false => format!("{tenths:.1} {unit}"),
-    }
 }
 
 /// A file of the agent's own to ship out as a file, found inside its roots.
@@ -1107,17 +1067,6 @@ mod tests {
         assert_eq!(sniff_mime(b"OggS\0"), Some("audio/ogg"));
         assert_eq!(sniff_mime(b"plain text"), None);
         assert_eq!(sniff_mime(b""), None);
-    }
-
-    #[test]
-    fn extension_for_mime_maps_known_and_falls_back() {
-        assert_eq!(extension_for_mime("image/png"), "png");
-        assert_eq!(extension_for_mime("application/pdf"), "pdf");
-        assert_eq!(extension_for_mime("text/csv"), "csv");
-        assert_eq!(extension_for_mime("application/octet-stream"), "bin");
-        assert_eq!(extension_for_mime("who/knows"), "bin");
-        assert_eq!(extension_for_mime("video/quicktime"), "mov");
-        assert_eq!(extension_for_mime("audio/mpeg"), "mp3");
     }
 
     // ---- coerce_to_id_string ----
@@ -1820,15 +1769,5 @@ mod tests {
             .unwrap()
             .starts_with("could not read 'out/missing.mp4'"));
         assert!(read_workspace_file("out/clip.mp4", &[], 1024).is_err());
-    }
-
-    #[test]
-    fn sizes_read_as_people_read_them_and_never_down_to_a_limit() {
-        assert_eq!(format_size(500), "500 B");
-        assert_eq!(format_size(1536), "1.5 KB");
-        assert_eq!(format_size(1_572_864), "1.5 MB");
-        assert_eq!(format_size(100 * 1024 * 1024), "100 MB");
-        assert_eq!(format_size(7_654_321), "7.3 MB");
-        assert_eq!(format_size(3 * 1024 * 1024 + 1), "3.1 MB");
     }
 }

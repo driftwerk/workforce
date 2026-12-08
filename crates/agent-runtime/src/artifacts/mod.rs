@@ -38,5 +38,6 @@ pub use tabular::{
     staged_to_output, zip_table, StagedTable, TABULAR_ARTIFACT_KIND,
 };
 pub use types::{
-    ArtifactBody, ArtifactDescriptor, ArtifactHandle, ArtifactId, ContentType, MaybeArtifact,
+    extension_for_mime, ArtifactBody, ArtifactDescriptor, ArtifactHandle, ArtifactId, ContentType,
+    MaybeArtifact,
 };

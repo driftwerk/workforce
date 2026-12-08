@@ -1,39 +1,57 @@
 //! `view_attachment` — load a file already present in the conversation into the
-//! agent's view.
+//! agent's view, or save it into the agent's workspace.
 //!
 //! The agent produced a file (a generated image, a `browser.pdf`/screenshot), or
 //! a human posted one, but reading back the channel history only yields text —
 //! the bytes never reach the model. This tool resolves an attachment from the
-//! current thread (or channel), downloads it via the channel surface, and stages
-//! it in the artifact store. A post-turn render step in the agent runner (see
-//! [`workforce_agent::tools::image_view`]) picks up the staged handle and appends
-//! it to the conversation as model-visible content, routing it through the same
-//! per-type pipeline used for inbound attachments (image → vision, PDF →
-//! text/document, audio → transcript, video → timestamped frames + transcript,
-//! text/office → extracted text). A video can be re-opened for a closer look:
-//! the call's [`FrameSelection`] rides the marker to the render step.
+//! current thread (or channel), or a staged artifact by id, downloads it via the
+//! channel surface, and stages it in the artifact store. A post-turn render step
+//! in the agent runner (see [`workforce_agent::tools::image_view`]) picks up the
+//! staged handle and appends it to the conversation as model-visible content,
+//! routing it through the same per-type pipeline used for inbound attachments
+//! (image → vision, PDF → text/document, audio → transcript, video → timestamped
+//! frames + transcript, text/office → extracted text). A video can be re-opened
+//! for a closer look: the call's [`FrameSelection`] rides the marker to the
+//! render step. With `save_to` the file is written into the agent's own folders
+//! instead, to be worked on there.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
 use eyre::Result;
+use serde_json::{json, Value};
 use tokio::sync::RwLock;
 use tracing::info;
 
 use workforce_agent::attachments::FrameSelection;
-use workforce_agent::runner::{CURRENT_CHANNEL_ID, CURRENT_SESSION_ID, CURRENT_THREAD_ID};
-use workforce_agent::tools::image_view::{stage_for_view, view_pending_note, VIEWED_IMAGES_KEY};
+use workforce_agent::runner::{
+    CURRENT_AGENT_ID, CURRENT_CHANNEL_ID, CURRENT_SESSION_ID, CURRENT_THREAD_ID,
+};
+use workforce_agent::tools::image_view::{
+    stage_for_view, view_pending_note, viewed_image_entry, StagedView, VIEWED_IMAGES_KEY,
+};
+use workforce_agent::tools::save_to::{
+    asks_to_save, with_save_properties, SaveFile, SaveFolders, SaveTarget,
+};
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::channels::{ChannelFile, ChannelMessage, SurfaceRegistry};
 
 use crate::adapters::messaging_routing::{channel_hint_from_input, platform_arg};
+use crate::adapters::utils::resolve_staged_file;
 
 const VIEW_ATTACHMENT_TOOL_NAME: &str = "view_attachment";
+
+const NO_FILES: &str = "no files found in this conversation";
 
 /// Read a task-local string, treating empty as absent.
 fn task_local(key: &'static tokio::task::LocalKey<String>) -> Option<String> {
     key.try_with(|v| v.clone()).ok().filter(|s| !s.is_empty())
+}
+
+/// The trimmed string `input[key]`, when it says something.
+fn named<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// A file attachment paired with the timestamp of the message it came from,
@@ -72,7 +90,7 @@ fn select<'a>(files: &'a [Candidate], reference: Option<&str>) -> Result<&'a Cha
             .join(", ")
     };
     let Some(first) = files.first() else {
-        return Err("no files found in this conversation".to_string());
+        return Err(NO_FILES.to_string());
     };
     let Some(reference) = reference.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(&first.file);
@@ -98,6 +116,22 @@ fn select<'a>(files: &'a [Candidate], reference: Option<&str>) -> Result<&'a Cha
         .ok_or_else(|| format!("no file matching '{reference}' — available: {}", names()))
 }
 
+/// The file `input` picks from the conversation's `files`.
+fn choose<'a>(files: &'a [Candidate], input: &Value) -> Result<&'a ChannelFile, NotFetched> {
+    match files.is_empty() {
+        true => Err(NotFetched::Nothing),
+        false => select(files, input["reference"].as_str()).map_err(NotFetched::Failed),
+    }
+}
+
+/// Refuse a file of `size` bytes over the limit of a save, before it is
+/// downloaded.
+fn admit(target: Option<&SaveTarget>, name: &str, size: Option<u64>) -> Result<(), String> {
+    target
+        .zip(size)
+        .map_or(Ok(()), |(target, size)| target.admits(name, size))
+}
+
 /// A file of a conversation that has no channel surface to read it from:
 /// the gateway's apps (Desk, the web UI, iOS), whose files the hub keeps.
 #[derive(Debug, Clone)]
@@ -121,10 +155,44 @@ pub trait ConversationFiles: Send + Sync {
     async fn read(&self, session_id: &str, file: &ConversationFile) -> Result<Vec<u8>>;
 }
 
-/// Loads a file from the current conversation into the agent's view.
+/// A file fetched for a call: what it is called and holds, the artifact it
+/// is already staged as, and where it came from.
+struct Fetched {
+    name: String,
+    mime: String,
+    bytes: Vec<u8>,
+    staged: Option<String>,
+    from: String,
+}
+
+/// Why no file was fetched: there was none to fetch, which is a finding, or
+/// fetching failed.
+enum NotFetched {
+    Nothing,
+    Failed(String),
+}
+
+impl From<String> for NotFetched {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl NotFetched {
+    fn result(self, duration_ms: u64) -> ToolResult {
+        match self {
+            Self::Nothing => ToolResult::empty(NO_FILES, duration_ms),
+            Self::Failed(why) => ToolResult::failure(why, duration_ms),
+        }
+    }
+}
+
+/// Loads a file from the current conversation into the agent's view, or
+/// saves it into the agent's workspace.
 pub struct ViewAttachmentTool {
     surfaces: Arc<RwLock<SurfaceRegistry>>,
     conversation: Option<Arc<dyn ConversationFiles>>,
+    saves: Option<SaveFolders>,
 }
 
 impl ViewAttachmentTool {
@@ -132,6 +200,7 @@ impl ViewAttachmentTool {
         Self {
             surfaces,
             conversation: None,
+            saves: None,
         }
     }
 
@@ -142,83 +211,240 @@ impl ViewAttachmentTool {
         self
     }
 
-    /// Views a file of the session `session_id`'s conversation, which runs
-    /// on no channel surface.
-    async fn view_from_session(
-        &self,
-        files: &dyn ConversationFiles,
-        session_id: &str,
-        input: &serde_json::Value,
-        selection: Option<FrameSelection>,
-        elapsed: impl Fn() -> u64,
-    ) -> Result<ToolResult> {
-        let listed = match files.files(session_id).await {
-            Ok(listed) => listed,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("failed to read conversation: {e}"),
-                    elapsed(),
-                ))
-            }
-        };
-        let candidates: Vec<Candidate> = listed
-            .iter()
-            .map(|f| Candidate {
-                ts: f.at.timestamp_millis() as f64 / 1000.0,
-                file: ChannelFile {
-                    id: f.id.clone(),
-                    name: f.name.clone(),
-                    mime_type: f.mime_type.clone(),
-                    url: None,
-                    size: f.size,
-                },
-            })
-            .collect();
-        let mut candidates = candidates;
-        candidates.sort_by(|a, b| b.ts.total_cmp(&a.ts));
-        if candidates.is_empty() {
-            return Ok(ToolResult::empty(
-                "no files found in this conversation",
-                elapsed(),
-            ));
-        }
-        let chosen = match select(&candidates, input["reference"].as_str()) {
-            Ok(f) => f,
-            Err(msg) => return Ok(ToolResult::failure(msg, elapsed())),
-        };
-        let Some(file) = listed.iter().find(|f| f.id == chosen.id) else {
-            return Ok(ToolResult::failure("that file is gone", elapsed()));
-        };
-        let bytes = match files.read(session_id, file).await {
-            Ok(b) => b,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("failed to read file: {e}"),
-                    elapsed(),
-                ))
-            }
-        };
-        let staged = match stage_for_view(
-            VIEW_ATTACHMENT_TOOL_NAME,
-            bytes,
-            &file.mime_type,
-            &file.name,
-        ) {
-            Ok(staged) => match &selection {
-                Some(selection) => staged.selecting(selection),
-                None => staged,
-            },
-            Err(msg) => return Ok(ToolResult::failure(msg, elapsed())),
-        };
-        info!(file = %file.name, session = %session_id, "Staged conversation file for viewing");
-        Ok(ToolResult::success(
-            serde_json::json!({
-                VIEWED_IMAGES_KEY: staged.marker,
-                "note": view_pending_note(&file.name),
-            }),
-            elapsed(),
-        ))
+    /// Saves a file into `folders` when a call names `save_to`.
+    pub fn with_save_folders(mut self, folders: SaveFolders) -> Self {
+        self.saves = Some(folders);
+        self
     }
+
+    fn save_target(&self, input: &Value) -> Result<Option<SaveTarget>, String> {
+        match &self.saves {
+            Some(folders) => folders.target(input),
+            None if asks_to_save(input) => {
+                Err("this agent has no workspace to save a file into".to_string())
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The file `input` names: a staged artifact by `artifact_id`, else one
+    /// of the conversation's, held to `target`'s limit before it is
+    /// downloaded.
+    async fn fetch(
+        &self,
+        input: &Value,
+        target: Option<&SaveTarget>,
+    ) -> Result<Fetched, NotFetched> {
+        let explicit_channel = named(input, "channel");
+        if let Some(id) = named(input, "artifact_id") {
+            return match (named(input, "reference"), explicit_channel) {
+                (None, None) => from_artifact(id),
+                _ => Err(
+                    "pass `artifact_id` or a conversation's `reference`/`channel`, not both"
+                        .to_string()
+                        .into(),
+                ),
+            };
+        }
+        // A conversation on no channel surface (the gateway's apps) is read
+        // from the files the hub keeps for its session.
+        if explicit_channel.is_none() && task_local(&CURRENT_CHANNEL_ID).is_none() {
+            if let (Some(files), Some(session)) =
+                (self.conversation.as_ref(), task_local(&CURRENT_SESSION_ID))
+            {
+                return from_session(files.as_ref(), &session, input, target).await;
+            }
+        }
+        // An explicit `channel` reads from another conversation (the bot must
+        // be a member); otherwise fall back to the current channel/thread.
+        let Some(channel) = explicit_channel
+            .map(str::to_string)
+            .or_else(|| task_local(&CURRENT_CHANNEL_ID))
+        else {
+            return Err(
+                "view_attachment can only be used inside a conversation, or pass an \
+                        explicit `channel` or an `artifact_id`"
+                    .to_string()
+                    .into(),
+            );
+        };
+        let thread = match explicit_channel {
+            // For a foreign channel, only the caller-supplied thread applies —
+            // the current thread belongs to a different conversation.
+            Some(_) => named(input, "thread_id").map(str::to_string),
+            None => task_local(&CURRENT_THREAD_ID),
+        };
+
+        let surface = self
+            .surfaces
+            .read()
+            .await
+            .resolve(
+                platform_arg(input),
+                &channel,
+                channel_hint_from_input(input),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // Cross-channel read guard: a foreign channel may be read only if the
+        // requesting USER (not just the bot) is a member of it. No-op for the
+        // current conversation.
+        crate::adapters::messaging_routing::ensure_channel_read_access(surface.as_ref(), &channel)
+            .await?;
+
+        // Deeper lookback than a normal read: a re-read in a long thread may be
+        // many messages back from the latest turn.
+        const LOOKBACK: usize = 200;
+        let messages = match &thread {
+            Some(thread) => surface.read_thread(&channel, thread, LOOKBACK).await,
+            None => surface.read_messages(&channel, LOOKBACK, None).await,
+        }
+        .map_err(|e| {
+            let hint = match explicit_channel {
+                Some(_) => " (is the bot a member of that channel?)",
+                None => "",
+            };
+            format!("failed to read conversation: {e}{hint}")
+        })?;
+
+        // Nothing attached at all is a FINDING, not a failed action: the
+        // conversation was read successfully and it contains no files. Answering
+        // "you didn't attach anything" is then a verified claim, so this must not
+        // reach the post-turn "these actions failed, claims may be wrong" notice
+        // — that told readers to doubt an answer this very result had confirmed.
+        //
+        // A reference that matches nothing stays a failure on purpose: there the
+        // model asked for a specific file among several, and retrying with a
+        // different reference is real recovery. Here there is nothing to retry.
+        let files = collect_files(&messages);
+        let file = choose(&files, input)?;
+        admit(target, &file.name, file.size)?;
+        let bytes = surface
+            .fetch_file(file)
+            .await
+            .map_err(|e| format!("failed to download file: {e}"))?;
+        Ok(Fetched {
+            name: file.name.clone(),
+            mime: file.mime_type.clone(),
+            bytes,
+            staged: None,
+            from: format!("channel {channel}"),
+        })
+    }
+}
+
+/// The staged artifact `id` of the agent the turn runs for.
+fn from_artifact(id: &str) -> Result<Fetched, NotFetched> {
+    let agent = task_local(&CURRENT_AGENT_ID)
+        .ok_or_else(|| format!("no agent context for this call; cannot read artifact {id}"))?;
+    let staged = resolve_staged_file(&agent, id)
+        .map_err(|e| format!("could not read artifact {id}: {e}"))?;
+    Ok(Fetched {
+        name: staged.filename,
+        mime: staged.mime,
+        bytes: staged.bytes,
+        staged: Some(id.to_string()),
+        from: format!("artifact {id}"),
+    })
+}
+
+/// A file of the session `session_id`'s conversation, which runs on no
+/// channel surface.
+async fn from_session(
+    files: &dyn ConversationFiles,
+    session_id: &str,
+    input: &Value,
+    target: Option<&SaveTarget>,
+) -> Result<Fetched, NotFetched> {
+    let listed = files
+        .files(session_id)
+        .await
+        .map_err(|e| format!("failed to read conversation: {e}"))?;
+    let mut candidates: Vec<Candidate> = listed
+        .iter()
+        .map(|f| Candidate {
+            ts: f.at.timestamp_millis() as f64 / 1000.0,
+            file: ChannelFile {
+                id: f.id.clone(),
+                name: f.name.clone(),
+                mime_type: f.mime_type.clone(),
+                url: None,
+                size: f.size,
+            },
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.ts.total_cmp(&a.ts));
+    let chosen = choose(&candidates, input)?;
+    let file = listed
+        .iter()
+        .find(|f| f.id == chosen.id)
+        .ok_or_else(|| "that file is gone".to_string())?;
+    admit(target, &file.name, file.size)?;
+    let bytes = files
+        .read(session_id, file)
+        .await
+        .map_err(|e| format!("failed to read file: {e}"))?;
+    Ok(Fetched {
+        name: file.name.clone(),
+        mime: file.mime_type.clone(),
+        bytes,
+        staged: None,
+        from: format!("session {session_id}"),
+    })
+}
+
+/// Stage `file` for the model's view, narrowed to `selection` should it be
+/// a video.
+fn view(file: Fetched, selection: Option<FrameSelection>) -> Result<Value, String> {
+    let Fetched {
+        name,
+        mime,
+        bytes,
+        staged,
+        from,
+    } = file;
+    let staged = match staged {
+        Some(artifact_id) => StagedView {
+            marker: Value::Array(vec![viewed_image_entry(&artifact_id, &mime, &name)]),
+            artifact_id,
+        },
+        None => stage_for_view(VIEW_ATTACHMENT_TOOL_NAME, bytes, &mime, &name)?,
+    };
+    let staged = match &selection {
+        Some(selection) => staged.selecting(selection),
+        None => staged,
+    };
+    info!(file = %name, from = %from, "Staged conversation file for viewing");
+    Ok(json!({
+        VIEWED_IMAGES_KEY: staged.marker,
+        "note": view_pending_note(&name),
+    }))
+}
+
+/// Write `file` where `target` says, in the agent's own folders.
+async fn save(file: Fetched, target: SaveTarget) -> Result<Value, String> {
+    let Fetched {
+        name, bytes, from, ..
+    } = file;
+    let size = bytes.len();
+    let saved = target
+        .save(vec![SaveFile {
+            name: name.clone(),
+            bytes,
+        }])
+        .await?;
+    info!(file = %name, from = %from, saved = ?saved, "Saved a file into the workspace");
+    Ok(json!({
+        "saved_to": saved,
+        "filename": name,
+        "bytes": size,
+        "note": format!(
+            "Saved `{name}` into your workspace at {}. Work on it there; to look at it, call \
+             view_attachment again without `save_to`.",
+            saved.join(", ")
+        ),
+    }))
 }
 
 #[async_trait]
@@ -229,14 +455,19 @@ impl Tool for ViewAttachmentTool {
 
     fn description(&self) -> &str {
         "Look at a file posted in a conversation — an image, PDF, spreadsheet, text/code file, or \
-         audio/video. Use this whenever you need a file's contents, because attachments are NOT \
-         visible in your text history (this includes files you created, e.g. a generated image or \
-         a browser.pdf, and files shared earlier that have since dropped out of your context). It \
-         downloads the file with the workspace's own authentication — you do NOT need a personal \
-         OAuth token, and Slack files are reachable, not 'behind auth'. Defaults to the most \
-         recent file in the current conversation; pass `reference` to pick by filename or 1-based \
-         recency index. Pass `channel` to read a file from a DIFFERENT channel that YOU are a \
-         member of. It appears in your view on your next step; spreadsheets/CSVs are also \
+         audio/video — or save it into your workspace. Use this whenever you need a file's \
+         contents, because attachments are NOT visible in your text history (this includes files \
+         you created, e.g. a generated image or a browser.pdf, and files shared earlier that have \
+         since dropped out of your context). It downloads the file with the workspace's own \
+         authentication — you do NOT need a personal OAuth token, and Slack files are reachable, \
+         not 'behind auth'. Defaults to the most recent file in the current conversation; pass \
+         `reference` to pick by filename or 1-based recency index, or `artifact_id` for a staged \
+         artifact (a generate_video, compose_video, generate_image or trim_video result). Pass \
+         `channel` to read a file from a DIFFERENT channel that YOU are a member of. To EDIT a \
+         file or use it in your workspace (Remotion, ffmpeg, a coding session) — a generated or \
+         composed video, a file someone posted — pass `save_to`: the file is saved there instead \
+         of shown. Never stand other content (stills, placeholders) in for a file you were asked \
+         to work on. It appears in your view on your next step; spreadsheets/CSVs are also \
          re-staged as queryable for data.query, PDFs are read as text, audio transcribed, and \
          videos shown as timestamped still frames (plus the transcript of their audio). Asked \
          about a moment or a detail of a video, open it again for a closer look instead of \
@@ -246,60 +477,74 @@ impl Tool for ViewAttachmentTool {
          these."
     }
 
-    fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "reference": {
-                    "type": "string",
-                    "description": "Which file to view: a filename, or a 1-based recency index \
-                                    (1 = most recent). Omit for the most recent file."
+    fn input_schema(&self) -> Value {
+        with_save_properties(
+            json!({
+                "type": "object",
+                "properties": {
+                    "reference": {
+                        "type": "string",
+                        "description": "Which file to view: a filename, or a 1-based recency \
+                                        index (1 = most recent). Omit for the most recent file."
+                    },
+                    "artifact_id": {
+                        "type": "string",
+                        "description": "Artifact id (art_…) of a staged file to view or save \
+                                        instead of a conversation's: a generate_video, \
+                                        compose_video, generate_image or trim_video result's."
+                    },
+                    "channel": {
+                        "type": "string",
+                        "description": "Optional channel id to look in instead of the current \
+                                        conversation — use this to fetch a file posted in another \
+                                        channel that the requesting user is a member of (their \
+                                        access is verified)."
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Optional thread timestamp to scope the search to one \
+                                        thread within `channel`. Only honoured together with \
+                                        `channel`."
+                    },
+                    "from": {
+                        "type": ["string", "number"],
+                        "description": "Video only: start of the time range to sample, in \
+                                        seconds (`13.5`) or `m:ss` (`0:13.5`). Defaults to the \
+                                        start."
+                    },
+                    "to": {
+                        "type": ["string", "number"],
+                        "description": "Video only: end of the time range to sample. Defaults \
+                                        to the end."
+                    },
+                    "at": {
+                        "type": ["array", "string", "number"],
+                        "items": { "type": ["string", "number"] },
+                        "description": "Video only: exact timestamps to show one frame each of, \
+                                        instead of a sampled range."
+                    },
+                    "frames": {
+                        "type": ["integer", "string"],
+                        "description": "Video only: how many frames to sample from the range, \
+                                        up to the configured maximum."
+                    },
+                    "detail": {
+                        "type": ["boolean", "string"],
+                        "description": "Video only: larger frames, for a few timestamps or a \
+                                        short range."
+                    }
                 },
-                "channel": {
-                    "type": "string",
-                    "description": "Optional channel id to look in instead of the current \
-                                    conversation — use this to fetch a file posted in another \
-                                    channel that the requesting user is a member of (their access \
-                                    is verified)."
-                },
-                "thread_id": {
-                    "type": "string",
-                    "description": "Optional thread timestamp to scope the search to one thread \
-                                    within `channel`. Only honoured together with `channel`."
-                },
-                "from": {
-                    "type": ["string", "number"],
-                    "description": "Video only: start of the time range to sample, in seconds \
-                                    (`13.5`) or `m:ss` (`0:13.5`). Defaults to the start."
-                },
-                "to": {
-                    "type": ["string", "number"],
-                    "description": "Video only: end of the time range to sample. Defaults to \
-                                    the end."
-                },
-                "at": {
-                    "type": ["array", "string", "number"],
-                    "items": { "type": ["string", "number"] },
-                    "description": "Video only: exact timestamps to show one frame each of, \
-                                    instead of a sampled range."
-                },
-                "frames": {
-                    "type": ["integer", "string"],
-                    "description": "Video only: how many frames to sample from the range, up \
-                                    to the configured maximum."
-                },
-                "detail": {
-                    "type": ["boolean", "string"],
-                    "description": "Video only: larger frames, for a few timestamps or a short \
-                                    range."
-                }
-            },
-            "required": []
-        })
+                "required": []
+            }),
+            "the file",
+        )
     }
 
-    fn reach(&self, _input: &serde_json::Value) -> Option<workforce_agent::tools::Reach> {
-        Some(workforce_agent::tools::Reach::Reads)
+    fn reach(&self, input: &Value) -> Option<workforce_agent::tools::Reach> {
+        Some(match asks_to_save(input) {
+            true => workforce_agent::tools::Reach::Stays,
+            false => workforce_agent::tools::Reach::Reads,
+        })
     }
 
     /// An attachment is what someone else sent or made.
@@ -312,7 +557,7 @@ impl Tool for ViewAttachmentTool {
         true
     }
 
-    async fn execute(&self, input: serde_json::Value) -> Result<ToolResult> {
+    async fn execute(&self, input: Value) -> Result<ToolResult> {
         let start = Instant::now();
         let elapsed = || start.elapsed().as_millis() as u64;
 
@@ -320,141 +565,19 @@ impl Tool for ViewAttachmentTool {
             Ok(selection) => selection,
             Err(msg) => return Ok(ToolResult::failure(msg, elapsed())),
         };
-
-        // An explicit `channel` reads from another conversation (the bot must
-        // be a member); otherwise fall back to the current channel/thread.
-        let explicit_channel = input["channel"].as_str().filter(|s| !s.trim().is_empty());
-        // A conversation on no channel surface (the gateway's apps) is read
-        // from the files the hub keeps for its session.
-        if explicit_channel.is_none() && task_local(&CURRENT_CHANNEL_ID).is_none() {
-            if let (Some(files), Some(session)) =
-                (self.conversation.as_ref(), task_local(&CURRENT_SESSION_ID))
-            {
-                return self
-                    .view_from_session(files.as_ref(), &session, &input, selection, elapsed)
-                    .await;
-            }
-        }
-        let Some(channel) = explicit_channel
-            .map(str::to_string)
-            .or_else(|| task_local(&CURRENT_CHANNEL_ID))
-        else {
-            return Ok(ToolResult::failure(
-                "view_attachment can only be used inside a conversation, or pass an explicit `channel`",
-                elapsed(),
-            ));
-        };
-        let thread = match explicit_channel {
-            // For a foreign channel, only the caller-supplied thread applies —
-            // the current thread belongs to a different conversation.
-            Some(_) => input["thread_id"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string),
-            None => task_local(&CURRENT_THREAD_ID),
-        };
-
-        let surface = match self
-            .surfaces
-            .read()
-            .await
-            .resolve(
-                platform_arg(&input),
-                &channel,
-                channel_hint_from_input(&input),
-            )
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => return Ok(ToolResult::failure(format!("{e}"), elapsed())),
-        };
-
-        // Cross-channel read guard: a foreign channel may be read only if the
-        // requesting USER (not just the bot) is a member of it. No-op for the
-        // current conversation.
-        if let Err(msg) = crate::adapters::messaging_routing::ensure_channel_read_access(
-            surface.as_ref(),
-            &channel,
-        )
-        .await
-        {
-            return Ok(ToolResult::failure(msg, elapsed()));
-        }
-
-        // Deeper lookback than a normal read: a re-read in a long thread may be
-        // many messages back from the latest turn.
-        const LOOKBACK: usize = 200;
-        let messages = match &thread {
-            Some(thread) => surface.read_thread(&channel, thread, LOOKBACK).await,
-            None => surface.read_messages(&channel, LOOKBACK, None).await,
-        };
-        let messages = match messages {
-            Ok(m) => m,
-            Err(e) => {
-                let hint = if explicit_channel.is_some() {
-                    " (is the bot a member of that channel?)"
-                } else {
-                    ""
-                };
-                return Ok(ToolResult::failure(
-                    format!("failed to read conversation: {e}{hint}"),
-                    elapsed(),
-                ));
-            }
-        };
-
-        let files = collect_files(&messages);
-        // Nothing attached at all is a FINDING, not a failed action: the
-        // conversation was read successfully and it contains no files. Answering
-        // "you didn't attach anything" is then a verified claim, so this must not
-        // reach the post-turn "these actions failed, claims may be wrong" notice
-        // — that told readers to doubt an answer this very result had confirmed.
-        //
-        // A reference that matches nothing stays a failure on purpose: there the
-        // model asked for a specific file among several, and retrying with a
-        // different reference is real recovery. Here there is nothing to retry.
-        if files.is_empty() {
-            return Ok(ToolResult::empty(
-                "no files found in this conversation",
-                elapsed(),
-            ));
-        }
-        let file = match select(&files, input["reference"].as_str()) {
-            Ok(f) => f,
+        let target = match self.save_target(&input) {
+            Ok(target) => target,
             Err(msg) => return Ok(ToolResult::failure(msg, elapsed())),
         };
-
-        let bytes = match surface.fetch_file(file).await {
-            Ok(b) => b,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("failed to download file: {e}"),
-                    elapsed(),
-                ))
-            }
+        let file = match self.fetch(&input, target.as_ref()).await {
+            Ok(file) => file,
+            Err(why) => return Ok(why.result(elapsed())),
         };
-
-        let staged = match stage_for_view(
-            VIEW_ATTACHMENT_TOOL_NAME,
-            bytes,
-            &file.mime_type,
-            &file.name,
-        ) {
-            Ok(staged) => match &selection {
-                Some(selection) => staged.selecting(selection),
-                None => staged,
-            },
-            Err(msg) => return Ok(ToolResult::failure(msg, elapsed())),
+        let outcome = match target {
+            Some(target) => save(file, target).await,
+            None => view(file, selection),
         };
-
-        info!(file = %file.name, channel = %channel, "Staged conversation file for viewing");
-        Ok(ToolResult::success(
-            serde_json::json!({
-                VIEWED_IMAGES_KEY: staged.marker,
-                "note": view_pending_note(&file.name),
-            }),
-            elapsed(),
-        ))
+        Ok(ToolResult::timed(outcome, start))
     }
 }
 
@@ -660,5 +783,167 @@ mod tests {
             format!("{result:?}").contains("no files found"),
             "{result:?}"
         );
+    }
+
+    /// A workspace with a folder beside it, and the tool reading `files`
+    /// saving into it.
+    fn saving(files: Arc<Kept>) -> (tempfile::TempDir, std::path::PathBuf, ViewAttachmentTool) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(dir.path().join("beside")).unwrap();
+        let tool = ViewAttachmentTool::new(Arc::new(RwLock::new(SurfaceRegistry::new())))
+            .with_conversation_files(files)
+            .with_save_folders(SaveFolders::new(vec![ws.clone()], || 1024));
+        (dir, ws, tool)
+    }
+
+    fn quarter_reports() -> Arc<Kept> {
+        Arc::new(Kept {
+            files: vec![kept("art_old", "q2.pdf", 30), kept("art_new", "q3.pdf", 1)],
+            read: Default::default(),
+        })
+    }
+
+    async fn in_session(tool: &ViewAttachmentTool, input: serde_json::Value) -> ToolResult {
+        CURRENT_SESSION_ID
+            .scope("session-1".to_string(), tool.execute(input))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_conversation_file_is_saved_into_the_workspace_instead_of_viewed() {
+        let files = quarter_reports();
+        let (_dir, ws, tool) = saving(Arc::clone(&files));
+        let saved = in_session(&tool, json!({ "reference": "q2", "save_to": "reports/" })).await;
+        assert!(saved.success, "{saved:?}");
+        assert_eq!(saved.output["saved_to"], json!(["reports/q2.pdf"]));
+        assert!(saved.output[VIEWED_IMAGES_KEY].is_null());
+        assert_eq!(
+            std::fs::read(ws.join("reports/q2.pdf")).unwrap(),
+            b"%PDF-1.7"
+        );
+
+        let again = in_session(&tool, json!({ "reference": "q2", "save_to": "reports/" })).await;
+        assert!(
+            again.error.as_deref().unwrap().contains("already exists"),
+            "{again:?}"
+        );
+        std::fs::write(ws.join("reports/q2.pdf"), b"edited").unwrap();
+        let kept = in_session(&tool, json!({ "save_to": "reports/q2.pdf" })).await;
+        assert!(!kept.success);
+        assert_eq!(std::fs::read(ws.join("reports/q2.pdf")).unwrap(), b"edited");
+        let replaced = in_session(
+            &tool,
+            json!({ "reference": "q2", "save_to": "reports/q2.pdf", "overwrite": true }),
+        )
+        .await;
+        assert!(replaced.success, "{replaced:?}");
+        assert_eq!(
+            std::fs::read(ws.join("reports/q2.pdf")).unwrap(),
+            b"%PDF-1.7"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_outside_the_workspace_is_refused_before_anything_is_read() {
+        let files = quarter_reports();
+        let (dir, ws, tool) = saving(Arc::clone(&files));
+        let beside = dir.path().canonicalize().unwrap().join("beside");
+        std::os::unix::fs::symlink(&beside, ws.join("away")).unwrap();
+        for save_to in [
+            "../beside/q3.pdf".to_string(),
+            beside.join("q3.pdf").display().to_string(),
+            "away/q3.pdf".to_string(),
+        ] {
+            let refused = in_session(&tool, json!({ "save_to": save_to })).await;
+            assert!(
+                refused
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("outside the allowed directories"),
+                "{save_to}: {refused:?}"
+            );
+        }
+        assert!(files.read.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&beside).unwrap().count(), 0);
+
+        let unsaving = ViewAttachmentTool::new(Arc::new(RwLock::new(SurfaceRegistry::new())))
+            .with_conversation_files(files);
+        let nowhere = in_session(&unsaving, json!({ "save_to": "q3.pdf" })).await;
+        assert!(nowhere
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("no workspace to save a file into"));
+    }
+
+    #[tokio::test]
+    async fn a_staged_artifact_is_saved_and_viewed_by_its_id() {
+        use workforce_agent::artifacts::{
+            global_store, ArtifactBody, ArtifactDescriptor, ContentType,
+        };
+        let agent = crate::adapters::test_support::fresh_agent_id("view-artifact");
+        let video = b"\0\0\0\x20ftypisom".to_vec();
+        let id = global_store()
+            .unwrap()
+            .write(
+                &agent,
+                ArtifactDescriptor::from_context(
+                    "compose_video",
+                    ContentType::OctetStream,
+                    agent.clone(),
+                )
+                .with_file_meta("presentation.mp4", "video/mp4"),
+                ArtifactBody::Bytes(video.clone()),
+            )
+            .unwrap()
+            .id;
+        let (_dir, ws, tool) = saving(quarter_reports());
+        let as_agent = |input| CURRENT_AGENT_ID.scope(agent.clone(), tool.execute(input));
+
+        let saved = as_agent(json!({ "artifact_id": id.as_str(), "save_to": "v3/" }))
+            .await
+            .unwrap();
+        assert!(saved.success, "{saved:?}");
+        assert_eq!(saved.output["saved_to"], json!(["v3/presentation.mp4"]));
+        assert_eq!(
+            std::fs::read(ws.join("v3/presentation.mp4")).unwrap(),
+            video
+        );
+
+        let viewed = as_agent(json!({ "artifact_id": id.as_str() }))
+            .await
+            .unwrap();
+        assert!(viewed.success, "{viewed:?}");
+        assert_eq!(
+            viewed.output[VIEWED_IMAGES_KEY],
+            json!([{ "artifact_id": id.as_str(), "media_type": "video/mp4", "filename": "presentation.mp4" }])
+        );
+
+        let both = as_agent(json!({ "artifact_id": id.as_str(), "reference": "q2" }))
+            .await
+            .unwrap();
+        assert!(!both.success);
+    }
+
+    #[test]
+    fn a_save_stays_with_the_agent_and_a_view_only_reads() {
+        let tool = ViewAttachmentTool::new(Arc::new(RwLock::new(SurfaceRegistry::new())));
+        assert_eq!(
+            tool.reach(&json!({ "save_to": "v3/" })),
+            Some(workforce_agent::tools::Reach::Stays)
+        );
+        assert_eq!(
+            tool.reach(&json!({ "reference": "1" })),
+            Some(workforce_agent::tools::Reach::Reads)
+        );
+        let schema = tool.input_schema();
+        for key in ["artifact_id", "save_to", "overwrite"] {
+            assert!(schema["properties"][key].is_object(), "{key}");
+        }
     }
 }

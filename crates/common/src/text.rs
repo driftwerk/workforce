@@ -163,6 +163,21 @@ pub fn graphql_escape(s: &str) -> String {
     out
 }
 
+/// `bytes` as people read a size, rounded up so a size over a limit never
+/// reads as the limit: "500 B", "1.5 KB", "7.3 MB", "100 MB".
+pub fn format_size(bytes: u64) -> String {
+    let (value, unit) = match bytes {
+        b if b < 1024 => return format!("{b} B"),
+        b if b < 1024 * 1024 => (b as f64 / 1024.0, "KB"),
+        b => (b as f64 / (1024.0 * 1024.0), "MB"),
+    };
+    let tenths = (value * 10.0).ceil() / 10.0;
+    match tenths.fract() == 0.0 {
+        true => format!("{tenths:.0} {unit}"),
+        false => format!("{tenths:.1} {unit}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +288,15 @@ mod tests {
     #[test]
     fn html_to_text_drops_an_unclosed_script_to_the_end() {
         assert_eq!(html_to_text("keep<script>never()"), "keep");
+    }
+
+    #[test]
+    fn sizes_read_as_people_read_them_and_never_down_to_a_limit() {
+        assert_eq!(format_size(500), "500 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1_572_864), "1.5 MB");
+        assert_eq!(format_size(100 * 1024 * 1024), "100 MB");
+        assert_eq!(format_size(7_654_321), "7.3 MB");
+        assert_eq!(format_size(3 * 1024 * 1024 + 1), "3.1 MB");
     }
 }
