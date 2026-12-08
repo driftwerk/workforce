@@ -117,6 +117,9 @@ pub(crate) enum Action {
         /// The pull request it reviews, at its head as GitHub says it
         /// ([`super::review`]).
         review_of: Option<workforce_desk::plan::ReviewOf>,
+        /// The pull request it is started to fix or merge: its work is
+        /// done once that merges or is closed ([`super::closing`]).
+        pull: Option<workforce_desk::plan::PrRef>,
     },
     Assign {
         agent: String,
@@ -264,6 +267,8 @@ struct Input {
     /// `crew.start_session`'s pull request to review: `{repo, number}`,
     /// with its head as Desk read it once it has.
     review_of: Option<Value>,
+    /// `crew.start_session`'s pull request to fix or merge: `{repo, number}`.
+    pull_request: Option<Value>,
 }
 
 fn id(raw: Option<&str>, what: &str) -> Result<Uuid, String> {
@@ -367,16 +372,22 @@ pub(crate) fn model_on(engine: Engine, asked: Option<&str>, o: &Oversight) -> Op
 
 /// A review's pull request as said (`{repo, number}`), at the head Desk
 /// read of it and for the session whose work it is, when it has.
-fn review_of(v: &Value) -> Result<workforce_desk::plan::ReviewOf, String> {
-    let (owner, repo) =
-        workforce_desk::goal::github_repo(v["repo"].as_str().unwrap_or_default())
-            .ok_or("Say the pull request to review as review_of: { repo: owner/name, number }.")?;
+/// The pull request `v` (`{repo, number}`) names, as `field` says it.
+fn pull_request(v: &Value, field: &str) -> Result<workforce_desk::plan::PrRef, String> {
+    let (owner, repo) = workforce_desk::goal::github_repo(v["repo"].as_str().unwrap_or_default())
+        .ok_or_else(|| {
+        format!("Say the pull request as {field}: {{ repo: owner/name, number }}.")
+    })?;
     let number = v["number"]
         .as_i64()
         .filter(|n| *n > 0)
-        .ok_or("Say the number of the pull request to review (review_of.number).")?;
+        .ok_or_else(|| format!("Say the number of the pull request ({field}.number)."))?;
+    Ok(workforce_desk::plan::PrRef::new(owner, repo, number))
+}
+
+fn review_of(v: &Value) -> Result<workforce_desk::plan::ReviewOf, String> {
     Ok(workforce_desk::plan::ReviewOf {
-        pr: workforce_desk::plan::PrRef::new(owner, repo, number),
+        pr: pull_request(v, "review_of")?,
         head_sha: v["head_sha"].as_str().unwrap_or_default().to_string(),
         for_session: v["for_session"].as_str().and_then(|s| s.parse().ok()),
     })
@@ -476,6 +487,11 @@ impl Action {
                 worktree: blank_none(i.worktree),
                 fresh: i.fresh.unwrap_or(false),
                 review_of: i.review_of.as_ref().map(review_of).transpose()?,
+                pull: i
+                    .pull_request
+                    .as_ref()
+                    .map(|v| pull_request(v, "pull_request"))
+                    .transpose()?,
             },
             "crew.assign" => Self::Assign {
                 agent: text(i.agent_id, "which agent")?,
@@ -2582,6 +2598,7 @@ impl CrewHub {
             view,
             worktree,
             review_of,
+            pull,
             ..
         } = action
         else {
@@ -2644,6 +2661,16 @@ impl CrewHub {
                 }
             })?;
         done.started = Some(v.id);
+        if let Some(pr) = pull {
+            if let Err(e) = self
+                .desk
+                .store()
+                .session_pull_link(v.id, &boss.id, pr)
+                .await
+            {
+                tracing::warn!(session = %v.id, error = %format!("{e:#}"), "a session started for a pull request wasn't linked to it");
+            }
+        }
         Ok(format!(
             "started {} ({}); you run it, and the person can watch it, type into it and take it over",
             v.label(),
@@ -2656,7 +2683,8 @@ impl CrewHub {
     /// `action` becomes a nudge to it with the goal, and the session is
     /// claimed so another start doesn't pile onto it. Only when the start
     /// itself would run (`hand_out_work`, the level) and so would the nudge;
-    /// never when the person asked for a new one or a worktree of its own.
+    /// never when the person asked for a new one or a worktree of its own,
+    /// nor for a start for a pull request, which closes with it.
     /// The start as it was, and the session's name, when it does.
     pub(crate) async fn reuse_instead(
         &self,
@@ -2671,6 +2699,7 @@ impl CrewHub {
             worktree: None,
             fresh: false,
             review_of: None,
+            pull: None,
             ..
         } = &*action
         else {

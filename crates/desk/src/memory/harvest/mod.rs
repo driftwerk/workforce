@@ -178,6 +178,33 @@ mod tests {
         }
     }
 
+    /// Claude Code writes a message's thinking and its reply on lines of
+    /// their own, both saying the turn ended: the turn ends with its reply,
+    /// which is its answer.
+    #[test]
+    fn a_claude_turn_whose_thinking_has_a_line_of_its_own_ends_with_its_reply() {
+        let lines = [
+            r#"{"uuid":"u-1","type":"user","timestamp":"2026-12-08T07:50:00.000Z","message":{"role":"user","content":"Review acme/web#7."}}"#,
+            r#"{"uuid":"a-1","type":"assistant","timestamp":"2026-12-08T07:56:33.000Z","message":{"id":"msg_9","model":"claude-opus-5-5","role":"assistant","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"Weighing it up","signature":"c2ln"}]}}"#,
+            r#"{"uuid":"a-2","type":"assistant","timestamp":"2026-12-08T07:56:45.000Z","message":{"id":"msg_9","model":"claude-opus-5-5","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"It needs changes.\n\nREVIEW: changes 1111111111111111111111111111111111111111"}]}}"#,
+        ];
+        let whole = fold(None, claude(&lines), &Plain);
+        let (open, closed) = &whole;
+        assert!(open.is_none());
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert_eq!(
+            closed[0].answer,
+            "It needs changes.\n\nREVIEW: changes 1111111111111111111111111111111111111111"
+        );
+        assert_eq!(
+            closed[0].ended.unwrap().to_rfc3339(),
+            "2026-12-08T07:56:45+00:00"
+        );
+        for at in 1..lines.len() {
+            assert_eq!(&in_steps(&lines, at, &mut |l| claude(l)), &whole, "{at}");
+        }
+    }
+
     /// A web search Codex ran is a step of its exchange, as Claude Code's are.
     #[test]
     fn a_codex_web_search_is_a_step() {

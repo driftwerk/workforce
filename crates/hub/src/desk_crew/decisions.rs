@@ -1111,6 +1111,7 @@ mod tests {
             worktree: None,
             fresh: false,
             review_of: None,
+            pull: None,
         };
         let started = Done {
             started: Some(s),

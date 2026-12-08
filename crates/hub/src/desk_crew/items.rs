@@ -2370,7 +2370,7 @@ fn answer_message(item: &OpenItem, answer: &str) -> String {
 
 /// Whether an item keyed `key` is the person's alone to settle, never its
 /// boss's: a runaway stop, a plan-limit pause, or a plan's ending.
-fn persons_own(key: &str) -> bool {
+pub(super) fn persons_own(key: &str) -> bool {
     super::runaway::asks_of(key)
         || workforce_desk::plan::limit_plan(key).is_some()
         || workforce_desk::plan::ending_of(key).is_some()

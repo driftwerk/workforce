@@ -1,7 +1,8 @@
 //! Pull request reviews in Postgres: which pull request each review
 //! session was started to review, by which boss, at which head and for
-//! which session's work (`pr_review_sessions`), and what each said of it,
-//! once per boss and head (`pr_reviews`).
+//! which session's work (`pr_review_sessions`), what each said of it,
+//! once per boss and head (`pr_reviews`), and which pull request each
+//! session a boss started to fix or merge one works on (`session_pulls`).
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
@@ -182,6 +183,41 @@ impl DeskStore {
             .transpose()
     }
 
+    /// Keeps that `boss` started `session` to fix or merge `pr`.
+    pub async fn session_pull_link(&self, session: Uuid, boss: &str, pr: &PrRef) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "INSERT INTO session_pulls (session_id, boss, owner, repo, number) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (session_id) DO UPDATE \
+                 SET boss = EXCLUDED.boss, owner = EXCLUDED.owner, repo = EXCLUDED.repo, \
+                 number = EXCLUDED.number",
+                &[&session, &boss, &pr.owner, &pr.repo, &pr.number],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The pull request `session` was started to fix or merge, if it was.
+    pub async fn session_pull_of(&self, session: Uuid) -> Result<Option<PrRef>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                "SELECT owner, repo, number FROM session_pulls WHERE session_id = $1",
+                &[&session],
+            )
+            .await?
+            .map(|r| {
+                Ok(PrRef {
+                    owner: r.try_get(0)?,
+                    repo: r.try_get(1)?,
+                    number: r.try_get(2)?,
+                })
+            })
+            .transpose()
+    }
+
     /// Keeps `r`: at a head its boss already reviewed, its verdict replaces
     /// the one kept, and one that isn't clean takes back that head's
     /// passing checks and its merge's handing. Whether that head's checks
@@ -300,6 +336,7 @@ mod tests {
     const RECORDED: &str = include_str!("../migrations/V101__pr_review_recorded.sql");
     const CLEARED: &str = include_str!("../migrations/V102__pr_review_cleared.sql");
     const HANDED: &str = include_str!("../migrations/V103__pr_review_handed.sql");
+    const PULLS: &str = include_str!("../migrations/V104__session_pulls.sql");
 
     fn pr(number: i64) -> PrRef {
         PrRef {
@@ -465,6 +502,38 @@ mod tests {
 
             store.pr_review_unlink(session).await.unwrap();
             assert_eq!(store.pr_review_of(session).await.unwrap(), None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_session_started_for_a_pull_request_is_linked_to_it_and_linked_again_to_another() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool.clone()).await.unwrap();
+            pool.get()
+                .await
+                .unwrap()
+                .batch_execute(PULLS)
+                .await
+                .unwrap();
+            let (fix, other) = (Uuid::new_v4(), Uuid::new_v4());
+            assert_eq!(store.session_pull_of(fix).await.unwrap(), None);
+            store
+                .session_pull_link(fix, "sarah", &pr(42))
+                .await
+                .unwrap();
+            assert_eq!(store.session_pull_of(fix).await.unwrap(), Some(pr(42)));
+            assert_eq!(store.session_pull_of(other).await.unwrap(), None);
+            store
+                .session_pull_link(fix, "sarah", &pr(43))
+                .await
+                .unwrap();
+            assert_eq!(store.session_pull_of(fix).await.unwrap(), Some(pr(43)));
+            assert_eq!(
+                store.pr_review_of(fix).await.unwrap(),
+                None,
+                "a fix is never taken for a review"
+            );
         })
         .await;
     }

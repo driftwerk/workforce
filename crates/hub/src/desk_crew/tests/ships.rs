@@ -118,7 +118,7 @@ fn pull_request(base: &Path) -> String {
 }
 
 /// `dir`'s HEAD commit.
-fn head_of(dir: &Path) -> String {
+pub(super) fn head_of(dir: &Path) -> String {
     let out = crate::git_hardening::hardened_git()
         .as_std_mut()
         .arg("-C")
@@ -213,6 +213,16 @@ impl Claude {
         .await;
     }
 
+    /// It thinks on a line of its own that says its turn ended, as Claude
+    /// Code writes a message's thinking before its reply.
+    fn thinks(&self) {
+        self.record(
+            json!({"type": "assistant", "uuid": uuid::Uuid::new_v4().to_string(),
+            "timestamp": Self::at(), "message": {"role": "assistant", "stop_reason": "end_turn",
+            "content": [{"type": "thinking", "thinking": "Weighing it up", "signature": "c2ln"}]}}),
+        );
+    }
+
     /// Its turn ends replying `reply`.
     async fn replies(&self, d: &Desk, s: uuid::Uuid, reply: &str) {
         self.record(
@@ -289,6 +299,98 @@ async fn a_pull_request_reviewed_clean_at_its_head_is_recorded_at_that_head() {
         .unwrap();
         assert_eq!(recorded["recorded"], "clean", "{recorded}");
         assert_eq!(recorded["head_sha"], head.as_str());
+    })
+    .await;
+}
+
+/// A review the boss started itself is closed once Desk records its
+/// verdict, read from its reply though Claude Code wrote the thinking
+/// before it on a line of its own saying the turn ended (DW-834); a
+/// session it started to fix the pull request is linked to it, and closed
+/// once it merged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_the_boss_started_closes_once_its_verdict_is_recorded_and_its_fix_once_merged() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, _llm) = shipping(&base, pool, &gh.server).await;
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        claude.thinks();
+        claude
+            .replies(
+                &d,
+                review.id,
+                &format!("It needs a test for the empty state.\n\nREVIEW: changes {head}"),
+            )
+            .await;
+        eventually("its review closed", async || {
+            d.view(review.id)
+                .map_or(true, |v| v.state == SessionState::Closed)
+                .then_some(())
+        })
+        .await;
+        let recorded = d
+            .store()
+            .pr_review_newest("desk", &PrRef::new("acme", "web", 7))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((recorded.clean, recorded.by_session), (false, review.id));
+
+        let r = run(
+            &overseer,
+            "crew.start_session",
+            json!({
+                "folder": base.join("web-review").to_string_lossy(),
+                "goal": "Add the empty state's test to acme/web#7",
+                "name": "fix-web-7-review",
+                "pull_request": { "repo": "acme/web", "number": 7 },
+                "reason": "Its review asked for a test.",
+            }),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+        let fix = eventually("the fix session", async || {
+            d.list()
+                .into_iter()
+                .find(|v| v.name == "fix-web-7-review" && v.last_prompt.is_some())
+        })
+        .await;
+        assert_eq!(
+            d.store().session_pull_of(fix.id).await.unwrap(),
+            Some(PrRef::new("acme", "web", 7)),
+            "linked to the pull request it fixes"
+        );
+        let claude = Claude::started(&base, fix.id).await;
+        claude.asked(fix.last_prompt.as_deref().unwrap()).await;
+        claude.replies(&d, fix.id, "Pushed the test.").await;
+        gh.merged.store(true, Ordering::SeqCst);
+        crew.pull_seen(
+            "acme/web",
+            7,
+            Pull {
+                number: 7,
+                merged: true,
+                head: Some(head.clone()),
+                ..Default::default()
+            },
+        );
+        eventually("the fix closed once #7 merged", async || {
+            d.view(fix.id)
+                .map_or(true, |v| v.state == SessionState::Closed)
+                .then_some(())
+        })
+        .await;
     })
     .await;
 }

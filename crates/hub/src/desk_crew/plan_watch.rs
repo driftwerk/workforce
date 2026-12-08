@@ -1036,6 +1036,7 @@ impl CrewHub {
             worktree: None,
             fresh: true,
             review_of: None,
+            pull: Some(pr.clone()),
         };
         let why = "Desk approved its merge, and the session whose work it is is gone.";
         match self.as_boss(service, o, &action, why).await {
@@ -1206,6 +1207,7 @@ impl CrewHub {
                 head_sha: head.clone(),
                 for_session: Some(v.id),
             }),
+            pull: None,
         };
         let why = format!("{key}'s pull request is green at a head no one has reviewed.");
         match self.as_boss(service, o, &action, &why).await {
@@ -1396,7 +1398,7 @@ impl CrewHub {
     }
 
     /// Keeps that Desk is done with review session `id`.
-    async fn settle_review(&self, id: Uuid) {
+    pub(super) async fn settle_review(&self, id: Uuid) {
         self.plan_watch.lock().unrecorded.remove(&id);
         if let Err(e) = self.desk.store().pr_review_settle(id).await {
             tracing::info!(session = %id, error = %e, "a review Desk is done with stays to settle");
