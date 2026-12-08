@@ -1336,7 +1336,8 @@ impl HubModel {
         // Another provider writes the line only where the install allows it
         // (`[floor] fallback_providers`) and the agent's owner chose it for
         // the agent: its `[llm] failover` names another provider.
-        let fallback = self.fallback && may_use_another_provider(&service).await;
+        let fallback =
+            self.fallback && crate::subscription::may_use_another_provider(&service).await;
         let others = match fallback {
             true => registry.all_services(),
             false => vec![],
@@ -1377,16 +1378,6 @@ impl HubModel {
             false => Billing::Metered,
         }
     }
-}
-
-/// Whether `service`'s owner let it go to another provider when its own
-/// can't serve: its live `[llm] failover` names one.
-async fn may_use_another_provider(service: &crate::serve::AgentService) -> bool {
-    let Some(chain) = service.failover_provider.as_ref() else {
-        return false;
-    };
-    let primary = *service.provider_kind.read();
-    crate::subscription::fails_over_to_another_provider(primary, &chain.get_chain().await)
 }
 
 #[async_trait]

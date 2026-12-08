@@ -116,7 +116,7 @@ ARG CLAUDE_CODE_VERSION=2.1.329
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
 
 # ─── Codex CLI (the `codex` coding engine, `/cx`) ──────────────────────────
-ARG CODEX_VERSION=0.154.0
+ARG CODEX_VERSION=0.174.0
 RUN npm install -g @openai/codex@${CODEX_VERSION}
 
 # ─── TypeScript language server (code.refactor rename/diagnostics) ──────────

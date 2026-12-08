@@ -403,6 +403,48 @@ pub trait StreamGrammar: Default + Send + 'static {
     fn compacted(&self) -> bool {
         false
     }
+
+    /// The CLI started a command, an edit or a tool call in the stream.
+    fn acted(&self) -> bool {
+        false
+    }
+}
+
+/// An error that ended a round after its CLI had already done something:
+/// it reads exactly as the error it wraps, and says the round must never be
+/// run again elsewhere.
+#[derive(Debug)]
+pub(crate) struct AfterActing(eyre::Report);
+
+impl AfterActing {
+    pub(crate) fn marked(error: eyre::Report) -> eyre::Report {
+        eyre::Report::new(Self(error))
+    }
+}
+
+impl std::fmt::Display for AfterActing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for AfterActing {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&*self.0)
+    }
+}
+
+/// `error`, marked when the stream `capture` read had the CLI act before it.
+fn after_acting(error: eyre::Report, capture: &impl StreamGrammar) -> eyre::Report {
+    match capture.acted() {
+        true => AfterActing::marked(error),
+        false => error,
+    }
+}
+
+/// Whether `error` ended a round after its CLI had done something.
+pub(crate) fn acted_before(error: &eyre::Report) -> bool {
+    error.downcast_ref::<AfterActing>().is_some()
 }
 
 /// A CLI run the transport carries: the command, its stdin, its wall clock,
@@ -476,6 +518,9 @@ pub struct ClaudeCodeResult {
     pub compacted: bool,
     pub cost_usd: f64,
     pub num_turns: u32,
+    /// Whether the CLI started anything in the round (a command, an edit, a
+    /// tool call): a failed round that didn't can be run again elsewhere.
+    pub acted: bool,
     /// Why the round ended. Every retry / classification / surfacing decision
     /// switches on this rather than re-deriving it from [`Self::exit_code`],
     /// which keeps its raw subprocess meaning for callers that predate it.
@@ -486,9 +531,10 @@ pub struct ClaudeCodeResult {
     /// card so the user can see "killed (likely OOM)" instead of an opaque
     /// "exit 1" — the failure mode that ate two of last night's runs.
     pub crash_kind: Option<CrashKind>,
-    /// Last lines of stderr captured from the subprocess. Truncated to
-    /// `STDERR_TAIL_BYTES` so a runaway logger doesn't blow up the card.
-    /// Empty when stderr was empty or the process exited cleanly.
+    /// What the subprocess's stderr said went wrong: its error lines and its
+    /// last lines, routine INFO/DEBUG/TRACE lines left out, secrets hidden,
+    /// at most [`crate::coding_engine::KEPT_LINES`]. Empty when stderr was
+    /// empty or the process exited cleanly.
     pub stderr_tail: String,
     /// What the CLI itself reported of a failed round — its own error, never
     /// the model's words or another process's stderr: all a login's refusal
@@ -519,14 +565,18 @@ impl ClaudeCodeResult {
     }
 
     /// The last non-blank line of a failed round's account of itself (the
-    /// refusal, the API error, or where its narration stopped), else how the
-    /// process ended: the text a retry or a hand-over was decided on.
+    /// refusal, the API error, or where its narration stopped), else the error
+    /// its stderr names, else how the process ended: the text a retry or a
+    /// hand-over was decided on.
     pub fn failure_line(&self) -> String {
         self.text
             .lines()
             .map(str::trim)
             .rfind(|line| !line.is_empty() && *line != "…")
             .map(clipped)
+            .or_else(|| {
+                crate::coding_engine::error_of(&self.stderr_tail).map(|line| clipped(&line))
+            })
             .or_else(|| self.crash_kind.as_ref().map(CrashKind::label))
             .unwrap_or_else(|| format!("exit {}", self.exit_code))
     }
@@ -721,15 +771,8 @@ fn exit_code_from_status(status: &std::process::ExitStatus) -> i32 {
     -1
 }
 
-/// Cap stderr capture at this many bytes — a runaway logger could
-/// otherwise blow up the per-turn record + the Slack card. Sized to fit
-/// well within Slack's per-section limit while still showing the last
-/// dozen-ish meaningful lines.
-const STDERR_TAIL_BYTES: usize = 4_000;
-
-/// Cap on text salvaged from a round that ran out of budget. Generous next to
-/// the stderr tail because this is the agent's only account of what the round
-/// actually did.
+/// Cap on text salvaged from a round that ran out of budget: this is the
+/// agent's only account of what the round actually did.
 const SALVAGE_TAIL_BYTES: usize = 16 * 1024;
 
 pub(crate) use workforce_agent::tools::exec_runner::tail_utf8;
@@ -772,6 +815,8 @@ struct StreamCapture {
     /// The CLI compacted its transcript during the round (a
     /// `compact_boundary`).
     compacted: bool,
+    /// The model called one of its tools.
+    acted: bool,
 }
 
 /// How a round's stream reads as progress.
@@ -813,6 +858,10 @@ impl StreamGrammar for StreamCapture {
     fn compacted(&self) -> bool {
         self.compacted
     }
+
+    fn acted(&self) -> bool {
+        self.acted
+    }
 }
 
 impl StreamCapture {
@@ -821,11 +870,16 @@ impl StreamCapture {
             Some("assistant") => {
                 self.assistant_turns += 1;
                 self.note_call(event);
-                let texts = event
-                    .pointer("/message/content")
-                    .and_then(|c| c.as_array())
-                    .into_iter()
-                    .flatten()
+                let blocks = || {
+                    event
+                        .pointer("/message/content")
+                        .and_then(|c| c.as_array())
+                        .into_iter()
+                        .flatten()
+                };
+                self.acted |=
+                    blocks().any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"));
+                let texts = blocks()
                     .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
                     .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
                     .filter(|t| !t.is_empty());
@@ -1918,17 +1972,16 @@ fn assemble_result(
         config.max_turns,
     );
     let exit_code = exit_code_for(completion, run.ended, raw_exit);
-    info!(
-        target: "cc",
-        exit_code,
-        completion = completion.as_str(),
-        ended = run.ended.as_str(),
-        duration_ms = duration.as_millis() as u64,
-        stderr_head = %stderr_str.chars().take(500).collect::<String>(),
-        "claude subprocess complete"
-    );
     let crash_kind = crash_kind_for(completion, run.ended, exit_code, config.timeout);
     let stderr_tail = stderr_tail_for(completion, &stderr_str);
+    log_subprocess_end(
+        "claude",
+        exit_code,
+        completion,
+        run.ended,
+        duration,
+        &stderr_tail,
+    );
     let text = run.capture.text();
     let error_text = run.capture.error_text().unwrap_or_default();
     let limit = limit_of(
@@ -1958,6 +2011,7 @@ fn assemble_result(
             .and_then(|c| c.as_f64())
             .unwrap_or(0.0),
         num_turns: run.capture.num_turns().max(1),
+        acted: run.capture.acted,
         completion,
         crash_kind,
         stderr_tail,
@@ -2020,12 +2074,45 @@ pub(crate) fn crash_kind_for(
     }
 }
 
-/// Keep stderr for a timeout — when a round hangs it is the only evidence of
+/// What stderr says went wrong ([`crate::coding_engine::said`]), kept for a
+/// failure or a timeout — when a round hangs it is the only evidence of
 /// why — but not for the clean exits, where it is noise.
 pub(crate) fn stderr_tail_for(completion: Completion, stderr: &str) -> String {
     match completion {
         Completion::Success | Completion::TurnCap => String::new(),
-        _ => tail_utf8(stderr, STDERR_TAIL_BYTES),
+        _ => crate::coding_engine::said(stderr, crate::coding_engine::KEPT_LINES),
+    }
+}
+
+/// Logs how a CLI's subprocess ended: at warn, with what its stderr said went
+/// wrong, when it kept any (`stderr_tail`), else at info.
+pub(crate) fn log_subprocess_end(
+    cli: &'static str,
+    exit_code: i32,
+    completion: Completion,
+    ended: Ended,
+    duration: Duration,
+    stderr_tail: &str,
+) {
+    let duration_ms = duration.as_millis() as u64;
+    match stderr_tail.is_empty() {
+        true => info!(
+            cli,
+            exit_code,
+            completion = completion.as_str(),
+            ended = ended.as_str(),
+            duration_ms,
+            "{cli} subprocess complete"
+        ),
+        false => warn!(
+            cli,
+            exit_code,
+            completion = completion.as_str(),
+            ended = ended.as_str(),
+            duration_ms,
+            said = %stderr_tail,
+            "{cli} subprocess complete"
+        ),
     }
 }
 
@@ -2617,10 +2704,9 @@ async fn dispatch_and_capture<G: StreamGrammar>(
         stream_task.abort();
         return Err(Interrupted::of(program, &*lock(&capture)).into());
     }
-    let (summary, ended) = settled?;
-
     drain_or_abort(relay_task, "relay").await;
     drain_or_abort(stream_task, "stdout").await;
+    let (summary, ended) = settled.map_err(|e| after_acting(e, &*lock(&capture)))?;
 
     let capture = std::mem::take(&mut *lock(&capture));
     let stderr = std::mem::take(&mut *lock(&stderr)).into_bytes();
@@ -3820,7 +3906,7 @@ pub(crate) mod tests {
         let text = String::from_utf8_lossy(&bytes);
 
         assert!(stderr_indicates_session_not_found(&text));
-        assert!(bytes.ends_with(&body[body.len() - STDERR_TAIL_BYTES..]));
+        assert!(bytes.ends_with(&body[body.len() - STDERR_KEEP_BYTES..]));
         let at = text.find("\n[").expect("the gap is marked");
         let omitted: usize = text[at + 2..]
             .split(' ')
@@ -3887,6 +3973,19 @@ pub(crate) mod tests {
             "type": "assistant",
             "message": { "content": [{ "type": "text", "text": text }] },
         })
+    }
+
+    #[test]
+    fn a_round_acted_once_its_model_called_a_tool() {
+        assert!(!capture_of(&[assistant("let me look")]).acted);
+        let tool = serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [
+                { "type": "text", "text": "editing" },
+                { "type": "tool_use", "name": "Edit", "input": {} },
+            ] },
+        });
+        assert!(capture_of(&[assistant("let me look"), tool]).acted);
     }
 
     #[test]

@@ -47,8 +47,9 @@ pub use bedrock::{ClaudeCodeBedrockEngine, CredentialMinter, StsMinter};
 pub(crate) use claude_code::vision_model as claude_vision_model;
 pub use claude_code::ClaudeCodeEngine;
 pub use codex::{CodexAuth, CodexEngine, CodexPolicy};
-pub use failure::round_failure;
-pub use fallback::{attempt_of, handed_over, with_handed_over, FallbackEngine};
+pub(crate) use failure::{error_of, said, KEPT_LINES};
+pub use failure::{handed_over_line, round_failure};
+pub use fallback::{attempt_of, handed_over, with_handed_over, FallbackEngine, Link};
 pub use sandbox_tools::sandbox_tools;
 
 /// How what an engine spent reaches a bill.
@@ -544,22 +545,15 @@ impl Engines {
         fallback: Option<&[String]>,
     ) -> Result<Arc<dyn CodingEngine>> {
         let primary = self.get(primary.unwrap_or_else(|| config.primary()));
-        let entries = EngineEntry::parse_all(fallback.unwrap_or(&config.fallback))?;
-        if entries.is_empty() {
-            return Ok(primary);
-        }
-        let chain = std::iter::once((primary, None))
-            .chain(entries.into_iter().map(|e| (self.get(e.kind), e.model)))
-            .collect();
-        Ok(Arc::new(FallbackEngine::new(
-            chain,
-            config.allow_metered,
-            config.fallback_on.clone(),
-        )))
+        let fallbacks = self.links(fallback.unwrap_or(&config.fallback), &config.fallback_on)?;
+        Ok(chained(primary, fallbacks, config.allow_metered))
     }
 
     /// The engine an agent's coding rounds run on: the one `config` sets,
-    /// else its provider's ([`ProviderLed`]), each leading the same chain.
+    /// else its provider's ([`ProviderLed`]), each leading the same chain,
+    /// a provider's engine first handing a round it couldn't start over to
+    /// the other subscription CLI where the agent's owner lets it go to
+    /// another provider.
     pub fn for_agent(
         &self,
         config: &CodingEngineConfig,
@@ -570,9 +564,94 @@ impl Engines {
         }
         Ok(Arc::new(ProviderLed {
             service: Arc::downgrade(service),
-            claude: self.configured(config, Some(CodingEngineKind::ClaudeCode), None)?,
-            codex: self.configured(config, Some(CodingEngineKind::Codex), None)?,
+            claude: self.paired(
+                config,
+                CodingEngineKind::ClaudeCode,
+                CodingEngineKind::Codex,
+            )?,
+            codex: self.paired(
+                config,
+                CodingEngineKind::Codex,
+                CodingEngineKind::ClaudeCode,
+            )?,
         }))
+    }
+
+    /// `config`'s chain led by `primary`, with `other` taking over first a
+    /// round `primary` failed before doing anything in, when the install lets
+    /// a chain move on from a failure and the agent's owner lets it go to
+    /// another provider (its `[llm] failover` names one). Never on a limit or
+    /// a missing login: a person's plan isn't swapped for another's on those
+    /// unless the chain says so.
+    fn paired(
+        &self,
+        config: &CodingEngineConfig,
+        primary: CodingEngineKind,
+        other: CodingEngineKind,
+    ) -> Result<Arc<dyn CodingEngine>> {
+        let other = Link {
+            on: pair_triggers(&config.fallback_on),
+            other_provider: true,
+            ..Link::lead(self.get(other))
+        };
+        let fallbacks = std::iter::once(other)
+            .filter(|link| !link.on.is_empty())
+            .chain(self.links(&config.fallback, &config.fallback_on)?)
+            .collect();
+        Ok(chained(self.get(primary), fallbacks, config.allow_metered))
+    }
+
+    /// The fallback entries `specs` name, each taking a round over on `on`.
+    fn links(&self, specs: &[String], on: &[FallbackTrigger]) -> Result<Vec<Link>> {
+        Ok(EngineEntry::parse_all(specs)?
+            .into_iter()
+            .map(|entry| Link {
+                engine: self.get(entry.kind),
+                model: entry.model,
+                on: on.to_vec(),
+                other_provider: false,
+            })
+            .collect())
+    }
+}
+
+/// What the other subscription CLI takes a round over on: a failure before
+/// the round did anything, where the install's chains move on from one.
+fn pair_triggers(fallback_on: &[FallbackTrigger]) -> Vec<FallbackTrigger> {
+    fallback_on
+        .iter()
+        .copied()
+        .filter(|trigger| *trigger == FallbackTrigger::Failure)
+        .collect()
+}
+
+/// `primary` alone when nothing falls back from it, else the chain.
+fn chained(
+    primary: Arc<dyn CodingEngine>,
+    fallbacks: Vec<Link>,
+    allow_metered: bool,
+) -> Arc<dyn CodingEngine> {
+    match fallbacks.is_empty() {
+        true => primary,
+        false => Arc::new(FallbackEngine::new(
+            std::iter::once(Link::lead(primary))
+                .chain(fallbacks)
+                .collect(),
+            allow_metered,
+        )),
+    }
+}
+
+/// The kind of engine `label` names, as a round's result names the engine
+/// that ran it.
+pub fn kind_of_label(label: &str) -> Option<CodingEngineKind> {
+    match label {
+        claude_code::LABEL => Some(CodingEngineKind::ClaudeCode),
+        bedrock::LABEL => Some(CodingEngineKind::ClaudeCodeBedrock),
+        codex::LABEL => Some(CodingEngineKind::Codex),
+        codex::API_LABEL => Some(CodingEngineKind::CodexApi),
+        agent_loop::LABEL => Some(CodingEngineKind::Model),
+        _ => None,
     }
 }
 
@@ -1003,5 +1082,30 @@ pub(crate) mod tests {
             serde_json::to_value([Billing::Billed, Billing::Estimated]).unwrap(),
             serde_json::json!(["billed", "estimated"])
         );
+    }
+
+    #[test]
+    fn the_other_cli_takes_over_only_a_failure_the_install_moves_on_from() {
+        use FallbackTrigger::{Failure, NoToken, RateLimited};
+        assert_eq!(
+            pair_triggers(&[NoToken, RateLimited, Failure]),
+            vec![Failure]
+        );
+        assert!(pair_triggers(&[NoToken, RateLimited]).is_empty());
+    }
+
+    #[test]
+    fn each_engines_label_names_its_kind() {
+        let engines = Engines::default();
+        for kind in [
+            CodingEngineKind::ClaudeCode,
+            CodingEngineKind::ClaudeCodeBedrock,
+            CodingEngineKind::Codex,
+            CodingEngineKind::CodexApi,
+            CodingEngineKind::Model,
+        ] {
+            assert_eq!(kind_of_label(engines.get(kind).label()), Some(kind));
+        }
+        assert_eq!(kind_of_label("something-new"), None);
     }
 }

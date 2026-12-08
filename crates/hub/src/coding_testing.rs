@@ -242,6 +242,10 @@ pub(crate) struct Rounds {
     pub(crate) seen: Mutex<Vec<(CodingRound, TurnPrincipal)>>,
     pub(crate) lost: bool,
     pub(crate) failing: bool,
+    /// The engine it stands for; Claude Code unless set.
+    pub(crate) label: Option<&'static str>,
+    /// Whether its rounds do something (a command, an edit) before they end.
+    pub(crate) acting: bool,
     pub(crate) probe: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Files each round writes into its workspace, by path and content.
     pub(crate) writes: Vec<(&'static str, &'static str)>,
@@ -294,7 +298,7 @@ impl Rounds {
 #[async_trait]
 impl CodingEngine for Rounds {
     fn label(&self) -> &'static str {
-        "claude-code"
+        self.label.unwrap_or("claude-code")
     }
     fn preflight(&self, _: &RoundContext<'_>) -> Result<(), crate::coding_engine::Refusal> {
         Ok(())
@@ -353,8 +357,10 @@ impl CodingEngine for Rounds {
         let answer = self.answers.lock().unwrap().pop_front().unwrap_or(ANSWER);
         Ok(CliRoundResult {
             text: answer.into(),
+            engine: self.label().to_string(),
             exit_code: i32::from(self.failing),
             completion,
+            acted: self.acting,
             ..Default::default()
         })
     }

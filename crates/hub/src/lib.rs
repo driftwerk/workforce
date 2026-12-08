@@ -69,6 +69,7 @@ pub use hub_core::cost_governor;
 pub use hub_core::plan_guard;
 pub mod credentials;
 pub mod daily_briefing;
+pub(crate) mod data_volume;
 pub mod decide;
 pub mod decide_ask;
 pub mod decide_gather;

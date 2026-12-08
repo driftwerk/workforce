@@ -49,6 +49,7 @@ mod github_seen;
 mod goal;
 mod goal_check;
 mod handed;
+pub(crate) use down::{data_volume_filling, data_volume_ok};
 pub(crate) use handed::delivering;
 mod handover;
 mod held;
