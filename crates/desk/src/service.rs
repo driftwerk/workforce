@@ -791,12 +791,10 @@ impl Answered {
 /// Who `by` (the person when none) is, as the open item of a request they
 /// answered closes.
 fn answerer(by: Option<&By>) -> Answerer {
-    match by {
-        Some(b) if b.party.kind == crew::PartyKind::Manager => {
-            crate::open_item::answered_by(&b.party)
-        }
-        _ => crate::open_item::answered_by(&crew::Party::you()),
-    }
+    let boss = by
+        .map(|b| &b.party)
+        .filter(|p| p.kind == crew::PartyKind::Manager);
+    crate::open_item::answered_by(boss.unwrap_or(&crew::Party::you()))
 }
 
 #[derive(Default)]

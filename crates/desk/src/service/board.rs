@@ -884,14 +884,14 @@ impl Desk {
     /// between its read and the move's write (a plan's start giving it to
     /// its session) is read again, up to [`MOVE_READS`] times.
     pub async fn move_ticket(&self, id: Uuid, mv: Move, by: &By) -> Result<TicketView, DeskError> {
-        for _ in 1..MOVE_READS {
+        for _ in 0..MOVE_READS {
             let t = self.ticket_of(id).await?;
             let from = t.state;
             if let Some((t, off)) = self.move_written(t, &mv, by, None).await? {
                 return self.ticket_moved_off(t, from, by, off).await;
             }
         }
-        self.move_read(self.ticket_of(id).await?, mv, by).await
+        Err(stale(TicketWrite::Stale))
     }
 
     /// Moves `t` as it was read: a change made to it since is never undone.
