@@ -1386,13 +1386,19 @@ async fn a_conversation_s_files_are_what_its_people_attached_not_what_a_message_
         "application/pdf",
         "r.pdf",
     );
+    let carried = [
+        SessionAttachment::from_bytes("still.png", "image/png", &png(2, 2)),
+        SessionAttachment::from_bytes("notes.txt", "text/plain", b"cut at 0:13"),
+    ];
     dm.add_user_message_with_attachments(
         "look at these",
         None,
         Some(
             [&hers, &his, &report]
                 .map(|id| SessionAttachment::from_artifact("f", "image/png", id.as_str()))
-                .to_vec(),
+                .into_iter()
+                .chain(carried)
+                .collect(),
         ),
     );
     scout.sessions.save(&dm).unwrap();
@@ -1401,8 +1407,21 @@ async fn a_conversation_s_files_are_what_its_people_attached_not_what_a_message_
         .await
         .unwrap();
     assert_eq!(
-        listed.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
-        [hers.as_str()]
+        listed.iter().map(|f| f.id.as_str()).next(),
+        Some(hers.as_str())
+    );
+    // Each is sized before it is read, so a save over the limit is refused
+    // without reading it.
+    assert_eq!(
+        listed
+            .iter()
+            .map(|f| (f.name.as_str(), f.size))
+            .collect::<Vec<_>>(),
+        [
+            ("f", Some(png(1, 1).len() as u64)),
+            ("still.png", Some(png(2, 2).len() as u64)),
+            ("notes.txt", Some(11)),
+        ]
     );
 }
 

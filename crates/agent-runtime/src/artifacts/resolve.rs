@@ -63,7 +63,7 @@ pub fn read_session_scoped(
     agent_id: &str,
     id: &ArtifactId,
 ) -> Result<(ArtifactBody, Option<ArtifactDescriptor>)> {
-    let descriptor = scoped_metadata(store, agent_id, id)?;
+    let descriptor = session_scoped_metadata(store, agent_id, id)?;
     Ok((store.read(agent_id, id)?, descriptor))
 }
 
@@ -74,11 +74,13 @@ pub fn session_scoped_size(
     agent_id: &str,
     id: &ArtifactId,
 ) -> Result<Option<u64>> {
-    scoped_metadata(store, agent_id, id)?;
+    session_scoped_metadata(store, agent_id, id)?;
     store.body_size(agent_id, id)
 }
 
-fn scoped_metadata(
+/// The artifact's descriptor, held to the same session and user as
+/// [`read_session_scoped`], without reading its body.
+pub fn session_scoped_metadata(
     store: &dyn ArtifactStore,
     agent_id: &str,
     id: &ArtifactId,

@@ -149,14 +149,20 @@ pub trait ConversationFiles: Send + Sync {
     async fn read(&self, session_id: &str, file: &ConversationFile) -> Result<Vec<u8>>;
 }
 
-/// A file fetched for a call: what it is called and holds, the artifact it
-/// is already staged as, and where it came from.
+/// A file fetched for a call: what it is called and holds, and where it
+/// came from.
 struct Fetched {
     name: String,
     mime: String,
-    bytes: Vec<u8>,
-    staged: Option<String>,
+    body: Body,
     from: String,
+}
+
+/// What a fetched file holds: its bytes, or the artifact it is already
+/// staged as, read only to be saved.
+enum Body {
+    Bytes(Vec<u8>),
+    Staged(String),
 }
 
 /// Why no file was fetched: there was none to fetch, which is a finding, or
@@ -321,35 +327,53 @@ impl ViewAttachmentTool {
         Ok(Fetched {
             name: file.name.clone(),
             mime: file.mime_type.clone(),
-            bytes,
-            staged: None,
+            body: Body::Bytes(bytes),
             from: format!("channel {channel}"),
         })
     }
 }
 
-/// The staged artifact `id` of the agent the turn runs for, held to
-/// `target`'s limit before it is read.
+/// The staged artifact `id` of the agent the turn runs for, held to the
+/// turn's session and user and to `target`'s limit, and read only when its
+/// record doesn't say what it is.
 fn from_artifact(id: &str, target: Option<&SaveTarget>) -> Result<Fetched, NotFetched> {
-    use workforce_agent::artifacts::{global_store, session_scoped_size, ArtifactId};
-    let agent = task_local(&CURRENT_AGENT_ID)
-        .ok_or_else(|| format!("no agent context for this call; cannot read artifact {id}"))?;
+    use workforce_agent::artifacts::{global_store, session_scoped_metadata, ArtifactId};
+    let agent = turn_agent(id)?;
     let unreadable = |e: eyre::Report| format!("could not read artifact {id}: {e}");
-    if target.is_some() {
-        let store = global_store().ok_or_else(|| unreadable(eyre::eyre!("no artifact store")))?;
-        let size = ArtifactId::parse(id)
-            .and_then(|parsed| session_scoped_size(store.as_ref(), &agent, &parsed))
-            .map_err(unreadable)?;
-        admit(target, id, size)?;
+    let store = global_store().ok_or_else(|| unreadable(eyre::eyre!("no artifact store")))?;
+    let parsed = ArtifactId::parse(id).map_err(unreadable)?;
+    let descriptor =
+        session_scoped_metadata(store.as_ref(), &agent, &parsed).map_err(unreadable)?;
+    if let Some(target) = target {
+        let name = descriptor.as_ref().and_then(|d| d.filename.as_deref());
+        let size = store.body_size(&agent, &parsed).map_err(unreadable)?;
+        target.admits(name.unwrap_or(id), size)?;
     }
-    let staged = resolve_staged_file(&agent, id).map_err(unreadable)?;
+    let (name, mime) = match descriptor.and_then(|d| d.filename.zip(d.media_type)) {
+        Some(known) => known,
+        None => resolve_staged_file(&agent, id)
+            .map(|staged| (staged.filename, staged.mime))
+            .map_err(unreadable)?,
+    };
     Ok(Fetched {
-        name: staged.filename,
-        mime: staged.mime,
-        bytes: staged.bytes,
-        staged: Some(id.to_string()),
+        name,
+        mime,
+        body: Body::Staged(id.to_string()),
         from: format!("artifact {id}"),
     })
+}
+
+/// The agent the turn runs for, which owns the artifact `id`.
+fn turn_agent(id: &str) -> Result<String, String> {
+    task_local(&CURRENT_AGENT_ID)
+        .ok_or_else(|| format!("no agent context for this call; cannot read artifact {id}"))
+}
+
+/// The bytes of the staged artifact `id` of the agent the turn runs for.
+fn read_artifact(id: &str) -> Result<Vec<u8>, String> {
+    resolve_staged_file(&turn_agent(id)?, id)
+        .map(|staged| staged.bytes)
+        .map_err(|e| format!("could not read artifact {id}: {e}"))
 }
 
 /// A file of the session `session_id`'s conversation, which runs on no
@@ -391,8 +415,7 @@ async fn from_session(
     Ok(Fetched {
         name: file.name.clone(),
         mime: file.mime_type.clone(),
-        bytes,
-        staged: None,
+        body: Body::Bytes(bytes),
         from: format!("session {session_id}"),
     })
 }
@@ -403,16 +426,15 @@ fn view(file: Fetched, selection: Option<FrameSelection>) -> Result<Value, Strin
     let Fetched {
         name,
         mime,
-        bytes,
-        staged,
+        body,
         from,
     } = file;
-    let staged = match staged {
-        Some(artifact_id) => StagedView {
+    let staged = match body {
+        Body::Staged(artifact_id) => StagedView {
             marker: Value::Array(vec![viewed_image_entry(&artifact_id, &mime, &name)]),
             artifact_id,
         },
-        None => stage_for_view(VIEW_ATTACHMENT_TOOL_NAME, bytes, &mime, &name)?,
+        Body::Bytes(bytes) => stage_for_view(VIEW_ATTACHMENT_TOOL_NAME, bytes, &mime, &name)?,
     };
     let staged = match &selection {
         Some(selection) => staged.selecting(selection),
@@ -428,8 +450,12 @@ fn view(file: Fetched, selection: Option<FrameSelection>) -> Result<Value, Strin
 /// Write `file` where `target` says, in the agent's own folders.
 async fn save(file: Fetched, target: SaveTarget) -> Result<Value, String> {
     let Fetched {
-        name, bytes, from, ..
+        name, body, from, ..
     } = file;
+    let bytes = match body {
+        Body::Bytes(bytes) => bytes,
+        Body::Staged(id) => read_artifact(&id)?,
+    };
     let size = bytes.len();
     let saved = target
         .save(vec![SaveFile {
@@ -856,8 +882,9 @@ mod tests {
         );
 
         let again = in_session(&tool, json!({ "reference": "q2", "save_to": "reports/" })).await;
-        assert!(
-            again.error.as_deref().unwrap().contains("already exists"),
+        assert_eq!(
+            again.output["saved_to"],
+            json!(["reports/q2-2.pdf"]),
             "{again:?}"
         );
         std::fs::write(ws.join("reports/q2.pdf"), b"edited").unwrap();
@@ -954,6 +981,59 @@ mod tests {
             json!([{ "artifact_id": id.as_str(), "media_type": "video/mp4", "filename": "presentation.mp4" }])
         );
 
+        let bare = global_store()
+            .unwrap()
+            .write(
+                &agent,
+                ArtifactDescriptor::from_context(
+                    "trim_video",
+                    ContentType::OctetStream,
+                    agent.clone(),
+                ),
+                ArtifactBody::Bytes(b"\0\0\0\x20ftypisom\0\0".to_vec()),
+            )
+            .unwrap()
+            .id;
+        let sniffed = as_agent(json!({ "artifact_id": bare.as_str() }))
+            .await
+            .unwrap();
+        assert_eq!(
+            sniffed.output[VIEWED_IMAGES_KEY],
+            json!([{ "artifact_id": bare.as_str(), "media_type": "video/mp4", "filename": "file.mp4" }])
+        );
+
+        let elsewhere = global_store()
+            .unwrap()
+            .write(
+                &agent,
+                ArtifactDescriptor {
+                    session_id: Some("another-conversation".to_string()),
+                    ..ArtifactDescriptor::from_context(
+                        "compose_video",
+                        ContentType::OctetStream,
+                        agent.clone(),
+                    )
+                    .with_file_meta("theirs.mp4", "video/mp4")
+                },
+                ArtifactBody::Bytes(video.clone()),
+            )
+            .unwrap()
+            .id;
+        for input in [
+            json!({ "artifact_id": elsewhere.as_str() }),
+            json!({ "artifact_id": elsewhere.as_str(), "save_to": "theirs.mp4" }),
+        ] {
+            let refused = CURRENT_SESSION_ID
+                .scope("this-conversation".to_string(), as_agent(input))
+                .await
+                .unwrap();
+            assert!(
+                refused.error.as_deref().unwrap().contains("not found"),
+                "{refused:?}"
+            );
+        }
+        assert!(!ws.join("theirs.mp4").exists());
+
         let both = as_agent(json!({ "artifact_id": id.as_str(), "reference": "q2" }))
             .await
             .unwrap();
@@ -967,7 +1047,8 @@ mod tests {
                     "compose_video",
                     ContentType::OctetStream,
                     agent.clone(),
-                ),
+                )
+                .with_file_meta("long-cut.mp4", "video/mp4"),
                 ArtifactBody::Bytes(vec![0; 2048]),
             )
             .unwrap()
@@ -976,10 +1057,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            refused.error,
-            Some(format!(
-                "'{big}' is 2 KB, over the 1 KB limit for saving a file, so it wasn't saved."
-            ))
+            refused.error.as_deref(),
+            Some("'long-cut.mp4' is 2 KB, over the 1 KB limit for saving a file, so it wasn't saved.")
         );
         assert!(!ws.join("big.mp4").exists());
     }

@@ -6,7 +6,8 @@
 //! projects and its share of the hot work root. A save is resolved on its
 //! real location inside them and written through [`config_guard`], so `..`,
 //! a link leading out, another person's folder and the agent's configuration
-//! are refused, and a file already there is replaced only when asked.
+//! are refused, and a file already there is replaced only when asked: one
+//! saved into a folder beside it is numbered instead.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -39,14 +40,16 @@ pub fn with_save_properties(mut schema: Value, what: &str) -> Value {
             "Save {what} into your workspace at this path, to edit or reuse it there \
              (Remotion, ffmpeg, a coding session): relative to your workspace, or absolute \
              inside it or a coding session's folder. A path ending in `/` or naming a folder \
-             keeps the file's own name; missing folders are created. Several files are \
-             numbered (`shot-1.png`, `shot-2.png`)."
+             keeps the file's own name, numbered (`video-2.mp4`) past a file already there; \
+             missing folders are created. Several files saved at one file's path are numbered \
+             (`shot-1.png`, `shot-2.png`)."
         )
     });
     schema["properties"][OVERWRITE_KEY] = json!({
         "type": ["boolean", "string"],
         "description": "Replace a file already at `save_to`. Default false: a file already \
-                        there is left as it is and the save is refused."
+                        there is left as it is, and the save is refused or, into a folder, \
+                        numbered."
     });
     schema
 }
@@ -146,8 +149,8 @@ impl SaveTarget {
 
     /// Write `files`, creating missing folders: where each was saved, as the
     /// agent names it. Nothing is written when one is over the limit or,
-    /// unless asked to overwrite, already there; a write that fails says
-    /// which were saved before it.
+    /// saving at a file's path and not asked to overwrite, already there; a
+    /// write that fails says which were saved before it.
     pub async fn save(self, files: Vec<SaveFile>) -> Result<Vec<String>, String> {
         tokio::task::spawn_blocking(move || self.write_all(files))
             .await
@@ -158,50 +161,71 @@ impl SaveTarget {
         files
             .iter()
             .try_for_each(|file| self.admits(&file.name, Some(file.bytes.len() as u64)))?;
-        let destinations = self.destinations(&files)?;
-        if !self.overwrite {
-            destinations.iter().try_for_each(|dest| self.vacant(dest))?;
+        match (self.folder, self.overwrite) {
+            (true, false) => {
+                self.make_folder(&self.real)?;
+                each_saved(&files, |_, file| {
+                    self.create_free(&own_name(&file.name), &file.bytes)
+                })
+            }
+            (true, true) => {
+                let names = distinct_names(&files);
+                each_saved(&files, |i, file| {
+                    self.put(&self.held(self.real.join(&names[i]))?, &file.bytes)
+                })
+            }
+            (false, overwrite) => {
+                let destinations = self.file_destinations(&files)?;
+                if !overwrite {
+                    destinations.iter().try_for_each(|dest| self.vacant(dest))?;
+                }
+                each_saved(&files, |i, file| self.put(&destinations[i], &file.bytes))
+            }
         }
-        files
-            .iter()
-            .zip(&destinations)
-            .try_fold(Vec::new(), |mut saved, (file, dest)| {
-                let path = self
-                    .write(dest, &file.bytes)
-                    .map_err(|e| match saved.is_empty() {
-                        true => e,
-                        false => format!("{e} Saved before it: {}.", saved.join(", ")),
-                    })?;
-                saved.push(path);
-                Ok(saved)
-            })
     }
 
-    /// Where each of `files` goes: under its own name in a folder, or at
-    /// the file named, numbered when there are several.
-    fn destinations(&self, files: &[SaveFile]) -> Result<Vec<PathBuf>, String> {
-        let numbered = files.len() > 1;
-        files
-            .iter()
-            .enumerate()
-            .map(|(i, file)| {
-                let name = own_name(match self.folder {
-                    true => Path::new(&file.name),
-                    false => &self.real,
-                });
-                let name = match numbered {
-                    true => numbered_name(&name, i + 1),
-                    false => name,
-                };
-                let path = match self.folder {
-                    true => self.real.join(&name),
-                    false => self.real.with_file_name(&name),
-                };
-                self.roots
-                    .resolve(&path)
-                    .ok_or_else(|| refusal(&self.shown(&path), &path))
+    /// Where each of `files` goes saved at the file named: there, numbered
+    /// when there are several.
+    fn file_destinations(&self, files: &[SaveFile]) -> Result<Vec<PathBuf>, String> {
+        let name = own_name(&self.real);
+        (1..=files.len())
+            .map(|n| match files.len() > 1 {
+                true => numbered_name(&name, n),
+                false => name.clone(),
             })
+            .map(|name| self.held(self.real.with_file_name(name)))
             .collect()
+    }
+
+    /// `path` as it really is, refused unless it stays in the folders.
+    fn held(&self, path: PathBuf) -> Result<PathBuf, String> {
+        self.roots
+            .resolve(&path)
+            .ok_or_else(|| refusal(&self.shown(&path), &path))
+    }
+
+    /// Create `name` in the folder, or the first of `name-2`, `name-3`, …
+    /// not already there: a file already there is never replaced, even one
+    /// that turns up while this looks.
+    fn create_free(&self, name: &str, bytes: &[u8]) -> Result<String, String> {
+        candidates(name)
+            .map(|candidate| {
+                let dest = self.held(self.real.join(&candidate))?;
+                match config_guard::create_new(&self.roots, &dest, bytes) {
+                    Ok(()) => Ok(Some(self.shown(&dest))),
+                    Err(WriteError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Ok(None)
+                    }
+                    Err(e) => Err(self.failed(&dest, e)),
+                }
+            })
+            .find_map(Result::transpose)
+            .unwrap_or_else(|| {
+                Err(format!(
+                    "every name for '{name}' in '{}' is taken, so it wasn't saved.",
+                    self.shown(&self.real)
+                ))
+            })
     }
 
     fn vacant(&self, dest: &Path) -> Result<(), String> {
@@ -215,24 +239,32 @@ impl SaveTarget {
         }
     }
 
-    fn write(&self, dest: &Path, bytes: &[u8]) -> Result<String, String> {
-        let shown = self.shown(dest);
-        let failed = |e: WriteError| match e {
-            WriteError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                self.vacant(dest).err().unwrap_or_else(|| e.to_string())
-            }
-            WriteError::Config => e.to_string(),
-            WriteError::Io(e) => format!("could not save '{shown}': {e}"),
-        };
+    fn make_folder(&self, dir: &Path) -> Result<(), String> {
+        config_guard::create_dirs(&self.roots, dir).map_err(|e| self.failed(dir, e))
+    }
+
+    /// Write `bytes` at `dest`, creating its folders: replacing a file there
+    /// only when asked to overwrite.
+    fn put(&self, dest: &Path, bytes: &[u8]) -> Result<String, String> {
         if let Some(parent) = dest.parent() {
-            config_guard::create_dirs(&self.roots, parent).map_err(failed)?;
+            self.make_folder(parent)?;
         }
         match self.overwrite {
             true => config_guard::write(&self.roots, dest, bytes),
             false => config_guard::create_new(&self.roots, dest, bytes),
         }
-        .map_err(failed)?;
-        Ok(shown)
+        .map_err(|e| self.failed(dest, e))?;
+        Ok(self.shown(dest))
+    }
+
+    fn failed(&self, dest: &Path, e: WriteError) -> String {
+        match e {
+            WriteError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.vacant(dest).err().unwrap_or_else(|| e.to_string())
+            }
+            WriteError::Config => e.to_string(),
+            WriteError::Io(e) => format!("could not save '{}': {e}", self.shown(dest)),
+        }
     }
 
     /// `path` as the agent names it: inside the workspace, relative to it.
@@ -246,9 +278,51 @@ impl SaveTarget {
     }
 }
 
-/// The last part of `name`, never a way up or out.
-fn own_name(path: &Path) -> String {
-    path.file_name()
+/// `save` applied to each of `files` in turn: where each was saved, or why
+/// one wasn't and which were saved before it.
+fn each_saved(
+    files: &[SaveFile],
+    save: impl Fn(usize, &SaveFile) -> Result<String, String>,
+) -> Result<Vec<String>, String> {
+    files
+        .iter()
+        .enumerate()
+        .try_fold(Vec::new(), |mut saved, (i, file)| {
+            let path = save(i, file).map_err(|e| match saved.is_empty() {
+                true => e,
+                false => format!("{e} Saved before it: {}.", saved.join(", ")),
+            })?;
+            saved.push(path);
+            Ok(saved)
+        })
+}
+
+/// The names `files` keep in a folder: their own, numbered past one an
+/// earlier file of the call took.
+fn distinct_names(files: &[SaveFile]) -> Vec<String> {
+    files.iter().fold(Vec::new(), |mut names, file| {
+        let own = own_name(&file.name);
+        let name = candidates(&own)
+            .find(|candidate| !names.contains(candidate))
+            .unwrap_or_else(|| own.clone());
+        names.push(name);
+        names
+    })
+}
+
+/// How many numbered names a file saved into a folder tries.
+const MAX_NUMBERED: usize = 1000;
+
+/// `name`, then `name-2`, `name-3`, …: the names a file saved into a folder
+/// tries in turn.
+fn candidates(name: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(name.to_string()).chain((2..=MAX_NUMBERED).map(|n| numbered_name(name, n)))
+}
+
+/// The last part of `path`, never a way up or out.
+fn own_name(path: impl AsRef<Path>) -> String {
+    path.as_ref()
+        .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string())
 }
@@ -492,7 +566,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_folder_keeps_the_file_s_own_name_and_several_files_are_numbered() {
+    async fn a_folder_keeps_the_file_s_own_name_numbered_past_one_already_there() {
         let (_dir, ws, _, folders) = workspace();
         std::fs::create_dir(ws.join("v3")).unwrap();
         let one = save(
@@ -510,7 +584,25 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(many, ["stills/image-1.png", "stills/image-2.png"]);
+        assert_eq!(many, ["stills/image.png", "stills/image-2.png"]);
+        let more = save(
+            &folders,
+            json!({ "save_to": "stills" }),
+            vec![file("image.png", b"3")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(more, ["stills/image-3.png"]);
+        let replaced = save(
+            &folders,
+            json!({ "save_to": "stills/", "overwrite": true }),
+            vec![file("image.png", b"4"), file("image.png", b"5")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(replaced, ["stills/image.png", "stills/image-2.png"]);
+        assert_eq!(std::fs::read(ws.join("stills/image-2.png")).unwrap(), b"5");
+        assert_eq!(std::fs::read(ws.join("stills/image-3.png")).unwrap(), b"3");
         let named = save(
             &folders,
             json!({ "save_to": "shots/shot.png" }),
@@ -576,9 +668,10 @@ mod tests {
             vec![file("clip.mp4", b"new")],
         )
         .await
-        .unwrap_err();
-        assert!(into_folder.contains("already exists"), "{into_folder}");
+        .unwrap();
+        assert_eq!(into_folder, ["v3/clip-2.mp4"]);
         assert_eq!(std::fs::read(ws.join("v3/clip.mp4")).unwrap(), b"original");
+        assert_eq!(std::fs::read(ws.join("v3/clip-2.mp4")).unwrap(), b"new");
 
         save(
             &folders,
@@ -635,16 +728,19 @@ mod tests {
         let (_dir, ws, _, folders) = workspace();
         crate::artifacts::store::install_test_global_store();
         let agent = "saves-generated-video";
-        let tool = SavesOutput::new(
-            super::super::video_gen::VideoGenerationTool::new(
-                std::sync::Arc::new(Makes(b"\0\0\0\x20ftypisom".to_vec())),
+        let generating = |folders: SaveFolders| {
+            SavesOutput::new(
+                super::super::video_gen::VideoGenerationTool::new(
+                    std::sync::Arc::new(Makes(b"\0\0\0\x20ftypisom".to_vec())),
+                    agent,
+                    crate::llm::video::AspectRatio::Landscape,
+                    None,
+                ),
+                folders,
                 agent,
-                crate::llm::video::AspectRatio::Landscape,
-                None,
-            ),
-            folders,
-            agent,
-        );
+            )
+        };
+        let tool = generating(folders);
         assert!(tool.input_schema()["properties"]["save_to"].is_object());
         assert_eq!(
             tool.reach(&json!({ "prompt": "p" })),
@@ -662,17 +758,22 @@ mod tests {
         );
         assert!(tool.description().contains("pass `save_to`"));
 
-        let made = tool
-            .execute(json!({ "prompt": "a tower bridge flyover", "save_to": "v3/" }))
-            .await
-            .unwrap();
-        assert!(made.success, "{:?}", made.error);
-        assert_eq!(made.output[SAVED_TO_KEY], json!(["v3/video.mp4"]));
-        assert!(made.output[GENERATED_IMAGES_KEY][0]["artifact_id"].is_string());
-        assert_eq!(
-            std::fs::read(ws.join("v3/video.mp4")).unwrap(),
-            b"\0\0\0\x20ftypisom"
-        );
+        for (prompt, saved) in [
+            ("a tower bridge flyover", "v3/video.mp4"),
+            ("the same, at dusk", "v3/video-2.mp4"),
+        ] {
+            let made = tool
+                .execute(json!({ "prompt": prompt, "save_to": "v3/" }))
+                .await
+                .unwrap();
+            assert!(made.success, "{:?}", made.error);
+            assert_eq!(made.output[SAVED_TO_KEY], json!([saved]));
+            assert!(made.output[GENERATED_IMAGES_KEY][0]["artifact_id"].is_string());
+            assert_eq!(
+                std::fs::read(ws.join(saved)).unwrap(),
+                b"\0\0\0\x20ftypisom"
+            );
+        }
 
         let again = tool
             .execute(json!({ "prompt": "again", "save_to": "v3/video.mp4" }))
@@ -681,8 +782,8 @@ mod tests {
         assert!(!again.success);
         assert!(again.error.unwrap().contains("already exists"));
 
-        let late = tool
-            .execute(json!({ "prompt": "into a folder", "save_to": "v3/" }))
+        let late = generating(SaveFolders::new(vec![ws.clone()], || 4))
+            .execute(json!({ "prompt": "too long a clip", "save_to": "v3/" }))
             .await
             .unwrap();
         assert!(late.success);
@@ -690,6 +791,11 @@ mod tests {
         assert!(late.output["save_error"]
             .as_str()
             .unwrap()
+            .contains("over the 4 B limit"));
+        assert!(late.output["save_error"]
+            .as_str()
+            .unwrap()
             .contains("still staged"));
+        assert!(!ws.join("v3/video-3.mp4").exists());
     }
 }

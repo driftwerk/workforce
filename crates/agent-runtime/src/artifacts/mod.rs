@@ -22,8 +22,8 @@ pub mod types;
 
 pub use blob::{stage_blob, value_to_text, CLIPPED_ARTIFACT_KIND};
 pub use resolve::{
-    read_session_scoped, resolve_bytes_input, resolve_rows_input, session_scoped_size,
-    BytesRequest, ResolvedBytes, Rows, RowsRequest,
+    read_session_scoped, resolve_bytes_input, resolve_rows_input, session_scoped_metadata,
+    session_scoped_size, BytesRequest, ResolvedBytes, Rows, RowsRequest,
 };
 pub use store::{
     global_store, maybe_store, set_global_store, ArtifactStore, FsArtifactStore, ATTACHMENT_TTL,
