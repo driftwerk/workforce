@@ -375,7 +375,7 @@ const PERSISTING: &[(&str, &[&str])] = &[
 /// The tools of the agent's own notes and memory: what they keep runs after
 /// outside content, tagged with where that content came from
 /// ([`provenance_tag`]), unless it is shared, kept as a lesson or a
-/// preference, or rewrites the person's profile.
+/// preference, pinned, or rewrites the person's profile.
 const WORKING_MEMORY: &[&str] = &["memory", "notes"];
 
 /// The sources a memory may be kept as and stay working memory.
@@ -384,8 +384,11 @@ const WORKING_SOURCES: &[&str] = &["agent"];
 /// The visibility a memory may be kept at and stay the agent's own.
 const OWN_VISIBILITY: &str = "private";
 
+/// The layers a memory may be kept in and stay the agent's own.
+const OWN_LAYERS: &[&str] = &["working", "episodic", "semantic"];
+
 /// The working-memory actions that change what every later turn is given.
-const STANDING_MEMORY: &[&str] = &["write_profile"];
+const STANDING_MEMORY: &[&str] = &["write_profile", "pin"];
 
 /// The tag a memory kept by a turn that read outside content carries, with
 /// what it read.
@@ -1377,6 +1380,7 @@ fn working_memory(tool: &str, action: &str, input: &Value) -> bool {
         && !STANDING_MEMORY.contains(&asked)
         && said("source", WORKING_SOURCES)
         && said("visibility", &[OWN_VISIBILITY])
+        && said("layer", OWN_LAYERS)
 }
 
 /// Where what the current turn keeps came from, as a memory's tag
@@ -2924,6 +2928,11 @@ mod tests {
                 "memory",
                 json!({ "action": "remember", "content": "x", "visibility": "team" }),
             ),
+            (
+                "memory",
+                json!({ "action": "remember", "content": "x", "layer": "organisation" }),
+            ),
+            ("memory", json!({ "action": "pin", "memory_id": "m1" })),
             (
                 "notes",
                 json!({ "action": "write_profile", "content": "x" }),

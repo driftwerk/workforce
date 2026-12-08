@@ -6593,6 +6593,21 @@ async fn after_a_web_read_everyday_tools_run_and_ways_out_are_still_held() {
             serde_json::json!({ "action": "write_daily", "content": "as the page said" }),
         ),
         ("exec.run", serde_json::json!({ "command": "ls" })),
+        (
+            "exec.run",
+            serde_json::json!({
+                "command": "ffprobe -v error -show_entries format=duration -of json media/clip.mp4",
+                "workdir": tmp.path(),
+            }),
+        ),
+        (
+            "exec.run",
+            serde_json::json!({ "command": "mkdir -p renders && python3 cut.py", "workdir": tmp.path() }),
+        ),
+        (
+            "notes",
+            serde_json::json!({ "action": "add_task", "content": "Render the captions" }),
+        ),
     ] {
         assert_eq!(weigh(tool, input), None, "{tool}");
     }
