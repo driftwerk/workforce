@@ -15,13 +15,14 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+use workforce_common::oversight::Level;
 
 use super::{Desk, DeskError};
 use crate::crew::{self, By, Event, Kind, Party, PartyKind};
 use crate::engine::{Deliver, Steer};
 use crate::line::{
     self, Asked, Call, Delivery, LineAction, LineKind, LineMessage, LineRun, Reach, Refusal, Send,
-    Steering, Target, Wait, When,
+    Stance, Steering, Target, Wait, When,
 };
 use crate::line_store::NotAnswered;
 use crate::model::{DeskEvent, Origin, SessionState, SessionView};
@@ -36,9 +37,8 @@ pub(crate) struct Lines {
     /// When the person last spoke to each session (a prompt, the composer,
     /// an answer to its question).
     spoke: HashMap<Uuid, DateTime<Utc>>,
-    /// Questions a tool call is waiting on the answer of, until when: the
-    /// answer goes back as the call's result, not as a message.
-    waiting: HashMap<Uuid, Instant>,
+    /// Questions sessions wait on the answer of, until when.
+    waiting: HashMap<Uuid, Waited>,
     /// Sessions with messages waiting for them.
     pending: HashSet<Uuid>,
     /// Sessions whose Desk plugin was heard from: it takes their messages.
@@ -80,6 +80,31 @@ pub(crate) struct Lines {
     /// server or rollout showed one. There a marker that never comes back
     /// shows a message that never went in.
     prompted: HashSet<Uuid>,
+    /// What each session was last told of who answers it on "desk": a
+    /// change is said with its next call's result.
+    told: HashMap<Uuid, Stance>,
+}
+
+/// A question its session waits on.
+#[derive(Debug, Clone, Copy)]
+struct Waited {
+    /// Until when: whoever takes it up (the overseer giving it to the
+    /// person) finds it still waited on, not gone ahead.
+    until: Instant,
+    /// Whether a tool call takes its answer as its result: else the call
+    /// came back at once (its boss won't answer), and an answer goes to
+    /// the session as a message.
+    call: bool,
+}
+
+impl Waited {
+    fn by_call(until: Instant) -> Self {
+        Self { until, call: true }
+    }
+
+    fn live(&self) -> bool {
+        self.until > Instant::now()
+    }
 }
 
 /// A hand-off as Desk saw it go.
@@ -243,13 +268,6 @@ const WAKE_AFTER: chrono::Duration = chrono::Duration::milliseconds(100);
 const DRAFT_LOOK_EVERY: chrono::Duration = chrono::Duration::seconds(5);
 /// How many thread rows a page holds at most.
 const THREAD_MAX: i64 = 200;
-/// What a session the person took back from its boss is told as it tells
-/// Desk something: kept, but nobody at Desk answers it now.
-pub(crate) const TAKEN_BACK_NOTE: &str =
-    "Desk no longer runs this session: the person took it back \
-    and runs it themselves. This is kept, but nobody at Desk answers it; send Desk no more \
-    reports or questions, and talk to the person (to: \"you\").";
-
 impl Desk {
     /// Which sessions may message each other.
     pub fn line_reach(&self) -> Reach {
@@ -394,6 +412,72 @@ impl Desk {
             })
             .map(|b| Party::manager(&b, &self.boss_name(&b)))
             .or_else(|| self.line_overseer(me.group.as_ref().map(|g| g.id.as_str())))
+    }
+
+    /// Who answers what `me` asks "desk", and how far its boss goes: none
+    /// while its boss's level isn't known here.
+    fn stance_of(&self, me: &SessionView) -> Option<Stance> {
+        Some(match self.session_overseer(me) {
+            None => Stance::Person,
+            Some(_) if self.taken_back(me.id) => Stance::TakenBack,
+            Some(boss) => {
+                let (level, takes_questions) = self.boss_runs_at(&boss.id, me.id)?;
+                Stance::Boss {
+                    name: boss.name,
+                    level,
+                    takes_questions,
+                }
+            }
+        })
+    }
+
+    /// The level the boss `agent` runs session `id` at now, and whether it
+    /// takes a turn for what sessions ask it: this hub's own as the hub
+    /// said last; one served from a grant at its grant's (Act fully only
+    /// while it is judged unbound), its home deciding what it takes.
+    fn boss_runs_at(&self, agent: &str, id: Uuid) -> Option<(Level, bool)> {
+        if !crate::grant::is_served(agent) {
+            return self
+                .bosses()
+                .into_iter()
+                .find(|b| b.agent == agent)
+                .and_then(|b| Some((Level::parse(&b.level)?, b.takes_questions)));
+        }
+        let grant = self.grant_live(&self.grant_group_of(id)?).ok()?;
+        let level = match Level::parse(grant.level.as_str())? {
+            Level::Full if !self.full_of(agent).unbound => Level::Act,
+            level => level,
+        };
+        Some((level, true))
+    }
+
+    /// Who answers what session `caller` asks "desk" now
+    /// ([`Self::stance_of`]).
+    pub fn line_stance(&self, caller: Uuid) -> Option<Stance> {
+        self.stance_of(&self.view(caller).ok()?)
+    }
+
+    /// [`Self::line_stance`], as `caller` is told it as its tools are
+    /// listed: a change from it is said with a later call's result.
+    pub fn line_stance_told(&self, caller: Uuid) -> Option<Stance> {
+        let stance = self.line_stance(caller)?;
+        self.0
+            .state
+            .lock()
+            .lines
+            .told
+            .insert(caller, stance.clone());
+        Some(stance)
+    }
+
+    /// Who answers `caller` now, when that isn't what it was last told.
+    fn line_stance_changed(&self, caller: Uuid) -> Option<Stance> {
+        let now = self.line_stance(caller)?;
+        let mut st = self.0.state.lock();
+        (st.lines.told.get(&caller) != Some(&now)).then(|| {
+            st.lines.told.insert(caller, now.clone());
+            now
+        })
     }
 
     /// The group a line message is its session's: its sender's when that
@@ -1130,7 +1214,7 @@ impl Desk {
                 .lock()
                 .lines
                 .waiting
-                .insert(m.id, Instant::now() + *wait);
+                .insert(m.id, Waited::by_call(Instant::now() + *wait));
         }
         match &from {
             Sender::Session(id) => {
@@ -1426,7 +1510,12 @@ impl Desk {
         wait: Duration,
         until: Instant,
     ) -> Result<Option<LineMessage>, LineError> {
-        self.0.state.lock().lines.waiting.insert(ask, until);
+        self.0
+            .state
+            .lock()
+            .lines
+            .waiting
+            .insert(ask, Waited::by_call(until));
         let mut rx = self.0.events.subscribe();
         // Set aside between the plugin's polls: its event has gone by.
         if self.set_aside(ask).await {
@@ -1528,8 +1617,63 @@ impl Desk {
     /// Runs one of the line's tools for the session `caller`: the result a
     /// tool returns, or the words of its error. `step` is how long one
     /// request may wait for an answer (Desk's plugin keeps asking, through
-    /// [`Self::line_await`], while the result says `more`).
+    /// [`Self::line_await`], while the result says `more`). A result says
+    /// who answers it on "desk" (`desk_now`) when that changed since it
+    /// was last told.
     pub async fn line_call(
+        &self,
+        caller: Uuid,
+        name: &str,
+        input: &Value,
+        step: Option<Duration>,
+    ) -> Result<Value, String> {
+        let result = self.line_call_now(caller, name, input, step).await?;
+        Ok(self.told_now(caller, result))
+    }
+
+    /// `result`, saying who answers `caller` on "desk" (`desk_now`) when
+    /// that changed since it was last told.
+    fn told_now(&self, caller: Uuid, mut result: Value) -> Value {
+        if let Value::Object(fields) = &mut result {
+            if let Some(now) = self.line_stance_changed(caller) {
+                fields.insert("desk_now".into(), now.said().into());
+            }
+        }
+        result
+    }
+
+    /// What `caller`'s ask `m` returns at once when it is to a boss that
+    /// won't answer it: no call takes its answer then.
+    fn unanswered_ask(&self, caller: Uuid, m: &LineMessage) -> Option<Value> {
+        let said = (m.to.kind == PartyKind::Manager)
+            .then(|| self.line_stance(caller))
+            .flatten()?
+            .unanswered()?;
+        self.no_call_waits(m.id);
+        Some(json!({ "pending": said, "id": m.id, "more": false }))
+    }
+
+    /// What `caller`'s ask `m` returns ([`Self::ask_result`]), with the
+    /// level of the boss it asked.
+    fn ask_said(
+        &self,
+        caller: Uuid,
+        m: &LineMessage,
+        answer: Option<&LineMessage>,
+        more: bool,
+    ) -> Value {
+        let mut result = Self::ask_result(m, answer, more);
+        let level = (m.to.kind == PartyKind::Manager)
+            .then(|| self.line_stance(caller))
+            .flatten()
+            .and_then(|s| s.level());
+        if let (Value::Object(fields), Some(level)) = (&mut result, level) {
+            fields.insert("level".into(), level.into());
+        }
+        result
+    }
+
+    async fn line_call_now(
         &self,
         caller: Uuid,
         name: &str,
@@ -1574,6 +1718,9 @@ impl Desk {
                     )
                     .await
                     .map_err(say)?;
+                if let Some(at_once) = self.unanswered_ask(caller, &m) {
+                    return Ok(at_once);
+                }
                 let now = wait.min(step.unwrap_or(wait));
                 let answer = self
                     .line_wait_answer(m.id, now, Instant::now() + wait)
@@ -1584,7 +1731,7 @@ impl Desk {
                     true => self.line_waited_out(m).await,
                     false => m,
                 };
-                Ok(Self::ask_result(&m, answer.as_ref(), more))
+                Ok(self.ask_said(caller, &m, answer.as_ref(), more))
             }
             Call::Tell { to, text } => {
                 let to = line::target_of(&to, &sessions).map_err(|r| r.to_string())?;
@@ -1599,16 +1746,17 @@ impl Desk {
                     )
                     .await
                     .map_err(say)?;
-                // Taken back from its boss, it is the person's: what it
-                // tells Desk is kept, and nobody answers it.
+                // A boss that won't answer it (it only watches, or the
+                // person took the session back) keeps what it is told.
                 let note = match m.delivery {
                     Delivery::Held => Some(format!(
                         "{} is stopped; it gets this when it runs again.",
                         m.to.name
                     )),
-                    _ if m.to.kind == PartyKind::Manager && self.taken_back(caller) => {
-                        Some(TAKEN_BACK_NOTE.to_string())
-                    }
+                    _ if m.to.kind == PartyKind::Manager => self
+                        .line_stance(caller)
+                        .filter(|s| s.unanswered().is_some())
+                        .map(|s| s.said()),
                     _ => None,
                 };
                 Ok(json!({ "id": m.id, "delivery": m.delivery, "note": note }))
@@ -1670,10 +1818,10 @@ impl Desk {
                             })
                         })
                         .collect();
-                let desk = match self.session_overseer(me) {
-                    Some(o) => format!("{}, the person's overseer: to \"desk\"", o.name),
-                    None => "No overseer answers here: \"desk\" reaches the person".into(),
-                };
+                let desk = self.stance_of(me).map_or_else(
+                    || "\"desk\" reaches the person's overseer".to_string(),
+                    |s| s.said(),
+                );
                 Ok(json!({
                     "desk": desk,
                     "you": "The person: to \"you\"",
@@ -1701,6 +1849,10 @@ impl Desk {
             .flatten()
             .filter(|m| m.from_session() == Some(caller) && m.kind == LineKind::Ask)
             .ok_or_else(|| Refusal::NoSuchAsk(ask).to_string())?;
+        // Its boss stopped answering while it waited: it comes back now.
+        if let Some(at_once) = self.unanswered_ask(caller, &m) {
+            return Ok(self.told_now(caller, at_once));
+        }
         let until = self
             .0
             .state
@@ -1708,8 +1860,7 @@ impl Desk {
             .lines
             .waiting
             .get(&ask)
-            .copied()
-            .unwrap_or_else(Instant::now);
+            .map_or_else(Instant::now, |w| w.until);
         let left = until.saturating_duration_since(Instant::now());
         let now = left.min(step);
         let answer = self
@@ -1721,7 +1872,7 @@ impl Desk {
             true => self.line_waited_out(m).await,
             false => m,
         };
-        Ok(Self::ask_result(&m, answer.as_ref(), more))
+        Ok(self.told_now(caller, self.ask_said(caller, &m, answer.as_ref(), more)))
     }
 
     /// No tool call waits on `ask` any more: the session goes on without
@@ -1760,7 +1911,7 @@ impl Desk {
                 .lines
                 .waiting
                 .iter()
-                .filter(|(_, until)| **until <= now)
+                .filter(|(_, w)| w.until <= now)
                 .map(|(id, _)| *id)
                 .collect();
             for id in &gone {
@@ -1842,10 +1993,10 @@ impl Desk {
             .lines
             .waiting
             .values()
-            .any(|until| *until > now)
+            .any(|w| w.until > now)
     }
 
-    /// Whether a tool call still waits on the question `ask`.
+    /// Whether the question `ask` is still waited on.
     fn waited_on_ask(&self, ask: Uuid) -> bool {
         self.0
             .state
@@ -1853,7 +2004,7 @@ impl Desk {
             .lines
             .waiting
             .get(&ask)
-            .is_some_and(|until| *until > Instant::now())
+            .is_some_and(Waited::live)
     }
 
     /// Whether the answer `m` is one a tool call still waits on.
@@ -1861,7 +2012,16 @@ impl Desk {
         let st = self.0.state.lock();
         m.in_reply_to
             .and_then(|a| st.lines.waiting.get(&a))
-            .is_some_and(|until| *until > Instant::now())
+            .is_some_and(|w| w.call && w.live())
+    }
+
+    /// No tool call takes the answer to `ask` now: it came back at once,
+    /// its boss won't answer. It is still waited on for the person to be
+    /// given it, and their answer goes to its session as a message.
+    fn no_call_waits(&self, ask: Uuid) {
+        if let Some(w) = self.0.state.lock().lines.waiting.get_mut(&ask) {
+            w.call = false;
+        }
     }
 
     /// Takes everything waiting for `caller`, as its `inbox` tool reads it.
@@ -2716,6 +2876,7 @@ impl Desk {
         st.lines.skipped.remove(&id);
         st.lines.typing.remove(&id);
         st.lines.wakes.remove(&id);
+        st.lines.told.remove(&id);
         st.lines
             .for_you
             .retain(|_, m| m.from_session() != Some(id) && m.to_session() != Some(id));

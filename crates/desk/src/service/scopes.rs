@@ -26,6 +26,9 @@ pub struct Boss {
     /// `watch`, `suggest`, `act`, or `full` (Act fully, while it is in
     /// force: the hub says `act` for one whose budget lapsed).
     pub level: String,
+    /// Whether it takes a turn for what sessions ask it: else their
+    /// questions go straight to the person.
+    pub takes_questions: bool,
 }
 
 #[derive(Debug, Default)]
@@ -360,6 +363,7 @@ impl Desk {
                 name: o.name,
                 scope: Scope::Ungrouped,
                 level: o.level,
+                takes_questions: true,
             })
             .into_iter()
             .collect()
