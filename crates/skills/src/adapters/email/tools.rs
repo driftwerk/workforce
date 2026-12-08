@@ -44,7 +44,8 @@ use super::session::MailSession;
 
 use crate::adapters::outbound_mail::{assemble, MailPart};
 use crate::adapters::utils::{
-    artifact_attachments_schema, coerce_to_id_string, coerce_to_u64, resolve_artifact_attachments,
+    artifact_attachments_schema, coerce_to_id_string, coerce_to_u64, format_size,
+    resolve_artifact_attachments,
 };
 
 // ── Shared state types ──────────────────────────────────────────────
@@ -300,17 +301,6 @@ fn text_preview(text: &str, max_chars: usize) -> String {
             }
         }
         format!("{}…", &trimmed[..end])
-    }
-}
-
-/// Format a byte size as human-readable.
-fn format_size(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -1278,7 +1268,7 @@ fn attachment_summary(part: &MimePart) -> serde_json::Value {
         "part": part.part,
         "filename": part.filename,
         "mime_type": part.mime_type,
-        "size": format_size(part.data.len()),
+        "size": format_size(part.data.len() as u64),
         "size_bytes": part.data.len(),
     });
     if part.inline {
@@ -2896,7 +2886,7 @@ impl Tool for EmailForwardTool {
             return Ok(ToolResult::failure(
                 format!(
                     "Total attachment size ({}) exceeds the {} MB limit — set include_attachments=false to forward without attachments",
-                    format_size(total_att_bytes),
+                    format_size(total_att_bytes as u64),
                     MAX_FORWARD_ATTACHMENT_BYTES / (1024 * 1024),
                 ),
                 start.elapsed().as_millis() as u64,
@@ -3806,13 +3796,6 @@ mod tests {
         let result = truncate_body(&long);
         assert!(result.contains("[truncated"));
         assert!(result.contains(&format!("{}", MAX_BODY_CHARS + 100)));
-    }
-
-    #[test]
-    fn test_format_size() {
-        assert_eq!(format_size(500), "500 B");
-        assert_eq!(format_size(1536), "1.5 KB");
-        assert_eq!(format_size(1_572_864), "1.5 MB");
     }
 
     #[test]
