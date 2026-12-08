@@ -158,6 +158,23 @@ impl Level {
         }
     }
 
+    /// The level `s` names, as [`Self::as_str`] spells it.
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Watch, Self::Suggest, Self::Act, Self::Full]
+            .into_iter()
+            .find(|l| l.as_str() == s)
+    }
+
+    /// Its name as Desk shows it: "Watch", "Suggest", "Act", "Act fully".
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Watch => "Watch",
+            Self::Suggest => "Suggest",
+            Self::Act => "Act",
+            Self::Full => "Act fully",
+        }
+    }
+
     /// Whether it acts on its own: `act`, or `full` (which acts as `act`
     /// wherever Act fully doesn't reach).
     pub fn acts(self) -> bool {
@@ -1140,22 +1157,9 @@ impl Oversight {
         let root = table(Some(value), "overseeing the crew")?;
         let level = match root.and_then(|t| t.get("level")) {
             None => d.level,
-            Some(Value::String(s)) => match s.trim() {
-                "watch" => Level::Watch,
-                "suggest" => Level::Suggest,
-                "act" => Level::Act,
-                "full" => Level::Full,
-                _ => return Err(
-                    "How much the overseer does on its own must be watch, suggest, act or full."
-                        .into(),
-                ),
-            },
-            Some(_) => {
-                return Err(
-                    "How much the overseer does on its own must be watch, suggest, act or full."
-                        .into(),
-                )
-            }
+            Some(v) => v.as_str().map(str::trim).and_then(Level::parse).ok_or(
+                "How much the overseer does on its own must be watch, suggest, act or full.",
+            )?,
         };
         let scope = match root.and_then(|t| t.get("group")) {
             None => Scope::Ungrouped,

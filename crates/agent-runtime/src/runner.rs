@@ -719,6 +719,24 @@ async fn emit_tool_check_in(tool: &str, elapsed: Duration) {
     let _ = tx.send(ProgressEvent::CheckIn { note }).await;
 }
 
+/// What `response` spent, as a progress event: its tokens on its model, and
+/// whether a subscription paid for the call.
+fn usage_event(response: &LlmResponse) -> ProgressEvent {
+    let usage = &response.usage;
+    ProgressEvent::Usage {
+        model: response.model.clone(),
+        tokens: workforce_common::cost::TokenCounts {
+            input: u64::from(usage.input_tokens),
+            output: u64::from(usage.output_tokens),
+            cache_creation: u64::from(usage.cache_creation_input_tokens),
+            cache_read: u64::from(usage.cache_read_input_tokens),
+        },
+        plan: CURRENT_SERVED
+            .try_with(|log| log.served().is_some())
+            .unwrap_or(false),
+    }
+}
+
 /// `45s` / `3m 05s` / `1h 30m`. Matches the hub's `human_dur`, and is used by
 /// every elapsed the runner renders, so one turn never shows the human three
 /// different spellings of the same duration.
@@ -1613,6 +1631,28 @@ pub enum ProgressEvent {
     /// A file a tool delivered into the live Desk turn, which the turn's
     /// surface shows in it.
     File(workforce_common::channels::desk::DeskFile),
+    /// A step of the coding session a long-running tool drives, for a
+    /// surface that shows the session's own actions.
+    Session(SessionEvent),
+    /// What one model call spent, on `model`; `plan` when a subscription paid.
+    Usage {
+        model: String,
+        tokens: workforce_common::cost::TokenCounts,
+        plan: bool,
+    },
+    /// A live Desk turn's card as it stands, folded by the turn's relay.
+    Progress(workforce_common::channels::desk::TurnProgress),
+}
+
+/// What a coding session driven by a tool did, as its own stream says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// Action `id` began: what it does, as a person reads it.
+    Began { id: String, action: String },
+    /// Action `id` ended.
+    Ended { id: String, ok: bool },
+    /// The session's plan, as it now stands.
+    Planned(Vec<(String, workforce_common::channels::desk::PlanState)>),
 }
 
 /// A follow-up user message absorbed into a run, reported on [`RunResult`]
@@ -5869,6 +5909,7 @@ impl AgentRunner {
                 has_tool_use: response.has_tool_use(),
                 stop_reason: format!("{:?}", response.stop_reason),
             });
+            let _ = progress_tx.send(usage_event(&response)).await;
             last_observed =
                 ObservedRound::capture(&response.usage, messages.len()).or(last_observed);
 
@@ -11298,6 +11339,9 @@ mod tests {
                 ProgressEvent::Snapshot(_) => "snapshot",
                 ProgressEvent::File(_) => "file",
                 ProgressEvent::OutsideContent { .. } => "outside_content",
+                ProgressEvent::Session(_) => "session",
+                ProgressEvent::Usage { .. } => "usage",
+                ProgressEvent::Progress(_) => "progress",
             })
             .collect();
 

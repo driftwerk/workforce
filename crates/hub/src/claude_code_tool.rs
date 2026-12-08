@@ -198,12 +198,12 @@ impl Tool for ClaudeCodeTool {
             description: "coding.claude",
             resume: crate::mcp_gate::RouteResume::Nowhere,
         };
-        let run = claude_code::run_with_retry(
+        let run = claude_code::run_with_subactivity(
             &config,
             self.service.vault.as_deref(),
             self.service.global_vault.as_deref(),
             None,
-            None,
+            self.name(),
         )
         .await
         .inspect(|result| {

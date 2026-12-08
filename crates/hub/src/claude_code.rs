@@ -3023,7 +3023,7 @@ fn progress_events_of(event: &serde_json::Value, round: &mut u32) -> Vec<Progres
                 .into_iter()
                 .flatten();
             std::iter::once(ProgressEvent::LlmCall { round: *round })
-                .chain(blocks.filter_map(|block| {
+                .chain(blocks.flat_map(|block| {
                     match block.get("type").and_then(|t| t.as_str()).unwrap_or("") {
                         "text" => block
                             .get("text")
@@ -3031,23 +3031,38 @@ fn progress_events_of(event: &serde_json::Value, round: &mut u32) -> Vec<Progres
                             .filter(|t| !t.is_empty())
                             .map(|text| ProgressEvent::Response {
                                 text: text.to_string(),
-                            }),
+                            })
+                            .into_iter()
+                            .collect(),
                         "tool_use" => {
                             let name = block
                                 .get("name")
                                 .and_then(|n| n.as_str())
                                 .unwrap_or("unknown");
-                            Some(ProgressEvent::ToolStart {
+                            std::iter::once(ProgressEvent::ToolStart {
                                 name: format!("claude:{name}"),
                                 round: *round,
                                 detail: summarize_tool_input(name, block.get("input")),
                             })
+                            .chain(
+                                crate::session_feed::claude_tool_use(block)
+                                    .map(ProgressEvent::Session),
+                            )
+                            .collect()
                         }
-                        _ => None,
+                        _ => Vec::new(),
                     }
                 }))
                 .collect()
         }
+        "user" => event
+            .pointer("/message/content")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(crate::session_feed::claude_tool_result)
+            .map(ProgressEvent::Session)
+            .collect(),
         "result" => {
             let count =
                 |pointer: &str| event.pointer(pointer).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
@@ -3187,12 +3202,26 @@ pub async fn run_with_subactivity(
     cancel: Option<CancellationToken>,
     source: &str,
 ) -> Result<ClaudeCodeResult> {
+    with_subactivity(source, |inner| {
+        run_with_retry(config, vault, global_vault, cancel, Some(inner))
+    })
+    .await
+}
+
+/// Run `work` with a progress sender of its own, its events bridged onto the
+/// current agent turn as `source`'s nested activity (see
+/// [`bridge_subactivity`]), so a CLI driven from inside a tool shows what it
+/// is doing.
+pub async fn with_subactivity<T, Fut>(
+    source: &str,
+    work: impl FnOnce(tokio::sync::mpsc::Sender<ProgressEvent>) -> Fut,
+) -> T
+where
+    Fut: std::future::Future<Output = T>,
+{
     let (inner_tx, inner_rx) = tokio::sync::mpsc::channel(64);
     let outer = workforce_agent::runner::current_progress_tx();
-    let (result, _) = tokio::join!(
-        run_with_retry(config, vault, global_vault, cancel, Some(inner_tx)),
-        bridge_subactivity(source, inner_rx, outer),
-    );
+    let (result, _) = tokio::join!(work(inner_tx), bridge_subactivity(source, inner_rx, outer));
     result
 }
 
@@ -3224,13 +3253,21 @@ pub async fn bridge_subactivity(
     use workforce_agent::runner::ProgressEvent;
 
     while let Some(event) = inner_rx.recv().await {
-        if let Some(detail) = subactivity_detail(&event) {
-            if let Some(tx) = &outer {
-                // Drop on full/closed: never block the stream we're reporting on.
-                let _ = tx.try_send(ProgressEvent::SubActivity {
-                    source: source.to_string(),
-                    detail,
-                });
+        let Some(tx) = &outer else {
+            continue;
+        };
+        // Drop on full/closed: never block the stream we're reporting on.
+        match event {
+            ProgressEvent::Session(_) => {
+                let _ = tx.try_send(event);
+            }
+            event => {
+                if let Some(detail) = subactivity_detail(&event) {
+                    let _ = tx.try_send(ProgressEvent::SubActivity {
+                        source: source.to_string(),
+                        detail,
+                    });
+                }
             }
         }
     }
@@ -5898,5 +5935,42 @@ pub(crate) mod tests {
         let items = extract_json_array(r#"déjà → [{"claim":"café ☕"}] ✓"#);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["claim"], "café ☕");
+    }
+}
+
+#[cfg(test)]
+mod session_feed_tests {
+    use super::*;
+    use workforce_agent::runner::SessionEvent;
+
+    /// A coding round's tool call reads as the step it reports and as its
+    /// session's action, and the result that answers it ends that action.
+    #[test]
+    fn a_coding_round_s_tool_call_and_its_result_feed_its_session() {
+        let mut round = 0;
+        let called = progress_events_of(
+            &serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "npm test"}},
+            ]}}),
+            &mut round,
+        );
+        assert!(matches!(
+            called.as_slice(),
+            [
+                ProgressEvent::LlmCall { .. },
+                ProgressEvent::ToolStart { name, .. },
+                ProgressEvent::Session(SessionEvent::Began { id, action }),
+            ] if name == "claude:Bash" && id == "t1" && action == "Ran npm test"
+        ));
+        let answered = progress_events_of(
+            &serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": false},
+            ]}}),
+            &mut round,
+        );
+        assert!(matches!(
+            answered.as_slice(),
+            [ProgressEvent::Session(SessionEvent::Ended { id, ok: true })] if id == "t1"
+        ));
     }
 }

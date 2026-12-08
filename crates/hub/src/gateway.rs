@@ -221,6 +221,9 @@ pub struct WsQuery {
     /// `1` declares a Desk client on a Desk channel: it sends structured
     /// turns and reads the frames only Desk is sent. Ignored elsewhere.
     pub desk: Option<u8>,
+    /// `1`, with `desk`, declares a Desk that shows a live turn's card: it
+    /// is sent `turn_progress` frames, and not the check-ins they replace.
+    pub card: Option<u8>,
     /// The media types a `/ws` client shows, comma-separated
     /// (`image/*,application/pdf,video/*`, or `*/*`): the files agents
     /// deliver that it is sent. Images alone, inline, when omitted. See
@@ -1565,6 +1568,7 @@ async fn ws_handler(
         workforce_gateway_client::protocol::MediaAccept::from_names(query.accept.as_deref());
     let declared =
         query.desk == Some(1) && workforce_common::channels::is_desk_conversation(&anchor_channel);
+    let card = declared && query.card == Some(1);
     let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
     let token = ws_token(&headers, query.token.as_deref());
     let (caller, slot) = match crate::socket_limits::admit(&state, "/ws", origin, &token).await {
@@ -1605,6 +1609,7 @@ async fn ws_handler(
                 rich,
                 accept,
                 declared,
+                card,
                 agent_id,
                 caller,
             )
@@ -1707,8 +1712,20 @@ const DESK_EDIT: &str = "desk.edit";
 const DESK_ONLY_FRAMES: &[&str] = &[
     crate::broadcast::TURN_END,
     crate::broadcast::TURN_SNAPSHOT,
+    crate::broadcast::TURN_PROGRESS,
     crate::broadcast::DESK_DELIVERED,
 ];
+
+/// Whether a frame is for this connection, by what it shows of a live turn:
+/// only a Desk that shows the turn's card (`card`) is sent the card, and
+/// such a Desk is not sent the check-ins the card replaces.
+fn for_its_card(msg: &BroadcastMessage, card: bool) -> bool {
+    if card {
+        !msg.check_in
+    } else {
+        msg.msg_type != crate::broadcast::TURN_PROGRESS
+    }
+}
 
 /// Whether the person's message kept under client id `id` in `session_id`
 /// was asked already: its turn answered it, or is running it now. Kept but
@@ -1756,8 +1773,15 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
     // points beside it, and what numbers every row and keeps its client id.
     let in_postgres = deliveries && crate::session_store_factory::keeps_desk_reads();
     let reads = in_postgres.then(|| workforce_common::channels::desk::DeskSignal::Read.feature());
-    [DESK_PLACE, DESK_STREAM, DESK_QUEUE, DESK_ROSTER, DESK_EDIT]
-        .into_iter()
+    [
+        DESK_PLACE,
+        DESK_STREAM,
+        DESK_QUEUE,
+        DESK_ROSTER,
+        DESK_EDIT,
+        workforce_common::channels::desk::PROGRESS_FEATURE,
+    ]
+    .into_iter()
         // Deleting is a conversation route, served where the link is.
         .chain(deliveries.then_some(DESK_DELETE))
         // Searching is too.
@@ -1848,6 +1872,10 @@ fn server_frame(mut msg: BroadcastMessage, declared: bool) -> Option<ServerMessa
         .id
         .filter(|_| declared || msg.msg_type == crate::broadcast::USER_MESSAGE);
     let snapshot = msg.snapshot.filter(|_| declared);
+    let progress = msg
+        .progress
+        .or_else(|| snapshot.as_ref().and_then(|s| s.progress.clone()))
+        .filter(|_| declared);
     Some(ServerMessage {
         content: Some(msg.content),
         speech: msg.speech,
@@ -1877,6 +1905,7 @@ fn server_frame(mut msg: BroadcastMessage, declared: bool) -> Option<ServerMessa
         since: snapshot.as_ref().map(|s| s.since.to_rfc3339()),
         text: snapshot.map(|s| s.text),
         command: msg.command && declared,
+        progress,
         msg_type: msg.msg_type,
     })
 }
@@ -1992,6 +2021,60 @@ mod desk_frame_tests {
     }
 
     #[test]
+    fn a_turn_s_card_reaches_a_desk_that_shows_it_and_its_check_ins_reach_every_other() {
+        use workforce_common::channels::desk::{TurnPhase, TurnProgress, TurnSnapshot};
+        let card = TurnProgress {
+            quiet_ms: 4_000,
+            ..Default::default()
+        };
+        let progress = stamped(BroadcastMessage::turn_progress("s1", card.clone()));
+        assert!(for_its_card(&progress, true));
+        assert!(!for_its_card(&progress, false));
+        assert!(server_frame(progress.clone(), false).is_none());
+        assert_eq!(
+            serde_json::to_value(server_frame(progress, true).unwrap()).unwrap(),
+            serde_json::json!({
+                "type": "turn_progress", "content": "", "session_id": "s1", "speakable": false,
+                "id": "reply-1", "turn_ref": "ref-1",
+                "progress": {"steps": [], "earlier": 0, "earlier_ms": 0, "quiet_ms": 4_000},
+            })
+        );
+        let check_in = BroadcastMessage::check_in("s1", "⏳ Still working");
+        assert!(!for_its_card(&check_in, true));
+        assert!(for_its_card(&check_in, false));
+        assert_eq!(
+            sent(check_in, false).unwrap(),
+            sent(
+                BroadcastMessage::new("s1", "message", "⏳ Still working"),
+                false
+            )
+            .unwrap(),
+            "a check-in reads as the message it always was"
+        );
+        let snapshot = BroadcastMessage::turn_snapshot(
+            "s1",
+            TurnSnapshot {
+                stamp: TurnStamp {
+                    turn_ref: Some("ref-1".into()),
+                    reply_id: "reply-1".into(),
+                },
+                since: "2026-10-29T09:00:00Z".parse().unwrap(),
+                status: TurnPhase::Working,
+                text: String::new(),
+                progress: Some(card.clone()),
+            },
+        );
+        assert_eq!(server_frame(snapshot, true).unwrap().progress, Some(card));
+    }
+
+    #[test]
+    fn a_desk_is_told_the_hub_sends_a_turn_s_card() {
+        assert!(desk_features(false)
+            .iter()
+            .any(|f| f == workforce_common::channels::desk::PROGRESS_FEATURE));
+    }
+
+    #[test]
     fn a_snapshot_and_a_turn_end_reach_desk_alone_with_their_ids() {
         use workforce_common::channels::desk::{TurnEnd, TurnPhase, TurnSnapshot};
         let snapshot = BroadcastMessage::turn_snapshot(
@@ -2004,6 +2087,7 @@ mod desk_frame_tests {
                 since: "2026-10-29T09:00:00Z".parse().unwrap(),
                 status: TurnPhase::Writing,
                 text: "Hel".into(),
+                progress: None,
             },
         );
         assert_eq!(
@@ -2342,6 +2426,7 @@ async fn handle_ws(
     rich: workforce_common::rich::RichFeatures,
     accept: workforce_gateway_client::protocol::MediaAccept,
     declared: bool,
+    card: bool,
     agent_id: Option<String>,
     caller: WsCaller,
 ) {
@@ -2428,6 +2513,7 @@ async fn handle_ws(
         since: None,
         text: None,
         command: false,
+        progress: None,
     };
     let _ = sender
         .send(Message::Text(
@@ -2482,6 +2568,9 @@ async fn handle_ws(
                 conn_identity_send.as_deref(),
                 conn_owner_send.as_deref(),
             ) {
+                continue;
+            }
+            if !for_its_card(&msg, card) {
                 continue;
             }
             // Only the files this client shows, shaped as it expects them;
@@ -3710,7 +3799,7 @@ pub(crate) async fn forward_local_progress(
             // it too. (The Pause button is Slack-only;
             // here a reply interrupts the run.)
             ProgressEvent::CheckIn { note } => {
-                let mut message = BroadcastMessage::new(sid.clone(), "message", note);
+                let mut message = BroadcastMessage::check_in(sid.clone(), note);
                 let said = speech.take();
                 if tts_normalize {
                     say_frame(&mut message, said, &mut speech);
@@ -3723,6 +3812,10 @@ pub(crate) async fn forward_local_progress(
                 stamp = Some(snapshot.stamp.clone());
                 Some(BroadcastMessage::turn_snapshot(sid.clone(), snapshot))
             }
+            ProgressEvent::Progress(progress) => {
+                Some(BroadcastMessage::turn_progress(sid.clone(), progress))
+            }
+            ProgressEvent::Session(_) | ProgressEvent::Usage { .. } => None,
             ProgressEvent::File(file) => Some(crate::desk_attachments::frame(
                 &sid,
                 std::slice::from_ref(&file),
@@ -3741,7 +3834,10 @@ pub(crate) async fn forward_local_progress(
                 }
                 base = Some(msg.content.clone());
             }
-            _ => base = None,
+            // Nothing shown changed: the line on screen is still the tool's.
+            Some(msg) if msg.msg_type == crate::broadcast::TURN_PROGRESS => {}
+            None => {}
+            Some(_) => base = None,
         }
 
         if let Some(msg) = broadcast {
@@ -4310,11 +4406,14 @@ pub(crate) fn chat_progress_to_broadcast(
             "stream_discard",
             reason.as_str(),
         )),
-        ChatProgress::Message { text } => Some(BroadcastMessage::new(
-            session_id,
-            "message",
-            safe_message(&text, "message"),
-        )),
+        ChatProgress::Message { text, check_in } => {
+            let text = safe_message(&text, "message");
+            Some(if check_in {
+                BroadcastMessage::check_in(session_id, text)
+            } else {
+                BroadcastMessage::new(session_id, "message", text)
+            })
+        }
         ChatProgress::ToolStart { name, detail } => {
             let content = if detail.is_empty() {
                 name
@@ -4399,6 +4498,9 @@ pub(crate) fn chat_progress_to_broadcast(
         )),
         ChatProgress::Snapshot(snapshot) => {
             Some(BroadcastMessage::turn_snapshot(session_id, snapshot))
+        }
+        ChatProgress::Progress(progress) => {
+            Some(BroadcastMessage::turn_progress(session_id, progress))
         }
         ChatProgress::File(file) => Some(crate::desk_attachments::frame(
             session_id,
@@ -15455,6 +15557,7 @@ mod chat_progress_tests {
             },
             ChatProgress::Message {
                 text: "Also this.".into(),
+                check_in: false,
             },
             ChatProgress::StreamDelta {
                 text: "Next.".into(),
@@ -16308,6 +16411,7 @@ mod session_visibility_tests {
             channel: None,
             rich: None,
             desk: None,
+            card: None,
             accept: None,
         });
         chat_handler(

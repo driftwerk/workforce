@@ -16,6 +16,7 @@ use crate::engine::{Deliver, Steer};
 use crate::model::{text_enum, Origin, SessionState, SessionView};
 use crate::rooms::{BOSS_RUN_CEILING, MAX_HOPS, TURN_BUDGET};
 use crate::scope::scope_of;
+use workforce_common::oversight::Level;
 
 text_enum!(LineKind {
     Ask => "ask",
@@ -1660,6 +1661,94 @@ fn render_raw(msg: &LineMessage, question: Option<&str>) -> String {
     }
 }
 
+/// Who answers what a session asks "desk", and what its boss does for it
+/// and to it: what its line tells it, as it joins and when it changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stance {
+    /// No boss oversees it: "desk" reaches the person.
+    Person,
+    /// The person took it back from its boss and runs it themselves.
+    TakenBack,
+    /// Its boss, by name, at the level it runs at now, and whether it takes
+    /// a turn for what sessions ask it (else their questions go straight to
+    /// the person).
+    Boss {
+        name: String,
+        level: Level,
+        takes_questions: bool,
+    },
+}
+
+/// What an ask that comes back unanswered says after why.
+const ON_YOUR_OWN: &str = "Ask the person in your own terminal, or carry on by your own judgment. Your question is on the person's list in Desk too; if they answer it there, the answer reaches you as a message quoting it.";
+
+/// What a boss that doesn't take sessions' questions does with them.
+const TO_THE_PERSON: &str =
+    "what you ask \"desk\" goes straight to the person, who answers when they can";
+
+impl Stance {
+    /// What it is told of who answers it, in words.
+    pub fn said(&self) -> String {
+        match self {
+            Self::Person => "No boss oversees this session on Desk: \"desk\" reaches the person, who answers when they can.".into(),
+            Self::TakenBack => "Desk no longer runs this session: the person took it back and runs it themselves. What you send Desk is kept, but nobody at Desk answers it; send Desk no more reports or questions, and talk to the person (to: \"you\") or in your own terminal.".into(),
+            Self::Boss {
+                name,
+                level,
+                takes_questions,
+            } => {
+                let does = match (level, takes_questions) {
+                    (Level::Watch, _) => "it only watches this session. It won't answer what you ask \"desk\", allow your requests, nudge, interrupt or restart you, or hand you work: an ask to \"desk\" comes back at once. Ask the person in your own terminal when you need them, or carry on by your own judgment.".into(),
+                    (Level::Suggest, true) => "it proposes answers and actions to the person and does nothing to this session itself. An answer to what you ask \"desk\" reaches you only once the person accepts it, so it may take a while or not come in time; your requests are the person's to allow.".into(),
+                    (Level::Suggest, false) => format!("it proposes actions to the person and does nothing to this session itself; {TO_THE_PERSON}, and your requests are the person's to allow."),
+                    (Level::Act, true) => "it answers what you ask \"desk\" where the person lets it (else it proposes its answer to them), and may nudge, interrupt, resume or restart you and allow your requests as far as their settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person.".into(),
+                    (Level::Act, false) => format!("{TO_THE_PERSON}. It may nudge, interrupt, resume or restart you and allow your requests as far as the person's settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person."),
+                    (Level::Full, _) => "it answers every question itself and allows your requests at once, with no restraints but the person's standing directives, budget and Stop. Merge your own pull request once Desk has approved it (a clean review and passing checks recorded at its head); Desk never merges it for you. Pin the merge to that head with --match-head-commit.".into(),
+                };
+                format!("Desk's boss, {name}, is on {}: {does}", level.title())
+            }
+        }
+    }
+
+    /// What an ask to its boss returns at once when its boss won't answer:
+    /// none while it may.
+    pub fn unanswered(&self) -> Option<String> {
+        match self {
+            Self::TakenBack => Some(format!(
+                "Desk no longer runs this session, so it won't answer: the person took it back. {ON_YOUR_OWN}"
+            )),
+            Self::Boss {
+                name,
+                level: Level::Watch,
+                ..
+            } => Some(format!(
+                "Desk is on {} and won't answer: {name} only watches. {ON_YOUR_OWN}",
+                Level::Watch.title()
+            )),
+            Self::Person | Self::Boss { .. } => None,
+        }
+    }
+
+    /// The level its boss runs at, as an answer from it says: none when
+    /// no boss runs it.
+    pub fn level(&self) -> Option<&'static str> {
+        match self {
+            Self::Boss { level, .. } => Some(level.title()),
+            Self::Person | Self::TakenBack => None,
+        }
+    }
+}
+
+/// What a session's engine is told of the line as it connects.
+pub fn instructions(stance: Option<&Stance>) -> String {
+    let intro =
+        "Desk's line: ask or tell Desk (the person's overseer), the person, or another session.";
+    match stance {
+        Some(s) => format!("{intro} {}", s.said()),
+        None => intro.to_string(),
+    }
+}
+
 /// A tool a session reaches the line by: defined once, registered by Desk's
 /// Claude Code plugin and served over MCP to the other engines.
 pub struct LineTool {
@@ -1669,9 +1758,17 @@ pub struct LineTool {
 }
 
 impl LineTool {
+    /// What the session is told it does: `ask`'s says who answers it.
+    pub fn described(&self, stance: Option<&Stance>) -> String {
+        match stance {
+            Some(s) if self.name == "ask" => format!("{} {}", self.description, s.said()),
+            _ => self.description.to_string(),
+        }
+    }
+
     /// As `GET /line/…/tools` and MCP's `tools/list` give it.
-    pub fn definition(&self) -> Value {
-        json!({ "name": self.name, "description": self.description, "inputSchema": (self.schema)() })
+    pub fn definition(&self, stance: Option<&Stance>) -> Value {
+        json!({ "name": self.name, "description": self.described(stance), "inputSchema": (self.schema)() })
     }
 }
 
@@ -1682,7 +1779,7 @@ pub const ASK_WAIT_MAX: Duration = Duration::from_secs(300);
 pub static TOOLS: [LineTool; 11] = [
     LineTool {
         name: "ask",
-        description: "Ask Desk (the person's overseer), the person, or another session a question, and wait for the answer. Routine questions are answered by Desk; anything that pushes, deletes, deploys, spends or changes scope goes to the person. to: \"desk\", \"you\" (the person), or a session's name or id from peers. Keep it short and structured: `question` is ONE line the person reads at a glance (at most 120 characters); put context, options and what you found in `details`; a one-line reason in `why`; the work item in `about` (like \"W7 · PR 2\"). Always say in `default` what you will do if no answer comes.",
+        description: "Ask Desk (the person's overseer), the person, or another session a question, and wait for the answer. to: \"desk\", \"you\" (the person), or a session's name or id from peers. Keep it short and structured: `question` is ONE line the person reads at a glance (at most 120 characters); put context, options and what you found in `details`; a one-line reason in `why`; the work item in `about` (like \"W7 · PR 2\"). Always say in `default` what you will do if no answer comes.",
         schema: || {
             json!({
                 "type": "object",
@@ -2797,13 +2894,90 @@ mod tests {
     }
 
     #[test]
+    fn each_level_says_what_its_boss_does_and_only_watching_leaves_an_ask_unanswered() {
+        let at = |level, takes_questions| Stance::Boss {
+            name: "Sarah".into(),
+            level,
+            takes_questions,
+        };
+        for (level, title, answered) in [
+            (Level::Watch, "Watch", false),
+            (Level::Suggest, "Suggest", true),
+            (Level::Act, "Act", true),
+            (Level::Full, "Act fully", true),
+        ] {
+            for takes in [true, false] {
+                let s = at(level, takes);
+                assert!(
+                    s.said()
+                        .starts_with(&format!("Desk's boss, Sarah, is on {title}: ")),
+                    "{}",
+                    s.said()
+                );
+                assert_eq!(s.unanswered().is_none(), answered, "{title}");
+                assert_eq!(s.level(), Some(title));
+            }
+        }
+        assert!(at(Level::Watch, true)
+            .unanswered()
+            .unwrap()
+            .starts_with("Desk is on Watch and won't answer: Sarah only watches. Ask the person in your own terminal, or carry on by your own judgment."));
+        assert!(at(Level::Suggest, true)
+            .said()
+            .contains("only once the person accepts it"));
+        // Not woken for sessions' questions, it leaves them to the person.
+        for level in [Level::Suggest, Level::Act] {
+            let s = at(level, false).said();
+            assert!(s.contains("goes straight to the person"), "{s}");
+            assert!(!s.contains("it answers"), "{s}");
+        }
+        assert!(at(Level::Act, true)
+            .said()
+            .contains("it answers what you ask"));
+        let full = at(Level::Full, true).said();
+        assert!(full.contains("no restraints but the person's standing directives"));
+        assert!(full.contains(
+            "Merge your own pull request once Desk has approved it (a clean review and passing checks recorded at its head)"
+        ));
+        assert!(full.contains("Desk never merges it for you."));
+        assert!(Stance::Person.unanswered().is_none() && Stance::Person.level().is_none());
+        assert!(Stance::Person
+            .said()
+            .contains("\"desk\" reaches the person"));
+        assert!(Stance::TakenBack
+            .said()
+            .contains("nobody at Desk answers it"));
+        assert!(Stance::TakenBack
+            .unanswered()
+            .unwrap()
+            .contains("in your own terminal"));
+    }
+
+    #[test]
+    fn only_asks_description_and_the_instructions_say_who_answers() {
+        let watch = Stance::Boss {
+            name: "Sarah".into(),
+            level: Level::Watch,
+            takes_questions: true,
+        };
+        for t in &TOOLS {
+            let d = t.definition(Some(&watch));
+            let says = d["description"].as_str().unwrap().contains(&watch.said());
+            assert_eq!(says, t.name == "ask", "{}", t.name);
+            assert_eq!(t.definition(None)["description"], t.description);
+        }
+        assert!(instructions(Some(&watch)).ends_with(&watch.said()));
+        assert!(!instructions(None).contains("Sarah"));
+    }
+
+    #[test]
     fn the_tools_are_named_once_with_object_schemas() {
         let mut names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
         assert_eq!(names.len(), TOOLS.len());
         for t in &TOOLS {
-            let d = t.definition();
+            let d = t.definition(None);
             assert_eq!(d["inputSchema"]["type"], "object", "{}", t.name);
             for required in d["inputSchema"]["required"]
                 .as_array()

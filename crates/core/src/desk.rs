@@ -1017,13 +1017,114 @@ pub enum TurnPhase {
 
 /// A live turn as it stands: what a Desk that connects mid-turn replaces
 /// its draft with, so the deltas after it carry on from the same text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnSnapshot {
     #[serde(flatten)]
     pub stamp: TurnStamp,
     pub since: chrono::DateTime<chrono::Utc>,
     pub status: TurnPhase,
     pub text: String,
+    /// What the turn has done and is doing, for its card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TurnProgress>,
+}
+
+/// The feature a hub that sends a live Desk turn's [`TurnProgress`] declares.
+pub const PROGRESS_FEATURE: &str = "desk.progress";
+
+/// What a live Desk turn has done and is doing, for its card. Every time is
+/// an age in milliseconds as the frame was made, so a Desk reads it against
+/// its own clock, whatever the hub's says.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnProgress {
+    /// The agent's latest steps, oldest first.
+    pub steps: Vec<TurnStep>,
+    /// The steps before those, and the time they took between them.
+    #[serde(default)]
+    pub earlier: u32,
+    #[serde(default)]
+    pub earlier_ms: u64,
+    /// The coding session the running step drives, while it drives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionFeed>,
+    /// The plan being worked through, where there is one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlanItem>,
+    /// How long until a rate-limited model call is tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumes_in_ms: Option<u64>,
+    /// The tokens spent so far, where the turn's model calls say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TurnUsage>,
+    /// How long since the turn, or the session it drives, last did anything.
+    pub quiet_ms: u64,
+}
+
+/// One of the agent's tool calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStep {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// How long ago it started.
+    pub age_ms: u64,
+    /// How long it took, once it has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took_ms: Option<u64>,
+    /// Whether it worked, once it has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+}
+
+/// What a coding session run by a step has done lately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFeed {
+    /// Its latest actions, oldest first.
+    pub actions: Vec<SessionAction>,
+    /// How many actions it has taken in all.
+    pub total: u32,
+    /// How long since it last did anything.
+    pub quiet_ms: u64,
+}
+
+/// One thing a coding session did: "Edited src/app.ts (+12 −3)".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAction {
+    pub text: String,
+    pub age_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+}
+
+/// Where an item of a plan is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanState {
+    Todo,
+    Active,
+    Done,
+}
+
+/// An item of a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanItem {
+    pub label: String,
+    pub state: PlanState,
+    /// The time spent on it: so far while active, in all once done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took_ms: Option<u64>,
+}
+
+/// What a turn's model calls have spent so far.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// What they cost, at the hub's prices; none when a plan paid for any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// How a live Desk turn ended: its client's id, and the id its answer was

@@ -820,7 +820,8 @@ pub(super) async fn build_inner(
             Arc::clone(&current_default_model),
         ));
     info!(agent = %agent_id, "Agent service ready");
-    let live_turns = crate::live_turns::LiveTurns::new(agent_id.as_str());
+    let live_turns =
+        crate::live_turns::LiveTurns::priced(agent_id.as_str(), Some(Arc::clone(&cost_tracker)));
     let service = AgentService {
         config: shared_config,
         config_path,

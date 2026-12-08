@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use parking_lot::Mutex;
@@ -21,9 +21,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use workforce_agent::runner::{InjectedMessage, ProgressEvent, RunResult};
 use workforce_agent::tools::approval::SelfServe;
-use workforce_core::desk::{DeskPlace, DeskTurnContext, TurnPhase, TurnSnapshot, TurnStamp};
+use workforce_common::cost::CostTracker;
+use workforce_core::desk::{
+    DeskPlace, DeskTurnContext, TurnPhase, TurnProgress, TurnSnapshot, TurnStamp,
+};
 use workforce_nats::chat::{TurnControl, TurnControlReply, REFUSED_BUSY};
 
+use super::turn_progress::ProgressFold;
 use crate::serve::TurnInbox;
 
 /// What every refusal of a second live turn on a session tells the user.
@@ -263,7 +267,7 @@ struct DeskLive {
 
 /// What a live Desk turn has streamed of its answer and what it is doing,
 /// folded from its progress events in order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct TurnMirror {
     stamp: TurnStamp,
     since: chrono::DateTime<chrono::Utc>,
@@ -271,6 +275,7 @@ pub struct TurnMirror {
     text: String,
     /// Where the stream segment now being written starts in `text`.
     segment: usize,
+    progress: ProgressFold,
 }
 
 impl TurnMirror {
@@ -281,12 +286,27 @@ impl TurnMirror {
             status: TurnPhase::Thinking,
             text: String::new(),
             segment: 0,
+            progress: ProgressFold::new(Instant::now()),
+        }
+    }
+
+    /// Prices what the turn spends at `pricing`'s rates.
+    pub fn priced(self, pricing: Option<Arc<CostTracker>>) -> Self {
+        Self {
+            progress: self.progress.priced(pricing),
+            ..self
         }
     }
 
     /// Fold `event` in: the deltas build the text, a retracted stream
     /// takes back its own segment, and each kind of work names the phase.
-    pub fn observe(&mut self, event: &ProgressEvent) {
+    /// Whether the turn's card changed.
+    pub fn observe(&mut self, event: &ProgressEvent) -> bool {
+        self.phase(event);
+        self.progress.observe(event, Instant::now())
+    }
+
+    fn phase(&mut self, event: &ProgressEvent) {
         match event {
             ProgressEvent::LlmCall { .. } | ProgressEvent::CompactEnd => {
                 self.status = TurnPhase::Thinking
@@ -319,7 +339,13 @@ impl TurnMirror {
             since: self.since,
             status: self.status,
             text: self.text.clone(),
+            progress: Some(self.progress()),
         }
+    }
+
+    /// The turn's card as it stands.
+    pub fn progress(&self) -> TurnProgress {
+        self.progress.progress(Instant::now())
     }
 }
 
@@ -373,13 +399,22 @@ impl Entry {
 pub struct LiveTurns {
     agent_id: String,
     turns: Mutex<HashMap<String, Entry>>,
+    /// The rates a Desk turn's card prices what it spends at.
+    pricing: Option<Arc<CostTracker>>,
 }
 
 impl LiveTurns {
     pub fn new(agent_id: impl Into<String>) -> Arc<Self> {
+        Self::priced(agent_id, None)
+    }
+
+    /// A registry whose Desk turns' cards price what they spend at
+    /// `pricing`'s rates.
+    pub fn priced(agent_id: impl Into<String>, pricing: Option<Arc<CostTracker>>) -> Arc<Self> {
         Arc::new(Self {
             agent_id: agent_id.into(),
             turns: Mutex::new(HashMap::new()),
+            pricing,
         })
     }
 
@@ -406,7 +441,9 @@ impl LiveTurns {
             desk: desk.map(|desk| {
                 Arc::new(DeskLive {
                     place: desk.turn.place.clone(),
-                    mirror: Mutex::new(TurnMirror::new(TurnStamp::from(desk))),
+                    mirror: Mutex::new(
+                        TurnMirror::new(TurnStamp::from(desk)).priced(self.pricing.clone()),
+                    ),
                     asked: tokio::sync::Notify::new(),
                 })
             }),
@@ -501,13 +538,16 @@ pub struct TurnWatch {
 }
 
 impl TurnWatch {
-    fn note(&self, event: &ProgressEvent) {
+    /// Notes `event`; the Desk turn's card when it changed.
+    fn note(&self, event: &ProgressEvent) -> Option<ProgressEvent> {
         if matches!(event, ProgressEvent::AnswerSettled) {
             self.answered.store(true, Ordering::Release);
         }
-        if let Some(desk) = &self.desk {
-            desk.mirror.lock().observe(event);
-        }
+        let desk = self.desk.as_ref()?;
+        let mut mirror = desk.mirror.lock();
+        mirror
+            .observe(event)
+            .then(|| ProgressEvent::Progress(mirror.progress()))
     }
 
     /// The Desk turn as it stands, if it is one.
@@ -669,8 +709,9 @@ fn ending(joined: Result<eyre::Result<RunResult>, JoinError>, stopped: bool) -> 
 
 /// Pass the turn's progress on, noting when its answer settles, until a stop
 /// before that answer silences it. A Desk turn's stream opens with a
-/// snapshot, which names it to every consumer, and carries one more between
-/// two events whenever one is asked for.
+/// snapshot, which names it to every consumer, carries one more between two
+/// events whenever one is asked for, and follows each event that changes
+/// the turn's card with the card.
 pub async fn relay(
     mut progress_rx: mpsc::Receiver<ProgressEvent>,
     relay_tx: mpsc::Sender<ProgressEvent>,
@@ -682,23 +723,25 @@ pub async fn relay(
         }
     }
     loop {
-        let event = tokio::select! {
+        let events = tokio::select! {
             biased;
             () = watch.stopped() => return,
             () = watch.asked() => match watch.snapshot() {
-                Some(snapshot) => snapshot,
+                Some(snapshot) => vec![snapshot],
                 None => continue,
             },
             event = progress_rx.recv() => match event {
                 Some(event) => {
-                    watch.note(&event);
-                    event
+                    let card = watch.note(&event);
+                    std::iter::once(event).chain(card).collect()
                 }
                 None => return,
             },
         };
-        if relay_tx.send(event).await.is_err() {
-            return;
+        for event in events {
+            if relay_tx.send(event).await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -1255,6 +1298,48 @@ mod tests {
             relayed.recv().await.unwrap(),
             ProgressEvent::StreamStart
         ));
+        relaying.await.unwrap();
+    }
+
+    /// A Desk turn's relay follows each event that changes the turn's card
+    /// with the card, and passes a streamed delta on alone.
+    #[tokio::test]
+    async fn a_desk_turn_s_relay_follows_what_changes_its_card_with_the_card() {
+        let turns = LiveTurns::new("allan");
+        let (turn, _inbox) = turns
+            .begin(
+                "s1",
+                SelfServe::Answerable,
+                Some(&asked_in(DeskPlace::Dm { thread: None })),
+                None,
+            )
+            .await
+            .unwrap();
+        let (progress_tx, progress_rx) = mpsc::channel(8);
+        let (relay_tx, mut relayed) = mpsc::channel(8);
+        let relaying = tokio::spawn(relay(progress_rx, relay_tx, turn.watch()));
+        for event in [
+            ProgressEvent::StreamDelta { text: "Hel".into() },
+            ProgressEvent::ToolStart {
+                name: "web.search".into(),
+                round: 1,
+                detail: "tower bridge".into(),
+            },
+        ] {
+            progress_tx.send(event).await.unwrap();
+        }
+        drop(progress_tx);
+        let mut kinds = Vec::new();
+        while let Some(event) = relayed.recv().await {
+            kinds.push(match event {
+                ProgressEvent::Snapshot(_) => "snapshot".to_string(),
+                ProgressEvent::StreamDelta { .. } => "delta".to_string(),
+                ProgressEvent::ToolStart { .. } => "tool".to_string(),
+                ProgressEvent::Progress(card) => format!("card:{}", card.steps[0].tool),
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(kinds, ["snapshot", "delta", "tool", "card:web.search"]);
         relaying.await.unwrap();
     }
 
