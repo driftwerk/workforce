@@ -31,6 +31,10 @@
 //! deletes or moves a path inside code (an MCP server's, a WASM skill's) is
 //! a change to code.
 //!
+//! Whatever the style, an agent that oversees the crew never merges a pull
+//! request: GitHub's merge tool or API, or `gh pr merge` in a command, is
+//! refused (Desk approves; the session whose work it is merges).
+//!
 //! What only reads still runs, and so do writes elsewhere in the agent's own
 //! workspace (its notes, memory and scratch files). Workflow coding steps and
 //! pilot rounds run their own CLIs, not these tools, and are not held.
@@ -388,8 +392,41 @@ impl SessionsOnly {
 
     /// Why the call with `input` may not run now, if it may not.
     fn refusal(&self, input: &serde_json::Value) -> Option<Cow<'static, str>> {
-        self.bounds.refusal(self.held, &self.inner.effect(input))
+        let effect = self.inner.effect(input);
+        never_merges(&self.bounds.workspace, self.inner.name(), input, &effect)
+            .or_else(|| self.bounds.refusal(self.held, &effect))
     }
+}
+
+/// Why a call of `tool` with `input`, acting as `effect`, never runs for an
+/// agent that oversees the crew, whatever its style or level: it merges a
+/// pull request (GitHub's merge tool or API, or `gh pr merge` in a
+/// command), and Desk never merges.
+#[cfg(feature = "postgres")]
+fn never_merges(
+    workspace: &Path,
+    tool: &str,
+    input: &serde_json::Value,
+    effect: &Effect,
+) -> Option<Cow<'static, str>> {
+    use workforce_desk::computer::boss::{api_merges, merges_a_pull};
+    let merges = tool == "github.pr_merge"
+        || tool.ends_with("merge_pull_request")
+        || (tool == "github.api"
+            && api_merges(
+                input["method"].as_str().unwrap_or("GET"),
+                input["path"].as_str().unwrap_or_default(),
+                &input["body"].to_string(),
+            ))
+        || matches!(effect, Effect::Exec { command, .. } if merges_a_pull(command));
+    (merges && oversight_of(workspace).enabled)
+        .then_some(Cow::Borrowed(workforce_desk::plan::NEVER_MERGES))
+}
+
+/// No crew is overseen without Desk.
+#[cfg(not(feature = "postgres"))]
+fn never_merges(_: &Path, _: &str, _: &serde_json::Value, _: &Effect) -> Option<Cow<'static, str>> {
+    None
 }
 
 #[async_trait]
@@ -411,7 +448,7 @@ impl Tool for SessionsOnly {
         if let Some(why) = self.refusal(&input) {
             tracing::info!(
                 tool = self.inner.name(),
-                "work refused in-process: the agent's style sends it to real sessions"
+                "a call refused in-process by the agent's oversight of the crew"
             );
             return Ok(ToolResult::failure(why, start.elapsed().as_millis() as u64));
         }
@@ -1015,5 +1052,71 @@ mod tests {
             !at.runs("mcp__fs__write_file", write, json!({"path": upper}))
                 .await
         );
+    }
+
+    /// An agent that oversees the crew never merges a pull request, at any
+    /// style or level: GitHub's merge tool, its API's merge, a merge tool
+    /// of a GitHub MCP server, or `gh pr merge` in a command. What only
+    /// reads a pull request runs, and an agent that oversees nothing merges
+    /// as its approvals say.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn an_agent_that_oversees_the_crew_never_merges_a_pull_request() {
+        const DIRECT: &str =
+            "[oversight]\nenabled = true\nlevel = \"full\"\n[oversight.work]\nstyle = \"direct\"\n";
+        fn none(_: &serde_json::Value) -> Effect {
+            Effect::None
+        }
+        let at = Place::new(DIRECT);
+        let said = async |name: &'static str,
+                          effect: fn(&serde_json::Value) -> Effect,
+                          input: serde_json::Value| {
+            let r = at.tool(name, effect).execute(input).await.unwrap();
+            (r.success, r.error.unwrap_or_default())
+        };
+        let merges: Vec<Call> = vec![
+            ("github.pr_merge", none, json!({"number": 7})),
+            (
+                "mcp__github__merge_pull_request",
+                none,
+                json!({"pullNumber": 7}),
+            ),
+            (
+                "github.api",
+                none,
+                json!({"method": "PUT", "path": "/repos/acme/web/pulls/7/merge"}),
+            ),
+            (
+                "github.api",
+                none,
+                json!({"method": "POST", "path": "/graphql", "body": {"query": "mutation { mergePullRequest(input: {}) { clientMutationId } }"}}),
+            ),
+            (
+                "exec.run",
+                exec,
+                json!({"command": "cd web && gh pr merge 7 --squash"}),
+            ),
+        ];
+        for (name, effect, input) in merges.clone() {
+            assert_eq!(
+                said(name, effect, input.clone()).await,
+                (false, workforce_desk::plan::NEVER_MERGES.to_string()),
+                "{name} {input}"
+            );
+        }
+        for (name, effect, input) in [
+            (
+                "github.api",
+                none as fn(&serde_json::Value) -> Effect,
+                json!({"method": "GET", "path": "/repos/acme/web/pulls/7/merge"}),
+            ),
+            ("exec.run", exec, json!({"command": "gh pr view 7"})),
+        ] {
+            assert!(said(name, effect, input.clone()).await.0, "{name} {input}");
+        }
+        at.set("[oversight]\nenabled = false\n");
+        for (name, effect, input) in merges {
+            assert!(said(name, effect, input.clone()).await.0, "{name} {input}");
+        }
     }
 }

@@ -13,6 +13,7 @@ use super::super::actions::{Action, Target};
 use super::decides_at_once::{calls_about, decides, said, THEIRS};
 use super::*;
 use workforce_desk::model::SessionState;
+use workforce_desk::open_item::ClosedBy;
 
 /// The person's settings that day, their questions theirs for 30 of the
 /// crew's minutes (three seconds here).
@@ -456,6 +457,8 @@ async fn act_fully_reviews_a_sessions_plan_in_its_place() {
         .await
         .expect("reviewed within its hold");
         assert_eq!(out, json!({}), "its start goes on");
+        let plan = d.view(s.id).unwrap().pending.unwrap();
+        assert_eq!(d.answered_by(plan.id).map(|(by, _)| by), Some(ClosedBy::Boss));
         let check = hook(&url, check_of("Plan: migrate on staging, then production")).await;
         assert_eq!(check["hookSpecificOutput"]["decision"]["behavior"], "allow", "{check}");
         // Allowed once: the same check again is the person's.

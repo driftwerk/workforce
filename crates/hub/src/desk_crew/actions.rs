@@ -801,10 +801,13 @@ impl CrewHub {
             return Gate::No(why.into());
         }
         // A command on a machine: what no boss does is the person's at
-        // every level, unbound too.
-        if let Action::MachineRun { .. } = action {
+        // every level, unbound too, and a merge is no boss's at all.
+        if let Action::MachineRun { command, .. } = action {
             if o.level == Level::Watch {
                 return Gate::Refuse;
+            }
+            if workforce_desk::computer::boss::merges_a_pull(command) {
+                return Gate::No(workforce_desk::plan::NEVER_MERGES.into());
             }
             if let Some(n) = self.never_said(action) {
                 return Gate::Suggest(

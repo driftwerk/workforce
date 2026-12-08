@@ -49,7 +49,7 @@
 use std::path::{Component, Path, PathBuf};
 
 mod class;
-pub use class::{class_of, merges_a_pull, pull_merges, Class, PrMerge, Repo};
+pub use class::{api_merges, class_of, merges_a_pull, pull_merges, Class, PrMerge, Repo};
 
 /// Where a command is judged.
 pub struct Here<'a> {

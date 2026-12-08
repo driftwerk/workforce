@@ -245,19 +245,28 @@ fn every_act_fully_text_carries_the_one_rule() {
     }
     for words in [
         "pushing the session's own branch",
-        "a session merging its own pull request once it is green with a clean review at its head, pinned to that head (crew.github_merge when its session can't)",
+        "a session merging its own pull request once Desk approves it",
+        super::super::watcher::who_merges!(),
         "A gate exists only if a directive states it: never invent one",
         "ask them at once with crew.ask_person, naming the directive",
     ] {
         assert!(ACT_FULLY.contains(words), "{words}");
     }
     assert!(!super::super::decide::SYSTEM.contains("pushing the default branch"));
-    assert!(super::super::orchestrator::LOOP.contains("crew.github_merge"));
+    for says in [
+        super::super::decide::SYSTEM,
+        super::super::orchestrator::LOOP,
+        CrewHub::bound_level_line(Level::Full).as_str(),
+    ] {
+        assert!(
+            says.contains(super::super::watcher::who_merges!()),
+            "{says}"
+        );
+        assert!(!says.contains("crew.github_merge"), "{says}");
+    }
     assert!(super::super::orchestrator::LOOP.contains("Never hold a session without a directive"));
-    assert!(super::super::orchestrator::LOOP
-        .contains("Desk tells the session whose work it is to merge it, pinned to that head"));
-    assert!(CrewHub::bound_level_line(Level::Full).contains(
-        "A session merges its own pull request once Desk records a clean review and passing checks"
+    assert!(super::super::orchestrator::LOOP.contains(
+        "Desk tells that session to merge it, resumes it to, or starts a session for the merge"
     ));
     assert!(super::super::decide::SYSTEM.contains("A session's own merge of a pull request"));
 }

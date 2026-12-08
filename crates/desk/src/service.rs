@@ -1,7 +1,7 @@
 //! The desk: every session the hub hosts or has seen, their live terminals,
 //! and the registry that lets them come back after a restart.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
@@ -762,6 +762,47 @@ impl Drop for CodexLink {
     }
 }
 
+/// Who closes the open item of a request answered here, and why.
+pub type Answerer = (crate::open_item::ClosedBy, String);
+
+/// How many answered requests Desk remembers who answered.
+const ANSWERED_KEPT: usize = 256;
+
+/// Who answered the latest requests answered here, kept as each is answered.
+#[derive(Default)]
+struct Answered(VecDeque<(Uuid, Answerer)>);
+
+impl Answered {
+    fn keep(&mut self, approval: Uuid, by: Option<&By>) {
+        if self.0.len() == ANSWERED_KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((approval, answerer(by)));
+    }
+
+    fn of(&self, approval: Uuid) -> Option<Answerer> {
+        self.0
+            .iter()
+            .rfind(|(a, _)| *a == approval)
+            .map(|(_, who)| who.clone())
+    }
+}
+
+/// Who `by` (the person when none) is, as the open item of a request they
+/// answered closes.
+fn answerer(by: Option<&By>) -> Answerer {
+    match by {
+        Some(b) if b.party.kind == crew::PartyKind::Manager => (
+            crate::open_item::ClosedBy::Boss,
+            format!("{} answered it.", b.party.name),
+        ),
+        _ => (
+            crate::open_item::ClosedBy::Person,
+            "You answered it.".to_string(),
+        ),
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// What Desk last saw inside each working session ([`sight`]).
@@ -798,6 +839,8 @@ struct State {
     resetting: HashSet<Uuid>,
     /// Requests Desk answered, until the change that clears them is seen.
     decided: HashSet<Uuid>,
+    /// Who answered the requests Desk answered lately.
+    answered: Answered,
     /// The turn each session has open in the floor's log.
     turns: HashMap<Uuid, OpenTurn>,
     /// What each running session asks the person, as last kept.
@@ -1276,8 +1319,7 @@ struct Inner {
     engine_reads: BTreeMap<Engine, Arc<tokio::sync::Mutex<Option<EngineRead>>>>,
     /// When every engine was last asked to be read again, in the last
     /// minute, by who asked ([`Desk::engines_read_now`]).
-    engines_read_asked:
-        Mutex<HashMap<Option<String>, std::collections::VecDeque<std::time::Instant>>>,
+    engines_read_asked: Mutex<HashMap<Option<String>, VecDeque<std::time::Instant>>>,
     /// While the sessions running at the last stop are restored: since
     /// when a read of an engine serves them all.
     restoring_since: Mutex<Option<std::time::Instant>>,
@@ -4962,16 +5004,7 @@ impl Desk {
         decision: Decision,
         by: Option<By>,
     ) -> Result<SessionView, DeskError> {
-        let (closer, why) = match by.as_ref() {
-            Some(b) if b.party.kind == crew::PartyKind::Manager => (
-                crate::open_item::ClosedBy::Boss,
-                format!("{} answered it.", b.party.name),
-            ),
-            _ => (
-                crate::open_item::ClosedBy::Person,
-                "You answered it.".to_string(),
-            ),
-        };
+        let (closer, why) = answerer(by.as_ref());
         let view = self.decide_now(id, approval, decision, by)?;
         let key = crate::open_item::approval_key(&id.to_string(), &approval.to_string());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -4983,6 +5016,12 @@ impl Desk {
             });
         }
         Ok(view)
+    }
+
+    /// Who answered request `approval` here lately, as its open item
+    /// closes: none for one answered elsewhere (its terminal), or long ago.
+    pub fn answered_by(&self, approval: Uuid) -> Option<Answerer> {
+        self.0.state.lock().answered.of(approval)
     }
 
     fn decide_now(
@@ -5100,6 +5139,7 @@ impl Desk {
                     st.decided.insert(approval);
                 }
             }
+            st.answered.keep(approval, by.as_ref());
             (answer, seen, question, plan)
         };
         // A boss's deny says why, and what to do instead, to the session.
@@ -5249,6 +5289,8 @@ impl Desk {
                 return Err(DeskError::Conflict(ASKED_IN_TERMINAL.into()));
             }
             let asked = live.codex_asks.remove(at);
+            st.decided.insert(approval);
+            st.answered.keep(approval, Some(&by));
             live.codex_sent.insert(
                 request.to_string(),
                 CodexSent {
@@ -5257,7 +5299,6 @@ impl Desk {
                     by,
                 },
             );
-            st.decided.insert(approval);
             seen
         };
         self.view_after(seen, id)
@@ -5308,6 +5349,7 @@ impl Desk {
                 if let Some(p) = live.pending.as_mut().filter(|p| p.id == approval) {
                     p.answerable = false;
                 }
+                st.answered.keep(approval, by.as_ref());
                 drop(guard);
                 return self.view_after(seen, id);
             };
@@ -5333,6 +5375,7 @@ impl Desk {
             }
             live.codex_question = None;
             st.decided.insert(approval);
+            st.answered.keep(approval, by.as_ref());
             seen
         };
         self.view_after(seen, id)
@@ -9797,6 +9840,27 @@ mod tests {
     use chrono::SubsecRound;
     use serde_json::json;
     use workforce_postgres::test_support::with_test_pool;
+
+    #[test]
+    fn who_answered_a_request_is_kept_for_the_latest_answered() {
+        use crate::open_item::ClosedBy;
+        let mut answered = Answered::default();
+        let (by_you, by_boss) = (Uuid::new_v4(), Uuid::new_v4());
+        answered.keep(by_you, Some(&By::you()));
+        answered.keep(by_boss, Some(&By::manager("sarah", "Sarah", "fine")));
+        assert_eq!(
+            answered.of(by_you),
+            Some((ClosedBy::Person, "You answered it.".into()))
+        );
+        assert_eq!(
+            answered.of(by_boss),
+            Some((ClosedBy::Boss, "Sarah answered it.".into()))
+        );
+        assert_eq!(answered.of(Uuid::new_v4()), None);
+        (0..ANSWERED_KEPT - 1).for_each(|_| answered.keep(Uuid::new_v4(), None));
+        assert_eq!(answered.of(by_you), None);
+        assert!(answered.of(by_boss).is_some());
+    }
 
     /// What `check` finds, once it finds something: up to ten seconds.
     pub(super) async fn eventually<T>(what: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {

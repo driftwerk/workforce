@@ -119,7 +119,7 @@ pub(super) fn only_looks(tool: &str, input: &Value) -> bool {
         || crate::local_agent_registry::is_read_only_tool(tool)
         || node().is_some_and(|n| crate::local_agent_registry::is_read_only_tool(&n))
 }
-pub const ACT: [&str; 34] = [
+pub const ACT: [&str; 33] = [
     "crew.nudge",
     "crew.ask_session",
     "crew.escalate",
@@ -153,7 +153,6 @@ pub const ACT: [&str; 34] = [
     super::machines::MAKE_FOLDER,
     super::machines::RUN,
     super::review::RECORD,
-    super::review::MERGE,
 ];
 
 /// The person's logins (engine accounts), each with what runs on it.
@@ -1298,7 +1297,6 @@ pub(crate) fn describe(name: &str) -> &'static str {
             super::machines::FOLDERS => super::machines::FOLDERS_DESCRIPTION,
             super::machines::MAKE_FOLDER => super::machines::MAKE_FOLDER_DESCRIPTION,
             super::review::RECORD => super::review::RECORD_DESCRIPTION,
-            super::review::MERGE => super::review::MERGE_DESCRIPTION,
             super::machines::RUN => super::machines::RUN_DESCRIPTION,
             super::watches::WATCH => super::watches::WATCH_DESCRIPTION,
             super::watches::WATCHES => super::watches::WATCHES_DESCRIPTION,
@@ -1381,7 +1379,6 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
             super::machines::schema(name)
         }
         super::review::RECORD => super::review::record_schema(),
-        super::review::MERGE => super::review::merge_schema(),
         super::machines::RUN => act(
             props(super::machines::run_properties()),
             &["machine", "command"],
@@ -1590,10 +1587,9 @@ impl Tool for CrewTool {
         if READ.contains(&self.name) {
             return true;
         }
-        // Recording a review and merging are Act fully's own, each gated by
-        // its own conditions (the verdict at the head; review, branch,
-        // checks and head): at Act fully they are the person's choice.
-        if [super::review::RECORD, super::review::MERGE].contains(&self.name) {
+        // Recording a review is Act fully's own, gated by the verdict at
+        // the head: at Act fully it is the person's choice.
+        if self.name == super::review::RECORD {
             return !workforce_desk::grant::is_served(&self.agent)
                 && crew.level_now(&self.agent, &oversight).0 == Level::Full;
         }
@@ -1657,8 +1653,6 @@ impl Tool for CrewTool {
             crew.assignment_tool(&bound, &input).await
         } else if self.name == super::review::RECORD {
             crew.record_review_tool(&bound, &input).await
-        } else if self.name == super::review::MERGE {
-            crew.github_merge_tool(&bound, &input).await
         } else {
             // A ticket of an open plan changes through its plan; any other
             // change is the board's, gated as every action is.

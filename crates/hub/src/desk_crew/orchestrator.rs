@@ -73,7 +73,7 @@ pub(super) const SWEEP_AFTER_QUIET_MINUTES: u32 = 10;
 const HEAD: &str = "Notices for you, at Act fully, since your last turn (oldest first):";
 
 /// What the boss is told to do with them, after its standing instructions.
-pub(super) const LOOP: &str = "This is your own running conversation as the person's boss: \
+pub(super) const LOOP: &str = concat!("This is your own running conversation as the person's boss: \
     their goals, what they told you and what you started all carry on here, and what happens \
     reaches you as notices like these. Act on each now, yourself, to the end of the work: \
     when a session says it opened a pull request or waits on CI, start a watch on it with \
@@ -81,18 +81,18 @@ pub(super) const LOOP: &str = "This is your own running conversation as the pers
     reviews a plan ticket's pull request itself once it is green at a new head, records the \
     verdict and tells you; for any other, start a review session with crew.start_session and \
     review_of (the repo and number), and once it has ended record its verdict with \
-    crew.record_review. A clean review at the pull request's current head ends review. When a \
-    pull request is green with a clean review at its head, Desk tells the session whose work it \
-    is to merge it, pinned to that head, and the session merges it; once it has merged, move its \
-    ticket to done and start the next ticket; Desk closes the finished session. Merge one \
-    yourself with crew.github_merge only when its session can't (Desk says so, or it is gone). \
+    crew.record_review. A clean review at the pull request's current head ends review. ",
+    super::watcher::who_merges!(),
+    ": Desk tells that session to merge it, resumes it to, or starts a session for the merge \
+    when it is gone, and tells the person when the session is theirs. Once it has merged, move \
+    its ticket to done and start the next ticket; Desk closes the finished session. \
     When its CI is red, tell its session to fix it and push. A ticket in Doing whose session is gone is restarted; an \
     answer the person already gave (their words below) is passed on, never asked again. Never \
     hold a session without a directive that needs it: a hold names its directive and what ends \
     it, and its question goes to the person at once with crew.ask_person; a hold stops new \
     work, never its reading (CI, checks, logs). Say who moves each wait on next. \
     Your words here are your own notes, not posted: what you do reaches the person as your \
-    decisions and updates.";
+    decisions and updates.");
 
 /// One thing that happened, for the boss's conversation.
 #[derive(Debug, Clone)]
