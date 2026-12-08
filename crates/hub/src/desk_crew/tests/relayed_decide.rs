@@ -335,10 +335,22 @@ async fn a_machine_unbinds_the_homes_boss_only_while_its_home_holds_it_and_takes
         // at once, and the request is the person's.
         let asked = ask(&url, "make release");
         let a3 = pending(&d, started, "make release").await;
+        taken(async || take(true, "full").await).await;
         let ended = chrono::Utc::now().timestamp_millis();
         take_sent(false, "full", ended).await;
         assert!(crew.served_full(SARAH).is_none());
         assert!(!d.boss_unbound(SARAH));
+        // A decision call begun after that finds Act fully not in force
+        // there, never a link to wait for.
+        let after = crew
+            .relayed_decision_call(SARAH, "acme", "ALLOW?", Call::Request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            after.code,
+            Some(crate::boss_links::decide::Code::NotInForce),
+            "{after:?}"
+        );
         // A take its home sent before that one, come late, says nothing
         // of now: it doesn't bind it again.
         let late = take_sent(true, "full", ended - 1).await;
@@ -347,6 +359,39 @@ async fn a_machine_unbinds_the_homes_boss_only_while_its_home_holds_it_and_takes
         waits_on_person(&d, started).await;
         assert!(d.view(started).unwrap().pending.is_some_and(|p| p.id == a3));
         d.decide(started, a3, workforce_desk::model::Decision::Deny, None)
+            .unwrap();
+        let _ = asked.await;
+
+        // Its home's model fails on it: decided again. Its home says it
+        // isn't in force before it is: no call comes, so it's the person's,
+        // left once.
+        take(true, "full").await;
+        let asked = ask(&url, "make deploy");
+        let a4 = pending(&d, started, "make deploy").await;
+        for _ in 0..2 {
+            let given = taken(async || take(true, "full").await).await;
+            answer(
+                given["decideId"].clone(),
+                json!({"error": "its model failed", "code": "model_failed"}),
+            )
+            .await;
+        }
+        eventually("decided again", async || {
+            crew.undecided.lock().contains_key(&a4).then_some(())
+        })
+        .await;
+        take(false, "full").await;
+        waits_on_person(&d, started).await;
+        let left: Vec<_> = d
+            .store()
+            .decisions_since(SARAH, chrono::DateTime::UNIX_EPOCH, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.need_ref == Some(a4.to_string()))
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        d.decide(started, a4, workforce_desk::model::Decision::Deny, None)
             .unwrap();
         let _ = asked.await;
 
