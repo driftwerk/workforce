@@ -2704,10 +2704,9 @@ async fn dispatch_and_capture<G: StreamGrammar>(
         stream_task.abort();
         return Err(Interrupted::of(program, &*lock(&capture)).into());
     }
-    let (summary, ended) = settled.map_err(|e| after_acting(e, &*lock(&capture)))?;
-
     drain_or_abort(relay_task, "relay").await;
     drain_or_abort(stream_task, "stdout").await;
+    let (summary, ended) = settled.map_err(|e| after_acting(e, &*lock(&capture)))?;
 
     let capture = std::mem::take(&mut *lock(&capture));
     let stderr = std::mem::take(&mut *lock(&stderr)).into_bytes();

@@ -4,6 +4,7 @@
 
 use eyre::Result;
 
+use workforce_common::settings::FallbackTrigger;
 use workforce_orchestrator::workflow::instance::EngineAttempt;
 
 use super::CliRoundResult;
@@ -161,6 +162,16 @@ fn missing(text: &str) -> bool {
 
 fn limited(text: &str) -> bool {
     is_rate_limited(text) || is_usage_capped(text) || codex_limit_reached(text)
+}
+
+/// The refusal a failed round's own account of itself names, if it names
+/// one: a spent limit, or a sign-in that is missing or refused.
+pub(super) fn refusal_in(text: &str) -> Option<FallbackTrigger> {
+    match (limited(text), signed_out(text)) {
+        (true, _) => Some(FallbackTrigger::RateLimited),
+        (false, true) => Some(FallbackTrigger::NoToken),
+        (false, false) => None,
+    }
 }
 
 fn not_installed(e: &Named) -> String {

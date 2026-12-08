@@ -13,12 +13,12 @@ use workforce_agent::runner::ProgressEvent;
 use workforce_common::settings::FallbackTrigger;
 use workforce_orchestrator::workflow::instance::EngineAttempt;
 
+use super::failure::refusal_in;
 use super::{
     CliRoundResult, CodingEngine, CodingRound, Continuity, ModelChoices, Refusal, RoundContext,
 };
 use crate::claude_code::{acted_before, headline, is_cancelled, CliHealth, Completion};
 use crate::coding_sandbox::CodingSandbox;
-use crate::subscription::limits::is_rate_limited;
 
 /// A chain's final error, carrying the attempts it handed over from before
 /// it. It stands in for the error it wraps: the same message in every
@@ -86,11 +86,14 @@ pub fn with_handed_over(
 }
 
 /// One entry of a chain: its engine, the model it runs a round on when it
-/// names one, and what it takes a round over from the entries before it on.
+/// names one, what it takes a round over from the entries before it on, and
+/// whether it does so only for an agent whose owner lets it go to another
+/// provider ([`crate::subscription::may_use_another_provider`]).
 pub struct Link {
     pub engine: Arc<dyn CodingEngine>,
     pub model: Option<String>,
     pub on: Vec<FallbackTrigger>,
+    pub other_provider: bool,
 }
 
 impl Link {
@@ -100,6 +103,7 @@ impl Link {
             engine,
             model: None,
             on: Vec::new(),
+            other_provider: false,
         }
     }
 }
@@ -181,26 +185,30 @@ fn plan(
     })
 }
 
-/// Why a finished attempt should hand over to the next entry, if it should.
-/// The engine that ran it says whether its failure text is a spent limit; a
-/// cancelled round hands over to nothing, since the caller asked it to stop,
-/// and nor does one that did anything, which must never be run twice.
+/// Why a finished attempt should hand over to the next entry, if it should:
+/// a spent limit (as the engine that ran it, or any CLI, words one) or a
+/// missing or refused sign-in, else a plain failure. A cancelled round hands
+/// over to nothing, since the caller asked it to stop, and nor does one that
+/// did anything, which must never be run twice.
 fn trigger_of(
     engine: &dyn CodingEngine,
     result: &Result<CliRoundResult>,
 ) -> Option<FallbackTrigger> {
     match result {
-        Ok(r) if r.completion == Completion::Failed && !r.acted => {
-            if engine.limit_reached(&r.text) {
-                Some(FallbackTrigger::RateLimited)
-            } else {
-                Some(FallbackTrigger::Failure)
-            }
-        }
+        Ok(r) if r.completion == Completion::Failed && !r.acted => Some(
+            match engine.limit_reached(&r.text) || engine.limit_reached(&r.notice) {
+                true => FallbackTrigger::RateLimited,
+                false => refusal_in(
+                    &[&r.notice, &r.text, &r.stderr_tail]
+                        .map(String::as_str)
+                        .join("\n"),
+                )
+                .unwrap_or(FallbackTrigger::Failure),
+            },
+        ),
         Ok(_) => None,
         Err(e) if is_cancelled(e) || acted_before(e) => None,
-        Err(e) if is_rate_limited(&e.to_string()) => Some(FallbackTrigger::RateLimited),
-        Err(_) => Some(FallbackTrigger::Failure),
+        Err(e) => Some(refusal_in(&format!("{e:#}")).unwrap_or(FallbackTrigger::Failure)),
     }
 }
 
@@ -307,8 +315,11 @@ impl FallbackEngine {
         }
     }
 
-    fn takes(&self, index: usize, trigger: FallbackTrigger) -> bool {
-        self.chain[index].on.contains(&trigger)
+    /// Whether the entry at `index` takes a round over on `trigger`, where
+    /// the agent `may_cross` to another provider or not.
+    fn takes(&self, index: usize, trigger: FallbackTrigger, may_cross: bool) -> bool {
+        let link = &self.chain[index];
+        link.on.contains(&trigger) && (may_cross || !link.other_provider)
     }
 
     fn eligible(&self, ctx: &RoundContext<'_>) -> Result<Vec<usize>, Refusal> {
@@ -321,7 +332,7 @@ impl FallbackEngine {
             })
             .collect();
         plan(&candidates, self.allow_metered, |index, trigger| {
-            self.takes(index, trigger)
+            self.takes(index, trigger, false)
         })
     }
 }
@@ -368,6 +379,8 @@ impl CodingEngine for FallbackEngine {
                 .eligible(ctx)
                 .map_err(|refusal| eyre::eyre!(refusal.reason))?,
         };
+        let may_cross = self.chain.iter().any(|link| link.other_provider)
+            && crate::subscription::may_use_another_provider(ctx.service).await;
         let lead = self.label();
         let entries: Vec<Entry<'_>> = self
             .chain
@@ -386,7 +399,7 @@ impl CodingEngine for FallbackEngine {
         run_chain(
             entries,
             &attempts,
-            |index, trigger| self.takes(index, trigger),
+            |index, trigger| self.takes(index, trigger, may_cross),
             |index| {
                 let sandbox = Arc::clone(&sandbox);
                 let cancel = cancel.clone();
@@ -410,6 +423,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::coding_engine::claude_code::claude_limit_reached;
+    use crate::subscription::limits::is_rate_limited;
 
     #[test]
     fn a_pinned_round_runs_on_the_entry_its_job_ran_on_alone() {
@@ -706,6 +720,40 @@ mod tests {
             });
             assert_eq!(trigger_of(&result), None, "{completion:?} never hands over");
         }
+    }
+
+    #[test]
+    fn a_limit_or_a_refused_sign_in_anywhere_in_a_failure_is_never_a_plain_failure() {
+        let said = |notice: &str, stderr: &str| {
+            Ok(CliRoundResult {
+                notice: notice.into(),
+                stderr_tail: stderr.into(),
+                ..failed("exit 1").unwrap()
+            })
+        };
+        assert_eq!(
+            trigger_of(&said("You've hit your usage limit. Try again later.", "")),
+            Some(FallbackTrigger::RateLimited)
+        );
+        assert_eq!(
+            trigger_of(&said("", "ERROR codex_exec: 401 Unauthorized")),
+            Some(FallbackTrigger::NoToken)
+        );
+        assert_eq!(
+            trigger_of(&said("", "ERROR codex_exec: unexpected status 400")),
+            Some(FallbackTrigger::Failure)
+        );
+        assert_eq!(
+            trigger_of(&Err(
+                eyre::eyre!("API Error (429) rate limit").wrap_err("the round failed")
+            )),
+            Some(FallbackTrigger::RateLimited),
+            "a limit deep in the error's causes is still a limit"
+        );
+        assert_eq!(
+            trigger_of(&Err(eyre::eyre!("Not logged in · Please run /login"))),
+            Some(FallbackTrigger::NoToken)
+        );
     }
 
     #[tokio::test]

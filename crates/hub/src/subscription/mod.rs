@@ -181,6 +181,16 @@ pub(crate) fn route_line(
     )
 }
 
+/// Whether `service`'s owner let it go to another provider when its own
+/// can't serve: its live `[llm] failover` names one.
+pub(crate) async fn may_use_another_provider(service: &AgentService) -> bool {
+    let Some(chain) = service.failover_provider.as_ref() else {
+        return false;
+    };
+    let primary = *service.provider_kind.read();
+    fails_over_to_another_provider(primary, &chain.get_chain().await)
+}
+
 /// The model a subscription tagger on `kind` runs on, for an install on
 /// `default_model`: the light background model, else that model itself.
 fn tagger_model(default_model: &str, kind: workforce_agent::llm::provider::ProviderKind) -> String {

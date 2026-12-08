@@ -752,11 +752,11 @@ impl StreamGrammar for ThreadCapture {
 }
 
 /// Whether an item event is the CLI doing something: a command, an edit, a
-/// tool call.
+/// tool call, or work handed to an agent it spawned.
 fn acts(event: &serde_json::Value) -> bool {
     matches!(
         event.pointer("/item/type").and_then(|v| v.as_str()),
-        Some("command_execution" | "file_change" | "mcp_tool_call")
+        Some("command_execution" | "file_change" | "mcp_tool_call" | "collab_tool_call")
     )
 }
 
@@ -1889,7 +1889,7 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
     }
 
     #[test]
-    fn a_round_acted_once_it_ran_a_command_changed_a_file_or_called_a_tool() {
+    fn a_round_acted_once_it_ran_a_command_changed_a_file_called_a_tool_or_spawned_an_agent() {
         let error = r#"{"type":"error","message":"unexpected status 400 Bad Request"}"#;
         let (capture, _) = capture_of(&[STARTED, error]);
         let failed = result_of(
@@ -1910,6 +1910,7 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
             r#"{"type":"item.started","item":{"type":"command_execution","command":"ls"}}"#,
             r#"{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"a.rs"}]}}"#,
             r#"{"type":"item.started","item":{"type":"mcp_tool_call","server":"hub","tool":"x"}}"#,
+            r#"{"type":"item.started","item":{"type":"collab_tool_call","tool":"spawn_agent"}}"#,
         ] {
             let (capture, _) = capture_of(&[STARTED, TURN, item]);
             assert!(capture.acted, "{item}");

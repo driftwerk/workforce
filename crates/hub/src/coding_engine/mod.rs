@@ -552,7 +552,8 @@ impl Engines {
     /// The engine an agent's coding rounds run on: the one `config` sets,
     /// else its provider's ([`ProviderLed`]), each leading the same chain,
     /// a provider's engine first handing a round it couldn't start over to
-    /// the other subscription CLI.
+    /// the other subscription CLI where the agent's owner lets it go to
+    /// another provider.
     pub fn for_agent(
         &self,
         config: &CodingEngineConfig,
@@ -578,9 +579,10 @@ impl Engines {
 
     /// `config`'s chain led by `primary`, with `other` taking over first a
     /// round `primary` failed before doing anything in, when the install lets
-    /// a chain move on from a failure. Never on a limit or a missing login:
-    /// a person's plan isn't swapped for another's on those unless the chain
-    /// says so.
+    /// a chain move on from a failure and the agent's owner lets it go to
+    /// another provider (its `[llm] failover` names one). Never on a limit or
+    /// a missing login: a person's plan isn't swapped for another's on those
+    /// unless the chain says so.
     fn paired(
         &self,
         config: &CodingEngineConfig,
@@ -589,6 +591,7 @@ impl Engines {
     ) -> Result<Arc<dyn CodingEngine>> {
         let other = Link {
             on: pair_triggers(&config.fallback_on),
+            other_provider: true,
             ..Link::lead(self.get(other))
         };
         let fallbacks = std::iter::once(other)
@@ -606,6 +609,7 @@ impl Engines {
                 engine: self.get(entry.kind),
                 model: entry.model,
                 on: on.to_vec(),
+                other_provider: false,
             })
             .collect())
     }

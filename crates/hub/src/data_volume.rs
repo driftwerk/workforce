@@ -25,26 +25,31 @@ const DEPTH: usize = 3;
 /// How many of its largest folders are named.
 const LARGEST: usize = 5;
 
-/// A volume's size and what of it is free to use.
+/// A volume's size, what of it is in use, and what is free to use; the
+/// blocks kept back for the system are neither, as `df` counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
     pub total: u64,
+    pub used: u64,
     pub free: u64,
 }
 
 impl Usage {
-    /// The whole percent of the volume in use, rounded down.
+    /// What a person can fill: what is in use and what is free to use.
+    fn usable(&self) -> u128 {
+        u128::from(self.used) + u128::from(self.free)
+    }
+
+    /// The whole percent of the volume in use, rounded up, as `df` says it.
     pub fn used_percent(&self) -> u64 {
-        self.total
-            .saturating_sub(self.free)
-            .saturating_mul(100)
-            .checked_div(self.total)
-            .unwrap_or(0)
+        (u128::from(self.used) * 100)
+            .div_ceil(self.usable().max(1))
+            .try_into()
+            .unwrap_or(100)
     }
 
     pub fn full(&self) -> bool {
-        u128::from(self.total.saturating_sub(self.free)) * 100
-            > u128::from(FULL_PERCENT) * u128::from(self.total)
+        u128::from(self.used) * 100 > u128::from(FULL_PERCENT) * self.usable()
     }
 }
 
@@ -65,10 +70,11 @@ pub fn usage(path: &Path) -> std::io::Result<Usage> {
         }
         stat.assume_init()
     };
-    let block = widened(stat.f_frsize);
+    let bytes = |blocks| widened(blocks).saturating_mul(widened(stat.f_frsize));
     Ok(Usage {
-        total: widened(stat.f_blocks).saturating_mul(block),
-        free: widened(stat.f_bavail).saturating_mul(block),
+        total: bytes(stat.f_blocks),
+        used: bytes(stat.f_blocks.saturating_sub(stat.f_bfree)),
+        free: bytes(stat.f_bavail),
     })
 }
 
@@ -260,6 +266,7 @@ mod tests {
     fn at(used_percent: u64) -> Usage {
         Usage {
             total: 100_000,
+            used: used_percent * 1_000,
             free: (100 - used_percent) * 1_000,
         }
     }
@@ -270,14 +277,43 @@ mod tests {
         assert!(at(86).full());
         assert!(at(100).full());
         assert!(!at(10).full());
-        assert!(!Usage { total: 0, free: 0 }.full());
+        assert!(!Usage {
+            total: 0,
+            used: 0,
+            free: 0
+        }
+        .full());
+    }
+
+    #[test]
+    fn what_is_kept_back_for_the_system_counts_neither_as_used_nor_free() {
+        let reserved = Usage {
+            total: 20_000,
+            used: 15_000,
+            free: 2_800,
+        };
+        assert_eq!(reserved.used_percent(), 85);
+        assert!(
+            !reserved.full(),
+            "15 of the 17.8 a person can fill is under 85%"
+        );
+        assert_eq!(
+            Usage {
+                total: 100,
+                used: 1,
+                free: 99
+            }
+            .used_percent(),
+            1,
+            "rounded up as df does"
+        );
     }
 
     #[test]
     fn the_usage_of_a_real_volume_reads() {
         let dir = tempfile::tempdir().unwrap();
         let usage = usage(dir.path()).unwrap();
-        assert!(usage.total > 0 && usage.free <= usage.total);
+        assert!(usage.total > 0 && usage.used + usage.free <= usage.total);
         assert!(super::usage(&dir.path().join("missing")).is_err());
     }
 
@@ -318,6 +354,7 @@ mod tests {
     fn the_person_is_told_what_is_free_and_where_it_went() {
         let usage = Usage {
             total: 20_000_000_000,
+            used: 17_600_000_000,
             free: 2_400_000_000,
         };
         let (headline, text) = filling_words(

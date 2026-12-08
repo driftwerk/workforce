@@ -876,9 +876,13 @@ impl CodingSessionTool {
             Ok(r) if r.completion.is_usable() => {
                 // A thread handed over to another engine now lives there, so
                 // its later rounds resume it on that one.
+                let stayed = r
+                    .handed_over
+                    .first()
+                    .is_none_or(|lead| lead.engine == r.engine);
                 let moved_to = plan
                     .engine
-                    .filter(|_| !r.handed_over.is_empty())
+                    .filter(|_| !stayed)
                     .and_then(|_| crate::coding_engine::kind_of_label(&r.engine));
                 // Count the completed round (drives rotation). Best-effort: a
                 // failed save only skews rotation timing, not correctness.
@@ -895,7 +899,7 @@ impl CodingSessionTool {
                     "model": r.model,
                     "project": project.name,
                     "session_uuid": uuid.to_string(),
-                    "resumed": resumed && r.handed_over.is_empty(),
+                    "resumed": resumed && stayed,
                     "turns": r.num_turns,
                     "duration_secs": r.duration.as_secs(),
                     "completion": r.completion.as_str(),
@@ -1218,20 +1222,26 @@ mod tests {
     /// A bench whose install runs the compile gate in `gate` mode.
     async fn bench_gated(engine: Rounds, seats: Seats, gate: ProgramsMode) -> Bench {
         let engine = Arc::new(engine);
-        bench_running(Arc::clone(&engine), seats, gate, move |_| engine).await
+        bench_running(
+            Arc::clone(&engine),
+            seats,
+            move |config| config.tools.compile_gate.mode = gate,
+            move |_| engine,
+        )
+        .await
     }
 
     /// A bench whose tool runs on what `tool_engine` makes of its agent,
-    /// `engine` the rounds it reports.
+    /// `engine` the rounds it reports, on an install as `configure` sets it.
     async fn bench_running(
         engine: Arc<Rounds>,
         seats: Seats,
-        gate: ProgramsMode,
+        configure: impl FnOnce(&mut workforce_common::settings::WorkforceConfig),
         tool_engine: impl FnOnce(&Arc<AgentService>) -> Arc<dyn CodingEngine>,
     ) -> Bench {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = workforce_common::settings::WorkforceConfig::default();
-        config.tools.compile_gate.mode = gate;
+        configure(&mut config);
         config.hub.data_dir = tmp.path().to_string_lossy().to_string();
         config.memory.db_path = std::path::Path::new(&config.hub.data_dir)
             .join("memory.db")
@@ -1360,7 +1370,7 @@ mod tests {
         let b = bench_running(
             Arc::clone(&codex),
             Seats::default(),
-            ProgramsMode::OptIn,
+            |_| {},
             move |s| crate::coding_engine::provider_led(s, c, x),
         )
         .await;
@@ -1393,8 +1403,9 @@ mod tests {
     }
 
     /// A bench whose agent is on a ChatGPT plan, each of its engines handing
-    /// a round it failed before doing anything over to the other.
-    async fn paired_bench(claude: &Arc<Rounds>, codex: &Arc<Rounds>) -> Bench {
+    /// a round it failed before doing anything over to the other where the
+    /// agent's `[llm] failover` is `failover`.
+    async fn paired_bench(claude: &Arc<Rounds>, codex: &Arc<Rounds>, failover: &[&str]) -> Bench {
         use crate::coding_engine::{FallbackEngine, Link};
         let pair = |lead: &Arc<Rounds>, other: &Arc<Rounds>| -> Arc<dyn CodingEngine> {
             Arc::new(FallbackEngine::new(
@@ -1402,6 +1413,7 @@ mod tests {
                     Link::lead(Arc::clone(lead) as Arc<dyn CodingEngine>),
                     Link {
                         on: vec![workforce_common::settings::FallbackTrigger::Failure],
+                        other_provider: true,
                         ..Link::lead(Arc::clone(other) as Arc<dyn CodingEngine>)
                     },
                 ],
@@ -1409,10 +1421,11 @@ mod tests {
             ))
         };
         let (on_claude, on_codex) = (pair(claude, codex), pair(codex, claude));
+        let failover: Vec<String> = failover.iter().map(|spec| spec.to_string()).collect();
         let b = bench_running(
             Arc::clone(codex),
             Seats::default(),
-            ProgramsMode::OptIn,
+            |config| config.llm.failover = failover,
             move |s| crate::coding_engine::provider_led(s, on_claude, on_codex),
         )
         .await;
@@ -1422,8 +1435,12 @@ mod tests {
         b
     }
 
-    /// A round Codex couldn't start runs on Claude Code by itself: the turn
-    /// is told so in one line, and the thread lives on Claude Code after.
+    /// Where the agent's owner lets it go to another provider.
+    const TO_CLAUDE: &[&str] = &["anthropic:claude-sonnet-4-5"];
+
+    /// A round Codex couldn't start runs on Claude Code by itself, where the
+    /// agent's owner lets it go to another provider: the turn is told so in
+    /// one line, and the thread lives on Claude Code after.
     #[tokio::test]
     async fn a_round_codex_could_not_start_runs_on_claude_code_and_stays_there() {
         let claude = Arc::new(Rounds::default());
@@ -1432,7 +1449,7 @@ mod tests {
             failing: true,
             ..Default::default()
         });
-        let b = paired_bench(&claude, &codex).await;
+        let b = paired_bench(&claude, &codex, TO_CLAUDE).await;
         let r = b.run().await;
         assert!(r.success, "{:?}", r.error);
         let note = r.output["note"].as_str().unwrap();
@@ -1464,7 +1481,7 @@ mod tests {
             acting: true,
             ..Default::default()
         });
-        let b = paired_bench(&claude, &codex).await;
+        let b = paired_bench(&claude, &codex, TO_CLAUDE).await;
         let r = b.run().await;
         assert!(!r.success);
         let error = r.error.unwrap_or_default();
@@ -1474,6 +1491,31 @@ mod tests {
         );
         assert_eq!((claude.runs().len(), codex.runs().len()), (0, 1));
         assert_eq!(b.driver_engine(), Some(CodingEngineKind::Codex));
+    }
+
+    /// An agent whose owner hasn't let it go to another provider stays on
+    /// its own: a round Codex couldn't start is said, never run on Claude
+    /// Code.
+    #[tokio::test]
+    async fn a_round_never_goes_to_another_provider_unless_its_owner_lets_it() {
+        for failover in [&[][..], &["gpt-6.1-sol"][..]] {
+            let claude = Arc::new(Rounds::default());
+            let codex = Arc::new(Rounds {
+                label: Some(crate::coding_engine::codex::LABEL),
+                failing: true,
+                ..Default::default()
+            });
+            let b = paired_bench(&claude, &codex, failover).await;
+            let r = b.run().await;
+            assert!(!r.success, "{failover:?}");
+            let error = r.error.unwrap_or_default();
+            assert!(
+                error.starts_with("Codex failed to start (exit 1)."),
+                "{error}"
+            );
+            assert_eq!((claude.runs().len(), codex.runs().len()), (0, 1));
+            assert_eq!(b.driver_engine(), Some(CodingEngineKind::Codex));
+        }
     }
 
     /// A round a runner turn's `coding.session` starts belongs to that
