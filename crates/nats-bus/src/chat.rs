@@ -136,7 +136,13 @@ pub enum ChatProgress {
         reason: workforce_core::types::StreamDiscardReason,
     },
     /// Complete (non-streamed) response.
-    Message { text: String },
+    Message {
+        text: String,
+        /// A long turn's check-in: a Desk that shows the turn's card shows
+        /// it there instead.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        check_in: bool,
+    },
     /// Tool execution started.
     ToolStart { name: String, detail: String },
     /// Tool execution finished.
@@ -198,6 +204,8 @@ pub enum ChatProgress {
     SlowModelRetry { model: String },
     /// The live Desk turn as it stands.
     Snapshot(workforce_core::desk::TurnSnapshot),
+    /// The live Desk turn's card, as it changed.
+    Progress(workforce_core::desk::TurnProgress),
     /// A file a tool delivered into the live Desk turn.
     File(workforce_core::desk::DeskFile),
     /// The Desk turn ended; its closing events have all gone out.
@@ -284,6 +292,43 @@ mod tests {
     }
 
     #[test]
+    fn a_desk_turn_s_card_and_a_check_in_read_flat_and_an_older_message_reads_as_one() {
+        let card = ChatProgress::Progress(workforce_core::desk::TurnProgress {
+            quiet_ms: 1_200,
+            resumes_in_ms: Some(30_000),
+            ..Default::default()
+        });
+        let wire = serde_json::to_value(&card).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "type": "progress", "steps": [], "earlier": 0, "earlier_ms": 0,
+                "resumes_in_ms": 30_000, "quiet_ms": 1_200,
+            })
+        );
+        assert!(matches!(
+            serde_json::from_value::<ChatProgress>(wire).unwrap(),
+            ChatProgress::Progress(p) if p.quiet_ms == 1_200
+        ));
+        let check_in = ChatProgress::Message {
+            text: "still working".into(),
+            check_in: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&check_in).unwrap(),
+            serde_json::json!({"type": "message", "text": "still working", "check_in": true})
+        );
+        let older = serde_json::json!({"type": "message", "text": "hi"});
+        assert!(matches!(
+            serde_json::from_value::<ChatProgress>(older).unwrap(),
+            ChatProgress::Message {
+                check_in: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn a_desk_turn_s_snapshot_and_end_read_flat() {
         let stamp = workforce_core::desk::TurnStamp {
             turn_ref: Some("ref-1".into()),
@@ -294,6 +339,7 @@ mod tests {
             since: "2026-10-29T09:00:00Z".parse().unwrap(),
             status: workforce_core::desk::TurnPhase::Writing,
             text: "Hel".into(),
+            progress: None,
         });
         let wire = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(

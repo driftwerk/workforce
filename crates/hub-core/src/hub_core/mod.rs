@@ -54,6 +54,7 @@ pub mod stop_registry;
 pub mod subscriptions;
 pub mod tool_loading;
 pub mod turn_journal;
+pub mod turn_progress;
 pub mod vault_audit;
 pub mod vault_scopes;
 pub mod workflows;

@@ -349,6 +349,7 @@ async fn a_desk_connection_sends_turns_the_agent_reads_in_their_place() {
         "desk.queue",
         "desk.roster",
         "desk.edit",
+        "desk.progress",
     ];
     offered.extend(link);
     assert_eq!(
