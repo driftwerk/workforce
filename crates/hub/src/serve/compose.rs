@@ -245,23 +245,31 @@ fn compile_gate_roots(
     runner: Option<&workforce_agent::tools::exec_runner::RunnerEndpoint>,
 ) -> Vec<crate::code::compile_gate::GateRoot> {
     use crate::code::compile_gate::GateRoot;
-    let work = crate::hub_core::layout::WorkRoots::from_hub(&config.hub);
     let round_env = crate::coding_session_tool::DriverProfile::from(&config.coding_session)
         .setup_runner(runner)
         .env;
-    let sessions = std::iter::once(crate::hub_core::layout::projects_root(
+    tool_paths
+        .iter()
+        .map(|path| GateRoot::agent(path))
+        .chain(
+            coding_session_roots(config, agent_id)
+                .map(|path| GateRoot::coding_session(&path, round_env.clone())),
+        )
+        .collect()
+}
+
+/// Where an agent's `coding.session` rounds work: its projects, and its own
+/// share of the hot work root.
+fn coding_session_roots(config: &WorkforceConfig, agent_id: &str) -> impl Iterator<Item = PathBuf> {
+    let work = crate::hub_core::layout::WorkRoots::from_hub(&config.hub);
+    std::iter::once(crate::hub_core::layout::projects_root(
         &crate::coding_sandbox::absolutise_data_dir(work.data_dir),
         agent_id,
     ))
     .chain(
         work.hot
             .map(|hot| crate::coding_sandbox::absolutise_data_dir(hot).join(agent_id)),
-    );
-    tool_paths
-        .iter()
-        .map(|path| GateRoot::agent(path))
-        .chain(sessions.map(|path| GateRoot::coding_session(&path, round_env.clone())))
-        .collect()
+    )
 }
 
 /// Building an [`AgentService`]: the constructors the hub, the registry and
@@ -3398,7 +3406,12 @@ fn register_messaging_tools(
     admin: &Admin,
     surface_registry: &Arc<tokio::sync::RwLock<SurfaceRegistry>>,
 ) {
-    let Setup { agent_id, .. } = setup;
+    let Setup {
+        agent_id,
+        workspace,
+        shared_config,
+        ..
+    } = setup;
     let Stores { sessions, .. } = stores;
     let Toolbox { tools, .. } = toolbox;
     let Admin {
@@ -3449,10 +3462,15 @@ fn register_messaging_tools(
     tools.register(Arc::new(MessagingUploadFileTool::new(Arc::clone(
         surface_registry,
     ))));
-    tools.register(Arc::new(MessagingSendFileTool::new(
-        Arc::clone(surface_registry),
-        agent_id.as_str(),
-    )));
+    tools.register(Arc::new(
+        MessagingSendFileTool::new(Arc::clone(surface_registry), agent_id.as_str())
+            .with_workspace_files(
+                std::iter::once(workspace.clone())
+                    .chain(coding_session_roots(shared_config, agent_id.as_str()))
+                    .collect(),
+                || crate::desk_attachments::limits().max_bytes,
+            ),
+    ));
     tools.register(Arc::new(MessagingChannelInfoTool::new(Arc::clone(
         surface_registry,
     ))));

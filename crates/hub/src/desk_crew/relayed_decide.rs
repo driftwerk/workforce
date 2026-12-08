@@ -95,6 +95,10 @@ const HERE_WITHIN: Duration = super::decide::WITHIN.saturating_sub(Duration::fro
 /// ([`super::shared_budget`]) lets the Mac say Act fully is in force there.
 const CONFIRMED_FOR: Duration = Duration::from_secs(10);
 
+/// Why the Mac decides no more for a machine: Act fully lapsed for its
+/// boss at home.
+const NOT_AT_HOME: &str = "Act fully isn't in force for it at home";
+
 /// A boss and group, as the machine keys its relayed decisions: the
 /// boss's party (`home/<agent>`) and the group's id.
 type Key = (String, String);
@@ -331,9 +335,9 @@ impl Outbox {
     }
 }
 
-fn not_in_force() -> Failed {
+pub(super) fn not_in_force() -> Failed {
     Failed {
-        why: "Act fully isn't in force for it at home".into(),
+        why: "Act fully isn't in force for it just now".into(),
         code: Some(Code::NotInForce),
     }
 }
@@ -487,10 +491,7 @@ impl CrewHub {
         {
             let mut out = self.relayed.lock();
             if out.homes.get(&key).is_none_or(|h| h.at.elapsed() >= FRESH) {
-                return Err(Failed {
-                    why: "its home isn't connected".into(),
-                    code: Some(Code::Link),
-                });
+                return Err(not_in_force());
             }
             let q = out.queued.entry(key.clone()).or_default();
             if q.len() >= MOST_WAITING {
@@ -1245,9 +1246,7 @@ async fn decide_one(
     let decided = match checked {
         Err((code, why)) => refuse(code, why),
         Ok(_) if slot.is_none() => refuse(Code::Paced, "its home decides no more for it just now"),
-        Ok(_) if !crew.relay_in_force(&agent, &o) => {
-            refuse(Code::NotInForce, "Act fully isn't in force for it at home")
-        }
+        Ok(_) if !crew.relay_in_force(&agent, &o) => refuse(Code::NotInForce, NOT_AT_HOME),
         Ok(call) => match tokio::time::timeout(
             HERE_WITHIN,
             crew.decision_call(&service, call.system(), &prompt),
@@ -1272,9 +1271,7 @@ async fn decide_one(
     // Stopped, held or spent at home while its model answered: what it
     // decided isn't sent.
     let decided = match decided {
-        Ok(_) if !crew.relay_in_force(&agent, &o) => {
-            refuse(Code::NotInForce, "Act fully isn't in force for it at home")
-        }
+        Ok(_) if !crew.relay_in_force(&agent, &o) => refuse(Code::NotInForce, NOT_AT_HOME),
         d => d,
     };
     let input = match decided {
