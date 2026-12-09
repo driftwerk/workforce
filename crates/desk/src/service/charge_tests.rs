@@ -2503,3 +2503,19 @@ async fn a_kept_auto_mode_starts_only_while_its_boss_is_unbound_now() {
     })
     .await;
 }
+
+/// What Desk refuses a boss's answer for only while it is starting is told
+/// from every other refusal, so it is tried again rather than handed to the
+/// person.
+#[test]
+fn only_a_refusal_saying_desk_is_starting_is_one_to_try_again() {
+    use crate::{still_starting, STARTING};
+    assert!(still_starting(&format!(
+        "{STARTING}: it can't read which sessions bosses run just now"
+    )));
+    assert!(still_starting(&format!(
+        "I decided ok, but Desk refused it: {STARTING}: it doesn't know yet where home is"
+    )));
+    assert!(!still_starting("its breaker holds it"));
+    assert!(!still_starting(crate::ASKED_IN_TERMINAL));
+}

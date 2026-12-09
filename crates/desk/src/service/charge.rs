@@ -1904,10 +1904,10 @@ impl Desk {
         use crate::model::Decision;
         // Not knowing yet which sessions bosses run, no boss answers.
         if !self.charges_loaded() {
-            return Err(DeskError::Conflict(
-                "Desk can't read which sessions bosses run just now; it's the person's to answer"
-                    .into(),
-            ));
+            return Err(DeskError::Conflict(format!(
+                "{}: it can't read which sessions bosses run just now",
+                super::STARTING
+            )));
         }
         // Unbound, it allows what it is asked, on any session, but never
         // what reads or changes an agent's own settings: its budget and
@@ -1923,9 +1923,10 @@ impl Desk {
                 )));
             }
             if self.0.boss_bounds.lock().is_none() {
-                return Err(DeskError::Conflict(
-                    "Desk doesn't know yet where home is, so it can't tell what it reaches".into(),
-                ));
+                return Err(DeskError::Conflict(format!(
+                    "{}: it doesn't know yet where home is, so it can't tell what it reaches",
+                    super::STARTING
+                )));
             }
             if self.touches_agent_settings(id, approval) {
                 return Err(DeskError::Conflict(

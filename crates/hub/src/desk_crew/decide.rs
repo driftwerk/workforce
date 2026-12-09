@@ -1166,6 +1166,13 @@ impl CrewHub {
                 Outcome::Done
             }
             Err(_) if !still() => Outcome::NotOurs,
+            // Desk is only starting: decided again, each wait longer, as
+            // when its decision call fails, and only after the last try is
+            // it refused as below, for the person.
+            Err(refused) if self.starting_retry(p.id, &refused).is_some() => {
+                tracing::warn!(session = %view.id, %boss, %refused, "Desk couldn't take a boss's decision yet: deciding it again");
+                Outcome::Retry(slow("its session goes on without it and you're told why"))
+            }
             Err(refused) => {
                 tracing::warn!(session = %view.id, %boss, %refused, "a boss's decision on a request was refused");
                 Outcome::Refused(
@@ -1347,6 +1354,16 @@ impl CrewHub {
     fn known_stuck(&self, boss: &str) -> bool {
         let failing = self.cant_decide.lock().contains(boss);
         failing || self.boss_down(boss).is_some()
+    }
+
+    /// Whether `refused`, why Desk refused a boss's decision on request
+    /// `approval`, is only that Desk is still starting, and the decision
+    /// has been tried again fewer than [`RETRIES`] times: it is then
+    /// decided again, each wait longer ([`Self::retry_after`]), never
+    /// handed to the person yet. Counts the try.
+    pub(super) fn starting_retry(&self, approval: Uuid, refused: &str) -> Option<()> {
+        (workforce_desk::still_starting(refused) && self.failed_again(approval) < RETRIES)
+            .then_some(())
     }
 
     /// One more failure in a row of request `approval`'s decision call: how
