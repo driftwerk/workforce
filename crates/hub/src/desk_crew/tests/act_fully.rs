@@ -57,7 +57,7 @@ pub(super) fn repo(dir: &Path, origin: &str) {
 /// Act fully is unbound: in a repository it names and in one it doesn't,
 /// tagging, publishing and deploying are allowed the moment a session
 /// asks, in a session it runs and in one it doesn't; a session's own merge
-/// with no clean review at the head it pins is refused (DW-765, DW-812).
+/// whose checks GitHub can't say isn't refused (DW-765, DW-812, DW-849).
 #[tokio::test(flavor = "multi_thread")]
 async fn act_fully_ships_in_any_repository_at_once() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -115,8 +115,8 @@ async fn act_fully_ships_in_any_repository_at_once() {
             }
             let merge = ask(&url, "gh pr merge 42 --squash").await.unwrap();
             assert_eq!(
-                merge["hookSpecificOutput"]["decision"]["behavior"], "deny",
-                "pinned to no head: {merge}"
+                merge["hookSpecificOutput"]["decision"]["behavior"], "allow",
+                "checks GitHub can't say are no reason to refuse it: {merge}"
             );
         }
     })
