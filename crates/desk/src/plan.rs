@@ -1921,10 +1921,6 @@ pub fn review_worktree(pr: &PrRef, head: &str) -> String {
     format!("review-{}-{}", pr.number, &head[..head.len().min(7)])
 }
 
-/// Why the overseer agent itself never merges a pull request.
-pub const NEVER_MERGES: &str = "Desk never merges a pull request: the session whose work it is \
-merges it, once its checks pass.";
-
 /// Why a session's merge is allowed at once while a boss acting fully has
 /// it.
 pub const MERGE_CHECKED: &str = "every check passed at the head it merges";

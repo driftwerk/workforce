@@ -406,6 +406,13 @@ impl crate::Desk {
                 };
             }
         }
+        // A boss's merge of a pull request is allowed, as a session's is:
+        // once every check passed at its head.
+        if !check.by_person && crate::computer::boss::merges_a_pull(command) {
+            if let Some(why) = self.command_merge_refused(command, &cwd).await {
+                return refused(crate::plan::merge_refused(&why));
+            }
+        }
         if check.judged && !check.by_person {
             let Some(bounds) = self.judging_bounds() else {
                 return refused("Desk here can't judge commands yet".into());

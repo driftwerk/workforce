@@ -1116,14 +1116,55 @@ impl Desk {
         pending: &crate::model::PendingApproval,
     ) -> Option<String> {
         let (desk, p) = (self.clone(), pending.clone());
+        let targets = tokio::task::spawn_blocking(move || desk.merge_targets(id, &p))
+            .await
+            .unwrap_or_default();
+        self.gate_targets(&id.to_string(), targets).await
+    }
+
+    /// [`Self::merge_refused`] for a merge that isn't a session's: `command`
+    /// run in `cwd` (by the overseer agent, or a boss's check on a machine).
+    pub async fn command_merge_refused(
+        &self,
+        command: &str,
+        cwd: &std::path::Path,
+    ) -> Option<String> {
+        let (desk, command, cwd) = (self.clone(), command.to_string(), cwd.to_path_buf());
+        let targets = tokio::task::spawn_blocking(move || desk.merge_targets_of(&command, &cwd))
+            .await
+            .unwrap_or_default();
+        self.gate_targets("a command", targets).await
+    }
+
+    /// [`Self::merge_refused`] for a merge of `owner/repo`'s pull request
+    /// `number` that names no command (GitHub's merge tool, say).
+    pub async fn pull_merge_refused(&self, owner: &str, repo: &str, number: i64) -> Option<String> {
+        let target = crate::plan::MergeTarget {
+            owner: owner.into(),
+            repo: repo.into(),
+            pull: crate::plan::Pull::Number(number),
+            pin: None,
+        };
+        self.gate_targets("a tool", vec![Ok(target)]).await
+    }
+
+    /// The first of `targets` whose checks don't allow its merge: why, when
+    /// one does not. A merge Desk can't read, or checks GitHub can't say,
+    /// are no reason to refuse it. `who` is for the log.
+    async fn gate_targets(
+        &self,
+        who: &str,
+        targets: Vec<Result<crate::plan::MergeTarget, String>>,
+    ) -> Option<String> {
+        let (desk, who_owned) = (self.clone(), who.to_string());
         tokio::task::spawn_blocking(move || {
-            desk.merge_targets(id, &p).into_iter().find_map(|target| {
+            targets.into_iter().find_map(|target| {
                 match target.and_then(|t| desk.checks_at_head(&t)) {
                     Ok((pr, head, runs, status)) => {
                         crate::plan::merge_gate(&pr, &head, &runs, &status).err()
                     }
                     Err(why) => {
-                        tracing::warn!(session = %id, %why, "a merge's checks weren't read: it runs");
+                        tracing::warn!(who = %who_owned, %why, "a merge's checks weren't read: it runs");
                         None
                     }
                 }
@@ -1131,7 +1172,7 @@ impl Desk {
         })
         .await
         .unwrap_or_else(|e| {
-            tracing::warn!(session = %id, error = %e, "reading a merge's checks failed: it runs");
+            tracing::warn!(%who, error = %e, "reading a merge's checks failed: it runs");
             None
         })
     }
@@ -1225,12 +1266,22 @@ impl Desk {
                 "Desk couldn't read the command or where it runs.".into()
             )];
         };
-        crate::computer::boss::pull_merges(&command)
+        self.merge_targets_of(&command, &cwd)
+    }
+
+    /// Each pull request `command` merges, run in `cwd`; why not, for each
+    /// that can't be told.
+    fn merge_targets_of(
+        &self,
+        command: &str,
+        cwd: &std::path::Path,
+    ) -> Vec<Result<crate::plan::MergeTarget, String>> {
+        crate::computer::boss::pull_merges(command)
             .into_iter()
             .map(|m| {
                 let m =
                     m.ok_or("Desk reads a merge only as a gh pr merge or GitHub's REST merge.")?;
-                let dir = m.dir.as_deref().map_or(cwd.clone(), |d| cwd.join(d));
+                let dir = m.dir.as_deref().map_or(cwd.to_path_buf(), |d| cwd.join(d));
                 crate::plan::merge_target(
                     &m,
                     || git_line(&dir, &["remote", "get-url", "origin"]),
