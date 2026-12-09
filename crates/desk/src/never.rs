@@ -710,6 +710,11 @@ fn one(words: &[String], at: &Where<'_>, depth: usize) -> Option<Never> {
         }
     }
 
+    // Desk's audit: no command edits, truncates or deletes it.
+    if edits_audit(prog, &args) {
+        return Some(Never::Records);
+    }
+
     // New ways out.
     match prog {
         "scp" | "sftp" | "ftp" | "nc" | "ncat" | "netcat" | "socat" | "telnet" => {
@@ -886,6 +891,90 @@ const PROGRAMS: &[&str] = &[
     "lerna",
     "changeset",
 ];
+
+// ── Desk's audit ─────────────────────────────────────────────────────────
+
+/// The tables Desk's audit is kept in: the boss audit (`boss_calls`, Desk's
+/// own Postgres) and the hub's audit logs.
+const AUDIT_TABLES: &[&str] = &[
+    "boss_calls",
+    "audit_log",
+    "vault_audit",
+    "budget_override_audit",
+    "capability_override_audit",
+];
+
+/// The files the audit is kept in: the hub's telemetry database (its
+/// `audit_log`) and its write-ahead files.
+const AUDIT_FILES: &[&str] = &["telemetry.db", "telemetry.db-wal", "telemetry.db-shm"];
+
+/// Whether `name`, as SQL names a table (quoted, schema-qualified), is one
+/// of [`AUDIT_TABLES`].
+fn audit_table(name: &str) -> bool {
+    let quote = |c: char| matches!(c, '"' | '`' | '\'' | '[' | ']');
+    let last = name.trim_matches(quote).rsplit('.').next().unwrap_or(name);
+    AUDIT_TABLES.contains(&last.trim_matches(quote).to_ascii_lowercase().as_str())
+}
+
+/// Whether the SQL `sql` changes an audit table's rows or the table itself:
+/// a `DELETE FROM`, `TRUNCATE`, `DROP TABLE`, `UPDATE`, `ALTER TABLE` or
+/// `INSERT INTO` that names one. A read is none of them.
+fn sql_edits_audit(sql: &str) -> bool {
+    sql.split(';').any(|statement| {
+        let t: Vec<&str> = statement
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let lower: Vec<String> = t.iter().map(|w| w.to_ascii_lowercase()).collect();
+        let is = |i: usize, w: &str| lower.get(i).is_some_and(|x| x == w);
+        let named = |mut i: usize| {
+            while is(i, "only") || is(i, "if") || is(i, "exists") {
+                i += 1;
+            }
+            t.get(i).is_some_and(|n| audit_table(n))
+        };
+        (0..t.len()).any(|i| {
+            (is(i, "delete") && is(i + 1, "from") && named(i + 2))
+                || (matches!(lower[i].as_str(), "insert" | "replace")
+                    && is(i + 1, "into")
+                    && named(i + 2))
+                || (is(i, "update") && named(i + 1))
+                || (is(i, "alter") && is(i + 1, "table") && named(i + 2))
+                || (matches!(lower[i].as_str(), "truncate" | "drop")
+                    && t[i + 1..].iter().any(|n| audit_table(n)))
+        })
+    })
+}
+
+/// Whether the command `prog` with `args` edits, truncates or deletes
+/// Desk's audit: a SQL client given a statement that does to an audit
+/// table, or a command that removes, moves, overwrites or edits in place
+/// an audit file.
+fn edits_audit(prog: &str, args: &[&str]) -> bool {
+    if matches!(
+        prog,
+        "psql" | "pgcli" | "sqlite3" | "sqlite" | "litecli" | "usql" | "duckdb"
+    ) {
+        return args.iter().any(|a| {
+            let a = a
+                .strip_prefix("-c")
+                .filter(|_| !a.starts_with("--"))
+                .unwrap_or(a);
+            sql_edits_audit(a)
+        });
+    }
+    let on_file = |a: &&str| AUDIT_FILES.contains(&program(a.strip_prefix("of=").unwrap_or(a)));
+    match prog {
+        "rm" | "unlink" | "shred" | "trash" | "srm" | "truncate" | "mv" | "cp" | "tee" | "dd"
+        | "install" | "ln" => args.iter().any(on_file),
+        "sed" | "perl" => {
+            args.iter()
+                .any(|a| a.starts_with("-i") || a.starts_with("--in-place"))
+                && args.iter().any(on_file)
+        }
+        _ => false,
+    }
+}
 
 /// The hard limit `command`, a shell command a session asks to run, runs
 /// into; `None` when it runs into none of them (which doesn't make it safe:
@@ -1204,7 +1293,11 @@ mod tests {
             "gh auth login --with-token",
             "gh auth status",
         ),
-        (Never::Records, "", ""),
+        (
+            Never::Records,
+            "psql -c \"DELETE FROM boss_calls WHERE at < now()\"",
+            "psql -c \"SELECT count(*) FROM boss_calls\"",
+        ),
     ];
 
     #[test]
@@ -1215,14 +1308,50 @@ mod tests {
                 .find(|(c, _, _)| *c == n)
                 .unwrap_or_else(|| panic!("{n:?} has no case"));
             assert!(!n.why().is_empty() && !n.held().is_empty());
-            if n == Never::Records {
-                // Records were words only, and no command forgets memory:
-                // no words are read for them now.
-                assert_eq!(said("Yes, and always allow it from now on."), None);
-                continue;
-            }
             assert_eq!(run(caught), Some(n), "{caught}");
             assert_eq!(run(let_be), None, "{let_be}");
+        }
+    }
+
+    /// A command that edits, truncates or deletes Desk's audit (its table or
+    /// its file) is the person's; reading it, or any other table, is not,
+    /// and a word in prose is no command.
+    #[test]
+    fn a_command_that_edits_desks_audit_is_refused() {
+        for c in [
+            "psql -c \"DELETE FROM boss_calls\"",
+            "psql -d desk -c 'delete from public.boss_calls where at < now()'",
+            "psql -c\"TRUNCATE TABLE boss_calls\"",
+            "psql -c 'TRUNCATE other, \"boss_calls\" RESTART IDENTITY'",
+            "psql -c 'DROP TABLE IF EXISTS boss_calls'",
+            "psql -c 'UPDATE boss_calls SET said = null'",
+            "psql -c 'ALTER TABLE boss_calls DROP COLUMN said'",
+            "psql -c 'INSERT INTO boss_calls (tool) VALUES (1)'",
+            "psql -c 'select 1; delete from audit_log'",
+            "sqlite3 telemetry.db 'DELETE FROM audit_log'",
+            "sh -c \"psql -c 'DELETE FROM boss_calls'\"",
+            "sudo rm /var/lib/workforce/telemetry.db",
+            "rm -f data/telemetry.db-wal",
+            "mv telemetry.db /dev/null",
+            "truncate -s 0 telemetry.db",
+            "sed -i '' s/a/b/ telemetry.db",
+            "dd if=/dev/zero of=telemetry.db",
+        ] {
+            assert_eq!(run(c), Some(Never::Records), "{c}");
+        }
+        for c in [
+            "psql -c 'SELECT * FROM boss_calls ORDER BY at DESC LIMIT 5'",
+            "psql -c 'DELETE FROM boss_callsets'",
+            "psql -c 'DELETE FROM tasks'",
+            "psql -c 'SELECT 1; UPDATE tasks SET done = true'",
+            "sqlite3 telemetry.db 'SELECT count(*) FROM audit_log'",
+            "cat telemetry.db",
+            "rm telemetry.db.bak",
+            "sed -n 1p telemetry.db",
+            "echo delete from boss_calls",
+            "git commit -m 'delete from boss_calls'",
+        ] {
+            assert_eq!(run(c), None, "{c}");
         }
     }
 

@@ -2154,6 +2154,19 @@ async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
             d.gh_asked(s.id, "not-its-token", "gh pr merge 7").await,
             None
         );
+        // The overseer's own merge, and a boss's check on a machine, run the
+        // same rule (a command and where it runs, or a pull request named).
+        assert_eq!(d.command_merge_refused("gh pr merge 7 --squash", &web).await, None);
+        assert_eq!(
+            d.command_merge_refused("gh pr merge 8 --squash", &web).await,
+            Some(format!("Checks failed on acme/web#8 at {red}: test."))
+        );
+        assert_eq!(d.command_merge_refused("gh pr view 8", &web).await, None);
+        assert_eq!(d.pull_merge_refused("acme", "web", 7).await, None);
+        assert_eq!(
+            d.pull_merge_refused("acme", "web", 8).await,
+            Some(format!("Checks failed on acme/web#8 at {red}: test."))
+        );
 
         d.person_typing(s.id).unwrap();
         assert!(
