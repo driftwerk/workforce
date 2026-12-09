@@ -63,10 +63,15 @@ jobs:
 
       # Desk builds with stable (it has no rust-toolchain.toml); the build
       # runs from Desk's folder, so this one is used, not the hub's pin.
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
+      # What Desk's dtolnay/rust-toolchain@stable does (that action isn't on
+      # this repo's allow list).
+      - name: Rust stable
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET" --no-self-update
+          rustup default stable
+          rustc -V
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -171,9 +176,14 @@ jobs:
       - name: Let git read the checkouts
         run: git config --global --add safe.directory '*'
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
+      # Stable, as Desk's dtolnay/rust-toolchain@stable installs it in this
+      # image (that action isn't on this repo's allow list).
+      - name: Rust stable
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" -V
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
