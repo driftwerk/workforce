@@ -121,14 +121,11 @@ impl HomeIssues {
     /// The links the session with id `id` (on `machine`) reaches, or why
     /// it reaches none.
     async fn links(&self, id: Uuid, machine: Option<&str>) -> Result<Vec<Sync>, String> {
-        let key = machine.map_or_else(|| id.to_string(), |m| format!("{m}/{id}"));
-        self.sync.desk.issue_links(&key).await.map_err(|e| match e {
-            workforce_desk::DeskError::Invalid(why) => why,
-            e => {
-                tracing::warn!(error = %e, "the boards' links couldn't be read for a session");
-                "Desk couldn't read its boards just now; try again.".to_string()
-            }
-        })
+        self.sync
+            .desk
+            .issue_links(&session_key(id, machine))
+            .await
+            .map_err(unread)
     }
 
     async fn run(
@@ -146,6 +143,14 @@ impl HomeIssues {
             .into_iter()
             .filter(|s| s.system == asked.system)
             .collect();
+        if links.is_empty() {
+            return Err(self
+                .sync
+                .desk
+                .no_link_why(&session_key(id, machine), asked.system)
+                .await
+                .map_err(unread)?);
+        }
         let picked = issues::pick(&links, &call)?;
         let link = picked.link;
         let hub = self.sync.hub_name(&link.via).await;
@@ -202,6 +207,22 @@ enum Fresh {
     Yes,
     Served,
     Full,
+}
+
+/// The session with id `id` (on `machine`) as Desk keys it.
+fn session_key(id: Uuid, machine: Option<&str>) -> String {
+    machine.map_or_else(|| id.to_string(), |m| format!("{m}/{id}"))
+}
+
+/// What a session hears when Desk couldn't read what it needed.
+fn unread(e: workforce_desk::DeskError) -> String {
+    match e {
+        workforce_desk::DeskError::Invalid(why) => why,
+        e => {
+            tracing::warn!(error = %e, "the boards' links couldn't be read for a session");
+            "Desk couldn't read its boards just now; try again.".to_string()
+        }
+    }
 }
 
 #[async_trait]

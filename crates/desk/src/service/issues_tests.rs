@@ -208,3 +208,53 @@ async fn a_machine_running_a_clients_sessions_gives_the_others_nothing() {
     })
     .await;
 }
+
+/// A machine's session that reaches no board linked to Jira is told why:
+/// it is in no group on this computer, or the linked boards are outside
+/// its group (named only within its own part of Desk), or none is linked.
+#[tokio::test]
+async fn a_session_reaching_no_link_is_told_the_real_reason() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let (placed, unplaced) = (format!("devbox/{}", Uuid::new_v4()), Uuid::new_v4());
+        let none = d.no_link_why(&placed, System::Jira).await.unwrap();
+        assert!(
+            none.starts_with("No board in Desk is linked to Jira"),
+            "{none}"
+        );
+
+        d.change_layout(|l| {
+            l.create("g-mantis", "Mantis", &[format!("session:{placed}")], None)?
+                .create("g-other", "Other", &[], None)
+        })
+        .await
+        .unwrap();
+        linked(&d, "MAN", None).await;
+        assert!(targets(&d, &placed).await.is_empty());
+        let outside = d.no_link_why(&placed, System::Jira).await.unwrap();
+        assert!(
+            outside.contains("This session is in Mantis and reaches only Mantis's boards")
+                && outside.contains("MAN (no group)"),
+            "{outside}"
+        );
+        let lost = d
+            .no_link_why(&format!("devbox/{unplaced}"), System::Jira)
+            .await
+            .unwrap();
+        assert!(
+            lost.contains(&format!("devbox's session {unplaced}) in no sidebar group")),
+            "{lost}"
+        );
+
+        // A board of another client's is never named to it.
+        linked(&d, "SECRET", Some("g-other")).await;
+        d.set_bosses(vec![boss_of("g-mantis"), boss_of("g-other")]);
+        let guarded = d.no_link_why(&placed, System::Jira).await.unwrap();
+        assert!(
+            guarded.contains("no board in Mantis is linked to Jira") && !guarded.contains("SECRET"),
+            "{guarded}"
+        );
+    })
+    .await;
+}

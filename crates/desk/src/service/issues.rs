@@ -9,9 +9,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{Desk, DeskError};
-use crate::board::Sync;
+use crate::board::{Board, Sync, System};
 use crate::issues::{self, Asked, Asker, Issues};
 use crate::line::{LineTool, TOOLS};
+use crate::scope::scope_of;
 
 impl Desk {
     /// Installs where sessions' Linear and Jira calls go.
@@ -72,6 +73,62 @@ impl Desk {
             })
             .filter_map(|b| b.sync)
             .collect())
+    }
+
+    /// Why the session keyed `session` reaches no board linked to `system`,
+    /// as the person can put it right: it is in no group here, or the
+    /// boards linked to it are outside its group (named only when they are
+    /// in its own part of Desk), or none is linked at all.
+    pub async fn no_link_why(&self, session: &str, system: System) -> Result<String, DeskError> {
+        let title = system.title();
+        let layout = self.layout();
+        let bossed = self.bossed();
+        let linked: Vec<Board> = self
+            .boards()
+            .await?
+            .into_iter()
+            .filter(|b| b.sync.as_ref().is_some_and(|s| s.system == system))
+            .collect();
+        let link_one = format!(
+            "Link one (Board, then Link to {title}) and the sessions that reach it get {title} through it."
+        );
+        if linked.is_empty() {
+            return Ok(format!("No board in Desk is linked to {title}. {link_one}"));
+        }
+        let Some(group) = layout.group_of(&format!("session:{session}")) else {
+            let which = match session.split_once('/') {
+                Some((machine, id)) => format!(
+                    "Desk on the person's computer has this session ({machine}'s session {id}) in no sidebar group"
+                ),
+                None => "This session is in no sidebar group".to_string(),
+            };
+            return Ok(format!(
+                "{which}, so it reaches only boards in no group, and none of those is linked to {title}. \
+                 Put the session in its board's group in Desk's sidebar and it gets {title} through that board."
+            ));
+        };
+        let ours = scope_of(Some(&group.id), &bossed);
+        let named: Vec<String> = linked
+            .iter()
+            .filter(|b| scope_of(b.group.as_deref(), &bossed) == ours)
+            .map(|b| {
+                let at = b
+                    .group
+                    .as_deref()
+                    .and_then(|g| layout.groups.iter().find(|x| x.id == g))
+                    .map_or_else(|| "no group".to_string(), |g| g.name.clone());
+                format!("{} ({at})", b.name)
+            })
+            .collect();
+        let name = &group.name;
+        Ok(match named.is_empty() {
+            true => format!("This session is in {name}, and no board in {name} is linked to {title}. {link_one}"),
+            false => format!(
+                "This session is in {name} and reaches only {name}'s boards; the boards linked to {title} are outside it: {}. \
+                 Put the board in {name} (or the session in the board's group) and it gets {title} through it.",
+                named.join(", ")
+            ),
+        })
     }
 
     /// The line's tools offered to the session `caller`: an issue tool only
