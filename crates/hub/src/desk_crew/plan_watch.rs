@@ -365,7 +365,7 @@ impl CrewHub {
                             if full {
                                 self.review_green(service, o, p, &key, v).await;
                             }
-                            self.rests_on(service, o, p, t, &key, v).await;
+                            self.rests_on(service, o, p, t, &key, v, full).await;
                         }
                     }
                 }
@@ -554,7 +554,9 @@ impl CrewHub {
     }
 
     /// `v`, ticket `t`'s session, finished its turn with the ticket open:
-    /// what its pull requests did since is said, once each.
+    /// what its pull requests did since is said, once each; at Act fully
+    /// (`full`), a green one with how to merge it.
+    #[allow(clippy::too_many_arguments)]
     async fn rests_on(
         &self,
         service: &Arc<AgentService>,
@@ -563,6 +565,7 @@ impl CrewHub {
         t: &PlanTicketView,
         key: &str,
         v: &workforce_desk::model::SessionView,
+        full: bool,
     ) {
         let pulls = self.pulls_of(service, v).await;
         match landed(&pulls) {
@@ -602,8 +605,12 @@ impl CrewHub {
                 }
                 let message = match failed {
                     0 => format!(
-                        "Desk checked GitHub: CI on #{n}'s head {} is green. Once your ticket's work is done, merge it yourself, pinned to that head (gh pr merge {n} --squash --match-head-commit {head}); no review needs to approve it first.",
-                        short(&head)
+                        "Desk checked GitHub: CI on #{n}'s head {} is green. That is CI's result only; carry on with your ticket as it stands.{}",
+                        short(&head),
+                        match full {
+                            true => format!(" Once its work is done, merge it yourself, pinned to that head (gh pr merge {n} --squash --match-head-commit {head}); no review needs to approve it first."),
+                            false => String::new(),
+                        }
                     ),
                     f => format!(
                         "Desk checked GitHub: CI on #{n}'s head {} is red ({f} failed {}). Look at the failed jobs and fix them.",
