@@ -1929,6 +1929,11 @@ merges it, once its checks pass.";
 /// it.
 pub const MERGE_CHECKED: &str = "every check passed at the head it merges";
 
+/// Why a session's merge whose checks passed is asked of its boss while it
+/// acts fully and the person has standing directives.
+pub const MERGE_DIRECTED: &str = "Its checks passed; the person has standing directives, so \
+Desk's boss decides this merge by them.";
+
 /// What a session does instead of a merge refused while a boss acting
 /// fully has it.
 pub const MERGE_INSTEAD: &str = "Wait for every check to pass at your pull request's head, \
@@ -2014,48 +2019,66 @@ fn pull_url(said: &str) -> Option<(String, i64)> {
 
 /// Whether a session's merge of `pr` pinned to `pin` runs, with `runs`
 /// the check runs GitHub has at that head and `status` its commit statuses
-/// combined: only once none failed and none is still running; why not,
-/// else. A head with no checks at all has none to wait on.
+/// combined: only once some reported, none failed and none still runs;
+/// why not, else. No check at all is no pass: right after a push GitHub
+/// has none yet.
 pub fn merge_gate(
     pr: &PrRef,
     pin: &str,
     runs: &[serde_json::Value],
     status: &serde_json::Value,
 ) -> Result<(), String> {
-    let named = |r: &serde_json::Value| r["name"].as_str().unwrap_or("a check").to_string();
-    let failed: Vec<String> = runs
+    let text = |v: &serde_json::Value, key: &str| v[key].as_str().map(str::to_string);
+    let checks: Vec<(String, Option<String>)> = runs
         .iter()
-        .filter(|r| {
-            matches!(
-                r["conclusion"].as_str(),
-                Some("failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure")
-            )
+        .map(|r| {
+            let state = match r["status"].as_str() {
+                Some("completed") => text(r, "conclusion"),
+                _ => Some("pending".into()),
+            };
+            (text(r, "name").unwrap_or_else(|| "a check".into()), state)
         })
-        .map(named)
         .chain(
             status["statuses"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|s| matches!(s["state"].as_str(), Some("failure" | "error")))
-                .map(|s| s["context"].as_str().unwrap_or("a status").to_string()),
+                .map(|s| {
+                    (
+                        text(s, "context").unwrap_or_else(|| "a status".into()),
+                        text(s, "state"),
+                    )
+                }),
         )
         .collect();
-    let running = runs
+    let failed: Vec<&str> = checks
         .iter()
-        .any(|r| r["status"].as_str() != Some("completed"))
-        || status["statuses"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|s| s["state"].as_str() == Some("pending"));
-    match (failed.is_empty(), running) {
-        (false, _) => Err(format!(
+        .filter(|(_, state)| {
+            matches!(
+                state.as_deref(),
+                Some(
+                    "failure"
+                        | "error"
+                        | "timed_out"
+                        | "cancelled"
+                        | "action_required"
+                        | "startup_failure"
+                )
+            )
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let running = checks
+        .iter()
+        .any(|(_, state)| matches!(state.as_deref(), Some("pending") | None));
+    match (checks.is_empty(), failed.is_empty(), running) {
+        (true, ..) => Err(format!("No checks have reported on {pr} at {pin} yet.")),
+        (_, false, _) => Err(format!(
             "Checks failed on {pr} at {pin}: {}.",
             failed.join(", ")
         )),
-        (true, true) => Err(format!("Checks on {pr} at {pin} are still running.")),
-        (true, false) => Ok(()),
+        (_, true, true) => Err(format!("Checks on {pr} at {pin} are still running.")),
+        (_, true, false) => Ok(()),
     }
 }
 

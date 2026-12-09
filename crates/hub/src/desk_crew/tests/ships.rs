@@ -961,9 +961,11 @@ async fn a_second_review_at_the_same_head_has_its_changes_sent_too() {
 /// merge class, and is decided at once with no model asked and no review
 /// recorded: allowed once every check passed at the head it pins; refused
 /// while one failed, still runs, or it pins none, saying why (DW-841).
+/// While the person has a standing order, a green one is the boss's to
+/// decide by it, and it holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_head() {
-    use super::decides_at_once::{asked, behavior, calls_about};
+    use super::decides_at_once::{asked, behavior, calls_about, decides};
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -1015,6 +1017,30 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
         assert!(
             calls_about(&llm, "gh pr merge").await.is_empty(),
             "no model asked"
+        );
+
+        d.store()
+            .item_open(&workforce_desk::open_item::NewItem::ask(
+                "desk",
+                workforce_desk::open_item::OpenKind::Order,
+                None,
+                "Merge nothing until I say so.",
+            ))
+            .await
+            .unwrap();
+        decides(
+            &llm,
+            "gh pr merge",
+            "DENY: the person's order holds every merge\nINSTEAD: wait until they say so",
+        )
+        .await;
+        let held = decided(pinned(&head)).await;
+        assert_eq!(behavior(&held), "deny", "{held}");
+        assert!(message(&held).contains("order holds every merge"), "{held}");
+        assert_eq!(
+            calls_about(&llm, "gh pr merge").await.len(),
+            1,
+            "decided by it"
         );
     })
     .await;

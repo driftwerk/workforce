@@ -1027,28 +1027,28 @@ impl Desk {
 }
 
 impl Desk {
-    /// Why `id`'s call of `tool` with `input` is refused before it runs,
+    /// What becomes of `id`'s call of `tool` with `input` before it runs,
     /// whatever its mode or its own allow rules say, while a boss acting
-    /// fully has it and the person isn't in it: a merge of a pull request
-    /// ([`crate::computer::boss::merges_a_pull`]) whose checks haven't all
-    /// passed at the head it is pinned to ([`Self::merge_refused`]), or a
-    /// push straight to a default branch pull requests merge into
-    /// ([`Self::pushes_a_default`]).
-    pub(crate) async fn ship_refused(
+    /// fully has it and the person isn't in it: refused, a merge of a pull
+    /// request ([`crate::computer::boss::merges_a_pull`]) whose checks
+    /// haven't all passed at the head it is pinned to
+    /// ([`Self::merge_refused`]), or a push straight to a default branch
+    /// pull requests merge into ([`Self::pushes_a_default`]); asked, for its
+    /// boss to decide by the person's directives, a merge whose checks
+    /// passed while the person has any ([`Self::directed`]).
+    pub(crate) async fn ship_check(
         &self,
         id: Uuid,
         tool: &str,
         input: &serde_json::Value,
-    ) -> Option<String> {
+    ) -> Option<ServedCheck> {
         use crate::computer::boss::{may_push, merges_a_pull};
         let command = input["command"].as_str().filter(|_| tool == "Bash")?;
         let merges = merges_a_pull(command);
         if !merges && !may_push(command) {
             return None;
         }
-        if !self.acting_fully_alone(id) {
-            return None;
-        }
+        let boss = self.acting_fully_alone(id)?;
         let pending = crate::model::PendingApproval {
             id: Uuid::new_v4(),
             tool: "Bash".into(),
@@ -1069,16 +1069,38 @@ impl Desk {
             cli_session: None,
         };
         if merges {
-            return self
-                .merge_refused(id, &pending)
-                .await
-                .map(|why| crate::plan::merge_refused(&why));
+            return match self.merge_refused(id, &pending).await {
+                Some(why) => Some(ServedCheck::Deny(crate::plan::merge_refused(&why))),
+                None => self
+                    .directed(&boss)
+                    .await
+                    .then(|| ServedCheck::Ask(crate::plan::MERGE_DIRECTED.into())),
+            };
         }
         let desk = self.clone();
         tokio::task::spawn_blocking(move || desk.pushes_a_default(id, &pending))
             .await
             .unwrap_or(false)
-            .then(crate::plan::default_push_refused)
+            .then(|| ServedCheck::Deny(crate::plan::default_push_refused()))
+    }
+
+    /// Whether the person has any standing directive for `boss`, in the
+    /// scope it acts fully in: one they answered or wrote, or an order
+    /// still open. When they can't be read, it is taken that they have.
+    pub async fn directed(&self, boss: &str) -> bool {
+        let store = self.store();
+        let scope = crate::preference::boss_scope_of(self.full_of(boss).group.as_deref());
+        let (Ok((view, named)), Ok(items)) = (
+            store.directive_view(crate::rooms::YOU, &scope).await,
+            store.items_not_closed(Some(boss)).await,
+        ) else {
+            return true;
+        };
+        crate::directive::context(&view, &named, false).is_some()
+            || items.iter().any(|i| {
+                i.kind == crate::open_item::OpenKind::Order
+                    && i.state == crate::open_item::OpenState::Open
+            })
     }
 
     /// Why `id`'s request `pending` to merge pull requests doesn't run:
@@ -1115,8 +1137,15 @@ impl Desk {
         });
         let unread = || format!("Desk couldn't read the checks of {pr} at {pin} from GitHub.");
         let runs = runs.ok_or_else(unread)?;
-        let runs = runs["check_runs"].as_array().ok_or_else(unread)?;
-        crate::plan::merge_gate(pr, pin, runs, &status.ok_or_else(unread)?)
+        let all = runs["check_runs"]
+            .as_array()
+            .filter(|all| {
+                runs["total_count"]
+                    .as_u64()
+                    .is_none_or(|n| n <= all.len() as u64)
+            })
+            .ok_or_else(unread)?;
+        crate::plan::merge_gate(pr, pin, all, &status.ok_or_else(unread)?)
     }
 
     /// Each pull request `id`'s request `pending` merges, and the head it
@@ -1144,16 +1173,14 @@ impl Desk {
             .collect()
     }
 
-    /// Whether a boss acting fully has `id` while the person isn't in it.
-    fn acting_fully_alone(&self, id: Uuid) -> bool {
-        let Some(boss) = self.charge_of(id).filter(Charge::live).map(|c| c.boss) else {
-            return false;
-        };
+    /// The boss acting fully that has `id` while the person isn't in it.
+    fn acting_fully_alone(&self, id: Uuid) -> Option<String> {
+        let boss = self.charge_of(id).filter(Charge::live)?.boss;
         let fully = self.acts_fully(&boss);
         let now = Utc::now() - chrono::Duration::minutes(charge::PERSON_NOW_MINUTES);
         let person_in = self.last_input_of(id).is_some_and(|at| at > now)
             || self.wheel_of(id).is_some_and(Wheel::person);
-        fully && !person_in
+        (fully && !person_in).then_some(boss)
     }
 
     /// The command `id`'s request `pending` runs, and where: as Desk reads

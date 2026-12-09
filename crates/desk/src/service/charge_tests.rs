@@ -2072,6 +2072,31 @@ async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
             !refused(&hook(&d, s.id, call(&merge(&head))).await),
             "its checks passed at its pin, and no review is recorded"
         );
+        let order = d
+            .store()
+            .item_open(&crate::open_item::NewItem::ask(
+                &sarah().id,
+                crate::open_item::OpenKind::Order,
+                None,
+                "Hold every release until I say so.",
+            ))
+            .await
+            .unwrap();
+        let directed = hook(&d, s.id, call(&merge(&head))).await;
+        assert_eq!(
+            directed["hookSpecificOutput"]["permissionDecision"], "ask",
+            "the person's order is its boss's to apply: {directed}"
+        );
+        assert_eq!(why(&directed), crate::plan::MERGE_DIRECTED);
+        assert_eq!(
+            why(&hook(&d, s.id, call(&merge(&red))).await),
+            crate::plan::merge_refused(&format!("Checks failed on acme/web#7 at {red}: test.")),
+            "a failed check is refused, directed or not"
+        );
+        d.store()
+            .item_close(order.item().id, crate::open_item::ClosedBy::Person, "done")
+            .await
+            .unwrap();
         assert_eq!(
             why(&hook(&d, s.id, call(&merge(&red))).await),
             crate::plan::merge_refused(&format!("Checks failed on acme/web#7 at {red}: test."))

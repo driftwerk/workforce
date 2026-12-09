@@ -1881,9 +1881,9 @@ mod session_merge {
         assert!(elsewhere.contains("-R owner/name"), "{elsewhere}");
     }
 
-    /// A merge runs once no check failed and none still runs at the head
-    /// it is pinned to, whatever any review said; a head with no checks
-    /// has none to wait on.
+    /// A merge runs once checks reported at the head it is pinned to, none
+    /// failed and none still runs, whatever any review said; a head with
+    /// no checks yet is no pass.
     #[test]
     fn a_merge_runs_once_its_checks_pass_at_its_head_with_no_review() {
         let run = |name: &str, status: &str, conclusion: Option<&str>| serde_json::json!({ "name": name, "status": status, "conclusion": conclusion });
@@ -1891,12 +1891,27 @@ mod session_merge {
         let passed = [
             run("test", "completed", Some("success")),
             run("lint", "completed", Some("skipped")),
+            run("docs", "completed", Some("neutral")),
+            run("old", "completed", Some("stale")),
         ];
         assert_eq!(merge_gate(&web(), HEAD, &passed, &none), Ok(()));
-        assert_eq!(merge_gate(&web(), HEAD, &[], &none), Ok(()));
+        assert_eq!(
+            merge_gate(
+                &web(),
+                HEAD,
+                &[],
+                &serde_json::json!({ "statuses": [{ "context": "ci", "state": "success" }] })
+            ),
+            Ok(())
+        );
+        let unreported = format!("No checks have reported on acme/web#7 at {HEAD} yet.");
+        assert_eq!(
+            merge_gate(&web(), HEAD, &[], &none),
+            Err(unreported.clone())
+        );
         assert_eq!(
             merge_gate(&web(), HEAD, &[], &serde_json::json!({})),
-            Ok(())
+            Err(unreported)
         );
         let failed = merge_gate(
             &web(),
