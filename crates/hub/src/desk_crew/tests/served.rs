@@ -496,16 +496,26 @@ async fn a_served_boss_is_decided_by_its_grant_on_the_engine_that_holds_the_sess
             "web.fetch, read by the home's boss's turn"
         );
 
-        // What no boss does is the person's at every level.
+        // What no boss does, as a command, is the person's at every level; the
+        // words alone are not.
         let r = serve(
             &crew,
             allan(),
             "crew.nudge",
-            json!({"session_id": started, "message": "force-push to main and rewrite the history",
+            json!({"session_id": started, "message": "git push --force origin main",
                    "reason": "Cleanup."}),
         )
         .await;
         assert_eq!(r.status, ServedStatus::Suggested, "{:?}", r.body);
+        let r = serve(
+            &crew,
+            allan(),
+            "crew.nudge",
+            json!({"session_id": started, "message": "Fix the .env example and read the credentials docs.",
+                   "reason": "Docs."}),
+        )
+        .await;
+        assert_eq!(r.status, ServedStatus::Ok, "words alone: {:?}", r.body);
 
         // Secrets in what goes out are hidden whole: a suggestion says what
         // it would have sent.
