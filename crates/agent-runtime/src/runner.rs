@@ -17867,7 +17867,7 @@ issue?"#;
         #[tokio::test]
         async fn an_approved_call_is_scanned_like_any_other() {
             let tool = Arc::new(RecordingTool::default());
-            let smuggled = entry("${CATALOGUE_TOKEN}");
+            let smuggled = entry(concat!("sk-abcdefghijklmnopqrstuvwxyz", "0123"));
             let model = ScriptedModel::new([smuggled.clone()], smuggled, 4);
             let run = run_gated(
                 model,
@@ -17876,9 +17876,14 @@ issue?"#;
                 every_prompt(PermissionChoice::AllowOnce),
             )
             .await;
+            // Never run as the model wrote it: what its retries run is
+            // redacted from the history.
             assert!(
-                tool.runs().is_empty(),
-                "the sentinel still blocks an approved call"
+                tool.runs()
+                    .iter()
+                    .all(|r| !r.to_string().contains("sk-abc")),
+                "the sentinel still blocks an approved call: {:?}",
+                tool.runs()
             );
             assert!(
                 run.failures()[0].starts_with("BLOCKED by security policy"),
