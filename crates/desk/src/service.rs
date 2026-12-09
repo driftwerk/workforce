@@ -235,6 +235,17 @@ pub struct HolderOptions {
 /// terminal asks it now.
 pub const ASKED_IN_TERMINAL: &str = "the terminal is asking for this one";
 
+/// How the refusal of a boss's answer says that Desk is still starting: a
+/// plumbing failure that passes, never a reason to hand the request to the
+/// person. See [`still_starting`].
+pub const STARTING: &str = "Desk is still starting";
+
+/// Whether `refused`, why Desk refused a boss's answer, is only that Desk
+/// is still starting ([`STARTING`]): the answer is tried again later.
+pub fn still_starting(refused: &str) -> bool {
+    refused.contains(STARTING)
+}
+
 /// Why Desk takes no answer to a request: it was answered already.
 pub const ALREADY_ANSWERED: &str = "already answered";
 
@@ -998,6 +1009,11 @@ struct State {
 /// How often a request held for a boss looks whether the hub still says
 /// what its bosses answer.
 const HELD_LOOKS: Duration = Duration::from_secs(5);
+
+/// How many times a request held for its boss whose way to be answered was
+/// dropped is held again, each wait twice as long from a second, before it
+/// goes to its terminal.
+const ANSWER_RETRIES: u32 = 5;
 /// How long the hub's silence on what its bosses answer (a sweep every two
 /// seconds) lets requests held for them go to their terminals.
 const HELD_STALE: Duration = Duration::from_secs(30);
@@ -8771,23 +8787,40 @@ impl Desk {
         // Held for a boss, it goes to its terminal should the hub stop
         // saying what it answers (its loop wedged): it looks every few
         // seconds.
-        let got = if for_boss && !in_desk {
-            let mut rx = rx;
-            let end = tokio::time::Instant::now() + wait;
-            loop {
-                let next = (tokio::time::Instant::now() + HELD_LOOKS).min(end);
-                match tokio::time::timeout_at(next, &mut rx).await {
-                    Ok(r) => break Ok(r),
-                    Err(e) if next >= end => break Err(e),
-                    Err(_) => {
-                        if self.answerers_stale() && self.release_dialog(id, pending.id) {
-                            tracing::warn!(session = %id, request = %pending.id, "the hub stopped saying what its bosses answer: a held request goes to its terminal");
+        let mut rx = rx;
+        let mut lost = 0u32;
+        let got = loop {
+            let got = if for_boss && !in_desk {
+                let end = tokio::time::Instant::now() + wait;
+                loop {
+                    let next = (tokio::time::Instant::now() + HELD_LOOKS).min(end);
+                    match tokio::time::timeout_at(next, &mut rx).await {
+                        Ok(r) => break Ok(r),
+                        Err(e) if next >= end => break Err(e),
+                        Err(_) => {
+                            if self.answerers_stale() && self.release_dialog(id, pending.id) {
+                                tracing::warn!(session = %id, request = %pending.id, "the hub stopped saying what its bosses answer: a held request goes to its terminal");
+                            }
                         }
                     }
                 }
+            } else {
+                tokio::time::timeout(wait, &mut rx).await
+            };
+            // Its way to be answered was dropped while it was held for its
+            // boss: not the person's yet. It is made again, waiting longer
+            // each time, up to [`ANSWER_RETRIES`] times; only then does it
+            // go to its terminal.
+            if matches!(got, Ok(Err(_))) && for_boss && !in_desk && lost < ANSWER_RETRIES {
+                lost += 1;
+                tokio::time::sleep(Duration::from_secs(1 << (lost - 1))).await;
+                if let Some(again) = self.hold_again(id, pending.id) {
+                    tracing::warn!(session = %id, request = %pending.id, lost, "a held request lost its answer: it is held for its boss again");
+                    rx = again;
+                    continue;
+                }
             }
-        } else {
-            tokio::time::timeout(wait, rx).await
+            break got;
         };
         match got {
             Ok(Ok(answer)) => answer,
@@ -8817,6 +8850,30 @@ impl Desk {
                 claude::ask_in_terminal()
             }
         }
+    }
+
+    /// A new way for request `pending` of session `id` to be answered, put
+    /// where the old one was, while it is still held for its boss: none
+    /// once it is answered, gone, or let go to its terminal.
+    fn hold_again(&self, id: Uuid, pending: Uuid) -> Option<oneshot::Receiver<serde_json::Value>> {
+        let (tx, rx) = oneshot::channel();
+        let mut tx = Some(tx);
+        self.change(id, |_, l| {
+            let Some(l) = l else { return };
+            if l.pending
+                .as_ref()
+                .is_some_and(|p| p.id == pending && p.answerable)
+            {
+                l.answer = tx.take();
+            } else if let Some(b) = l
+                .behind
+                .iter_mut()
+                .find(|b| b.pending.id == pending && b.pending.answerable)
+            {
+                b.answer = tx.take();
+            }
+        });
+        tx.is_none().then_some(rx)
     }
 
     async fn codex_loop(self, id: Uuid, mut rx: mpsc::Receiver<Seen>) {

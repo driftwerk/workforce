@@ -173,6 +173,7 @@ pub use service::{
     SessionMcp, SessionMemory, SpendQuery, TerminalPatch, TerminalState, TerminalView, Ungrouped,
     UNGROUPED, UNGROUPED_NAME,
 };
+pub use service::{still_starting, ALREADY_ANSWERED, ASKED_IN_TERMINAL, STARTING};
 pub use service::{AccountAnswer, AccountMoment, AccountRead};
 pub use service::{
     AssignTo, BoardPatch, ChargedTo, Found, MachineSessionFor, Move, NewBoard, NewSessionFor,
@@ -189,7 +190,6 @@ pub use service::{HandedOff, HandoffPreview, Hop, LineageView};
 pub use service::{
     ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript, TranscriptAsk,
 };
-pub use service::{ALREADY_ANSWERED, ASKED_IN_TERMINAL};
 pub use speech::{Audio, Speak, SpeakError, Speech, SpeechProvider, VoiceKey};
 pub use store::DeskStore;
 pub use token_pipe::private_run_dir;

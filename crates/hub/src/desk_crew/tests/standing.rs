@@ -396,3 +396,49 @@ async fn a_push_straight_to_a_default_branch_github_protects_is_allowed_at_once(
     })
     .await;
 }
+
+/// A boss's decision Desk refuses only because it is still starting is
+/// decided again, each time later, and only after the last try is it
+/// refused for the person; any other refusal is never retried so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_desk_refuses_while_starting_is_retried_then_left_to_the_person() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (_overseer, crew, _d, _llm) = overseeing_on(
+            &base,
+            desk_on(
+                pool,
+                options(&base, fake_cli(&base), fake_cli(&base)),
+                Default::default(),
+            )
+            .await,
+            "ok",
+            THEIRS,
+            &[],
+            FAST,
+        )
+        .await;
+        let starting = format!(
+            "{}: it can't read which sessions bosses run just now",
+            workforce_desk::STARTING
+        );
+        let approval = uuid::Uuid::new_v4();
+        let tries: Vec<bool> = (0..super::super::decide::RETRIES + 1)
+            .map(|_| crew.starting_retry(approval, &starting).is_some())
+            .collect();
+        let mut expected = vec![true; super::super::decide::RETRIES as usize - 1];
+        expected.extend([false, false]);
+        assert_eq!(
+            tries, expected,
+            "retried until the last try, then the person's"
+        );
+        let other = uuid::Uuid::new_v4();
+        assert!(crew.starting_retry(other, "its breaker holds it").is_none());
+        assert!(
+            crew.starting_retry(other, &starting).is_some(),
+            "another refusal isn't counted"
+        );
+    })
+    .await;
+}
