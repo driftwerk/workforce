@@ -340,13 +340,11 @@ async fn devbox_works_its_issue(
         .line_call(session.id, "jira", &json!({ "action": "list" }), STEP)
         .await
         .unwrap_err();
-    assert!(
-        e.contains("No board this session reaches in Desk is linked to Jira"),
-        "{e}"
-    );
+    assert!(e.contains("No board in Desk is linked to Jira"), "{e}");
 
     // Put in a group on the Mac, the session reaches only that group's
-    // boards, as the ticket tool does: Vellev's link isn't its.
+    // boards, as the ticket tool does: Vellev's link isn't its, and it is
+    // told why, by the board's name.
     let item = format!("session:devbox/{}", session.id);
     home_desk
         .change_layout(|l| l.create("g-acme", "Acme", std::slice::from_ref(&item), None))
@@ -354,7 +352,8 @@ async fn devbox_works_its_issue(
         .unwrap();
     let e = call(json!({ "action": "list" })).await.unwrap_err();
     assert!(
-        e.contains("No board this session reaches in Desk is linked to Linear"),
+        e.contains("This session is in Acme and reaches only Acme's boards")
+            && e.contains("Vellev (no group)"),
         "{e}"
     );
 
