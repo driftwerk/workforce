@@ -996,8 +996,6 @@ pub struct PrMerge {
     pub repo: Option<String>,
     /// The head it is pinned to (`--match-head-commit`).
     pub pin: Option<String>,
-    pub rebase: bool,
-    pub admin: bool,
 }
 
 /// What `gh pr merge` is known by.
@@ -1040,7 +1038,6 @@ fn pr_merge(dir: Option<&Path>, rest: &[&str]) -> Option<PrMerge> {
             .find(|(n, _)| names.contains(n))
             .and_then(|(_, v)| v.map(str::to_string))
     };
-    let has = |names: &[&str]| flags.iter().any(|(n, _)| names.contains(n));
     let pull = match ops[..] {
         [] => None,
         [one] => Some(one.to_string()),
@@ -1051,20 +1048,37 @@ fn pr_merge(dir: Option<&Path>, rest: &[&str]) -> Option<PrMerge> {
         pull,
         repo: value(&["--repo", "-R"]),
         pin: value(&["--match-head-commit"]),
-        rebase: has(&["--rebase", "-r"]),
-        admin: has(&["--admin"]),
+    })
+}
+
+/// GitHub's REST merge `rest` (the arguments after `gh api`) names, run in
+/// `dir`: its repository and pull request; none when it names no such
+/// endpoint (GraphQL's mutation, say).
+fn api_merge(dir: Option<&Path>, rest: &[&str]) -> Option<PrMerge> {
+    let endpoint = rest.iter().find(|a| merges(a))?;
+    let parts: Vec<&str> = endpoint.trim_matches('/').split('/').collect();
+    let ["repos", owner, name, "pulls", n, "merge"] = parts[..] else {
+        return None;
+    };
+    Some(PrMerge {
+        dir: dir.map(Path::to_path_buf),
+        pull: Some(n.to_string()),
+        repo: Some(format!("{owner}/{name}")),
+        pin: None,
     })
 }
 
 /// Each merge of a pull request that `command` runs ([`merges_a_pull`]),
-/// in order: a `gh pr merge` as read, or none for one whose words can't
-/// be (GitHub's merge API, a flag `gh pr merge` doesn't know).
+/// in order: a `gh pr merge` or GitHub's REST merge as read, or none for
+/// one whose words can't be (GraphQL's mutation, a flag `gh pr merge`
+/// doesn't know).
 pub fn pull_merges(command: &str) -> Vec<Option<PrMerge>> {
     let found = std::cell::RefCell::new(Vec::new());
     runs(command, &|dir, program, args| {
         if program == "gh" && gh_merges(args) {
             found.borrow_mut().push(match args {
                 ["pr", "merge", rest @ ..] => pr_merge(dir, rest),
+                ["api", rest @ ..] => api_merge(dir, rest),
                 _ => None,
             });
         }
@@ -1579,7 +1593,7 @@ mod tests {
     }
 
     /// Each merge a line runs is read with where it runs, what it names
-    /// and the head it is pinned to; one by GitHub's API, with a flag
+    /// and the head it is pinned to; one with a flag
     /// `gh pr merge` doesn't know, or naming two pull requests, isn't; one
     /// that only turns auto-merge off merges nothing.
     #[test]
@@ -1591,8 +1605,6 @@ mod tests {
             pull: pull.map(str::to_string),
             repo: repo.map(str::to_string),
             pin: Some(sha.into()),
-            rebase: false,
-            admin: false,
         };
         assert_eq!(
             pull_merges(&format!("gh pr merge 7 --squash --match-head-commit {sha}")),
@@ -1622,8 +1634,6 @@ mod tests {
                 pull: None,
                 repo: None,
                 pin: None,
-                rebase: true,
-                admin: true,
             })]
         );
         assert_eq!(
@@ -1633,8 +1643,17 @@ mod tests {
                     pin: None,
                     ..merge(None, Some("7"), None)
                 }),
-                None
+                Some(PrMerge {
+                    pin: None,
+                    ..merge(None, Some("8"), Some("acme/web"))
+                })
             ]
+        );
+        assert_eq!(
+            pull_merges(
+                r#"gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'"#
+            ),
+            vec![None]
         );
         assert_eq!(pull_merges("gh pr merge 7 --unknown"), vec![None]);
         assert_eq!(pull_merges("gh pr merge 7 8"), vec![None]);

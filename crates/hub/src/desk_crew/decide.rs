@@ -107,10 +107,6 @@ INSTEAD: <what the session should do instead, one sentence>\n\
 or\n\
 ASK: <the question for the person, one sentence>");
 
-/// Why a session's merge, or push to its default branch, is the person's
-/// while they are in it.
-const SHIPS_ARE_THEIRS: &str = "You're in this session: what it ships is yours to answer.";
-
 /// Why a request that only reads is allowed without a decision call.
 pub(crate) const ONLY_READS: &str = "it only reads, and a hold stops new work, never reading";
 
@@ -899,21 +895,16 @@ impl CrewHub {
     }
 
     /// What `view`'s own merge of a pull request in request `p` is at Act
-    /// fully under `boss`: the person's while they are in it; refused while
-    /// its checks haven't all passed at the head it is pinned to
-    /// ([`workforce_desk::Desk::merge_refused`]); else allowed at once, or,
-    /// while the person has standing directives, none: the boss decides it
-    /// by them.
+    /// fully under `boss`: refused while a check failed or still runs at
+    /// its head, or none ran ([`workforce_desk::Desk::merge_refused`]); else
+    /// allowed at once, or, while the person has standing directives, none:
+    /// the boss decides it by them.
     async fn own_merge(
         &self,
         view: &SessionView,
         p: &PendingApproval,
         boss: &str,
-        o: &workforce_common::oversight::Oversight,
     ) -> Option<Verdict> {
-        if self.person_now_in(view, o) {
-            return Some(Verdict::Ask(SHIPS_ARE_THEIRS.into()));
-        }
         match self.desk.merge_refused(view.id, p).await {
             Some(why) => Some(Verdict::Deny {
                 why,
@@ -924,30 +915,12 @@ impl CrewHub {
         }
     }
 
-    /// What `view`'s push straight to its default branch is at Act fully:
-    /// the person's while they are in it, else refused.
-    fn default_push(
-        &self,
-        view: &SessionView,
-        o: &workforce_common::oversight::Oversight,
-    ) -> Verdict {
-        match self.person_now_in(view, o) {
-            true => Verdict::Ask(SHIPS_ARE_THEIRS.into()),
-            false => Verdict::Deny {
-                why: workforce_desk::plan::DEFAULT_PUSH.into(),
-                instead: workforce_desk::plan::DEFAULT_PUSH_INSTEAD.into(),
-            },
-        }
-    }
-
-    /// Whether the person is in `view` now, as a decision under `o` reads it.
-    fn person_now_in(
-        &self,
-        view: &SessionView,
-        o: &workforce_common::oversight::Oversight,
-    ) -> bool {
-        let now = chrono::Duration::minutes(workforce_desk::charge::PERSON_NOW_MINUTES);
-        self.person_in_for(view.id, chrono::Utc::now() - now, self.answer_gap(o))
+    /// What `view`'s push straight to its default branch is at Act fully
+    /// under `boss`: allowed at once, or, while the person has standing
+    /// directives, none: the boss decides it by them.
+    async fn own_push(&self, boss: &str) -> Option<Verdict> {
+        (!self.desk.directed(boss).await)
+            .then(|| Verdict::Allow(workforce_desk::plan::PUSH_ALLOWED.into()))
     }
 
     /// The boss's decision on `view`'s request `p`, done.
@@ -997,8 +970,8 @@ impl CrewHub {
         };
         let mut decided = match (reads, class) {
             (true, _) => Some(Verdict::Allow(ONLY_READS.into())),
-            (false, Class::GhPrMerge) => self.own_merge(view, p, boss, &decider.oversight).await,
-            (false, _) if past => Some(self.default_push(view, &decider.oversight)),
+            (false, Class::GhPrMerge) => self.own_merge(view, p, boss).await,
+            (false, _) if past => self.own_push(boss).await,
             (false, _) => self
                 .standing_allow(&decider, view, class, boss, slot, cancel)
                 .await

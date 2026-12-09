@@ -3006,7 +3006,8 @@ mod tests {
             .await;
             assert_eq!(ran["outcome"], "needs_person", "{ran}");
             assert!(home.join("app").is_dir());
-            // No boss merges a pull request, unjudged too.
+            // A merge is no longer refused here (gh isn't on the test's PATH,
+            // so it fails to run, not to be allowed).
             let (_, ran) = call(
                 &app,
                 "POST",
@@ -3014,8 +3015,7 @@ mod tests {
                 Some(json!({"command": "gh pr merge 7 -R acme/web --squash", "judged": false})),
             )
             .await;
-            assert_eq!(ran["outcome"], "refused", "{ran}");
-            assert_eq!(ran["why"], crate::plan::NEVER_MERGES, "{ran}");
+            assert_ne!(ran["why"], crate::plan::NEVER_MERGES, "{ran}");
             let (_, ran) = call(
                 &app,
                 "POST",

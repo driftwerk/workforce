@@ -1030,12 +1030,12 @@ impl Desk {
     /// What becomes of `id`'s call of `tool` with `input` before it runs,
     /// whatever its mode or its own allow rules say, while a boss acting
     /// fully has it and the person isn't in it: refused, a merge of a pull
-    /// request ([`crate::computer::boss::merges_a_pull`]) whose checks
-    /// haven't all passed at the head it is pinned to
-    /// ([`Self::merge_refused`]), or a push straight to a default branch
-    /// pull requests merge into ([`Self::pushes_a_default`]); asked, for its
-    /// boss to decide by the person's directives, a merge whose checks
-    /// passed while the person has any ([`Self::directed`]).
+    /// request ([`crate::computer::boss::merges_a_pull`]) while a check
+    /// failed or still runs at its head, or none ran
+    /// ([`Self::merge_refused`]); asked, for its boss to decide by the
+    /// person's directives, a merge whose checks passed, or a push straight
+    /// to a default branch ([`Self::pushes_a_default`]), while the person
+    /// has any ([`Self::directed`]). Else nothing: it runs.
     pub(crate) async fn ship_check(
         &self,
         id: Uuid,
@@ -1069,19 +1069,20 @@ impl Desk {
             cli_session: None,
         };
         if merges {
-            return match self.merge_refused(id, &pending).await {
-                Some(why) => Some(ServedCheck::Deny(crate::plan::merge_refused(&why))),
-                None => self
-                    .directed(&boss)
-                    .await
-                    .then(|| ServedCheck::Ask(crate::plan::MERGE_DIRECTED.into())),
-            };
+            if let Some(why) = self.merge_refused(id, &pending).await {
+                return Some(ServedCheck::Deny(crate::plan::merge_refused(&why)));
+            }
+            return self
+                .directed(&boss)
+                .await
+                .then(|| ServedCheck::Ask(crate::plan::MERGE_DIRECTED.into()));
         }
         let desk = self.clone();
-        tokio::task::spawn_blocking(move || desk.pushes_a_default(id, &pending))
+        let pushes = tokio::task::spawn_blocking(move || desk.pushes_a_default(id, &pending))
             .await
-            .unwrap_or(false)
-            .then(|| ServedCheck::Deny(crate::plan::default_push_refused()))
+            .unwrap_or(false);
+        (pushes && self.directed(&boss).await)
+            .then(|| ServedCheck::Ask(crate::plan::PUSH_DIRECTED.into()))
     }
 
     /// Whether the person has any standing directive for `boss`, in the
@@ -1104,10 +1105,11 @@ impl Desk {
     }
 
     /// Why `id`'s request `pending` to merge pull requests doesn't run:
-    /// none once each is a `gh pr merge` pinned to a head where GitHub has
-    /// every check passed ([`crate::plan::merge_gate`]), read with the
-    /// person's own `gh`. GitHub merges a pinned one only while that is
-    /// still its head.
+    /// none unless, at the head of one it merges, GitHub has a check
+    /// failed or still running, or has none at all
+    /// ([`crate::plan::merge_gate`]), read with the person's own `gh`. How
+    /// it merges is its own: a merge Desk can't read, or checks GitHub
+    /// can't say, are no reason to refuse it.
     pub async fn merge_refused(
         &self,
         id: Uuid,
@@ -1115,27 +1117,88 @@ impl Desk {
     ) -> Option<String> {
         let (desk, p) = (self.clone(), pending.clone());
         tokio::task::spawn_blocking(move || {
-            desk.merge_targets(id, &p)?
-                .iter()
-                .try_for_each(|(pr, pin)| desk.checks_passed(pr, pin))
+            desk.merge_targets(id, &p).into_iter().find_map(|target| {
+                match target.and_then(|t| desk.checks_at_head(&t)) {
+                    Ok((pr, head, runs, status)) => {
+                        crate::plan::merge_gate(&pr, &head, &runs, &status).err()
+                    }
+                    Err(why) => {
+                        tracing::warn!(session = %id, %why, "a merge's checks weren't read: it runs");
+                        None
+                    }
+                }
+            })
         })
         .await
-        .unwrap_or_else(|e| Err(format!("Desk couldn't read what it merges: {e}")))
-        .err()
+        .unwrap_or_else(|e| {
+            tracing::warn!(session = %id, error = %e, "reading a merge's checks failed: it runs");
+            None
+        })
     }
 
-    /// Whether every check passed on `pr` at `pin`, as GitHub's check runs
-    /// and commit statuses there say, both read at once within
-    /// [`GITHUB_WITHIN`]; why not, else, or when GitHub couldn't say.
-    fn checks_passed(&self, pr: &crate::plan::PrRef, pin: &str) -> Result<(), String> {
+    /// The pull request `target` merges, its head (the one it is pinned
+    /// to, else GitHub's), and the check runs and combined commit status
+    /// GitHub has there, read at once within [`GITHUB_WITHIN`]; why not,
+    /// when GitHub couldn't say.
+    #[allow(clippy::type_complexity)]
+    fn checks_at_head(
+        &self,
+        target: &crate::plan::MergeTarget,
+    ) -> Result<
+        (
+            crate::plan::PrRef,
+            String,
+            Vec<serde_json::Value>,
+            serde_json::Value,
+        ),
+        String,
+    > {
+        use crate::plan::Pull;
         let until = std::time::Instant::now() + GITHUB_WITHIN;
-        let commit = format!("repos/{}/{}/commits/{pin}", pr.owner, pr.repo);
+        let (owner, repo) = (&target.owner, &target.repo);
+        let (number, named) = match &target.pull {
+            Pull::Number(n) => (*n, None),
+            Pull::Branch(b) => {
+                let found = self
+                    .github_read(
+                        &format!(
+                            "repos/{owner}/{repo}/pulls?state=open&per_page=1&head={owner}:{}",
+                            branch_query(b)
+                        ),
+                        until,
+                    )
+                    .ok_or(format!(
+                        "Desk couldn't read {owner}/{repo}'s pull requests from GitHub."
+                    ))?;
+                let first = found
+                    .get(0)
+                    .ok_or(format!("{owner}/{repo} has no open pull request for {b}."))?;
+                let number = first["number"]
+                    .as_i64()
+                    .ok_or("GitHub named no number for the pull request.")?;
+                (
+                    number,
+                    first["head"]["sha"].as_str().map(str::to_ascii_lowercase),
+                )
+            }
+        };
+        let head = match target.pin.clone().or(named) {
+            Some(head) => head,
+            None => self
+                .github_read(&format!("repos/{owner}/{repo}/pulls/{number}"), until)
+                .and_then(|p| p["head"]["sha"].as_str().map(str::to_ascii_lowercase))
+                .ok_or(format!(
+                    "Desk couldn't read the head of {owner}/{repo}#{number} from GitHub."
+                ))?,
+        };
+        let pr = crate::plan::PrRef::new(owner, repo, number);
+        let commit = format!("repos/{owner}/{repo}/commits/{head}");
         let (runs, status) = std::thread::scope(|s| {
             let status = s.spawn(|| self.github_read(&format!("{commit}/status"), until));
             let runs = self.github_read(&format!("{commit}/check-runs?per_page=100"), until);
             (runs, status.join().ok().flatten())
         });
-        let unread = || format!("Desk couldn't read the checks of {pr} at {pin} from GitHub.");
+        let unread = || format!("Desk couldn't read the checks of {pr} at {head} from GitHub.");
         let runs = runs.ok_or_else(unread)?;
         let all = runs["check_runs"]
             .as_array()
@@ -1144,31 +1207,38 @@ impl Desk {
                     .as_u64()
                     .is_none_or(|n| n <= all.len() as u64)
             })
-            .ok_or_else(unread)?;
-        crate::plan::merge_gate(pr, pin, all, &status.ok_or_else(unread)?)
+            .ok_or_else(unread)?
+            .clone();
+        let status = status.ok_or_else(unread)?;
+        Ok((pr, head, all, status))
     }
 
-    /// Each pull request `id`'s request `pending` merges, and the head it
-    /// is pinned to, read where it runs; why not, for the first that
-    /// can't be told.
+    /// Each pull request `id`'s request `pending` merges, read where it
+    /// runs; why not, for each that can't be told.
     fn merge_targets(
         &self,
         id: Uuid,
         pending: &crate::model::PendingApproval,
-    ) -> Result<Vec<(crate::plan::PrRef, String)>, String> {
-        let (command, cwd) = self
-            .command_where(id, pending)
-            .ok_or("Desk couldn't read the command or where it runs.")?;
+    ) -> Vec<Result<crate::plan::MergeTarget, String>> {
+        let Some((command, cwd)) = self.command_where(id, pending) else {
+            return vec![Err(
+                "Desk couldn't read the command or where it runs.".into()
+            )];
+        };
         crate::computer::boss::pull_merges(&command)
             .into_iter()
             .map(|m| {
-                let m = m.ok_or(
-                    "Desk checks a merge's review only in a plain gh pr merge: not GitHub's merge API, nor a flag gh pr merge doesn't know.",
-                )?;
+                let m =
+                    m.ok_or("Desk reads a merge only as a gh pr merge or GitHub's REST merge.")?;
                 let dir = m.dir.as_deref().map_or(cwd.clone(), |d| cwd.join(d));
-                crate::plan::merge_target(&m, || {
-                    git_line(&dir, &["remote", "get-url", "origin"])
-                })
+                crate::plan::merge_target(
+                    &m,
+                    || git_line(&dir, &["remote", "get-url", "origin"]),
+                    || {
+                        git_line(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                            .filter(|b| b != "HEAD")
+                    },
+                )
             })
             .collect()
     }
@@ -3076,3 +3146,17 @@ pub(crate) fn may_write(command: &str) -> bool {
 #[cfg(test)]
 #[path = "charge_tests.rs"]
 mod tests;
+
+/// `branch` as a query's value: what isn't a letter, a digit or one of
+/// `-_./` escaped.
+fn branch_query(branch: &str) -> String {
+    branch
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
