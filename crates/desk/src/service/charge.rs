@@ -1027,19 +1027,21 @@ impl Desk {
 }
 
 impl Desk {
-    /// Why `id`'s call of `tool` with `input` is refused before it runs,
+    /// What becomes of `id`'s call of `tool` with `input` before it runs,
     /// whatever its mode or its own allow rules say, while a boss acting
-    /// fully has it and the person isn't in it: a merge of a pull request
-    /// ([`crate::computer::boss::merges_a_pull`]) not pinned to the head
-    /// that boss's clean review of it and its passing checks are recorded
-    /// at ([`Self::merge_refused`]), or a push straight to a default branch
-    /// pull requests merge into ([`Self::pushes_past_review`]).
-    pub(crate) async fn past_review_refused(
+    /// fully has it and the person isn't in it: refused, a merge of a pull
+    /// request ([`crate::computer::boss::merges_a_pull`]) whose checks
+    /// haven't all passed at the head it is pinned to
+    /// ([`Self::merge_refused`]), or a push straight to a default branch
+    /// pull requests merge into ([`Self::pushes_a_default`]); asked, for its
+    /// boss to decide by the person's directives, a merge whose checks
+    /// passed while the person has any ([`Self::directed`]).
+    pub(crate) async fn ship_check(
         &self,
         id: Uuid,
         tool: &str,
         input: &serde_json::Value,
-    ) -> Option<String> {
+    ) -> Option<ServedCheck> {
         use crate::computer::boss::{may_push, merges_a_pull};
         let command = input["command"].as_str().filter(|_| tool == "Bash")?;
         let merges = merges_a_pull(command);
@@ -1067,45 +1069,83 @@ impl Desk {
             cli_session: None,
         };
         if merges {
-            return self
-                .merge_refused(id, &boss, &pending)
-                .await
-                .map(|why| crate::plan::own_merge_refused(&why));
+            return match self.merge_refused(id, &pending).await {
+                Some(why) => Some(ServedCheck::Deny(crate::plan::merge_refused(&why))),
+                None => self
+                    .directed(&boss)
+                    .await
+                    .then(|| ServedCheck::Ask(crate::plan::MERGE_DIRECTED.into())),
+            };
         }
         let desk = self.clone();
-        tokio::task::spawn_blocking(move || desk.pushes_past_review(id, &pending))
+        tokio::task::spawn_blocking(move || desk.pushes_a_default(id, &pending))
             .await
             .unwrap_or(false)
-            .then(crate::plan::default_push_refused)
+            .then(|| ServedCheck::Deny(crate::plan::default_push_refused()))
     }
 
-    /// Why `id`'s request `pending` to merge pull requests doesn't run under
-    /// `boss`: none once each is a `gh pr merge` pinned to the head
-    /// `boss`'s newest review of it is recorded clean at, every check seen
-    /// passing there ([`crate::plan::merge_gate`]). GitHub merges a pinned one only
-    /// while that is still its head.
+    /// Whether the person has any standing directive for `boss`, in the
+    /// scope it acts fully in: one they answered or wrote, or an order
+    /// still open. When they can't be read, it is taken that they have.
+    pub async fn directed(&self, boss: &str) -> bool {
+        let store = self.store();
+        let scope = crate::preference::boss_scope_of(self.full_of(boss).group.as_deref());
+        let (Ok((view, named)), Ok(items)) = (
+            store.directive_view(crate::rooms::YOU, &scope).await,
+            store.items_not_closed(Some(boss)).await,
+        ) else {
+            return true;
+        };
+        crate::directive::context(&view, &named, false).is_some()
+            || items.iter().any(|i| {
+                i.kind == crate::open_item::OpenKind::Order
+                    && i.state == crate::open_item::OpenState::Open
+            })
+    }
+
+    /// Why `id`'s request `pending` to merge pull requests doesn't run:
+    /// none once each is a `gh pr merge` pinned to a head where GitHub has
+    /// every check passed ([`crate::plan::merge_gate`]), read with the
+    /// person's own `gh`. GitHub merges a pinned one only while that is
+    /// still its head.
     pub async fn merge_refused(
         &self,
         id: Uuid,
-        boss: &str,
         pending: &crate::model::PendingApproval,
     ) -> Option<String> {
         let (desk, p) = (self.clone(), pending.clone());
-        let gated = async {
-            let targets = tokio::task::spawn_blocking(move || desk.merge_targets(id, &p))
-                .await
-                .map_err(|e| format!("Desk couldn't read what it merges: {e}"))??;
-            futures::future::try_join_all(targets.iter().map(|(pr, pin)| async move {
-                let review = self
-                    .store()
-                    .pr_review_newest(boss, pr)
-                    .await
-                    .map_err(|e| format!("Desk couldn't read the review of {pr}: {e}"))?;
-                crate::plan::merge_gate(pr, pin, review.as_ref())
-            }))
-            .await
-        };
-        gated.await.err()
+        tokio::task::spawn_blocking(move || {
+            desk.merge_targets(id, &p)?
+                .iter()
+                .try_for_each(|(pr, pin)| desk.checks_passed(pr, pin))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("Desk couldn't read what it merges: {e}")))
+        .err()
+    }
+
+    /// Whether every check passed on `pr` at `pin`, as GitHub's check runs
+    /// and commit statuses there say, both read at once within
+    /// [`GITHUB_WITHIN`]; why not, else, or when GitHub couldn't say.
+    fn checks_passed(&self, pr: &crate::plan::PrRef, pin: &str) -> Result<(), String> {
+        let until = std::time::Instant::now() + GITHUB_WITHIN;
+        let commit = format!("repos/{}/{}/commits/{pin}", pr.owner, pr.repo);
+        let (runs, status) = std::thread::scope(|s| {
+            let status = s.spawn(|| self.github_read(&format!("{commit}/status"), until));
+            let runs = self.github_read(&format!("{commit}/check-runs?per_page=100"), until);
+            (runs, status.join().ok().flatten())
+        });
+        let unread = || format!("Desk couldn't read the checks of {pr} at {pin} from GitHub.");
+        let runs = runs.ok_or_else(unread)?;
+        let all = runs["check_runs"]
+            .as_array()
+            .filter(|all| {
+                runs["total_count"]
+                    .as_u64()
+                    .is_none_or(|n| n <= all.len() as u64)
+            })
+            .ok_or_else(unread)?;
+        crate::plan::merge_gate(pr, pin, all, &status.ok_or_else(unread)?)
     }
 
     /// Each pull request `id`'s request `pending` merges, and the head it
@@ -1174,7 +1214,7 @@ impl Desk {
     /// isn't a repository; the session's folder, when Desk can't tell where
     /// it runs), and GitHub requires a pull request to change that branch
     /// ([`Self::requires_pull_requests`]).
-    fn pushes_past_review(&self, id: Uuid, pending: &crate::model::PendingApproval) -> bool {
+    fn pushes_a_default(&self, id: Uuid, pending: &crate::model::PendingApproval) -> bool {
         let Some((command, cwd)) = self.command_where(id, pending) else {
             return false;
         };
@@ -1204,20 +1244,8 @@ impl Desk {
                 return required;
             }
         }
-        let env = crate::repos::kept_env(self.login_env());
-        let home = self.home_folder().unwrap_or_default();
-        let gh = crate::repos::program("gh", &home, &env);
         let until = now + GITHUB_WITHIN;
-        let read = |tail: &[&str]| {
-            let mut cmd = std::process::Command::new(gh.as_ref()?);
-            cmd.args(["api", &github_path(repo, tail)])
-                .env_clear()
-                .envs(env.iter().map(|(k, v)| (k, v)))
-                .env("HOME", &home)
-                .env("GH_PROMPT_DISABLED", "1");
-            output_until(cmd, until)
-                .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ok())
-        };
+        let read = |tail: &[&str]| self.github_read(&github_path(repo, tail), until);
         let (rules, classic) = std::thread::scope(|s| {
             let classic = s.spawn(|| read(&["branches", branch, "protection"]));
             let rules = read(&["rules", "branches", branch]);
@@ -1240,17 +1268,31 @@ impl Desk {
         required
     }
 
-    /// Whether `id`'s request `approval` pushes past review
-    /// ([`Self::pushes_past_review`]): its repository is read only when its
-    /// words may push.
-    pub fn request_pushes_past_review(&self, id: Uuid, approval: Uuid) -> bool {
+    /// What the person's own `gh` answers of GitHub's REST `path`, once it
+    /// does before `until`: none when it fails or isn't there.
+    fn github_read(&self, path: &str, until: std::time::Instant) -> Option<serde_json::Value> {
+        let env = crate::repos::kept_env(self.login_env());
+        let home = self.home_folder().unwrap_or_default();
+        let mut cmd = std::process::Command::new(crate::repos::program("gh", &home, &env)?);
+        cmd.args(["api", path])
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("HOME", &home)
+            .env("GH_PROMPT_DISABLED", "1");
+        output_until(cmd, until).and_then(|out| serde_json::from_str(&out).ok())
+    }
+
+    /// Whether `id`'s request `approval` pushes straight to a default
+    /// branch ([`Self::pushes_a_default`]): its repository is read only when
+    /// its words may push.
+    pub fn request_pushes_a_default(&self, id: Uuid, approval: Uuid) -> bool {
         self.pending_of(id, approval)
             .filter(|p| {
                 p.request
                     .as_ref()
                     .is_some_and(|r| crate::computer::boss::may_push(&r.input.to_string()))
             })
-            .is_some_and(|p| self.pushes_past_review(id, &p))
+            .is_some_and(|p| self.pushes_a_default(id, &p))
     }
 
     /// Whether a call of `id` Desk doesn't judge safe is asked, for `boss`

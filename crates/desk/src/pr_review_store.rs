@@ -4,7 +4,6 @@
 //! once per boss and head (`pr_reviews`), and which pull request each
 //! session a boss started to fix or merge one works on (`session_pulls`).
 
-use chrono::{DateTime, Utc};
 use eyre::Result;
 use tokio_postgres::Row;
 use uuid::Uuid;
@@ -24,12 +23,10 @@ fn review(r: &Row) -> Result<PrReview> {
         clean: r.try_get(5)?,
         by_session: r.try_get(6)?,
         at: r.try_get(7)?,
-        cleared: r.try_get(8)?,
     })
 }
 
-const REVIEW: &str = "SELECT boss, owner, repo, number, head_sha, clean, by_session, at, \
-                      cleared_at IS NOT NULL FROM";
+const REVIEW: &str = "SELECT boss, owner, repo, number, head_sha, clean, by_session, at FROM";
 
 const LINK: &str = "SELECT session_id, boss, owner, repo, number, head_sha, for_session, \
                     settled_at IS NOT NULL, recorded_at IS NOT NULL FROM pr_review_sessions";
@@ -219,22 +216,16 @@ impl DeskStore {
     }
 
     /// Keeps `r`: at a head its boss already reviewed, its verdict replaces
-    /// the one kept, and one that isn't clean takes back that head's
-    /// passing checks and its merge's handing. Whether that head's checks
-    /// are kept passing.
-    pub async fn pr_review_put(&self, r: &PrReview) -> Result<bool> {
+    /// the one kept.
+    pub async fn pr_review_put(&self, r: &PrReview) -> Result<()> {
         let client = self.pool().get().await?;
-        let kept = client
-            .query_one(
+        client
+            .execute(
                 "INSERT INTO pr_reviews \
-                 (boss, owner, repo, number, head_sha, clean, by_session, at, cleared_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $6 AND $9 THEN now() END) \
+                 (boss, owner, repo, number, head_sha, clean, by_session, at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                  ON CONFLICT (boss, owner, repo, number, head_sha) DO UPDATE \
-                 SET clean = EXCLUDED.clean, by_session = EXCLUDED.by_session, at = EXCLUDED.at, \
-                 cleared_at = CASE WHEN EXCLUDED.clean \
-                 THEN COALESCE(pr_reviews.cleared_at, EXCLUDED.cleared_at) END, \
-                 handed_at = CASE WHEN EXCLUDED.clean THEN pr_reviews.handed_at END \
-                 RETURNING cleared_at IS NOT NULL",
+                 SET clean = EXCLUDED.clean, by_session = EXCLUDED.by_session, at = EXCLUDED.at",
                 &[
                     &r.boss,
                     &r.pr.owner,
@@ -244,11 +235,10 @@ impl DeskStore {
                     &r.clean,
                     &r.by_session,
                     &r.at,
-                    &r.cleared,
                 ],
             )
             .await?;
-        Ok(kept.try_get(0)?)
+        Ok(())
     }
 
     /// The newest review `boss` kept of `pr`, at whichever head.
@@ -268,60 +258,6 @@ impl DeskStore {
             .map(review)
             .transpose()
     }
-
-    /// Each pull request whose newest review `boss` kept since `since` is
-    /// clean and its merge not yet handed: what Desk looks for green on
-    /// GitHub, cleared or not.
-    pub async fn pr_reviews_unhanded(
-        &self,
-        boss: &str,
-        since: DateTime<Utc>,
-    ) -> Result<Vec<PrReview>> {
-        let client = self.pool().get().await?;
-        client
-            .query(
-                &format!(
-                    "{REVIEW} (SELECT DISTINCT ON (owner, repo, number) * FROM pr_reviews \
-                     WHERE boss = $1 ORDER BY owner, repo, number, at DESC) newest \
-                     WHERE clean AND handed_at IS NULL AND at >= $2"
-                ),
-                &[&boss, &since],
-            )
-            .await?
-            .iter()
-            .map(review)
-            .collect()
-    }
-
-    /// Keeps that every check passed on `pr`'s `head`, where `boss`'s
-    /// review of it is clean: true for the one call that keeps it.
-    pub async fn pr_review_clear(&self, boss: &str, pr: &PrRef, head: &str) -> Result<bool> {
-        let client = self.pool().get().await?;
-        let kept = client
-            .execute(
-                "UPDATE pr_reviews SET cleared_at = now() \
-                 WHERE boss = $1 AND owner = $2 AND repo = $3 AND number = $4 \
-                 AND head_sha = $5 AND clean AND cleared_at IS NULL",
-                &[&boss, &pr.owner, &pr.repo, &pr.number, &head],
-            )
-            .await?;
-        Ok(kept == 1)
-    }
-
-    /// Keeps that the merge of `pr`, cleared at `head` by `boss`, was handed
-    /// to whoever merges it: true for the one call that keeps it.
-    pub async fn pr_review_handed(&self, boss: &str, pr: &PrRef, head: &str) -> Result<bool> {
-        let client = self.pool().get().await?;
-        let kept = client
-            .execute(
-                "UPDATE pr_reviews SET handed_at = now() \
-                 WHERE boss = $1 AND owner = $2 AND repo = $3 AND number = $4 \
-                 AND head_sha = $5 AND clean AND cleared_at IS NOT NULL AND handed_at IS NULL",
-                &[&boss, &pr.owner, &pr.repo, &pr.number, &head],
-            )
-            .await?;
-        Ok(kept == 1)
-    }
 }
 
 #[cfg(test)]
@@ -332,11 +268,6 @@ mod tests {
     use super::*;
 
     const MIGRATION: &str = include_str!("../migrations/V094__act_fully_ships.sql");
-    const HEADS: &str = include_str!("../migrations/V096__pr_review_heads.sql");
-    const RECORDED: &str = include_str!("../migrations/V101__pr_review_recorded.sql");
-    const CLEARED: &str = include_str!("../migrations/V102__pr_review_cleared.sql");
-    const HANDED: &str = include_str!("../migrations/V103__pr_review_handed.sql");
-    const PULLS: &str = include_str!("../migrations/V104__session_pulls.sql");
 
     fn pr(number: i64) -> PrRef {
         PrRef {
@@ -356,7 +287,6 @@ mod tests {
             at: (Utc::now() - Duration::minutes(ago))
                 .duration_trunc(Duration::microseconds(1))
                 .unwrap(),
-            cleared: false,
         }
     }
 
@@ -380,31 +310,6 @@ mod tests {
                 "a second row of one boss at the same head is refused"
             );
             client.batch_execute(&insert("mia")).await.unwrap();
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn the_heads_migration_applies_twice_and_a_review_cleared_before_counts_as_handed() {
-        with_test_pool(crate::store::build_pool, |pool| async move {
-            let store = DeskStore::with_pool(pool.clone()).await.unwrap();
-            store
-                .pr_review_put(&PrReview {
-                    cleared: true,
-                    ..at_head('a', true, 10)
-                })
-                .await
-                .unwrap();
-            let client = pool.get().await.unwrap();
-            client.batch_execute(HEADS).await.unwrap();
-            client.batch_execute(RECORDED).await.unwrap();
-            client.batch_execute(CLEARED).await.unwrap();
-            client.batch_execute(HANDED).await.unwrap();
-            assert!(store
-                .pr_reviews_unhanded("sarah", Utc::now() - Duration::days(1))
-                .await
-                .unwrap()
-                .is_empty());
         })
         .await;
     }
@@ -509,13 +414,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_started_for_a_pull_request_is_linked_to_it_and_linked_again_to_another() {
         with_test_pool(crate::store::build_pool, |pool| async move {
-            let store = DeskStore::with_pool(pool.clone()).await.unwrap();
-            pool.get()
-                .await
-                .unwrap()
-                .batch_execute(PULLS)
-                .await
-                .unwrap();
+            let store = DeskStore::with_pool(pool).await.unwrap();
             let (fix, other) = (Uuid::new_v4(), Uuid::new_v4());
             assert_eq!(store.session_pull_of(fix).await.unwrap(), None);
             store
@@ -566,132 +465,6 @@ mod tests {
                 store.pr_review_newest("mia", &pr(42)).await.unwrap(),
                 None,
                 "another boss's review is never read as its own"
-            );
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn a_clean_review_is_cleared_once_at_its_head_and_a_verdict_of_changes_there_takes_it_back(
-    ) {
-        with_test_pool(crate::store::build_pool, |pool| async move {
-            let store = DeskStore::with_pool(pool).await.unwrap();
-            let (a, b) = ("a".repeat(40), "b".repeat(40));
-            let long_ago = Utc::now() - Duration::days(1);
-            store.pr_review_put(&at_head('a', true, 10)).await.unwrap();
-            assert!(
-                !store.pr_review_clear("sarah", &pr(42), &b).await.unwrap(),
-                "no review at that head"
-            );
-            assert!(!store.pr_review_clear("mia", &pr(42), &a).await.unwrap());
-            assert_eq!(
-                store
-                    .pr_reviews_unhanded("sarah", long_ago)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .map(|r| r.head_sha.as_str())
-                    .collect::<Vec<_>>(),
-                vec![a.as_str()]
-            );
-            assert!(store
-                .pr_reviews_unhanded("sarah", Utc::now())
-                .await
-                .unwrap()
-                .is_empty());
-
-            assert!(store.pr_review_clear("sarah", &pr(42), &a).await.unwrap());
-            assert!(
-                !store.pr_review_clear("sarah", &pr(42), &a).await.unwrap(),
-                "cleared once"
-            );
-            assert!(
-                store
-                    .pr_review_newest("sarah", &pr(42))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .cleared
-            );
-            let unhanded = async || {
-                store
-                    .pr_reviews_unhanded("sarah", long_ago)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .map(|r| (r.head_sha.clone(), r.cleared))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(
-                unhanded().await,
-                vec![(a.clone(), true)],
-                "cleared, its merge is looked at until it is handed"
-            );
-            assert!(!store.pr_review_handed("mia", &pr(42), &a).await.unwrap());
-            assert!(store.pr_review_handed("sarah", &pr(42), &a).await.unwrap());
-            assert!(
-                !store.pr_review_handed("sarah", &pr(42), &a).await.unwrap(),
-                "handed once"
-            );
-            assert!(unhanded().await.is_empty());
-
-            assert!(
-                store.pr_review_put(&at_head('a', true, 7)).await.unwrap(),
-                "recorded clean again there, it stays cleared"
-            );
-            assert!(unhanded().await.is_empty(), "and handed");
-            store.pr_review_put(&at_head('a', false, 5)).await.unwrap();
-            store.pr_review_put(&at_head('a', true, 4)).await.unwrap();
-            assert!(store.pr_review_clear("sarah", &pr(42), &a).await.unwrap());
-            assert_eq!(
-                unhanded().await,
-                vec![(a.clone(), true)],
-                "changes asked there took its handing back too"
-            );
-            store.pr_review_put(&at_head('a', false, 3)).await.unwrap();
-            assert!(
-                !store
-                    .pr_review_newest("sarah", &pr(42))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .cleared,
-                "changes asked at that head take it back"
-            );
-            assert!(
-                !store.pr_review_clear("sarah", &pr(42), &a).await.unwrap(),
-                "a review asking for changes is never cleared"
-            );
-
-            store
-                .pr_review_put(&PrReview {
-                    pr: pr(43),
-                    cleared: true,
-                    ..at_head('d', true, 30)
-                })
-                .await
-                .unwrap();
-            assert!(
-                store
-                    .pr_review_newest("sarah", &pr(43))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .cleared,
-                "kept cleared as it was put"
-            );
-            store.pr_review_put(&at_head('b', true, 1)).await.unwrap();
-            store.pr_review_put(&at_head('c', true, 20)).await.unwrap();
-            assert_eq!(
-                store
-                    .pr_reviews_unhanded("sarah", long_ago)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .map(|r| r.head_sha.as_str())
-                    .collect::<Vec<_>>(),
-                vec![b.as_str(), "d".repeat(40).as_str()],
-                "only its newest review is looked at, and one put cleared until it is handed"
             );
         })
         .await;

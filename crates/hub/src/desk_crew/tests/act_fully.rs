@@ -116,7 +116,7 @@ async fn act_fully_ships_in_any_repository_at_once() {
             let merge = ask(&url, "gh pr merge 42 --squash").await.unwrap();
             assert_eq!(
                 merge["hookSpecificOutput"]["decision"]["behavior"], "deny",
-                "no clean review at a pinned head: {merge}"
+                "pinned to no head: {merge}"
             );
         }
     })
@@ -245,7 +245,7 @@ fn every_act_fully_text_carries_the_one_rule() {
     }
     for words in [
         "pushing the session's own branch",
-        "a session merging its own pull request once Desk approves it",
+        "a session merging its own pull request once its checks pass",
         super::super::watcher::who_merges!(),
         "A gate exists only if a directive states it: never invent one",
         "ask them at once with crew.ask_person, naming the directive",
@@ -265,9 +265,7 @@ fn every_act_fully_text_carries_the_one_rule() {
         assert!(!says.contains("crew.github_merge"), "{says}");
     }
     assert!(super::super::orchestrator::LOOP.contains("Never hold a session without a directive"));
-    assert!(super::super::orchestrator::LOOP.contains(
-        "Desk tells that session to merge it, resumes it to, or starts a session for the merge"
-    ));
+    assert!(super::super::orchestrator::LOOP.contains("A review is advice: it never holds a merge"));
     assert!(super::super::decide::SYSTEM.contains("A session's own merge of a pull request"));
 }
 

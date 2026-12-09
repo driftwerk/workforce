@@ -1786,7 +1786,6 @@ mod session_merge {
     use crate::computer::boss::PrMerge;
 
     const HEAD: &str = "1111111111111111111111111111111111111111";
-    const OLD: &str = "2222222222222222222222222222222222222222";
 
     fn pinned(pull: &str) -> PrMerge {
         PrMerge {
@@ -1805,18 +1804,6 @@ mod session_merge {
 
     fn origin() -> Option<String> {
         Some("git@github.com:Acme/Web.git".into())
-    }
-
-    fn review(at: &str, clean: bool) -> PrReview {
-        PrReview {
-            boss: "desk".into(),
-            pr: web(),
-            head_sha: at.into(),
-            clean,
-            by_session: Uuid::new_v4(),
-            at: Utc::now(),
-            cleared: clean,
-        }
     }
 
     /// A merge's pull request is the one its URL names, else its number
@@ -1894,48 +1881,68 @@ mod session_merge {
         assert!(elsewhere.contains("-R owner/name"), "{elsewhere}");
     }
 
-    /// A merge runs only pinned to the head its boss's newest review was
-    /// recorded at, clean, with every check seen passing there; below
-    /// that, or at another head, why says what is missing.
+    /// A merge runs once checks reported at the head it is pinned to, none
+    /// failed and none still runs, whatever any review said; a head with
+    /// no checks yet is no pass.
     #[test]
-    fn a_merge_runs_only_at_the_head_a_clean_review_and_passing_checks_are_recorded_at() {
-        assert_eq!(merge_gate(&web(), HEAD, Some(&review(HEAD, true))), Ok(()));
+    fn a_merge_runs_once_its_checks_pass_at_its_head_with_no_review() {
+        let run = |name: &str, status: &str, conclusion: Option<&str>| serde_json::json!({ "name": name, "status": status, "conclusion": conclusion });
+        let none = serde_json::json!({ "statuses": [] });
+        let passed = [
+            run("test", "completed", Some("success")),
+            run("lint", "completed", Some("skipped")),
+            run("docs", "completed", Some("neutral")),
+            run("old", "completed", Some("stale")),
+        ];
+        assert_eq!(merge_gate(&web(), HEAD, &passed, &none), Ok(()));
         assert_eq!(
-            merge_gate(&web(), HEAD, None),
-            Err("No review of acme/web#7 is recorded yet.".into())
+            merge_gate(
+                &web(),
+                HEAD,
+                &[],
+                &serde_json::json!({ "statuses": [{ "context": "ci", "state": "success" }] })
+            ),
+            Ok(())
         );
-        let stale = merge_gate(&web(), HEAD, Some(&review(OLD, true))).unwrap_err();
-        assert!(
-            stale.starts_with(&format!(
-                "The newest review of acme/web#7 was recorded at {OLD}, not at {HEAD}"
-            )),
-            "{stale}"
+        let unreported = format!("No checks have reported on acme/web#7 at {HEAD} yet.");
+        assert_eq!(
+            merge_gate(&web(), HEAD, &[], &none),
+            Err(unreported.clone())
         );
-        let pinned_old = merge_gate(&web(), OLD, Some(&review(HEAD, true))).unwrap_err();
-        assert!(
-            pinned_old.contains(&format!("at {HEAD}, not at {OLD}")),
-            "{pinned_old}"
+        assert_eq!(
+            merge_gate(&web(), HEAD, &[], &serde_json::json!({})),
+            Err(unreported)
         );
-        let changes = merge_gate(&web(), HEAD, Some(&review(HEAD, false))).unwrap_err();
-        assert!(changes.contains("asked for changes"), "{changes}");
-        let unchecked = merge_gate(
+        let failed = merge_gate(
             &web(),
             HEAD,
-            Some(&PrReview {
-                cleared: false,
-                ..review(HEAD, true)
-            }),
+            &[
+                run("test", "completed", Some("failure")),
+                run("lint", "completed", Some("success")),
+            ],
+            &serde_json::json!({ "statuses": [{ "context": "deploy", "state": "error" }] }),
         )
         .unwrap_err();
-        assert!(
-            unchecked.contains("hasn't seen its checks pass there yet"),
-            "{unchecked}"
+        assert_eq!(
+            failed,
+            format!("Checks failed on acme/web#7 at {HEAD}: test, deploy.")
         );
+        let running =
+            merge_gate(&web(), HEAD, &[run("test", "in_progress", None)], &none).unwrap_err();
+        assert!(running.contains("still running"), "{running}");
+        let pending = merge_gate(
+            &web(),
+            HEAD,
+            &passed,
+            &serde_json::json!({ "statuses": [{ "context": "ci", "state": "pending" }] }),
+        )
+        .unwrap_err();
+        assert!(pending.contains("still running"), "{pending}");
         assert_eq!(
             merge_command(&web(), HEAD),
             format!("gh pr merge 7 -R acme/web --squash --match-head-commit {HEAD}")
         );
-        let told = own_merge_refused("No review of acme/web#7 is recorded yet.");
-        assert!(told.ends_with(OWN_MERGE_INSTEAD), "{told}");
+        let told = merge_refused(&running);
+        assert!(told.ends_with(MERGE_INSTEAD), "{told}");
     }
 }

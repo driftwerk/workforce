@@ -284,6 +284,9 @@ pub struct FullGrant {
     /// The boss is unbound ([`workforce_common::oversight::Oversight::unbound`]):
     /// it allows whatever its sessions ask, but for its own settings.
     pub unbound: bool,
+    /// The sidebar group its oversight covers, none for the main one: where
+    /// the person's directives for it are kept.
+    pub group: Option<String>,
 }
 
 /// The hub's judge of where a boss acts fully, asked each time and never

@@ -7242,7 +7242,8 @@ impl Desk {
 
     /// What Desk says of `command`, a `gh` command a session's shell
     /// ([`crate::gh_shim`]) is about to run, with `token` its session's:
-    /// why it is refused ([`Self::past_review_refused`]), else nothing;
+    /// why it is refused ([`Self::ship_check`]), else nothing (a merge its
+    /// boss would be asked about runs: a shell can't ask);
     /// none when the token isn't `id`'s.
     pub async fn gh_asked(&self, id: Uuid, token: &str, command: &str) -> Option<Option<String>> {
         let authorised = self
@@ -7254,8 +7255,13 @@ impl Desk {
             .is_some_and(|l| l.token == token);
         match authorised {
             true => Some(
-                self.past_review_refused(id, "Bash", &serde_json::json!({ "command": command }))
-                    .await,
+                match self
+                    .ship_check(id, "Bash", &serde_json::json!({ "command": command }))
+                    .await
+                {
+                    Some(charge::ServedCheck::Deny(why)) => Some(why),
+                    Some(charge::ServedCheck::Ask(_)) | None => None,
+                },
             ),
             false => None,
         }
@@ -7361,35 +7367,42 @@ impl Desk {
             _ => false,
         };
         // Desk's breaker holding it from this turn refuses the call, why
-        // said, and so does what goes past review while a boss acting
-        // fully has it; otherwise the call is watched (when loops are).
-        let held = match &hook {
+        // said, and so does a merge or push a boss acting fully holds
+        // ([`Self::ship_check`]), or asks its boss of it; otherwise the call
+        // is watched (when loops are).
+        let shipped = match &hook {
             Hook::ToolStart {
                 tool, call, input, ..
             } => match self.breaker_tool(id, tool) {
-                Some(why) => Some(why),
-                None => self.past_review_refused(id, &call.tool, input).await,
+                Some(why) => Some(charge::ServedCheck::Deny(why)),
+                None => self.ship_check(id, &call.tool, input).await,
             },
             _ => None,
+        };
+        let (held, asked) = match shipped {
+            Some(charge::ServedCheck::Deny(why)) => (Some(why), None),
+            Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
+            None => (None, None),
         };
         // A session a boss served from a grant runs: every call Desk doesn't
         // judge safe for that boss is refused before it runs (asked, while
         // that boss is at Act fully: it decides it), the person's own allow
         // rules notwithstanding, unless the person allowed it in Desk.
         // Sub-agents' calls too.
-        let served = match (&hook, held.is_some() || allowed) {
+        let served = match (&hook, held.is_some() || asked.is_some() || allowed) {
             (Hook::ToolStart { call, input, .. }, false) => {
                 let mode = self.0.state.lock().modes_seen.get(&id).copied();
                 self.served_refuses(id, &call.tool, input, None, mode)
             }
             _ => None,
         };
-        let answer = move || match (held, allowed, served) {
+        let answer = move || match (held, asked, allowed, served) {
             (Some(why), ..) => claude::deny_call(&why),
-            (None, true, _) => claude::allow_call(),
-            (None, false, Some(charge::ServedCheck::Deny(why))) => claude::deny_call(&why),
-            (None, false, Some(charge::ServedCheck::Ask(why))) => claude::ask_call(&why),
-            (None, false, None) => empty(),
+            (None, Some(why), ..) => claude::ask_call(&why),
+            (None, None, true, _) => claude::allow_call(),
+            (None, None, false, Some(charge::ServedCheck::Deny(why))) => claude::deny_call(&why),
+            (None, None, false, Some(charge::ServedCheck::Ask(why))) => claude::ask_call(&why),
+            (None, None, false, None) => empty(),
         };
         // A tool hook heard: what is said beside a call's result reaches it.
         if matches!(hook, Hook::ToolStart { .. } | Hook::ToolEnd { .. }) {
