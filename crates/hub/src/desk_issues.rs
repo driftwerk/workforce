@@ -17,9 +17,8 @@
 //! again as the session asked it; the machine it came from is the one
 //! Desk's native side names, and a call it served is never served twice.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -28,7 +27,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -38,23 +36,23 @@ use workforce_desk::issues::{self, Asked, Asker, By, Issues};
 
 use crate::desk_board_sync::{paused_words, refusal, BoardSync};
 use crate::desk_crew::relay::{machine_ok, native, NativeSeen, TokenQuery};
-use crate::desk_pickup::{Limits, Pickup, Ticketed, Unsent};
+use crate::desk_pickup::{Fresh, Limits, Pickup, ServedOnce, Ticketed, Unsent};
 use crate::gateway::GatewayState;
 
 /// How long a served call's id is remembered, and how many at most: a
 /// machine's call waits [`issues::WAIT`], so ten minutes outlasts any.
-const SERVED_FOR: Duration = Duration::from_secs(10 * 60);
-const MOST_SERVED: usize = 4096;
+pub(crate) const SERVED_FOR: Duration = Duration::from_secs(10 * 60);
+pub(crate) const MOST_SERVED: usize = 4096;
 /// How long since Desk's native side reached a machine by its other routes
 /// it may be said to be an older Desk, when it never asked for calls.
-const NATIVE_LATELY: Duration = Duration::from_secs(5 * 60);
+pub(crate) const NATIVE_LATELY: Duration = Duration::from_secs(5 * 60);
 /// The largest call or answer carried.
-const MOST_BODY: usize = 256 * 1024;
+pub(crate) const MOST_BODY: usize = 256 * 1024;
 /// What a machine keeps back of a session's wait, for the answer to reach
 /// it.
-const MARGIN: Duration = Duration::from_secs(2);
+pub(crate) const MARGIN: Duration = Duration::from_secs(2);
 /// How much a machine's queue holds.
-const LIMITS: Limits = Limits {
+pub(crate) const LIMITS: Limits = Limits {
     most_queued: 32,
     most_waiting: 64,
     most_taken: 8,
@@ -79,14 +77,14 @@ impl From<Result<Value, String>> for Answer {
 
 pub(crate) struct HomeIssues {
     sync: Arc<BoardSync>,
-    served: Mutex<HashMap<Uuid, Instant>>,
+    served: ServedOnce,
 }
 
 impl HomeIssues {
     pub(crate) fn new(sync: Arc<BoardSync>) -> Arc<Self> {
         Arc::new(Self {
             sync,
-            served: Mutex::default(),
+            served: ServedOnce::new(SERVED_FOR, MOST_SERVED),
         })
     }
 
@@ -179,29 +177,6 @@ impl HomeIssues {
             Err(e) => Err(format!("{title} through {hub}: {e}")),
         }
     }
-
-    /// Whether call `id` may be served: each once, and none while every
-    /// id kept is still within its window, so none is forgotten early.
-    fn first_time(&self, id: Uuid) -> Fresh {
-        let mut served = self.served.lock();
-        served.retain(|_, at| at.elapsed() < SERVED_FOR);
-        if served.contains_key(&id) {
-            return Fresh::Served;
-        }
-        if served.len() >= MOST_SERVED {
-            return Fresh::Full;
-        }
-        served.insert(id, Instant::now());
-        Fresh::Yes
-    }
-}
-
-/// Whether a call may be served.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fresh {
-    Yes,
-    Served,
-    Full,
 }
 
 #[async_trait]
@@ -382,7 +357,7 @@ async fn served(
             "that call doesn't say its machine and session",
         );
     }
-    match s.issues.first_time(c.id) {
+    match s.issues.served.first_time(c.id) {
         Fresh::Yes => {}
         Fresh::Served => return refusal(StatusCode::CONFLICT, "that call was served already"),
         Fresh::Full => {

@@ -5,6 +5,7 @@
 //! searches.
 
 pub mod brief;
+pub mod carried;
 pub mod derive;
 pub mod harvest;
 pub mod index;

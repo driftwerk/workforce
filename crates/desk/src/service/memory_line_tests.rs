@@ -23,8 +23,8 @@ const CLAUDE: &str = concat!(
     include_str!("../../fixtures/ledger/claude.jsonl"),
     include_str!("../../fixtures/memory/claude-more.jsonl")
 );
-const ACME: &str = "g-acme";
-const GLOBEX: &str = "g-globex";
+pub(super) const ACME: &str = "g-acme";
+pub(super) const GLOBEX: &str = "g-globex";
 
 /// A closed session in `cwd` whose record is the fixture.
 fn session(
@@ -54,11 +54,11 @@ fn repo(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 
 /// The sessions: two in Acme's web project (one working in a subfolder of
 /// it), one in Acme's api project, and one of Globex's.
-struct World {
-    web: Uuid,
-    web2: Uuid,
-    api: Uuid,
-    globex: Uuid,
+pub(super) struct World {
+    pub(super) web: Uuid,
+    pub(super) web2: Uuid,
+    pub(super) api: Uuid,
+    pub(super) globex: Uuid,
 }
 
 impl World {
@@ -67,7 +67,7 @@ impl World {
     }
 }
 
-async fn exchanges(store: &DeskStore, id: Uuid) -> Vec<Uuid> {
+pub(super) async fn exchanges(store: &DeskStore, id: Uuid) -> Vec<Uuid> {
     let client = store.pool().get().await.unwrap();
     client
         .query(
@@ -98,6 +98,24 @@ async fn world(
     dir: &std::path::Path,
     install: Reach,
     machine: bool,
+) -> (
+    Desk,
+    DeskStore,
+    World,
+    Arc<FakeIndex>,
+    tokio_util::sync::CancellationToken,
+) {
+    world_with(pool, dir, install, machine, &[]).await
+}
+
+/// [`world`], with `placed` (a sidebar item and its group) in the sidebar
+/// too: sessions on machines, as `session:<machine>/<id>`.
+pub(super) async fn world_with(
+    pool: &workforce_postgres::PostgresPool,
+    dir: &std::path::Path,
+    install: Reach,
+    machine: bool,
+    placed: &[(String, &str)],
 ) -> (
     Desk,
     DeskStore,
@@ -144,6 +162,16 @@ async fn world(
                 .await
                 .unwrap();
         }
+        for (i, (item, g)) in placed.iter().enumerate() {
+            let position = i32::try_from(10 + i).unwrap();
+            client
+                .execute(
+                    "INSERT INTO group_members (item, group_id, position) VALUES ($1, $2, $3)",
+                    &[item, g, &position],
+                )
+                .await
+                .unwrap();
+        }
     }
     let mut opts = crate::testing::options(dir);
     opts.memory.session_reach = install;
@@ -183,7 +211,7 @@ async fn world(
 }
 
 /// The refs in a recall's wrapped answer.
-fn refs(answer: &Value) -> Vec<String> {
+pub(super) fn refs(answer: &Value) -> Vec<String> {
     answer["recalled"]
         .as_str()
         .unwrap_or_default()
@@ -194,7 +222,7 @@ fn refs(answer: &Value) -> Vec<String> {
 }
 
 /// The sessions whose rows `refs` name.
-async fn sessions_of(store: &DeskStore, refs: &[String]) -> HashSet<Uuid> {
+pub(super) async fn sessions_of(store: &DeskStore, refs: &[String]) -> HashSet<Uuid> {
     let ids: Vec<Uuid> = refs.iter().map(|r| r[2..].parse().unwrap()).collect();
     let client = store.pool().get().await.unwrap();
     client

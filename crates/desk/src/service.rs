@@ -84,6 +84,9 @@ pub use knows_sync::Gather as KnowsGather;
 mod issues;
 mod lifecycle;
 mod line;
+mod machine_memory;
+#[cfg(test)]
+mod machine_memory_tests;
 mod picture;
 pub use lifecycle::{Clearing, Closing, Hidden, KeptSession, Removal, Removed};
 #[cfg(test)]
@@ -1376,6 +1379,9 @@ struct Inner {
     read_outside: std::sync::OnceLock<crate::line::ReadOutside>,
     /// Where sessions' Linear and Jira calls go ([`crate::issues`]).
     issues: std::sync::OnceLock<Arc<dyn crate::issues::Issues>>,
+    /// Where a machine's sessions' memory calls go
+    /// ([`crate::memory::carried`]); none on the person's own computer.
+    carried: std::sync::OnceLock<Arc<dyn crate::memory::carried::Carried>>,
     /// The crew whose overseer answers sessions on their lines.
     line_crew: Mutex<Option<Weak<dyn crew::Crew>>>,
     /// Where a boss's answers for its sessions are judged; none until the
@@ -2214,6 +2220,7 @@ impl Desk {
             line_mcp: std::sync::OnceLock::new(),
             read_outside: std::sync::OnceLock::new(),
             issues: std::sync::OnceLock::new(),
+            carried: std::sync::OnceLock::new(),
             line_crew: Mutex::new(None),
             boss_bounds: Mutex::new(None),
             agent_fast: Mutex::new(None),
