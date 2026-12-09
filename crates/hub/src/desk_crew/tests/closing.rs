@@ -822,8 +822,8 @@ async fn a_review_the_boss_started_closes_once_its_pull_request_merged_closed_or
 /// once that merged (DW-834), whatever its account names: closed by the
 /// sweep, its commits counted pushed when the merged head is its HEAD.
 /// One with uncommitted files or commits on no remote stays open and is
-/// said once; so does one the person typed into, and one whose pull
-/// request is still open.
+/// said once; so does one the person typed into, one whose pull request
+/// is still open, and one with another pull request of its own still open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fix_or_merge_session_closes_once_its_pull_request_merged_and_never_what_holds_work() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -899,6 +899,22 @@ async fn a_fix_or_merge_session_closes_once_its_pull_request_merged_and_never_wh
         seen(&crew, 16, &"e".repeat(40), true, false);
         super::plan_watch::names_pr(&d, open.id, 17).await;
         seen(&crew, 17, &"f".repeat(40), false, true);
+        let another = base.join("web-another");
+        repo(&another, "git@github.com:acme/web.git");
+        let opened = finished(
+            &d,
+            &crew,
+            &base,
+            &another,
+            "fix-web-18",
+            &boss,
+            How::Started,
+        )
+        .await;
+        works_on(&d, &opened, 18).await;
+        seen(&crew, 18, &"1".repeat(40), false, true);
+        super::plan_watch::names_pr(&d, opened.id, 19).await;
+        seen(&crew, 19, &"2".repeat(40), true, false);
 
         *crew.close_settle.lock() = chrono::Duration::zero();
         eventually("the merge and the fix closed", async || {
@@ -943,6 +959,7 @@ async fn a_fix_or_merge_session_closes_once_its_pull_request_merged_and_never_wh
             (&held, "uncommitted work"),
             (&typed, "the person in it"),
             (&open, "its pull request still open"),
+            (&opened, "another pull request it opened still open"),
         ] {
             assert_ne!(state(&d, s.id), SessionState::Closed, "{} ({why})", s.name);
         }
@@ -953,7 +970,8 @@ async fn a_fix_or_merge_session_closes_once_its_pull_request_merged_and_never_wh
 
 /// At Act fully, a session the boss started that still asks the person
 /// something once its pull request merged has that cleared as moot, then
-/// is closed (DW-834); one whose pull request is still open keeps asking.
+/// is closed (DW-834); one whose pull request is still open keeps asking,
+/// and a promise its boss made about one is never cleared.
 #[tokio::test(flavor = "multi_thread")]
 async fn at_act_fully_a_moot_question_of_its_own_session_is_cleared_and_the_session_closed() {
     use workforce_desk::open_item::{NewItem, OpenKind, OpenState};
@@ -974,26 +992,24 @@ async fn at_act_fully_a_moot_question_of_its_own_session_is_cleared_and_the_sess
         let plain = base.join("notes");
         std::fs::create_dir_all(&plain).unwrap();
         let mut asking = Vec::new();
-        for (n, open) in [(21, false), (22, true)] {
+        for (n, open, promised) in [(21, false, false), (22, true, false), (23, false, true)] {
             let name = format!("merge-web-{n}");
             let s = finished(&d, &crew, &base, &plain, &name, &boss, How::Started).await;
             works_on(&d, &s, n).await;
             seen(&crew, n, &"a".repeat(40), open, !open);
-            let item = d
-                .store()
-                .item_open(&NewItem::ask(
+            let item = match promised {
+                true => NewItem::promise("desk", s.id, "I'll say once it deploys.", "deployed"),
+                false => NewItem::ask(
                     "desk",
                     OpenKind::Ask,
                     Some(s.id),
                     &format!("Merge #{n} now?"),
-                ))
-                .await
-                .unwrap()
-                .item()
-                .id;
+                ),
+            };
+            let item = d.store().item_open(&item).await.unwrap().item().id;
             asking.push((s, item));
         }
-        let [(moot, moot_item), (live, live_item)] = &asking[..] else {
+        let [(moot, moot_item), (live, live_item), (owed, owed_item)] = &asking[..] else {
             unreachable!()
         };
 
@@ -1013,6 +1029,9 @@ async fn at_act_fully_a_moot_question_of_its_own_session_is_cleared_and_the_sess
         let still = d.store().open_item(*live_item).await.unwrap().unwrap();
         assert_ne!(still.state, OpenState::Closed, "its work isn't done");
         assert_ne!(state(&d, live.id), SessionState::Closed);
+        let kept = d.store().open_item(*owed_item).await.unwrap().unwrap();
+        assert_ne!(kept.state, OpenState::Closed, "a promise is never moot");
+        assert_ne!(state(&d, owed.id), SessionState::Closed);
     })
     .await;
 }

@@ -370,8 +370,6 @@ pub(crate) fn model_on(engine: Engine, asked: Option<&str>, o: &Oversight) -> Op
         .map(str::to_string)
 }
 
-/// A review's pull request as said (`{repo, number}`), at the head Desk
-/// read of it and for the session whose work it is, when it has.
 /// The pull request `v` (`{repo, number}`) names, as `field` says it.
 fn pull_request(v: &Value, field: &str) -> Result<workforce_desk::plan::PrRef, String> {
     let (owner, repo) = workforce_desk::goal::github_repo(v["repo"].as_str().unwrap_or_default())
@@ -385,6 +383,8 @@ fn pull_request(v: &Value, field: &str) -> Result<workforce_desk::plan::PrRef, S
     Ok(workforce_desk::plan::PrRef::new(owner, repo, number))
 }
 
+/// A review's pull request as said (`{repo, number}`), at the head Desk
+/// read of it and for the session whose work it is, when it has.
 fn review_of(v: &Value) -> Result<workforce_desk::plan::ReviewOf, String> {
     Ok(workforce_desk::plan::ReviewOf {
         pr: pull_request(v, "review_of")?,
@@ -476,6 +476,11 @@ impl Action {
                 session: session()?,
                 prompt: blank_none(i.prompt),
             },
+            "crew.start_session" if i.review_of.is_some() && i.pull_request.is_some() => {
+                return Err(
+                    "Say review_of to review a pull request or pull_request to fix or merge one, not both.".into(),
+                )
+            }
             "crew.start_session" => Self::StartSession {
                 folder: text(blank_none(i.folder).or(i.path), "the project's folder")?,
                 goal: text(i.goal, "the goal")?,
@@ -2377,6 +2382,12 @@ impl CrewHub {
                         "closed {name}; it stays among the closed sessions, as it has work in its folder or was busy"
                     ));
                 }
+                // A review's worktree Desk made goes with it, whoever closed it.
+                if let Ok(Some(l)) = d.store().pr_review_of(*session).await {
+                    if let Some(head) = l.head_sha.as_deref() {
+                        super::review::drop_worktree(&was, &l.pr, head).await;
+                    }
+                }
                 // Gone from Desk as the person's Remove takes it, its
                 // conversation and folder kept: Undo brings it back.
                 match apart(|| d.remove_closed(*session)).await {
@@ -3631,6 +3642,26 @@ mod tests {
                 model: Some("gpt-6.1-sol".into()),
             }
         );
+    }
+
+    #[test]
+    fn a_start_for_a_pull_request_reads_it_and_never_both_a_review_and_a_fix() {
+        let start = |extra: Value| {
+            let mut i = json!({"folder": "/work/acme", "goal": "Fix it"});
+            i.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Action::parse("crew.start_session", &i)
+        };
+        let pr = json!({"repo": "acme/web", "number": 7});
+        assert!(matches!(
+            start(json!({"pull_request": pr})).unwrap(),
+            Action::StartSession { pull: Some(p), review_of: None, .. }
+                if p == workforce_desk::plan::PrRef::new("acme", "web", 7)
+        ));
+        assert!(start(json!({"pull_request": {"repo": "acme/web", "number": 0}})).is_err());
+        assert!(start(json!({"pull_request": {"number": 7}})).is_err());
+        assert!(start(json!({"pull_request": pr, "review_of": pr})).is_err());
     }
 
     #[test]

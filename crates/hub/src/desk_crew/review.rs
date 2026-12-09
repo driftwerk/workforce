@@ -164,6 +164,17 @@ pub(crate) fn made_for(cwd: &str, pr: &PrRef, head: &str) -> bool {
     ))
 }
 
+/// Removes the worktree Desk made closed review session `r` read `pr` in
+/// at `head`: none other, and kept while it holds work.
+pub(crate) async fn drop_worktree(r: &workforce_desk::model::SessionView, pr: &PrRef, head: &str) {
+    if !made_for(&r.cwd, pr, head) {
+        return;
+    }
+    if let Err(e) = workforce_desk::worktree::remove(std::path::Path::new(&r.cwd), head).await {
+        tracing::info!(session = %r.id, error = %e, "a closed review's worktree stays");
+    }
+}
+
 /// What a review session Desk starts for ticket `key` is asked.
 pub(crate) fn goal(pr: &PrRef, head: &str, key: &str) -> String {
     format!(

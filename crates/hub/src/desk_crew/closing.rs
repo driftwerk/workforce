@@ -48,7 +48,7 @@ use workforce_desk::charge::How;
 use workforce_desk::crew::{By, MentionedSuggestion};
 use workforce_desk::decision::{BossDecision, How as Decided, Need};
 use workforce_desk::model::{Origin, SessionState, SessionView};
-use workforce_desk::open_item::ClosedBy;
+use workforce_desk::open_item::{ClosedBy, OpenKind};
 use workforce_desk::plan::{PrRef, ReviewLink};
 use workforce_desk::update::{ClosedKind, ClosedSession};
 
@@ -493,8 +493,20 @@ impl CrewHub {
         let Some(why) = why else {
             return;
         };
+        let (open, kept) = self.left_behind(service, v, of.as_ref()).await;
+        if !open.is_empty() {
+            return;
+        }
+        // Looked at again just now: still where it was.
+        let still = self.desk.view(v.id).is_ok_and(|now_v| {
+            now_v.prompts == v.prompts && now_v.state == v.state && now_v.terminal_id.is_none()
+        }) && !self.person_in_for(v.id, Utc::now() - hands_off, self.answer_gap(o));
+        if !still {
+            return;
+        }
+        // What it asks is moot only once nothing it holds would be lost.
         if asks {
-            if why.moots() {
+            if kept.is_none() && why.moots() {
                 self.clear_moot(service, v, &why).await;
             }
             return;
@@ -508,7 +520,7 @@ impl CrewHub {
             undo: None,
             suggestion_id: None,
         };
-        if let (_, Some(kept)) = self.left_behind(service, v, of.as_ref()).await {
+        if let Some(kept) = kept {
             self.note_once(
                 boss,
                 v.id,
@@ -519,13 +531,6 @@ impl CrewHub {
                     ..session
                 },
             );
-            return;
-        }
-        // Looked at again just now: still where it was.
-        let still = self.desk.view(v.id).is_ok_and(|now_v| {
-            now_v.prompts == v.prompts && now_v.state == v.state && now_v.terminal_id.is_none()
-        }) && !self.person_in_for(v.id, Utc::now() - hands_off, self.answer_gap(o));
-        if !still {
             return;
         }
         let action = Action::Close { session: v.id };
@@ -545,13 +550,6 @@ impl CrewHub {
                     Ok(done) => {
                         tracing::info!(session = %v.id, %boss, %done, "a boss closed a finished session");
                         self.closing.lock().said_done.remove(&v.id);
-                        if let Some((l, head)) = of
-                            .as_ref()
-                            .and_then(StartedFor::review)
-                            .and_then(|l| Some((l, l.head_sha.as_deref()?)))
-                        {
-                            super::plan_watch::drop_review_worktree(v, &l.pr, head).await;
-                        }
                     }
                     Err(refused) => {
                         tracing::info!(session = %v.id, %boss, %refused, "a finished session couldn't be closed");
@@ -888,9 +886,10 @@ impl CrewHub {
     }
 
     /// What closing `v`, started for `of`, leaves behind, read as
-    /// `service`: its pull requests still open (for one started for a pull
-    /// request, that one, never one it reviews), and why its folder keeps
-    /// it open ([`held`]), its merged ones' heads counting as pushed.
+    /// `service`: its pull requests still open (its account's, and the one
+    /// it was started to fix or merge; never one it reviews), and why its
+    /// folder keeps it open ([`held`]), its merged ones' heads counting as
+    /// pushed.
     pub(super) async fn left_behind(
         &self,
         service: &Arc<AgentService>,
@@ -904,14 +903,16 @@ impl CrewHub {
         };
         let open = match of {
             Some(StartedFor::Review(_)) => Vec::new(),
-            Some(StartedFor::Work(_)) => {
-                linked.iter().filter(|p| p.open).map(|p| p.number).collect()
+            _ => {
+                let mut open: Vec<u64> = named
+                    .iter()
+                    .filter_map(|(n, p)| p.as_ref().filter(|p| p.open).map(|_| *n))
+                    .chain(linked.iter().filter(|p| p.open).map(|p| p.number))
+                    .collect();
+                open.sort_unstable();
+                open.dedup();
+                open
             }
-            None => named
-                .iter()
-                .filter(|(_, p)| p.as_ref().is_some_and(|p| p.open))
-                .map(|(n, _)| *n)
-                .collect(),
         };
         let merged = merged_heads(
             named
@@ -938,9 +939,10 @@ impl CrewHub {
     }
 
     /// Clears what `v`, a session `service`'s boss started, still asks the
-    /// person now its work is done (`why`): each of its boss's open items
-    /// about it closed as the boss's, and its own question dismissed, so it
-    /// closes the look after. Nothing is cleared while one of them is the
+    /// person now its work is done (`why`): each of its boss's open
+    /// questions about it closed as the boss's and set aside on the line,
+    /// and its own question dismissed, so it closes the look after. Nothing
+    /// is cleared while one of them is an order, a promise, a to-do or the
     /// person's own to settle.
     async fn clear_moot(&self, service: &Arc<AgentService>, v: &SessionView, why: &Finished) {
         let boss = service.agent_id.as_str();
@@ -955,10 +957,10 @@ impl CrewHub {
                 return;
             }
         };
-        if items
-            .iter()
-            .any(|i| super::items::persons_own(&i.dedupe_key))
-        {
+        if !items.iter().all(|i| {
+            matches!(i.kind, OpenKind::Ask | OpenKind::Confirm)
+                && !super::items::persons_own(&i.dedupe_key)
+        }) {
             return;
         }
         let moot = format!("It no longer applies: {}", why.why());
@@ -966,6 +968,11 @@ impl CrewHub {
             if let Err(e) = store.item_close(i.id, ClosedBy::Boss, &moot).await {
                 tracing::info!(session = %v.id, item = %i.id, error = %format!("{e:#}"), "a finished session's question wasn't cleared");
                 return;
+            }
+            if let Some(ask) = i.line_message {
+                if let Err(e) = self.desk.line_dismiss(ask).await {
+                    tracing::info!(session = %v.id, item = %i.id, error = ?e, "a finished session's question wasn't set aside");
+                }
             }
         }
         if v.state == SessionState::Asking {
