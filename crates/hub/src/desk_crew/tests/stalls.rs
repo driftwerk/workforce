@@ -1476,6 +1476,15 @@ async fn a_silent_ssh_build_is_said_once_as_nothing_moving_and_only_looked_at() 
     .await;
 }
 
+/// [`FAST`] with a longer minute: the build's two looks apart, one that
+/// finds it grown and one that finds it as it was, stay well inside the
+/// quiet and stall spans (five of them) however slow a loaded machine runs
+/// a look, so only a look that wrongly says a stall can fail the test.
+const STEADY: Timing = Timing {
+    minute: Duration::from_millis(400),
+    ..FAST
+};
+
 /// A build that keeps printing is never a stall, however long it runs and
 /// whatever else says it waits: rbuild's queue line on its screen and a
 /// sub-agent's output waiting on a reviewer. Its quiet is said with what
@@ -1486,7 +1495,7 @@ async fn a_build_that_keeps_printing_is_never_said_stalled_whatever_else_says_it
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let d = sighted_desk(pool, &base, building_cli(&base, Says::Queued)).await;
-        let (_overseer, _crew, d, llm) = overseeing_on(&base, d, "ok", SIGHTED, &[], FAST).await;
+        let (_overseer, _crew, d, llm) = overseeing_on(&base, d, "ok", SIGHTED, &[], STEADY).await;
         let s = new_session(&d, &base, "workforce tests").await;
         at_work(&base, s.id).await;
         let tasks = tasks_of(&base, s.id);
@@ -1514,7 +1523,10 @@ async fn a_build_that_keeps_printing_is_never_said_stalled_whatever_else_says_it
             (!woken_by(&llm, "— what Desk sees: ").await.is_empty()).then_some(())
         })
         .await;
-        for _ in 0..15 {
+        // Long enough that a stall, were it one, would have been said: past
+        // the stall threshold and the quiet one, by half again.
+        let until = tokio::time::Instant::now() + STEADY.minute * 5 * 3 / 2;
+        while tokio::time::Instant::now() < until {
             printed().await;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
