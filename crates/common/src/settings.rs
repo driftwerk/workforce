@@ -9129,7 +9129,9 @@ pub struct BudgetConfig {
 #[serde(default)]
 pub struct PlanGuardConfig {
     pub enabled: bool,
-    /// Background work waits from this share of any reported window, 1-100.
+    /// New background work waits from this share of any reported window, 1-100;
+    /// a run already under way goes on. The person's own setting in Desk
+    /// takes its place. Default 90.
     pub pause_at_percent: f64,
     /// A unit of work using this many times its usual hourly share of the
     /// plan (or turns) is a runaway.
@@ -9156,7 +9158,7 @@ impl Default for PlanGuardConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            pause_at_percent: 80.0,
+            pause_at_percent: 90.0,
             runaway_multiple: 10.0,
             runaway_min_percent: 3.0,
             runaway_turns_per_hour: 120,
@@ -9173,7 +9175,7 @@ impl PlanGuardConfig {
         if self.pause_at_percent.is_finite() {
             self.pause_at_percent.clamp(1.0, 100.0)
         } else {
-            80.0
+            90.0
         }
     }
 }

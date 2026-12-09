@@ -316,6 +316,28 @@ async fn breaker_rules(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanPauseBody {
+    percent: f64,
+}
+
+/// The person sets the plan limit: new background work pauses from this
+/// share of a plan window (1-100).
+async fn breaker_plan(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Json(b): Json<PlanPauseBody>,
+) -> Response {
+    guarded!(s, h, q);
+    s.desk
+        .set_plan_pause_at(b.percent)
+        .await
+        .map(|percent| Json(serde_json::json!({ "planPauseAt": percent })))
+        .into_response()
+}
+
+#[derive(Deserialize)]
 struct BreakerBody {
     subject: String,
 }
@@ -2129,6 +2151,7 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
             patch(patch_budget).delete(delete_budget),
         )
         .route("/api/desk/breaker/rules", axum::routing::put(breaker_rules))
+        .route("/api/desk/breaker/plan", axum::routing::put(breaker_plan))
         .route("/api/desk/breakers/continue", post(breaker_continue))
         .route("/api/desk/breakers/keep", post(breaker_keep))
         .route("/api/desk/sessions/{id}", patch(update).delete(forget))

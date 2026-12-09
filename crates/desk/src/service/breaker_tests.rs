@@ -635,6 +635,11 @@ async fn the_persons_plan_limit_is_a_share_of_a_window_kept_across_a_restart() {
         assert_eq!(d.plan_pause_at(), None);
         assert_eq!(d.set_plan_pause_at(95.0).await.unwrap(), 95.0);
         assert_eq!(d.plan_pause_at(), Some(95.0));
+        assert_eq!(
+            d.budgets_view().await.unwrap().plan_pause_at,
+            Some(95.0),
+            "the settings view says it"
+        );
         let again = desk(pool, dir.path()).await;
         assert_eq!(again.plan_pause_at(), Some(95.0), "read again as kept");
     })
