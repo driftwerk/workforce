@@ -1,0 +1,211 @@
+name: Desk binaries
+
+# Every push to main builds the hub program Desk ships ("Desk Agents") for
+# each Mac and for the Linux backend (x86_64, aarch64), ahead of Desk's
+# release, so a Desk release that pins this commit in its hub.ref downloads
+# it instead of compiling the hub (about an hour for each).
+#
+# The build is Desk's own: Desk's scripts/hub-bin.sh, run from a checkout of
+# Desk's main, builds it exactly as Desk's release does (Desk's toolchain and
+# cargo config, the same cargo command) and writes a manifest of that recipe
+# beside the program. Desk takes a build only when the manifest's recipe is
+# its own, the checksum agrees and the provenance attestation says this
+# workflow built it; otherwise it builds the hub itself, as before.
+#
+# Each target is an artifact, desk-bins-<target>, of this commit's run. One
+# run at a time: pushes that land while one runs coalesce into a build of the
+# newest. Publishes nothing else; pull requests never run it.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      desk_ref:
+        description: "The Desk commit or branch whose scripts/hub-bin.sh builds it"
+        type: string
+        default: main
+
+concurrency:
+  group: desk-bins
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  macos:
+    name: Hub for Desk (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both on Apple Silicon, the Intel one cross-compiled, as Desk's
+        # release builds them.
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # Where Desk's release checks the hub out, beside Desk.
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          path: workforce-public-desk
+          persist-credentials: false
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: driftwerk/workforce-desk
+          ref: ${{ inputs.desk_ref || 'main' }}
+          path: desk
+          persist-credentials: false
+
+      # Desk builds with stable (it has no rust-toolchain.toml); the build
+      # runs from Desk's folder, so this one is used, not the hub's pin.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: workforce-public-desk -> target
+          key: desk-bins-${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          desk/scripts/hub-bin.sh build "$TARGET" workforce-public-desk "out/$TARGET"
+          cat "out/$TARGET/manifest"
+          {
+            echo "### Hub for Desk ($TARGET)"
+            echo "Desk $(git -C desk rev-parse HEAD)"
+            echo '```'
+            cat "out/$TARGET/manifest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/${{ matrix.target }}/workforce
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: desk-bins-${{ matrix.target }}
+          path: out/${{ matrix.target }}/
+          retention-days: 30
+          if-no-files-found: error
+
+  # The Linux backend's hub (what Desk installs inside WSL and on machines),
+  # inside the manylinux_2_28 image Desk's backend-build.yml pins, with
+  # OpenSSL linked in, as Desk builds it.
+  images:
+    name: Desk's Linux images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      x86_64: ${{ steps.images.outputs.x86_64 }}
+      aarch64: ${{ steps.images.outputs.aarch64 }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: driftwerk/workforce-desk
+          ref: ${{ inputs.desk_ref || 'main' }}
+          path: desk
+          persist-credentials: false
+      - id: images
+        run: |
+          for arch in x86_64 aarch64; do
+            image=$(desk/scripts/hub-bin.sh image "$arch")
+            [ -n "$image" ] || { echo "no manylinux image for $arch in Desk's backend-build.yml"; exit 1; }
+            echo "$arch=$image" >> "$GITHUB_OUTPUT"
+          done
+
+  linux:
+    name: Hub for Desk (${{ matrix.arch }}-unknown-linux-gnu)
+    needs: images
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ${{ needs.images.outputs[matrix.arch] }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # Perl for building OpenSSL. Again when a mirror hands back empty
+      # metadata, as AlmaLinux's sometimes do.
+      - name: Build tools
+        run: |
+          for _ in 1 2 3; do
+            dnf install -y perl-core which && exit 0
+            dnf clean metadata
+            sleep 20
+          done
+          exit 1
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          path: workforce-public-desk
+          persist-credentials: false
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: driftwerk/workforce-desk
+          ref: ${{ inputs.desk_ref || 'main' }}
+          path: desk
+          persist-credentials: false
+
+      # The checkouts belong to the runner's user, not the container's root.
+      - name: Let git read the checkouts
+        run: git config --global --add safe.directory '*'
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: workforce-public-desk -> target
+          key: desk-bins-${{ matrix.arch }}-linux
+          cache-on-failure: true
+
+      - name: OpenSSL (static)
+        run: desk/scripts/openssl-static.sh "$RUNNER_TEMP/openssl"
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+          OPENSSL_STATIC: "1"
+        run: |
+          OPENSSL_DIR="$RUNNER_TEMP/openssl" desk/scripts/hub-bin.sh build "$TARGET" workforce-public-desk "out/$TARGET"
+          cat "out/$TARGET/manifest"
+          {
+            echo "### Hub for Desk ($TARGET)"
+            echo "Desk $(git -C desk rev-parse HEAD)"
+            echo '```'
+            cat "out/$TARGET/manifest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/${{ matrix.arch }}-unknown-linux-gnu/workforce
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: desk-bins-${{ matrix.arch }}-unknown-linux-gnu
+          path: out/${{ matrix.arch }}-unknown-linux-gnu/
+          retention-days: 30
+          if-no-files-found: error
