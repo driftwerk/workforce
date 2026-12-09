@@ -11,7 +11,9 @@ use tower::ServiceExt;
 use workforce_postgres::test_support::with_test_pool;
 
 use super::*;
-use crate::desk_crew::tests::{desk, eventually, machine_desk_kept_elsewhere, new_session};
+use crate::desk_crew::tests::{
+    desk, desk_remembering, eventually, machine_desk_kept_elsewhere, new_session,
+};
 use crate::remote_mcp::testing::fixture;
 
 const STEP: Option<Duration> = Some(Duration::from_secs(30));
@@ -275,6 +277,215 @@ async fn the_mac_takes_only_a_memory_call_it_can_place() {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(answer["ok"]["note"].is_string(), "{answer}");
+    })
+    .await;
+}
+
+// ── What a devbox session said, remembered on the Mac ────────────────────
+
+/// What the devbox's own harvest kept of `session`: one exchange that
+/// ended, saying `words`.
+async fn harvested(
+    pool: &workforce_postgres::PostgresPool,
+    session: uuid::Uuid,
+    key: &str,
+    words: &str,
+) {
+    let client = pool.get().await.unwrap();
+    client
+        .execute(
+            "INSERT INTO memory_sessions (session, engine, name, cli_session_id, sources, \
+               updated_at) VALUES ($1, 'claude', 'vel-15', $2, '{}', now()) \
+             ON CONFLICT DO NOTHING",
+            &[&session, &session.to_string()],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO memory_exchanges (id, engine, key, session, project, folder, seq, at, \
+               ended, asker, ask, answer, steps) \
+             VALUES (gen_random_uuid(), 'claude', $1, $2, '/home/me/acme-web', \
+               '/home/me/acme-web', (SELECT COALESCE(MAX(seq), 0) + 1 FROM memory_exchanges \
+               WHERE session = $2), now() - interval '1 minute', now(), 'person', $3, 'Done.', \
+               '[]'::jsonb)",
+            &[&key, &session, &words],
+        )
+        .await
+        .unwrap();
+}
+
+/// Desk's native side: each conversation the devbox queued, handed to the
+/// Mac as devbox's, and the Mac's answer posted back.
+fn keep_courier(relay: Router, served: Router, token: String) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let (_, calls) = send(&relay, "/api/desk/memory/keep", &token, None).await;
+            for c in calls.as_array().cloned().unwrap_or_default() {
+                let body = json!({
+                    "id": c["id"], "machine": "devbox", "session": "vel-15",
+                    "sessionId": c["sessionId"], "project": c["project"], "input": c["input"],
+                });
+                let (_, answer) =
+                    send(&served, "/api/desk/memory/kept", &token, Some(body)).await;
+                let id = c["id"].as_str().unwrap_or_default();
+                send(
+                    &relay,
+                    &format!("/api/desk/memory/keep/{id}"),
+                    &token,
+                    Some(answer),
+                )
+                .await;
+            }
+        }
+    })
+}
+
+/// What the Mac keeps of `session`: each exchange's group and ask.
+async fn on_the_mac(
+    pool: &workforce_postgres::PostgresPool,
+    session: uuid::Uuid,
+) -> Vec<(Option<String>, String)> {
+    let client = pool.get().await.unwrap();
+    client
+        .query(
+            "SELECT group_id, ask FROM memory_exchanges WHERE session = $1 ORDER BY seq",
+            &[&session],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect()
+}
+
+async fn carried_on_devbox(pool: &workforce_postgres::PostgresPool, key: &str) -> bool {
+    let client = pool.get().await.unwrap();
+    client
+        .query_one(
+            "SELECT carried_at IS NOT NULL FROM memory_exchanges WHERE key = $1",
+            &[&key],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+async fn a_devbox_sessions_conversation_is_remembered_on_the_mac_in_its_group() {
+    with_test_pool(workforce_desk::store::build_pool, |mac_pool| async move {
+        with_test_pool(
+            workforce_desk::store::build_pool,
+            |devbox_pool| async move {
+                remembered_on_the_mac(mac_pool, devbox_pool).await;
+            },
+        )
+        .await;
+    })
+    .await;
+}
+
+async fn remembered_on_the_mac(
+    mac_pool: workforce_postgres::PostgresPool,
+    devbox_pool: workforce_postgres::PostgresPool,
+) {
+    let (mac_dir, devbox_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let state = fixture(false).state;
+    let token = state.auth_token.clone();
+    let home_desk = desk_remembering(mac_pool.clone(), mac_dir.path()).await;
+    let served = home_routes(Arc::clone(&state), HomeMemory::new(home_desk.clone()));
+    let there = machine_desk_kept_elsewhere(devbox_pool.clone(), devbox_dir.path()).await;
+    let keep = MachineKeep::new(there.clone());
+    let relay = keep_routes(Arc::clone(&state), Arc::clone(&keep));
+
+    let session = uuid::Uuid::new_v4();
+    let item = format!("session:devbox/{session}");
+    home_desk
+        .change_layout(|l| l.create("g-acme", "Acme", std::slice::from_ref(&item), None))
+        .await
+        .unwrap();
+    harvested(&devbox_pool, session, "k-1", "the zebracorn migration").await;
+
+    // With no Desk carrying, nothing goes, and it waits.
+    let mut skip = HashMap::new();
+    assert_eq!(keep.once(&mut skip).await, KEEP_IDLE);
+    assert!(!carried_on_devbox(&devbox_pool, "k-1").await);
+
+    let poller = keep_courier(relay.clone(), served.clone(), token.clone());
+    eventually("Desk polling", async || {
+        keep.pickup.polling().then_some(())
+    })
+    .await;
+    assert_eq!(keep.once(&mut skip).await, Duration::ZERO);
+    // Kept on the Mac in Acme, and never carried again.
+    let kept = on_the_mac(&mac_pool, session).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].0.as_deref(), Some("g-acme"));
+    assert!(kept[0].1.contains("zebracorn"));
+    assert!(carried_on_devbox(&devbox_pool, "k-1").await);
+    assert_eq!(keep.once(&mut skip).await, KEEP_IDLE);
+
+    // Once devbox runs another group's session too, what its sessions say
+    // isn't kept, and isn't carried again either.
+    let other = format!("session:devbox/{}", uuid::Uuid::new_v4());
+    home_desk
+        .change_layout(|l| l.create("g-globex", "Globex", std::slice::from_ref(&other), None))
+        .await
+        .unwrap();
+    harvested(&devbox_pool, session, "k-2", "said while mixed").await;
+    assert_eq!(keep.once(&mut skip).await, Duration::ZERO);
+    assert_eq!(on_the_mac(&mac_pool, session).await.len(), 1);
+    assert!(carried_on_devbox(&devbox_pool, "k-2").await);
+    poller.abort();
+}
+
+/// Only Desk's native side reaches the conversations' routes, and the Mac
+/// takes only one that names its machine, session and project.
+#[tokio::test]
+async fn only_desk_itself_carries_conversations() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(false).state;
+        let token = state.auth_token.clone();
+        let home_desk = desk_remembering(pool, dir.path()).await;
+        let served = home_routes(Arc::clone(&state), HomeMemory::new(home_desk.clone()));
+        let relay = keep_routes(Arc::clone(&state), MachineKeep::new(home_desk));
+        let (status, _) = send(&relay, "/api/desk/memory/keep", "someone-else", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let call = |machine: &str, project: &str| {
+            json!({
+                "id": uuid::Uuid::new_v4(), "machine": machine, "session": "vel-15",
+                "sessionId": uuid::Uuid::new_v4(), "project": project,
+                "input": { "engine": "claude", "folder": "/p", "exchanges": [] },
+            })
+        };
+        for bad in [call("../devbox", "/p"), call("devbox", "")] {
+            let (status, _) = send(
+                &served,
+                "/api/desk/memory/kept",
+                &token,
+                Some(bad.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (status, _) = send(
+            &served,
+            "/api/desk/memory/kept",
+            "someone-else",
+            Some(call("devbox", "/p")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, answer) = send(
+            &served,
+            "/api/desk/memory/kept",
+            &token,
+            Some(call("devbox", "/p")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["ok"]["kept"], 0, "{answer}");
     })
     .await;
 }

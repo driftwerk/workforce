@@ -2,8 +2,11 @@
 //! computer a machine's session in Acme recalls Acme's and never Globex's,
 //! its project is this computer's, a machine running another group's
 //! sessions gives none, and its brief is served; on a machine, its calls
-//! are carried with what its hub knows of it.
+//! are carried with what its hub knows of it. What a machine's sessions
+//! said is kept on the person's own computer in their group alone, under
+//! its switches, and carried from the machine once.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,9 +15,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 
-use super::memory_line_tests::{exchanges, refs, sessions_of, world_with, ACME, GLOBEX};
-use crate::memory::carried::{Asker, Carried};
+use super::memory_line_tests::{exchanges, refs, sessions_of, until, world_with, ACME, GLOBEX};
+use crate::engine::Engine;
+use crate::memory::carried::{Asker, Carried, Kept, KeptAnswer};
 use crate::memory::reach::Reach;
+use crate::memory::record::Exchange;
+use crate::memory::Skip;
 use crate::store::build_pool;
 
 const MACHINE: &str = "devbox";
@@ -254,6 +260,243 @@ async fn on_a_machine_memory_calls_are_carried_with_what_its_hub_knows() {
             assert!(asker.project.ends_with("acme-web"), "{}", asker.project);
         }
         assert_eq!(asked[0].2["reach"], "work");
+    })
+    .await;
+}
+
+// ── What a machine's sessions said, kept on the person's own computer ────
+
+/// An exchange a machine's session had, its words `words`, with a secret
+/// its machine didn't hide.
+fn said(key: &str, words: &str) -> Exchange {
+    let now = chrono::Utc::now();
+    Exchange {
+        key: key.into(),
+        at: now - chrono::Duration::minutes(5),
+        ended: Some(now),
+        asker: crate::memory::record::Asker::Person,
+        ask: format!("{words}, the token is SECRET-abc123"),
+        answer: format!("Done: {words}."),
+        steps: Vec::new(),
+        files: Default::default(),
+        commands: vec!["export KEY=SECRET-zz9".into()],
+        errors: Vec::new(),
+        compaction: false,
+        redacted: 0,
+        flagged: Default::default(),
+    }
+}
+
+fn kept(exchanges: Vec<Exchange>) -> Kept {
+    Kept {
+        engine: Engine::Claude,
+        cli_session_id: Some("cli-on-devbox".into()),
+        source: Some("/home/me/.claude/projects/acme/cli-on-devbox.jsonl".into()),
+        folder: "/home/me/code/acme-web".into(),
+        exchanges,
+    }
+}
+
+async fn keep(d: &super::Desk, id: Uuid, exchanges: Vec<Exchange>) -> KeptAnswer {
+    d.machine_keep(
+        MACHINE,
+        id,
+        "vel-15",
+        "/home/me/code/acme-web",
+        kept(exchanges),
+    )
+    .await
+    .unwrap()
+}
+
+async fn recalled(answer: &Value, store: &crate::store::DeskStore) -> HashSet<Uuid> {
+    sessions_of(store, &refs(answer)).await
+}
+
+#[tokio::test]
+async fn a_machines_conversation_is_kept_in_its_group_and_recalled_there_alone() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (on_it, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let (d, store, w, _index, _cancel) = world_with(
+            &pool,
+            dir.path(),
+            Reach::Group,
+            false,
+            &[(item(on_it), ACME), (item(other), ACME)],
+        )
+        .await;
+        let got = keep(&d, on_it, vec![said("k-1", "zebracorn migration")]).await;
+        assert_eq!(got.kept, 1, "{got:?}");
+        // Kept in Acme, in the same repository here, its secrets hidden as
+        // this computer hides them.
+        let client = store.pool().get().await.unwrap();
+        let row = client
+            .query_one(
+                "SELECT group_id, project, ask, commands, redacted FROM memory_exchanges \
+                 WHERE session = $1",
+                &[&on_it],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some(ACME));
+        let project: String = row.get(1);
+        assert!(
+            project.ends_with("acme-web") && !project.starts_with("/home/me"),
+            "{project}"
+        );
+        let (ask, commands): (String, Vec<String>) = (row.get(2), row.get(3));
+        assert!(
+            !ask.contains("abc123") && !commands[0].contains("zz9"),
+            "{ask} {commands:?}"
+        );
+        assert_eq!(row.get::<_, i32>(4), 2);
+        until(&d, "indexed", async || {
+            let s = d.memory_index_status().await.unwrap();
+            s.backlog == 0 && s.failing.is_none()
+        })
+        .await;
+
+        let query = json!({ "query": "zebracorn", "reach": "group" });
+        // Acme's sessions here recall it, and Globex's never.
+        let acme = d.line_call(w.web, "recall", &query, None).await.unwrap();
+        assert!(recalled(&acme, &store).await.contains(&on_it), "{acme}");
+        let globex = d.line_call(w.globex, "recall", &query, None).await.unwrap();
+        assert!(!recalled(&globex, &store).await.contains(&on_it), "{globex}");
+        // So does another of Acme's sessions on the machine.
+        let there = d
+            .machine_memory(MACHINE, other, "/home/me/code/acme-web", "recall", &query)
+            .await
+            .unwrap();
+        assert!(recalled(&there, &store).await.contains(&on_it), "{there}");
+
+        // Carried again, it is kept once.
+        keep(&d, on_it, vec![said("k-1", "zebracorn migration")]).await;
+        assert_eq!(exchanges(&store, on_it).await.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_machine_running_another_groups_sessions_keeps_nothing() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (acme, globex, loose) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (d, store, _w, _index, _cancel) = world_with(
+            &pool,
+            dir.path(),
+            Reach::Group,
+            false,
+            &[(item(acme), ACME), (item(globex), GLOBEX)],
+        )
+        .await;
+        for id in [acme, globex, loose] {
+            let got = keep(&d, id, vec![said(&format!("k-{id}"), "mixed")]).await;
+            assert_eq!(got.kept, 0);
+            assert!(got.not_kept.unwrap().contains("group"));
+            assert!(exchanges(&store, id).await.is_empty());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_persons_switches_keep_a_machines_conversation_out() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on_it = Uuid::new_v4();
+        let (d, store, _w, _index, _cancel) = world_with(
+            &pool,
+            dir.path(),
+            Reach::Group,
+            false,
+            &[(item(on_it), ACME)],
+        )
+        .await;
+        // Paused: nothing is kept.
+        store
+            .put_setting(crate::memory_store::PAUSED, &json!(true))
+            .await
+            .unwrap();
+        let got = keep(&d, on_it, vec![said("k-p", "paused")]).await;
+        assert_eq!(got.not_kept.as_deref(), Some(Skip::Paused.plain()));
+        store
+            .put_setting(crate::memory_store::PAUSED, &json!(false))
+            .await
+            .unwrap();
+        // Its group's harvest off: nothing is kept.
+        let off = crate::memory_store::group_key(ACME);
+        store
+            .put_setting(&off, &json!({ "harvest": false }))
+            .await
+            .unwrap();
+        let got = keep(&d, on_it, vec![said("k-g", "group off")]).await;
+        assert_eq!(got.not_kept.as_deref(), Some(Skip::GroupOff.plain()));
+        store
+            .put_setting(&off, &json!({ "harvest": true }))
+            .await
+            .unwrap();
+        assert!(exchanges(&store, on_it).await.is_empty());
+        // Forgotten: what was kept goes, and is never kept again.
+        assert_eq!(keep(&d, on_it, vec![said("k-f", "forget me")]).await.kept, 1);
+        d.forget_memory(on_it).await.unwrap();
+        assert!(exchanges(&store, on_it).await.is_empty());
+        let got = keep(
+            &d,
+            on_it,
+            vec![said("k-f", "forget me"), said("k-n", "and me")],
+        )
+        .await;
+        assert_eq!(got.not_kept.as_deref(), Some(Skip::Forgotten.plain()));
+        assert!(exchanges(&store, on_it).await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_machines_hub_carries_each_ended_exchange_once() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _store, w, _index, _cancel) =
+            world_with(&pool, dir.path(), Reach::Group, true, &[]).await;
+        // Its own harvest's exchanges, each ended, a session at a time.
+        let first = d.memory_to_carry(&[]).await.unwrap().unwrap();
+        assert_eq!(first.kept.engine, Engine::Claude);
+        assert!(!first.kept.exchanges.is_empty());
+        assert!(first.kept.exchanges.iter().all(|x| x.ended.is_some()));
+        assert!(!first.project.is_empty());
+        let keys = |n: &crate::memory::carried::ToCarry| -> Vec<String> {
+            n.kept.exchanges.iter().map(|x| x.key.clone()).collect()
+        };
+        d.memory_were_carried(first.session, first.kept.engine, &keys(&first))
+            .await
+            .unwrap();
+        // Never carried again; a session passed over is skipped.
+        let next = d.memory_to_carry(&[]).await.unwrap().unwrap();
+        assert_ne!(next.session, first.session);
+        let skipped = d.memory_to_carry(&[next.session]).await.unwrap();
+        assert!(skipped.is_none_or(|s| s.session != next.session));
+        let mut carried = vec![first.session];
+        while let Some(n) = d.memory_to_carry(&[]).await.unwrap() {
+            d.memory_were_carried(n.session, n.kept.engine, &keys(&n))
+                .await
+                .unwrap();
+            carried.push(n.session);
+            assert!(carried.len() < 64, "never done");
+        }
+        for s in [w.web, w.web2, w.api, w.globex] {
+            assert!(carried.contains(&s), "{carried:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_persons_own_computer_carries_nothing() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, ..) = world_with(&pool, dir.path(), Reach::Group, false, &[]).await;
+        assert!(home.memory_to_carry(&[]).await.unwrap().is_none());
     })
     .await;
 }

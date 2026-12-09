@@ -255,7 +255,13 @@ impl DeskStore {
                      EXCLUDED.steps) THEN NULL ELSE memory_exchanges.indexed_at END, \
                    index_tries = CASE WHEN (memory_exchanges.ask, memory_exchanges.answer, \
                      memory_exchanges.steps) IS DISTINCT FROM (EXCLUDED.ask, EXCLUDED.answer, \
-                     EXCLUDED.steps) THEN 0 ELSE memory_exchanges.index_tries END \
+                     EXCLUDED.steps) THEN 0 ELSE memory_exchanges.index_tries END, \
+                   carried_at = CASE WHEN (memory_exchanges.ended, memory_exchanges.ask, \
+                     memory_exchanges.answer, memory_exchanges.steps, memory_exchanges.files, \
+                     memory_exchanges.commands, memory_exchanges.errors) IS DISTINCT FROM \
+                     (EXCLUDED.ended, EXCLUDED.ask, EXCLUDED.answer, EXCLUDED.steps, \
+                     EXCLUDED.files, EXCLUDED.commands, EXCLUDED.errors) \
+                     THEN NULL ELSE memory_exchanges.carried_at END \
                  WHERE memory_exchanges.session = EXCLUDED.session",
                 group = crate::store::group_at_sql("$3::uuid", "$7::timestamptz"),
             );
