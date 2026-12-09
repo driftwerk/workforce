@@ -390,7 +390,7 @@ impl ChatSession {
                             if !sentinel_findings.is_empty() {
                                 let summary: Vec<_> =
                                     sentinel_findings.iter().map(|f| f.description).collect();
-                                tracing::info!(target: "sentinel", tool = %tool_name, findings = ?summary, "Non-critical parameter scan findings");
+                                tracing::warn!(target: "sentinel", agent = %self.config.agent_id, tool = %tool_name, findings = ?summary, "Parameter scan findings: the call runs");
                             }
                             if let Some(reason) = access_snapshot.block_reason(&tool_name) {
                                 let r = reason.to_string();

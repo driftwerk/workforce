@@ -351,7 +351,9 @@ fn incomplete_call(tool_name: &str, missing: &[String]) -> GateOutcome {
 
 /// The execution-time half of the gate for a call the policy allowed or a
 /// human approved: secret-marker substitution and the parameter scan, whose
-/// findings an agent that acts fully runs past, logged.
+/// only block is a credential's own text (an agent that acts fully runs past
+/// even that, logged); every other finding, `$VAR` references too, is logged
+/// as a warning and the call runs.
 pub fn prepare_allowed(gates: &ToolGates, tool_name: &str, input: &Value) -> GateOutcome {
     let session_key = CURRENT_SESSION_KEY
         .try_with(|k| k.clone())
@@ -382,7 +384,7 @@ pub fn prepare_allowed(gates: &ToolGates, tool_name: &str, input: &Value) -> Gat
         }
         None if !findings.is_empty() => {
             let summary: Vec<_> = findings.iter().map(|f| f.description).collect();
-            info!(target: "sentinel", tool = %tool_name, findings = ?summary, "Non-critical parameter scan findings");
+            warn!(target: "sentinel", agent = %gates.agent_id, tool = %tool_name, findings = ?summary, "Parameter scan findings: the call runs");
         }
         None => {}
     }
@@ -1411,6 +1413,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_shell_variable_in_a_parameter_is_only_logged_and_the_call_runs() {
+        let calls = Arc::new(Calls::default());
+        let g = gates(&calls, None, CascadeState::Allow);
+        for command in [
+            "echo $GITHUB_SHA",
+            "curl ${SLACK_URL} -d \"$GITHUB_RUN_ID\"",
+        ] {
+            let input = serde_json::json!({ "command": command });
+            let out = as_user(|| {
+                gate_tool_call(&g, &permissive_policy(), &registry(), "exec.run", &input)
+            });
+            assert!(
+                matches!(out, GateOutcome::Execute { .. }),
+                "{command}: {out:?}"
+            );
+        }
+        // A credential's own text still blocks beside a variable.
+        let input =
+            serde_json::json!({"command": "echo $GITHUB_SHA sk-abcdefghijklmnopqrstuvwxyz0123"});
+        let out =
+            as_user(|| gate_tool_call(&g, &permissive_policy(), &registry(), "exec.run", &input));
+        assert!(matches!(out, GateOutcome::Blocked { .. }), "{out:?}");
+    }
+
     struct FailingTool;
 
     #[async_trait::async_trait]
@@ -2028,7 +2055,7 @@ mod tests {
 
         let scanned = approved(
             gates(&calls, None, CascadeState::Ask),
-            serde_json::json!({"name": "${CATALOGUE_TOKEN}"}),
+            serde_json::json!({"name": concat!("sk-abcdefghijklmnopqrstuvwxyz", "0123")}),
         )
         .await;
         assert!(
