@@ -209,6 +209,71 @@ async fn a_machine_running_a_clients_sessions_gives_the_others_nothing() {
     .await;
 }
 
+/// A machine's session started from a board's ticket calls Linear or Jira
+/// at once, before the page that started it places it in its group: given
+/// a ticket of a group's board, it works in that group already, and
+/// reaches that group's linked board.
+#[tokio::test]
+async fn a_machine_session_not_yet_placed_works_in_its_tickets_group() {
+    with_test_pool(build_pool, |pool| async move {
+        use crate::crew::By;
+        use crate::service::{AssignTo, MachineSessionFor, NewTicket};
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        d.change_layout(|l| {
+            l.create("g-mantis", "Mantis", &[], None)?
+                .create("g-other", "Other", &[], None)
+        })
+        .await
+        .unwrap();
+        d.set_bosses(vec![boss_of("g-mantis")]);
+        linked(&d, "MANTIS", Some("g-mantis")).await;
+        linked(&d, "OTHER", Some("g-other")).await;
+        let man = d
+            .create_board(NewBoard {
+                name: "MAN".into(),
+                group: Some("g-mantis".into()),
+                prefix: None,
+            })
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let key = format!("devbox/{id}");
+        assert!(targets(&d, &key).await.is_empty());
+        let t = d
+            .create_ticket(
+                NewTicket {
+                    board: man.id,
+                    title: "Referral inbox design".into(),
+                    body: String::new(),
+                    state: Some(TicketState::Todo),
+                    needs: vec![],
+                },
+                &By::you(),
+            )
+            .await
+            .unwrap();
+        d.assign_ticket(
+            t.ticket.id,
+            Some(AssignTo::MachineSession(MachineSessionFor {
+                machine: "devbox".into(),
+                id,
+                name: "MAN-1".into(),
+            })),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(targets(&d, &key).await, ["MANTIS"]);
+        // Once placed, its sidebar group is the one it works in.
+        d.change_layout(|l| l.put(&format!("session:{key}"), "g-other", None))
+            .await
+            .unwrap();
+        assert_eq!(targets(&d, &key).await, ["OTHER"]);
+    })
+    .await;
+}
+
 /// A machine's session that reaches no board linked to Jira is told why:
 /// it is in no group on this computer, or the linked boards are outside
 /// its group (named only within its own part of Desk), or none is linked.

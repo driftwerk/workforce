@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Desk, DeskError};
+use super::{Desk, DeskError, Layout};
 use crate::board::{Board, Sync, System};
 use crate::issues::{self, Asked, Asker, Issues};
 use crate::line::{LineTool, TOOLS};
@@ -33,9 +33,7 @@ impl Desk {
     pub async fn issue_links(&self, session: &str) -> Result<Vec<Sync>, DeskError> {
         let layout = self.layout();
         let bossed = self.bossed();
-        let group = layout
-            .group_of(&format!("session:{session}"))
-            .map(|g| g.id.clone());
+        let group = self.session_group(&layout, session).await?;
         if let Some((machine, _)) = session.split_once('/') {
             let on_it = format!("session:{machine}/");
             let clients: BTreeSet<&str> = layout
@@ -75,6 +73,44 @@ impl Desk {
             .collect())
     }
 
+    /// The group the session keyed `session` works in: its sidebar group,
+    /// else, while the sidebar has it in none, the one group of the boards
+    /// whose tickets it was given. A machine's session is placed in its
+    /// group only after it starts (by the page that started it, once it is
+    /// given its ticket), and its first calls come before that.
+    async fn session_group(
+        &self,
+        layout: &Layout,
+        session: &str,
+    ) -> Result<Option<String>, DeskError> {
+        if let Some(g) = layout.group_of(&format!("session:{session}")) {
+            return Ok(Some(g.id.clone()));
+        }
+        let held: BTreeSet<Uuid> = self
+            .0
+            .store
+            .party_tickets(session)
+            .await
+            .map_err(DeskError::Internal)?
+            .into_iter()
+            .map(|t| t.board)
+            .collect();
+        if held.is_empty() {
+            return Ok(None);
+        }
+        let groups: BTreeSet<Option<String>> = self
+            .boards()
+            .await?
+            .into_iter()
+            .filter(|b| held.contains(&b.id))
+            .map(|b| b.group.filter(|g| layout.groups.iter().any(|x| &x.id == g)))
+            .collect();
+        Ok(match groups.len() {
+            1 => groups.into_iter().next().flatten(),
+            _ => None,
+        })
+    }
+
     /// Why the session keyed `session` reaches no board linked to `system`,
     /// as the person can put it right: it is in no group here, or the
     /// boards linked to it are outside its group (named only when they are
@@ -95,7 +131,8 @@ impl Desk {
         if linked.is_empty() {
             return Ok(format!("No board in Desk is linked to {title}. {link_one}"));
         }
-        let Some(group) = layout.group_of(&format!("session:{session}")) else {
+        let group = self.session_group(&layout, session).await?;
+        let Some(group) = group.and_then(|g| layout.groups.iter().find(|x| x.id == g)) else {
             let which = match session.split_once('/') {
                 Some((machine, id)) => format!(
                     "Desk on the person's computer has this session ({machine}'s session {id}) in no sidebar group"
