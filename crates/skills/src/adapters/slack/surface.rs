@@ -3012,6 +3012,37 @@ pub(crate) mod tests {
         assert!(att.data.contains("downloading or staging it failed"));
     }
 
+    /// A file Slack reports no size for is read against the cap as it arrives,
+    /// not after it is all in memory: the body past the cap is refused.
+    #[tokio::test]
+    async fn a_file_with_no_reported_size_is_cut_off_at_the_cap_as_it_downloads() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/files-pri/big.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![
+                1u8;
+                MAX_SLACK_FILE_BYTES
+                    as usize
+                    + 1
+            ]))
+            .mount(&server)
+            .await;
+        let surface = SlackSurface::new("xoxb-test");
+        let file = SlackFile {
+            id: "F4".to_string(),
+            name: "big.bin".to_string(),
+            mimetype: "application/octet-stream".to_string(),
+            size: 0,
+            url_private_download: Some(format!("{}/files-pri/big.bin", server.uri())),
+        };
+        let att = surface.download_file(&file).await;
+        assert_eq!(att.filename, ATTACHMENT_NOTE_FILENAME);
+        assert!(att.data.contains("downloading or staging it failed"));
+    }
+
     #[test]
     fn slack_surface_capabilities() {
         let surface = SlackSurface::new("xoxb-test");

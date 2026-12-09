@@ -74,7 +74,7 @@ pub fn check(roots: &CanonicalRoots, real: &Path) -> Result<(), WriteError> {
 /// Create `dir` and its missing parents.
 pub fn create_dirs(roots: &CanonicalRoots, dir: &Path) -> Result<(), WriteError> {
     check(roots, dir)?;
-    std::fs::create_dir_all(dir).map_err(WriteError::Io)
+    imp::create_dirs(roots, dir)
 }
 
 /// Create or replace the file at `real` with `content`.
@@ -289,6 +289,67 @@ mod imp {
         fill(file, content, mode).map_err(WriteError::Io)
     }
 
+    /// `dir` and its missing parents, each made in the directory just opened
+    /// for the one before and never followed through a link, so a folder the
+    /// agent's user swaps for one since `dir` was resolved makes nothing, in or
+    /// out of the roots. What was reached is checked at the end.
+    pub(super) fn create_dirs(roots: &CanonicalRoots, dir: &Path) -> Result<(), WriteError> {
+        use std::path::Component;
+
+        let anchor = roots
+            .workspace()
+            .filter(|workspace| dir.starts_with(workspace) && workspace.is_dir())
+            .unwrap_or_else(|| Path::new("/"));
+        let rest = dir.strip_prefix(anchor).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not an absolute location", dir.display()),
+            )
+        })?;
+        let mut current = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(anchor)?;
+        for component in rest.components() {
+            let Component::Normal(name) = component else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a resolved location", dir.display()),
+                )
+                .into());
+            };
+            let name = c_name(name)?;
+            let fd = current.as_raw_fd();
+            // SAFETY: `fd` is an open directory and `name` NUL-terminated.
+            if unsafe { libc::mkdirat(fd, name.as_ptr(), 0o777) } == -1 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(e.into());
+                }
+            }
+            // SAFETY: as above; on success the descriptor is owned by the File.
+            let next = unsafe {
+                libc::openat(
+                    fd,
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next == -1 {
+                return Err(io::Error::last_os_error().into());
+            }
+            current = unsafe { File::from_raw_fd(next) };
+        }
+        let opened = opened_path(&current, dir)?;
+        if !roots.holds(&opened) {
+            return Err(WriteError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} led outside the allowed directories", dir.display()),
+            )));
+        }
+        super::check(roots, &opened)
+    }
+
     pub(super) fn rename_into(
         roots: &CanonicalRoots,
         source: &Path,
@@ -344,6 +405,10 @@ mod imp {
             .create_new(mode == Mode::CreateNew)
             .open(real)?;
         fill(file, content, mode).map_err(WriteError::Io)
+    }
+
+    pub(super) fn create_dirs(_roots: &CanonicalRoots, dir: &Path) -> Result<(), WriteError> {
+        std::fs::create_dir_all(dir).map_err(WriteError::Io)
     }
 
     pub(super) fn rename_into(
@@ -505,6 +570,46 @@ mod tests {
             Err(WriteError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied
         ));
         assert!(!outside.path().join("out.txt").exists());
+    }
+
+    /// A folder on the way to the one being made is swapped for a link
+    /// between resolving it and making it: nothing is made through the link.
+    #[test]
+    fn a_folder_swapped_for_a_link_while_directories_are_made_creates_nothing_through_it() {
+        let ws = workspace();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(ws.root.join("drafts")).unwrap();
+        let target = real(&ws, "drafts/a/b");
+        std::fs::remove_dir(ws.root.join("drafts")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.root.join("drafts")).unwrap();
+
+        assert!(create_dirs(&ws.roots, &target).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        // Into the roots, but where the agent's configuration lives.
+        std::fs::remove_file(ws.root.join("drafts")).unwrap();
+        std::fs::create_dir(ws.root.join("learning")).unwrap();
+        std::os::unix::fs::symlink(ws.root.join("learning"), ws.root.join("drafts")).unwrap();
+        assert!(create_dirs(&ws.roots, &target).is_err());
+        assert!(!ws.root.join("learning/a").exists());
+    }
+
+    #[test]
+    fn a_workspace_not_yet_made_is_made_with_its_directories() {
+        let ws = workspace();
+        let fresh = ws.root.join("agents/new");
+        let roots = CanonicalRoots::new(std::slice::from_ref(&fresh));
+        create_dirs(&roots, &fresh.join("memory/today")).unwrap();
+        assert!(fresh.join("memory/today").is_dir());
+    }
+
+    #[test]
+    fn missing_directories_are_made_in_the_roots_and_already_there_is_fine() {
+        let ws = workspace();
+        let deep = real(&ws, "x/y/z");
+        create_dirs(&ws.roots, &deep).unwrap();
+        create_dirs(&ws.roots, &deep).unwrap();
+        assert!(deep.is_dir());
     }
 
     #[test]

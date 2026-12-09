@@ -57,13 +57,47 @@ static DESK: OnceLock<Desk> = OnceLock::new();
 
 /// The hub's desk, when `[desk]` started one.
 pub(crate) fn desk() -> Option<&'static Desk> {
+    #[cfg(test)]
+    if let Some(own) = test_desks::of_this_test() {
+        return own;
+    }
     DESK.get()
 }
 
-/// Makes `desk` the hub's, as `[desk]` would; whether it was the first.
+/// Gives the test running on this runtime its own desk, as `[desk]` would
+/// give the hub's. Each `#[tokio::test]` has a runtime of its own, so tests
+/// never see one another's desk, nor the absence of one, whatever order or
+/// threads they run on.
 #[cfg(test)]
-pub(crate) fn install_desk_for_test(desk: Desk) -> bool {
-    DESK.set(desk).is_ok()
+pub(crate) fn install_desk_for_test(desk: Desk) {
+    test_desks::install(desk);
+}
+
+#[cfg(test)]
+mod test_desks {
+    use super::Desk;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::runtime::{Handle, Id};
+
+    /// The desk each test's runtime was given; leaked, as a test is short.
+    static OWN: Mutex<Option<HashMap<Id, &'static Desk>>> = Mutex::new(None);
+
+    pub(super) fn install(desk: Desk) {
+        let id = Handle::current().id();
+        let desk: &'static Desk = Box::leak(Box::new(desk));
+        OWN.lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(id, desk);
+    }
+
+    /// `Some(desk)` when this test installed one; `None` to use the hub's.
+    pub(super) fn of_this_test() -> Option<Option<&'static Desk>> {
+        let id = Handle::try_current().ok()?.id();
+        let own = OWN.lock().unwrap();
+        own.as_ref()?.get(&id).map(|d| Some(*d))
+    }
 }
 
 /// A local agent's documents folder, `<workspace>/documents`, made where it

@@ -1255,7 +1255,7 @@ async fn with_the_desk_store_on_kept_files_win_with_no_duplicates() {
         let (scout, _llm) = agent(dir.path(), "scout", "Seen.", Duration::ZERO).await;
         let (state, [(alice_id, alice), (_, bob)]) = gateway(&scout);
         let d = crate::desk_crew::tests::desk(pool, dir.path()).await;
-        assert!(crate::desk_driver::install_desk_for_test(d.clone()));
+        crate::desk_driver::install_desk_for_test(d.clone());
         let _crew = crate::desk_crew::CrewHub::start(
             Arc::clone(&state),
             d.clone(),
@@ -1722,10 +1722,7 @@ async fn a_desk_dms_files_ride_on_its_messages_and_are_served_to_their_reader_al
         .await;
         let (state, [(alice_id, alice), (_, bob)]) = gateway(&scout);
         let d = crate::desk_crew::tests::desk(pool, dir.path()).await;
-        assert!(
-            crate::desk_driver::install_desk_for_test(d.clone()),
-            "only this test installs the hub's desk"
-        );
+        crate::desk_driver::install_desk_for_test(d.clone());
         let _crew = crate::desk_crew::CrewHub::start(
             Arc::clone(&state),
             d.clone(),
