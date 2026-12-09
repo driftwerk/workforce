@@ -308,6 +308,12 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ),
     (
         "desk",
+        "session_pulls",
+        "owner",
+        NotPersonal("the GitHub account or organisation the repository of a pull request a session works on is under"),
+    ),
+    (
+        "desk",
         "session_accounts",
         "owner",
         NotPersonal("`you`, the one person of the Desk whose own hub this is"),

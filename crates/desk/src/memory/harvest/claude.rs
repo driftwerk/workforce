@@ -12,6 +12,9 @@ use crate::memory::record::Part;
 ///   blocks Calls (its `thinking` is never read), and a message that
 ///   stopped for good (any `stop_reason` but `tool_use` and `pause_turn`:
 ///   the turn's end, a stop sequence, its token limit, a refusal) is an End;
+///   never a line of thinking alone that ended the turn: Claude Code writes
+///   each of a message's blocks on a line of its own, each with the
+///   message's `stop_reason`, so its reply follows on the next line;
 /// - the person stopping it (`[Request interrupted by user…]`) is an End,
 ///   never an Ask;
 /// - the summary Claude Code writes at a compaction (`isCompactSummary`)
@@ -105,8 +108,19 @@ pub fn claude_part(v: &Value) -> Vec<Part> {
                     _ => None,
                 })
                 .collect();
+            let thought = content.and_then(Value::as_array).is_some_and(|blocks| {
+                !blocks.is_empty()
+                    && blocks.iter().all(|b| {
+                        matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+                    })
+            });
             let stopped = v.pointer("/message/stop_reason").and_then(Value::as_str);
-            if stopped.is_some_and(|r| !matches!(r, "tool_use" | "pause_turn")) {
+            let ends = match stopped {
+                Some("end_turn") => !thought,
+                Some(r) => !matches!(r, "tool_use" | "pause_turn"),
+                None => false,
+            };
+            if ends {
                 parts.push(Part::End { at });
             }
             parts

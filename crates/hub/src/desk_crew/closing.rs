@@ -9,11 +9,17 @@
 //!   the person reads it, [`super::github`]) with none still open, or every
 //!   ticket it was given done, or its boss judged its last turn done at Act
 //!   fully ([`super::idle`]), or it sat a day with nothing open.
+//! - **Started for a pull request** ([`StartedFor`]): one started to review
+//!   it is done once its verdict is recorded, or the pull request merged,
+//!   closed or moved past the head it read; one
+//!   started to fix or merge it, once it merged or closed.
 //! - **Never the person's.** Only sessions in a boss's charge that it
 //!   started, or (at Act fully) that the person handed it: never one it
 //!   took on by itself, one the person typed into lately or holds the
 //!   wheel of, one in a Desk terminal or another terminal, or one asking
-//!   or waiting on anything.
+//!   or waiting on anything. At Act fully, what one it started still asks
+//!   the person once its pull request's work is done no longer applies: it
+//!   is cleared, and the session closed the look after.
 //! - **Nothing lost.** Its folder is checked first: uncommitted files or
 //!   commits on no remote (one whose merged pull request's head is its
 //!   HEAD is pushed) keep it open, and the boss says so once.
@@ -25,6 +31,8 @@
 //!   closes and removes with `crew.close_session` ([`TOOL`]): at Act fully
 //!   one it may end runs, anything else is a suggestion, and every close
 //!   of a boss's, swept or asked, is held by [`CrewHub::close_held`].
+//! - **At start.** The first look is as soon as Desk knows whose sessions
+//!   are whose, so what was left finished is closed as the hub starts.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -40,10 +48,13 @@ use workforce_desk::charge::How;
 use workforce_desk::crew::{By, MentionedSuggestion};
 use workforce_desk::decision::{BossDecision, How as Decided, Need};
 use workforce_desk::model::{Origin, SessionState, SessionView};
+use workforce_desk::open_item::{ClosedBy, OpenKind};
+use workforce_desk::plan::{PrRef, ReviewLink};
 use workforce_desk::update::{ClosedKind, ClosedSession};
 
 use super::actions::Action;
 use super::github_seen::Pull;
+use super::review::full_name;
 use super::workspace::{self, folder, held, origin_of, pull_ref};
 use super::{name_of, AgentService, CrewHub};
 
@@ -65,6 +76,9 @@ const PULLS_MAX: usize = 5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Finished {
     Merged(u64),
+    Closed(u64),
+    Moved(u64),
+    Reviewed,
     Ticket,
     Said(String),
     Idle,
@@ -74,6 +88,9 @@ impl Finished {
     fn why(&self) -> String {
         match self {
             Self::Merged(n) => format!("Its PR #{n} merged."),
+            Self::Closed(n) => format!("Its PR #{n} was closed."),
+            Self::Moved(n) => format!("Its PR #{n} moved past the head it reviewed."),
+            Self::Reviewed => "Its review is done.".into(),
             Self::Ticket => "Its ticket is done.".into(),
             Self::Said(why) => {
                 let why = workforce_desk::crew::one_line(why, 160);
@@ -85,6 +102,79 @@ impl Finished {
             Self::Idle => "It sat a day with nothing left to do.".into(),
         }
     }
+
+    /// Whether what the session still asks no longer applies: its work is
+    /// done whatever the answer.
+    fn moots(&self) -> bool {
+        !matches!(self, Self::Said(_) | Self::Idle)
+    }
+}
+
+/// The pull request a session a boss started is for, as Desk linked it as
+/// it started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartedFor {
+    /// To review it at a head ([`super::review`]).
+    Review(ReviewLink),
+    /// To fix or merge it.
+    Work(PrRef),
+}
+
+impl StartedFor {
+    fn pr(&self) -> &PrRef {
+        match self {
+            Self::Review(l) => &l.pr,
+            Self::Work(pr) => pr,
+        }
+    }
+
+    fn number(&self) -> u64 {
+        self.pr().number.unsigned_abs()
+    }
+
+    fn review(&self) -> Option<&ReviewLink> {
+        match self {
+            Self::Review(l) => Some(l),
+            Self::Work(_) => None,
+        }
+    }
+}
+
+/// Why the work of a session started for a pull request (`of`) is done:
+/// its review's verdict recorded, or its pull request (`pull`, as GitHub
+/// says it; none when it couldn't) merged, closed, or moved past the head
+/// it reviewed.
+pub(crate) fn pull_finished(of: &StartedFor, pull: Option<&Pull>) -> Option<Finished> {
+    let n = of.number();
+    match (of, pull) {
+        (StartedFor::Review(l), _) if l.recorded => Some(Finished::Reviewed),
+        (_, Some(p)) if p.merged => Some(Finished::Merged(n)),
+        (_, Some(p)) if !p.open => Some(Finished::Closed(n)),
+        (
+            StartedFor::Review(ReviewLink {
+                head_sha: Some(read),
+                ..
+            }),
+            Some(Pull {
+                head: Some(now), ..
+            }),
+        ) if now != read => Some(Finished::Moved(n)),
+        _ => None,
+    }
+}
+
+/// Whether ticket state `t` is work still open.
+fn still_open(t: &TicketState) -> bool {
+    !matches!(t, TicketState::Done | TicketState::Dropped)
+}
+
+/// The heads of `pulls` that merged: commits there count as pushed.
+fn merged_heads<'a>(pulls: impl IntoIterator<Item = &'a Pull>) -> Vec<String> {
+    pulls
+        .into_iter()
+        .filter(|p| p.merged)
+        .filter_map(|p| p.head.clone())
+        .collect()
 }
 
 /// What the closer keeps between looks.
@@ -125,14 +215,27 @@ pub(crate) fn what_to_do(level: Level, how: How) -> Option<Do> {
 /// by Desk and not in a terminal, nothing asked or waiting, rested
 /// `settle` ([`SETTLE`]).
 pub(crate) fn at_rest(v: &SessionView, now: DateTime<Utc>, settle: chrono::Duration) -> bool {
+    rested(v, now, settle) && !asking(v)
+}
+
+/// [`at_rest`], or asking the person something of its own.
+fn rested(v: &SessionView, now: DateTime<Utc>, settle: chrono::Duration) -> bool {
     matches!(
         v.state,
-        SessionState::Done | SessionState::Idle | SessionState::Stopped | SessionState::Interrupted
+        SessionState::Done
+            | SessionState::Idle
+            | SessionState::Stopped
+            | SessionState::Interrupted
+            | SessionState::Asking
     ) && v.origin == Origin::Desk
         && v.terminal_id.is_none()
         && v.pending.is_none()
-        && v.asked.is_none()
         && now - v.updated_at >= settle
+}
+
+/// Whether `v`'s turn ended asking the person something of its own.
+fn asking(v: &SessionView) -> bool {
+    v.asked.is_some() || v.state == SessionState::Asking
 }
 
 /// Why a session's work is done, from what is known of it: any ticket
@@ -145,10 +248,7 @@ pub(crate) fn finished(
     said: Option<&str>,
     idle: bool,
 ) -> Option<Finished> {
-    let open_ticket = tickets
-        .iter()
-        .any(|t| !matches!(t, TicketState::Done | TicketState::Dropped));
-    if open_ticket
+    if tickets.iter().any(still_open)
         || pulls
             .iter()
             .any(|(_, p)| p.as_ref().is_some_and(|p| p.open))
@@ -191,8 +291,15 @@ pub(crate) async fn nothing_to_lose(v: &SessionView) -> bool {
         && held(&folder(&v.cwd).await, &[]).is_none()
 }
 
-/// Looks at the bosses' finished sessions every few minutes.
+/// Looks at the bosses' finished sessions every few minutes, the first
+/// time as soon as Desk knows whose sessions are whose.
 pub(super) async fn closing_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
+    while !crew.desk.charges_loaded() {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+        }
+    }
     let mut every = tokio::time::interval(crew.timing.minute * EVERY_MINUTES);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -284,7 +391,7 @@ impl CrewHub {
                 .iter()
                 .filter_map(|v| {
                     let c = self.desk.charge_of(v.id)?;
-                    (c.live() && c.boss == boss && at_rest(v, now, settle))
+                    (c.live() && c.boss == boss && rested(v, now, settle))
                         .then(|| what_to_do(level, c.how))
                         .flatten()
                         .map(|d| (v, d, c.how))
@@ -301,17 +408,21 @@ impl CrewHub {
                     continue;
                 }
             };
+            // What its own session asks is its to clear only at Act fully.
+            let clears = level == Level::Full;
             for (v, what, how) in mine {
-                if asked.contains(&v.id) {
+                let asks = asking(v) || asked.contains(&v.id);
+                if asks && !(clears && how == How::Started) {
                     continue;
                 }
-                self.look_at_done(&service, &o, v, what, how).await;
+                self.look_at_done(&service, &o, v, what, how, asks).await;
             }
         }
     }
 
     /// Looks at `v`, one `service` runs, and does `what` when its work is
-    /// done and nothing would be lost.
+    /// done and nothing would be lost; one that `asks` the person something
+    /// has that cleared instead, once its work makes it moot.
     async fn look_at_done(
         &self,
         service: &Arc<AgentService>,
@@ -319,6 +430,7 @@ impl CrewHub {
         v: &SessionView,
         what: Do,
         how: How,
+        asks: bool,
     ) {
         let now = Utc::now();
         let boss = service.agent_id.as_str();
@@ -348,30 +460,57 @@ impl CrewHub {
                 return;
             }
         };
-        let said = {
-            let c = self.closing.lock();
-            c.said_done
-                .get(&v.id)
-                .filter(|(p, _)| *p == v.prompts)
-                .map(|(_, w)| w.clone())
+        let of = match self.started_for(v.id).await {
+            Ok(of) => of,
+            Err(e) => {
+                tracing::info!(session = %v.id, error = %format!("{e:#}"), "what a session was started for couldn't be read; it isn't closed");
+                return;
+            }
         };
-        let a_day = chrono::Duration::hours(IDLE_HOURS);
-        // Only one it started itself is closed for being quiet.
-        let idle = how == How::Started
-            && now - v.updated_at >= a_day
-            && self
-                .desk
-                .person_input_at(v.id)
-                .is_none_or(|at| now - at >= a_day);
-        let pulls = self.pulls_of(service, v).await;
-        let Some(why) = finished(&tickets, &pulls, said.as_deref(), idle) else {
+        let why = match &of {
+            Some(_) if tickets.iter().any(still_open) => None,
+            Some(of) => pull_finished(of, self.pull_for(service, of).await.as_ref()),
+            None => {
+                let said = {
+                    let c = self.closing.lock();
+                    c.said_done
+                        .get(&v.id)
+                        .filter(|(p, _)| *p == v.prompts)
+                        .map(|(_, w)| w.clone())
+                };
+                let a_day = chrono::Duration::hours(IDLE_HOURS);
+                // Only one it started itself is closed for being quiet.
+                let idle = how == How::Started
+                    && now - v.updated_at >= a_day
+                    && self
+                        .desk
+                        .person_input_at(v.id)
+                        .is_none_or(|at| now - at >= a_day);
+                let pulls = self.pulls_of(service, v).await;
+                finished(&tickets, &pulls, said.as_deref(), idle)
+            }
+        };
+        let Some(why) = why else {
             return;
         };
-        let merged: Vec<String> = pulls
-            .iter()
-            .filter_map(|(_, p)| p.as_ref().filter(|p| p.merged))
-            .filter_map(|p| p.head.clone())
-            .collect();
+        let (open, kept) = self.left_behind(service, v, of.as_ref()).await;
+        if !open.is_empty() {
+            return;
+        }
+        // Looked at again just now: still where it was.
+        let still = self.desk.view(v.id).is_ok_and(|now_v| {
+            now_v.prompts == v.prompts && now_v.state == v.state && now_v.terminal_id.is_none()
+        }) && !self.person_in_for(v.id, Utc::now() - hands_off, self.answer_gap(o));
+        if !still {
+            return;
+        }
+        // What it asks is moot only once nothing it holds would be lost.
+        if asks {
+            if kept.is_none() && why.moots() {
+                self.clear_moot(service, v, &why).await;
+            }
+            return;
+        }
         let name = v.label().to_string();
         let session = ClosedSession {
             session_id: v.id.to_string(),
@@ -381,7 +520,7 @@ impl CrewHub {
             undo: None,
             suggestion_id: None,
         };
-        if let Some(kept) = held(&folder(&v.cwd).await, &merged) {
+        if let Some(kept) = kept {
             self.note_once(
                 boss,
                 v.id,
@@ -394,46 +533,50 @@ impl CrewHub {
             );
             return;
         }
-        // Looked at again just now: still where it was.
-        let still = self.desk.view(v.id).is_ok_and(|now_v| {
-            now_v.prompts == v.prompts && now_v.state == v.state && now_v.terminal_id.is_none()
-        }) && !self.person_in_for(v.id, Utc::now() - hands_off, self.answer_gap(o));
-        if !still {
-            return;
-        }
         let action = Action::Close { session: v.id };
         let by = By::manager(boss, &name_of(service), &why.why());
         match what {
-            Do::Close => match self.perform(&action, by).await {
-                Ok(done) => {
-                    tracing::info!(session = %v.id, %boss, %done, "a boss closed a finished session");
-                    self.closing.lock().said_done.remove(&v.id);
+            Do::Close => {
+                // Desk is done with a review whose work is: nothing is left
+                // to record that would hold it open.
+                if of
+                    .as_ref()
+                    .and_then(StartedFor::review)
+                    .is_some_and(|l| !l.settled)
+                {
+                    self.settle_review(v.id).await;
                 }
-                Err(refused) => {
-                    tracing::info!(session = %v.id, %boss, %refused, "a finished session couldn't be closed");
-                    // Still stopping, it closes once it has: not left open.
-                    if self
-                        .desk
-                        .view(v.id)
-                        .map_or(true, |now_v| now_v.state != v.state)
-                    {
-                        return;
+                match self.perform(&action, by).await {
+                    Ok(done) => {
+                        tracing::info!(session = %v.id, %boss, %done, "a boss closed a finished session");
+                        self.closing.lock().said_done.remove(&v.id);
                     }
-                    self.note_once(
-                        boss,
-                        v.id,
-                        "refused",
-                        ClosedKind::KeptOpen,
-                        ClosedSession {
-                            why: Some(workforce_desk::crew::words(
-                                &refused,
-                                workforce_desk::decision::WHY_WORDS,
-                            )),
-                            ..session
-                        },
-                    );
+                    Err(refused) => {
+                        tracing::info!(session = %v.id, %boss, %refused, "a finished session couldn't be closed");
+                        // Still stopping, it closes once it has: not left open.
+                        if self
+                            .desk
+                            .view(v.id)
+                            .map_or(true, |now_v| now_v.state != v.state)
+                        {
+                            return;
+                        }
+                        self.note_once(
+                            boss,
+                            v.id,
+                            "refused",
+                            ClosedKind::KeptOpen,
+                            ClosedSession {
+                                why: Some(workforce_desk::crew::words(
+                                    &refused,
+                                    workforce_desk::decision::WHY_WORDS,
+                                )),
+                                ..session
+                            },
+                        );
+                    }
                 }
-            },
+            }
             Do::Suggest => {
                 if self.closing.lock().told.contains(&(v.id, "suggest".into()))
                     || self.close_suggested(v.id).await
@@ -489,15 +632,18 @@ impl CrewHub {
         };
         // A review stays open until Desk is done with it: its verdict
         // recorded, or the head it read moved on.
-        let link = match self.desk.store().pr_review_of(v.id).await {
-            Ok(link) => link,
+        let of = match self.started_for(v.id).await {
+            Ok(of) => of,
             Err(e) => {
-                tracing::info!(session = %v.id, error = %format!("{e:#}"), "what a session reviews couldn't be read; it isn't closed");
-                return Some("What it reviews couldn't be read, so it stays open for now.".into());
+                tracing::info!(session = %v.id, error = %format!("{e:#}"), "what a session was started for couldn't be read; it isn't closed");
+                return Some(
+                    "What it was started for couldn't be read, so it stays open for now.".into(),
+                );
             }
         };
-        if link
+        if of
             .as_ref()
+            .and_then(StartedFor::review)
             .is_some_and(|l| l.head_sha.is_some() && !l.settled)
         {
             return Some(
@@ -562,10 +708,7 @@ impl CrewHub {
         }
         // Work it was given still open is work left.
         match self.desk.store().session_tickets(v.id).await {
-            Ok(t)
-                if t.iter()
-                    .any(|t| !matches!(t.state, TicketState::Done | TicketState::Dropped)) =>
-            {
+            Ok(t) if t.iter().any(|t| still_open(&t.state)) => {
                 return Some("Its ticket is still open: it stays open until that's done.".into())
             }
             Ok(_) => {}
@@ -574,10 +717,9 @@ impl CrewHub {
                 return Some("Its tickets couldn't be read, so it stays open for now.".into());
             }
         }
-        let (open, kept) = self.left_behind(&service, v).await;
-        // A newer session carries its ticket, and its pull requests with it;
-        // a review session's pull request was never its work.
-        let open = match link.is_some() || self.superseded(v.id).await {
+        let (open, kept) = self.left_behind(&service, v, of.as_ref()).await;
+        // A newer session carries its ticket, and its pull requests with it.
+        let open = match self.superseded(v.id).await {
             true => Vec::new(),
             false => open,
         };
@@ -743,26 +885,104 @@ impl CrewHub {
         Ok(())
     }
 
-    /// What closing `v` leaves behind, read as `service`: its pull requests
-    /// still open, and why its folder keeps it open ([`held`]), its merged
-    /// ones' heads counting as pushed.
+    /// What closing `v`, started for `of`, leaves behind, read as
+    /// `service`: its pull requests still open (its account's, and the one
+    /// it was started to fix or merge; never one it reviews), and why its
+    /// folder keeps it open ([`held`]), its merged ones' heads counting as
+    /// pushed.
     pub(super) async fn left_behind(
         &self,
         service: &Arc<AgentService>,
         v: &SessionView,
+        of: Option<&StartedFor>,
     ) -> (Vec<u64>, Option<String>) {
-        let pulls = self.pulls_of(service, v).await;
-        let open = pulls
-            .iter()
-            .filter(|(_, p)| p.as_ref().is_some_and(|p| p.open))
-            .map(|(n, _)| *n)
-            .collect();
-        let merged: Vec<String> = pulls
-            .iter()
-            .filter_map(|(_, p)| p.as_ref().filter(|p| p.merged))
-            .filter_map(|p| p.head.clone())
-            .collect();
+        let named = self.pulls_of(service, v).await;
+        let linked = match of {
+            Some(of) => self.pull_for(service, of).await,
+            None => None,
+        };
+        let open = match of {
+            Some(StartedFor::Review(_)) => Vec::new(),
+            _ => {
+                let mut open: Vec<u64> = named
+                    .iter()
+                    .filter_map(|(n, p)| p.as_ref().filter(|p| p.open).map(|_| *n))
+                    .chain(linked.iter().filter(|p| p.open).map(|p| p.number))
+                    .collect();
+                open.sort_unstable();
+                open.dedup();
+                open
+            }
+        };
+        let merged = merged_heads(
+            named
+                .iter()
+                .filter_map(|(_, p)| p.as_ref())
+                .chain(linked.as_ref()),
+        );
         (open, held(&folder(&v.cwd).await, &merged))
+    }
+
+    /// The pull request `session` was started for, as Desk linked it.
+    pub(crate) async fn started_for(&self, session: Uuid) -> eyre::Result<Option<StartedFor>> {
+        let store = self.desk.store();
+        Ok(match store.pr_review_of(session).await? {
+            Some(l) => Some(StartedFor::Review(l)),
+            None => store.session_pull_of(session).await?.map(StartedFor::Work),
+        })
+    }
+
+    /// The pull request `of` names, as GitHub says it now; none when it
+    /// couldn't be read.
+    async fn pull_for(&self, service: &Arc<AgentService>, of: &StartedFor) -> Option<Pull> {
+        self.pull(service, &full_name(of.pr()), of.number()).await
+    }
+
+    /// Clears what `v`, a session `service`'s boss started, still asks the
+    /// person now its work is done (`why`): each of its boss's open
+    /// questions about it closed as the boss's and set aside on the line,
+    /// and its own question dismissed, so it closes the look after. Nothing
+    /// is cleared while one of them is an order, a promise, a to-do or the
+    /// person's own to settle.
+    async fn clear_moot(&self, service: &Arc<AgentService>, v: &SessionView, why: &Finished) {
+        let boss = service.agent_id.as_str();
+        let store = self.desk.store();
+        let items: Vec<_> = match store.items_not_closed(Some(boss)).await {
+            Ok(items) => items
+                .into_iter()
+                .filter(|i| i.session == Some(v.id))
+                .collect(),
+            Err(e) => {
+                tracing::info!(session = %v.id, error = %format!("{e:#}"), "the open items couldn't be read; a finished session's question stays");
+                return;
+            }
+        };
+        if !items.iter().all(|i| {
+            matches!(i.kind, OpenKind::Ask | OpenKind::Confirm)
+                && !super::items::persons_own(&i.dedupe_key)
+        }) {
+            return;
+        }
+        let moot = format!("It no longer applies: {}", why.why());
+        for i in &items {
+            if let Err(e) = store.item_close(i.id, ClosedBy::Boss, &moot).await {
+                tracing::info!(session = %v.id, item = %i.id, error = %format!("{e:#}"), "a finished session's question wasn't cleared");
+                return;
+            }
+            if let Some(ask) = i.line_message {
+                if let Err(e) = self.desk.line_dismiss(ask).await {
+                    tracing::info!(session = %v.id, item = %i.id, error = ?e, "a finished session's question wasn't set aside");
+                }
+            }
+        }
+        if v.state == SessionState::Asking {
+            let by = By::manager(boss, &name_of(service), &why.why());
+            if let Err(e) = self.desk.dismiss_asked(v.id, Some(by)) {
+                tracing::info!(session = %v.id, error = %e, "what a finished session asked wasn't dismissed");
+                return;
+            }
+        }
+        tracing::info!(session = %v.id, %boss, items = items.len(), "a boss cleared a finished session's moot question");
     }
 
     /// What closing `v` would leave, as the person reads it before they
@@ -774,7 +994,10 @@ impl CrewHub {
         known: workforce_desk::Closing,
     ) -> workforce_desk::Closing {
         let (pulls, changes) = match self.overseer_of_session(v.id) {
-            Some((service, _)) => self.left_behind(&service, v).await,
+            Some((service, _)) => {
+                let of = self.started_for(v.id).await.ok().flatten();
+                self.left_behind(&service, v, of.as_ref()).await
+            }
             None => (Vec::new(), held(&folder(&v.cwd).await, &[])),
         };
         workforce_desk::Closing {
@@ -928,9 +1151,66 @@ mod tests {
         );
     }
 
+    fn review(head: &str, recorded: bool) -> StartedFor {
+        StartedFor::Review(ReviewLink {
+            session: Uuid::nil(),
+            boss: "desk".into(),
+            pr: PrRef::new("acme", "web", 7),
+            head_sha: Some(head.into()),
+            for_session: None,
+            settled: recorded,
+            recorded,
+        })
+    }
+
+    #[test]
+    fn work_started_for_a_pull_request_is_done_once_its_review_is_recorded_or_it_merged_closed_or_moved(
+    ) {
+        let at = |head: &str, open: bool, merged: bool| Pull {
+            open,
+            merged,
+            head: Some(head.into()),
+            ..Default::default()
+        };
+        let fix = StartedFor::Work(PrRef::new("acme", "web", 7));
+        assert_eq!(
+            pull_finished(&review("abc", true), None),
+            Some(Finished::Reviewed),
+            "recorded, GitHub needn't say"
+        );
+        for of in [review("abc", false), fix.clone()] {
+            assert_eq!(
+                pull_finished(&of, Some(&at("abc", false, true))),
+                Some(Finished::Merged(7))
+            );
+            assert_eq!(
+                pull_finished(&of, Some(&at("abc", false, false))),
+                Some(Finished::Closed(7))
+            );
+            assert_eq!(pull_finished(&of, Some(&at("abc", true, false))), None);
+            assert_eq!(pull_finished(&of, None), None, "GitHub couldn't say");
+        }
+        assert_eq!(
+            pull_finished(&review("abc", false), Some(&at("def", true, false))),
+            Some(Finished::Moved(7)),
+            "a review of a head it moved past"
+        );
+        assert_eq!(
+            pull_finished(&fix, Some(&at("def", true, false))),
+            None,
+            "a fix moves its own head"
+        );
+        assert!(Finished::Merged(7).moots() && Finished::Reviewed.moots());
+        assert!(!Finished::Idle.moots() && !Finished::Said("done".into()).moots());
+    }
+
     #[test]
     fn its_why_reads_after_a_dash() {
         assert_eq!(Finished::Merged(12).why(), "Its PR #12 merged.");
+        assert_eq!(
+            workforce_desk::decision::clause(&Finished::Moved(12).why()).as_deref(),
+            Some("its PR #12 moved past the head it reviewed")
+        );
         assert_eq!(
             Finished::Said("The fix shipped.".into()).why(),
             "It finished its work: The fix shipped."

@@ -815,6 +815,7 @@ impl CrewHub {
                 head_sha: head.clone(),
                 for_session: Some(v.id),
             }),
+            pull: None,
         };
         let why = format!("{key}'s pull request is green at a head no one has reviewed.");
         match self.as_boss(service, o, &action, &why).await {
@@ -1004,7 +1005,7 @@ impl CrewHub {
     }
 
     /// Keeps that Desk is done with review session `id`.
-    async fn settle_review(&self, id: Uuid) {
+    pub(super) async fn settle_review(&self, id: Uuid) {
         self.plan_watch.lock().unrecorded.remove(&id);
         if let Err(e) = self.desk.store().pr_review_settle(id).await {
             tracing::info!(session = %id, error = %e, "a review Desk is done with stays to settle");
@@ -1072,25 +1073,13 @@ impl CrewHub {
         pr: &PrRef,
         head: &str,
     ) -> bool {
-        let closed = match r.state {
-            SessionState::Closed => Ok(()),
-            _ => {
-                let by = self.by_at_level(self.by_boss(service, "Its review is done."), o);
-                self.perform(&Action::Close { session: r.id }, by)
-                    .await
-                    .map(drop)
-            }
-        };
-        match closed {
-            Ok(()) if review::made_for(&r.cwd, pr, head) => {
-                if let Err(e) =
-                    workforce_desk::worktree::remove(std::path::Path::new(&r.cwd), head).await
-                {
-                    tracing::info!(session = %r.id, error = %e, "a closed review's worktree stays");
-                }
-                true
-            }
-            Ok(()) => true,
+        if r.state == SessionState::Closed {
+            review::drop_worktree(r, pr, head).await;
+            return true;
+        }
+        let by = self.by_at_level(self.by_boss(service, "Its review is done."), o);
+        match self.perform(&Action::Close { session: r.id }, by).await {
+            Ok(_) => true,
             Err(why) => {
                 tracing::info!(session = %r.id, %why, "a review session stays open");
                 false
@@ -1115,10 +1104,13 @@ impl CrewHub {
             return;
         }
         let settle = *self.close_settle.lock();
-        let rests = self.desk.view(r.id).is_ok_and(|now| {
-            now.updated_at == r.updated_at && super::closing::at_rest(&now, Utc::now(), settle)
+        // Closed meanwhile (by its boss's closer), Desk is done with it too.
+        let done = self.desk.view(r.id).map_or(true, |now| {
+            now.state == SessionState::Closed
+                || (now.updated_at == r.updated_at
+                    && super::closing::at_rest(&now, Utc::now(), settle))
         });
-        if !rests {
+        if !done {
             if let Err(e) = self.desk.store().pr_review_unsettle(r.id).await {
                 tracing::info!(session = %r.id, error = %e, "a review whose close was refused stays settled");
             }

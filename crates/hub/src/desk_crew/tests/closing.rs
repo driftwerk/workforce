@@ -18,14 +18,21 @@
 //!   own decision, so the session closes.
 //! - A session reviewing a ticket's pull request never supersedes the
 //!   session whose work it reviews.
+//! - One started for a pull request (DW-834): a review once that merged,
+//!   closed or moved past the head it read; a fix or merge once it merged,
+//!   never with uncommitted or unpushed work or the person in it; at Act
+//!   fully what it still asks is cleared as moot first; and what was left
+//!   finished before the hub started is closed as it starts.
 
-use super::act_fully::repo;
+use super::super::github_seen::Pull;
+use super::act_fully::{git, repo};
 use super::*;
 use workforce_common::channels::desk::DeliveryKind;
 use workforce_desk::charge::How;
 use workforce_desk::crew::Party;
 use workforce_desk::decision::{Undo, UndoPlan};
 use workforce_desk::model::{SessionState, SessionView};
+use workforce_desk::plan::{PrRef, ReviewOf};
 use workforce_desk::update::{self, ClosedKind, ClosedLine};
 use workforce_desk::{AssignTo, NewBoard, NewTicket};
 
@@ -660,6 +667,416 @@ async fn a_review_session_on_its_ticket_never_supersedes_the_session_it_reviews(
         );
         give(newer.id).await.unwrap();
         assert!(crew.superseded(work.id).await, "a newer session carries it");
+    })
+    .await;
+}
+
+/// `acme/web#n`.
+fn web(n: i64) -> PrRef {
+    PrRef::new("acme", "web", n)
+}
+
+/// `acme/web#n` as GitHub says it: at `head`, open, merged or closed.
+fn seen(crew: &CrewHub, n: i64, head: &str, open: bool, merged: bool) {
+    crew.pull_seen(
+        "acme/web",
+        n.unsigned_abs(),
+        Pull {
+            number: n.unsigned_abs(),
+            open,
+            merged,
+            head: Some(head.to_string()),
+            ..Default::default()
+        },
+    );
+}
+
+/// `s` was started to review `acme/web#n` at `head`.
+async fn reviews(d: &Desk, s: &SessionView, n: i64, head: &str) {
+    d.store()
+        .pr_review_link(
+            s.id,
+            "desk",
+            &ReviewOf {
+                pr: web(n),
+                head_sha: head.to_string(),
+                for_session: None,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// `s` was started to fix or merge `acme/web#n`.
+async fn works_on(d: &Desk, s: &SessionView, n: i64) {
+    d.store()
+        .session_pull_link(s.id, "desk", &web(n))
+        .await
+        .unwrap();
+}
+
+/// The person typed into `s`, and its turn ended again.
+async fn typed_into(d: &Desk, base: &Path, s: &SessionView) {
+    let url = hook_url(base, s.id).await;
+    hook(
+        &url,
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": "one more thing"}),
+    )
+    .await;
+    hook(
+        &url,
+        json!({"hook_event_name": "Stop", "last_assistant_message": "Done that too."}),
+    )
+    .await;
+    eventually("its turn to end again", async || {
+        d.view(s.id)
+            .ok()
+            .filter(|v| v.state == SessionState::Done && v.prompts > s.prompts)
+    })
+    .await;
+}
+
+/// Why each session the boss closed since `since` was closed, by session.
+async fn closed_why(d: &Desk, since: chrono::DateTime<chrono::Utc>) -> Vec<(uuid::Uuid, String)> {
+    let mut why: Vec<_> = d
+        .store()
+        .decisions_since("desk", since, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(update::is_close)
+        .filter_map(|r| Some((r.session?, r.why)))
+        .collect();
+    why.sort();
+    why
+}
+
+/// A review the boss started is finished once the pull request it reviews
+/// merged, was closed, or moved past the head it read, its verdict never
+/// recorded (DW-834): the sweep closes it and Desk is done with its review.
+/// One whose pull request is still open at that head stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_the_boss_started_closes_once_its_pull_request_merged_closed_or_moved_past_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let since = chrono::Utc::now();
+        let plain = base.join("reviews");
+        std::fs::create_dir_all(&plain).unwrap();
+        let head = |c: char| c.to_string().repeat(40);
+        let mut reviewed = Vec::new();
+        for (n, read, now, open, merged) in [
+            (7, '1', '1', false, true),
+            (8, '2', '2', false, false),
+            (9, '3', '4', true, false),
+            (10, '5', '5', true, false),
+        ] {
+            let name = format!("review-web-{n}");
+            let s = finished(&d, &crew, &base, &plain, &name, &boss, How::Started).await;
+            reviews(&d, &s, n, &head(read)).await;
+            seen(&crew, n, &head(now), open, merged);
+            reviewed.push(s);
+        }
+        let [merged, closed, moved, open] = &reviewed[..] else {
+            unreachable!()
+        };
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        eventually("the three whose work is done closed", async || {
+            [merged, closed, moved]
+                .iter()
+                .all(|s| state(&d, s.id) == SessionState::Closed)
+                .then_some(())
+        })
+        .await;
+        let mut want = vec![
+            (merged.id, "Its PR #7 merged.".to_string()),
+            (closed.id, "Its PR #8 was closed.".to_string()),
+            (
+                moved.id,
+                "Its PR #9 moved past the head it reviewed.".to_string(),
+            ),
+        ];
+        want.sort();
+        eventually("each close kept with its why", async || {
+            (closed_why(&d, since).await == want).then_some(())
+        })
+        .await;
+        for s in [merged, closed, moved] {
+            let link = d.store().pr_review_of(s.id).await.unwrap().unwrap();
+            assert!(link.settled, "Desk is done with {}'s review", s.name);
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_ne!(
+            state(&d, open.id),
+            SessionState::Closed,
+            "its pull request still open at the head it read"
+        );
+    })
+    .await;
+}
+
+/// A session the boss started to fix or merge a pull request is finished
+/// once that merged (DW-834), whatever its account names: closed by the
+/// sweep, its commits counted pushed when the merged head is its HEAD.
+/// One with uncommitted files or commits on no remote stays open and is
+/// said once; so does one the person typed into, one whose pull request
+/// is still open, and one with another pull request of its own still open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fix_or_merge_session_closes_once_its_pull_request_merged_and_never_what_holds_work() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let since = chrono::Utc::now();
+        let plain = base.join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        let committed = |name: &str| {
+            let dir = base.join(name);
+            repo(&dir, "git@github.com:acme/web.git");
+            std::fs::write(dir.join("fix.ts"), "export const fix = 1;\n").unwrap();
+            git(&dir, &["add", "fix.ts"]);
+            git(&dir, &["commit", "-q", "-m", "The fix"]);
+            dir
+        };
+        let (squashed, unpushed) = (committed("web-squashed"), committed("web-unpushed"));
+        let dirty = base.join("web-dirty");
+        repo(&dirty, "git@github.com:acme/web.git");
+
+        let merge = finished(
+            &d,
+            &crew,
+            &base,
+            &plain,
+            "merge-web-11",
+            &boss,
+            How::Started,
+        )
+        .await;
+        works_on(&d, &merge, 11).await;
+        seen(&crew, 11, &"a".repeat(40), false, true);
+        let fix = finished(
+            &d,
+            &crew,
+            &base,
+            &squashed,
+            "fix-web-12",
+            &boss,
+            How::Started,
+        )
+        .await;
+        works_on(&d, &fix, 12).await;
+        seen(&crew, 12, &super::ships::head_of(&squashed), false, true);
+        let ahead = finished(
+            &d,
+            &crew,
+            &base,
+            &unpushed,
+            "fix-web-13",
+            &boss,
+            How::Started,
+        )
+        .await;
+        works_on(&d, &ahead, 13).await;
+        seen(&crew, 13, &"b".repeat(40), false, true);
+        let held = finished(&d, &crew, &base, &dirty, "fix-web-14", &boss, How::Started).await;
+        std::fs::write(dirty.join("half-done.ts"), "export {};\n").unwrap();
+        works_on(&d, &held, 14).await;
+        seen(&crew, 14, &"c".repeat(40), false, true);
+        let typed = finished(&d, &crew, &base, &plain, "fix-web-15", &boss, How::Started).await;
+        works_on(&d, &typed, 15).await;
+        seen(&crew, 15, &"d".repeat(40), false, true);
+        typed_into(&d, &base, &typed).await;
+        let open = finished(&d, &crew, &base, &plain, "fix-web-16", &boss, How::Started).await;
+        works_on(&d, &open, 16).await;
+        seen(&crew, 16, &"e".repeat(40), true, false);
+        super::plan_watch::names_pr(&d, open.id, 17).await;
+        seen(&crew, 17, &"f".repeat(40), false, true);
+        let another = base.join("web-another");
+        repo(&another, "git@github.com:acme/web.git");
+        let opened = finished(
+            &d,
+            &crew,
+            &base,
+            &another,
+            "fix-web-18",
+            &boss,
+            How::Started,
+        )
+        .await;
+        works_on(&d, &opened, 18).await;
+        seen(&crew, 18, &"1".repeat(40), false, true);
+        super::plan_watch::names_pr(&d, opened.id, 19).await;
+        seen(&crew, 19, &"2".repeat(40), true, false);
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        eventually("the merge and the fix closed", async || {
+            (state(&d, merge.id) == SessionState::Closed
+                && state(&d, fix.id) == SessionState::Closed)
+                .then_some(())
+        })
+        .await;
+        let mut want = vec![
+            (merge.id, "Its PR #11 merged.".to_string()),
+            (fix.id, "Its PR #12 merged.".to_string()),
+        ];
+        want.sort();
+        eventually("each close kept with its why", async || {
+            (closed_why(&d, since).await == want).then_some(())
+        })
+        .await;
+        let kept = eventually("its updates to say what it kept open", async || {
+            let kept: Vec<(String, Option<String>)> = said(&overseer, &d)
+                .await
+                .into_iter()
+                .filter(|l| l.kind == ClosedKind::KeptOpen)
+                .flat_map(|l| l.sessions)
+                .map(|s| (s.session_id, s.why))
+                .collect();
+            (kept.len() == 2).then_some(kept)
+        })
+        .await;
+        for (s, why) in [
+            (&ahead, "1 commit not pushed"),
+            (&held, "1 uncommitted file"),
+        ] {
+            assert!(
+                kept.contains(&(s.id.to_string(), Some(why.into()))),
+                "{}: {kept:?}",
+                s.name
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for (s, why) in [
+            (&ahead, "commits on no remote"),
+            (&held, "uncommitted work"),
+            (&typed, "the person in it"),
+            (&open, "its pull request still open"),
+            (&opened, "another pull request it opened still open"),
+        ] {
+            assert_ne!(state(&d, s.id), SessionState::Closed, "{} ({why})", s.name);
+        }
+        assert_eq!(closed_why(&d, since).await.len(), 2, "nothing else closed");
+    })
+    .await;
+}
+
+/// At Act fully, a session the boss started that still asks the person
+/// something once its pull request merged has that cleared as moot, then
+/// is closed (DW-834); one whose pull request is still open keeps asking,
+/// and a promise its boss made about one is never cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_fully_a_moot_question_of_its_own_session_is_cleared_and_the_session_closed() {
+    use workforce_desk::open_item::{NewItem, OpenKind, OpenState};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", UNBOUND, &[]).await;
+        crew.read_spent_today(&crew.overseers()).await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        eventually("Desk to know it is unbound", async || {
+            d.boss_unbound("desk").then_some(())
+        })
+        .await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let plain = base.join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        let mut asking = Vec::new();
+        for (n, open, promised) in [(21, false, false), (22, true, false), (23, false, true)] {
+            let name = format!("merge-web-{n}");
+            let s = finished(&d, &crew, &base, &plain, &name, &boss, How::Started).await;
+            works_on(&d, &s, n).await;
+            seen(&crew, n, &"a".repeat(40), open, !open);
+            let item = match promised {
+                true => NewItem::promise("desk", s.id, "I'll say once it deploys.", "deployed"),
+                false => NewItem::ask(
+                    "desk",
+                    OpenKind::Ask,
+                    Some(s.id),
+                    &format!("Merge #{n} now?"),
+                ),
+            };
+            let item = d.store().item_open(&item).await.unwrap().item().id;
+            asking.push((s, item));
+        }
+        let [(moot, moot_item), (live, live_item), (owed, owed_item)] = &asking[..] else {
+            unreachable!()
+        };
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        eventually(
+            "its moot question cleared and the session closed",
+            async || (state(&d, moot.id) == SessionState::Closed).then_some(()),
+        )
+        .await;
+        let cleared = d.store().open_item(*moot_item).await.unwrap().unwrap();
+        assert_eq!(cleared.state, OpenState::Closed);
+        assert_eq!(
+            cleared.closed_by,
+            Some(workforce_desk::open_item::ClosedBy::Boss)
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let still = d.store().open_item(*live_item).await.unwrap().unwrap();
+        assert_ne!(still.state, OpenState::Closed, "its work isn't done");
+        assert_ne!(state(&d, live.id), SessionState::Closed);
+        let kept = d.store().open_item(*owed_item).await.unwrap().unwrap();
+        assert_ne!(kept.state, OpenState::Closed, "a promise is never moot");
+        assert_ne!(state(&d, owed.id), SessionState::Closed);
+    })
+    .await;
+}
+
+/// What a boss left finished before the hub started is closed by its
+/// first sweep once Desk knows whose sessions are whose (DW-834).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_finished_sessions_left_open_before_the_hub_started_are_closed_as_it_starts() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let d = desk(pool, &base).await;
+        let plain = base.join("reviews");
+        std::fs::create_dir_all(&plain).unwrap();
+        let boss = Party::manager("desk", "Desk");
+        let left = new_session(&d, &plain, "review-web-31").await;
+        let url = hook_url(&base, left.id).await;
+        hook(
+            &url,
+            json!({"hook_event_name": "SessionStart", "session_id": "cc-left"}),
+        )
+        .await;
+        d.take_on(left.id, &boss, How::Started, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        hook(
+            &url,
+            json!({"hook_event_name": "Stop", "last_assistant_message": "REVIEW: clean 1111111111111111111111111111111111111111"}),
+        )
+        .await;
+        eventually("its turn to end", async || {
+            d.view(left.id)
+                .ok()
+                .filter(|v| v.state == SessionState::Done)
+        })
+        .await;
+        reviews(&d, &left, 31, &"1".repeat(40)).await;
+
+        let (_overseer, crew, d, _llm) = overseeing_on(&base, d, "ok", ACT, &[], FAST).await;
+        seen(&crew, 31, &"1".repeat(40), false, true);
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        eventually("the review left open closed", async || {
+            (state(&d, left.id) == SessionState::Closed).then_some(())
+        })
+        .await;
     })
     .await;
 }
