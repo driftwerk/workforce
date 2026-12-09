@@ -119,10 +119,11 @@ impl Desk {
         }
         let call = line::call_of(tool, input)?;
         let group = self.machine_group(machine, id)?;
+        let project = self.home_project(project, group.as_deref()).await;
         let reader = Reader::Session {
             id,
             group,
-            project: self.home_project(project).await,
+            project,
             work: self.work_sessions(id),
         };
         match call {
@@ -174,10 +175,11 @@ impl Desk {
     }
 
     /// A machine's project as this computer names it: the one project of
-    /// this computer's sessions in a repository of the same folder name,
-    /// when there is exactly one; else the machine's own path. It only
-    /// narrows a read within its group, which the sidebar sets.
-    async fn home_project(&self, project: &str) -> String {
+    /// this computer's sessions in `group` (none: ungrouped) in a
+    /// repository of the same folder name, when there is exactly one; else
+    /// the machine's own path. It only narrows a read within its group,
+    /// which the sidebar sets.
+    async fn home_project(&self, project: &str, group: Option<&str>) -> String {
         let Some(name) = std::path::Path::new(project)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -197,9 +199,15 @@ impl Desk {
             })
             .cloned()
             .collect();
+        let records = records.into_iter().filter(|r| {
+            self.group_of_member(&super::session_item(r.id))
+                .filter(|g| g != UNGROUPED)
+                .as_deref()
+                == group
+        });
         let mut here: BTreeSet<String> = BTreeSet::new();
-        for r in &records {
-            let p = self.project_of(r).await;
+        for r in records {
+            let p = self.project_of(&r).await;
             if std::path::Path::new(&p)
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy() == name)
