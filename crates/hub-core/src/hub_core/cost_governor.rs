@@ -401,6 +401,7 @@ impl CostGovernor {
         let admitted = self.admit(agent_id, identity, false, on);
         if matches!(admitted, Admission::Proceed | Admission::Warn(_)) {
             if let Some(work) = workforce_common::work_use::current() {
+                workforce_common::work_use::mark_underway();
                 self.plan_guard
                     .began(&work, identity, on.login.map(|l| plan_of(l.kind)));
             }
@@ -441,13 +442,17 @@ impl CostGovernor {
         // person's own turns, which run outside any background work.
         if let Some(work) = workforce_common::work_use::current() {
             use crate::hub_core::plan_guard::Verdict as Plan;
-            match self.plan_guard.check(
-                &self.cfg.plan,
-                self.plan_pause_at(),
-                &work,
-                on.login,
-                Utc::now(),
-            ) {
+            // The threshold only holds work from starting: a run with a turn
+            // already admitted goes on (a runaway is still judged).
+            let threshold = if !preflight && workforce_common::work_use::underway() {
+                crate::hub_core::plan_guard::NEVER_PAUSES
+            } else {
+                self.plan_pause_at()
+            };
+            match self
+                .plan_guard
+                .check(&self.cfg.plan, threshold, &work, on.login, Utc::now())
+            {
                 Plan::Proceed => {}
                 Plan::Waits(why) => return Admission::Waits(why),
                 Plan::Stopped { why, first } => {
@@ -1083,7 +1088,7 @@ mod tests {
         let on = OnPlan {
             login: Some(&login),
         };
-        guard.observe(&login, &[weekly(88.0)], Utc::now());
+        guard.observe(&login, &[weekly(93.0)], Utc::now());
         let job = workforce_common::work_use::Work::job("a", "j1", "email check");
         let admitted = || {
             workforce_common::work_use::within(job.clone(), async { g.preflight_on("a", None, on) })
@@ -1091,9 +1096,9 @@ mod tests {
         assert!(matches!(admitted().await, Admission::Waits(_)));
         assert_eq!(
             g.plan_holds(&login, Utc::now()).map(|h| h.threshold),
-            Some(80.0)
+            Some(90.0)
         );
-        assert_eq!(g.plan_threshold(), Some(80.0));
+        assert_eq!(g.plan_threshold(), Some(90.0));
         g.use_ceilings(Arc::new(PausesAt(95.0)));
         assert_eq!(g.plan_threshold(), Some(95.0));
         assert_eq!(admitted().await, Admission::Proceed);
@@ -1112,6 +1117,48 @@ mod tests {
         off.use_ceilings(Arc::new(PausesAt(85.0)));
         assert_eq!(off.plan_threshold(), None, "the guard turned off");
         assert_eq!(off.plan_holds(&login, Utc::now()), None);
+    }
+
+    #[tokio::test]
+    async fn the_threshold_defaults_to_90_and_pauses_new_work_while_running_work_goes_on() {
+        let guard = Arc::new(PlanGuard::new());
+        let g = governor(cfg(), &[]).with_plan_guard(Arc::clone(&guard));
+        assert_eq!(g.plan_threshold(), Some(90.0), "the default");
+        let login = plan_login();
+        let on = OnPlan {
+            login: Some(&login),
+        };
+        let job = workforce_common::work_use::Work::job("a", "j1", "email check");
+        let (just_under, over) = workforce_common::work_use::within(job.clone(), async {
+            guard.observe(&login, &[weekly(89.0)], Utc::now());
+            let under = g.admit_turn_on("a", Some("u"), on);
+            guard.observe(
+                &login,
+                &[weekly(91.0)],
+                Utc::now() + chrono::Duration::seconds(1),
+            );
+            // The run began under the threshold: its next turns go on.
+            let next = (
+                g.admit_turn_on("a", Some("u"), on),
+                g.admit_turn_on("a", Some("u"), on),
+            );
+            (under, next)
+        })
+        .await;
+        assert_eq!(just_under, Admission::Proceed);
+        assert_eq!(over, (Admission::Proceed, Admission::Proceed));
+        // New work, started at 91%, waits; so does a new run of the same job.
+        let new_run = workforce_common::work_use::within(job, async {
+            (
+                g.preflight_on("a", Some("u"), on),
+                g.admit_turn_on("a", Some("u"), on),
+            )
+        })
+        .await;
+        assert!(matches!(
+            new_run,
+            (Admission::Waits(_), Admission::Waits(_))
+        ));
     }
 
     #[tokio::test]

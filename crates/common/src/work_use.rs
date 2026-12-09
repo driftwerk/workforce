@@ -107,12 +107,13 @@ impl Work {
 
 tokio::task_local! {
     static BACKGROUND: Work;
+    static RUN: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
 /// Run `fut` as `work`: its turns are background work, held by the plan
 /// guard and counted toward `work`.
 pub async fn within<F: std::future::Future>(work: Work, fut: F) -> F::Output {
-    BACKGROUND.scope(work, fut).await
+    BACKGROUND.scope(work, RUN.scope(fresh_run(), fut)).await
 }
 
 /// [`within`] when there is work, else `fut` as the person's own.
@@ -134,7 +135,7 @@ where
     F::Output: Send + 'static,
 {
     match work {
-        Some(w) => Box::pin(BACKGROUND.scope(w, fut)),
+        Some(w) => Box::pin(BACKGROUND.scope(w, RUN.scope(this_run(), fut))),
         None => Box::pin(fut),
     }
 }
@@ -142,9 +143,33 @@ where
 /// [`within_opt`] for a closure, as across `spawn_blocking`.
 pub fn sync_within_opt<T>(work: Option<Work>, f: impl FnOnce() -> T) -> T {
     match work {
-        Some(w) => BACKGROUND.sync_scope(w, f),
+        Some(w) => BACKGROUND.sync_scope(w, || RUN.sync_scope(this_run(), f)),
         None => f(),
     }
+}
+
+type Run = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+fn fresh_run() -> Run {
+    Run::default()
+}
+
+/// The run under way here, carried across a spawn: a continuation of a run
+/// is still that run.
+fn this_run() -> Run {
+    RUN.try_with(Clone::clone).unwrap_or_else(|_| fresh_run())
+}
+
+/// Whether a turn of the run under way here was already admitted: the work
+/// is under way, not new. `false` outside background work.
+pub fn underway() -> bool {
+    RUN.try_with(|r| r.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// Notes that a turn of the run under way here was admitted.
+pub fn mark_underway() {
+    let _ = RUN.try_with(|r| r.store(true, std::sync::atomic::Ordering::Relaxed));
 }
 
 /// The background work under way here; `None` is the person's own.

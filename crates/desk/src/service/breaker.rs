@@ -224,6 +224,9 @@ pub struct BudgetsView {
     pub budgets: Vec<BudgetView>,
     pub breakers: Vec<BreakerView>,
     pub rules: Rules,
+    /// The person's own plan limit (1-100): new background work pauses from
+    /// this share of a plan window. `None`: the hub's default, 90.
+    pub plan_pause_at: Option<f64>,
 }
 
 /// A budget to set: one for the same group, scope, period and unit is
@@ -1705,6 +1708,7 @@ impl Desk {
             budgets: views,
             breakers: self.breakers(),
             rules: self.rules(),
+            plan_pause_at: self.plan_pause_at(),
         })
     }
 

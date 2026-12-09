@@ -49,6 +49,9 @@ use super::logins::resolve::{Credential, Login};
 
 /// How long a unit of work's last hour and week are trusted before they
 /// are read again.
+/// The threshold of work already under way: it never holds it.
+pub const NEVER_PAUSES: f64 = f64::INFINITY;
+
 const STATS_TTL: Duration = Duration::from_secs(30);
 
 /// How long a runaway that nothing else turns off stays stopped.

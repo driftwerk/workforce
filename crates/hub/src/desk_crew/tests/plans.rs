@@ -1871,9 +1871,9 @@ const GOES_ON: &str = "“Make the suite green” goes on: ";
 async fn a_plan_the_plan_limit_holds_is_said_paused_once_and_said_going_on() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, _crew, d, login, id) = limit_held(dir.path(), pool, 88.0).await;
+        let (overseer, _crew, d, login, id) = limit_held(dir.path(), pool, 93.0).await;
         assert!(started(&d).is_empty());
-        let told = "**Needs you.** “Make the suite green” is paused: your weekly Claude plan is at 88%";
+        let told = "**Needs you.** “Make the suite green” is paused: your weekly Claude plan is at 93%";
         eventually("the person told", async || {
             super::items::dm_posts(&overseer, told).into_iter().next()
         })
@@ -1882,7 +1882,7 @@ async fn a_plan_the_plan_limit_holds_is_said_paused_once_and_said_going_on() {
         assert!(
             s.plan.paused_why.as_deref().is_some_and(|w| w
                 .starts_with("by plan limit until ")
-                && w.ends_with(": your weekly Claude plan is at 88%, over your 80% limit")),
+                && w.ends_with(": your weekly Claude plan is at 93%, over your 90% limit")),
             "{:?}",
             s.plan.paused_why
         );
@@ -1895,7 +1895,7 @@ async fn a_plan_the_plan_limit_holds_is_said_paused_once_and_said_going_on() {
             .unwrap()
             .unwrap();
         assert!(
-            item.text.starts_with("“Make the suite green” is paused: your weekly Claude plan is at 88%, over your 80% limit. Nothing will move until ")
+            item.text.starts_with("“Make the suite green” is paused: your weekly Claude plan is at 93%, over your 90% limit. Nothing will move until ")
                 && item.text.ends_with(" unless you raise the limit."),
             "{}",
             item.text
@@ -1911,7 +1911,7 @@ async fn a_plan_the_plan_limit_holds_is_said_paused_once_and_said_going_on() {
         let s = d.plan(id).await.unwrap().summary;
         assert_eq!(s.plan.paused, None);
         assert!(s.ask.is_none(), "its ask closed");
-        let goes_on = "“Make the suite green” goes on: your weekly Claude plan is at 40%, under your 80% limit.";
+        let goes_on = "“Make the suite green” goes on: your weekly Claude plan is at 40%, under your 90% limit.";
         eventually("the person told it goes on", async || {
             super::items::dm_posts(&overseer, goes_on).into_iter().next()
         })
@@ -1930,7 +1930,7 @@ async fn a_plan_the_plan_limit_holds_is_said_paused_once_and_said_going_on() {
 async fn a_plan_limit_ask_is_answered_by_desk_keep_or_raise() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, d, _login, id) = limit_held(dir.path(), pool, 88.0).await;
+        let (overseer, crew, d, _login, id) = limit_held(dir.path(), pool, 93.0).await;
         let ask = || async {
             d.plan(id)
                 .await
@@ -1942,7 +1942,7 @@ async fn a_plan_limit_ask_is_answered_by_desk_keep_or_raise() {
         let item = eventually("the card's ask", async || ask().await).await;
         let kept = crew.answer_item(item, "Keep").await.unwrap();
         assert!(
-            kept.starts_with("Kept at 80%. “Make the suite green” goes on by itself after "),
+            kept.starts_with("Kept at 90%. “Make the suite green” goes on by itself after "),
             "{kept}"
         );
         assert_eq!(d.plan_pause_at(), None);
@@ -1974,7 +1974,7 @@ async fn a_plan_limit_ask_is_answered_by_desk_keep_or_raise() {
         );
         assert_eq!(d.plan_pause_at(), Some(95.0));
         let s = d.plan(id).await.unwrap().summary;
-        assert_eq!(s.plan.paused, None, "at 88%, under 95%, it goes on at once");
+        assert_eq!(s.plan.paused, None, "at 93%, under 95%, it goes on at once");
         eventually("its sessions", async || {
             (started(&d).len() == 2).then_some(())
         })
@@ -1982,7 +1982,7 @@ async fn a_plan_limit_ask_is_answered_by_desk_keep_or_raise() {
         eventually("the person told it goes on", async || {
             super::items::dm_posts(
                 &overseer,
-                "“Make the suite green” goes on: your weekly Claude plan is at 88%, under your 95% limit.",
+                "“Make the suite green” goes on: your weekly Claude plan is at 93%, under your 95% limit.",
             )
             .into_iter()
             .next()
@@ -2039,7 +2039,7 @@ async fn told_times(overseer: &AgentService, starts: &str, n: usize) {
 async fn a_plan_the_limit_pauses_again_in_the_same_window_is_asked_and_said_again() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, d, login, id) = limit_held(dir.path(), pool, 88.0).await;
+        let (overseer, crew, d, login, id) = limit_held(dir.path(), pool, 93.0).await;
         let (first, _) = limit_ask(&d, id, None).await;
         crew.answer_item(first, "Raise to 95%").await.unwrap();
         told_times(&overseer, GOES_ON, 1).await;
@@ -2084,11 +2084,11 @@ async fn a_plan_the_limit_pauses_again_in_the_same_window_is_asked_and_said_agai
 async fn a_hold_read_before_a_raise_never_pauses_a_plan_unsaid() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, d, login, id) = limit_held(dir.path(), pool, 88.0).await;
+        let (overseer, crew, d, login, id) = limit_held(dir.path(), pool, 93.0).await;
         let stale = overseer
             .cost_governor
             .plan_holds(&login, chrono::Utc::now())
-            .expect("held at 80%");
+            .expect("held at 90%");
         let (first, _) = limit_ask(&d, id, None).await;
         crew.answer_item(first, "Raise to 95%").await.unwrap();
         told_times(&overseer, GOES_ON, 1).await;
@@ -2097,14 +2097,14 @@ async fn a_hold_read_before_a_raise_never_pauses_a_plan_unsaid() {
             &overseer,
             Some(login.clone()),
             &crate::cost_governor::Admission::Waits(format!(
-                "{} your weekly Claude plan is at 88%",
+                "{} your weekly Claude plan is at 93%",
                 crate::hub_core::plan_guard::WAITS_PREFIX
             )),
             chrono::Utc::now(),
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
         let s = d.plan(id).await.unwrap().summary;
-        assert_eq!(s.plan.paused, None, "88% is under the raised 95%");
+        assert_eq!(s.plan.paused, None, "93% is under the raised 95%");
         assert_eq!(super::items::dm_posts(&overseer, TOLD).len(), 1);
 
         crew.pause_for_limit(&s.plan, &stale, chrono::Utc::now())
@@ -2125,7 +2125,7 @@ async fn a_hold_read_before_a_raise_never_pauses_a_plan_unsaid() {
 async fn a_plan_limit_ask_answered_twice_at_once_is_settled_once() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (_overseer, crew, d, _login, id) = limit_held(dir.path(), pool, 88.0).await;
+        let (_overseer, crew, d, _login, id) = limit_held(dir.path(), pool, 93.0).await;
         let (item, _) = limit_ask(&d, id, None).await;
         let (raised, kept) = tokio::join!(
             crew.answer_item(item, "Raise to 95%"),
@@ -2160,7 +2160,7 @@ async fn a_plan_the_limit_paused_under_another_boss_waits_for_continue_once_it_l
         let id = proposed(&d, dir.path(), 1).await.summary.plan.id;
         d.approve_plan(id, 1, &By::you()).await.unwrap();
         let words =
-            "by plan limit until 09:00: your weekly Claude plan is at 88%, over your 80% limit";
+            "by plan limit until 09:00: your weekly Claude plan is at 93%, over your 90% limit";
         let until = chrono::Utc::now() + chrono::Duration::hours(2);
         let (paused, _) = d.pause_plan_limit(id, words, until).await.unwrap();
         let mut p = paused.summary.plan;
@@ -2198,7 +2198,7 @@ async fn a_plan_the_limit_paused_under_another_boss_waits_for_continue_once_it_l
 async fn a_plan_limit_ask_whose_answer_didnt_take_is_asked_anew() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, d, _login, id) = limit_held(dir.path(), pool, 88.0).await;
+        let (overseer, crew, d, _login, id) = limit_held(dir.path(), pool, 93.0).await;
         let (first, _) = limit_ask(&d, id, None).await;
         told_times(&overseer, TOLD, 1).await;
         let closed = d
@@ -2236,7 +2236,7 @@ async fn after_a_restart_a_plan_the_limit_paused_waits_for_its_window() {
         let dir = tempfile::tempdir().unwrap();
         let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
         let words =
-            "by plan limit until 09:00: your weekly Claude plan is at 88%, over your 80% limit";
+            "by plan limit until 09:00: your weekly Claude plan is at 93%, over your 90% limit";
         let paused = |boss: &'static str, until: chrono::DateTime<chrono::Utc>| {
             let (d, dir) = (d.clone(), dir.path().to_path_buf());
             async move {
@@ -2314,7 +2314,7 @@ async fn a_wake_held_by_a_dollar_budget_never_pauses_a_plan_for_the_limit() {
             FAST,
             CancellationToken::new(),
         );
-        let login = on_plan(&overseer, &state, &d, 88.0).await;
+        let login = on_plan(&overseer, &state, &d, 93.0).await;
         *overseer.active_model.write() = None;
         crew.note_wake(
             &overseer,
@@ -2358,7 +2358,7 @@ async fn the_boss_is_told_its_plans_pause_near_the_limit_and_while_held() {
                 .unwrap_or_default()
         };
         assert!(!block().await.contains("Your own turns"), "nothing noted");
-        let login = on_plan(&overseer, &state, &d, 74.0).await;
+        let login = on_plan(&overseer, &state, &d, 84.0).await;
         crew.note_wake(
             &overseer,
             Some(login.clone()),
@@ -2368,17 +2368,17 @@ async fn the_boss_is_told_its_plans_pause_near_the_limit_and_while_held() {
         *overseer.active_model.write() = None;
         let near = block().await;
         assert!(
-            near.contains("run on your weekly Claude plan, now at 74%. They pause from 80%")
+            near.contains("run on your weekly Claude plan, now at 84%. They pause from 90%")
                 && near
-                    .contains("tell them plainly it will pause at 80% unless they raise the limit"),
+                    .contains("tell them plainly it will pause at 90% unless they raise the limit"),
             "{near}"
         );
-        read_at(&overseer, &login, 88.0);
+        read_at(&overseer, &login, 93.0);
         crew.note_wake(
             &overseer,
             Some(login),
             &crate::cost_governor::Admission::Waits(format!(
-                "{} your weekly Claude plan is at 88%",
+                "{} your weekly Claude plan is at 93%",
                 crate::hub_core::plan_guard::WAITS_PREFIX
             )),
             chrono::Utc::now(),
@@ -2386,7 +2386,7 @@ async fn the_boss_is_told_its_plans_pause_near_the_limit_and_while_held() {
         let held = block().await;
         assert!(
             held.contains(
-                "are paused now: your weekly Claude plan is at 88%, over the person's 80% limit"
+                "are paused now: your weekly Claude plan is at 93%, over the person's 90% limit"
             ),
             "{held}"
         );

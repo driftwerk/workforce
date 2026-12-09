@@ -51,10 +51,11 @@ const RAISED_FOR: chrono::TimeDelta = super::items::MARK_FOR;
 /// The most check-in lines held while check-ins are spent; older go.
 const MAX_HELD: usize = 30;
 
-/// The check-ins an unbound overseer may take in an hour, and in a day: a
-/// ceiling against a loop that runs away, not a limit on the work.
-pub(super) const UNBOUND_CHECKINS_PER_HOUR: u32 = 240;
-pub(super) const UNBOUND_CHECKINS_PER_DAY: u32 = 3000;
+/// An unbound overseer has no hourly or daily limit on check-ins. Only a
+/// loop that runs away is refused: more than [`RUNAWAY_CHECKINS`] within
+/// [`RUNAWAY_WINDOW`], far above any real work.
+pub(super) const RUNAWAY_CHECKINS: usize = 60;
+pub(super) const RUNAWAY_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 /// How soon, in minutes, a session waiting on a question or an approval,
 /// and one gone quiet, wakes an unbound overseer, unless the person set
 /// sooner.
@@ -106,8 +107,8 @@ pub(super) const SWEEP: &str = "Regular sweep: nothing may sit idle. Look over e
 
 /// `o` as an unbound overseer runs it: woken soon for what waits and what
 /// goes quiet (sooner only if the person said so), for every turn's end
-/// and failure, and checking in as often as the work needs, under a
-/// ceiling against runaway loops.
+/// and failure, and checking in as often as the work needs: no hourly or
+/// daily limit, only the runaway guard of [`budget`].
 pub(super) fn unbound_timings(o: &Oversight) -> Oversight {
     let soon = |set: u32, unbound: u32| match set {
         0 => unbound,
@@ -118,8 +119,8 @@ pub(super) fn unbound_timings(o: &Oversight) -> Oversight {
     o.wake.quiet_minutes = soon(o.wake.quiet_minutes, UNBOUND_QUIET_MINUTES);
     o.wake.on_finish = true;
     o.wake.on_failure = true;
-    o.max_checkins_per_hour = UNBOUND_CHECKINS_PER_HOUR;
-    o.max_checkins_per_day = UNBOUND_CHECKINS_PER_DAY;
+    o.max_checkins_per_hour = u32::MAX;
+    o.max_checkins_per_day = u32::MAX;
     o
 }
 
@@ -206,14 +207,32 @@ pub(super) enum Budget {
 
 /// `o`'s check-in budget at `now`, given when the check-ins since the
 /// start of the day (`midnight`, the next `tomorrow`) or of the last
-/// `hour`, whichever is earlier, were.
+/// `hour`, whichever is earlier, were. `unbound` (Act fully): no hourly
+/// or daily limit, only the runaway guard.
 pub(super) fn budget(
     o: &Oversight,
+    unbound: bool,
     wakes: &[DateTime<Utc>],
     now: DateTime<Utc>,
     hour: chrono::TimeDelta,
     (midnight, tomorrow): (DateTime<Utc>, DateTime<Utc>),
 ) -> Budget {
+    if unbound {
+        let mut recent: Vec<DateTime<Utc>> = wakes
+            .iter()
+            .copied()
+            .filter(|at| *at > now - RUNAWAY_WINDOW)
+            .collect();
+        recent.sort();
+        if recent.len() >= RUNAWAY_CHECKINS {
+            // Free again once enough of them are out of the window.
+            return Budget::Spent {
+                until: recent[recent.len() - RUNAWAY_CHECKINS] + RUNAWAY_WINDOW,
+                daily: false,
+            };
+        }
+        return Budget::Open;
+    }
     let today = wakes.iter().filter(|at| **at >= midnight).count();
     if today >= o.max_checkins_per_day as usize {
         return Budget::Spent {
@@ -1496,7 +1515,8 @@ impl CrewHub {
     /// overseer's are its own.
     pub(super) async fn budget(&self, agent: &str, o: &Oversight) -> eyre::Result<Budget> {
         let fast;
-        let o = if self.unbound(o) {
+        let unbound = self.unbound(o);
+        let o = if unbound {
             fast = unbound_timings(o);
             &fast
         } else {
@@ -1511,6 +1531,7 @@ impl CrewHub {
             .await?;
         Ok(budget(
             o,
+            unbound,
             &wakes,
             now,
             self.hour(),
@@ -1888,11 +1909,11 @@ mod budget_tests {
         let ago = |m: i64| now - TimeDelta::minutes(m);
         let wakes = [ago(200), ago(50), ago(10)];
         assert_eq!(
-            budget(&oversight(3, 100), &wakes, now, hour, day),
+            budget(&oversight(3, 100), false, &wakes, now, hour, day),
             Budget::Open
         );
         assert_eq!(
-            budget(&oversight(2, 100), &wakes, now, hour, day),
+            budget(&oversight(2, 100), false, &wakes, now, hour, day),
             Budget::Spent {
                 until: ago(50) + hour,
                 daily: false
@@ -1900,14 +1921,14 @@ mod budget_tests {
             "free again once the hour's oldest is an hour old"
         );
         assert_eq!(
-            budget(&oversight(1, 100), &wakes, now, hour, day),
+            budget(&oversight(1, 100), false, &wakes, now, hour, day),
             Budget::Spent {
                 until: ago(10) + hour,
                 daily: false
             }
         );
         assert_eq!(
-            budget(&oversight(6, 3), &wakes, now, hour, day),
+            budget(&oversight(6, 3), false, &wakes, now, hour, day),
             Budget::Spent {
                 until: day.1,
                 daily: true
@@ -1916,7 +1937,7 @@ mod budget_tests {
         );
         let yesterday = (now + TimeDelta::minutes(5), now + TimeDelta::days(1));
         assert_eq!(
-            budget(&oversight(6, 1), &wakes, now, hour, yesterday),
+            budget(&oversight(6, 1), false, &wakes, now, hour, yesterday),
             Budget::Open,
             "yesterday's check-ins are not today's"
         );
@@ -1944,17 +1965,33 @@ mod budget_tests {
         let day = (now - TimeDelta::hours(10), now + TimeDelta::hours(14));
         let wakes: Vec<_> = (0..100).map(|i| now - TimeDelta::seconds(30 * i)).collect();
         assert!(matches!(
-            budget(&o, &wakes, now, hour, day),
+            budget(&o, false, &wakes, now, hour, day),
             Budget::Spent { .. }
         ));
-        assert_eq!(budget(&fast, &wakes, now, hour, day), Budget::Open);
-        let runaway: Vec<_> = (0..UNBOUND_CHECKINS_PER_HOUR as i64)
+        assert_eq!(budget(&fast, true, &wakes, now, hour, day), Budget::Open);
+        let runaway: Vec<_> = (0..RUNAWAY_CHECKINS as i64)
             .map(|i| now - TimeDelta::seconds(i))
             .collect();
         assert!(matches!(
-            budget(&fast, &runaway, now, hour, day),
-            Budget::Spent { .. }
+            budget(&fast, true, &runaway, now, hour, day),
+            Budget::Spent { daily: false, .. }
         ));
+        // Neither the hourly nor the daily limit applies at Act fully: a day
+        // of 5000 check-ins, a minute apart, goes on.
+        let busy: Vec<_> = (0..5000)
+            .map(|i| now - TimeDelta::seconds(60 * i))
+            .collect();
+        assert_eq!(budget(&fast, true, &busy, now, hour, day), Budget::Open);
+        // Just under the runaway guard goes on; held until the oldest in the
+        // window ages out.
+        let under: Vec<_> = (0..RUNAWAY_CHECKINS as i64 - 1)
+            .map(|i| now - TimeDelta::seconds(i))
+            .collect();
+        assert_eq!(budget(&fast, true, &under, now, hour, day), Budget::Open);
+        let Budget::Spent { until, .. } = budget(&fast, true, &runaway, now, hour, day) else {
+            panic!("a runaway loop is held");
+        };
+        assert!(until > now && until <= now + RUNAWAY_WINDOW);
     }
 
     fn asking(about: &str) -> Trigger {

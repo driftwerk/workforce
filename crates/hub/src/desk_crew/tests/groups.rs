@@ -2083,7 +2083,7 @@ async fn a_plan_the_plan_limit_pauses_stays_its_bosss_until_the_limit_lifts() {
         let id = p.summary.plan.id;
         c.d.approve_plan(id, 1, &By::you()).await.unwrap();
         let words =
-            "by plan limit until 09:00: your weekly Claude plan is at 88%, over your 80% limit";
+            "by plan limit until 09:00: your weekly Claude plan is at 93%, over your 90% limit";
         let paused_until = async |until: chrono::DateTime<chrono::Utc>| {
             let (paused, _) = c.d.pause_plan_limit(id, words, until).await.unwrap();
             let mut ask = workforce_desk::open_item::NewItem::ask(
@@ -2112,12 +2112,12 @@ async fn a_plan_the_plan_limit_pauses_stays_its_bosss_until_the_limit_lifts() {
                 .plan_guard()
                 .observe(&login, &[week], chrono::Utc::now());
         };
-        read(88.0);
+        read(93.0);
         c.crew.note_wake(
             &c.desk,
             Some(login.clone()),
             &crate::cost_governor::Admission::Waits(format!(
-                "{} your weekly Claude plan is at 88%",
+                "{} your weekly Claude plan is at 93%",
                 crate::hub_core::plan_guard::WAITS_PREFIX
             )),
             chrono::Utc::now(),
