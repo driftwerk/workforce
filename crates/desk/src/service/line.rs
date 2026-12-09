@@ -1683,6 +1683,15 @@ impl Desk {
                 tracing::info!(session = %caller, tool = name, refused = %e, "a session's recall was refused as asked");
             }
         })?;
+        // On a machine, Desk's memory is the person's own computer's.
+        if self.0.opts.memory.machine
+            && matches!(
+                call,
+                Call::Recall { .. } | Call::RecallRead { .. } | Call::Brief
+            )
+        {
+            return self.memory_carried(caller, name, input).await;
+        }
         let sessions = self.line_sessions();
         let say = |e: LineError| match e {
             LineError::Refused(r) => r.to_string(),

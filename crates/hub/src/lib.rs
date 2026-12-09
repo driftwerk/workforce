@@ -140,6 +140,8 @@ pub mod desk_memory;
 #[cfg(feature = "postgres")]
 pub mod desk_memory_index;
 #[cfg(feature = "postgres")]
+pub(crate) mod desk_memory_relay;
+#[cfg(feature = "postgres")]
 pub(crate) mod desk_pickup;
 #[cfg(feature = "postgres")]
 pub(crate) mod desk_pool;

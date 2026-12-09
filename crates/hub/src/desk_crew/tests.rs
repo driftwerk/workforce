@@ -370,6 +370,24 @@ pub(crate) async fn machine_desk(pool: workforce_postgres::PostgresPool, dir: &P
     .await
 }
 
+/// [`machine_desk`] whose hub says it may be a machine's, as a real
+/// machine's does: its sessions' memory is the person's own computer's.
+pub(crate) async fn machine_desk_kept_elsewhere(
+    pool: workforce_postgres::PostgresPool,
+    dir: &Path,
+) -> Desk {
+    let cli = fake_cli(dir);
+    let mut options = Options {
+        bosses: workforce_desk::grant::BossOptions {
+            machine: true,
+            ..Default::default()
+        },
+        ..options(dir, cli.clone(), cli)
+    };
+    options.memory.machine = true;
+    desk_on(pool, options, Default::default()).await
+}
+
 async fn desk_as(
     pool: workforce_postgres::PostgresPool,
     dir: &Path,

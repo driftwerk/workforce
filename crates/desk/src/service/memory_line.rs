@@ -13,9 +13,10 @@
 //! while memory is paused still searches what was kept within its reach.
 //! Forgetting is what takes rows out of reach.
 //!
-//! On a hub that may be a machine's both are refused: the groups that
-//! bound a session's reach are kept by the Desk that drives it, not there,
-//! until groups are granted to machines. It fails closed: only a hub
+//! On a hub that may be a machine's both are carried to the person's own
+//! computer ([`crate::memory::carried`]), which keeps the groups that bound
+//! a session's reach, and answered there; with nothing to carry them, they
+//! are refused. It fails closed: only a hub
 //! Desk's helper wrote `[desk] machine = false` for, with nothing else of a
 //! machine's about it (`agents = false`, `restore = "auto"`), is the
 //! person's own computer (`MemoryOptions::machine`, set by the hub).
@@ -223,9 +224,24 @@ impl Desk {
         limit: usize,
     ) -> Result<Value, String> {
         let reader = self.session_reader(caller).await?;
+        self.recall_as(caller, &reader, query, reach, kinds, limit)
+            .await
+    }
+
+    /// `recall` for the session `caller` read as `reader`: one on this
+    /// computer, or one on a machine whose call Desk carried here.
+    pub(super) async fn recall_as(
+        &self,
+        caller: Uuid,
+        reader: &Reader,
+        query: String,
+        reach: Option<Reach>,
+        kinds: Option<Vec<PassageKind>>,
+        limit: usize,
+    ) -> Result<Value, String> {
         let found = self
             .memory_recall(
-                &reader,
+                reader,
                 &Recall {
                     q: query,
                     reach,
@@ -292,6 +308,16 @@ impl Desk {
         reference: String,
     ) -> Result<Value, String> {
         let reader = self.session_reader(caller).await?;
+        self.recall_read_as(caller, &reader, reference).await
+    }
+
+    /// `recall_read` for the session `caller` read as `reader`.
+    pub(super) async fn recall_read_as(
+        &self,
+        caller: Uuid,
+        reader: &Reader,
+        reference: String,
+    ) -> Result<Value, String> {
         // The ref as it parsed, never the caller's own text: that is a
         // model's, of any length, and may hold anything.
         let reference = match parse_reference(&reference) {
@@ -299,7 +325,7 @@ impl Desk {
             Some((false, id)) => format!("x-{id}"),
             None => MALFORMED.to_string(),
         };
-        match self.recall_read_in(caller, &reader, &reference).await {
+        match self.recall_read_in(caller, reader, &reference).await {
             Ok(read) => Ok(read),
             Err(Some(said)) => Err(said),
             Err(None) => {

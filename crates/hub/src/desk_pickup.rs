@@ -194,6 +194,48 @@ impl<C: Ticketed, A> Drop for Forgotten<'_, C, A> {
     }
 }
 
+/// The calls the person's own computer served for machines: each served
+/// once, and none while every id kept is still within its window, so none
+/// is forgotten early.
+pub(crate) struct ServedOnce {
+    served: Mutex<HashMap<Uuid, Instant>>,
+    keep_for: Duration,
+    most: usize,
+}
+
+/// Whether a call may be served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fresh {
+    Yes,
+    Served,
+    Full,
+}
+
+impl ServedOnce {
+    /// Each id kept `keep_for`, `most` at once.
+    pub(crate) fn new(keep_for: Duration, most: usize) -> Self {
+        Self {
+            served: Mutex::default(),
+            keep_for,
+            most,
+        }
+    }
+
+    /// Whether call `id` may be served now: noted as served when it may.
+    pub(crate) fn first_time(&self, id: Uuid) -> Fresh {
+        let mut served = self.served.lock();
+        served.retain(|_, at| at.elapsed() < self.keep_for);
+        if served.contains_key(&id) {
+            return Fresh::Served;
+        }
+        if served.len() >= self.most {
+            return Fresh::Full;
+        }
+        served.insert(id, Instant::now());
+        Fresh::Yes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

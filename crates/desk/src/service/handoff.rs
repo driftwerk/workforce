@@ -1249,7 +1249,13 @@ impl Desk {
             return Err(crate::memory::MACHINE_HANDOFF.into());
         }
         let reader = self.session_reader(caller).await?;
-        let Reader::Session { group, .. } = &reader else {
+        self.brief_as(caller, &reader).await
+    }
+
+    /// `brief` for the session `caller` read as `reader`: one on this
+    /// computer, or one on a machine whose call Desk carried here.
+    pub(super) async fn brief_as(&self, caller: Uuid, reader: &Reader) -> Result<Value, String> {
+        let Reader::Session { group, .. } = reader else {
             return Err("Desk doesn't know this session.".into());
         };
         let kept = self.0.store.lineage_brief(caller).await.map_err(|e| {

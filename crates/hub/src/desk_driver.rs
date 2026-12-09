@@ -1285,6 +1285,19 @@ pub async fn mount(
         }
     };
     let app = app.merge(crate::gateway::hardened(issues_routes));
+    // Sessions' Desk memory on a machine: through Desk on the person's Mac.
+    let memory_routes = match is_machine(&config.desk) {
+        true => {
+            let memory = crate::desk_memory_relay::MachineMemory::new(Arc::clone(&crew.native));
+            desk.carried_with(Arc::clone(&memory) as _);
+            crate::desk_memory_relay::machine_routes(Arc::clone(state), memory)
+        }
+        false => crate::desk_memory_relay::home_routes(
+            Arc::clone(state),
+            crate::desk_memory_relay::HomeMemory::new(desk.clone()),
+        ),
+    };
+    let app = app.merge(crate::gateway::hardened(memory_routes));
     let app = app.merge(crate::desk_ticket_files::install(Arc::clone(&board_sync)));
     let app = app.merge(crate::desk_ticket_comments::install(Arc::clone(
         &board_sync,
