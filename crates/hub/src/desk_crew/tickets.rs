@@ -68,10 +68,11 @@ not said) and needs (keys of tickets it needs done first). For work of a plan, u
 
 pub const DELETE_DESCRIPTION: &str =
     "Delete a ticket on one of Desk's own boards for good (ticket, \
-its key). It can't be undone, so it is always the person's yes: it becomes a card they accept or \
-dismiss. To set one aside, move it to dropped instead (crew.move_ticket).";
+its key). It can't be undone, so below Act fully it is the person's yes: it becomes a card they \
+accept or dismiss; at Act fully it is done at once and kept in the audit. To set one aside, move \
+it to dropped instead (crew.move_ticket).";
 
-/// Why a delete is always the person's yes.
+/// Why a delete is the person's yes below Act fully.
 pub(crate) const DELETE_WHY: &str =
     "deleting a ticket can't be undone, so it's the person's yes: they delete it with one click";
 
@@ -954,9 +955,13 @@ impl CrewHub {
                         })
                     }
                     TicketChange::Delete => {
-                        // The person's yes on the card: never a boss's,
-                        // whatever path it takes.
-                        if by.party.kind != PartyKind::You {
+                        // The person's yes on the card, or a boss at Act
+                        // fully's own (audited here, as every ticket
+                        // change is): never another boss's, whatever path
+                        // it takes.
+                        let unbound = by.party.kind == PartyKind::Manager
+                            && self.desk.boss_unbound(&by.party.id);
+                        if by.party.kind != PartyKind::You && !unbound {
                             return Err(format!("Only the person deletes a ticket: {DELETE_WHY}."));
                         }
                         self.desk.delete_ticket(id, &by).await.map_err(plain)?;

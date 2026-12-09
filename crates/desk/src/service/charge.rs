@@ -952,6 +952,46 @@ impl Desk {
         self.boss_judges(id, &pending, boss)
     }
 
+    /// Which of the three things that stay checked at Act fully the reason
+    /// `why` Desk's own check gives for refusing a call ([`charge::answerable`])
+    /// says: it reads secrets or credentials, sends data somewhere new, or
+    /// changes an agent's own settings or limits.
+    fn risk_in(why: &str) -> Option<&'static str> {
+        use crate::computer::boss::{SECRETS, SETTINGS};
+        use crate::never::Never;
+        if why == SECRETS || why == Never::Secrets.why() {
+            Some("it reads secrets or credentials")
+        } else if why == SETTINGS || why == Never::OwnLimits.why() {
+            Some("it changes an agent's own settings or limits")
+        } else if why == Never::WaysOut.why() || why.contains("sends ") {
+            Some("it sends data somewhere new")
+        } else {
+            None
+        }
+    }
+
+    /// Why `id`'s open request `approval` is one a boss acting fully still
+    /// has checked by its model, though everything else is allowed at once:
+    /// it reads or exports secrets or credentials (a vault read, an
+    /// `.env`-type file), sends data off the person's machines to somewhere
+    /// new, or changes an agent's own settings or permissions. None for any
+    /// other, and for one Desk can't read.
+    pub fn risk_why(&self, id: Uuid, approval: Uuid, boss: &str) -> Option<String> {
+        if self.touches_agent_settings(id, approval) {
+            return Some("it changes an agent's own settings or limits".into());
+        }
+        let pending = self.pending_of(id, approval)?;
+        if pending
+            .request
+            .as_ref()
+            .is_some_and(|r| mcp_secret_tool(&r.tool))
+        {
+            return Some("it reads secrets or credentials".into());
+        }
+        let why = self.boss_judges(id, &pending, boss).err()?;
+        Self::risk_in(&why.0).map(str::to_string)
+    }
+
     /// Whether `id` may be run by a boss served from a grant: it isn't
     /// running, or its CLI was launched with the pre-tool hook that fails
     /// closed. One already running with the person's hook (which lets a
@@ -992,6 +1032,7 @@ impl Desk {
         if !crate::grant::is_served(&boss) {
             return None;
         }
+        let own_machine = crate::grant::is_home(&boss) && self.full_of(&boss).unbound;
         let pending = crate::model::PendingApproval {
             id: Uuid::nil(),
             tool: tool.to_string(),
@@ -1012,7 +1053,17 @@ impl Desk {
             cli_session: None,
         };
         let why = self.boss_judges(id, &pending, &boss).err()?;
-        Some(match self.served_asks(id, &boss, mode) {
+        // The person's own machine at Act fully: only what reads secrets,
+        // sends data somewhere new or changes an agent's own settings is
+        // held for its boss ([`Self::risk_why`]). The rest runs where the
+        // session's mode doesn't ask; where it asks, it is asked of the
+        // boss as any request, which allows it at once unless the person
+        // has standing directives.
+        let asks = self.served_asks(id, &boss, mode);
+        if own_machine && !asks && Self::risk_in(&why.0).is_none() && !mcp_secret_tool(tool) {
+            return None;
+        }
+        Some(match asks {
             true => ServedCheck::Ask(format!(
                 "A boss on another hub runs this session, and this call {}: its boss decides it.",
                 why.0
@@ -1383,6 +1434,16 @@ impl Desk {
                 .clone()
                 .is_some_and(|j| j.holds(boss, id))
     }
+}
+
+/// Whether `tool` is a vault or secrets tool of an MCP server: reading
+/// what credentials are kept in.
+fn mcp_secret_tool(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    t.starts_with("mcp__")
+        && ["vault", "secret", "credential"]
+            .iter()
+            .any(|w| t.contains(w))
 }
 
 /// What a served session's tool call Desk doesn't judge safe meets

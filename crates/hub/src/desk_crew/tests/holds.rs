@@ -16,7 +16,7 @@ use workforce_desk::crew::Party;
 
 use super::super::actions::{Action, Target, READ_NOT_DENIED};
 use super::super::items::{ASK, HOLD_ASKS};
-use super::decides_at_once::{asked, behavior, calls_about, decides, THEIRS};
+use super::decides_at_once::{asked, behavior, calls_about, decides, directed, THEIRS};
 use super::silent_waits::stopped;
 use super::*;
 
@@ -215,6 +215,7 @@ async fn a_read_during_a_hold_is_allowed_and_a_write_is_still_denied() {
             home: base.clone(),
             ..Default::default()
         });
+        directed(&d).await;
         // A boss that would deny whatever the held session asks.
         decides(
             &llm,

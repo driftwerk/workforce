@@ -23,7 +23,7 @@ use workforce_desk::LineSender;
 
 use super::super::actions::{Action, Target};
 use super::super::assignments::{Declared, Order};
-use super::decides_at_once::{calls_about, decides, THEIRS};
+use super::decides_at_once::{calls_about, THEIRS};
 use super::*;
 
 const ACT: &str = "[oversight]\nenabled = true\nlevel = \"act\"\nact = { nudge = true }\n";
@@ -647,7 +647,6 @@ async fn a_request_on_a_release_another_session_holds_is_allowed_at_act_fully() 
             home: base.clone(),
             ..Default::default()
         });
-        decides(&llm, "release=4", "ALLOW: it runs the release Sam ordered").await;
         eventually("Desk to know it is unbound", async || {
             d.boss_unbound("desk").then_some(())
         })
@@ -674,10 +673,9 @@ async fn a_request_on_a_release_another_session_holds_is_allowed_at_act_fully() 
             decided["hookSpecificOutput"]["decision"]["behavior"], "allow",
             "{decided}"
         );
-        assert_eq!(
-            calls_about(&llm, "release=4").await.len(),
-            1,
-            "the boss was asked"
+        assert!(
+            calls_about(&llm, "release=4").await.is_empty(),
+            "allowed at once, with no decision call"
         );
     })
     .await;

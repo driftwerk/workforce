@@ -6,7 +6,7 @@
 //! branch) always reaches the boss's own decision.
 
 use super::act_fully::git;
-use super::decides_at_once::{asked, behavior, calls_about, decides, THEIRS};
+use super::decides_at_once::{asked, behavior, calls_about, decides, directed, THEIRS};
 use super::*;
 
 /// Its verdicts' call, as the boss's model is given it.
@@ -41,6 +41,7 @@ async fn a_standing_verdict_allows_its_class_at_once_and_never_a_push_to_main() 
             home: base.clone(),
             ..Default::default()
         });
+        directed(&d).await;
         decides(
             &llm,
             STANDING,
@@ -123,6 +124,7 @@ async fn a_standing_verdict_gives_way_to_the_person_a_hold_a_conditional_directi
             home: base.clone(),
             ..Default::default()
         });
+        directed(&d).await;
         decides(&llm, STANDING, "commit: allow ordinary work on its branch").await;
         decides(&llm, "git commit -m", "ALLOW: its own work").await;
         eventually("Desk to know it is unbound", async || {
@@ -371,6 +373,8 @@ async fn a_push_straight_to_a_default_branch_github_protects_is_allowed_at_once(
             assert!(calls_about(&llm, command).await.is_empty(), "{command}");
         }
 
+        // With a standing directive every request is the boss's to decide.
+        directed(&d).await;
         for (name, command, what) in [
             ("web", "git push origin HEAD:release-2026", "a release branch"),
             ("open", "git push origin HEAD:main", "an unprotected default branch"),

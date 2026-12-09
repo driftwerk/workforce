@@ -1,9 +1,15 @@
-//! At Act fully the boss decides every permission request a session it
-//! oversees asks, at once: the moment one shows, the hub makes one focused
-//! call to the boss's own model with the whole request (never clipped), the
-//! session's purpose, account and last reply, and the person's preferences.
-//! It answers allow, deny (saying what to do instead) or ask the person.
-//! No work turn, check-in or threshold stands before it.
+//! At Act fully every permission request a session it oversees asks is
+//! decided at once. A plain one is allowed with no model call, its reason
+//! kept in the audit ([`ACT_FULLY_ALLOWS`]). Only these go to the boss's own
+//! model: a request that reads secrets or credentials, sends data somewhere
+//! new, or changes an agent's own settings ([`workforce_desk::Desk::risk_why`]);
+//! any request while the person has standing directives (the boss decides
+//! it by them); and any request of a held session. For those, the moment one
+//! shows, the hub makes one focused call to the boss's own model with the
+//! whole request (never clipped), the session's purpose, account and last
+//! reply, and the person's preferences. It answers allow, deny (saying what
+//! to do instead) or ask the person. No work turn, check-in or threshold
+//! stands before it.
 //!
 //! - Allowed or denied, it is done as the boss (`perform`), a decision with
 //!   its reason; a deny's reason reaches the session, which goes on.
@@ -109,6 +115,10 @@ ASK: <the question for the person, one sentence>");
 
 /// Why a request that only reads is allowed without a decision call.
 pub(crate) const ONLY_READS: &str = "it only reads, and a hold stops new work, never reading";
+
+/// Why a plain request is allowed without a decision call at Act fully.
+pub(crate) const ACT_FULLY_ALLOWS: &str =
+    "Act fully allows it: it reads no secrets, sends nothing somewhere new and changes no agent's own settings";
 
 /// What the boss decided of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -632,7 +642,7 @@ impl CrewHub {
         // with (Codex's, Devin's: [`workforce_desk::engine::boss_safe`]) in
         // a session such a boss runs are the person's (Desk takes no other
         // answer to them).
-        if let Some(why) = kept_from(workforce_desk::grant::is_served(&boss), view.engine) {
+        if let Some(why) = kept_from(&boss, view.engine) {
             return waits(why);
         }
         if !p.answerable {
@@ -923,6 +933,33 @@ impl CrewHub {
             .then(|| Verdict::Allow(workforce_desk::plan::PUSH_ALLOWED.into()))
     }
 
+    /// What `view`'s plain request is at Act fully under `boss`: allowed
+    /// at once, with no decision call, its reason kept in the audit. None,
+    /// so the boss's model decides it, when it is one of the three things
+    /// that stay checked (`risky`: secrets or credentials, data sent
+    /// somewhere new, an agent's own settings), when the person has
+    /// standing directives (it is the boss's to decide by them), or when
+    /// the session is held (a hold stops new work).
+    async fn own_allow(
+        &self,
+        view: &SessionView,
+        boss: &str,
+        risky: Option<&str>,
+    ) -> Option<Verdict> {
+        // Another person's boss on another hub stays strict: each request
+        // of its sessions is decided by its own model.
+        let others =
+            workforce_desk::grant::is_served(boss) && !workforce_desk::grant::is_home(boss);
+        if others
+            || risky.is_some()
+            || !matches!(self.hold_on(view.id).await, Ok(None))
+            || self.desk.directed(boss).await
+        {
+            return None;
+        }
+        Some(Verdict::Allow(ACT_FULLY_ALLOWS.into()))
+    }
+
     /// The boss's decision on `view`'s request `p`, done.
     async fn decide_request(
         self: &Arc<Self>,
@@ -948,35 +985,42 @@ impl CrewHub {
         let mut undecided = Undecided::Passing;
         // A request that only reads is allowed with no call, whatever
         // holds the session: a hold stops new work, never reading.
-        let reads = read_only_in(&view.cwd, p);
+        let only_reads = read_only_in(&view.cwd, p);
         // What kind of step it is, and whether it pushes straight to a
         // default branch GitHub requires pull requests for, however it is
         // run (`git -C`, a shell): git and GitHub are asked off the async
-        // workers.
-        let (class, past) = match reads {
-            true => (Class::Other, false),
-            false => {
-                let (desk, id, approval, boss) =
-                    (self.desk.clone(), view.id, p.id, boss.to_string());
-                tokio::task::spawn_blocking(move || {
-                    let class = desk.request_class(id, approval, &boss);
-                    let past =
-                        class != Class::GhPrMerge && desk.request_pushes_a_default(id, approval);
-                    (class, past)
-                })
-                .await
-                .unwrap_or((Class::Other, false))
-            }
+        // workers. And whether it is one of the three things the boss's
+        // model still checks at Act fully: secrets or credentials (a read
+        // of them too), a way out, an agent's own settings.
+        let (class, past, risky) = {
+            let (desk, id, approval, boss) = (self.desk.clone(), view.id, p.id, boss.to_string());
+            tokio::task::spawn_blocking(move || {
+                let risky = desk.risk_why(id, approval, &boss);
+                if only_reads && risky.is_none() {
+                    return (Class::Other, false, None);
+                }
+                let class = desk.request_class(id, approval, &boss);
+                let past = class != Class::GhPrMerge && desk.request_pushes_a_default(id, approval);
+                (class, past, risky)
+            })
+            .await
+            .unwrap_or((Class::Other, false, None))
         };
+        let reads = only_reads && risky.is_none();
         let mut decided = match (reads, class) {
             (true, _) => Some(Verdict::Allow(ONLY_READS.into())),
             (false, Class::GhPrMerge) => self.own_merge(view, p, boss).await,
             (false, _) if past => self.own_push(boss).await,
-            (false, _) => self
-                .standing_allow(&decider, view, class, boss, slot, cancel)
-                .await
-                .map(Verdict::Allow),
+            (false, _) => match self.own_allow(view, boss, risky.as_deref()).await {
+                Some(v) => Some(v),
+                None => self
+                    .standing_allow(&decider, view, class, boss, slot, cancel)
+                    .await
+                    .map(Verdict::Allow),
+            },
         };
+        // Allowed by default at Act fully (no call, nothing asked of a home).
+        let defaulted = matches!(&decided, Some(Verdict::Allow(w)) if w == ACT_FULLY_ALLOWS);
         let prompt = match decided {
             Some(_) => None,
             None => Some(
@@ -1133,10 +1177,13 @@ impl CrewHub {
             // same: only budget, audit and Stop hold it back. As Desk sends
             // it (`perform`), so it is judged here: a boss served from a
             // grant or relayed from a home is never one of this hub's
-            // overseers, and its stays the person's.
-            let lifted = self
-                .overseer_named(boss)
-                .is_some_and(|(s, o)| self.unbound_given(s.agent_id.as_str(), &o));
+            // overseers, and its stays the person's, unless it was allowed
+            // by default (the person's own boss on their own machine at Act
+            // fully, whose home isn't asked, so its jobs aren't known).
+            let lifted = defaulted
+                || self
+                    .overseer_named(boss)
+                    .is_some_and(|(s, o)| self.unbound_given(s.agent_id.as_str(), &o));
             let conflict = Box::pin(self.request_conflict(boss, view.id, p, home.as_deref()))
                 .await
                 .filter(|_| !lifted);
@@ -1584,9 +1631,14 @@ fn seen_whole(p: &PendingApproval) -> bool {
 }
 
 /// Why a request of `engine`'s, in a session a boss runs, is the person's
-/// when that boss is on another hub (`served`): an engine such a boss
-/// can't be trusted with ([`workforce_desk::engine::boss_safe`]).
-fn kept_from(served: bool, engine: workforce_desk::engine::Engine) -> Option<String> {
+/// when that boss is on another hub (`boss` is served from a grant): an
+/// engine such a boss can't be trusted with
+/// ([`workforce_desk::engine::boss_safe`]). The person's own boss on one of
+/// their own machines (`home/<agent>`), at Act fully as the caller has
+/// checked, is theirs to trust with every engine; only another person's is
+/// kept.
+fn kept_from(boss: &str, engine: workforce_desk::engine::Engine) -> Option<String> {
+    let served = workforce_desk::grant::is_served(boss) && !workforce_desk::grant::is_home(boss);
     (served && !workforce_desk::engine::boss_safe(engine)).then(|| {
         format!(
             "{}'s requests in a session run from another hub are yours",
@@ -1672,17 +1724,22 @@ mod tests {
 
     #[test]
     fn a_boss_on_another_hub_decides_claudes_requests_only() {
-        assert_eq!(kept_from(true, Engine::Claude), None);
+        assert_eq!(kept_from("driftwerk/allan", Engine::Claude), None);
         assert_eq!(
-            kept_from(true, Engine::Codex).as_deref(),
+            kept_from("driftwerk/allan", Engine::Codex).as_deref(),
             Some("Codex's requests in a session run from another hub are yours")
         );
         assert_eq!(
-            kept_from(true, Engine::Devin).as_deref(),
+            kept_from("driftwerk/allan", Engine::Devin).as_deref(),
             Some("Devin's requests in a session run from another hub are yours")
         );
         for engine in [Engine::Claude, Engine::Codex, Engine::Devin] {
-            assert_eq!(kept_from(false, engine), None, "{engine:?}, a boss here");
+            assert_eq!(kept_from("desk", engine), None, "{engine:?}, a boss here");
+            assert_eq!(
+                kept_from("home/sarah", engine),
+                None,
+                "{engine:?}, the person's own boss on their own machine"
+            );
         }
     }
 

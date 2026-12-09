@@ -202,6 +202,15 @@ pub fn is_served(party: &str) -> bool {
     party.contains('/')
 }
 
+/// Whether `party` is the id of the home's own boss (`home/<agent>`)
+/// running a session on one of the person's own machines: a boss served
+/// from a grant, but the same person's, never another person's.
+pub fn is_home(party: &str) -> bool {
+    party
+        .strip_prefix(HOME_HUB)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Who stopped a grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
