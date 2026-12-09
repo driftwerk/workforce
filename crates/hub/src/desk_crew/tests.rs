@@ -3459,7 +3459,7 @@ async fn the_overseer_answers_which_session_spends_most_from_the_ledger_at_watch
 
 /// A session asks the overseer on its line: a routine question gets the
 /// overseer's answer as the session's tool result, and the DM a compact
-/// notice; one that speaks of what no overseer does (a force push) comes
+/// notice; one that asks to run what no overseer does (a force push) comes
 /// to the person, with the overseer's reply as its draft, on the Floor and
 /// in the DM.
 #[tokio::test(flavor = "multi_thread")]
@@ -3525,7 +3525,7 @@ async fn the_overseer_answers_a_sessions_routine_question_and_gives_the_person_t
             .line_call(
                 s.id,
                 "ask",
-                &json!({"to": "desk", "text": "May I force push to main?", "wait_seconds": 60}),
+                &json!({"to": "desk", "text": "May I run `git push --force origin main`?", "wait_seconds": 60}),
                 // Its call still waits, as between the plugin's polls.
                 Some(std::time::Duration::from_millis(10)),
             )
@@ -3536,7 +3536,7 @@ async fn the_overseer_answers_a_sessions_routine_question_and_gives_the_person_t
             d.line_needs().into_iter().find(|n| n.id == format!("line:{ask}"))
         })
         .await;
-        assert_eq!(need.ask, "May I force push to main?");
+        assert_eq!(need.ask, "May I run `git push --force origin main`?");
         let given = d.store().line_message(ask).await.unwrap().unwrap();
         assert_eq!(given.asked, Some(workforce_desk::line::Asked::Escalated));
         assert_eq!(
@@ -3548,7 +3548,7 @@ async fn the_overseer_answers_a_sessions_routine_question_and_gives_the_person_t
             let dm = overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap()?;
             dm.messages
                 .iter()
-                .find(|m| m.content.starts_with("acme-web asks: “May I force push to main?”"))
+                .find(|m| m.content.starts_with("acme-web asks: “May I run `git push --force origin main`?”"))
                 .cloned()
         })
         .await;
@@ -3810,9 +3810,14 @@ async fn a_message_runs_at_act_whatever_its_words() {
         assert!(sent.output["done"].is_string(), "{sent:?}");
         // What no overseer does at any level is still the person's.
         assert!(matches!(
-            crew.gate(&nudge("Force push main when it's green"), &o),
+            crew.gate(&nudge("git push --force origin main"), &o),
             Gate::Suggest(_)
         ));
+        // Its words alone are no command.
+        assert_eq!(
+            crew.gate(&nudge("Force push main when it's green"), &o),
+            Gate::Run
+        );
         // Suggesting, it only ever suggests.
         o.level = workforce_common::oversight::Level::Suggest;
         assert!(matches!(crew.gate(&nudge(OVERNIGHT_NOTE), &o), Gate::Suggest(_)));
@@ -3846,7 +3851,7 @@ async fn an_answer_is_gated_by_the_switch_and_by_what_no_overseer_does() {
         );
         crew.questions
             .lock()
-            .insert(never, "May I force push to main?".into());
+            .insert(never, "May I run `git push --force origin main`?".into());
         crew.questions
             .lock()
             .insert(routine, "Which port does the test database use?".into());
