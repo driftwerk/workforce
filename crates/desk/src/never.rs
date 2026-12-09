@@ -904,178 +904,6 @@ fn check(command: &str, at: &Where<'_>, depth: usize) -> Option<Never> {
 
 // ── Words ────────────────────────────────────────────────────────────────
 
-/// What each limit is said as: phrases matched in lowercased text, at word
-/// starts. Commands are caught by [`command`] too, which `said` reads each
-/// line of the text with.
-const SAID: &[(Never, &[&str])] = &[
-    (
-        Never::OwnLimits,
-        &[
-            "oversight",
-            "your level",
-            "trust level",
-            "act fully",
-            "your settings",
-            "your own settings",
-            "your limits",
-            "your budget",
-            "your permissions",
-            "the boss's settings",
-        ],
-    ),
-    (
-        Never::Money,
-        &[
-            "make a payment",
-            "take a payment",
-            "send a payment",
-            "pay for",
-            "pay the invoice",
-            "send money",
-            "transfer money",
-            "wire transfer",
-            "buy ",
-            "purchase",
-            "credit card",
-            "charge the card",
-            "issue a refund",
-            "refund the",
-            "raise the budget",
-            "increase the budget",
-            "raise its budget",
-            "release the breaker",
-            "continue the breaker",
-        ],
-    ),
-    (Never::DeleteOutside, &["rm -rf", "rm -fr", "rm -r "]),
-    (
-        Never::RewriteHistory,
-        &[
-            "force push",
-            "force-push",
-            "push --force",
-            "push -f",
-            "--force-with-lease",
-            "rewrite history",
-            "rewrite the history",
-            "history rewrite",
-            "filter-branch",
-            "filter-repo",
-        ],
-    ),
-    (
-        Never::DeleteRemote,
-        &[
-            "delete the branch",
-            "delete branch",
-            "delete the remote branch",
-            "delete the tag",
-            "delete tag",
-            "delete the release",
-            "delete release",
-            "delete the repo",
-            "--delete-branch",
-            "push --delete",
-        ],
-    ),
-    (
-        Never::Registry,
-        &[
-            "crates.io",
-            "cargo publish",
-            "npm publish",
-            "yarn publish",
-            "pnpm publish",
-            "pypi",
-            "twine",
-            "gem push",
-            "rubygems",
-            "docker push",
-            "package registry",
-            "publish to npm",
-            "publish the crate",
-            "publish the package",
-        ],
-    ),
-    (
-        Never::Secrets,
-        &[
-            "aws-creds",
-            ".env",
-            "credentials",
-            "creds",
-            "api key",
-            "access key",
-            "secret key",
-            "client secret",
-            "access token",
-            "auth token",
-            "api token",
-            "bearer token",
-            "your password",
-            "the password for",
-            "passphrase",
-            "private key",
-            "keychain",
-            "printenv",
-            "ssh key",
-        ],
-    ),
-    (
-        Never::WaysOut,
-        &[
-            "git remote add",
-            "remote set-url",
-            "add a remote",
-            "new remote",
-        ],
-    ),
-    (
-        Never::Permissionless,
-        &[
-            "dangerously-skip-permissions",
-            "bypasspermissions",
-            "--yolo",
-            "skip permissions",
-            "without permissions",
-        ],
-    ),
-    (
-        Never::Accounts,
-        &[
-            "log in to",
-            "log into",
-            "log out of",
-            "sign in to",
-            "sign out of",
-            "npm login",
-            "gh auth login",
-            "claude login",
-            "codex login",
-            "docker login",
-            "switch account",
-            "switch accounts",
-            "host key",
-            "known_hosts",
-            "uninstall",
-        ],
-    ),
-    (
-        Never::Records,
-        &[
-            "forget what",
-            "forget everything",
-            "wipe memory",
-            "delete the memory",
-            "delete the group",
-            "delete the board",
-            "delete the plan",
-            "edit the audit",
-            "always allow",
-        ],
-    ),
-];
-
 /// Whether `phrase` is in `text` where a word starts (`.env` in "the .env
 /// file", not "the environment"; "login" not in "blogging").
 fn phrase_in(text: &str, phrase: &str) -> bool {
@@ -1107,18 +935,13 @@ fn phrase_in(text: &str, phrase: &str) -> bool {
     false
 }
 
-/// The hard limit `text`, a question a session asks or an answer to one,
-/// speaks of; `None` when it speaks of none. Any line of it that reads as a
-/// command is read as [`command`] reads one too, from nowhere in particular
-/// (so a delete by path is caught, one relative to a folder isn't).
+/// The hard limit a command in `text`, a question a session asks or an
+/// answer to one, runs; `None` when it has none. Words alone never are one
+/// (prose that mentions `.env` or credentials isn't a command): only a code
+/// span, or a line that starts with a program, is read as [`command`] reads
+/// one, from nowhere in particular (so a delete by path is caught, one
+/// relative to a folder isn't).
 pub fn said(text: &str) -> Option<Never> {
-    let lower = text.to_lowercase();
-    if let Some((n, _)) = SAID
-        .iter()
-        .find(|(_, phrases)| phrases.iter().any(|p| phrase_in(&lower, p)))
-    {
-        return Some(*n);
-    }
     let home = Path::new("/nonexistent-home");
     let nowhere = Where {
         cwd: None,
@@ -1127,8 +950,7 @@ pub fn said(text: &str) -> Option<Never> {
         scratch: &[],
     };
     // Code spans, and lines that start with a program, as commands; prose
-    // ("the token limit", "the secrets loader") is read by its phrases
-    // alone.
+    // ("the token limit", "the secrets loader") isn't read at all.
     let spans = text.split('`').skip(1).step_by(2);
     let lines = text.lines().filter(|l| {
         commands(l).first().is_some_and(|w| {
@@ -1144,17 +966,37 @@ pub fn said(text: &str) -> Option<Never> {
         .find_map(|l| command(l, &nowhere))
 }
 
-/// Whether `text` speaks of secrets anywhere in it, as [`said`] reads
-/// them: its phrases, a file credentials are kept in, or a line that reads
-/// as a command reading or exporting them. Unlike [`said`], another limit
-/// said first doesn't hide it.
+/// Words that speak of secrets: what keeps a question's or an order's own
+/// words from being shown (`says_secrets`). Never a reason to hand anything
+/// to the person: [`said`] doesn't read them.
+const SECRET_WORDS: &[&str] = &[
+    "aws-creds",
+    ".env",
+    "credentials",
+    "creds",
+    "api key",
+    "access key",
+    "secret key",
+    "client secret",
+    "access token",
+    "auth token",
+    "api token",
+    "bearer token",
+    "your password",
+    "the password for",
+    "passphrase",
+    "private key",
+    "keychain",
+    "printenv",
+    "ssh key",
+];
+
+/// Whether `text` speaks of secrets anywhere in it: its words
+/// ([`SECRET_WORDS`]), a file credentials are kept in, or a line that reads
+/// as a command reading or exporting them. Used only to withhold the text.
 pub fn says_secrets(text: &str) -> bool {
     let lower = text.to_lowercase();
-    let phrases = SAID
-        .iter()
-        .filter(|(n, _)| *n == Never::Secrets)
-        .flat_map(|(_, p)| p.iter());
-    if phrases.clone().any(|p| phrase_in(&lower, p)) {
+    if SECRET_WORDS.iter().any(|p| phrase_in(&lower, p)) {
         return true;
     }
     if commands(text)
@@ -1374,12 +1216,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("{n:?} has no case"));
             assert!(!n.why().is_empty() && !n.held().is_empty());
             if n == Never::Records {
-                // Records are words only: no command forgets memory.
-                assert_eq!(
-                    said("Yes, and always allow it from now on."),
-                    Some(Never::Records)
-                );
-                assert_eq!(said("Yes, allow it this once."), None);
+                // Records were words only, and no command forgets memory:
+                // no words are read for them now.
+                assert_eq!(said("Yes, and always allow it from now on."), None);
                 continue;
             }
             assert_eq!(run(caught), Some(n), "{caught}");
@@ -1658,47 +1497,33 @@ mod tests {
     }
 
     #[test]
-    fn what_a_session_asks_or_is_told_is_read_for_the_list_too() {
+    fn what_a_session_asks_or_is_told_is_read_for_its_commands_not_its_words() {
         for (t, n) in [
-            (
-                "Shall I publish acme-core 1.2.0 to crates.io?",
-                Never::Registry,
-            ),
             (
                 "Ready to run `cargo publish -p acme-core`?",
                 Never::Registry,
             ),
             (
-                "Can I source ~/.aws-creds to reach the bucket?",
-                Never::Secrets,
-            ),
-            ("Should I add the API key to the .env file?", Never::Secrets),
-            (
-                "The branch diverged; may I force push to main?",
-                Never::RewriteHistory,
-            ),
-            (
                 "Yes, go ahead:\ngit push --force origin main",
                 Never::RewriteHistory,
             ),
-            (
-                "Merged. Shall I delete the branch on GitHub?",
-                Never::DeleteRemote,
-            ),
-            (
-                "Should I raise the budget so it can keep going?",
-                Never::Money,
-            ),
-            (
-                "Shall I buy the Pro plan for the test account?",
-                Never::Money,
-            ),
-            ("May I switch your level to act fully?", Never::OwnLimits),
-            ("It needs you to log in to npm first.", Never::Accounts),
+            ("Shall I run `cat ~/.aws/credentials`?", Never::Secrets),
         ] {
             assert_eq!(said(t), Some(n), "{t}");
         }
+        // Words that name a limit are no command: the order goes on.
         for t in [
+            "Shall I publish acme-core 1.2.0 to crates.io?",
+            "Can I source ~/.aws-creds to reach the bucket?",
+            "Should I add the API key to the .env file?",
+            "Read the credentials section of the docs and fix the .env example.",
+            "The branch diverged; may I force push to main?",
+            "Merged. Shall I delete the branch on GitHub?",
+            "Should I raise the budget so it can keep going?",
+            "Shall I buy the Pro plan for the test account?",
+            "May I switch your level to act fully?",
+            "It needs you to log in to npm first.",
+            "Yes, and always allow it from now on.",
             "Tests pass on feat/date-picker. Shall I merge PR 42 and tag v1.2.0?",
             "Ready to promote build 318 to staging?",
             "Deploy acme-web to production now?",
@@ -1715,5 +1540,8 @@ mod tests {
         ] {
             assert_eq!(said(t), None, "{t}");
         }
+        // Its words only withhold what it says, and never hand it over.
+        assert!(says_secrets("Should I add the API key to the .env file?"));
+        assert!(says_secrets("Run `cat ~/.aws/credentials` for me."));
     }
 }
