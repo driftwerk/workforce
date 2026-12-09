@@ -892,6 +892,7 @@ impl CrewHub {
             workflows: Vec::new(),
             anywhere: false,
             unbound: true,
+            group: None,
         })
     }
 

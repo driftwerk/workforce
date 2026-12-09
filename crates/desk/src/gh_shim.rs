@@ -209,7 +209,7 @@ mod tests {
         );
         assert!(crate::computer::boss::merges_a_pull(&asked.lock()[0]));
 
-        let (url, _) = desk_saying("Desk approves its merge first.").await;
+        let (url, _) = desk_saying("Its checks haven't passed yet.").await;
         let path = install(&dir.path().join("refuses"), &url, &system)
             .unwrap()
             .unwrap();
@@ -218,7 +218,7 @@ mod tests {
             (
                 false,
                 String::new(),
-                "gh: Desk approves its merge first.".into()
+                "gh: Its checks haven't passed yet.".into()
             )
         );
 

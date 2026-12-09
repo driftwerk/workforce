@@ -33,7 +33,7 @@
 //!
 //! Whatever the style, an agent that oversees the crew never merges a pull
 //! request: GitHub's merge tool or API, or `gh pr merge` in a command, is
-//! refused (Desk approves; the session whose work it is merges).
+//! refused: the session whose work it is merges it once its checks pass.
 //!
 //! What only reads still runs, and so do writes elsewhere in the agent's own
 //! workspace (its notes, memory and scratch files). Workflow coding steps and

@@ -1164,6 +1164,7 @@ impl CrewHub {
                             workflows: full.workflows.clone(),
                             anywhere: full.anywhere,
                             unbound: self.unbound_given(s.agent_id.as_str(), o),
+                            group: o.scope.group().map(str::to_string),
                         },
                     ))
                 })

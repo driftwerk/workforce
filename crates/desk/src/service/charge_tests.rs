@@ -2002,19 +2002,43 @@ async fn a_review_that_doesnt_start_leaves_no_link_and_no_worktree_it_made() {
     .await;
 }
 
-/// A session's own merge runs while a boss acting fully has it only when
-/// it is pinned to the head that boss's clean review of it is recorded at,
-/// with every check seen passing there, in its repository as its folder's `origin` names it or `-R` does; below
-/// that, or at another head, it is refused before it runs, in a mode that
-/// asks nothing too, saying what is missing. Not while the person is in
-/// it, nor under a boss that doesn't act fully, nor what only reads.
+/// A session's own merge runs while a boss acting fully has it once every
+/// check passed at the head it is pinned to, in its repository as its
+/// folder's `origin` names it or `-R` does, with no review recorded; one
+/// whose checks failed, still run or can't be read is refused before it
+/// runs, in a mode that asks nothing too, saying why. Not while the person
+/// is in it, nor under a boss that doesn't act fully, nor what only reads.
 #[tokio::test]
-async fn a_sessions_own_merge_runs_only_pinned_to_its_bosss_clean_review() {
+async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
-        let d = desk(pool, &base).await;
+        let (head, red, running) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+        let runs = |status: &str, conclusion: &str| {
+            format!(r#"{{"check_runs":[{{"name":"test","status":"{status}","conclusion":{conclusion}}}]}}"#)
+        };
+        let green = r#"{"statuses":[]}"#;
+        let at = |sha: &str, what: &str| format!("repos/acme/web/commits/{sha}/{what}");
+        let answers = [
+            (at(&head, "check-runs?per_page=100"), runs("completed", r#""success""#)),
+            (at(&head, "status"), green.to_string()),
+            (at(&red, "check-runs?per_page=100"), runs("completed", r#""failure""#)),
+            (at(&red, "status"), green.to_string()),
+            (at(&running, "check-runs?per_page=100"), runs("in_progress", "null")),
+            (at(&running, "status"), green.to_string()),
+        ];
+        let tools = gh_answering(
+            &base,
+            &answers
+                .iter()
+                .map(|(e, a)| (e.as_str(), a.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let mut o = options(&base);
+        o.env
+            .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+        let d = desk_on(pool, o).await;
         let call = |command: &str| {
             json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
                 "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": command}})
@@ -2031,13 +2055,11 @@ async fn a_sessions_own_merge_runs_only_pinned_to_its_bosss_clean_review() {
         d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
             .await
             .unwrap();
-        let (head, old) = ("1".repeat(40), "2".repeat(40));
-        let pinned = format!("git push && gh pr merge 7 --squash --match-head-commit {head}");
+        let merge = |sha: &str| format!("git push && gh pr merge 7 --squash --match-head-commit {sha}");
         assert!(
-            !refused(&hook(&d, s.id, call("gh pr merge 7 --squash")).await),
+            !refused(&hook(&d, s.id, call(&merge(&red))).await),
             "she doesn't act fully"
         );
-
         d.set_full(HashMap::from([(
             sarah().id,
             charge::FullGrant {
@@ -2046,50 +2068,47 @@ async fn a_sessions_own_merge_runs_only_pinned_to_its_bosss_clean_review() {
                 ..Default::default()
             },
         )]));
-        let answer = hook(&d, s.id, call(&pinned)).await;
-        assert!(refused(&answer), "{answer}");
-        assert_eq!(
-            why(&answer),
-            crate::plan::own_merge_refused("No review of acme/web#7 is recorded yet.")
+        assert!(
+            !refused(&hook(&d, s.id, call(&merge(&head))).await),
+            "its checks passed at its pin, and no review is recorded"
         );
+        let order = d
+            .store()
+            .item_open(&crate::open_item::NewItem::ask(
+                &sarah().id,
+                crate::open_item::OpenKind::Order,
+                None,
+                "Hold every release until I say so.",
+            ))
+            .await
+            .unwrap();
+        let directed = hook(&d, s.id, call(&merge(&head))).await;
+        assert_eq!(
+            directed["hookSpecificOutput"]["permissionDecision"], "ask",
+            "the person's order is its boss's to apply: {directed}"
+        );
+        assert_eq!(why(&directed), crate::plan::MERGE_DIRECTED);
+        assert_eq!(
+            why(&hook(&d, s.id, call(&merge(&red))).await),
+            crate::plan::merge_refused(&format!("Checks failed on acme/web#7 at {red}: test.")),
+            "a failed check is refused, directed or not"
+        );
+        d.store()
+            .item_close(order.item().id, crate::open_item::ClosedBy::Person, "done")
+            .await
+            .unwrap();
+        assert_eq!(
+            why(&hook(&d, s.id, call(&merge(&red))).await),
+            crate::plan::merge_refused(&format!("Checks failed on acme/web#7 at {red}: test."))
+        );
+        assert!(why(&hook(&d, s.id, call(&merge(&running))).await).contains("still running"));
         let unpinned = hook(&d, s.id, call("gh pr merge 7 --squash")).await;
         assert!(why(&unpinned).contains("--match-head-commit"), "{unpinned}");
-
-        let reviewed = |at: &str, clean: bool| crate::plan::PrReview {
-            boss: sarah().id,
-            pr: crate::plan::PrRef::new("acme", "web", 7),
-            head_sha: at.to_string(),
-            clean,
-            by_session: Uuid::new_v4(),
-            at: Utc::now(),
-            cleared: false,
-        };
-        d.store().pr_review_put(&reviewed(&old, true)).await.unwrap();
-        let stale = hook(&d, s.id, call(&pinned)).await;
+        let other_repo = format!("gh pr merge 7 -R globex/api --match-head-commit {head}");
         assert!(
-            why(&stale).contains(&format!("recorded at {old}, not at {head}")),
-            "{stale}"
-        );
-        d.store().pr_review_put(&reviewed(&head, false)).await.unwrap();
-        assert!(why(&hook(&d, s.id, call(&pinned)).await).contains("asked for changes"));
-
-        d.store().pr_review_put(&reviewed(&head, true)).await.unwrap();
-        let unchecked = hook(&d, s.id, call(&pinned)).await;
-        assert!(
-            why(&unchecked).contains("hasn't seen its checks pass there yet"),
-            "a clean review with no checks seen passing: {unchecked}"
-        );
-        let pr = crate::plan::PrRef::new("acme", "web", 7);
-        assert!(d.store().pr_review_clear(&sarah().id, &pr, &head).await.unwrap());
-        assert!(
-            !refused(&hook(&d, s.id, call(&pinned)).await),
-            "reviewed clean, its checks passing, at its pin"
-        );
-        let other_repo =
-            format!("gh pr merge 7 -R globex/api --match-head-commit {head}");
-        assert!(
-            why(&hook(&d, s.id, call(&other_repo)).await).contains("No review of globex/api#7"),
-            "another repository's #7 has no review"
+            why(&hook(&d, s.id, call(&other_repo)).await)
+                .contains("couldn't read the checks of globex/api#7"),
+            "another repository's #7 has checks GitHub didn't say"
         );
         let by_api = format!("gh pr merge 7 --match-head-commit {head} && gh api -X PUT repos/acme/web/pulls/7/merge");
         assert!(why(&hook(&d, s.id, call(&by_api)).await).contains("GitHub's merge API"));
@@ -2099,11 +2118,11 @@ async fn a_sessions_own_merge_runs_only_pinned_to_its_bosss_clean_review() {
             d.gh_asked(s.id, &token, &format!("gh 'pr' 'merge' '7' '--match-head-commit' '{head}'"))
                 .await,
             Some(None),
-            "a Codex session's gh merges the reviewed head too"
+            "a Codex session's gh merges a head whose checks passed too"
         );
         assert_eq!(
             d.gh_asked(s.id, &token, "gh 'pr' 'merge' '7'").await,
-            Some(Some(crate::plan::own_merge_refused(
+            Some(Some(crate::plan::merge_refused(
                 "It isn't pinned to the head it merges: add --match-head-commit with that head's full commit SHA."
             ))),
             "and is told the same"
