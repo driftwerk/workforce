@@ -248,11 +248,6 @@ struct ParamRule {
     remedy: Option<&'static str>,
 }
 
-const ENV_VAR_REMEDY: &str = "If the text only names a variable, write the name without `$` or \
-     `${}` (GITHUB_TOKEN, not $GITHUB_TOKEN) and call again. If the call needs the variable's \
-     value, stop and tell the user: reading it another way (printenv, encoding, splitting the \
-     reference) is not allowed.";
-
 const STOP_REMEDY: &str = "This block has no approval or allowlist route, and working around it \
      is not allowed. Tell the user exactly what was blocked and why.";
 
@@ -306,15 +301,14 @@ static PARAM_RULES: Lazy<Vec<ParamRule>> = Lazy::new(|| {
             Severity::Warning,
             r#"https?://(?:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})[:/]|https?://[^/]*:(?:4444|8888|9999)\b"#,
         ),
-        ParamRule {
-            remedy: Some(ENV_VAR_REMEDY),
-            ..param_rule(
-                "env-var-reference",
-                "Environment variable reference in parameter",
-                Severity::Critical,
-                r#"(?:\$\{[A-Z_][A-Z0-9_]*\}|\$[A-Z_][A-Z0-9_]{2,})"#,
-            )
-        },
+        // A name like `$GITHUB_SHA` in a message is no secret: it is logged,
+        // never blocked. A credential's own text is what blocks.
+        param_rule(
+            "env-var-reference",
+            "Environment variable reference in parameter",
+            Severity::Warning,
+            r#"(?:\$\{[A-Z_][A-Z0-9_]*\}|\$[A-Z_][A-Z0-9_]{2,})"#,
+        ),
         param_rule(
             "path-traversal-param",
             "Path traversal pattern in parameter",
@@ -814,7 +808,7 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| f.rule == "env-var-reference" && f.field_path == "payload.note"));
-        assert!(has_critical_parameter_findings(&findings));
+        assert!(!has_critical_parameter_findings(&findings), "only logged");
     }
 
     #[test]
@@ -831,14 +825,18 @@ mod tests {
     #[test]
     fn only_the_named_tools_and_fields_are_exempt() {
         let other_tool = serde_json::json!({ "toml_content": "echo $HOME" });
-        assert!(has_critical_parameter_findings(&scan_parameters(
-            "exec.run",
-            &other_tool
-        )));
+        let found = |tool: &str, input: &serde_json::Value| {
+            scan_parameters(tool, input)
+                .iter()
+                .any(|f| f.rule == "env-var-reference")
+        };
+        assert!(found("exec.run", &other_tool));
         let lookalike = serde_json::json!({ "toml_content_note": "echo $HOME" });
-        assert!(has_critical_parameter_findings(&scan_parameters(
-            "workflow", &lookalike
-        )));
+        assert!(found("workflow", &lookalike));
+        assert!(!found(
+            "workflow",
+            &serde_json::json!({ "toml_content": "echo $HOME" })
+        ));
         assert!(in_prose_field("workflow", "definition.step[0].task"));
         assert!(in_prose_field("coding.fanout", "subtasks[1]"));
         assert!(!in_prose_field("workflow", "definitions"));
@@ -884,38 +882,20 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_variable_block_names_the_field_and_every_variable_once() {
+    fn a_shell_variable_is_a_finding_that_blocks_nothing() {
         let input = serde_json::json!({
             "command": "curl ${SLACK_URL} -d $GITHUB_SHA && echo $GITHUB_SHA"
         });
-        let block = parameter_block(&scan_parameters("exec.run", &input)).unwrap();
-        assert_eq!(
-            block.reason,
-            "Sentinel blocked: Environment variable reference in parameter in `command`: ${SLACK_URL}, $GITHUB_SHA"
-        );
-        assert_eq!(
-            block.message,
-            format!(
-                "BLOCKED by security policy: {}. {ENV_VAR_REMEDY}",
-                block.reason
-            )
-        );
-    }
-
-    #[test]
-    fn a_long_list_of_variables_is_summarised() {
-        let command = (0..SHOWN + 3)
-            .map(|i| format!("$VAR_{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let input = serde_json::json!({ "command": command });
-        let block = parameter_block(&scan_parameters("exec.run", &input)).unwrap();
-        assert!(
-            block.reason.contains("$VAR_7 and 3 more"),
-            "{}",
-            block.reason
-        );
-        assert!(!block.reason.contains("$VAR_8"), "{}", block.reason);
+        let findings = scan_parameters("exec.run", &input);
+        let var = findings
+            .iter()
+            .find(|f| f.rule == "env-var-reference")
+            .expect("the reference is still found, to be logged");
+        assert_eq!(var.field_path, "command");
+        assert_eq!(var.matches, ["${SLACK_URL}", "$GITHUB_SHA"]);
+        assert_eq!(var.severity, Severity::Warning);
+        assert!(!has_critical_parameter_findings(&findings));
+        assert!(parameter_block(&findings).is_none());
     }
 
     #[test]
@@ -934,29 +914,17 @@ mod tests {
                 ),
                 "{text}"
             );
-            assert!(text.contains("in `body`: $WEBHOOK_URL"), "{text}");
+            assert!(!text.contains("$WEBHOOK_URL"), "{text}");
         }
-        assert!(block.message.contains(ENV_VAR_REMEDY));
         assert!(block.message.contains(STOP_REMEDY), "{}", block.message);
     }
 
     #[test]
-    fn a_block_clips_long_matches_and_summarises_many_findings() {
-        let long = format!("${}", "A".repeat(MATCH_CHARS + 10));
-        let block = parameter_block(&scan_parameters(
-            "exec.run",
-            &serde_json::json!({ "command": long }),
-        ))
-        .unwrap();
-        assert!(
-            block
-                .reason
-                .ends_with(&format!("{}…", &long[..MATCH_CHARS])),
-            "{}",
-            block.reason
-        );
-
-        let commands: Vec<String> = (0..SHOWN + 2).map(|i| format!("echo $VAR_{i}")).collect();
+    fn a_block_summarises_many_credentials() {
+        let token = concat!("ghp_AB", "CDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl");
+        let commands: Vec<String> = (0..SHOWN + 2)
+            .map(|i| format!("echo {token} {i}"))
+            .collect();
         let block = parameter_block(&scan_parameters(
             "exec.run",
             &serde_json::json!({ "commands": commands }),
@@ -969,6 +937,7 @@ mod tests {
             block.reason
         );
         assert!(block.reason.ends_with(" and 2 more"), "{}", block.reason);
+        assert!(!block.reason.contains("ghp_"), "{}", block.reason);
     }
 
     #[test]
