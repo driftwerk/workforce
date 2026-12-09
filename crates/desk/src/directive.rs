@@ -61,18 +61,18 @@ pub const DIRECTIVES: &[Directive] = &[
     Directive {
         key: "merge",
         topic: "merging PRs",
-        question: "May sessions merge pull requests Desk approves?",
+        question: "May sessions merge their own pull requests?",
         when: "a session's pull request is ready to merge",
         answers: &[
             a(
                 "yes",
                 "Yes",
-                "its session merges it once Desk approves it",
+                "its session merges it when its work is done",
             ),
             a(
                 "checks",
                 "After checks pass",
-                "its session merges it only once CI is green on its head and an independent review of that head is clean; nothing more is needed",
+                "its session merges it only once every check on its head has passed; nothing more is needed",
             ),
             a(
                 "no",
@@ -621,7 +621,9 @@ mod tests {
         let s = context(&v, &prefs, true).unwrap();
         assert!(s.contains("they win over your own judgment"), "{s}");
         assert!(
-            s.contains("Merging PRs: its session merges it only once CI is green"),
+            s.contains(
+                "Merging PRs: its session merges it only once every check on its head has passed"
+            ),
             "{s}"
         );
         assert!(s.contains(&prefs[0].id.to_string()));

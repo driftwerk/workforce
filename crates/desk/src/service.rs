@@ -7242,7 +7242,7 @@ impl Desk {
 
     /// What Desk says of `command`, a `gh` command a session's shell
     /// ([`crate::gh_shim`]) is about to run, with `token` its session's:
-    /// why it is refused ([`Self::past_review_refused`]), else nothing;
+    /// why it is refused ([`Self::ship_refused`]), else nothing;
     /// none when the token isn't `id`'s.
     pub async fn gh_asked(&self, id: Uuid, token: &str, command: &str) -> Option<Option<String>> {
         let authorised = self
@@ -7254,7 +7254,7 @@ impl Desk {
             .is_some_and(|l| l.token == token);
         match authorised {
             true => Some(
-                self.past_review_refused(id, "Bash", &serde_json::json!({ "command": command }))
+                self.ship_refused(id, "Bash", &serde_json::json!({ "command": command }))
                     .await,
             ),
             false => None,
@@ -7361,14 +7361,14 @@ impl Desk {
             _ => false,
         };
         // Desk's breaker holding it from this turn refuses the call, why
-        // said, and so does what goes past review while a boss acting
-        // fully has it; otherwise the call is watched (when loops are).
+        // said, and so does a merge or push a boss acting fully holds
+        // ([`Self::ship_refused`]); otherwise the call is watched (when loops are).
         let held = match &hook {
             Hook::ToolStart {
                 tool, call, input, ..
             } => match self.breaker_tool(id, tool) {
                 Some(why) => Some(why),
-                None => self.past_review_refused(id, &call.tool, input).await,
+                None => self.ship_refused(id, &call.tool, input).await,
             },
             _ => None,
         };

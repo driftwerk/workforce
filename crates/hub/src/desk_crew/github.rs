@@ -5,7 +5,7 @@
 //!   ([`CALLS`]), from an adapter built for the call and registered
 //!   nowhere, so no write of the adapter (merge, rerun, a branch, the raw
 //!   API) is reachable through them. Desk never merges: the session whose
-//!   work a pull request is merges it ([`super::review`]).
+//!   work a pull request is merges it once its checks pass.
 //! - As the caller: the adapter is built, and its keys and instances read,
 //!   as the person whose turn it is (`CURRENT_USER_ID`), at the tiers the
 //!   boss's `[skills]` pins, as any connector call of the person's reads

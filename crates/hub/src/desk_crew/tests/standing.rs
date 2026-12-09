@@ -288,7 +288,7 @@ fn on_github(base: &std::path::Path, name: &str) -> std::path::PathBuf {
 
 /// A `gh` under `base` whose `gh api <endpoint>` prints what `answers`
 /// gives that endpoint, and fails for any other; the folder it is in.
-fn gh_answering(base: &std::path::Path, answers: &[(&str, &str)]) -> std::path::PathBuf {
+pub(super) fn gh_answering(base: &std::path::Path, answers: &[(&str, &str)]) -> std::path::PathBuf {
     let tools = base.join("tools");
     let said = base.join("github");
     std::fs::create_dir_all(&said).unwrap();

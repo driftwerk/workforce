@@ -1921,35 +1921,24 @@ pub fn review_worktree(pr: &PrRef, head: &str) -> String {
     format!("review-{}-{}", pr.number, &head[..head.len().min(7)])
 }
 
-/// The worktree a session Desk starts to merge `pr`, approved at `head`,
-/// runs in, under its repository's `.worktrees/`: `merge-<number>-<short
-/// head>`.
-pub fn merge_worktree(pr: &PrRef, head: &str) -> String {
-    format!("merge-{}-{}", pr.number, &head[..head.len().min(7)])
-}
-
 /// Why no boss, and nothing of Desk's, merges a pull request.
-pub const NEVER_MERGES: &str = "Desk never merges a pull request: it approves the merge once a \
-clean review and passing checks are recorded at its head, and the session whose work it is merges \
-it.";
-
-/// What a session does instead of a merge refused while a boss acting
-/// fully has it.
-pub const OWN_MERGE_INSTEAD: &str = "Desk approves your pull request's merge once a clean \
-review and passing checks are recorded at its head, and never merges it: you merge it yourself, \
-pinned to that head: gh pr merge <number> --squash --match-head-commit <that head> (--merge where \
-the repository allows no squash). Desk has it reviewed once its checks pass, and tells you once it \
-approves.";
+pub const NEVER_MERGES: &str = "Desk never merges a pull request: the session whose work it is \
+merges it, once its checks pass.";
 
 /// Why a session's merge is allowed at once while a boss acting fully has
 /// it.
-pub const OWN_MERGE_REVIEWED: &str = "it merges each pull request pinned to the head Desk \
-recorded a clean review and passing checks at";
+pub const MERGE_CHECKED: &str = "every check passed at the head it merges";
+
+/// What a session does instead of a merge refused while a boss acting
+/// fully has it.
+pub const MERGE_INSTEAD: &str = "Wait for every check to pass at your pull request's head, \
+fixing any that fail, then merge it pinned to that head: gh pr merge <number> --squash \
+--match-head-commit <that head> (--merge where the repository allows no squash).";
 
 /// Why a session's merge is refused (`why`), as a refused call says it,
-/// with [`OWN_MERGE_INSTEAD`].
-pub fn own_merge_refused(why: &str) -> String {
-    format!("{why} {OWN_MERGE_INSTEAD}")
+/// with [`MERGE_INSTEAD`].
+pub fn merge_refused(why: &str) -> String {
+    format!("{why} {MERGE_INSTEAD}")
 }
 
 /// The command a session merges `pr` with, pinned to `head`.
@@ -2023,34 +2012,61 @@ fn pull_url(said: &str) -> Option<(String, i64)> {
     }
 }
 
-/// Whether a session's merge of `pr` pinned to `pin` runs, with `review`
-/// the newest review of it its boss recorded: only when that is clean, at
-/// that head, and Desk saw every check pass there; why not, else.
-pub fn merge_gate(pr: &PrRef, pin: &str, review: Option<&PrReview>) -> Result<(), String> {
-    match review {
-        None => Err(format!("No review of {pr} is recorded yet.")),
-        Some(r) if r.head_sha != pin => Err(format!(
-            "The newest review of {pr} was recorded at {}, not at {pin}: a head is merged only once a clean review is recorded at it.",
-            r.head_sha
+/// Whether a session's merge of `pr` pinned to `pin` runs, with `runs`
+/// the check runs GitHub has at that head and `status` its commit statuses
+/// combined: only once none failed and none is still running; why not,
+/// else. A head with no checks at all has none to wait on.
+pub fn merge_gate(
+    pr: &PrRef,
+    pin: &str,
+    runs: &[serde_json::Value],
+    status: &serde_json::Value,
+) -> Result<(), String> {
+    let named = |r: &serde_json::Value| r["name"].as_str().unwrap_or("a check").to_string();
+    let failed: Vec<String> = runs
+        .iter()
+        .filter(|r| {
+            matches!(
+                r["conclusion"].as_str(),
+                Some("failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure")
+            )
+        })
+        .map(named)
+        .chain(
+            status["statuses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| matches!(s["state"].as_str(), Some("failure" | "error")))
+                .map(|s| s["context"].as_str().unwrap_or("a status").to_string()),
+        )
+        .collect();
+    let running = runs
+        .iter()
+        .any(|r| r["status"].as_str() != Some("completed"))
+        || status["statuses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|s| s["state"].as_str() == Some("pending"));
+    match (failed.is_empty(), running) {
+        (false, _) => Err(format!(
+            "Checks failed on {pr} at {pin}: {}.",
+            failed.join(", ")
         )),
-        Some(r) if !r.clean => Err(format!(
-            "The review of {pr} at {pin} asked for changes: make them and push."
-        )),
-        Some(r) if !r.cleared => Err(format!(
-            "The review of {pr} at {pin} is clean, but Desk hasn't seen its checks pass there yet: it tells you once they have."
-        )),
-        Some(_) => Ok(()),
+        (true, true) => Err(format!("Checks on {pr} at {pin} are still running.")),
+        (true, false) => Ok(()),
     }
 }
 
 /// Why a session's push straight to a default branch that pull requests
 /// merge into is refused while a boss acting fully has it.
 pub const DEFAULT_PUSH: &str = "At Act fully the default branch changes only by a pull request, \
-merged once a clean review is recorded at its head.";
+merged once its checks pass.";
 
 /// What a session does instead of pushing its default branch.
-pub const DEFAULT_PUSH_INSTEAD: &str = "Push your own branch and open a pull request for it; Desk \
-has it reviewed, and tells you when it may merge.";
+pub const DEFAULT_PUSH_INSTEAD: &str = "Push your own branch and open a pull request for it, \
+then merge it yourself once its checks pass.";
 
 /// [`DEFAULT_PUSH`] and [`DEFAULT_PUSH_INSTEAD`], as a refused call says
 /// them.
@@ -2088,9 +2104,6 @@ pub struct PrReview {
     pub clean: bool,
     pub by_session: Uuid,
     pub at: DateTime<Utc>,
-    /// Whether Desk saw every check pass at that head, its review clean:
-    /// what a session's own merge of it needs ([`crate::plan::merge_gate`]).
-    pub cleared: bool,
 }
 
 /// What Desk adds to a review session's prompt, `{head}` the pull

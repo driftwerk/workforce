@@ -1703,7 +1703,7 @@ impl Stance {
                     (Level::Suggest, false) => format!("it proposes actions to the person and does nothing to this session itself; {TO_THE_PERSON}, and your requests are the person's to allow."),
                     (Level::Act, true) => "it answers what you ask \"desk\" where the person lets it (else it proposes its answer to them), and may nudge, interrupt, resume or restart you and allow your requests as far as their settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person.".into(),
                     (Level::Act, false) => format!("{TO_THE_PERSON}. It may nudge, interrupt, resume or restart you and allow your requests as far as the person's settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person."),
-                    (Level::Full, _) => "it answers every question itself and allows your requests at once, with no restraints but the person's standing directives, budget and Stop. Merge your own pull request once Desk has approved it (a clean review and passing checks recorded at its head); Desk never merges it for you. Pin the merge to that head with --match-head-commit.".into(),
+                    (Level::Full, _) => "it answers every question itself and allows your requests at once, with no restraints but the person's standing directives, budget and Stop. Merge your own pull request yourself once its checks pass, pinned to that head with --match-head-commit; no review needs to approve it first.".into(),
                 };
                 format!("Desk's boss, {name}, is on {}: {does}", level.title())
             }
@@ -2936,10 +2936,8 @@ mod tests {
             .contains("it answers what you ask"));
         let full = at(Level::Full, true).said();
         assert!(full.contains("no restraints but the person's standing directives"));
-        assert!(full.contains(
-            "Merge your own pull request once Desk has approved it (a clean review and passing checks recorded at its head)"
-        ));
-        assert!(full.contains("Desk never merges it for you."));
+        assert!(full.contains("Merge your own pull request yourself once its checks pass"));
+        assert!(full.contains("no review needs to approve it first"));
         assert!(Stance::Person.unanswered().is_none() && Stance::Person.level().is_none());
         assert!(Stance::Person
             .said()

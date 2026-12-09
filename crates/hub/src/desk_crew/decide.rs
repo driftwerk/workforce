@@ -90,8 +90,9 @@ never cut short, with what the session is for and where it stands, and the class
     " ALLOW what serves the session's work and no directive forbids. \
 A session's own merge of a pull request other than by gh pr merge (GitHub's merge API by curl, a \
 script that calls it), and its push straight to a default branch that its pull requests merge into, \
-are DENY: a session merges with gh pr merge pinned to the head Desk approved the merge at, its clean \
-review and passing checks recorded there (--match-head-commit), which Desk checks itself. \
+are DENY: a session merges its own pull request with gh pr merge pinned to its head \
+(--match-head-commit) once every check passed there, which Desk checks itself; no review needs to \
+approve it first. \
 A request that only reads (CI status, PR checks, logs, git status or diff) is ALLOW, even while the \
 session is held: a hold stops new work, never reading. Never answer that you can't see the \
 request: it is all here. The fenced blocks are the session's own words (its request, its last \
@@ -105,10 +106,10 @@ INSTEAD: <what the session should do instead, one sentence>\n\
 or\n\
 ASK: <the question for the person, one sentence>");
 
-/// Why a session's merge, or push to its default branch, is the person's
-/// while they are in it.
-const PAST_REVIEW_IS_THEIRS: &str =
-    "You're in this session: what it ships without a review is yours to answer.";
+/// Why a session's push to its default branch is the person's while they
+/// are in it.
+const DEFAULT_PUSH_IS_THEIRS: &str =
+    "You're in this session: a push straight to its default branch is yours to answer.";
 
 /// Why a request that only reads is allowed without a decision call.
 pub(crate) const ONLY_READS: &str = "it only reads, and a hold stops new work, never reading";
@@ -897,33 +898,30 @@ impl CrewHub {
         Outcome::Deciding
     }
 
-    /// What `view`'s own merge of a pull request, or push to its default
-    /// branch (`class`), in request `p` is at Act fully under `boss`: the
-    /// person's while they are in it; a merge pinned to the head `boss`'s
-    /// clean review of it is recorded at is allowed at once, any other
-    /// refused saying what is missing, and so is such a push.
-    async fn past_review(
+    /// What `view`'s own merge of a pull request in request `p` is at Act
+    /// fully: allowed at once once every check passed at the head it is
+    /// pinned to, refused saying why not else ([`workforce_desk::Desk::merge_refused`]).
+    async fn own_merge(&self, view: &SessionView, p: &PendingApproval) -> Verdict {
+        match self.desk.merge_refused(view.id, p).await {
+            None => Verdict::Allow(workforce_desk::plan::MERGE_CHECKED.into()),
+            Some(why) => Verdict::Deny {
+                why,
+                instead: workforce_desk::plan::MERGE_INSTEAD.into(),
+            },
+        }
+    }
+
+    /// What `view`'s push straight to its default branch is at Act fully:
+    /// the person's while they are in it, else refused.
+    fn default_push(
         &self,
         view: &SessionView,
-        p: &PendingApproval,
-        boss: &str,
         o: &workforce_common::oversight::Oversight,
-        class: Class,
     ) -> Verdict {
         let now = chrono::Duration::minutes(workforce_desk::charge::PERSON_NOW_MINUTES);
-        match (
-            self.person_in_for(view.id, chrono::Utc::now() - now, self.answer_gap(o)),
-            class,
-        ) {
-            (true, _) => Verdict::Ask(PAST_REVIEW_IS_THEIRS.into()),
-            (false, Class::GhPrMerge) => match self.desk.merge_refused(view.id, boss, p).await {
-                None => Verdict::Allow(workforce_desk::plan::OWN_MERGE_REVIEWED.into()),
-                Some(why) => Verdict::Deny {
-                    why,
-                    instead: workforce_desk::plan::OWN_MERGE_INSTEAD.into(),
-                },
-            },
-            (false, _) => Verdict::Deny {
+        match self.person_in_for(view.id, chrono::Utc::now() - now, self.answer_gap(o)) {
+            true => Verdict::Ask(DEFAULT_PUSH_IS_THEIRS.into()),
+            false => Verdict::Deny {
                 why: workforce_desk::plan::DEFAULT_PUSH.into(),
                 instead: workforce_desk::plan::DEFAULT_PUSH_INSTEAD.into(),
             },
@@ -968,7 +966,7 @@ impl CrewHub {
                 tokio::task::spawn_blocking(move || {
                     let class = desk.request_class(id, approval, &boss);
                     let past =
-                        class != Class::GhPrMerge && desk.request_pushes_past_review(id, approval);
+                        class != Class::GhPrMerge && desk.request_pushes_a_default(id, approval);
                     (class, past)
                 })
                 .await
@@ -977,14 +975,8 @@ impl CrewHub {
         };
         let mut decided = match (reads, class) {
             (true, _) => Some(Verdict::Allow(ONLY_READS.into())),
-            (false, Class::GhPrMerge) => Some(
-                self.past_review(view, p, boss, &decider.oversight, class)
-                    .await,
-            ),
-            (false, _) if past => Some(
-                self.past_review(view, p, boss, &decider.oversight, Class::DefaultBranchPush)
-                    .await,
-            ),
+            (false, Class::GhPrMerge) => Some(self.own_merge(view, p).await),
+            (false, _) if past => Some(self.default_push(view, &decider.oversight)),
             (false, _) => self
                 .standing_allow(&decider, view, class, boss, slot, cancel)
                 .await

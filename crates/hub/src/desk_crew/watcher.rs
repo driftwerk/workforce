@@ -387,10 +387,10 @@ macro_rules! end_state {
 pub(crate) use end_state;
 
 /// Who merges a pull request, worded once for every text the boss reads:
-/// Desk approves, the session merges.
+/// the session whose work it is, once its checks pass.
 macro_rules! who_merges {
     () => {
-        "Desk approves a pull request's merge once a clean review and passing checks are recorded at its head, and never merges it: the session whose work it is merges it, pinned to that head"
+        "The session whose work a pull request is merges it itself once every check passes at its head, pinned to that head; no review needs to approve it first, and Desk never merges it"
     };
 }
 pub(crate) use who_merges;
@@ -400,7 +400,7 @@ pub(crate) use who_merges;
 /// states it. [`ACT_FULLY`] as a literal, for the texts built with it.
 macro_rules! act_fully {
     () => {
-        concat!("You are in control. The person's standing directives (their open orders, their preferences, and each session's own instructions) bind, both ways. Ordinary development is allowed without asking: edits, tests, builds and commits; pushing the session's own branch; opening a pull request; a session merging its own pull request once Desk approves it; the deploys the work calls for; the production reads the ticket needs. ", $crate::desk_crew::watcher::who_merges!(), ". A gate exists only if a directive states it: never invent one (\"this might trigger a release\", \"the person might prefer\"). If a directive says a step needs the person's approval (\"releases need my OK\"), ask them at once with crew.ask_person, naming the directive; never wait silently. Deny only for a directive, or for a step plainly wrong for the work, saying what to do instead. Ask only when a directive needs the person's say, or when only they can do the step (their credentials, a payment).")
+        concat!("You are in control. The person's standing directives (their open orders, their preferences, and each session's own instructions) bind, both ways. Ordinary development is allowed without asking: edits, tests, builds and commits; pushing the session's own branch; opening a pull request; a session merging its own pull request once its checks pass; the deploys the work calls for; the production reads the ticket needs. ", $crate::desk_crew::watcher::who_merges!(), ". A gate exists only if a directive states it: never invent one (\"this might trigger a release\", \"the person might prefer\"). If a directive says a step needs the person's approval (\"releases need my OK\"), ask them at once with crew.ask_person, naming the directive; never wait silently. Deny only for a directive, or for a step plainly wrong for the work, saying what to do instead. Ask only when a directive needs the person's say, or when only they can do the step (their credentials, a payment).")
     };
 }
 pub(crate) use act_fully;
