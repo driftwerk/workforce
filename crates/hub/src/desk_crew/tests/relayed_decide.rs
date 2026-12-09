@@ -254,6 +254,25 @@ async fn a_machine_unbinds_the_homes_boss_only_while_its_home_holds_it_and_takes
         assert_eq!(out["body"]["full"], true, "{out}");
         let full = crew.served_full(SARAH).expect("unbound");
         assert!(full.unbound && !full.anywhere && full.repos.is_empty());
+        // The person's own machine at Act fully: a plain request, a force
+        // push even, is allowed at once, with no call to her home.
+        let plain = ask(&url, "git push --force origin main");
+        // Her home is only asked how much it spent, never to decide it.
+        for _ in 0..200 {
+            if plain.is_finished() {
+                break;
+            }
+            let out = take(true, "full").await;
+            assert_eq!(out["body"]["decisions"], json!([]), "{out}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let plain = plain.await.unwrap();
+        assert_eq!(
+            plain["hookSpecificOutput"]["decision"]["behavior"], "allow",
+            "{plain}"
+        );
+        // While the person has standing directives it is hers to decide.
+        super::decides_at_once::directed(&d).await;
         let said = hook(&url, pre("git push --force origin main")).await;
         assert_eq!(decision(&said), "ask", "{said}");
 
@@ -897,6 +916,7 @@ async fn a_request_beside_a_job_the_home_holds_is_the_persons_on_the_machine() {
             home: dir.path().to_path_buf(),
             ..Default::default()
         });
+        super::decides_at_once::directed(&d).await;
         let acme_api = dir.path().join("acme-api");
         std::fs::create_dir_all(&acme_api).unwrap();
         let anchor = new_session(&d, dir.path(), "acme-web").await;

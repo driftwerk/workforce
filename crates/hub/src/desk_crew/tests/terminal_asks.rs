@@ -13,7 +13,7 @@
 //! - A request answered already, raced by the boss's own turn, is said to
 //!   it as done, never as a wait to pass on.
 
-use super::decides_at_once::{calls_about, decides, said, THEIRS};
+use super::decides_at_once::{calls_about, decides, directed, said, THEIRS};
 use super::*;
 use workforce_desk::charge::How;
 use workforce_desk::crew::Party;
@@ -81,6 +81,7 @@ async fn act_fully_decides_what_a_session_asks_in_its_terminal_and_the_person_in
             home: base.clone(),
             ..Default::default()
         });
+        directed(&d).await;
         decides(&llm, "gh pr merge 4361", "ALLOW: it merges as asked").await;
         decides(&llm, "git push origin main", "ALLOW: it ships as asked").await;
         eventually("Desk to know it is unbound", async || {

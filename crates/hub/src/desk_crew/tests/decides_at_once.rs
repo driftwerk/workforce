@@ -33,6 +33,21 @@ pub(super) const THEIRS: &str = "[oversight]\nenabled = true\nlevel = \"full\"\n
 /// What the session asked, as it did: a variable, then a read of it.
 const READS: &str = "M=/x/memory; cat $M/man-567.md $M/production-change-window.md | head -80";
 
+/// The person has a standing directive: so every request goes to the boss's
+/// own decision, to be judged by it (DW-851; without one, Act fully allows a
+/// plain request at once).
+pub(super) async fn directed(d: &Desk) {
+    d.store()
+        .directive_own(
+            workforce_desk::rooms::YOU,
+            workforce_desk::preference::MAIN,
+            "Keep each session's work on its own branch",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 pub(super) fn asked(url: &str, command: &str) -> tokio::task::JoinHandle<Value> {
     let url = url.to_string();
     let body = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
@@ -100,6 +115,7 @@ async fn act_fully_hands_each_request_whole_to_the_boss_at_once_and_does_as_it_d
             home: base.clone(),
             ..Default::default()
         });
+        directed(&d).await;
         decides(&llm, "man-567", "ALLOW: it only reads its own notes").await;
         decides(&llm, "gh pr view 551", "ALLOW: it reads a pull request").await;
         decides(
@@ -407,6 +423,7 @@ async fn a_request_its_boss_cant_decide_lets_its_session_go_on_and_tells_the_per
             home: base.clone(),
             ..Default::default()
         });
+        directed(&d).await;
         eventually("Desk to know it is unbound", async || {
             d.boss_unbound("desk").then_some(())
         })

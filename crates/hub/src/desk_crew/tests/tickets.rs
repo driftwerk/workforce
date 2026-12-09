@@ -306,9 +306,9 @@ async fn a_tickets_history_is_the_persons_only_where_they_or_their_bosses_change
     .await;
 }
 
-/// A delete can't be undone: at Act, and at Act fully, it is a card the
-/// person says yes to, and a boss's own delete is refused whatever path it
-/// takes. Their yes deletes it.
+/// A delete can't be undone: at Act it is a card the person says yes to, and
+/// a boss's own delete is refused whatever path it takes there; at Act fully
+/// it runs. Their yes deletes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_ticket_waits_for_the_persons_yes() {
     use super::super::actions::{Action, Gate};
@@ -346,13 +346,17 @@ async fn deleting_a_ticket_waits_for_the_persons_yes() {
         )
         .unwrap();
         let (_, o) = crew.overseer_service().unwrap();
-        for level in [Level::Act, Level::Full] {
-            let at = workforce_common::oversight::Oversight { level, ..o.clone() };
-            assert!(
-                matches!(crew.gate(&del, &at), Gate::Suggest(_)),
-                "{level:?}"
-            );
-        }
+        let at = workforce_common::oversight::Oversight {
+            level: Level::Act,
+            ..o.clone()
+        };
+        assert!(matches!(crew.gate(&del, &at), Gate::Suggest(_)));
+        // At Act fully, where it is audited, it runs.
+        let at = workforce_common::oversight::Oversight {
+            level: Level::Full,
+            ..o.clone()
+        };
+        assert_eq!(crew.gate(&del, &at), Gate::Run);
         // A boss's own delete, by any path, is refused.
         let boss = crew.by_overseer("cleaning up").unwrap();
         let refused = crew.perform(&del, boss).await.unwrap_err();
