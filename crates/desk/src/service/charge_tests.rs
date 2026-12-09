@@ -2002,12 +2002,14 @@ async fn a_review_that_doesnt_start_leaves_no_link_and_no_worktree_it_made() {
     .await;
 }
 
-/// A session's own merge runs while a boss acting fully has it once every
-/// check passed at the head it is pinned to, in its repository as its
-/// folder's `origin` names it or `-R` does, with no review recorded; one
-/// whose checks failed, still run or can't be read is refused before it
-/// runs, in a mode that asks nothing too, saying why. Not while the person
-/// is in it, nor under a boss that doesn't act fully, nor what only reads.
+/// A session's own merge, however it merges (squash, rebase, the API),
+/// pinned to a head or not, runs while a boss acting fully has it unless a
+/// check failed or still runs at its head, or none ran, in its repository
+/// as its folder's `origin` names it or `-R` does, with no review recorded:
+/// that one is refused before it runs, in a mode that asks nothing too,
+/// saying why. Checks GitHub can't say are no reason to refuse it. Not
+/// while the person is in it, nor under a boss that doesn't act fully, nor
+/// what only reads.
 #[tokio::test]
 async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
     with_test_pool(build_pool, |pool| async move {
@@ -2027,6 +2029,12 @@ async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
             (at(&red, "status"), green.to_string()),
             (at(&running, "check-runs?per_page=100"), runs("in_progress", "null")),
             (at(&running, "status"), green.to_string()),
+            ("repos/acme/web/pulls/7".into(), format!(r#"{{"head":{{"sha":"{head}"}}}}"#)),
+            ("repos/acme/web/pulls/8".into(), format!(r#"{{"head":{{"sha":"{red}"}}}}"#)),
+            (
+                "repos/acme/web/pulls?state=open&per_page=1&head=acme:feat/x".into(),
+                format!(r#"[{{"number":9,"head":{{"sha":"{running}"}}}}]"#),
+            ),
         ];
         let tools = gh_answering(
             &base,
@@ -2102,16 +2110,31 @@ async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
             crate::plan::merge_refused(&format!("Checks failed on acme/web#7 at {red}: test."))
         );
         assert!(why(&hook(&d, s.id, call(&merge(&running))).await).contains("still running"));
-        let unpinned = hook(&d, s.id, call("gh pr merge 7 --squash")).await;
-        assert!(why(&unpinned).contains("--match-head-commit"), "{unpinned}");
+        for any_form in [
+            "gh pr merge 7 --squash",
+            "gh pr merge 7 --rebase --admin",
+            "gh api -X PUT repos/acme/web/pulls/7/merge",
+        ] {
+            let answer = hook(&d, s.id, call(any_form)).await;
+            assert!(!refused(&answer), "{any_form}: its head's checks passed: {answer}");
+        }
         let other_repo = format!("gh pr merge 7 -R globex/api --match-head-commit {head}");
         assert!(
-            why(&hook(&d, s.id, call(&other_repo)).await)
-                .contains("couldn't read the checks of globex/api#7"),
-            "another repository's #7 has checks GitHub didn't say"
+            !refused(&hook(&d, s.id, call(&other_repo)).await),
+            "another repository's #7 has checks GitHub didn't say: no reason to refuse"
         );
-        let by_api = format!("gh pr merge 7 --match-head-commit {head} && gh api -X PUT repos/acme/web/pulls/7/merge");
-        assert!(why(&hook(&d, s.id, call(&by_api)).await).contains("GitHub's merge API"));
+        let by_api = "gh pr merge 7 && gh api -X PUT repos/acme/web/pulls/8/merge";
+        assert!(
+            why(&hook(&d, s.id, call(by_api)).await).contains("Checks failed on acme/web#8"),
+            "the API's merge is read by its pull request's head"
+        );
+        assert!(
+            why(&hook(&d, s.id, call("gh pr merge --squash")).await)
+                .contains("acme/web#9 at")
+                && why(&hook(&d, s.id, call("gh pr merge --squash")).await)
+                    .contains("still running"),
+            "a merge naming none is its branch's"
+        );
         assert!(!refused(&hook(&d, s.id, call("gh pr view 7")).await));
         let token = d.0.state.lock().live[&s.id].token.clone();
         assert_eq!(
@@ -2121,11 +2144,11 @@ async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
             "a Codex session's gh merges a head whose checks passed too"
         );
         assert_eq!(
-            d.gh_asked(s.id, &token, "gh 'pr' 'merge' '7'").await,
-            Some(Some(crate::plan::merge_refused(
-                "It isn't pinned to the head it merges: add --match-head-commit with that head's full commit SHA."
-            ))),
-            "and is told the same"
+            d.gh_asked(s.id, &token, "gh 'pr' 'merge' '8'").await,
+            Some(Some(crate::plan::merge_refused(&format!(
+                "Checks failed on acme/web#8 at {red}: test."
+            )))),
+            "and is told the same of one whose checks failed"
         );
         assert_eq!(
             d.gh_asked(s.id, "not-its-token", "gh pr merge 7").await,
@@ -2187,13 +2210,12 @@ fn gh_answering(base: &std::path::Path, answers: &[(&str, &str)]) -> std::path::
 }
 
 /// Under a boss acting fully, a push straight to a default branch GitHub
-/// requires a pull request for (by a ruleset or its classic protection)
-/// is refused before it runs, in a mode that asks nothing, GitHub asked
-/// once for a while; one GitHub doesn't protect so, or can't say about, a
-/// release branch, a repository that isn't on GitHub, or its first push
-/// isn't, nor anything while the person is in the session.
+/// requires a pull request for runs: nothing refuses it, in a mode that
+/// asks nothing too. While the person has a standing order it is asked of
+/// the boss to decide by it; one GitHub doesn't protect so, a release
+/// branch, or a repository that isn't on GitHub is never asked.
 #[tokio::test]
-async fn a_push_straight_to_a_default_branch_github_protects_is_refused_before_it_runs() {
+async fn a_push_straight_to_a_default_branch_runs_unless_the_person_has_standing_orders() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -2204,21 +2226,7 @@ async fn a_push_straight_to_a_default_branch_github_protects_is_refused_before_i
                     "repos/acme/web/rules/branches/main",
                     r#"[{"type":"deletion"},{"type":"pull_request","parameters":{}}]"#,
                 ),
-                ("repos/acme/classic/rules/branches/main", "[]"),
-                (
-                    "repos/acme/classic/branches/main/protection",
-                    r#"{"required_pull_request_reviews":{"required_approving_review_count":1}}"#,
-                ),
-                ("repos/acme/checked/rules/branches/main", "[]"),
-                (
-                    "repos/acme/checked/branches/main/protection",
-                    r#"{"required_status_checks":{"strict":true,"contexts":["ci"]}}"#,
-                ),
                 ("repos/acme/open/rules/branches/main", "[]"),
-                (
-                    "repos/acme/hash/rules/branches/main%231%25",
-                    r#"[{"type":"pull_request","parameters":{}}]"#,
-                ),
             ],
         );
         let mut o = options(&base);
@@ -2245,121 +2253,68 @@ async fn a_push_straight_to_a_default_branch_github_protects_is_refused_before_i
                 .unwrap();
             s.id
         };
-        let refused = async |id: Uuid, command: &str| {
+        // What the hook says of `command`: its decision and why.
+        let said = async |id: Uuid, command: &str| {
             let call = json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
                 "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": command}});
             let answer = hook(&d, id, call).await;
-            (answer["hookSpecificOutput"]["permissionDecision"] == "deny").then(|| {
+            (
+                answer["hookSpecificOutput"]["permissionDecision"]
+                    .as_str()
+                    .unwrap_or("allow")
+                    .to_string(),
                 answer["hookSpecificOutput"]["permissionDecisionReason"]
                     .as_str()
                     .unwrap_or_default()
-                    .to_string()
-            })
+                    .to_string(),
+            )
         };
         let github = |name: &str| format!("https://github.com/acme/{name}.git");
         let web = session(&pushing_repo(&base, "web", &github("web"), Some("main"))).await;
-        for _ in 0..2 {
-            assert_eq!(
-                refused(web, "git push origin HEAD:main").await,
-                Some(crate::plan::default_push_refused())
-            );
-        }
-        let asked = std::fs::read_to_string(base.join("asked")).unwrap();
-        let mut asked: Vec<&str> = asked.lines().collect();
-        asked.sort_unstable();
-        assert_eq!(
-            asked,
-            [
-                "repos/acme/web/branches/main/protection",
-                "repos/acme/web/rules/branches/main",
-            ],
-            "GitHub asked once"
-        );
-        assert_eq!(
-            refused(web, "timeout 60 sh -c 'git -C . push origin main'").await,
-            Some(crate::plan::default_push_refused()),
-            "however it is run"
-        );
-        assert_eq!(refused(web, "git push origin feat/x").await, None);
-        assert_eq!(
-            refused(web, "git push origin HEAD:release-2026").await,
-            None,
-            "a release branch isn't the default one"
-        );
+        let open = session(&pushing_repo(&base, "open", &github("open"), Some("main"))).await;
         let local = base.join("origin.git").to_string_lossy().into_owned();
         let elsewhere = session(&pushing_repo(&base, "api", &local, Some("main"))).await;
-        assert_eq!(
-            refused(elsewhere, "git push origin HEAD:main").await,
-            None,
-            "no pull requests where it isn't on GitHub"
-        );
-        for (name, refusal, what) in [
-            ("classic", Some(crate::plan::default_push_refused()), "classic protection"),
-            ("checked", None, "protected without pull requests"),
-            ("open", None, "unprotected"),
-            ("down", None, "GitHub can't say"),
+        for command in [
+            "git push origin HEAD:main",
+            "timeout 60 sh -c 'git -C . push origin main'",
+            "git push origin feat/x",
         ] {
-            let id = session(&pushing_repo(&base, name, &github(name), Some("main"))).await;
-            assert_eq!(refused(id, "git push origin HEAD:main").await, refusal, "{what}");
-        }
-        let hash = pushing_repo(&base, "hash", &github("hash"), Some("main#1%"));
-        let hash = session(&hash).await;
-        assert_eq!(
-            refused(hash, "git push origin HEAD:main#1%").await,
-            Some(crate::plan::default_push_refused()),
-            "a branch GitHub is asked about however it is spelled"
-        );
-
-        // `git -C` and a `cd` before it push from the repository they lead
-        // to, from where the session runs; from a folder that isn't one,
-        // the session's own.
-        std::fs::create_dir_all(base.join("plain")).unwrap();
-        for (id, command, refusal, what) in [
-            (web, "git -C ../open push origin HEAD:main", None, "an unprotected one"),
-            (
-                elsewhere,
-                "git -C ../web push origin HEAD:main",
-                Some(crate::plan::default_push_refused()),
-                "a protected one",
-            ),
-            (
-                web,
-                "git -C ../plain push origin HEAD:main",
-                Some(crate::plan::default_push_refused()),
-                "not a repository",
-            ),
-            (elsewhere, "git -C ../plain push origin HEAD:main", None, "not a repository"),
-            (
-                elsewhere,
-                "cd ../web && git push origin HEAD:main",
-                Some(crate::plan::default_push_refused()),
-                "a cd to a protected one",
-            ),
-            (web, "cd ../open; git push origin HEAD:main", None, "a cd to an unprotected one"),
-        ] {
-            assert_eq!(refused(id, command).await, refusal, "{what}: {command}");
+            assert_eq!(said(web, command).await.0, "allow", "{command}");
         }
 
-        let fresh = session(&pushing_repo(&base, "new", &github("new"), None)).await;
-        assert_eq!(
-            refused(fresh, "git push origin HEAD:main").await,
-            None,
-            "a new repository's first push"
-        );
-
-        d.0.state.lock().live.get_mut(&web).unwrap().moved = true;
-        assert_eq!(
-            refused(web, "git push origin HEAD:main").await,
-            Some(crate::plan::default_push_refused()),
-            "where it runs unknown: the session's folder"
-        );
-
-        d.person_typing(web).unwrap();
-        assert_eq!(
-            refused(web, "git push origin HEAD:main").await,
-            None,
-            "the person is in it"
-        );
+        let order = d
+            .store()
+            .item_open(&crate::open_item::NewItem::ask(
+                &sarah().id,
+                crate::open_item::OpenKind::Order,
+                None,
+                "Push nothing to main until I say so.",
+            ))
+            .await
+            .unwrap();
+        for command in [
+            "git push origin HEAD:main",
+            "timeout 60 sh -c 'git -C . push origin main'",
+        ] {
+            assert_eq!(
+                said(web, command).await,
+                ("ask".into(), crate::plan::PUSH_DIRECTED.into()),
+                "the person's order is its boss's to apply: {command}"
+            );
+        }
+        for (id, command, what) in [
+            (web, "git push origin feat/x", "its own branch"),
+            (web, "git push origin HEAD:release-2026", "a release branch"),
+            (open, "git push origin HEAD:main", "an unprotected default branch"),
+            (elsewhere, "git push origin HEAD:main", "a repository that isn't on GitHub"),
+        ] {
+            assert_eq!(said(id, command).await.0, "allow", "{what}");
+        }
+        d.store()
+            .item_close(order.item().id, crate::open_item::ClosedBy::Person, "done")
+            .await
+            .unwrap();
+        assert_eq!(said(web, "git push origin HEAD:main").await.0, "allow");
     })
     .await;
 }

@@ -1793,8 +1793,16 @@ mod session_merge {
             pull: Some(pull.into()),
             repo: None,
             pin: Some(HEAD.into()),
-            rebase: false,
-            admin: false,
+        }
+    }
+
+    fn target(pull: Pull, repo: &str, pin: Option<&str>) -> MergeTarget {
+        let (owner, repo) = repo.split_once('/').unwrap();
+        MergeTarget {
+            owner: owner.into(),
+            repo: repo.into(),
+            pull,
+            pin: pin.map(str::to_string),
         }
     }
 
@@ -1807,77 +1815,75 @@ mod session_merge {
     }
 
     /// A merge's pull request is the one its URL names, else its number
-    /// in the repository `-R` names, else in where it runs; pinned to a
-    /// full head, never past protections or by a rebase.
+    /// in the repository `-R` names, else in where it runs; else the open
+    /// one of the branch where it runs. Pinned to a head or not, however it
+    /// merges.
     #[test]
-    fn a_merge_names_its_pull_request_and_the_head_it_is_pinned_to() {
-        let at = |m: PrMerge| merge_target(&m, origin);
-        assert_eq!(at(pinned("7")), Ok((web(), HEAD.into())));
+    fn a_merge_names_its_pull_request_and_the_head_it_is_pinned_to_when_it_is() {
+        let at = |m: PrMerge| merge_target(&m, origin, || Some("feat/x".into()));
+        assert_eq!(
+            at(pinned("7")),
+            Ok(target(Pull::Number(7), "acme/web", Some(HEAD)))
+        );
         assert_eq!(
             at(PrMerge {
                 repo: Some("github.com/globex/api".into()),
                 ..pinned("7")
             }),
-            Ok((PrRef::new("globex", "api", 7), HEAD.into()))
+            Ok(target(Pull::Number(7), "globex/api", Some(HEAD)))
         );
         assert_eq!(
             at(PrMerge {
                 repo: Some("globex/api".into()),
                 ..pinned("https://github.com/acme/web/pull/7")
             }),
-            Ok((web(), HEAD.into()))
+            Ok(target(Pull::Number(7), "acme/web", Some(HEAD)))
         );
         assert_eq!(
             at(PrMerge {
                 pin: Some(HEAD.to_ascii_uppercase()),
                 ..pinned("7")
             }),
-            Ok((web(), HEAD.into()))
+            Ok(target(Pull::Number(7), "acme/web", Some(HEAD)))
         );
-        let refused = |m: PrMerge, said: &str| {
-            let why = at(m).unwrap_err();
-            assert!(why.contains(said), "{why}");
-        };
-        refused(
-            PrMerge {
-                pin: None,
+        // Not pinned, or by no full head: GitHub's own head is read.
+        for pin in [None, Some(HEAD[..7].to_string())] {
+            assert_eq!(
+                at(PrMerge { pin, ..pinned("7") }),
+                Ok(target(Pull::Number(7), "acme/web", None))
+            );
+        }
+        // Naming no pull request: the branch's.
+        assert_eq!(
+            at(PrMerge {
+                pull: None,
                 ..pinned("7")
-            },
-            "--match-head-commit",
+            }),
+            Ok(target(
+                Pull::Branch("feat/x".into()),
+                "acme/web",
+                Some(HEAD)
+            ))
         );
-        refused(
-            PrMerge {
-                pin: Some(HEAD[..7].into()),
-                ..pinned("7")
-            },
-            "full commit SHA",
-        );
-        refused(
-            PrMerge {
+        let nobranch = merge_target(
+            &PrMerge {
                 pull: None,
                 ..pinned("7")
             },
-            "by its number",
+            origin,
+            || None,
         );
-        refused(pinned("{}"), "isn't a pull request's number");
-        refused(
-            PrMerge {
-                admin: true,
-                ..pinned("7")
-            },
-            "--admin",
-        );
-        refused(
-            PrMerge {
-                rebase: true,
-                ..pinned("7")
-            },
-            "never rebases",
-        );
-        let nowhere = merge_target(&pinned("7"), || None).unwrap_err();
+        assert!(nobranch.unwrap_err().contains("which branch"));
+        let why = at(pinned("{}")).unwrap_err();
+        assert!(why.contains("isn't a pull request's number"), "{why}");
+        let nowhere = merge_target(&pinned("7"), || None, || None).unwrap_err();
         assert!(nowhere.contains("-R owner/name"), "{nowhere}");
-        let elsewhere =
-            merge_target(&pinned("7"), || Some("https://gitlab.com/acme/web".into())).unwrap_err();
+        let elsewhere = merge_target(
+            &pinned("7"),
+            || Some("https://gitlab.com/acme/web".into()),
+            || None,
+        )
+        .unwrap_err();
         assert!(elsewhere.contains("-R owner/name"), "{elsewhere}");
     }
 
@@ -1938,10 +1944,6 @@ mod session_merge {
         )
         .unwrap_err();
         assert!(pending.contains("still running"), "{pending}");
-        assert_eq!(
-            merge_command(&web(), HEAD),
-            format!("gh pr merge 7 -R acme/web --squash --match-head-commit {HEAD}")
-        );
         let told = merge_refused(&running);
         assert!(told.ends_with(MERGE_INSTEAD), "{told}");
     }

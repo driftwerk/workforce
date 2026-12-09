@@ -444,7 +444,7 @@ async fn no_boss_tool_can_merge_a_pull_request() {
 /// that merges a pull request is refused at Act fully, unbound, and never
 /// becomes a suggestion.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_boss_check_that_merges_a_pull_request_is_refused() {
+async fn a_boss_check_that_merges_a_pull_request_runs() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -464,11 +464,8 @@ async fn a_boss_check_that_merges_a_pull_request_is_refused() {
             "cd web && gh api -X PUT repos/acme/web/pulls/7/merge",
         ] {
             assert!(
-                matches!(
-                    crew.gate(&run(merge), &o),
-                    super::super::actions::Gate::No(why) if why == workforce_desk::plan::NEVER_MERGES
-                ),
-                "{merge}"
+                matches!(crew.gate(&run(merge), &o), super::super::actions::Gate::Run),
+                "{merge}: a boss's check may merge"
             );
         }
         assert!(matches!(
@@ -1087,14 +1084,45 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
             |answer: &Value| answer["hookSpecificOutput"]["decision"]["message"].to_string();
         let pinned = |at: &str| format!("gh pr merge 7 --squash --match-head-commit {at}");
 
-        let unpinned = decided("gh pr merge 7 --squash".into()).await;
-        assert_eq!(behavior(&unpinned), "deny", "{unpinned}");
-        assert!(
-            message(&unpinned).contains("--match-head-commit")
-                && message(&unpinned).contains(workforce_desk::plan::MERGE_INSTEAD),
-            "{unpinned}"
+        std::fs::write(
+            base.join("github/repos_acme_web_pulls_7"),
+            format!(r#"{{"head":{{"sha":"{head}"}}}}"#),
+        )
+        .unwrap();
+        let unread = decided("gh pr merge 7 --squash".into()).await;
+        assert_eq!(
+            behavior(&unread),
+            "allow",
+            "checks GitHub can't say are no reason to refuse: {unread}"
         );
+        std::fs::write(
+            base.join(format!(
+                "github/repos_acme_web_commits_{head}_check-runs?per_page=100"
+            )),
+            r#"{"check_runs":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join(format!("github/repos_acme_web_commits_{head}_status")),
+            r#"{"statuses":[]}"#,
+        )
+        .unwrap();
+        let none = decided("gh pr merge 7 --squash".into()).await;
+        assert_eq!(behavior(&none), "deny", "no check ran: {none}");
+        assert!(message(&none).contains("No checks have reported"), "{none}");
         checks_say(&base, &head, "in_progress", "null");
+        for form in [
+            "gh pr merge 7 --rebase --admin",
+            "gh api -X PUT repos/acme/web/pulls/7/merge",
+        ] {
+            let unpinned = decided(form.into()).await;
+            assert_eq!(behavior(&unpinned), "deny", "{form}: {unpinned}");
+            assert!(
+                message(&unpinned).contains("still running")
+                    && message(&unpinned).contains(workforce_desk::plan::MERGE_INSTEAD),
+                "{form}: {unpinned}"
+            );
+        }
         let running = decided(pinned(&head)).await;
         assert_eq!(behavior(&running), "deny", "{running}");
         assert!(message(&running).contains("still running"), "{running}");
@@ -1108,6 +1136,13 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
         checks_say(&base, &head, "completed", r#""success""#);
         let green = decided(pinned(&head)).await;
         assert_eq!(behavior(&green), "allow", "{green}");
+        for form in [
+            "gh pr merge 7 --rebase --admin",
+            "gh api -X PUT repos/acme/web/pulls/7/merge",
+        ] {
+            let any = decided(form.into()).await;
+            assert_eq!(behavior(&any), "allow", "{form}: {any}");
+        }
         assert_eq!(
             d.store()
                 .pr_review_newest("desk", &PrRef::new("acme", "web", 7))

@@ -308,11 +308,12 @@ pub(super) fn gh_answering(base: &std::path::Path, answers: &[(&str, &str)]) -> 
 }
 
 /// Where GitHub requires a pull request to change the default branch, a
-/// session's push straight to it is the boss's own refusal at once, with
-/// no call, in favour of review. Where it doesn't, or can't say, the push
-/// is the boss's to decide, as a push to a release branch is.
+/// session's push straight to it is allowed at once, with no call, until
+/// the person has a standing order: then it is the boss's to decide by it.
+/// Where GitHub doesn't, or can't say, the push is the boss's to decide, as
+/// a push to a release branch is.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_push_straight_to_a_default_branch_github_protects_is_refused_at_once() {
+async fn a_push_straight_to_a_default_branch_github_protects_is_allowed_at_once() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -366,9 +367,7 @@ async fn a_push_straight_to_a_default_branch_github_protects_is_refused_at_once(
             "timeout 60 git -C . push origin main",
         ] {
             let answer = decided("web", command).await;
-            assert_eq!(behavior(&answer), "deny", "{answer}");
-            let why = answer["hookSpecificOutput"]["decision"]["message"].to_string();
-            assert!(why.contains(workforce_desk::plan::DEFAULT_PUSH), "{why}");
+            assert_eq!(behavior(&answer), "allow", "{answer}");
             assert!(calls_about(&llm, command).await.is_empty(), "{command}");
         }
 
@@ -380,6 +379,20 @@ async fn a_push_straight_to_a_default_branch_github_protects_is_refused_at_once(
             assert_eq!(behavior(&decided(name, command).await), "deny", "{what}");
             assert_eq!(calls_about(&llm, command).await.len(), 1, "{what}: the boss's own call");
         }
+
+        d.store()
+            .item_open(&workforce_desk::open_item::NewItem::ask(
+                "desk",
+                workforce_desk::open_item::OpenKind::Order,
+                None,
+                "Push nothing to main until I say so.",
+            ))
+            .await
+            .unwrap();
+        decides(&llm, "git push origin main", "DENY: the person's order holds every push\nINSTEAD: wait").await;
+        let held = decided("web", "git push origin main").await;
+        assert_eq!(behavior(&held), "deny", "{held}");
+        assert_eq!(calls_about(&llm, "git push origin main").await.len(), 1, "decided by the order");
     })
     .await;
 }

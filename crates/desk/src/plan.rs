@@ -1921,7 +1921,7 @@ pub fn review_worktree(pr: &PrRef, head: &str) -> String {
     format!("review-{}-{}", pr.number, &head[..head.len().min(7)])
 }
 
-/// Why no boss, and nothing of Desk's, merges a pull request.
+/// Why the overseer agent itself never merges a pull request.
 pub const NEVER_MERGES: &str = "Desk never merges a pull request: the session whose work it is \
 merges it, once its checks pass.";
 
@@ -1934,11 +1934,19 @@ pub const MERGE_CHECKED: &str = "every check passed at the head it merges";
 pub const MERGE_DIRECTED: &str = "Its checks passed; the person has standing directives, so \
 Desk's boss decides this merge by them.";
 
+/// Why a session's push straight to a default branch is allowed at once
+/// while a boss acting fully has it.
+pub const PUSH_ALLOWED: &str = "a push to the default branch is allowed at Act fully";
+
+/// Why a session's push straight to a default branch is asked of its boss
+/// while it acts fully and the person has standing directives.
+pub const PUSH_DIRECTED: &str = "The person has standing directives, so Desk's boss decides \
+this push to the default branch by them.";
+
 /// What a session does instead of a merge refused while a boss acting
 /// fully has it.
 pub const MERGE_INSTEAD: &str = "Wait for every check to pass at your pull request's head, \
-fixing any that fail, then merge it pinned to that head: gh pr merge <number> --squash \
---match-head-commit <that head> (--merge where the repository allows no squash).";
+fixing any that fail, then merge it.";
 
 /// Why a session's merge is refused (`why`), as a refused call says it,
 /// with [`MERGE_INSTEAD`].
@@ -1946,37 +1954,52 @@ pub fn merge_refused(why: &str) -> String {
     format!("{why} {MERGE_INSTEAD}")
 }
 
-/// The command a session merges `pr` with, pinned to `head`.
-pub fn merge_command(pr: &PrRef, head: &str) -> String {
-    format!(
-        "gh pr merge {} -R {}/{} --squash --match-head-commit {head}",
-        pr.number, pr.owner, pr.repo
-    )
+/// Which pull request of a repository a session's merge names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pull {
+    /// By its number.
+    Number(i64),
+    /// The open one from this branch: a merge that names none merges its
+    /// folder's current branch's.
+    Branch(String),
 }
 
-/// The pull request a session's merge `m` merges, and the head it is
-/// pinned to: in the repository it names, else in `origin` (`owner/name`
-/// on GitHub, of where it runs); why not, when it can't be told or isn't
-/// pinned.
+/// The pull request a session's merge merges, as its words say it, and
+/// the head it is pinned to when it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeTarget {
+    pub owner: String,
+    pub repo: String,
+    pub pull: Pull,
+    pub pin: Option<String>,
+}
+
+/// The pull request a session's merge `m` merges: in the repository it
+/// names, else in `origin` (`owner/name` on GitHub, of where it runs); the
+/// one it names, else the open one from `branch` (the current branch of
+/// where it runs). Why not, when it can't be told. How it merges (squash,
+/// rebase, the API, `--admin`) and whether it is pinned to a head are the
+/// merge's own.
 pub fn merge_target(
     m: &crate::computer::boss::PrMerge,
     origin: impl FnOnce() -> Option<String>,
-) -> Result<(PrRef, String), String> {
-    if m.admin {
-        return Err("--admin skips the repository's own protections: merge without it.".into());
-    }
-    if m.rebase {
-        return Err("Desk never rebases: merge with --squash, or --merge.".into());
-    }
-    let said = m
-        .pull
-        .as_deref()
-        .ok_or("Name the pull request it merges by its number.")?;
-    let (repo, number) = match said.parse::<i64>().ok().filter(|n| *n > 0) {
-        Some(n) => (None, n),
-        None => pull_url(said)
-            .map(|(repo, n)| (Some(repo), n))
-            .ok_or_else(|| format!("{said} isn't a pull request's number or its URL."))?,
+    branch: impl FnOnce() -> Option<String>,
+) -> Result<MergeTarget, String> {
+    let (repo, pull) = match m.pull.as_deref() {
+        None => (
+            None,
+            Pull::Branch(
+                branch().ok_or("Desk couldn't tell which branch's pull request it merges.")?,
+            ),
+        ),
+        Some(said) => match said.parse::<i64>().ok().filter(|n| *n > 0) {
+            Some(n) => (None, Pull::Number(n)),
+            None => {
+                let (repo, n) = pull_url(said)
+                    .ok_or_else(|| format!("{said} isn't a pull request's number or its URL."))?;
+                (Some(repo), Pull::Number(n))
+            }
+        },
     };
     let repo = repo
         .or_else(|| m.repo.as_deref().and_then(repo_on_github))
@@ -1987,9 +2010,13 @@ pub fn merge_target(
         .pin
         .as_deref()
         .map(str::to_ascii_lowercase)
-        .filter(|p| is_sha(p))
-        .ok_or("It isn't pinned to the head it merges: add --match-head-commit with that head's full commit SHA.")?;
-    Ok((PrRef::new(owner, name, number), pin))
+        .filter(|p| is_sha(p));
+    Ok(MergeTarget {
+        owner: owner.into(),
+        repo: name.into(),
+        pull,
+        pin,
+    })
 }
 
 /// `owner/name` of `said` (`owner/name`, `github.com/owner/name`, or a
@@ -2017,7 +2044,7 @@ fn pull_url(said: &str) -> Option<(String, i64)> {
     }
 }
 
-/// Whether a session's merge of `pr` pinned to `pin` runs, with `runs`
+/// Whether a session's merge of `pr` at `pin`, its head, runs, with `runs`
 /// the check runs GitHub has at that head and `status` its commit statuses
 /// combined: only once some reported, none failed and none still runs;
 /// why not, else. No check at all is no pass: right after a push GitHub
@@ -2080,21 +2107,6 @@ pub fn merge_gate(
         (_, true, true) => Err(format!("Checks on {pr} at {pin} are still running.")),
         (_, true, false) => Ok(()),
     }
-}
-
-/// Why a session's push straight to a default branch that pull requests
-/// merge into is refused while a boss acting fully has it.
-pub const DEFAULT_PUSH: &str = "At Act fully the default branch changes only by a pull request, \
-merged once its checks pass.";
-
-/// What a session does instead of pushing its default branch.
-pub const DEFAULT_PUSH_INSTEAD: &str = "Push your own branch and open a pull request for it, \
-then merge it yourself once its checks pass.";
-
-/// [`DEFAULT_PUSH`] and [`DEFAULT_PUSH_INSTEAD`], as a refused call says
-/// them.
-pub fn default_push_refused() -> String {
-    format!("{DEFAULT_PUSH} {DEFAULT_PUSH_INSTEAD}")
 }
 
 impl ReviewOf {
