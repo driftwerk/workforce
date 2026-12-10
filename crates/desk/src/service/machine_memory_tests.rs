@@ -184,6 +184,83 @@ async fn an_unplaced_session_on_a_clients_machine_gets_none() {
     .await;
 }
 
+/// A machine's session started from a board's ticket recalls and is kept
+/// at once, before the page that started it places it: given a ticket of
+/// Acme's board, it works in Acme, as its Linear and Jira calls do.
+#[tokio::test]
+async fn an_unplaced_session_works_in_its_tickets_group() {
+    with_test_pool(build_pool, |pool| async move {
+        use crate::board::TicketState;
+        use crate::crew::By;
+        use crate::service::{AssignTo, MachineSessionFor, NewBoard, NewTicket};
+        let dir = tempfile::tempdir().unwrap();
+        let (placed, on_it) = (Uuid::new_v4(), Uuid::new_v4());
+        let (d, store, w, _index, _cancel) = world_with(
+            &pool,
+            dir.path(),
+            Reach::Group,
+            false,
+            &[(item(placed), ACME)],
+        )
+        .await;
+        let query = json!({ "query": "HttpOnly", "limit": 20 });
+        let recall = || d.machine_memory(MACHINE, on_it, "/home/me/acme-web", "recall", &query);
+        let err = recall().await.unwrap_err();
+        assert!(err.contains("another group's sessions"), "{err}");
+
+        let board = d
+            .create_board(NewBoard {
+                name: "Acme".into(),
+                group: Some(ACME.into()),
+                prefix: None,
+            })
+            .await
+            .unwrap();
+        let t = d
+            .create_ticket(
+                NewTicket {
+                    board: board.id,
+                    title: "Referral inbox design".into(),
+                    body: String::new(),
+                    state: Some(TicketState::Todo),
+                    needs: vec![],
+                },
+                &By::you(),
+            )
+            .await
+            .unwrap();
+        d.assign_ticket(
+            t.ticket.id,
+            Some(AssignTo::MachineSession(MachineSessionFor {
+                machine: MACHINE.into(),
+                id: on_it,
+                name: "ACME-1".into(),
+            })),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+
+        let got = sessions_of(&store, &refs(&recall().await.unwrap())).await;
+        assert!(
+            !got.is_empty() && got.is_subset(&[w.web, w.web2, w.api].into()),
+            "{got:?}"
+        );
+        let kept = keep(&d, on_it, vec![said("k-1", "referral inbox")]).await;
+        assert_eq!(kept.kept, 1, "{kept:?}");
+        let client = store.pool().get().await.unwrap();
+        let row = client
+            .query_one(
+                "SELECT group_id FROM memory_exchanges WHERE session = $1",
+                &[&on_it],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some(ACME));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_machines_brief_is_served_and_other_tools_are_not_carried() {
     with_test_pool(build_pool, |pool| async move {
