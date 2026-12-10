@@ -1210,13 +1210,12 @@ async fn a_review_closes_once_its_verdict_is_recorded_or_its_pr_moved_on_its_rep
         // Why each stays is said once in the hub's log.
         let dirty_v = d.view(dirty.id).unwrap();
         assert!(
-            !crew.kept_open("desk", &dirty_v, "its folder holds work (1 uncommitted file)"),
+            crew.kept_said(dirty_v.id, "its folder holds work (1 uncommitted file)"),
             "said already"
         );
         let open_v = d.view(open.id).unwrap();
-        assert!(!crew.kept_open(
-            "desk",
-            &open_v,
+        assert!(crew.kept_said(
+            open_v.id,
             "no verdict of its review is recorded, and its PR #44 is still open at the head it read"
         ));
     })
@@ -1299,11 +1298,25 @@ async fn a_session_judged_done_closes_after_a_restart_and_never_one_the_person_t
         std::fs::create_dir_all(&plain).unwrap();
         let done = finished(&d, &crew, &base, &plain, "task-done", &boss, How::Started).await;
         let typed = finished(&d, &crew, &base, &plain, "task-typed", &boss, How::Started).await;
-        // The hub starts again: what it held in memory is gone.
-        crew.forget_said_done();
+        // The hub starts again: what it held in memory is gone, and what
+        // the person typed in it before then isn't known, so it rests the
+        // hands-off while first.
+        crew.forget_said_done(chrono::Duration::hours(2));
         typed_into(&d, &base, &typed).await;
 
         *crew.close_settle.lock() = chrono::Duration::zero();
+        let resting = d.view(done.id).unwrap();
+        eventually("why it rests said", async || {
+            (crew.kept_said(
+                resting.id,
+                "its boss said its work is done before the hub started again; it rests 2 hours first, as what the person typed in it before then isn't known",
+            ))
+            .then_some(())
+        })
+        .await;
+        assert_ne!(state(&d, done.id), SessionState::Closed, "not before it rested");
+        // Rested.
+        crew.forget_said_done(chrono::Duration::zero());
         eventually("the one judged done closed", async || {
             (state(&d, done.id) == SessionState::Closed).then_some(())
         })
@@ -1329,11 +1342,92 @@ async fn a_session_judged_done_closes_after_a_restart_and_never_one_the_person_t
             "the person typed into it"
         );
         let typed_v = d.view(typed.id).unwrap();
-        assert!(!crew.kept_open(
-            "desk",
-            &typed_v,
+        assert!(crew.kept_said(
+            typed_v.id,
             "the person typed into it or held it in the last 2 hours"
         ));
+    })
+    .await;
+}
+
+/// A session the boss started whose ticket a newer session carries now is
+/// finished (DW-860), its pull request still open with it: the sweep closes
+/// it. One whose ticket is still its own stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_a_newer_one_took_its_ticket_from_closes() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let since = chrono::Utc::now();
+        let plain = base.join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        let old = finished(&d, &crew, &base, &plain, "fix-web-61", &boss, How::Started).await;
+        works_on(&d, &old, 61).await;
+        seen(&crew, 61, &"6".repeat(40), true, false);
+        let own = finished(&d, &crew, &base, &plain, "fix-web-62", &boss, How::Started).await;
+        works_on(&d, &own, 62).await;
+        seen(&crew, 62, &"7".repeat(40), true, false);
+        let newer = new_session(&d, &plain, "fix-web-61-again").await;
+        let board = d
+            .create_board(NewBoard {
+                name: "Acme".into(),
+                group: None,
+                prefix: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let you = By::you();
+        let mut tickets = Vec::new();
+        for title in ["The date picker", "The time picker"] {
+            let t = d
+                .create_ticket(
+                    NewTicket {
+                        board,
+                        title: title.into(),
+                        body: String::new(),
+                        state: Some(workforce_desk::board::TicketState::Doing),
+                        needs: vec![],
+                    },
+                    &you,
+                )
+                .await
+                .unwrap()
+                .ticket
+                .id;
+            tickets.push(t);
+        }
+        d.assign_ticket(tickets[0], Some(AssignTo::Session(old.id)), &you)
+            .await
+            .unwrap();
+        d.assign_ticket(tickets[1], Some(AssignTo::Session(own.id)), &you)
+            .await
+            .unwrap();
+        d.assign_ticket(tickets[0], Some(AssignTo::Session(newer.id)), &you)
+            .await
+            .unwrap();
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        eventually("the superseded one closed", async || {
+            (state(&d, old.id) == SessionState::Closed).then_some(())
+        })
+        .await;
+        eventually("its close kept with its why", async || {
+            (closed_why(&d, since).await
+                == vec![(old.id, "A newer session has its ticket.".to_string())])
+            .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_ne!(
+            state(&d, own.id),
+            SessionState::Closed,
+            "its ticket is its own"
+        );
+        let own_v = d.view(own.id).unwrap();
+        assert!(crew.kept_said(own_v.id, "its ticket is still open"));
     })
     .await;
 }
