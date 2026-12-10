@@ -456,8 +456,9 @@ impl BossStore for PostgresBossStore {
         Ok(self
             .one(
                 id,
-                "UPDATE conversations SET imported_at = COALESCE(imported_at, now()) \
-                 WHERE id = $1 RETURNING imported_at = now()",
+                "WITH marked AS (UPDATE conversations SET imported_at = now() \
+                     WHERE id = $1 AND imported_at IS NULL RETURNING id) \
+                 SELECT EXISTS (SELECT 1 FROM marked) FROM conversations WHERE id = $1",
                 &[&id],
             )
             .await?
