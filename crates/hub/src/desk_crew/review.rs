@@ -155,10 +155,22 @@ pub(crate) fn made_for(cwd: &str, pr: &PrRef, head: &str) -> bool {
 }
 
 /// Removes the worktree Desk made closed review session `r` read `pr` in
-/// at `head`: none other, and kept while it holds work.
+/// at `head`: none other, and kept while it holds work. What its reviewer
+/// wrote there and never committed (its report) is filed in the
+/// repository's git folder first ([`workspace::file_untracked`]), kept.
 pub(crate) async fn drop_worktree(r: &workforce_desk::model::SessionView, pr: &PrRef, head: &str) {
     if !made_for(&r.cwd, pr, head) {
         return;
+    }
+    match workspace::file_untracked(&r.cwd).await {
+        Ok(None) => {}
+        Ok(Some(to)) => {
+            tracing::info!(session = %r.id, to = %to.display(), "a closed review's report was filed")
+        }
+        Err(why) => {
+            tracing::info!(session = %r.id, %why, "a closed review's report couldn't be filed; its worktree stays");
+            return;
+        }
     }
     if let Err(e) = workforce_desk::worktree::remove(std::path::Path::new(&r.cwd), head).await {
         tracing::info!(session = %r.id, error = %e, "a closed review's worktree stays");
