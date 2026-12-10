@@ -15,13 +15,18 @@
 //!  * `purge_session` is called when a session ends or `/new` is used;
 //!    expected to be cheap (drops the whole entry).
 //!
+//! Replicas: with several hub instances, [`crate::secret_share`] copies
+//! every capture, forget and purge to the others (sealed), so a turn
+//! that lands on another replica still resolves and redacts the markers.
+//! Reads never leave this map.
+//!
 //! Audit trail: every state transition writes to `sentinel.audit` with
 //! the marker id, label, source, and outcome — but never the cleartext.
 //! The `Secret<String>` wrapper means accidental `?value` formatting in
 //! a log line yields `Secret(***)` rather than the credential itself.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -32,6 +37,8 @@ use workforce_common::secret::Secret;
 use workforce_common::secret_marker::{
     ConsumedSecret, Marker, MarkerId, SecretCache, SecretSource, MIN_KNOWN_REDACT_LEN,
 };
+
+use crate::secret_share::{scope_hash, MarkerShare, SharedRecord};
 
 /// Tunable knobs for the cache. Defaults are chosen for an interactive
 /// chat session: a 60-minute idle window comfortably outlasts a single
@@ -75,6 +82,26 @@ struct Record {
     preview: String,
     source: SecretSource,
     expires_at: Instant,
+    /// When the other replicas last heard of this record; a lookup past
+    /// half the TTL tells them again, so their copies slide too.
+    shared_at: Instant,
+    /// When this replica stored it, by the wall clock: a delete another
+    /// replica made before then (or this one's own, echoed back late) is
+    /// older than the record and leaves it be.
+    stored_at: std::time::SystemTime,
+}
+
+impl Record {
+    fn shared<'a>(&'a self, scope: &'a str, id: &'a MarkerId) -> SharedRecord<'a> {
+        SharedRecord {
+            scope,
+            id,
+            label: &self.label,
+            preview: &self.preview,
+            source: &self.source,
+            secret: self.secret.expose_secret(),
+        }
+    }
 }
 
 /// FIFO order is enough for "evict the oldest" — true LRU would
@@ -122,6 +149,11 @@ pub struct InMemorySecretCache {
     sessions: DashMap<String, Arc<Mutex<SessionEntry>>>,
     config: CacheConfig,
     clock: Arc<dyn Clock>,
+    /// The other replicas, once connected; none on a single hub.
+    share: OnceLock<Arc<dyn MarkerShare>>,
+    /// Each scope by its [`scope_hash`], to place a delete another
+    /// replica names by hash.
+    scopes: DashMap<String, String>,
 }
 
 impl InMemorySecretCache {
@@ -138,6 +170,96 @@ impl InMemorySecretCache {
             sessions: DashMap::new(),
             config,
             clock,
+            share: OnceLock::new(),
+            scopes: DashMap::new(),
+        }
+    }
+
+    /// How long a marker lives unread.
+    pub fn ttl(&self) -> Duration {
+        self.config.ttl
+    }
+
+    /// Tells the other replicas of every capture, forget and purge from
+    /// now on; the first share set is kept.
+    pub fn connect(&self, share: Arc<dyn MarkerShare>) {
+        let _ = self.share.set(share);
+    }
+
+    /// A record another replica captured `age` ago, kept here without
+    /// telling the others again. One older than the TTL is dropped.
+    pub(crate) fn apply_shared(
+        &self,
+        scope: &str,
+        id: MarkerId,
+        secret: Secret<String>,
+        label: String,
+        preview: String,
+        source: SecretSource,
+        age: Duration,
+    ) {
+        let Some(left) = self.config.ttl.checked_sub(age).filter(|d| !d.is_zero()) else {
+            return;
+        };
+        let now = self.clock.now();
+        let record = Record {
+            secret,
+            label,
+            preview,
+            source,
+            expires_at: now + left,
+            shared_at: now.checked_sub(age).unwrap_or(now),
+            stored_at: std::time::SystemTime::now(),
+        };
+        debug!(
+            target: "sentinel.audit",
+            scope = %scope,
+            marker_id = %id,
+            "secret marker received from another replica"
+        );
+        self.store(scope, id, record);
+    }
+
+    /// Drops the record another replica forgot or purged, named by its
+    /// scope's hash and its id.
+    pub(crate) fn apply_shared_delete(
+        &self,
+        hash: &str,
+        id: &str,
+        deleted_at: std::time::SystemTime,
+    ) {
+        let Some(scope) = self.scopes.get(hash).map(|s| s.clone()) else {
+            return;
+        };
+        let Some(entry) = self.sessions.get(&scope).map(|e| Arc::clone(&*e)) else {
+            return;
+        };
+        let mut guard = entry.lock();
+        let found = guard
+            .records
+            .iter()
+            .find(|(k, rec)| k.as_str() == id && rec.stored_at <= deleted_at)
+            .map(|(k, _)| k.clone());
+        if let Some(id) = found {
+            guard.records.remove(&id);
+            debug!(
+                target: "sentinel.audit",
+                scope = %scope,
+                marker_id = %id,
+                "secret marker dropped by another replica"
+            );
+        }
+    }
+
+    fn share_put(&self, scope: &str, id: &MarkerId, record: &Record) {
+        if let Some(share) = self.share.get() {
+            share.put(&record.shared(scope, id));
+        }
+    }
+
+    fn share_delete(&self, scope: &str, id: &MarkerId) {
+        if let Some(share) = self.share.get() {
+            share.delete(scope, id);
         }
     }
 
@@ -182,6 +304,7 @@ impl InMemorySecretCache {
             drop(guard);
             if now_empty {
                 self.sessions.remove(&key);
+                self.scopes.remove(&scope_hash(&key));
             }
         }
         if removed > 0 {
@@ -213,6 +336,9 @@ impl InMemorySecretCache {
     /// an existing id overwrites in place (no eviction, no duplicate
     /// order entry); a new id evicts the oldest when at capacity.
     fn store(&self, key: &str, id: MarkerId, record: Record) {
+        if self.share.get().is_some() && !self.scopes.contains_key(&scope_hash(key)) {
+            self.scopes.insert(scope_hash(key), key.to_string());
+        }
         let entry = self
             .sessions
             .entry(key.to_string())
@@ -244,7 +370,12 @@ impl InMemorySecretCache {
         let entry = self.sessions.get(key)?;
         let mut guard = entry.lock();
         let record = guard.records.get_mut(id)?;
-        record.expires_at = self.clock.now() + self.config.ttl;
+        let now = self.clock.now();
+        record.expires_at = now + self.config.ttl;
+        if now.saturating_duration_since(record.shared_at) > self.config.ttl / 2 {
+            record.shared_at = now;
+            self.share_put(key, id, record);
+        }
         let consumed = ConsumedSecret {
             id: id.clone(),
             label: record.label.clone(),
@@ -326,7 +457,10 @@ impl SecretCache for InMemorySecretCache {
             preview,
             source: source.clone(),
             expires_at: self.clock.now() + self.config.ttl,
+            shared_at: self.clock.now(),
+            stored_at: std::time::SystemTime::now(),
         };
+        self.share_put(session_key, &id, &record);
         self.store(session_key, id.clone(), record);
 
         info!(
@@ -355,7 +489,10 @@ impl SecretCache for InMemorySecretCache {
             preview: "***".to_string(),
             source: source.clone(),
             expires_at: self.clock.now() + self.config.ttl,
+            shared_at: self.clock.now(),
+            stored_at: std::time::SystemTime::now(),
         };
+        self.share_put(scope, id, &record);
         self.store(scope, id.clone(), record);
 
         info!(
@@ -430,7 +567,11 @@ impl SecretCache for InMemorySecretCache {
 
     fn purge_session(&self, session_key: &str) {
         if let Some((_, entry)) = self.sessions.remove(session_key) {
-            let count = entry.lock().records.len();
+            let ids: Vec<MarkerId> = entry.lock().records.keys().cloned().collect();
+            for id in &ids {
+                self.share_delete(session_key, id);
+            }
+            let count = ids.len();
             if count > 0 {
                 info!(
                     target: "sentinel.audit",
@@ -446,6 +587,7 @@ impl SecretCache for InMemorySecretCache {
         if let Some(entry) = self.sessions.get(session_key) {
             let mut guard = entry.lock();
             if let Some(rec) = guard.records.remove(id) {
+                self.share_delete(session_key, id);
                 info!(
                     target: "sentinel.audit",
                     session_key = %session_key,
