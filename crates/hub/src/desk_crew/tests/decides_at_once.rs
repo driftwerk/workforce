@@ -33,9 +33,10 @@ pub(super) const THEIRS: &str = "[oversight]\nenabled = true\nlevel = \"full\"\n
 /// What the session asked, as it did: a variable, then a read of it.
 const READS: &str = "M=/x/memory; cat $M/man-567.md $M/production-change-window.md | head -80";
 
-/// The person has a standing directive: so every request goes to the boss's
-/// own decision, to be judged by it (DW-851; without one, Act fully allows a
-/// plain request at once).
+/// The person has a standing directive: so a request of a kind one could
+/// cover, or one Desk can't read in full, goes to the boss's own decision,
+/// to be judged by it (DW-858; a plain request is allowed at once, as it is
+/// with no directive, DW-851).
 pub(super) async fn directed(d: &Desk) {
     d.store()
         .directive_own(

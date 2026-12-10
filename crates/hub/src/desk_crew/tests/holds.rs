@@ -225,7 +225,7 @@ async fn a_read_during_a_hold_is_allowed_and_a_write_is_still_denied() {
         .await;
         decides(
             &llm,
-            "npm install",
+            "git push origin man-544",
             "DENY: it is on hold until the owner decides\nINSTEAD: wait for the scope",
         )
         .await;
@@ -260,11 +260,13 @@ async fn a_read_during_a_hold_is_allowed_and_a_write_is_still_denied() {
             "a read is allowed with no decision call"
         );
 
-        let write =
-            tokio::time::timeout(Duration::from_secs(10), asked(&url, "npm install left-pad"))
-                .await
-                .expect("decided within seconds")
-                .unwrap();
+        let write = tokio::time::timeout(
+            Duration::from_secs(10),
+            asked(&url, "git push origin man-544"),
+        )
+        .await
+        .expect("decided within seconds")
+        .unwrap();
         assert_eq!(behavior(&write), "deny", "{write}");
         let message = write["hookSpecificOutput"]["decision"]["message"].to_string();
         assert!(message.contains("on hold"), "{message}");

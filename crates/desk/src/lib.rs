@@ -37,6 +37,7 @@ mod codex_session;
 pub mod computer;
 pub mod connections;
 pub mod conversations;
+pub mod covered;
 pub mod crew;
 mod crew_api;
 mod crew_store;

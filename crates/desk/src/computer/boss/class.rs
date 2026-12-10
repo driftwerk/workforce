@@ -1476,7 +1476,7 @@ fn install(program: &str, args: &[&str]) -> Option<Class> {
 }
 
 /// What publishes, deploys, or reads production.
-fn shipping(program: &str, args: &[&str]) -> Option<Class> {
+pub(crate) fn shipping(program: &str, args: &[&str]) -> Option<Class> {
     match (program, args) {
         ("npm" | "cargo" | "pnpm" | "yarn", ["publish", ..])
         | ("twine", ["upload", ..])

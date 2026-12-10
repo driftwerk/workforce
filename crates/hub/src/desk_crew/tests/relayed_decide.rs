@@ -335,8 +335,10 @@ async fn a_machine_unbinds_the_homes_boss_only_while_its_home_holds_it_and_takes
 
         // Its home holding it for its budget, as its code says: not asked
         // again, and the person's.
-        let asked = ask(&url, "make docs");
-        let a2 = pending(&d, started, "make docs").await;
+        // A delete: of a kind the person's directives could cover, so
+        // still decided by her home's model (DW-858).
+        let asked = ask(&url, "rm -rf docs/build");
+        let a2 = pending(&d, started, "rm -rf docs/build").await;
         let given = taken(async || take(true, "full").await).await;
         answer(
             given["decideId"].clone(),
@@ -1023,7 +1025,10 @@ async fn a_request_beside_a_job_the_home_holds_is_the_persons_on_the_machine() {
         take().await;
         // With the job, or without the jobs (too many to send with it).
         for (revision, release, jobs) in [(3, 5, Some(held.clone())), (5, 6, None)] {
-            let command = format!("printf 'Dispatch release {release} now' > dispatched.txt");
+            // It deletes too: a kind the person's directives could cover,
+            // so it is handed to her home's model (DW-858).
+            let command =
+                format!("printf 'Dispatch release {release} now' > dispatched.txt && rm -f queued.txt");
             let asked = ask(&url, &command);
             let a = pending(&d, started, &command).await;
             let given = eventually("the request handed to her home", async || {

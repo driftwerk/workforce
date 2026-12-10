@@ -1611,6 +1611,58 @@ impl Desk {
         charge::class_of(&facts, &bounds, &crate::computer::boss::resolve_real, &repo)
     }
 
+    /// The kind a standing directive could cover that `id`'s open request
+    /// `approval` is ([`crate::covered`]), read for `boss`, its class as
+    /// [`Self::request_class`] read it being `class`: none for a plain
+    /// one. A request Desk can't read may be any kind.
+    pub fn covered(
+        &self,
+        id: Uuid,
+        approval: Uuid,
+        boss: &str,
+        class: crate::computer::boss::Class,
+    ) -> Option<crate::covered::Covered> {
+        use crate::covered::{self, Covered};
+        if let Some(kind) = covered::of_class(class) {
+            return Some(kind);
+        }
+        let Some(pending) = self.pending_of(id, approval) else {
+            return Some(Covered::Unread);
+        };
+        let Ok((facts, bounds)) = self.judged_facts(id, &pending, boss) else {
+            return Some(Covered::Unread);
+        };
+        match &facts.what {
+            charge::What::Command(command) => {
+                let own = crate::computer::boss::resolve_real(&facts.own);
+                let at = crate::never::Where {
+                    cwd: facts.cwd.as_deref(),
+                    own: own.as_deref(),
+                    home: &bounds.home,
+                    scratch: &bounds.scratch,
+                };
+                // What Desk doesn't read in full and judge safe
+                // ([`Self::boss_judges`]) may be any kind: `make converge
+                // ENV=production` is production for all Desk can tell.
+                covered::command(command, &at).or_else(|| {
+                    self.boss_judges(id, &pending, boss)
+                        .is_err()
+                        .then_some(Covered::Unread)
+                })
+            }
+            // A connector's write changes data in the service it reaches.
+            charge::What::Mcp {
+                read_only: false, ..
+            } => Some(Covered::Data),
+            charge::What::Unknown(_) => Some(Covered::Unread),
+            charge::What::Mcp { .. }
+            | charge::What::Read(_)
+            | charge::What::Web { .. }
+            | charge::What::Change(_)
+            | charge::What::Inside => None,
+        }
+    }
+
     /// Whether `boss` may let `pending`, a request of `id`, go on itself:
     /// what Desk reads in full and judges safe.
     fn boss_judges(
