@@ -326,8 +326,7 @@ fn keep_courier(relay: Router, served: Router, token: String) -> tokio::task::Jo
                     "id": c["id"], "machine": "devbox", "session": "vel-15",
                     "sessionId": c["sessionId"], "project": c["project"], "input": c["input"],
                 });
-                let (_, answer) =
-                    send(&served, "/api/desk/memory/kept", &token, Some(body)).await;
+                let (_, answer) = send(&served, "/api/desk/memory/kept", &token, Some(body)).await;
                 let id = c["id"].as_str().unwrap_or_default();
                 send(
                     &relay,
@@ -412,10 +411,7 @@ async fn remembered_on_the_mac(
     assert!(!carried_on_devbox(&devbox_pool, "k-1").await);
 
     let poller = keep_courier(relay.clone(), served.clone(), token.clone());
-    eventually("Desk polling", async || {
-        keep.pickup.polling().then_some(())
-    })
-    .await;
+    eventually("Desk polling", async || keep.pickup.polling().then_some(())).await;
     assert_eq!(keep.once(&mut skip).await, Duration::ZERO);
     // Kept on the Mac in Acme, and never carried again.
     let kept = on_the_mac(&mac_pool, session).await;
@@ -460,13 +456,8 @@ async fn only_desk_itself_carries_conversations() {
             })
         };
         for bad in [call("../devbox", "/p"), call("devbox", "")] {
-            let (status, _) = send(
-                &served,
-                "/api/desk/memory/kept",
-                &token,
-                Some(bad.clone()),
-            )
-            .await;
+            let (status, _) =
+                send(&served, "/api/desk/memory/kept", &token, Some(bad.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         }
         let (status, _) = send(

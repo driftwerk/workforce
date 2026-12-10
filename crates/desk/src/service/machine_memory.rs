@@ -219,7 +219,10 @@ impl Desk {
             return Ok(None);
         }
         self.0.store.to_carry(skip).await.map_err(|e| {
-            tracing::warn!(error = format!("{e:#}"), "couldn't read what to carry to the person's computer");
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "couldn't read what to carry to the person's computer"
+            );
             "Desk couldn't read what to carry.".to_string()
         })
     }

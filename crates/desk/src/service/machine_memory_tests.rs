@@ -362,7 +362,10 @@ async fn a_machines_conversation_is_kept_in_its_group_and_recalled_there_alone()
         let acme = d.line_call(w.web, "recall", &query, None).await.unwrap();
         assert!(recalled(&acme, &store).await.contains(&on_it), "{acme}");
         let globex = d.line_call(w.globex, "recall", &query, None).await.unwrap();
-        assert!(!recalled(&globex, &store).await.contains(&on_it), "{globex}");
+        assert!(
+            !recalled(&globex, &store).await.contains(&on_it),
+            "{globex}"
+        );
         // So does another of Acme's sessions on the machine.
         let there = d
             .machine_memory(MACHINE, other, "/home/me/code/acme-web", "recall", &query)
@@ -438,7 +441,10 @@ async fn the_persons_switches_keep_a_machines_conversation_out() {
             .unwrap();
         assert!(exchanges(&store, on_it).await.is_empty());
         // Forgotten: what was kept goes, and is never kept again.
-        assert_eq!(keep(&d, on_it, vec![said("k-f", "forget me")]).await.kept, 1);
+        assert_eq!(
+            keep(&d, on_it, vec![said("k-f", "forget me")]).await.kept,
+            1
+        );
         d.forget_memory(on_it).await.unwrap();
         assert!(exchanges(&store, on_it).await.is_empty());
         let got = keep(
