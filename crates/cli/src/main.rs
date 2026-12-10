@@ -3956,14 +3956,15 @@ rules:
             // surface and the substitution layer at the secret-sink tool
             // boundary. Defaults: 60-minute sliding TTL, 16 markers per
             // session. Background sweep runs every 5 minutes.
-            {
+            let secret_cache = {
                 let cache = std::sync::Arc::new(
                     workforce_hub::secret_cache::InMemorySecretCache::with_defaults(),
                 );
                 cache.spawn_gc_task(std::time::Duration::from_secs(5 * 60));
-                workforce_common::secret_marker::set_global_cache(cache);
+                workforce_common::secret_marker::set_global_cache(cache.clone());
                 eprintln!("  Secret cache: {} (in-memory)", style("enabled").cyan(),);
-            }
+                cache
+            };
 
             // Install the runtime budget-override store before any agent is
             // built — each service's CostGovernor picks it up at construction.
@@ -4128,6 +4129,12 @@ rules:
             let _session_push_relay = nats_for_gateway
                 .clone()
                 .map(|nats| workforce_hub::session_push::spawn_relay(nats, broadcast_tx.clone()));
+
+            // Pasted-secret markers reach every replica, so a turn that
+            // follows a paste on another instance still resolves them.
+            if let Some(jetstream) = hub_state.jetstream.clone() {
+                share_secret_markers(&wf_config, secret_cache.clone(), jetstream).await;
+            }
 
             // A declared multi-instance deployment must not boot ungated: with
             // no JetStream there is no leader election, and this instance
@@ -12743,6 +12750,36 @@ fn memory_store_url(config: &workforce_common::settings::WorkforceConfig) -> &st
         &config.vellev.url
     } else {
         &config.weaviate.url
+    }
+}
+
+/// Shares the pasted-secret markers with the hub's other replicas, sealed
+/// under the vault master key they share. Without that key the markers
+/// stay on this replica, as on a single hub.
+async fn share_secret_markers(
+    config: &workforce_common::settings::WorkforceConfig,
+    cache: Arc<workforce_hub::secret_cache::InMemorySecretCache>,
+    jetstream: async_nats::jetstream::Context,
+) {
+    let key = workforce_hub::vault::Vault::read_master_key(
+        config.vault.key_file.as_deref().map(std::path::Path::new),
+        std::path::Path::new(&config.hub.data_dir),
+    );
+    let key = match key {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            tracing::warn!(
+                "Pasted secrets stay on this replica: there is no vault key to seal them with"
+            );
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Pasted secrets stay on this replica: the vault key would not read");
+            return;
+        }
+    };
+    if let Err(error) = workforce_hub::secret_share::share_over_nats(cache, jetstream, &key).await {
+        tracing::warn!(%error, "Pasted secrets stay on this replica: NATS refused their bucket");
     }
 }
 

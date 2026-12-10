@@ -272,6 +272,7 @@ pub use workforce_hub_core::scope_gate;
 mod secondary_model_specs;
 pub mod secret_cache;
 pub mod secret_nudge;
+pub mod secret_share;
 pub mod secret_tool;
 pub mod security;
 pub mod sentinel_tool;
