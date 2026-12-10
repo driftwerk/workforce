@@ -4,10 +4,10 @@
 //! request is allowed at once, as it is with no directives.
 //!
 //! A kind is read off the tool and the command as the shell runs it: the
-//! hard limits it runs into ([`crate::never::command`]), whether it ships
-//! ([`crate::boss_ask::ships`]), its class
+//! hard limits it runs into ([`crate::never::command`]), its class
 //! ([`crate::computer::boss::Class`]), and the programs below, each read
-//! from its own name and subcommand. Never off the words of a request.
+//! from its own name and subcommand; what Desk can't read in full may be
+//! any kind ([`Covered::Unread`]). Never off the words of a request.
 
 use crate::computer::boss::Class;
 use crate::never::{self, Never, Where};
@@ -98,10 +98,7 @@ pub fn command(command: &str, at: &Where<'_>) -> Option<Covered> {
     {
         return Some(c);
     }
-    if crate::boss_ask::opaque(command) {
-        return Some(Covered::Unread);
-    }
-    crate::boss_ask::ships(command).then_some(Covered::Ships)
+    crate::boss_ask::opaque(command).then_some(Covered::Unread)
 }
 
 /// Programs that run a package's own command: what they run is read.
@@ -304,6 +301,9 @@ mod tests {
             "npm run build",
             "git status",
             "git commit -m 'Fix the date picker'",
+            // Words in a message are never its kind.
+            "git commit -m 'Fix the deploy docs'",
+            "gh pr create --fill",
             "git checkout -b dw-1",
             "gh pr view 551",
             "ls -la",
@@ -341,9 +341,7 @@ mod tests {
             ("git push origin dw-1", Covered::Ships),
             ("git push 2>&1 | tee log", Covered::Ships),
             ("gh pr merge 5 --squash", Covered::Ships),
-            // It pushes its branch when it isn't.
-            ("gh pr create --fill", Covered::Ships),
-            ("sudo -u deploy git push", Covered::Ships),
+            ("timeout 5 git push", Covered::Ships),
             ("python3 -c 'import os'", Covered::Unread),
         ] {
             assert_eq!(kind(c), Some(k), "{c}");
