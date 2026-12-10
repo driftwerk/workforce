@@ -3569,14 +3569,15 @@ async fn handle_ws(
                         }
                         "node_invoke_result" => {
                             // Client responding to a node invoke request.
-                            // Parse the result and fulfill the pending oneshot.
+                            // Parse the result and hand it to the call awaiting
+                            // it, on this replica or another.
                             if let Ok(result) = serde_json::from_str::<
                                 workforce_gateway_client::protocol::NodeInvokeResult,
                             >(&text)
                             {
                                 let invoke_id = result.invoke_id.clone();
                                 let sender = ws_identity_id.as_deref().or(ws_device_id.as_deref());
-                                if !node_invoke_pending_recv.fulfil(sender, result).await {
+                                if !node_invoke_pending_recv.answer(sender, result).await {
                                     warn!(invoke_id = %invoke_id, "No pending invoke of this person's for result");
                                 }
                             }
