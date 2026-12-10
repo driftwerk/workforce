@@ -1,6 +1,7 @@
 //! The boss as one continuous agent conversation per [`BossKey`] (DW-868).
 
 pub mod store;
+pub mod work;
 
 pub use store::BossStore;
 
