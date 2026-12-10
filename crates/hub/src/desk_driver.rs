@@ -1290,7 +1290,12 @@ pub async fn mount(
         true => {
             let memory = crate::desk_memory_relay::MachineMemory::new(Arc::clone(&crew.native));
             desk.carried_with(Arc::clone(&memory) as _);
-            crate::desk_memory_relay::machine_routes(Arc::clone(state), memory)
+            // And what its sessions said, carried to be remembered there.
+            let keep = crate::desk_memory_relay::MachineKeep::new(desk.clone());
+            tokio::spawn(Arc::clone(&keep).run(cancel_sync.clone()));
+            crate::desk_memory_relay::machine_routes(Arc::clone(state), memory).merge(
+                crate::desk_memory_relay::keep_routes(Arc::clone(state), keep),
+            )
         }
         false => crate::desk_memory_relay::home_routes(
             Arc::clone(state),

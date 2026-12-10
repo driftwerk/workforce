@@ -81,7 +81,7 @@ pub(super) async fn exchanges(store: &DeskStore, id: Uuid) -> Vec<Uuid> {
         .collect()
 }
 
-async fn until(d: &Desk, what: &str, mut check: impl AsyncFnMut() -> bool) {
+pub(super) async fn until(d: &Desk, what: &str, mut check: impl AsyncFnMut() -> bool) {
     for _ in 0..600 {
         if check().await {
             return;

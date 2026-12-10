@@ -17,8 +17,9 @@
 //! from the `Authorization` header alone, as the crew relay's are; a call
 //! served is never served twice.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -38,7 +39,7 @@ use crate::desk_crew::relay::{machine_ok, native, NativeSeen, TokenQuery};
 use crate::desk_issues::{
     Answer, LIMITS, MARGIN, MOST_BODY, MOST_SERVED, NATIVE_LATELY, SERVED_FOR,
 };
-use crate::desk_pickup::{Fresh, Pickup, ServedOnce, Ticketed, Unsent};
+use crate::desk_pickup::{Fresh, Limits, Pickup, ServedOnce, Ticketed, Unsent};
 use crate::gateway::GatewayState;
 
 /// A machine's session's memory call, queued for Desk's native side.
@@ -125,11 +126,131 @@ impl Carried for MachineMemory {
     }
 }
 
+// ── What a machine's sessions said, carried to be remembered ─────────────
+
+/// One session's exchanges that ended, queued for Desk's native side to
+/// carry to the person's own computer.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KeepCall {
+    pub id: Uuid,
+    /// The session they are of, on this machine: Desk names it.
+    pub session_id: Uuid,
+    /// Its project: its repository's main folder on this machine.
+    pub project: String,
+    /// What is carried ([`carried::Kept`]).
+    pub input: Value,
+    pub left_ms: u64,
+}
+
+impl Ticketed for KeepCall {
+    fn ticket(&self) -> Uuid {
+        self.id
+    }
+
+    fn left(&mut self, left: Duration) {
+        self.left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+    }
+}
+
+/// How long a carried call waits for its answer.
+const KEEP_WAIT: Duration = Duration::from_secs(30);
+/// How long the carrier rests when nothing is to be carried, or no Desk
+/// carries.
+const KEEP_IDLE: Duration = Duration::from_secs(10);
+/// How long it rests after a call wasn't answered.
+const KEEP_AGAIN: Duration = Duration::from_secs(30);
+/// How long a session whose call the person's computer turned away is left
+/// before it is tried again, while others are carried.
+const KEEP_SKIP: Duration = Duration::from_secs(10 * 60);
+/// A carried call's queue: one call waits at a time.
+const KEEP_LIMITS: Limits = Limits {
+    most_queued: 4,
+    most_waiting: 4,
+    most_taken: 4,
+    poll_for: LIMITS.poll_for,
+};
+
+/// On a machine: carries its sessions' exchanges, once each ended, to the
+/// person's own computer, while Desk there carries them.
+pub(crate) struct MachineKeep {
+    pickup: Pickup<KeepCall, Answer>,
+    desk: Desk,
+}
+
+impl MachineKeep {
+    pub(crate) fn new(desk: Desk) -> Arc<Self> {
+        Arc::new(Self {
+            pickup: Pickup::new(KEEP_LIMITS),
+            desk,
+        })
+    }
+
+    /// Carries until `cancel`.
+    pub(crate) async fn run(self: Arc<Self>, cancel: tokio_util::sync::CancellationToken) {
+        let mut skip: HashMap<Uuid, Instant> = HashMap::new();
+        loop {
+            let rest = self.once(&mut skip).await;
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(rest) => {}
+            }
+        }
+    }
+
+    /// One session's exchanges carried, when any wait and Desk carries
+    /// them: how long to rest before the next.
+    pub(crate) async fn once(&self, skip: &mut HashMap<Uuid, Instant>) -> Duration {
+        if !self.pickup.polling() {
+            return KEEP_IDLE;
+        }
+        skip.retain(|_, at| at.elapsed() < KEEP_SKIP);
+        let skipping: Vec<Uuid> = skip.keys().copied().collect();
+        let next = match self.desk.memory_to_carry(&skipping).await {
+            Ok(Some(next)) => next,
+            Ok(None) => return KEEP_IDLE,
+            Err(_) => return KEEP_AGAIN,
+        };
+        let Ok(input) = serde_json::to_value(&next.kept) else {
+            skip.insert(next.session, Instant::now());
+            return Duration::ZERO;
+        };
+        let keys: Vec<String> = next.kept.exchanges.iter().map(|x| x.key.clone()).collect();
+        let call = KeepCall {
+            id: Uuid::new_v4(),
+            session_id: next.session,
+            project: next.project,
+            input,
+            left_ms: 0,
+        };
+        match self.pickup.send(call, KEEP_WAIT).await {
+            Ok(Answer::Ok(_)) => {
+                match self
+                    .desk
+                    .memory_were_carried(next.session, next.kept.engine, &keys)
+                    .await
+                {
+                    Ok(()) => Duration::ZERO,
+                    Err(_) => KEEP_AGAIN,
+                }
+            }
+            Ok(Answer::Error(e)) => {
+                tracing::info!(session = %next.session, error = %e, "the person's computer didn't take a session's conversation; it is carried again later");
+                skip.insert(next.session, Instant::now());
+                Duration::ZERO
+            }
+            Err(_) => KEEP_AGAIN,
+        }
+    }
+}
+
 // ── The person's own computer ────────────────────────────────────────────
 
 pub(crate) struct HomeMemory {
     desk: Desk,
     served: ServedOnce,
+    /// The machines' sessions' conversations kept: each call once.
+    kept: ServedOnce,
 }
 
 impl HomeMemory {
@@ -137,6 +258,7 @@ impl HomeMemory {
         Arc::new(Self {
             desk,
             served: ServedOnce::new(SERVED_FOR, MOST_SERVED),
+            kept: ServedOnce::new(SERVED_FOR, MOST_SERVED),
         })
     }
 }
@@ -249,6 +371,117 @@ async fn served(
     Json(Answer::from(out)).into_response()
 }
 
+/// On a machine: its sessions' conversations queued to be carried.
+async fn keep_take(
+    State(s): State<Arc<Api<MachineKeep>>>,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    native!(s, h, q.token.as_deref());
+    Json(s.memory.pickup.take(KEEP_LIMITS.poll_for).await).into_response()
+}
+
+/// On a machine: the Mac's answer to one carried conversation, once.
+async fn keep_answer(
+    State(s): State<Arc<Api<MachineKeep>>>,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Response {
+    native!(s, h, q.token.as_deref());
+    if body.len() > MOST_BODY {
+        return refusal(StatusCode::PAYLOAD_TOO_LARGE, "that answer is too large");
+    }
+    let Ok(a) = serde_json::from_slice::<Answer>(&body) else {
+        return refusal(StatusCode::BAD_REQUEST, "that isn't an answer");
+    };
+    match s.memory.pickup.answer(id, a) {
+        true => StatusCode::NO_CONTENT.into_response(),
+        false => refusal(StatusCode::GONE, "no call waits for that answer"),
+    }
+}
+
+/// What Desk's native side hands this computer's hub of a machine's
+/// session's conversation.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Kept {
+    id: Uuid,
+    /// The machine, as Desk names it.
+    machine: String,
+    /// The session, as Desk lists it.
+    session: String,
+    session_id: Uuid,
+    project: String,
+    input: carried::Kept,
+}
+
+/// On the person's own computer: a machine's session's conversation, kept
+/// here as one of its own sessions' is.
+async fn kept(
+    State(s): State<Arc<Api<HomeMemory>>>,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    body: Bytes,
+) -> Response {
+    native!(s, h, q.token.as_deref());
+    if body.len() > MOST_BODY {
+        return refusal(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "that conversation is too large",
+        );
+    }
+    let Ok(c) = serde_json::from_slice::<Kept>(&body) else {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "that isn't a machine's conversation",
+        );
+    };
+    if !machine_ok(&c.machine)
+        || c.session.trim().is_empty()
+        || c.session.len() > 200
+        || c.project.trim().is_empty()
+        || c.project.len() > carried::MOST_PROJECT
+        || c.input.folder.len() > carried::MOST_PROJECT
+        || c.input.exchanges.len() > carried::MOST_KEPT
+    {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "that conversation doesn't say its machine, session and project",
+        );
+    }
+    match s.memory.kept.first_time(c.id) {
+        Fresh::Yes => {}
+        Fresh::Served => return refusal(StatusCode::CONFLICT, "that call was served already"),
+        Fresh::Full => {
+            return refusal(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many machines' calls were served lately; try again in a moment",
+            )
+        }
+    }
+    let out = s
+        .memory
+        .desk
+        .machine_keep(&c.machine, c.session_id, &c.session, &c.project, c.input)
+        .await
+        .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string()));
+    Json(Answer::from(out)).into_response()
+}
+
+/// A machine's routes for its sessions' conversations, for Desk on the Mac
+/// to carry.
+pub(crate) fn keep_routes(state: Arc<GatewayState>, keep: Arc<MachineKeep>) -> Router {
+    Router::new()
+        .route("/api/desk/memory/keep", get(keep_take))
+        .route("/api/desk/memory/keep/{id}", post(keep_answer))
+        .with_state(Arc::new(Api {
+            state,
+            memory: keep,
+        }))
+}
+
 /// A machine's routes: its sessions' calls, for Desk on the Mac to carry.
 pub(crate) fn machine_routes(state: Arc<GatewayState>, memory: Arc<MachineMemory>) -> Router {
     Router::new()
@@ -261,6 +494,7 @@ pub(crate) fn machine_routes(state: Arc<GatewayState>, memory: Arc<MachineMemory
 pub(crate) fn home_routes(state: Arc<GatewayState>, memory: Arc<HomeMemory>) -> Router {
     Router::new()
         .route("/api/desk/memory/served", post(served))
+        .route("/api/desk/memory/kept", post(kept))
         .with_state(Arc::new(Api { state, memory }))
 }
 

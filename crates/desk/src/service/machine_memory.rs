@@ -15,16 +15,60 @@
 //! with sessions of more than one group, or of a group the asking session
 //! isn't in, gives none.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::{Desk, UNGROUPED};
+use crate::engine::Engine;
 use crate::line::{self, Call};
-use crate::memory::carried::{self, Asker, Carried};
+use crate::memory::carried::{self, Asker, Carried, Kept, KeptAnswer, ToCarry};
 use crate::memory::reach::Reader;
+use crate::memory::record::Exchange;
+use crate::memory::{harvestable, Redactor, Subject, Switches};
+use crate::memory_carry_store::CarriedWrite;
+
+/// `x`, carried from a machine that redacted it, redacted again with this
+/// computer's patterns: what is kept here is hidden as this computer hides
+/// it, whatever the machine's hub missed.
+fn redacted_again(mut x: Exchange, r: &dyn Redactor) -> Exchange {
+    let mut count = 0;
+    let mut hide = |s: &mut String| {
+        let t = r.stored(s.as_str());
+        if t.count > 0 {
+            count += t.count;
+            let text = t.text.into_owned();
+            *s = text;
+        }
+    };
+    hide(&mut x.ask);
+    hide(&mut x.answer);
+    for step in &mut x.steps {
+        hide(&mut step.tool);
+        hide(&mut step.input);
+        hide(&mut step.result);
+    }
+    for line in x.commands.iter_mut().chain(x.errors.iter_mut()) {
+        hide(line);
+    }
+    x.files = std::mem::take(&mut x.files)
+        .into_iter()
+        .map(|mut f| {
+            hide(&mut f);
+            f
+        })
+        .collect();
+    x.redacted = x.redacted.saturating_add(count);
+    let flags: Vec<String> = r
+        .flags(&x.ask)
+        .into_iter()
+        .chain(r.flags(&x.answer))
+        .collect();
+    x.flagged.extend(flags);
+    x
+}
 
 /// What a session on a machine hears when its machine runs sessions of
 /// another group too.
@@ -172,6 +216,156 @@ impl Desk {
                 Err(MIXED.into())
             }
         }
+    }
+
+    /// On a machine: one session's exchanges that ended and aren't carried
+    /// to the person's own computer yet, of none of `skip`.
+    pub async fn memory_to_carry(&self, skip: &[Uuid]) -> Result<Option<ToCarry>, String> {
+        if !self.0.opts.memory.machine {
+            return Ok(None);
+        }
+        self.0.store.to_carry(skip).await.map_err(|e| {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "couldn't read what to carry to the person's computer"
+            );
+            "Desk couldn't read what to carry.".to_string()
+        })
+    }
+
+    /// On a machine: `session`'s exchanges `keys` were carried, and are
+    /// never carried again unless they change.
+    pub async fn memory_were_carried(
+        &self,
+        session: Uuid,
+        engine: Engine,
+        keys: &[String],
+    ) -> Result<(), String> {
+        self.0
+            .store
+            .carried(session, engine, keys)
+            .await
+            .map_err(|e| {
+                tracing::warn!(session = %session, error = format!("{e:#}"), "couldn't note exchanges carried");
+                "Desk couldn't note what it carried.".to_string()
+            })
+    }
+
+    /// On the person's own computer: `kept`, exchanges of the session `id`
+    /// on `machine` (as Desk names it) called `name`, whose project there
+    /// is `project`, kept as this computer's own sessions' are: redacted
+    /// again here, in the group the sidebar places it in, under the same
+    /// switches, and never from a machine running another group's
+    /// sessions. What was kept; an error only when it should be carried
+    /// again later (no redactor here, or memory full).
+    pub async fn machine_keep(
+        &self,
+        machine: &str,
+        id: Uuid,
+        name: &str,
+        project: &str,
+        kept: Kept,
+    ) -> Result<KeptAnswer, String> {
+        let not = |why: &str| {
+            tracing::info!(machine, session = %id, why, "a machine's session's conversation wasn't kept");
+            Ok(KeptAnswer {
+                kept: 0,
+                not_kept: Some(why.to_string()),
+            })
+        };
+        // A machine's own hub keeps no groups: it never keeps a machine's.
+        if self.0.opts.memory.machine {
+            return Err(crate::memory::MACHINE_RECALL.into());
+        }
+        if !self.memory_now().enabled {
+            return not(crate::memory::DISABLED);
+        }
+        let Some(redactor) = self.0.ledger.redactor.clone() else {
+            return Err(crate::memory::NO_REDACTOR.into());
+        };
+        if self.memory_full() {
+            return Err(crate::memory::FULL.into());
+        }
+        let group = match self.machine_group(machine, id) {
+            Ok(g) => g,
+            Err(why) => return not(&why),
+        };
+        let refs: Vec<String> = kept
+            .cli_session_id
+            .iter()
+            .chain(kept.source.iter())
+            .cloned()
+            .collect();
+        let facts = self
+            .0
+            .store
+            .harvest_facts(id, kept.engine, &refs, group.as_deref())
+            .await
+            .map_err(|e| {
+                tracing::warn!(session = %id, error = format!("{e:#}"), "couldn't read whether to remember a machine's session");
+                "Desk couldn't check whether to remember this session.".to_string()
+            })?;
+        let groups_off: HashSet<String> = match (&group, facts.group_off) {
+            (Some(g), true) => [g.clone()].into(),
+            _ => HashSet::new(),
+        };
+        let subject = Subject {
+            engine: kept.engine,
+            cwd: &kept.folder,
+            name,
+            cli_session_id: kept.cli_session_id.as_deref(),
+            source: kept.source.as_deref().unwrap_or_default(),
+            // Its own switch is its machine's: what it harvested, it may.
+            memory_on: true,
+            group: group.as_deref(),
+        };
+        let switches = Switches {
+            paused: facts.paused,
+            groups_off: &groups_off,
+            exclude: &self.0.opts.memory.exclude,
+            // `~/` in an exclusion is this computer's home, not the
+            // machine's: only whole paths reach a machine's folders.
+            home: None,
+            forgotten: &facts.forgotten,
+        };
+        if let Err(skip) = harvestable(&subject, &self.0.opts.hub_internal, &switches) {
+            return not(skip.plain());
+        }
+        let project = self.home_project(project, group.as_deref()).await;
+        let exchanges: Vec<Exchange> = kept
+            .exchanges
+            .into_iter()
+            .filter(|x| x.ended.is_some())
+            .map(|x| redacted_again(x, redactor.as_ref()))
+            .collect();
+        let named = format!("{name} on {machine}");
+        let n = self
+            .0
+            .store
+            .keep_carried(&CarriedWrite {
+                session: id,
+                engine: kept.engine,
+                name: &named,
+                cli_session_id: kept.cli_session_id.as_deref(),
+                source: kept.source.as_deref(),
+                group: group.as_deref(),
+                project: &project,
+                folder: &kept.folder,
+                exchanges: &exchanges,
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!(session = %id, error = format!("{e:#}"), "couldn't keep a machine's session's conversation");
+                "Desk couldn't keep this conversation just now.".to_string()
+            })?;
+        if n > 0 {
+            self.memory_index_poke();
+        }
+        tracing::info!(machine, session = %id, kept = n, "a machine's session's conversation was kept");
+        Ok(KeptAnswer {
+            kept: n,
+            not_kept: None,
+        })
     }
 
     /// A machine's project as this computer names it: the one project of

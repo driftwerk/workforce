@@ -290,6 +290,19 @@ pub(crate) async fn desk(pool: workforce_postgres::PostgresPool, dir: &Path) -> 
     desk_with(pool, dir, Default::default()).await
 }
 
+/// [`desk`] that remembers conversations, hiding secrets as the hub does.
+pub(crate) async fn desk_remembering(pool: workforce_postgres::PostgresPool, dir: &Path) -> Desk {
+    desk_with(
+        pool,
+        dir,
+        workforce_desk::Floor {
+            redactor: Some(Arc::new(crate::desk_memory::HubRedactor)),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 async fn desk_with(
     pool: workforce_postgres::PostgresPool,
     dir: &Path,
