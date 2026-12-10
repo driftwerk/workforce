@@ -12,10 +12,14 @@
 //!    [`TAKEN_GRACE`] more, then the agent is told the errand's
 //!    [`Errand::taken`].
 //!
-//! The calls wait in this hub's memory: a hub run as several instances
-//! hands a call only to a Desk asking the instance the turn is on. A call
-//! handed to a Desk whose ask has just broken off is lost, and the agent is
-//! told as above.
+//! **Several instances.** A call waits in the memory of the instance its
+//! turn runs on, while the person's Desk may be asking any instance. With a
+//! [`Bus`] ([`Jobs::serve`] over NATS), each call queued is offered to every
+//! instance; one whose Desk is asking claims it from the instance it waits
+//! on before handing it over, so it is handed once, and an answer posted to
+//! any instance is carried to it. Without one, a call is handed only to a
+//! Desk asking the instance the turn is on. A call handed to a Desk whose
+//! ask has just broken off is lost, and the agent is told as above.
 //!
 //! **Who may do what.** A call is the person's of the turn
 //! (`CURRENT_USER_ID`). Only that person's Desk is handed it or may answer
@@ -27,16 +31,19 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, Notify, OnceCell};
 use uuid::Uuid;
 use workforce_agent::tools::ToolResult;
 
@@ -78,13 +85,19 @@ pub struct Errand {
     pub taken: &'static str,
 }
 
+/// How long another instance's call is offered here, and how long an
+/// answer to it is carried there: as long as it can be waited on.
+const OFFERED_FOR: Duration = Duration::from_secs(ANSWER_WITHIN.as_secs() + TAKEN_GRACE.as_secs());
+/// How long an instance is given to say whether a call is still its.
+const REPLY_WITHIN: Duration = Duration::from_secs(3);
+
 /// A call, as the person's Desk is handed it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: Uuid,
     /// Which of the errand's calls it is.
-    pub kind: &'static str,
+    pub kind: String,
     /// The agent that called it.
     pub agent: String,
     /// The conversation it was called in.
@@ -95,7 +108,7 @@ pub struct Job {
 }
 
 /// Desk's answer: what the tool returns, or why it couldn't.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     pub ok: bool,
     #[serde(default)]
@@ -109,29 +122,117 @@ struct Waiting {
     taken: bool,
 }
 
+/// A call queued on instance `owner`, offered to every instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    pub owner: Uuid,
+    pub person: String,
+    pub job: Job,
+}
+
+/// Another instance's call, offered here until `until`.
+struct Offered {
+    owner: Uuid,
+    job: Job,
+    until: Instant,
+}
+
+/// How one errand's instances reach each other.
+#[async_trait]
+pub trait Bus: Send + Sync {
+    /// Tells every instance of a call queued.
+    async fn offer(&self, offer: &Offer);
+    /// Asks instance `owner` to hand over `person`'s call `id`: whether it
+    /// was still waiting to be handed, now handed here.
+    async fn claim(&self, owner: Uuid, person: &str, id: Uuid) -> bool;
+    /// Carries `person`'s answer to call `id` to instance `owner`: whether
+    /// the call took it.
+    async fn answer(&self, owner: Uuid, person: &str, id: Uuid, answer: &Answer) -> bool;
+}
+
 #[derive(Default)]
 struct Inner {
     /// Calls not yet handed to the person's Desk, by person.
     queued: HashMap<String, VecDeque<Job>>,
     /// Calls waiting for an answer, handed or not, by id.
     waiting: HashMap<Uuid, Waiting>,
+    /// Other instances' calls not yet handed, by person.
+    offered: HashMap<String, Vec<Offered>>,
+    /// Which instance each call offered here waits on, and until when.
+    owners: HashMap<Uuid, (Uuid, Instant)>,
 }
 
 /// One errand's calls waiting on people's Desks.
 pub struct Jobs {
     errand: &'static Errand,
+    /// This instance, as the others name it.
+    instance: Uuid,
     inner: Mutex<Inner>,
-    /// Woken whenever a call is queued.
+    /// Woken whenever a call is queued or offered.
     queued: Notify,
+    bus: OnceCell<Arc<dyn Bus>>,
 }
 
 impl Jobs {
     pub fn new(errand: &'static Errand) -> Self {
         Self {
             errand,
+            instance: Uuid::new_v4(),
             inner: Mutex::default(),
             queued: Notify::new(),
+            bus: OnceCell::new(),
         }
+    }
+
+    /// Reaches the other instances over `bus` from now on; the first bus
+    /// set is kept.
+    pub fn connect(&self, bus: Arc<dyn Bus>) {
+        let _ = self.bus.set(bus);
+    }
+
+    /// Offers this instance's calls to the others over NATS, and takes
+    /// theirs, their claims and the answers carried to it.
+    pub fn serve(self: &Arc<Self>, nats: async_nats::Client) {
+        let bus = NatsBus {
+            nats: nats.clone(),
+            subjects: Subjects::of(self.errand),
+        };
+        let subjects = bus.subjects.clone();
+        self.connect(Arc::new(bus));
+        let jobs = Arc::clone(self);
+        tokio::spawn(async move {
+            let offers = nats.subscribe(subjects.offered.clone()).await;
+            let mine = nats
+                .subscribe(subjects.of_instance(jobs.instance, "*"))
+                .await;
+            let (Ok(mut offers), Ok(mut mine)) = (offers, mine) else {
+                tracing::warn!(
+                    errand = jobs.errand.what,
+                    "Desk's calls can't reach the hub's other instances: NATS refused a subscription"
+                );
+                return;
+            };
+            loop {
+                tokio::select! {
+                    Some(msg) = offers.next() => {
+                        if let Some(offer) = read::<Offer>(&msg.payload) {
+                            jobs.offered(offer);
+                        }
+                    }
+                    Some(msg) = mine.next() => {
+                        let Some(reply) = msg.reply.clone() else { continue };
+                        let said = if msg.subject.ends_with(".claim") {
+                            read::<Claim>(&msg.payload).is_some_and(|c| jobs.claimed(&c.person, c.id))
+                        } else {
+                            read::<Carried>(&msg.payload)
+                                .is_some_and(|c| jobs.answer(&c.person, c.id, c.answer))
+                        };
+                        let _ = nats.publish(reply, json!(said).to_string().into()).await;
+                    }
+                    else => return,
+                }
+            }
+        });
     }
 
     /// Hands `job` to `person`'s Desk and waits `within` for its answer.
@@ -147,7 +248,7 @@ impl Jobs {
                     self.errand.what
                 ));
             }
-            queue.push_back(job);
+            queue.push_back(job.clone());
             inner.waiting.insert(
                 id,
                 Waiting {
@@ -165,6 +266,14 @@ impl Jobs {
             id,
         };
         self.queued.notify_waiters();
+        if let Some(bus) = self.bus.get() {
+            bus.offer(&Offer {
+                owner: self.instance,
+                person: person.to_string(),
+                job,
+            })
+            .await;
+        }
         tokio::pin!(rx);
         // An answer that lands as a wait ends is still taken: `answer`
         // forgets the call as it sends, so it is looked for before
@@ -222,6 +331,71 @@ impl Jobs {
         jobs
     }
 
+    /// Another instance's call, offered here.
+    fn offered(&self, offer: Offer) {
+        if offer.owner == self.instance {
+            return;
+        }
+        let now = Instant::now();
+        let until = now + OFFERED_FOR;
+        {
+            let mut inner = self.inner.lock();
+            inner.owners.retain(|_, (_, u)| *u > now);
+            inner.owners.insert(offer.job.id, (offer.owner, until));
+            let offered = inner.offered.entry(offer.person).or_default();
+            offered.retain(|o| o.until > now);
+            if offered.len() >= MOST_QUEUED {
+                return;
+            }
+            offered.push(Offered {
+                owner: offer.owner,
+                job: offer.job,
+                until,
+            });
+        }
+        self.queued.notify_waiters();
+    }
+
+    /// Hands over `person`'s call `id` to the instance claiming it, when it
+    /// is still waiting to be handed.
+    fn claimed(&self, person: &str, id: Uuid) -> bool {
+        let mut inner = self.inner.lock();
+        let Some(queue) = inner.queued.get_mut(person) else {
+            return false;
+        };
+        let Some(at) = queue.iter().position(|j| j.id == id) else {
+            return false;
+        };
+        queue.remove(at);
+        if queue.is_empty() {
+            inner.queued.remove(person);
+        }
+        match inner.waiting.get_mut(&id) {
+            Some(w) if w.person == person => {
+                w.taken = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `person`'s calls offered by other instances, each handed only once
+    /// the instance it waits on has given it up.
+    async fn take_offered(&self, person: &str) -> Vec<Job> {
+        let Some(bus) = self.bus.get() else {
+            return vec![];
+        };
+        let now = Instant::now();
+        let offered = self.inner.lock().offered.remove(person).unwrap_or_default();
+        let mut jobs = Vec::new();
+        for o in offered.into_iter().filter(|o| o.until > now) {
+            if bus.claim(o.owner, person, o.job.id).await {
+                jobs.push(o.job);
+            }
+        }
+        jobs
+    }
+
     /// `person`'s calls, waiting `hold` at most for one to come.
     pub async fn next(&self, person: &str, hold: Duration) -> Vec<Job> {
         let until = tokio::time::Instant::now() + hold;
@@ -231,7 +405,8 @@ impl Jobs {
             // Seen before looking, so a call queued between the look and
             // the wait still wakes it.
             queued.as_mut().enable();
-            let jobs = self.take(person);
+            let mut jobs = self.take(person);
+            jobs.extend(self.take_offered(person).await);
             if !jobs.is_empty() {
                 return jobs;
             }
@@ -246,6 +421,27 @@ impl Jobs {
         match self.inner.lock().waiting.entry(id) {
             Entry::Occupied(w) if w.get().person == person => w.remove().tx.send(answer).is_ok(),
             _ => false,
+        }
+    }
+
+    /// Answers call `id` wherever it waits: here, or on the instance that
+    /// offered it.
+    pub async fn answer_anywhere(&self, person: &str, id: Uuid, answer: Answer) -> bool {
+        let owner = {
+            let inner = self.inner.lock();
+            if inner.waiting.contains_key(&id) {
+                None
+            } else {
+                inner
+                    .owners
+                    .get(&id)
+                    .filter(|(_, until)| *until > Instant::now())
+                    .map(|(owner, _)| *owner)
+            }
+        };
+        match (owner, self.bus.get()) {
+            (Some(owner), Some(bus)) => bus.answer(owner, person, id, &answer).await,
+            _ => self.answer(person, id, answer),
         }
     }
 
@@ -265,7 +461,7 @@ impl Jobs {
         }
         let job = Job {
             id: Uuid::new_v4(),
-            kind,
+            kind: kind.into(),
             agent: agent.to_string(),
             session: current_session(),
             input,
@@ -331,6 +527,103 @@ struct Forget<'a> {
 impl Drop for Forget<'_> {
     fn drop(&mut self) {
         self.jobs.forget(self.person, self.id);
+    }
+}
+
+/// The subjects one errand's instances talk on.
+#[derive(Clone)]
+struct Subjects {
+    offered: String,
+    prefix: String,
+}
+
+impl Subjects {
+    fn of(errand: &Errand) -> Self {
+        let name = errand.path.rsplit('/').next().unwrap_or(errand.what);
+        let prefix = format!("workforce.desk_jobs.{name}");
+        Self {
+            offered: format!("{prefix}.offered"),
+            prefix,
+        }
+    }
+
+    fn of_instance(&self, instance: Uuid, what: &str) -> String {
+        format!("{}.{instance}.{what}", self.prefix)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Claim {
+    person: String,
+    id: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Carried {
+    person: String,
+    id: Uuid,
+    answer: Answer,
+}
+
+fn read<T: DeserializeOwned>(payload: &[u8]) -> Option<T> {
+    serde_json::from_slice(payload).ok()
+}
+
+/// The instances of one errand, over NATS.
+struct NatsBus {
+    nats: async_nats::Client,
+    subjects: Subjects,
+}
+
+impl NatsBus {
+    /// What instance `owner` says to `body` on `what`: no instance, or no
+    /// word in time, is a no.
+    async fn ask(&self, owner: Uuid, what: &str, body: Value) -> bool {
+        let asked = self.nats.request(
+            self.subjects.of_instance(owner, what),
+            body.to_string().into(),
+        );
+        match tokio::time::timeout(REPLY_WITHIN, asked).await {
+            Ok(Ok(reply)) => read::<bool>(&reply.payload).unwrap_or(false),
+            _ => false,
+        }
+    }
+}
+
+#[async_trait]
+impl Bus for NatsBus {
+    async fn offer(&self, offer: &Offer) {
+        let Ok(body) = serde_json::to_vec(offer) else {
+            return;
+        };
+        if let Err(e) = self
+            .nats
+            .publish(self.subjects.offered.clone(), body.into())
+            .await
+        {
+            tracing::warn!(error = %e, "a Desk call couldn't be offered to the hub's other instances");
+        }
+    }
+
+    async fn claim(&self, owner: Uuid, person: &str, id: Uuid) -> bool {
+        self.ask(
+            owner,
+            "claim",
+            json!(Claim {
+                person: person.into(),
+                id
+            }),
+        )
+        .await
+    }
+
+    async fn answer(&self, owner: Uuid, person: &str, id: Uuid, answer: &Answer) -> bool {
+        let carried = Carried {
+            person: person.into(),
+            id,
+            answer: answer.clone(),
+        };
+        self.ask(owner, "answer", json!(carried)).await
     }
 }
 
@@ -442,7 +735,7 @@ async fn answer_route(
     let Ok(answer) = serde_json::from_slice::<Answer>(&body) else {
         return refused(StatusCode::BAD_REQUEST, "An answer is {ok, body}.");
     };
-    if jobs.answer(&person, id, answer) {
+    if jobs.answer_anywhere(&person, id, answer).await {
         StatusCode::NO_CONTENT.into_response()
     } else {
         refused(
@@ -470,7 +763,7 @@ mod tests {
     fn job(kind: &'static str) -> Job {
         Job {
             id: Uuid::new_v4(),
-            kind,
+            kind: kind.into(),
             agent: "atlas".into(),
             session: Some("s1".into()),
             input: json!({ "name": "Moss" }),
@@ -586,6 +879,139 @@ mod tests {
         assert_eq!(asking.await.unwrap().unwrap_err(), ERRAND.taken);
     }
 
+    /// Instances that reach each other directly, as NATS carries them.
+    #[derive(Default)]
+    struct Fleet(Mutex<Vec<std::sync::Weak<Jobs>>>);
+
+    impl Fleet {
+        fn instances(self: &Arc<Self>, n: usize) -> Vec<Arc<Jobs>> {
+            let all: Vec<Arc<Jobs>> = (0..n).map(|_| queue()).collect();
+            for jobs in &all {
+                jobs.connect(Arc::clone(self) as Arc<dyn Bus>);
+            }
+            *self.0.lock() = all.iter().map(Arc::downgrade).collect();
+            all
+        }
+
+        fn each(&self) -> Vec<Arc<Jobs>> {
+            self.0
+                .lock()
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect()
+        }
+
+        fn at(&self, instance: Uuid) -> Option<Arc<Jobs>> {
+            self.each().into_iter().find(|j| j.instance == instance)
+        }
+    }
+
+    #[async_trait]
+    impl Bus for Fleet {
+        async fn offer(&self, offer: &Offer) {
+            for jobs in self.each() {
+                jobs.offered(offer.clone());
+            }
+        }
+
+        async fn claim(&self, owner: Uuid, person: &str, id: Uuid) -> bool {
+            self.at(owner).is_some_and(|j| j.claimed(person, id))
+        }
+
+        async fn answer(&self, owner: Uuid, person: &str, id: Uuid, answer: &Answer) -> bool {
+            self.at(owner)
+                .is_some_and(|j| j.answer(person, id, answer.clone()))
+        }
+    }
+
+    fn said(body: Value) -> Answer {
+        Answer { ok: true, body }
+    }
+
+    /// Sarah's turn runs on one instance while Kim's Desk asks the other:
+    /// the call is handed there, once, and its answer comes back.
+    #[tokio::test]
+    async fn a_call_queued_on_one_instance_is_handed_by_another_and_answered_through_it() {
+        let fleet = Arc::new(Fleet::default());
+        let [turn, desk, third] = <[Arc<Jobs>; 3]>::try_from(fleet.instances(3)).ok().unwrap();
+        let j = job("speed");
+        let id = j.id;
+        let asking = tokio::spawn({
+            let turn = Arc::clone(&turn);
+            async move { turn.ask("kim", j, Duration::from_secs(5)).await }
+        });
+        let handed = desk.next("kim", Duration::from_secs(5)).await;
+        assert_eq!(handed.iter().map(|j| j.id).collect::<Vec<_>>(), vec![id]);
+        // Handed once: neither the instance it waits on nor a third hands it again.
+        assert!(turn.next("kim", Duration::ZERO).await.is_empty());
+        assert!(third.next("kim", Duration::ZERO).await.is_empty());
+        // Another person can't answer it from anywhere.
+        assert!(!desk.answer_anywhere("lee", id, said(json!({}))).await);
+        assert!(
+            desk.answer_anywhere("kim", id, said(json!({ "now": 0.85 })))
+                .await
+        );
+        assert_eq!(asking.await.unwrap().unwrap().body["now"], 0.85);
+        assert!(!desk.answer_anywhere("kim", id, said(json!({}))).await);
+    }
+
+    /// A Desk already waiting on another instance is woken by the offer.
+    #[tokio::test]
+    async fn a_desk_waiting_on_another_instance_is_woken_by_a_call() {
+        let fleet = Arc::new(Fleet::default());
+        let [turn, desk] = <[Arc<Jobs>; 2]>::try_from(fleet.instances(2)).ok().unwrap();
+        let waiting = tokio::spawn({
+            let desk = Arc::clone(&desk);
+            async move { desk.next("kim", Duration::from_secs(5)).await }
+        });
+        tokio::task::yield_now().await;
+        let j = job("speed");
+        let id = j.id;
+        let asking = tokio::spawn(async move { turn.ask("kim", j, Duration::from_secs(5)).await });
+        let handed = waiting.await.unwrap();
+        assert_eq!(handed.iter().map(|j| j.id).collect::<Vec<_>>(), vec![id]);
+        assert!(desk.answer_anywhere("kim", id, said(json!({}))).await);
+        assert!(asking.await.unwrap().is_ok());
+    }
+
+    /// A call that ended on its instance is not handed by another.
+    #[tokio::test]
+    async fn a_call_that_ended_is_not_handed_by_another_instance() {
+        let fleet = Arc::new(Fleet::default());
+        let [turn, desk] = <[Arc<Jobs>; 2]>::try_from(fleet.instances(2)).ok().unwrap();
+        let ended = turn
+            .ask("kim", job("speed"), Duration::from_millis(10))
+            .await;
+        assert!(ended.is_err());
+        assert!(desk.next("kim", Duration::ZERO).await.is_empty());
+    }
+
+    /// Over a real NATS (`WORKFORCE_TEST_NATS_URL`), as two hub replicas.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_over_nats_hand_and_answer_a_call() {
+        let Ok(url) = std::env::var("WORKFORCE_TEST_NATS_URL") else {
+            return;
+        };
+        let (turn, desk) = (queue(), queue());
+        turn.serve(async_nats::connect(&url).await.expect("connect"));
+        desk.serve(async_nats::connect(&url).await.expect("connect"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let j = job("speed");
+        let id = j.id;
+        let asking = tokio::spawn({
+            let turn = Arc::clone(&turn);
+            async move { turn.ask("kim", j, Duration::from_secs(5)).await }
+        });
+        let handed = desk.next("kim", Duration::from_secs(5)).await;
+        assert_eq!(handed.iter().map(|j| j.id).collect::<Vec<_>>(), vec![id]);
+        assert!(turn.next("kim", Duration::ZERO).await.is_empty());
+        assert!(
+            desk.answer_anywhere("kim", id, said(json!({ "now": 0.85 })))
+                .await
+        );
+        assert_eq!(asking.await.unwrap().unwrap().body["now"], 0.85);
+    }
+
     #[test]
     fn a_long_answer_is_cut_for_the_model_and_said_to_be() {
         let small = json!({ "id": "moss" });
@@ -674,7 +1100,12 @@ mod tests {
         assert_eq!(handed.len(), 1);
         let j = &handed[0];
         assert_eq!(
-            (j.kind, j.agent.as_str(), j.session.as_deref(), &j.input),
+            (
+                j.kind.as_str(),
+                j.agent.as_str(),
+                j.session.as_deref(),
+                &j.input
+            ),
             ("current", "atlas", Some("s9"), &json!({ "n": 1 }))
         );
         assert!(q.answer(
