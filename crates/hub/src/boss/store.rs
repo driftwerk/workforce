@@ -376,6 +376,9 @@ pub trait BossStore: Send + Sync {
     /// Ends an open watch and records `notice` with it, at once; the
     /// notice's `seq`, or `None` when it had ended already.
     async fn end_watch(&self, id: Uuid, outcome: &str, notice: &NewNotice) -> Result<Option<i64>>;
+    /// Ends `conversation`'s open watch `id` as the boss asked, with no
+    /// notice: it knows. Whether there was one.
+    async fn cancel_watch(&self, conversation: Uuid, id: Uuid, outcome: &str) -> Result<bool>;
 
     /// Adds `item`; the one there already when its id or its `source` is.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;

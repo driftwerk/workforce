@@ -5257,6 +5257,10 @@ rules:
                     tracing::warn!(error = %format!("{e:#}"), "the boss store couldn't be opened; conversation bosses can't run")
                 })
                 .ok();
+            if let Some(store) = boss.clone() {
+                workforce_hub::boss::watch::Poller::of_hub(store, Arc::clone(&registry))
+                    .spawn(background_cancel.clone());
+            }
             if let Some(store) = pictures.clone() {
                 let agents = Arc::clone(&registry);
                 workforce_hub::pictures::refresh::Refresher::new(

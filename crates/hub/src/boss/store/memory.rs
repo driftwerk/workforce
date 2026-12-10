@@ -473,6 +473,20 @@ impl BossStore for MemoryBossStore {
         Ok(seq)
     }
 
+    async fn cancel_watch(&self, conversation: Uuid, id: Uuid, outcome: &str) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .watches
+            .get_mut(&id)
+            .filter(|w| w.conversation == conversation && w.ended_at.is_none())
+            .map(|w| {
+                w.ended_at = Some(Utc::now());
+                w.outcome = Some(outcome.into());
+            })
+            .is_some())
+    }
+
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem> {
         let mut rows = self.rows.lock();
         rows.conversation(item.conversation)?;

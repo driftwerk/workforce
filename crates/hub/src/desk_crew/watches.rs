@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_common::oversight::Runtime;
 use workforce_desk::boss_watch::{
     NewWatch, Opened, Watch, WatchKind, DEFAULT_HOURS, MAX_HOURS, MAX_OPEN,
 };
@@ -28,17 +29,12 @@ use super::orchestrator::Notice;
 use super::tools::Bound;
 use super::watcher::reported;
 use super::CrewHub;
+use crate::boss::watch::MAX_FAILED_READS;
 
-pub(super) const WATCH: &str = "crew.watch";
-pub(super) const WATCHES: &str = "crew.watches";
+pub(super) use crate::boss::watch::{WATCH, WATCHES, WATCHES_DESCRIPTION};
 
 /// After a failed read, how many crew minutes until the next.
 const BACKOFF_MINUTES: u32 = 5;
-
-/// Reads in a row that fail before a watch ends saying so (about half an
-/// hour of trying): a repository or number said wrongly never ends by
-/// itself.
-const MAX_FAILED_READS: i32 = 6;
 
 /// How long a watch whose end was told is kept, in days.
 const KEPT_TOLD_DAYS: i64 = 7;
@@ -50,9 +46,6 @@ pub(super) const WATCH_DESCRIPTION: &str = "Start a background wait that wakes y
     person and tells you, in this conversation, how it ended, with your note. Use it whenever \
     work waits on CI, a review or a time, instead of waiting to be told. hours is how long it \
     may wait (24 by default, at most 72).";
-
-pub(super) const WATCHES_DESCRIPTION: &str = "Your open waits (crew.watch), each with its id, \
-    what it waits on and your note; with end (a watch id), ends that one.";
 
 pub(super) fn schema(name: &str) -> Value {
     match name {
@@ -67,9 +60,7 @@ pub(super) fn schema(name: &str) -> Value {
             "plan_id": { "type": "string", "description": "The plan the wait is for, if one: it ends with the plan" },
             "hours": { "type": "integer", "description": "How long it may wait: 24 by default, at most 72" }
         }, "required": ["note"] }),
-        _ => json!({ "type": "object", "properties": {
-            "end": { "type": "string", "description": "A watch id to end" }
-        } }),
+        _ => crate::boss::watch::schema(name),
     }
 }
 
@@ -150,6 +141,19 @@ impl CrewHub {
         input: &Value,
     ) -> Result<Value, String> {
         let boss = b.service.agent_id.as_str();
+        if b.oversight.runtime == Runtime::Conversation {
+            let store = self
+                .state
+                .boss
+                .as_deref()
+                .ok_or("Your watches can't be kept on this hub just now.")?;
+            let session = match name == WATCH {
+                true => self.watched_session(b, input)?,
+                false => None,
+            };
+            let tz = self.desk.timezone();
+            return crate::boss::watch::tool(store, boss, name, session, input, tz).await;
+        }
         // Its scope is checked first.
         let (session, plan) = match name == WATCH {
             true => self.watched_for(b, input).await?,
@@ -245,17 +249,7 @@ impl CrewHub {
         b: &Bound,
         input: &Value,
     ) -> Result<(Option<Uuid>, Option<Uuid>), String> {
-        let session = match input["session_id"].as_str() {
-            Some(s) => {
-                let id: Uuid = s
-                    .trim()
-                    .parse()
-                    .map_err(|_| "session_id is a session's id from crew.overview.")?;
-                self.session_seen(id, &b.seen)?;
-                Some(id)
-            }
-            None => None,
-        };
+        let session = self.watched_session(b, input)?;
         let plan = match input["plan_id"].as_str() {
             Some(p) => {
                 let id = p
@@ -268,6 +262,66 @@ impl CrewHub {
             None => None,
         };
         Ok((session, plan))
+    }
+
+    /// The session a wait is for, when it names one in `b`'s scope.
+    fn watched_session(&self, b: &Bound, input: &Value) -> Result<Option<Uuid>, String> {
+        input["session_id"]
+            .as_str()
+            .map(|s| {
+                let id: Uuid = s
+                    .trim()
+                    .parse()
+                    .map_err(|_| "session_id is a session's id from crew.overview.")?;
+                self.session_seen(id, &b.seen).map(|()| id)
+            })
+            .transpose()
+    }
+
+    /// Moves the open classic watches of every boss that runs as one
+    /// conversation into its conversation ([`crate::boss::watch::adopt`]).
+    async fn adopt_watches(&self) {
+        let Some(store) = self.state.boss.as_deref() else {
+            return;
+        };
+        let conversing: Vec<String> = self
+            .overseers()
+            .into_iter()
+            .filter(|(_, o)| o.runtime == Runtime::Conversation)
+            .map(|(s, _)| s.agent_id.as_str().to_string())
+            .collect();
+        if conversing.is_empty() {
+            return;
+        }
+        let open = match self.desk.store().watches_open_all().await {
+            Ok(open) => open,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "the watches couldn't be read to move");
+                return;
+            }
+        };
+        let owners: std::collections::BTreeSet<(String, String)> = open
+            .into_iter()
+            .filter(|w| conversing.contains(&w.boss))
+            .map(|w| (w.boss, w.person))
+            .collect();
+        for (boss, person) in owners {
+            let moved = async {
+                let conversation = store
+                    .of_person(&person)
+                    .await?
+                    .into_iter()
+                    .filter(|c| c.key.agent == boss)
+                    .max_by_key(|c| c.created_at);
+                match conversation {
+                    Some(c) => crate::boss::watch::adopt(store, self.desk.store(), &c).await,
+                    None => Ok(0),
+                }
+            };
+            if let Err(e) = moved.await {
+                tracing::warn!(error = %format!("{e:#}"), boss, "a boss's watches weren't moved into its conversation");
+            }
+        }
     }
 
     /// `m` minutes as the crew counts them (shorter in tests).
@@ -456,56 +510,13 @@ impl CrewHub {
 
 /// How `w` ended, given what GitHub says now (`got`), if it did.
 pub(super) fn ended(w: &Watch, got: &Value) -> Option<String> {
-    match w.kind {
-        WatchKind::Pr => {
-            if got["merged"].as_bool() == Some(true) {
-                return Some("it merged".into());
-            }
-            if got["state"].as_str() == Some("closed") {
-                return Some("it was closed without merging".into());
-            }
-            if w.until_merged {
-                return None;
-            }
-            let c = &got["checks"];
-            let total = c["total"].as_u64().unwrap_or(0);
-            let pending = c["pending"].as_u64().unwrap_or(0);
-            (total > 0 && pending == 0).then(|| {
-                format!(
-                    "its checks are done: {} ({} passed, {} failed)",
-                    c["overall"].as_str().unwrap_or("?"),
-                    c["success"].as_u64().unwrap_or(0),
-                    c["failure"].as_u64().unwrap_or(0),
-                )
-            })
-        }
-        WatchKind::Run => {
-            let run = &got["run"];
-            if run["status"].as_str() != Some("completed") {
-                return None;
-            }
-            let conclusion = run["conclusion"].as_str().unwrap_or("?");
-            let mut said = format!("the run completed: {conclusion}");
-            if conclusion == "failure" && lost_runner(got) {
-                said.push_str(&format!(
-                    ". A failed job has no failed step: likely a lost runner, so rerun the failed jobs (gh run rerun {} --failed) rather than fixing code",
-                    w.run_id.unwrap_or_default()
-                ));
-            }
-            Some(said)
-        }
-        WatchKind::Time => None,
-    }
-}
-
-/// Whether a failed run's read shows that every job that failed did so
-/// with no failed step: runners lost, not the code, so rerunning the failed
-/// jobs is the fix. One real failure among them, and it isn't.
-fn lost_runner(got: &Value) -> bool {
-    // The jobs are fenced as data for the boss; their shape is read here.
-    let named = got["named"].to_string().replace("\\\"", "\"");
-    let failed = named.matches("\"failed_steps\":").count();
-    failed > 0 && named.matches("\"failed_steps\":[]").count() == failed
+    use crate::boss::store::WatchKind as Kind;
+    let kind = match w.kind {
+        WatchKind::Pr => Kind::Pr,
+        WatchKind::Run => Kind::Run,
+        WatchKind::Time => Kind::Time,
+    };
+    crate::boss::watch::ended(kind, w.until_merged, w.run_id, got)
 }
 
 /// The notice of `w`'s end, with what was read.
@@ -560,6 +571,7 @@ pub(super) async fn watch_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             () = cancel.cancelled() => return,
             _ = tick.tick() => {}
         }
+        crew.adopt_watches().await;
         crew.poll_watches().await;
         crew.kick_notices();
         // Once an hour, the watches told long ago are forgotten.

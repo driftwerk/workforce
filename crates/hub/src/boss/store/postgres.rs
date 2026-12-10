@@ -705,6 +705,16 @@ impl BossStore for PostgresBossStore {
         Ok(seq)
     }
 
+    async fn cancel_watch(&self, conversation: Uuid, id: Uuid, outcome: &str) -> Result<bool> {
+        self.changed(
+            "UPDATE watches SET ended_at = now(), outcome = $3 \
+             WHERE id = $1 AND conversation = $2 AND ended_at IS NULL",
+            &[&id, &conversation, &outcome],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem> {
         let client = self.pool.get().await?;
         let added = client

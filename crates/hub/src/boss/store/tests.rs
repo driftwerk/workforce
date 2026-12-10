@@ -391,10 +391,27 @@ pub(super) async fn watches(store: &dyn BossStore) {
         None,
         "told once"
     );
-    assert_eq!(store.watches(c).await.unwrap(), [later]);
+    assert_eq!(
+        store.watches(c).await.unwrap(),
+        std::slice::from_ref(&later)
+    );
     let recorded = store.pending(c, 40).await.unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!((Some(recorded[0].seq), &recorded[0].notice), (seq, &ended));
+
+    assert!(
+        !store.cancel_watch(other, later.id, "ended").await.unwrap(),
+        "only its own conversation's"
+    );
+    assert!(!store.cancel_watch(c, due.id, "ended").await.unwrap());
+    assert!(store.cancel_watch(c, later.id, "ended").await.unwrap());
+    assert!(!store.cancel_watch(c, later.id, "ended").await.unwrap());
+    assert!(store.watches(c).await.unwrap().is_empty());
+    assert_eq!(
+        store.pending(c, 40).await.unwrap().len(),
+        1,
+        "the boss isn't told of its own end"
+    );
 }
 
 pub(super) async fn work(store: &dyn BossStore) {
