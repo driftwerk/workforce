@@ -248,10 +248,7 @@ pub mod contract {
 
     /// One instance starts a sign-in and the other completes it, once; a
     /// kind never takes another's state; a state put again is replaced.
-    pub async fn shared_and_single_use(
-        a: Arc<dyn SignInStateStore>,
-        b: Arc<dyn SignInStateStore>,
-    ) {
+    pub async fn shared_and_single_use(a: Arc<dyn SignInStateStore>, b: Arc<dyn SignInStateStore>) {
         let started = OAuthStates::new(a, "google", STATE_TTL);
         let completing = OAuthStates::new(Arc::clone(&b), "google", STATE_TTL);
         let other = OAuthStates::new(b, "spotify", STATE_TTL);
@@ -271,10 +268,15 @@ pub mod contract {
     /// An entry past its time is never taken, and the expired go as new
     /// ones are put.
     pub async fn expiry_holds(a: Arc<dyn SignInStateStore>, b: Arc<dyn SignInStateStore>) {
-        a.put("google", "short", b"v1", Duration::ZERO).await.unwrap();
+        a.put("google", "short", b"v1", Duration::ZERO)
+            .await
+            .unwrap();
         a.put("google", "long", b"v2", STATE_TTL).await.unwrap();
         assert!(b.take("google", "short").await.unwrap().is_none());
-        assert_eq!(b.take("google", "long").await.unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(
+            b.take("google", "long").await.unwrap(),
+            Some(b"v2".to_vec())
+        );
     }
 }
 
@@ -301,14 +303,21 @@ mod tests {
     #[tokio::test]
     async fn in_memory_put_prunes_the_expired() {
         let store = InMemorySignInStateStore::default();
-        store.put("google", "stale", b"v1", Duration::ZERO).await.unwrap();
-        store.put("google", "fresh", b"v2", STATE_TTL).await.unwrap();
+        store
+            .put("google", "stale", b"v1", Duration::ZERO)
+            .await
+            .unwrap();
+        store
+            .put("google", "fresh", b"v2", STATE_TTL)
+            .await
+            .unwrap();
         assert_eq!(store.entries().unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn sqlite_is_shared_and_single_use() {
-        let store: Arc<dyn SignInStateStore> = Arc::new(SqliteSignInStateStore::in_memory().unwrap());
+        let store: Arc<dyn SignInStateStore> =
+            Arc::new(SqliteSignInStateStore::in_memory().unwrap());
         contract::shared_and_single_use(Arc::clone(&store), store).await;
     }
 
@@ -316,8 +325,14 @@ mod tests {
     async fn sqlite_expiry_holds_and_put_prunes_the_expired() {
         let store = Arc::new(SqliteSignInStateStore::in_memory().unwrap());
         contract::expiry_holds(store.clone(), store.clone()).await;
-        store.put("google", "stale", b"v1", Duration::ZERO).await.unwrap();
-        store.put("google", "fresh", b"v2", STATE_TTL).await.unwrap();
+        store
+            .put("google", "stale", b"v1", Duration::ZERO)
+            .await
+            .unwrap();
+        store
+            .put("google", "fresh", b"v2", STATE_TTL)
+            .await
+            .unwrap();
         let count: i64 = store
             .conn()
             .unwrap()
@@ -334,7 +349,8 @@ mod tests {
             .unwrap()
             .execute_batch("CREATE TABLE oauth_state (state TEXT PRIMARY KEY, verifier TEXT)")
             .unwrap();
-        let states = |store: SqliteSignInStateStore| OAuthStates::new(Arc::new(store), "linear", STATE_TTL);
+        let states =
+            |store: SqliteSignInStateStore| OAuthStates::new(Arc::new(store), "linear", STATE_TTL);
         let entry = StateEntry {
             provider: "linear".into(),
             uid: "sarah".into(),

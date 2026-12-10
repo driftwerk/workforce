@@ -79,7 +79,12 @@ pub async fn open(config: &WorkforceConfig) -> Result<Arc<dyn SignInStateStore>>
             info!(path = %path.display(), "Using SQLite sign-in state store");
             workforce_common::private_fs::ensure_private_sqlite(&path)?;
             Ok(Arc::new(SqliteSignInStateStore::new(&path).with_context(
-                || format!("opening the SQLite sign-in state store at {}", path.display()),
+                || {
+                    format!(
+                        "opening the SQLite sign-in state store at {}",
+                        path.display()
+                    )
+                },
             )?))
         }
         _ => {
@@ -122,7 +127,13 @@ pub mod postgres {
 
     /// What a seal is bound to: its kind and state.
     fn aad(kind: &str, state: &str) -> Vec<u8> {
-        [b"workforce-sign-in-state/v1\0", kind.as_bytes(), b"\0", state.as_bytes()].concat()
+        [
+            b"workforce-sign-in-state/v1\0",
+            kind.as_bytes(),
+            b"\0",
+            state.as_bytes(),
+        ]
+        .concat()
     }
 
     pub struct PostgresSignInStateStore {

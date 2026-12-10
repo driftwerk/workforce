@@ -30,8 +30,8 @@ pub use registration::{register_client, ClientRegistrationRequest, ClientRegistr
 #[cfg(any(test, feature = "test-support"))]
 pub use state_store::contract as sign_in_state_contract;
 pub use state_store::{
-    InMemorySignInStateStore, OAuthStates, SignInStateStore, SignInStates,
-    SqliteSignInStateStore, StateEntry, STATE_TTL,
+    InMemorySignInStateStore, OAuthStates, SignInStateStore, SignInStates, SqliteSignInStateStore,
+    StateEntry, STATE_TTL,
 };
 pub use token_store::{
     Clock, PathLayout, SystemClock, TokenStatus, TokenStore, LAPSED_AT, REFRESH_SLACK_SECS,

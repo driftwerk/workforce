@@ -93,7 +93,11 @@ impl Statuses for Kept {
         }
         Ok(())
     }
-    async fn start_connection_flow(&self, flow: &ConnectionFlow, ttl: Duration) -> eyre::Result<()> {
+    async fn start_connection_flow(
+        &self,
+        flow: &ConnectionFlow,
+        ttl: Duration,
+    ) -> eyre::Result<()> {
         let now = Instant::now();
         let mut flows = self.1.lock().unwrap();
         flows.retain(|_, (_, _, until)| *until > now);
@@ -1977,7 +1981,10 @@ async fn a_github_sign_in_is_seen_and_cancelled_on_another_hub_instance() {
         other.flow_anywhere(SARAH, &started.flow).await,
         Some(FlowState::Waiting)
     );
-    assert_eq!(other.flow_anywhere("someone-else", &started.flow).await, None);
+    assert_eq!(
+        other.flow_anywhere("someone-else", &started.flow).await,
+        None
+    );
     assert!(!other.cancel_anywhere("someone-else", &started.flow).await);
     assert!(other.cancel_anywhere(SARAH, &started.flow).await);
     *h.github.outcome.lock().unwrap() = "token";
@@ -5135,7 +5142,10 @@ mod apps {
         let state = state_of(started.url.as_deref().unwrap());
         let other = h.twin().await;
         let pending = other.take_pending(&state).await.unwrap().unwrap();
-        assert!(h.c.take_pending(&state).await.unwrap().is_none(), "once, anywhere");
+        assert!(
+            h.c.take_pending(&state).await.unwrap().is_none(),
+            "once, anywhere"
+        );
         assert_eq!(
             other.complete(pending, "work").await.unwrap(),
             "Google is connected as work@acme.example."
@@ -5144,7 +5154,11 @@ mod apps {
             account: "work@acme.example".into(),
         });
         assert_eq!(h.c.flow_anywhere(SARAH, &started.flow).await, connected);
-        assert_eq!(h.c.flow(SARAH, &started.flow), connected, "the first follows");
+        assert_eq!(
+            h.c.flow(SARAH, &started.flow),
+            connected,
+            "the first follows"
+        );
         assert_eq!(
             h.allan
                 .get(&mine("skills/google/workspaces/default/email"))
@@ -5160,7 +5174,12 @@ mod apps {
             .await
             .unwrap();
         let started = h.c.start(SARAH, "google", None, "all", None).await.unwrap();
-        assert!(h.c.take_pending("an-agents-own-state").await.unwrap().is_none());
+        assert!(h
+            .c
+            .take_pending("an-agents-own-state")
+            .await
+            .unwrap()
+            .is_none());
         let state = state_of(started.url.as_deref().unwrap());
         assert!(h.c.take_pending(&state).await.unwrap().is_some());
         assert!(h.c.take_pending(&state).await.unwrap().is_none(), "once");

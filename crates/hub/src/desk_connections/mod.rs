@@ -228,7 +228,8 @@ pub trait Statuses: Send + Sync {
         from: &str,
         to: &str,
     ) -> eyre::Result<()>;
-    async fn start_connection_flow(&self, flow: &ConnectionFlow, ttl: Duration) -> eyre::Result<()>;
+    async fn start_connection_flow(&self, flow: &ConnectionFlow, ttl: Duration)
+        -> eyre::Result<()>;
     async fn connection_flow(&self, id: &str) -> eyre::Result<Option<ConnectionFlowNow>>;
     /// Ends sign-in `id` as `ended` while it is waited on (and is `person`'s,
     /// when given), on connection `at` when given: the sign-in as it is now.
@@ -272,7 +273,11 @@ impl Statuses for workforce_desk::Desk {
             .move_connection(connector, level, person, from, to)
             .await
     }
-    async fn start_connection_flow(&self, flow: &ConnectionFlow, ttl: Duration) -> eyre::Result<()> {
+    async fn start_connection_flow(
+        &self,
+        flow: &ConnectionFlow,
+        ttl: Duration,
+    ) -> eyre::Result<()> {
         self.store().start_connection_flow(flow, ttl).await
     }
     async fn connection_flow(&self, id: &str) -> eyre::Result<Option<ConnectionFlowNow>> {
@@ -285,7 +290,9 @@ impl Statuses for workforce_desk::Desk {
         at: Option<(&Level, &str)>,
         ended: &Value,
     ) -> eyre::Result<Option<ConnectionFlowNow>> {
-        self.store().end_connection_flow(id, person, at, ended).await
+        self.store()
+            .end_connection_flow(id, person, at, ended)
+            .await
     }
 }
 

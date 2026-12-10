@@ -320,8 +320,8 @@ mod tests {
             ("skills/freeagent/oauth_client/client_id", "cid"),
             ("skills/freeagent/oauth_client/client_secret", "secret"),
         ]);
-        let tool = FreeAgentSetupTool::new(store as Arc<dyn SecretStore>)
-            .with_state_store(states());
+        let tool =
+            FreeAgentSetupTool::new(store as Arc<dyn SecretStore>).with_state_store(states());
         let res = tool.execute(json!({ "action": "login" })).await.unwrap();
         assert!(!res.success);
         assert!(res.error.unwrap().contains("redirect_uri"));
@@ -352,7 +352,11 @@ mod tests {
             .unwrap();
         let entry = state.take(&token).await.unwrap().unwrap();
         assert_eq!(
-            (entry.provider.as_str(), entry.uid.as_str(), entry.workspace.as_str()),
+            (
+                entry.provider.as_str(),
+                entry.uid.as_str(),
+                entry.workspace.as_str()
+            ),
             ("freeagent", "alice", "acme")
         );
     }
@@ -366,8 +370,8 @@ mod tests {
         store
             .set("skills/freeagent/workspaces/acme/company", "Acme Ltd")
             .unwrap();
-        let tool = FreeAgentSetupTool::new(store as Arc<dyn SecretStore>)
-            .with_state_store(states());
+        let tool =
+            FreeAgentSetupTool::new(store as Arc<dyn SecretStore>).with_state_store(states());
         let out = tool
             .execute(json!({ "action": "login_poll", "workspace": "acme" }))
             .await

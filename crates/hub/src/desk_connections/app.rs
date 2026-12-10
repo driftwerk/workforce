@@ -720,7 +720,11 @@ impl Connections {
         };
         let account = match app.account(&self.services, &tokens.access_token).await {
             Ok(account) => account,
-            Err(said) => return self.sign_in_failed(&p.flow, format!("{}.", said.said())).await,
+            Err(said) => {
+                return self
+                    .sign_in_failed(&p.flow, format!("{}.", said.said()))
+                    .await
+            }
         };
         if self.waiting_flow(&p.flow).await.is_none() {
             return Err(gone());
@@ -736,7 +740,11 @@ impl Connections {
                     self.is_account(c, app, &f.level, &key, tier, &f.person, &account)
                 });
                 match is {
-                    Some(false) => return self.sign_in_failed(&p.flow, app.not_this(&account.name, &name())).await,
+                    Some(false) => {
+                        return self
+                            .sign_in_failed(&p.flow, app.not_this(&account.name, &name()))
+                            .await
+                    }
                     // It kept no account: it takes this one only when no
                     // other connection is this account.
                     None => {
@@ -744,7 +752,12 @@ impl Connections {
                             self.same_account(c, app, &f.person, &account, &f.level)
                         {
                             if other.level != f.level || other.key != key {
-                                return self.sign_in_failed(&p.flow, app.elsewhere(&account.name, &other_name, &name())).await;
+                                return self
+                                    .sign_in_failed(
+                                        &p.flow,
+                                        app.elsewhere(&account.name, &other_name, &name()),
+                                    )
+                                    .await;
                             }
                         }
                     }
@@ -795,7 +808,9 @@ impl Connections {
             false => Self::tiers(c, &conn.level)[0],
         };
         let Ok(vault) = self.vault_at(tier, &conn.level) else {
-            return self.sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into()).await;
+            return self
+                .sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into())
+                .await;
         };
         let at = |sub: &str| key_at(tier, &f.person, &c.at(&key, sub));
         let expires_at = tokens.expires_at.to_string();
@@ -818,7 +833,9 @@ impl Connections {
             .collect();
         if let Err(e) = vault.apply(&ops, VaultActor::User(&f.person)) {
             error!(connector = c.id, error = %format!("{e:#}"), "keeping a sign-in failed");
-            return self.sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into()).await;
+            return self
+                .sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into())
+                .await;
         }
         // A sign-in through this address worked: the app has it.
         if app.kind == Kind::FreeAgent {

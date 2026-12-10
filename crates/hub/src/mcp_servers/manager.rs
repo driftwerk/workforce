@@ -961,11 +961,7 @@ impl McpServerManager {
     /// uses this to consume the state from the shared
     /// [`OAuthStates`] exactly once, then dispatch to the right
     /// per-agent manager.
-    pub async fn complete_with_entry(
-        &self,
-        entry: StateEntry,
-        code: &str,
-    ) -> Result<String> {
+    pub async fn complete_with_entry(&self, entry: StateEntry, code: &str) -> Result<String> {
         if entry.workspace != self.agent_id {
             return Err(eyre!(
                 "OAuth state belongs to a different agent (`{}`)",
