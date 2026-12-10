@@ -4,7 +4,7 @@
 //! Each test stands up:
 //! - a wiremock-faked MCP server (initialise + tools/list)
 //! - a SQLite-backed `McpServerStore` (in-memory)
-//! - an in-memory `OAuthStateStore`
+//! - an in-memory OAuth state store
 //! - a fresh `Vault` for the agent
 //!
 //! …and exercises one piece of the lifecycle: install → tools live,
@@ -24,7 +24,7 @@ use workforce_hub::hosts::McpHost;
 use workforce_hub::mcp_servers::{McpServerManager, ShadowSettings};
 use workforce_hub::vault::Vault;
 use workforce_mcp_store::{InstalledVia, McpServerStore};
-use workforce_oauth_client::{InMemoryOAuthStateStore, OAuthStateStore};
+use workforce_oauth_client::{InMemorySignInStateStore, OAuthStates, STATE_TTL};
 
 fn json_response(id: u64, result: Value) -> ResponseTemplate {
     ResponseTemplate::new(200)
@@ -111,7 +111,11 @@ fn fixture() -> Fixture {
     Fixture {
         _tmp: tmp,
         store: Arc::new(workforce_mcp_store::sqlite::SqliteMcpServerStore::in_memory().unwrap()),
-        oauth_state: Arc::new(InMemoryOAuthStateStore::new()),
+        oauth_state: OAuthStates::new(
+            Arc::new(InMemorySignInStateStore::default()),
+            "mcp",
+            STATE_TTL,
+        ),
         tools: Arc::new(ToolRegistry::new()),
         vault,
     }
@@ -120,7 +124,7 @@ fn fixture() -> Fixture {
 struct Fixture {
     _tmp: TempDir,
     store: Arc<dyn McpServerStore>,
-    oauth_state: Arc<dyn OAuthStateStore>,
+    oauth_state: OAuthStates,
     tools: Arc<ToolRegistry>,
     vault: Arc<Vault>,
 }
@@ -133,7 +137,7 @@ impl Fixture {
             Arc::clone(&self.tools),
             Some(Arc::clone(&self.vault)),
             Some(Arc::clone(&self.vault)),
-            Arc::clone(&self.oauth_state),
+            self.oauth_state.clone(),
             None,
             Arc::new(reqwest::Client::new()),
         )
@@ -846,7 +850,7 @@ async fn authorize_start_returns_url_and_persists_state_for_oauth() {
     assert!(start.authorization_url.contains("client_id=lin_client"));
     assert!(start.authorization_url.contains("response_type=code"));
 
-    // The state should be persisted in the OAuthStateStore.
+    // The state should be persisted in the OAuth state store.
     let url = url::Url::parse(&start.authorization_url).unwrap();
     let state_token = url
         .query_pairs()
@@ -854,7 +858,7 @@ async fn authorize_start_returns_url_and_persists_state_for_oauth() {
         .unwrap()
         .1
         .into_owned();
-    let entry = f.oauth_state.take(&state_token).unwrap().unwrap();
+    let entry = f.oauth_state.take(&state_token).await.unwrap().unwrap();
     assert!(entry.provider.contains("linear"));
     assert_eq!(entry.uid, "kings");
     assert_eq!(entry.workspace, "test-agent");

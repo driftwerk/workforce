@@ -63,7 +63,7 @@ pub struct WebFlowStart {
     /// URL to redirect the user to.
     pub authorization_url: String,
     /// Opaque state token; the caller must store it (typically in an
-    /// [`crate::OAuthStateStore`]) and verify on callback.
+    /// [`crate::OAuthStates`]) and verify on callback.
     pub state: String,
     /// PKCE verifier; the caller stores it alongside `state` for use
     /// in [`OAuthClient::exchange_web_code`].

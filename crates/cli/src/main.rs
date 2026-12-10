@@ -3206,12 +3206,6 @@ async fn build_mcp_store(
     ))
 }
 
-/// Build the OAuth pending-redirect state store. Selects the
-/// in-memory impl by default (matching the original Google adapter)
-/// or a SQLite-backed impl when the operator opts in via
-/// `[oauth_state] backend = "sqlite"`. The persistent variant lets
-/// a UI-initiated MCP-install OAuth flow survive a hub restart
-/// between authorise-click and vendor-callback.
 /// Newtype around `HashMap<agent_id, McpServerManager>` so the
 /// hub-internal callback handler can resolve "which manager owns
 /// this OAuth state" without coupling the hub crate to a specific
@@ -3264,7 +3258,7 @@ struct OverlayWatcherCtx {
     engagement_overrides: Arc<workforce_common::engagement::EngagementOverrides>,
     project_store: Arc<dyn workforce_projects::ProjectStore>,
     mcp_store: Arc<dyn workforce_mcp_store::McpServerStore>,
-    oauth_state: Arc<dyn workforce_oauth_client::OAuthStateStore>,
+    oauth_state: workforce_oauth_client::OAuthStates,
     mcp_http: Arc<reqwest::Client>,
     mcp_managers: Arc<McpManagerMap>,
     broadcast_tx: tokio::sync::broadcast::Sender<workforce_hub::gateway::BroadcastMessage>,
@@ -3509,7 +3503,7 @@ async fn spawn_and_wire_agent(
         Arc::clone(&service.tools),
         service.vault.clone(),
         service.global_vault.clone(),
-        Arc::clone(&ctx.oauth_state),
+        ctx.oauth_state.clone(),
         Some(Arc::clone(&service.cost_tracker)),
         Arc::clone(&ctx.mcp_http),
     );
@@ -3633,30 +3627,6 @@ fn spawn_vector_backend_health_logger(
             }
         }
     });
-}
-
-fn build_oauth_state_store(
-    wf_config: &workforce_common::settings::WorkforceConfig,
-) -> Result<Arc<dyn workforce_oauth_client::OAuthStateStore>> {
-    use eyre::WrapErr;
-    match wf_config.oauth_state.backend.as_str() {
-        "sqlite" => {
-            let path = std::path::PathBuf::from(&wf_config.hub.data_dir).join("oauth_state.db");
-            tracing::info!(path = %path.display(), "Using SQLite OAuth state store");
-            workforce_common::private_fs::ensure_private_sqlite(&path)?;
-            let store =
-                workforce_oauth_client::SqliteOAuthStateStore::new(&path).with_context(|| {
-                    format!("opening SQLite OAuth state store at {}", path.display())
-                })?;
-            Ok(Arc::new(store))
-        }
-        _ => {
-            tracing::info!("Using in-memory OAuth state store");
-            Ok(Arc::new(
-                workforce_oauth_client::InMemoryOAuthStateStore::new(),
-            ))
-        }
-    }
 }
 
 fn main() -> Result<()> {
@@ -4010,6 +3980,12 @@ rules:
             // per-user credential overlays (written to the global vault via
             // /api/me/vault/*) are layered into each per-agent skill loader.
             let global_vault = workforce_hub::vault::open_global(&wf_config).await?;
+
+            // Pending sign-in state, shared by every hub instance: installed
+            // before any agent is built, as their setup tools keep it.
+            workforce_hub::sign_in_state::install(
+                workforce_hub::sign_in_state::open(&wf_config).await?,
+            )?;
 
             // One hub-wide engagement-override store, created before any agent
             // so the default service, dynamic spawns, the Slack handlers, the
@@ -4623,17 +4599,16 @@ rules:
                 &subscriptions,
             );
 
-            // ── MCP server install store + OAuth state store ──
-            // Built eagerly so DB migrations run at hub startup and
-            // any backend-misconfiguration shows up in startup logs
-            // (not on the first agent tool call). Both are shared
-            // across every agent's `McpServerManager` (wired below
-            // after the agent registry is built) and across the
-            // OAuth callback router.
+            // ── MCP server install store + OAuth state ──
+            // The store is built eagerly so DB migrations run at hub
+            // startup and any backend-misconfiguration shows up in
+            // startup logs (not on the first agent tool call). Both are
+            // shared across every agent's `McpServerManager` (wired below
+            // after the agent registry is built) and across the OAuth
+            // callback router.
             let mcp_store: Arc<dyn workforce_mcp_store::McpServerStore> =
                 build_mcp_store(&wf_config).await?;
-            let oauth_state: Arc<dyn workforce_oauth_client::OAuthStateStore> =
-                build_oauth_state_store(&wf_config)?;
+            let oauth_state = workforce_hub::sign_in_state::oauth("mcp");
 
             // ── MCP servers: per-agent McpServerManager wiring ──
             // Replaces the legacy inline `spawn_all` block in
@@ -4655,7 +4630,7 @@ rules:
                     Arc::clone(&service.tools),
                     service.vault.clone(),
                     service.global_vault.clone(),
-                    Arc::clone(&oauth_state),
+                    oauth_state.clone(),
                     Some(Arc::clone(&service.cost_tracker)),
                     Arc::clone(&mcp_http),
                 );
@@ -4744,7 +4719,7 @@ rules:
                     engagement_overrides: Arc::clone(&engagement_overrides),
                     project_store: Arc::clone(&project_store),
                     mcp_store: Arc::clone(&mcp_store),
-                    oauth_state: Arc::clone(&oauth_state),
+                    oauth_state: oauth_state.clone(),
                     mcp_http: Arc::clone(&mcp_http),
                     mcp_managers: Arc::clone(&mcp_managers),
                     broadcast_tx: broadcast_tx.clone(),
@@ -5419,14 +5394,14 @@ rules:
             // GitHub, …) can redirect users back to the hub after
             // consent. The route itself is unauthenticated — only
             // the random `state` token (set + consumed via the
-            // shared `OAuthStateStore`) gates access. This mirrors
+            // hub's sign-in state store) gates access. This mirrors
             // the public callback pattern Google / Slack OAuth
             // already use.
             let mcp_managers_lookup: Arc<dyn workforce_hub::mcp_servers::callback::ManagerLookup> =
                 Arc::clone(&mcp_managers) as _;
             let mcp_callback_state = workforce_hub::mcp_servers::callback::CallbackState {
                 managers: Arc::clone(&mcp_managers_lookup),
-                state_store: Arc::clone(&oauth_state),
+                state_store: oauth_state.clone(),
             };
             let mcp_callback_router =
                 workforce_hub::mcp_servers::callback::router(mcp_callback_state);

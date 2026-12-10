@@ -14,11 +14,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, warn};
 use workforce_common::settings::{SecretStore, VaultActor, VaultSource};
@@ -118,7 +117,7 @@ pub enum AppState {
 }
 
 /// The person's app, as kept.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Creds {
     id: String,
     secret: String,
@@ -136,14 +135,14 @@ impl Creds {
 }
 
 /// A sign-in sent to the service's page, waiting for its redirect.
+#[derive(Serialize, Deserialize)]
 pub struct Pending {
     flow: String,
-    connector: &'static str,
+    connector: String,
     verifier: String,
     redirect: String,
     /// The app it started on: the one its code is exchanged with.
     creds: Creds,
-    until: Instant,
 }
 
 /// Who signed in.
@@ -551,7 +550,7 @@ impl Connections {
     /// Sends the person to `c`'s sign-in page on their app, for instance
     /// `key` (`None`: named after its account once signed in) at `level`.
     /// `again` signs connection `key` in again, keeping its name.
-    pub(super) fn begin_app(
+    pub(super) async fn begin_app(
         &self,
         person: &str,
         c: &'static Connector,
@@ -577,27 +576,33 @@ impl Connections {
         let web = app
             .client(&self.services, &creds, &redirect)
             .start_web_flow(&redirect, app.scopes);
-        let flow = self.insert_flow(person, c.id, level, key, name, again);
-        let mut pending = self.pending.lock().expect("pending sign-ins poisoned");
-        let now = Instant::now();
-        pending.retain(|_, p| p.until > now);
-        pending.insert(
-            web.state,
-            Pending {
-                flow: flow.clone(),
-                connector: c.id,
-                verifier: web.verifier,
-                redirect,
-                creds,
-                until: now + super::FLOW_TTL,
-            },
-        );
+        let flow = self
+            .insert_flow(person, c.id, level, key, name, again)
+            .await?;
+        let pending = Pending {
+            flow: flow.clone(),
+            connector: c.id.to_string(),
+            verifier: web.verifier,
+            redirect,
+            creds,
+        };
+        if let Err(e) = self.pending.put(&web.state, &pending).await {
+            self.settle(
+                &flow,
+                None,
+                FlowState::Failed {
+                    error: "Desk couldn't start the sign-in".into(),
+                },
+            )
+            .await;
+            return Err(Refusal::Internal(e.wrap_err("keeping a sign-in")));
+        }
         Ok(Started {
             flow,
             url: Some(web.authorization_url),
             user_code: None,
             verification_uri: None,
-            expires_in: super::FLOW_TTL.as_secs(),
+            expires_in: self.pending.ttl().as_secs(),
         })
     }
 
@@ -616,13 +621,13 @@ impl Connections {
                 Refusal::NotFound(format!("That {} connection isn't there any more", c.name))
             })?;
         self.begin_app(person, c, conn.level, Some(conn.key), None, true)
+            .await
     }
 
-    /// The sign-in waiting on `state`, taken: once.
-    pub fn take_pending(&self, state: &str) -> Option<Pending> {
-        let mut pending = self.pending.lock().expect("pending sign-ins poisoned");
-        let p = pending.remove(state)?;
-        (p.until > Instant::now()).then_some(p)
+    /// The sign-in waiting on `state`, taken: once, on whichever hub
+    /// instance the service sent the person back to.
+    pub async fn take_pending(&self, state: &str) -> eyre::Result<Option<Pending>> {
+        self.pending.take(state).await
     }
 
     /// The person's connection of `c` that is `account`'s, within `reach`
@@ -686,20 +691,14 @@ impl Connections {
     /// connection again takes only the account it is. Nothing is kept once
     /// it was cancelled.
     pub async fn complete(&self, p: Pending, code: &str) -> Result<String, String> {
-        let c = catalog::find(p.connector).expect("a sign-in's service is in the catalog");
-        let app = of(c.id).expect("a sign-in's service signs in on an app");
-        let gone = || "This sign-in was cancelled or has expired. Nothing was saved.".to_string();
-        let Some(f) = self.waiting_flow(&p.flow) else {
-            return Err(gone());
+        let Some((c, app)) = catalog::find(&p.connector).zip(of(&p.connector)) else {
+            return self
+                .sign_in_failed(&p.flow, "Desk doesn't sign in to this service.".into())
+                .await;
         };
-        let fail = |said: String| {
-            self.settle(
-                &p.flow,
-                FlowState::Failed {
-                    error: said.clone(),
-                },
-            );
-            Err(format!("{said} Nothing was saved."))
+        let gone = || "This sign-in was cancelled or has expired. Nothing was saved.".to_string();
+        let Some(f) = self.waiting_flow(&p.flow).await else {
+            return Err(gone());
         };
         let tokens = match app
             .client(&self.services, &p.creds, &p.redirect)
@@ -711,19 +710,19 @@ impl Connections {
                 let secrets = BTreeMap::from([("secret".to_string(), p.creds.secret.clone())]);
                 let said = e.to_string();
                 error!(connector = c.id, error = %scrub(&said, &secrets), "a sign-in failed at the exchange");
-                return fail(match (app.kind, said.contains("refresh_token")) {
+                return self.sign_in_failed(&p.flow, match (app.kind, said.contains("refresh_token")) {
                     // Google kept an earlier approval and sent no lasting
                     // sign-in: it sends one once Desk's access is removed.
                     (Kind::Google, true) => "Google sent no lasting sign-in, because it remembers an earlier approval of this app. Remove Desk's access at https://myaccount.google.com/permissions, then sign in again.".to_string(),
                     _ => format!("{} didn't finish the sign-in.", c.name),
-                });
+                }).await;
             }
         };
         let account = match app.account(&self.services, &tokens.access_token).await {
             Ok(account) => account,
-            Err(said) => return fail(format!("{}.", said.said())),
+            Err(said) => return self.sign_in_failed(&p.flow, format!("{}.", said.said())).await,
         };
-        if self.waiting_flow(&p.flow).is_none() {
+        if self.waiting_flow(&p.flow).await.is_none() {
             return Err(gone());
         }
         let (conn, again) = match (f.again, f.key.clone()) {
@@ -737,7 +736,7 @@ impl Connections {
                     self.is_account(c, app, &f.level, &key, tier, &f.person, &account)
                 });
                 match is {
-                    Some(false) => return fail(app.not_this(&account.name, &name())),
+                    Some(false) => return self.sign_in_failed(&p.flow, app.not_this(&account.name, &name())).await,
                     // It kept no account: it takes this one only when no
                     // other connection is this account.
                     None => {
@@ -745,7 +744,7 @@ impl Connections {
                             self.same_account(c, app, &f.person, &account, &f.level)
                         {
                             if other.level != f.level || other.key != key {
-                                return fail(app.elsewhere(&account.name, &other_name, &name()));
+                                return self.sign_in_failed(&p.flow, app.elsewhere(&account.name, &other_name, &name())).await;
                             }
                         }
                     }
@@ -796,7 +795,7 @@ impl Connections {
             false => Self::tiers(c, &conn.level)[0],
         };
         let Ok(vault) = self.vault_at(tier, &conn.level) else {
-            return fail("Desk couldn't keep the sign-in.".into());
+            return self.sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into()).await;
         };
         let at = |sub: &str| key_at(tier, &f.person, &c.at(&key, sub));
         let expires_at = tokens.expires_at.to_string();
@@ -819,7 +818,7 @@ impl Connections {
             .collect();
         if let Err(e) = vault.apply(&ops, VaultActor::User(&f.person)) {
             error!(connector = c.id, error = %format!("{e:#}"), "keeping a sign-in failed");
-            return fail("Desk couldn't keep the sign-in.".into());
+            return self.sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into()).await;
         }
         // A sign-in through this address worked: the app has it.
         if app.kind == Kind::FreeAgent {
@@ -861,14 +860,28 @@ impl Connections {
             }
             false => format!("{} is connected as {}.", c.name, account.name),
         };
-        self.settle_at(
+        self.settle(
             &p.flow,
-            conn,
+            Some(conn),
             FlowState::Connected {
                 account: account.name.clone(),
             },
-        );
+        )
+        .await;
         Ok(note.unwrap_or(said))
+    }
+
+    /// Ends sign-in `flow` as failed, as `said`: what the person reads.
+    async fn sign_in_failed(&self, flow: &str, said: String) -> Result<String, String> {
+        self.settle(
+            flow,
+            None,
+            FlowState::Failed {
+                error: said.clone(),
+            },
+        )
+        .await;
+        Err(format!("{said} Nothing was saved."))
     }
 
     /// Checks connection `conn` of `c` through the adapter's own token
@@ -957,10 +970,21 @@ impl Connections {
 /// its callback completes as before.
 pub async fn callback(state: Option<&str>, code: Option<&str>) -> Option<Response> {
     let connections = super::installed()?;
-    let pending = connections.take_pending(state?)?;
+    let pending = match connections.take_pending(state?).await {
+        Ok(pending) => pending?,
+        Err(e) => {
+            error!(error = %format!("{e:#}"), "a sign-in's state couldn't be read");
+            return Some(page(
+                false,
+                "Desk couldn't read this sign-in. Start it again. Nothing was saved.",
+            ));
+        }
+    };
     Some(match code {
         None => {
-            connections.settle(&pending.flow, FlowState::Cancelled);
+            connections
+                .settle(&pending.flow, None, FlowState::Cancelled)
+                .await;
             page(false, "The sign-in was turned down. Nothing was saved.")
         }
         Some(code) => match connections.complete(pending, code).await {

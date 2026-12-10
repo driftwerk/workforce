@@ -1830,6 +1830,7 @@ impl Setups {
         let started = self
             .connections
             .begin_app(&caller.person, c, level, Some(key), name, false)
+            .await
             .map_err(|r| fail(refused(r)))?;
         self.with(caller, id, |s| {
             s.flow = Some(started.flow.clone());
@@ -3083,7 +3084,7 @@ impl Setups {
         let c = catalog::find(service).expect("in the catalog");
         let person = caller.person.clone();
         let (account, conn) = match flow {
-            Some(flow) => match self.connections.flow(&person, &flow) {
+            Some(flow) => match self.connections.flow_anywhere(&person, &flow).await {
                 // Where the sign-in ended: an account connected already is
                 // its own connection, signed in again.
                 Some(super::FlowState::Connected { account }) => (

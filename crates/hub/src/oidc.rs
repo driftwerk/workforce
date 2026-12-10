@@ -5,8 +5,9 @@
 //! Authorization Code + PKCE flow:
 //!
 //! 1. `initiate` generates a CSRF `state`, a PKCE verifier, and a nonce,
-//!    stores them server-side with a TTL, and returns the IdP's
-//!    authorization URL.
+//!    keeps them in the hub's shared sign-in state ([`crate::sign_in_state`])
+//!    with a TTL, so any hub instance can complete the login, and returns the
+//!    IdP's authorization URL.
 //! 2. The user authenticates at the IdP and is redirected back with a
 //!    `code` and the same `state`.
 //! 3. `complete` pops the stored verifier/nonce, exchanges the code for
@@ -19,9 +20,8 @@
 //! PKCE S256, JWKS fetching + caching, id_token signature validation,
 //! issuer/audience/expiry checks, and clock-skew tolerance.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eyre::{eyre, Context, Result};
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
@@ -30,13 +30,13 @@ use openidconnect::{
     EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
     TokenResponse,
 };
-use tokio::sync::RwLock;
 use tracing::{info, warn};
 use url::Url;
 use uuid::Uuid;
 use workforce_common::settings::{OidcConfig, OidcDefaultRole};
 use workforce_identity::store::IdentityStore;
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
+use workforce_oauth_client::SignInStates;
 
 pub use crate::verified_email::{
     forget_verified_email, is_verified_key, keep_stored_verified, verified_email,
@@ -50,17 +50,15 @@ fn keep_verified_email(identity: &mut Identity, email: &str) -> bool {
     crate::verified_email::renew(identity, crate::verified_email::Source::Oidc, email)
 }
 
-/// Maximum age of an unclaimed CSRF/PKCE state entry before it is pruned.
+/// How long a login waits for the IdP to redirect back.
 const STATE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// How often the background cleanup task prunes expired state entries.
-const CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
-
-/// Short-lived per-login state held between `initiate` and `complete`.
-struct OidcStateEntry {
-    pkce_verifier: PkceCodeVerifier,
-    nonce: Nonce,
-    expires_at: Instant,
+/// Short-lived per-login state held between `initiate` and `complete`,
+/// on whichever hub instance each lands.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingLogin {
+    pkce_verifier: String,
+    nonce: String,
 }
 
 /// Subset of id_token claims the hub cares about, extracted after
@@ -132,13 +130,11 @@ pub struct OidcProvider {
     /// fetch the discovery document ourselves alongside the main discover
     /// call and parse just this one field.
     end_session_endpoint: Option<Url>,
-    state_store: Arc<RwLock<HashMap<String, OidcStateEntry>>>,
+    pending: SignInStates<PendingLogin>,
 }
 
 impl OidcProvider {
-    /// Discover the IdP metadata and build the OAuth2 client. On success,
-    /// also spawns a background task that periodically prunes expired
-    /// state entries.
+    /// Discover the IdP metadata and build the OAuth2 client.
     pub async fn discover(config: OidcConfig) -> Result<Arc<Self>> {
         let issuer = IssuerUrl::new(config.issuer_url.clone())
             .with_context(|| format!("invalid OIDC issuer_url: {}", config.issuer_url))?;
@@ -165,27 +161,7 @@ impl OidcProvider {
             client,
             http,
             end_session_endpoint,
-            state_store: Arc::new(RwLock::new(HashMap::new())),
-        });
-
-        // Spawn a background cleanup task holding only a Weak reference to
-        // the state store, so a dropped provider releases its allocation
-        // and the task exits on its next tick.
-        let weak_store = Arc::downgrade(&provider.state_store);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
-            interval.tick().await; // skip the immediate first tick
-            loop {
-                interval.tick().await;
-                let Some(store) = weak_store.upgrade() else {
-                    break;
-                };
-                let now = Instant::now();
-                store
-                    .write()
-                    .await
-                    .retain(|_, entry| entry.expires_at > now);
-            }
+            pending: SignInStates::new(crate::sign_in_state::store(), "oidc", STATE_TTL),
         });
 
         info!(
@@ -224,7 +200,7 @@ impl OidcProvider {
     /// Start a login flow — generate CSRF state + PKCE verifier + nonce,
     /// store them with a TTL, and return the IdP authorization URL for
     /// the browser to navigate to.
-    pub async fn initiate(&self) -> Url {
+    pub async fn initiate(&self) -> Result<Url> {
         let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
         let (auth_url, csrf_token, nonce) = self
             .client
@@ -239,36 +215,35 @@ impl OidcProvider {
             .set_pkce_challenge(pkce_challenge)
             .url();
 
-        self.state_store.write().await.insert(
-            csrf_token.secret().clone(),
-            OidcStateEntry {
-                pkce_verifier,
-                nonce,
-                expires_at: Instant::now() + STATE_TTL,
-            },
-        );
+        self.pending
+            .put(
+                csrf_token.secret(),
+                &PendingLogin {
+                    pkce_verifier: pkce_verifier.into_secret(),
+                    nonce: nonce.secret().clone(),
+                },
+            )
+            .await
+            .context("keeping the OIDC login state")?;
 
-        auth_url
+        Ok(auth_url)
     }
 
     /// Complete a login flow — validate state, exchange code, verify
     /// id_token, and return the extracted claims + raw id_token.
     pub async fn complete(&self, code: &str, state: &str) -> Result<OidcLoginResult> {
-        let entry = {
-            let mut guard = self.state_store.write().await;
-            guard
-                .remove(state)
-                .ok_or_else(|| eyre!("unknown or replayed OIDC state"))?
-        };
-        if entry.expires_at <= Instant::now() {
-            return Err(eyre!("OIDC state expired"));
-        }
+        let entry = self
+            .pending
+            .take(state)
+            .await
+            .context("reading the OIDC login state")?
+            .ok_or_else(|| eyre!("unknown, expired or replayed OIDC state"))?;
 
         let token_response = self
             .client
             .exchange_code(AuthorizationCode::new(code.to_string()))
             .context("IdP publishes no token endpoint")?
-            .set_pkce_verifier(entry.pkce_verifier)
+            .set_pkce_verifier(PkceCodeVerifier::new(entry.pkce_verifier))
             .request_async(&self.http)
             .await
             .context("OIDC token exchange failed")?;
@@ -280,7 +255,7 @@ impl OidcProvider {
 
         let id_token_verifier = self.client.id_token_verifier();
         let claims = id_token
-            .claims(&id_token_verifier, &entry.nonce)
+            .claims(&id_token_verifier, &Nonce::new(entry.nonce))
             .context("id_token claims validation failed")?;
 
         let sub = claims.subject().as_str().to_string();

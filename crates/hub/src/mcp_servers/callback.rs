@@ -1,7 +1,7 @@
 //! `/api/auth/{provider}/callback` axum route.
 //!
 //! Vendors redirect the user here after consent with `?state=…&code=…`.
-//! We look up the pending state in the shared `OAuthStateStore`,
+//! We look up the pending state in the shared `OAuthStates`,
 //! find the agent that owns it (state entry `workspace` field
 //! carries the agent_id), and dispatch into that agent's
 //! [`super::manager::McpServerManager::authorize_complete`].
@@ -28,7 +28,7 @@ use super::manager::McpServerManager;
 #[derive(Clone)]
 pub struct CallbackState {
     pub managers: Arc<dyn ManagerLookup>,
-    pub state_store: Arc<dyn workforce_oauth_client::OAuthStateStore>,
+    pub state_store: workforce_oauth_client::OAuthStates,
 }
 
 /// Resolution boundary between the callback handler and the per-agent
@@ -84,7 +84,7 @@ pub async fn handle(
     // `complete_with_entry` takes the entry directly so we don't need
     // to re-insert it (avoiding both the TTL-reset corner case and
     // the brief race window of a take-then-reinsert dance).
-    let entry = match state.state_store.take(&state_token) {
+    let entry = match state.state_store.take(&state_token).await {
         Ok(Some(e)) => e,
         Ok(None) => {
             return error_html(
@@ -189,7 +189,7 @@ mod tests {
     async fn the_callback_page_carries_the_gateway_s_security_headers() {
         let app = router(CallbackState {
             managers: Arc::new(NoManagers),
-            state_store: Arc::new(workforce_oauth_client::InMemoryOAuthStateStore::new()),
+            state_store: crate::sign_in_state::oauth("mcp"),
         });
         let page = app
             .oneshot(

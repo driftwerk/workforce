@@ -210,6 +210,7 @@ wiremock = "0.6"
 serde_yaml = { workspace = true }
 rust_xlsxwriter = { workspace = true }
 workforce-postgres = { workspace = true, features = ["test-support"] }
+workforce-oauth-client = { workspace = true, features = ["test-support"] }
 workforce-vellev = { workspace = true, features = ["testing"] }
 workforce-memory = { path = "../memory", features = ["testing"] }
 workforce-codebase-knowledge = { path = "../codebase-knowledge", features = ["testing"] }

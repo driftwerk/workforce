@@ -12,7 +12,6 @@ pub mod services;
 pub mod setup;
 pub mod token_store;
 pub mod tool_helpers;
-pub mod web_flow;
 
 /// Tool names registered by `services::build_all()` plus `google.setup`.
 pub fn tool_names() -> Vec<&'static str> {
