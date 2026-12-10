@@ -224,7 +224,11 @@ mod tests {
         assert_eq!(handed.len(), 1);
         let job = &handed[0];
         assert_eq!(
-            (job.kind, job.agent.as_str(), job.session.as_deref()),
+            (
+                job.kind.as_str(),
+                job.agent.as_str(),
+                job.session.as_deref()
+            ),
             ("speed", "sarah", Some("dm-1"))
         );
         assert_eq!(job.input, json!({ "change": "slower" }));

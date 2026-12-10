@@ -1196,10 +1196,11 @@ async fn a_review_of_a_head_that_moved_on_is_closed_unrecorded_and_the_new_head_
         let (_overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
         turn_ends(&d, &base, &first, "Opened #7; CI is green.").await;
         let review = reviewed_by_desk(&d, &head).await;
-        let next = pushed_again(&base, &gh, &crew, "more.ts");
-
+        // Pushed again while it reviews: one at rest whose head moved on
+        // is done with, and closes before it says anything (DW-860).
         let claude = Claude::started(&base, review.id).await;
         claude.asked(review.last_prompt.as_deref().unwrap()).await;
+        let next = pushed_again(&base, &gh, &crew, "more.ts");
         claude
             .replies(&d, review.id, &format!("Fine.\n\nREVIEW: clean {head}"))
             .await;
