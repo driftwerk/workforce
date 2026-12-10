@@ -5,9 +5,10 @@
 //! them in Slack and only inspected here.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use workforce_agent::runner::CURRENT_AGENT_ID;
 use workforce_agent::tools::{Tool, ToolResult};
@@ -16,8 +17,9 @@ use workforce_core::policy::PermissionChoice;
 use crate::mcp_gate::{choice_name, offered, PendingCall, DECIDE_NEXT};
 
 use super::agent_tools::{
-    caller, reach_agent, turn_result, unwrap_or_result, AgentToolsContext, ChatTurn,
+    caller, either, reach_agent, turn_result, unwrap_or_result, AgentToolsContext, ChatTurn,
 };
+use super::fleet::Ask;
 
 pub fn not_offered(choice: PermissionChoice) -> ToolResult {
     ToolResult::failure(
@@ -36,6 +38,18 @@ struct DecideArgs {
     turn_id: Option<String>,
     #[serde(default)]
     wait_seconds: Option<u64>,
+}
+
+/// An `approval.decide`, as the replica holding its request acts on it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Decision {
+    pub request_id: String,
+    pub turn_id: Option<String>,
+    pub choice: PermissionChoice,
+    /// How long a turn's prompt waits on the turn once answered.
+    pub wait_secs: u64,
+    /// The agent whose endpoint the decision came through.
+    pub agent: String,
 }
 
 /// The caller's turn holding `request_id`: the named one when a turn_id is
@@ -63,20 +77,18 @@ struct DecideTool {
 impl DecideTool {
     async fn run(&self, args: DecideArgs) -> Result<ToolResult, ToolResult> {
         let uid = caller()?;
-        if let Some((turn_id, turn)) =
-            turn_awaiting(&self.ctx, &uid, args.turn_id.as_deref(), &args.request_id)
-        {
-            reach_agent(&self.ctx, &uid, Some(&turn.agent_id))?;
-            turn.answer(&args.request_id, args.choice, &uid)?;
-            turn.wait(self.ctx.turn_wait(args.wait_seconds)).await;
-            return Ok(turn_result(&self.ctx, &turn, Some(turn_id)));
+        let decision = Decision {
+            wait_secs: self.ctx.turn_wait(args.wait_seconds).as_secs(),
+            agent: CURRENT_AGENT_ID.try_with(|a| a.clone()).unwrap_or_default(),
+            request_id: args.request_id,
+            turn_id: args.turn_id,
+            choice: args.choice,
+        };
+        let request_id = decision.request_id.clone();
+        if let Some(decided) = self.ctx.answer(&uid, Ask::Decide(decision)).await {
+            return Ok(decided);
         }
-        if let Some(call) = self.ctx.pending_calls.get(&args.request_id, &uid) {
-            return self
-                .decide_call(&args.request_id, call, args.choice, &uid)
-                .await;
-        }
-        Err(match routed_row(&self.ctx, &args.request_id, &uid) {
+        Err(match routed_row(&self.ctx, &request_id, &uid) {
             Some(_) => ToolResult::failure(
                 "this request was routed to designated approvers; approval.status reports their decision",
                 0,
@@ -84,68 +96,99 @@ impl DecideTool {
             None => ToolResult::failure("unknown request", 0),
         })
     }
+}
 
-    async fn decide_call(
-        &self,
-        request_id: &str,
-        call: Arc<PendingCall>,
-        choice: PermissionChoice,
-        uid: &str,
-    ) -> Result<ToolResult, ToolResult> {
-        if call.options.person_only() {
-            return Err(ToolResult::failure(crate::mcp_gate::PERSON_ONLY, 0));
-        }
-        if !offered(&call.options, choice) {
-            return Err(not_offered(choice));
-        }
-        let acting_agent = CURRENT_AGENT_ID.try_with(|a| a.clone()).unwrap_or_default();
-        if acting_agent != call.agent_id() {
-            return Err(ToolResult::failure(
-                format!(
-                    "this request belongs to agent {}; decide it through that agent's endpoint",
-                    call.agent_id()
-                ),
-                0,
-            ));
-        }
-        let call = self
-            .ctx
-            .pending_calls
-            .take(request_id, uid)
-            .ok_or_else(|| ToolResult::failure("unknown request", 0))?;
-        if choice.persists() {
-            self.persist_choice(uid, &call, choice).await;
-        }
-        Ok(if choice.is_allow() {
-            call.run().await
-        } else {
-            ToolResult::success(
-                serde_json::json!({
-                    "status": "denied",
-                    "request_id": request_id,
-                    "tool": call.tool_name,
-                }),
-                0,
-            )
-        })
+/// `decision` acted on, when this replica holds its request: a turn's prompt
+/// resumes the turn, a parked call runs or is refused.
+pub(super) async fn decide_here(
+    ctx: &AgentToolsContext,
+    uid: &str,
+    decision: &Decision,
+) -> Option<ToolResult> {
+    let request_id = decision.request_id.as_str();
+    if let Some((turn_id, turn)) = turn_awaiting(ctx, uid, decision.turn_id.as_deref(), request_id)
+    {
+        return Some(either(answer_turn(ctx, uid, decision, turn_id, turn).await));
     }
+    let call = ctx.pending_calls.get(request_id, uid)?;
+    Some(either(decide_call(ctx, uid, decision, call).await))
+}
 
-    async fn persist_choice(&self, uid: &str, call: &PendingCall, choice: PermissionChoice) {
-        let writer = self
-            .ctx
-            .gateway
-            .registry
-            .get(call.agent_id())
-            .and_then(|svc| svc.permission_writer.read().clone());
-        let Some(writer) = writer else {
-            return;
-        };
-        if let Err(e) = writer
-            .persist_user_choice(uid, &call.tool_name, choice)
-            .await
-        {
-            tracing::warn!(error = %e, tool = %call.tool_name, "failed to persist a remote MCP permission choice");
-        }
+async fn answer_turn(
+    ctx: &AgentToolsContext,
+    uid: &str,
+    decision: &Decision,
+    turn_id: String,
+    turn: Arc<ChatTurn>,
+) -> Result<ToolResult, ToolResult> {
+    reach_agent(ctx, uid, Some(&turn.agent_id))?;
+    turn.answer(&decision.request_id, decision.choice, uid)?;
+    turn.wait(Duration::from_secs(decision.wait_secs)).await;
+    Ok(turn_result(ctx, &turn, Some(turn_id)).await)
+}
+
+async fn decide_call(
+    ctx: &AgentToolsContext,
+    uid: &str,
+    decision: &Decision,
+    call: Arc<PendingCall>,
+) -> Result<ToolResult, ToolResult> {
+    let choice = decision.choice;
+    if call.options.person_only() {
+        return Err(ToolResult::failure(crate::mcp_gate::PERSON_ONLY, 0));
+    }
+    if !offered(&call.options, choice) {
+        return Err(not_offered(choice));
+    }
+    if decision.agent != call.agent_id() {
+        return Err(ToolResult::failure(
+            format!(
+                "this request belongs to agent {}; decide it through that agent's endpoint",
+                call.agent_id()
+            ),
+            0,
+        ));
+    }
+    let call = ctx
+        .pending_calls
+        .take(&decision.request_id, uid)
+        .ok_or_else(|| ToolResult::failure("unknown request", 0))?;
+    if choice.persists() {
+        persist_choice(ctx, uid, &call, choice).await;
+    }
+    Ok(if choice.is_allow() {
+        call.run().await
+    } else {
+        ToolResult::success(
+            serde_json::json!({
+                "status": "denied",
+                "request_id": decision.request_id,
+                "tool": call.tool_name,
+            }),
+            0,
+        )
+    })
+}
+
+async fn persist_choice(
+    ctx: &AgentToolsContext,
+    uid: &str,
+    call: &PendingCall,
+    choice: PermissionChoice,
+) {
+    let writer = ctx
+        .gateway
+        .registry
+        .get(call.agent_id())
+        .and_then(|svc| svc.permission_writer.read().clone());
+    let Some(writer) = writer else {
+        return;
+    };
+    if let Err(e) = writer
+        .persist_user_choice(uid, &call.tool_name, choice)
+        .await
+    {
+        tracing::warn!(error = %e, tool = %call.tool_name, "failed to persist a remote MCP permission choice");
     }
 }
 
@@ -183,11 +226,11 @@ impl Tool for DecideTool {
 
 // ── approval.status ───────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
-struct StatusArgs {
-    request_id: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusArgs {
+    pub request_id: String,
     #[serde(default)]
-    turn_id: Option<String>,
+    pub turn_id: Option<String>,
 }
 
 struct StatusTool {
@@ -195,41 +238,13 @@ struct StatusTool {
 }
 
 impl StatusTool {
-    fn run(&self, args: StatusArgs) -> Result<ToolResult, ToolResult> {
+    async fn run(&self, args: StatusArgs) -> Result<ToolResult, ToolResult> {
         let uid = caller()?;
-        let request_id = args.request_id.as_str();
-        if let Some((turn_id, turn)) =
-            turn_awaiting(&self.ctx, &uid, args.turn_id.as_deref(), request_id)
-        {
-            reach_agent(&self.ctx, &uid, Some(&turn.agent_id))?;
-            let prompt = turn.prompt(request_id);
-            return Ok(ToolResult::success(
-                serde_json::json!({
-                    "request_id": request_id,
-                    "kind": "turn",
-                    "status": "pending",
-                    "turn_id": turn_id,
-                    "prompt": prompt,
-                    "next": DECIDE_NEXT,
-                }),
-                0,
-            ));
+        let request_id = args.request_id.clone();
+        if let Some(status) = self.ctx.answer(&uid, Ask::Status(args)).await {
+            return Ok(status);
         }
-        if let Some(call) = self.ctx.pending_calls.get(request_id, &uid) {
-            return Ok(ToolResult::success(
-                serde_json::json!({
-                    "request_id": request_id,
-                    "kind": "call",
-                    "status": "pending",
-                    "tool": call.tool_name,
-                    "detail": call.detail,
-                    "expires_in_secs": call.expires_in_secs(),
-                    "next": DECIDE_NEXT,
-                }),
-                0,
-            ));
-        }
-        routed_row(&self.ctx, request_id, &uid)
+        routed_row(&self.ctx, &request_id, &uid)
             .map(|row| {
                 let next = match row.status.as_str() {
                     "pending" => "Designated approvers have it; check again later",
@@ -252,6 +267,46 @@ impl StatusTool {
             })
             .ok_or_else(|| ToolResult::failure("unknown request", 0))
     }
+}
+
+/// Where `uid`'s request stands, when this replica holds it: a turn's prompt
+/// or a parked call, pending on them.
+pub(super) fn status_here(
+    ctx: &AgentToolsContext,
+    uid: &str,
+    args: &StatusArgs,
+) -> Option<ToolResult> {
+    let request_id = args.request_id.as_str();
+    if let Some((turn_id, turn)) = turn_awaiting(ctx, uid, args.turn_id.as_deref(), request_id) {
+        let shown = reach_agent(ctx, uid, Some(&turn.agent_id)).map(|_| {
+            ToolResult::success(
+                serde_json::json!({
+                    "request_id": request_id,
+                    "kind": "turn",
+                    "status": "pending",
+                    "turn_id": turn_id,
+                    "prompt": turn.prompt(request_id),
+                    "next": DECIDE_NEXT,
+                }),
+                0,
+            )
+        });
+        return Some(either(shown));
+    }
+    ctx.pending_calls.get(request_id, uid).map(|call| {
+        ToolResult::success(
+            serde_json::json!({
+                "request_id": request_id,
+                "kind": "call",
+                "status": "pending",
+                "tool": call.tool_name,
+                "detail": call.detail,
+                "expires_in_secs": call.expires_in_secs(),
+                "next": DECIDE_NEXT,
+            }),
+            0,
+        )
+    })
 }
 
 /// The caller's own durable routed row, if any — the store is shared by
@@ -303,7 +358,7 @@ impl Tool for StatusTool {
             Ok(a) => a,
             Err(e) => return Ok(ToolResult::failure(format!("invalid arguments: {e}"), 0)),
         };
-        unwrap_or_result(self.run(args))
+        unwrap_or_result(self.run(args).await)
     }
 }
 
