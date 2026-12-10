@@ -313,6 +313,11 @@ pub struct Transcript {
 
 #[async_trait]
 pub trait BossStore: Send + Sync {
+    /// The store's clock, which every time it keeps is read on: a time
+    /// compared with one it kept, such as [`BossStore::person_words`]'s
+    /// `since`, is taken from here, never from a replica's own clock.
+    async fn now(&self) -> Result<DateTime<Utc>>;
+
     /// The conversation for `key`, made with `id` when there is none.
     async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation>;
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>>;
@@ -351,7 +356,7 @@ pub trait BossStore: Send + Sync {
     /// Returns every given notice to pending: its turn ended unkept.
     async fn release(&self, conversation: Uuid) -> Result<u64>;
     /// The person's words the model may not have seen: still pending, or
-    /// given after `since`.
+    /// given after `since`, a time read from [`BossStore::now`].
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>>;
     /// Conversations with a notice pending since before `before`.
     async fn waiting(&self, before: DateTime<Utc>) -> Result<Vec<Conversation>>;

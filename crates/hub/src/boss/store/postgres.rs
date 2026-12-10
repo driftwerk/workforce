@@ -49,7 +49,7 @@ impl PostgresBossStore {
     pub const SCHEMA: &'static str = "boss";
 
     pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
-        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
+        PostgresPool::from_config_with_session_init(config, &[SEARCH_PATH])
     }
 
     pub async fn new(config: &PostgresConfig) -> Result<Self> {
@@ -275,6 +275,16 @@ async fn locked_pause(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Pause>> {
 
 #[async_trait]
 impl BossStore for PostgresBossStore {
+    async fn now(&self) -> Result<DateTime<Utc>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_one("SELECT now()", &[])
+            .await?
+            .try_get(0)?)
+    }
+
     async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation> {
         let client = self.pool.get().await?;
         client

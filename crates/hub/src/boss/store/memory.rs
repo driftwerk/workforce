@@ -106,6 +106,10 @@ fn count(n: usize) -> u64 {
 
 #[async_trait]
 impl BossStore for MemoryBossStore {
+    async fn now(&self) -> Result<DateTime<Utc>> {
+        Ok(Utc::now())
+    }
+
     async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation> {
         let mut rows = self.rows.lock();
         if let Some(found) = rows.of(key) {

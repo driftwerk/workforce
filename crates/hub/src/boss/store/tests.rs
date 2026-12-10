@@ -287,15 +287,15 @@ pub(super) async fn inbox(store: &dyn BossStore) {
         .await
         .unwrap()
         .unwrap();
+    let before = store.now().await.unwrap();
     store.give(c, &[said], "t3").await.unwrap();
-    let since = Utc::now() + minutes(1);
+    let since = store.now().await.unwrap();
     let unseen = store.person_words(c, since).await.unwrap();
     assert_eq!(
         unseen.iter().map(|n| n.seq).collect::<Vec<_>>(),
         [typed],
         "given before the call counts as seen"
     );
-    let before = Utc::now() - minutes(1);
     let unseen = store.person_words(c, before).await.unwrap();
     assert_eq!(
         unseen.iter().map(|n| n.seq).collect::<Vec<_>>(),
