@@ -1967,17 +1967,22 @@ mod tests {
                 },
             )
             .unwrap();
-            let conn = pool.get().await.unwrap();
-            conn.execute(
+            let mut conn = pool.get().await.unwrap();
+            // One commit: the vault's background prune drops a key nothing
+            // references, so a key committed before its entry can vanish
+            // before the wrap or the entry lands (DW-865).
+            let tx = conn.transaction().await.unwrap();
+            tx.execute(
                 "INSERT INTO vault_keys (key_id) VALUES ($1)",
                 &[&foreign.id()],
             )
             .await
             .unwrap();
-            insert_wrap(&conn, &kek, &foreign).await.unwrap();
-            write_entry(&conn, &foreign, "global", "x", Some(&entry("foreign")))
+            insert_wrap(&tx, &kek, &foreign).await.unwrap();
+            write_entry(&tx, &foreign, "global", "x", Some(&entry("foreign")))
                 .await
                 .unwrap();
+            tx.commit().await.unwrap();
             conn.execute(
                 "UPDATE vault_scopes SET generation = generation + 1 WHERE scope = 'global'",
                 &[],
