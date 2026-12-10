@@ -500,6 +500,15 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         NotPersonal("the run or replica holding a claim"),
     ),
     ("hub", "column_people", "person", By(C::KnowHow)),
+    // A boss's conversation with a person, kept with their sessions; its
+    // inbox, watches, work list and transcript go with it.
+    ("hub", "conversations", "person", By(C::Sessions)),
+    (
+        "hub",
+        "conversations",
+        "scope",
+        NotPersonal("what a boss oversees: `main`, or a bossed group's key"),
+    ),
     // What a person's Desk shared with this hub's agents (Sees,
     // `desk_knows`): erased with their decisions.
     ("hub", "items", "person", By(C::DecisionRecords)),

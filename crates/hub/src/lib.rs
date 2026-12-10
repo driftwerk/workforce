@@ -26,6 +26,7 @@ pub mod auth;
 pub use workforce_hub_core::authz;
 pub mod aws;
 pub mod background;
+pub mod boss;
 pub use hub_core::broadcast;
 pub use hub_core::budget_overrides;
 pub mod budget_tool;
