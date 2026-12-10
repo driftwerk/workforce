@@ -84,6 +84,12 @@ impl Holding for Sessions {
         for service in cx.services() {
             owners.absorb(Owners::counted(service.sessions.owners()?));
         }
+        owners.absorb(Owners::counted(
+            crate::boss::store::people(&cx.hub()?.config)
+                .await?
+                .into_iter()
+                .map(|(person, held)| (person, usize::try_from(held).unwrap_or(usize::MAX))),
+        ));
         Ok(owners)
     }
 
@@ -93,6 +99,9 @@ impl Holding for Sessions {
             for session in Self::owned(service.sessions.as_ref(), who)?.0 {
                 tally.item(format!("{}: {}", service.agent_id, session.channel));
             }
+        }
+        for boss in crate::boss::store::of_people(&cx.hub()?.config, &who.names).await? {
+            tally.item(boss_item(&boss.key.agent, &boss.key.scope));
         }
         Ok(tally)
     }
@@ -159,6 +168,7 @@ impl Holding for Sessions {
                 }
             }
         }
+        tally.absorb(merge_bosses(cx, from, &to, apply).await?);
         Ok(tally)
     }
 
@@ -213,8 +223,50 @@ impl Holding for Sessions {
                 }
             }
         }
+        let config = &cx.hub()?.config;
+        for boss in crate::boss::store::of_people(config, &who.names).await? {
+            tally.item(boss_item(&boss.key.agent, &boss.key.scope));
+        }
+        // A boss's rows go once its sessions have: a running turn would
+        // write them back.
+        if apply && tally.blocking.is_empty() {
+            crate::boss::store::forget_people(config, &who.names).await?;
+        }
         Ok(tally)
     }
+}
+
+fn boss_item(agent: &str, scope: &str) -> String {
+    format!("{agent}: boss of {scope}")
+}
+
+/// `from`'s boss conversations move to `to`; one whose key `to` has already
+/// is kept beside it, marked as the sessions on a shared channel are.
+async fn merge_bosses(cx: &Context<'_>, from: &Person, to: &str, apply: bool) -> Result<Tally> {
+    let config = &cx.hub()?.config;
+    let names: Vec<String> = from.names.iter().filter(|n| *n != to).cloned().collect();
+    let theirs = crate::boss::store::of_people(config, &[to.to_string()]).await?;
+    let mut tally = Tally::default();
+    for boss in crate::boss::store::of_people(config, &names).await? {
+        let clash = theirs
+            .iter()
+            .any(|t| t.key.agent == boss.key.agent && t.key.scope == boss.key.scope);
+        let scope = match clash {
+            true => workforce_common::session::reassigned_channel(&boss.key.scope, &from.tag()),
+            false => boss.key.scope.clone(),
+        };
+        if clash {
+            tally.conflicts.push(format!(
+                "{}: both had a boss of {}; theirs continues as {scope}",
+                boss.key.agent, boss.key.scope
+            ));
+        }
+        tally.item(boss_item(&boss.key.agent, &scope));
+    }
+    if apply {
+        crate::boss::store::reassign_people(config, &names, to, &from.tag()).await?;
+    }
+    Ok(tally)
 }
 
 /// Move the files of each of `sessions` to `owner`, on its channel.
