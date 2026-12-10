@@ -4581,6 +4581,7 @@ rules:
                 // Desk's calls reach the person's Desk whichever instance it asks.
                 workforce_hub::desk_voice::jobs().serve(nats.clone());
                 workforce_hub::desk_themes::jobs().serve(nats.clone());
+                workforce_hub::api_handlers::lessons::serve_job_status(nats.clone());
                 for service in registry.all_services() {
                     service.set_nats(nats.clone());
                 }

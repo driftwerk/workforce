@@ -495,9 +495,48 @@ pub async fn delete_lesson(
 }
 
 // ── Background jobs (cleanup / backfill) ─────────────────────────────────────
+//
+// A job runs on the replica that started it, and its status is kept there;
+// asked on another replica, the status is fetched over NATS from whichever
+// replica holds it.
 
 static JOBS: Lazy<std::sync::Mutex<HashMap<String, serde_json::Value>>> =
     Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+const JOBS_SUBJECT: &str = "workforce.lessons.jobs";
+/// How long another replica is given to say a job's status.
+const ASK_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn job(id: &str) -> Option<serde_json::Value> {
+    JOBS.lock().ok().and_then(|jobs| jobs.get(id).cloned())
+}
+
+/// Answers other replicas asking for a job this one holds; one that holds
+/// none stays silent.
+pub fn serve_job_status(nats: async_nats::Client) {
+    tokio::spawn(async move {
+        let Ok(mut asked) = nats.subscribe(format!("{JOBS_SUBJECT}.*")).await else {
+            tracing::warn!("lessons jobs' status can't be asked across replicas: NATS refused a subscription");
+            return;
+        };
+        while let Some(msg) = futures::StreamExt::next(&mut asked).await {
+            let id = msg.subject.rsplit('.').next().unwrap_or_default();
+            if let (Some(reply), Some(status)) = (msg.reply.clone(), job(id)) {
+                let _ = nats.publish(reply, status.to_string().into()).await;
+            }
+        }
+    });
+}
+
+/// Job `id`'s status from whichever replica holds it.
+async fn job_anywhere(nats: Option<&async_nats::Client>, id: &str) -> Option<serde_json::Value> {
+    if let Some(status) = job(id) {
+        return Some(status);
+    }
+    let asked = nats?.request(format!("{JOBS_SUBJECT}.{id}"), bytes::Bytes::new());
+    let reply = tokio::time::timeout(ASK_WITHIN, asked).await.ok()?.ok()?;
+    serde_json::from_slice(&reply.payload).ok()
+}
 
 fn set_job(id: &str, value: serde_json::Value) {
     if let Ok(mut jobs) = JOBS.lock() {
@@ -660,10 +699,48 @@ pub async fn lessons_job_status(
         crate::jwt::SCOPE_ADMIN,
     )
     .await?;
-    let value = JOBS
-        .lock()
-        .ok()
-        .and_then(|jobs| jobs.get(&id).cloned())
+    if id.contains(['.', '*', '>']) {
+        return Err(ApiError::not_found("job not found"));
+    }
+    let value = job_anywhere(state.nats.as_ref(), &id)
+        .await
         .ok_or_else(|| ApiError::not_found("job not found"))?;
     Ok(Json(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_job_held_here_is_read_without_a_bus_and_an_unknown_one_is_none() {
+        let id = uuid::Uuid::new_v4().to_string();
+        set_job(&id, json!({ "status": "running" }));
+        assert_eq!(job_anywhere(None, &id).await, Some(json!({ "status": "running" })));
+        assert_eq!(job_anywhere(None, "nope").await, None);
+    }
+
+    /// Over a real NATS (`WORKFORCE_TEST_NATS_URL`): the replica holding a
+    /// job answers for it, and nobody answers for one no replica holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_replica_holding_a_job_answers_for_it_over_nats() {
+        let Ok(url) = std::env::var("WORKFORCE_TEST_NATS_URL") else {
+            return;
+        };
+        serve_job_status(async_nats::connect(&url).await.expect("connect"));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        set_job(&id, json!({ "status": "done" }));
+        let asker = async_nats::connect(&url).await.expect("connect");
+        let reply = asker
+            .request(format!("{JOBS_SUBJECT}.{id}"), bytes::Bytes::new())
+            .await
+            .expect("an answer");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reply.payload).unwrap(),
+            json!({ "status": "done" })
+        );
+        let gone = uuid::Uuid::new_v4().to_string();
+        assert_eq!(job_anywhere(Some(&asker), &gone).await, None);
+    }
 }
