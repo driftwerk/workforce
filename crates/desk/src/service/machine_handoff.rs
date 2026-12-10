@@ -331,6 +331,7 @@ impl Desk {
             .ok_or_else(|| DeskError::Invalid("Say which engine to continue in.".into()))?;
         let group = self
             .machine_group(machine, id)
+            .await
             .map_err(DeskError::Conflict)?;
         let kept = self.0.store.machine_source(id).await?;
         let (name, engine, cwd, project) = match kept {
@@ -486,6 +487,7 @@ impl Desk {
         // Read again just before it is kept.
         if self
             .machine_group(machine, id)
+            .await
             .map_err(DeskError::Conflict)?
             != group
         {
