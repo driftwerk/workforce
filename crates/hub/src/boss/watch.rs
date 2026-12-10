@@ -357,7 +357,8 @@ fn judged(
         Err(Unread::Github(GithubError::RateLimited { retry_after, .. })) => {
             let wait = retry_after
                 .and_then(|d| chrono::Duration::from_std(d).ok())
-                .unwrap_or(BACKOFF);
+                .unwrap_or(BACKOFF)
+                .max(EVERY);
             return (again(w, w.failures, now + wait), None);
         }
         Err(Unread::Github(e)) if w.failures + 1 >= MAX_FAILED_READS => {
@@ -512,7 +513,10 @@ impl Poller {
                 let told = notice(&w, &outcome, said.as_ref(), now);
                 self.store.end_watch(w.id, &outcome, &told).await?;
             }
-            Step::Again { failures, at } => self.store.polled(w.id, failures, at).await?,
+            Step::Again { failures, at } => {
+                let after = (at - now).to_std().unwrap_or_default();
+                self.store.polled(w.id, failures, after).await?;
+            }
         }
         Ok(())
     }

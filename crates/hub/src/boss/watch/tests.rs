@@ -213,6 +213,18 @@ fn a_failed_read_backs_off_and_ends_the_watch_only_after_many() {
         },
         "a rate limit waits, and isn't a failure"
     );
+    let at_once = Err(Unread::Github(GithubError::RateLimited {
+        retry_after: Some(Duration::ZERO),
+        said: "slow down".into(),
+    }));
+    assert_eq!(
+        judged(&w, at(1), github::PR, at_once).0,
+        Step::Again {
+            failures: 0,
+            at: at(2)
+        },
+        "never sooner than its minute"
+    );
     let Step::End(unconnected) = judged(
         &w,
         at(1),
