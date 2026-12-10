@@ -6,9 +6,13 @@ name: PR Check
 # publish, deploy or read anything private. Building and deploying releases
 # happens elsewhere, from merged commits only.
 
+# A pull request's newer push replaces its running check. Each commit on main
+# keeps its own group and is never cancelled: the deploy side only moves to
+# a main head whose check passed, so a run cancelled by the next merge left
+# prod waiting until merges stopped (DW-865).
 concurrency:
-  group: pr-check-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: pr-check-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
   pull_request:
