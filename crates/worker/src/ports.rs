@@ -154,12 +154,15 @@ pub trait Containers: Send + Sync {
     async fn run(&self, spec: &ContainerSpec) -> Result<ContainerId>;
     /// Whether the container's init has marked the scope ready.
     async fn ready(&self, container: &ContainerId) -> Result<bool>;
-    /// Run `spec` to completion, streaming output to `sink`.
+    /// Run `spec` to completion, streaming output to `sink`; `input`, when
+    /// given, is written to its stdin after `spec.stdin`, which stays open
+    /// until `input` ends.
     async fn exec(
         &self,
         container: &ContainerId,
         spec: ExecSpec,
         sink: mpsc::Sender<ServerFrame>,
+        input: Option<mpsc::Receiver<String>>,
     ) -> Result<ExecSummary>;
     /// Start `spec` and return once it is running; it outlives the call.
     async fn start_detached(&self, container: &ContainerId, spec: DetachedSpec) -> Result<()>;

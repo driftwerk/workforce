@@ -920,6 +920,7 @@ impl Worker {
                     timeout_secs,
                 },
                 tx,
+                None,
             )
             .await?;
         let (stdout, stderr) = drain.await.unwrap_or_default();
@@ -974,7 +975,9 @@ impl Worker {
             stdin: request.stdin,
             timeout_secs: request.timeout_secs,
         };
-        let exec = self.containers.exec(&scope.container, spec, link.sink());
+        let exec = self
+            .containers
+            .exec(&scope.container, spec, link.sink(), link.take_stdin());
         tokio::pin!(exec);
         tokio::select! {
             biased;
@@ -3396,6 +3399,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exec_with_stdin_open_streams_the_clients_input_until_it_ends() {
+        let h = Harness::new().await;
+        h.worker.prepare(spec("s1", &[])).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (input, stdin) = tokio::sync::mpsc::channel(8);
+        let link = Arc::new(JobLink::for_tests_with_stdin(tx, stdin));
+        let mut request = exec_request("claude");
+        request.scope = Some(ScopeId::new("s1"));
+        request.stdin = Some("first\n".into());
+        request.stdin_open = true;
+        let exec = tokio::spawn({
+            let worker = Arc::clone(&h.worker);
+            async move { worker.exec(request, link).await }
+        });
+        input.send("second\n".into()).await.unwrap();
+        drop(input);
+
+        let frame = exec.await.unwrap().unwrap();
+        assert!(matches!(frame, ServerFrame::Done(ref s) if s.exit_code == Some(0)));
+        assert_eq!(
+            rx.recv().await,
+            Some(ServerFrame::Stdout {
+                chunk: "second\n".into()
+            })
+        );
+        assert_eq!(
+            h.containers.execs().pop().unwrap().stdin.as_deref(),
+            Some("first\n")
+        );
+    }
+
+    #[tokio::test]
     async fn exec_refuses_an_unknown_scope_and_a_workdir_outside_the_scope() {
         let h = Harness::new().await;
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
@@ -3769,6 +3804,7 @@ mod tests {
             allow_retry: false,
             env: vec![],
             stdin: None,
+            stdin_open: false,
             scope: None,
             mcp: None,
         }

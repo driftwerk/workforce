@@ -54,6 +54,7 @@ pub async fn run_command_with_env(
         allow_retry: false,
         env: env.to_vec(),
         stdin: None,
+        stdin_open: false,
         scope: None,
         mcp: None,
     };

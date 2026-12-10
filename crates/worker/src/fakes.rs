@@ -448,10 +448,16 @@ impl Containers for FakeContainers {
         _container: &ContainerId,
         spec: ExecSpec,
         sink: mpsc::Sender<ServerFrame>,
+        input: Option<mpsc::Receiver<String>>,
     ) -> Result<ExecSummary> {
         self.state.lock().execs.push(spec);
         if self.hang_exec.swap(false, Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+        if let Some(mut input) = input {
+            while let Some(chunk) = input.recv().await {
+                let _ = sink.send(ServerFrame::Stdout { chunk }).await;
+            }
         }
         let exit_code = if self.fail_exec.swap(false, Ordering::SeqCst) {
             let _ = sink

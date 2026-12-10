@@ -146,7 +146,39 @@ pub async fn dispatch_exec(
     cancel: CancellationToken,
     mcp: Option<McpResponder>,
 ) -> Result<ExecSummary> {
-    match dispatch(endpoint, Request::Exec(request), sink, cancel, mcp).await? {
+    dispatch_exec_fed(endpoint, request, sink, None, cancel, mcp).await
+}
+
+/// [`dispatch_exec`], streaming what arrives on `input` to the stdin of a
+/// command run with [`ExecRequest::stdin_open`], which closes when `input`
+/// ends.
+pub async fn dispatch_exec_fed(
+    endpoint: &RunnerEndpoint,
+    request: ExecRequest,
+    sink: mpsc::Sender<ServerFrame>,
+    input: Option<mpsc::Receiver<String>>,
+    cancel: CancellationToken,
+    mcp: Option<McpResponder>,
+) -> Result<ExecSummary> {
+    let request = Request::Exec(request);
+    summary_of(
+        dispatch_streaming(
+            endpoint,
+            request,
+            sink,
+            input,
+            cancel,
+            mcp,
+            Liveness::default(),
+        )
+        .await?,
+    )
+}
+
+/// A command's summary from the terminal frame it ended on; any other is an
+/// error, as is a refusal.
+fn summary_of(outcome: Outcome) -> Result<ExecSummary> {
+    match outcome {
         Outcome::Done(summary) => Ok(summary),
         Outcome::Refused(reason) => bail!("secure command runner refused the command: {reason}"),
         other => bail!(
@@ -184,24 +216,18 @@ pub async fn dispatch_interactive(
     cancel: CancellationToken,
 ) -> Result<ExecSummary> {
     let request = Request::Interactive(request);
-    match dispatch_streaming(
-        endpoint,
-        request,
-        sink,
-        Some(stdin),
-        cancel,
-        None,
-        Liveness::default(),
+    summary_of(
+        dispatch_streaming(
+            endpoint,
+            request,
+            sink,
+            Some(stdin),
+            cancel,
+            None,
+            Liveness::default(),
+        )
+        .await?,
     )
-    .await?
-    {
-        Outcome::Done(summary) => Ok(summary),
-        Outcome::Refused(reason) => bail!("secure command runner refused the command: {reason}"),
-        other => bail!(
-            "secure command runner answered a command with {}",
-            other.describe()
-        ),
-    }
 }
 
 /// Forward `stdin` as frames, then say it ended.
@@ -589,6 +615,7 @@ mod tests {
             allow_retry: false,
             env: Vec::new(),
             stdin: None,
+            stdin_open: false,
             scope: None,
             mcp: None,
         }

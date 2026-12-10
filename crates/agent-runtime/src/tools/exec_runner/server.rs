@@ -17,7 +17,7 @@ use tracing::{debug, warn};
 use super::handler::JobHandler;
 use super::link::{JobLink, McpBridge};
 use super::protocol::{
-    read_framed, write_framed, ClientFrame, Request, ServerFrame, PROTOCOL_VERSION,
+    read_framed, write_framed, ClientFrame, ExecRequest, Request, ServerFrame, PROTOCOL_VERSION,
 };
 use super::transport::{Acceptor, Connection, Incoming, Listener};
 
@@ -25,7 +25,7 @@ use super::transport::{Acceptor, Connection, Incoming, Listener};
 /// tell a silent job from a dead daemon.
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
-/// Stdin chunks an interactive job may have waiting. A client running this
+/// Stdin chunks a job taking streamed input may have waiting. A client running this
 /// far ahead of the command means the command stopped reading, and the job
 /// is ended rather than left to block the connection.
 const STDIN_BACKLOG: usize = 256;
@@ -83,7 +83,10 @@ async fn drive(connection: Connection, handler: Arc<dyn JobHandler>) -> Result<(
     let (asked, gone) = (CancellationToken::new(), CancellationToken::new());
     let link = JobLink::new(frames_tx, asked.clone(), gone.clone());
     let (link, stdin) = match request {
-        Request::Interactive(_) => {
+        Request::Interactive(_)
+        | Request::Exec(ExecRequest {
+            stdin_open: true, ..
+        }) => {
             let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_BACKLOG);
             (link.with_stdin(stdin_rx), Some(stdin_tx))
         }

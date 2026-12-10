@@ -19,17 +19,22 @@ use super::cli::{raster_extension, CliTurn, Instructions, Placed};
 use super::conversation::Transcript;
 use super::CliKind;
 use crate::claude_code::{
-    self, ClaudeCodeConfig, ClaudeCodeResult, Completion, Contained, Interrupted, RemotePlacement,
+    self, ClaudeCodeConfig, ClaudeCodeResult, Completion, Contained, Feed, Intake, Interrupted,
+    RemotePlacement,
 };
 use crate::coding_engine::{CodingRound, Continuity};
 use crate::coding_sandbox::CodingSandbox;
 use crate::mcp_turn::RoundTools;
 use crate::serve::AgentService;
 use crate::subscription::completion::{render, split};
-use crate::subscription::Login;
+use crate::subscription::{Login, MidRunInput};
 
 /// The CLI's only built-in: the loader for the MCP tools' deferred schemas.
 pub const TOOL_SEARCH: &str = "ToolSearch";
+
+/// How long a CLI asked to end its turn is given to report that it has,
+/// before its run is cut short.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What a turn is told when the person asks it to stop.
 const STOP_REQUEST: &str = "[SYSTEM] The user asked you to stop. Wrap up your current operation, \
@@ -42,6 +47,9 @@ pub(super) struct Seen {
     replied: bool,
     /// The text it streamed, for a round cut short.
     pub(super) streamed: String,
+    /// The follow-ups written into the running CLI that a turn of it
+    /// answered.
+    pub(super) answered: Vec<InjectedUserMessage>,
 }
 
 impl Seen {
@@ -120,8 +128,11 @@ enum Invocation {
 }
 
 impl Round<'_> {
-    /// Run the round on `input`. Follow-ups arriving meanwhile wait in
-    /// `pending` for the next round; a stop cuts the round short.
+    /// Run the round on `input`. Follow-ups arriving meanwhile are written
+    /// into the running CLI when it takes them, and otherwise wait in
+    /// `pending` for the next round, as do those it took but never
+    /// answered; a stop asks the CLI to end its turn, or cuts the round
+    /// short.
     pub(super) async fn run(
         &self,
         input: &RoundInput,
@@ -131,33 +142,71 @@ impl Round<'_> {
         let cancel = self.turn.cancel.child_token();
         let (progress, watched) = mpsc::channel(64);
         let watcher = tokio::spawn(watch(watched, self.turn.progress.clone()));
+        let (feed, intake) = match self.turn.cli.mid_run_input() {
+            MidRunInput::Yes => {
+                let (feed, intake) = claude_code::feed();
+                (Some(feed), Some(intake))
+            }
+            MidRunInput::No => (None, None),
+        };
         let token = cancel.clone();
         let run = Box::pin(async move {
             let invocation = self.invocation(input).await?;
-            self.invoke(invocation, token, progress).await
+            self.invoke(invocation, intake, token, progress).await
         });
         tokio::pin!(run);
         let mut stopped = false;
+        let mut cut_at = None;
+        let mut written = Vec::new();
         let outcome = loop {
             tokio::select! {
                 outcome = &mut run => break outcome,
+                () = until(cut_at) => {
+                    cut_at = None;
+                    cancel.cancel();
+                }
                 Some(message) = next(inbox.as_deref_mut()) => match message {
                     InjectedMessage::SteerStop { .. } => {
                         stopped = true;
-                        cancel.cancel();
+                        match feed.as_ref().is_some_and(Feed::interrupt) {
+                            true => cut_at = cut_at.or(Some(Instant::now() + STOP_GRACE)),
+                            false => cancel.cancel(),
+                        }
                     }
                     InjectedMessage::UserMessage { text, user, external_id } => {
-                        pending.push(InjectedUserMessage { user, text, external_id });
+                        let message = InjectedUserMessage { user, text, external_id };
+                        match feed.as_ref().is_some_and(|feed| self.write(feed, &message)) {
+                            true => written.push(message),
+                            false => pending.push(message),
+                        }
                     }
                     InjectedMessage::ApprovalResponse { .. } => {}
                 },
             }
         };
-        let seen = watcher.await.unwrap_or(Seen {
+        let fates = outcome
+            .as_ref()
+            .map(|result| result.answered_follow_ups.clone())
+            .unwrap_or_default();
+        let (answered, unanswered): (Vec<_>, Vec<_>) = written
+            .into_iter()
+            .enumerate()
+            .partition(|(i, _)| fates.get(*i).copied().unwrap_or(false));
+        pending.splice(0..0, unanswered.into_iter().map(|(_, message)| message));
+        let mut seen = watcher.await.unwrap_or(Seen {
             replied: false,
             streamed: String::new(),
+            answered: Vec::new(),
         });
+        seen.answered = answered.into_iter().map(|(_, message)| message).collect();
         match outcome {
+            Ok(result) if stopped && !result.completion.is_usable() => Ok((
+                RoundEnd::Stopped {
+                    spent: result.usage(),
+                    compacted: result.compacted,
+                },
+                seen,
+            )),
             Ok(result) => Ok((RoundEnd::Finished(Box::new(result)), seen)),
             Err(e) if self.turn.cancel.is_cancelled() => Err(e),
             Err(e) if stopped => {
@@ -180,6 +229,18 @@ impl Round<'_> {
                 seen,
             )),
         }
+    }
+
+    /// Write `message` into the running CLI as the follow-up block a round
+    /// after it would carry; false when the CLI takes it no more.
+    fn write(&self, feed: &Feed, message: &InjectedUserMessage) -> bool {
+        let follow_up = [LlmMessage {
+            role: Role::User,
+            content: follow_up_block(std::slice::from_ref(message))
+                .into_iter()
+                .collect(),
+        }];
+        render(self.turn.cli.route(), &follow_up).is_ok_and(|content| feed.send(&content))
     }
 
     /// What runs the round on `input` on the turn's CLI.
@@ -205,19 +266,24 @@ impl Round<'_> {
         }
     }
 
-    /// Run `invocation` until it ends or `cancel` cuts it short.
+    /// Run `invocation` until it ends or `cancel` cuts it short, its stdin
+    /// held for what `intake` carries when the CLI takes follow-ups.
     async fn invoke(
         &self,
         invocation: Invocation,
+        intake: Option<Intake>,
         cancel: CancellationToken,
         progress: mpsc::Sender<ProgressEvent>,
     ) -> Result<ClaudeCodeResult> {
         let run = async {
-            match invocation {
-                Invocation::Claude(config) => {
+            match (invocation, intake) {
+                (Invocation::Claude(config), Some(intake)) => {
+                    claude_code::run_fed(&config, intake, Some(cancel), Some(progress)).await
+                }
+                (Invocation::Claude(config), None) => {
                     claude_code::run(&config, None, None, Some(cancel), Some(progress)).await
                 }
-                Invocation::Codex { round, images } => {
+                (Invocation::Codex { round, images }, _) => {
                     let (_placed, images) = images.unzip();
                     crate::coding_engine::CodexEngine::drive_contained(
                         self.service.subscriptions(),
@@ -363,6 +429,7 @@ async fn watch(
     let mut seen = Seen {
         replied: false,
         streamed: String::new(),
+        answered: Vec::new(),
     };
     while let Some(event) = events.recv().await {
         match &event {
@@ -375,6 +442,14 @@ async fn watch(
         }
     }
     seen
+}
+
+/// Resolves at `at`; never, without one.
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The next message on `inbox`; never, without one.

@@ -316,6 +316,7 @@ impl Tool for ExecCommand {
             allow_retry: input.retry.unwrap_or(0) > 0,
             env: Vec::new(),
             stdin: None,
+            stdin_open: false,
             scope: None,
             mcp: None,
         };

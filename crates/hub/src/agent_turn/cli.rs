@@ -677,8 +677,9 @@ impl AgentTurnRig {
                 #[cfg(test)]
                 program: self.programs.get(&turn.cli),
             };
-            let (end, seen) = Box::pin(round.run(&input, inbox.as_mut(), &mut pending)).await?;
+            let (end, mut seen) = Box::pin(round.run(&input, inbox.as_mut(), &mut pending)).await?;
             produced |= seen.produced();
+            tally.injected.append(&mut seen.answered);
             let result = match end {
                 RoundEnd::Stopped { spent, compacted } => {
                     tally.spend(spent);

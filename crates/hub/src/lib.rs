@@ -41,6 +41,7 @@ pub mod claude_code_chat;
 pub mod claude_code_setup_token_tool;
 pub mod claude_code_tool;
 pub mod claude_pilot;
+pub mod cli_input;
 pub mod cli_session;
 pub mod code;
 pub mod code_compare;

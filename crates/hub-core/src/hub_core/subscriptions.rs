@@ -35,6 +35,16 @@ pub enum CliKind {
     Codex,
 }
 
+/// Whether a CLI takes a turn's follow-ups while it runs, or only once its
+/// run has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidRunInput {
+    /// Written into the running CLI, which answers each in the same run.
+    Yes,
+    /// Kept for a run of their own after this one.
+    No,
+}
+
 impl CliKind {
     /// The CLI a provider kind's calls run on, if they run on one.
     pub fn of(kind: ProviderKind) -> Option<Self> {
@@ -45,6 +55,16 @@ impl CliKind {
         match self {
             Self::ClaudeCode => SubscriptionRoute::ClaudeCode,
             Self::Codex => SubscriptionRoute::Codex,
+        }
+    }
+
+    /// Whether the CLI takes follow-ups while it runs: Claude Code reads
+    /// them from its held stream-json stdin, and `codex exec` takes no input
+    /// once started.
+    pub const fn mid_run_input(self) -> MidRunInput {
+        match self {
+            Self::ClaudeCode => MidRunInput::Yes,
+            Self::Codex => MidRunInput::No,
         }
     }
 
