@@ -241,6 +241,17 @@ fn respond(reply: Reply, streams: bool) -> Response {
 
 use futures::StreamExt as _;
 
+/// The longest any one run of the CLI is let take: a test that hangs
+/// fails here instead of holding up the job.
+const RUN_LIMIT: Duration = Duration::from_secs(90);
+
+/// `run`, failing the test past [`RUN_LIMIT`].
+async fn within<T>(run: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(RUN_LIMIT, run)
+        .await
+        .expect("the CLI's run ended within its limit")
+}
+
 /// A scratch home for the CLI: its config, the round's workspace and system
 /// prompt, and the `claude` the hub runs, which points the real one at the
 /// stand-in and counts its runs.
@@ -327,13 +338,12 @@ impl Bench {
             }
             seen
         });
-        let result = tests::CLAUDE
-            .scope(
-                self.program.clone(),
-                run_fed(config, intake, None, Some(progress)),
-            )
-            .await
-            .unwrap();
+        let result = within(tests::CLAUDE.scope(
+            self.program.clone(),
+            run_fed(config, intake, None, Some(progress)),
+        ))
+        .await
+        .unwrap();
         (result, gathered.await.unwrap())
     }
 }
@@ -508,42 +518,39 @@ async fn a_held_stdin_closes_at_the_result_and_the_cli_exits_on_its_own() {
     let (tools, _started) = slow_tools().await;
     let (feed, intake) = feed();
     let config = bench.config(&tools, "Just answer.", Uuid::new_v4(), false);
-    let mut cmd = command(
-        &config,
-        &ResolvedAuth::Subscription("sk-ant-oat01-standin".into()),
-        None,
-        None,
-        None,
-    );
-    cmd.arg("--replay-user-messages");
+    let first = config.contained.as_ref().unwrap().user_line();
 
     let started = std::time::Instant::now();
-    let run = tests::CLAUDE
-        .scope(
-            bench.program.clone(),
-            run_cli(
-                CliInvocation {
-                    command: cmd,
-                    stdin: Stdin::Held {
-                        first: config.contained.as_ref().unwrap().user_line(),
-                        intake,
-                    },
-                    timeout: Duration::from_secs(120),
-                    remote: None,
-                    mcp: None,
-                    codex_mcp_config: None,
-                    job: None,
-                },
-                StreamCapture {
-                    shape: ProgressShape::Turn,
-                    ..StreamCapture::default()
-                },
-                None,
-                None,
-            ),
+    let run = within(tests::CLAUDE.scope(bench.program.clone(), async {
+        let mut cmd = command(
+            &config,
+            &ResolvedAuth::Subscription("sk-ant-oat01-standin".into()),
+            None,
+            None,
+            None,
+        );
+        cmd.arg("--replay-user-messages");
+        run_cli(
+            CliInvocation {
+                command: cmd,
+                stdin: Stdin::Held { first, intake },
+                timeout: Duration::from_secs(120),
+                remote: None,
+                mcp: None,
+                codex_mcp_config: None,
+                job: None,
+            },
+            StreamCapture {
+                shape: ProgressShape::Turn,
+                ..StreamCapture::default()
+            },
+            None,
+            None,
         )
         .await
-        .unwrap();
+    }))
+    .await
+    .unwrap();
 
     assert_eq!(run.ended, Ended::Exited);
     assert_eq!(run.exit_code, Some(0));
