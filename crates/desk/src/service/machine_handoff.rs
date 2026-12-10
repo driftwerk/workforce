@@ -146,7 +146,9 @@ impl Desk {
         by: By,
     ) -> Result<MachineHandoff, DeskError> {
         let Some(machine) = ask.machine.clone() else {
-            return Err(DeskError::Invalid("Say which machine it continues on.".into()));
+            return Err(DeskError::Invalid(
+                "Say which machine it continues on.".into(),
+            ));
         };
         self.to_machine_asked(&machine, ask)?;
         let folder = folder_of(ask.folder.as_deref(), &machine)?;
@@ -296,13 +298,16 @@ impl Desk {
                 ),
             ));
         }
-        Ok(self.source_after(from, w.after, &w.by).into_iter().collect())
+        Ok(self
+            .source_after(from, w.after, &w.by)
+            .into_iter()
+            .collect())
     }
 
     /// The session `id` on `machine`, as a handoff of its work reads it:
     /// what this computer remembers of it, in the group the sidebar
     /// places it in.
-    async fn from_machine_checked(
+    async fn machine_handoff_checked(
         &self,
         machine: &str,
         id: Uuid,
@@ -324,7 +329,9 @@ impl Desk {
         let target = ask
             .engine
             .ok_or_else(|| DeskError::Invalid("Say which engine to continue in.".into()))?;
-        let group = self.machine_group(machine, id).map_err(DeskError::Conflict)?;
+        let group = self
+            .machine_group(machine, id)
+            .map_err(DeskError::Conflict)?;
         let kept = self.0.store.machine_source(id).await?;
         let (name, engine, cwd, project) = match kept {
             Some(k) => k,
@@ -365,7 +372,8 @@ impl Desk {
             source: Some(After::Keep),
             ..ask.clone()
         };
-        let content = rules::check(&facts, &ask).map_err(|why| DeskError::Conflict(why.to_string()))?;
+        let content =
+            rules::check(&facts, &ask).map_err(|why| DeskError::Conflict(why.to_string()))?;
         let goal: String = ask
             .goal
             .as_deref()
@@ -397,7 +405,7 @@ impl Desk {
         id: Uuid,
         ask: &Ask,
     ) -> Result<HandoffPreview, DeskError> {
-        let c = self.from_machine_checked(machine, id, ask).await?;
+        let c = self.machine_handoff_checked(machine, id, ask).await?;
         let group = c.facts.source_group.as_deref();
         let (b, budget) = self
             .write_brief(
@@ -444,7 +452,7 @@ impl Desk {
     ) -> Result<HandedOff, DeskError> {
         let folder = folder_of(ask.folder.as_deref(), "this computer")?;
         let _one = self.0.handoff.write.lock().await;
-        let c = self.from_machine_checked(machine, id, ask).await?;
+        let c = self.machine_handoff_checked(machine, id, ask).await?;
         let group = c.facts.source_group.clone();
         let egress = rules::egress(c.target);
         if self.asks_each_time(group.as_deref()).await? && !ask.egress_confirmed {
@@ -476,10 +484,12 @@ impl Desk {
         let to = Uuid::new_v4();
         let account = self.account_for(c.target, ask.account)?;
         // Read again just before it is kept.
-        if self.machine_group(machine, id).map_err(DeskError::Conflict)? != group {
-            return Err(DeskError::Conflict(
-                rules::Refusal::CrossGroup.to_string(),
-            ));
+        if self
+            .machine_group(machine, id)
+            .map_err(DeskError::Conflict)?
+            != group
+        {
+            return Err(DeskError::Conflict(rules::Refusal::CrossGroup.to_string()));
         }
         self.0
             .store
@@ -500,12 +510,7 @@ impl Desk {
             cwd: folder,
             goal: c.src.goal.clone(),
             worktree: None,
-            prompt: Some(brief::short_prompt(
-                c.src.engine,
-                &c.src.name,
-                false,
-                tools,
-            )),
+            prompt: Some(brief::short_prompt(c.src.engine, &c.src.name, false, tools)),
             approvals: None,
             approve_for_me: false,
             fast: false,

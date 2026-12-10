@@ -376,7 +376,11 @@ impl Desk {
     /// Whether work of `group` (none: ungrouped) may go on on `machine`:
     /// none of its sessions is another group's. A machine is one OS
     /// account, so work of one group never goes where another's runs.
-    pub(super) fn machine_takes(&self, machine: &str, group: Option<&str>) -> Result<(), DeskError> {
+    pub(super) fn machine_takes(
+        &self,
+        machine: &str,
+        group: Option<&str>,
+    ) -> Result<(), DeskError> {
         let groups = self.machine_groups(machine);
         let fits = match group {
             Some(g) => groups.iter().all(|have| have == g),

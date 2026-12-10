@@ -700,7 +700,11 @@ impl Desk {
 
     /// Whether Desk would note more of `id` than it has, without asking
     /// it to.
-    pub(super) async fn notes_unwritten(&self, id: Uuid, group: Option<&str>) -> Result<bool, DeskError> {
+    pub(super) async fn notes_unwritten(
+        &self,
+        id: Uuid,
+        group: Option<&str>,
+    ) -> Result<bool, DeskError> {
         if !self.notes_allowed(id, group).await? {
             return Ok(false);
         }

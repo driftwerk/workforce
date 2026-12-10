@@ -153,7 +153,11 @@ fn stand_ins(dir: &Path) -> super::Options {
 
 /// Desk with an Acme and a Globex session harvested, on this computer or
 /// (`machine`) a machine's engine, running stand-in CLIs.
-pub(super) async fn world(pool: &workforce_postgres::PostgresPool, dir: &Path, machine: bool) -> World {
+pub(super) async fn world(
+    pool: &workforce_postgres::PostgresPool,
+    dir: &Path,
+    machine: bool,
+) -> World {
     DeskStore::migrate(pool).await.unwrap();
     let store = DeskStore::from_pool(pool.clone());
     let records = [session(dir, "acme-api"), session(dir, "globex-web")];
@@ -356,15 +360,9 @@ async fn on_a_machines_engine_nothing_is_handed_on() {
             },
         ] {
             let e = w.d.handoff_preview(w.acme, &ask, false).await.unwrap_err();
-            assert_eq!(
-                e.to_string(),
-                crate::memory::MACHINE_HANDOFF
-            );
+            assert_eq!(e.to_string(), crate::memory::MACHINE_HANDOFF);
             let e = w.d.handoff(w.acme, &ask, By::you()).await.unwrap_err();
-            assert_eq!(
-                e.to_string(),
-                crate::memory::MACHINE_HANDOFF
-            );
+            assert_eq!(e.to_string(), crate::memory::MACHINE_HANDOFF);
         }
         assert!(started_with(dir.path(), "codex").is_empty());
         let e =

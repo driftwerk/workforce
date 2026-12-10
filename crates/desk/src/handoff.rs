@@ -530,10 +530,7 @@ mod tests {
             assert_eq!(check(&f, &ask), Err(why.clone()), "{why}");
             assert!(!why.to_string().is_empty());
         }
-        assert_eq!(
-            Refusal::Machine.to_string(),
-            crate::memory::MACHINE_HANDOFF
-        );
+        assert_eq!(Refusal::Machine.to_string(), crate::memory::MACHINE_HANDOFF);
     }
 
     #[test]

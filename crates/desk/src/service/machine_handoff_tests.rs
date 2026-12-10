@@ -41,17 +41,20 @@ async fn work_handed_to_a_machine_is_briefed_there_in_its_group() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let w = world(&pool, dir.path(), false).await;
-        let done = w
-            .d
-            .handoff_to_machine(w.acme, &on_machine(to(Engine::Claude)), By::you())
-            .await
-            .unwrap();
+        let done =
+            w.d.handoff_to_machine(w.acme, &on_machine(to(Engine::Claude)), By::you())
+                .await
+                .unwrap();
         let s = &done.start;
         assert_eq!(done.machine, MACHINE);
         assert_eq!(s.engine, Engine::Claude);
         assert_eq!(s.cwd, "/home/me/acme-api");
         assert_eq!(s.group.as_deref(), Some(ACME));
-        assert!(s.prompt.contains("Call Desk's `brief` tool first"), "{}", s.prompt);
+        assert!(
+            s.prompt.contains("Call Desk's `brief` tool first"),
+            "{}",
+            s.prompt
+        );
         assert!(done.said.starts_with("Handed over: "));
         // Nothing starts here: Desk starts it there.
         assert!(w.d.view(s.id).is_err());
@@ -59,7 +62,10 @@ async fn work_handed_to_a_machine_is_briefed_there_in_its_group() {
         // Placed in Acme before it runs, so its first `brief` reads it.
         let item = format!("session:{MACHINE}/{}", s.id);
         assert_eq!(
-            w.d.layout().group_of(&item).map(|g| g.id.clone()).as_deref(),
+            w.d.layout()
+                .group_of(&item)
+                .map(|g| g.id.clone())
+                .as_deref(),
             Some(ACME)
         );
         let read = brief_there(&w.d, s.id).await;
@@ -75,11 +81,10 @@ async fn work_handed_to_a_machine_is_briefed_there_in_its_group() {
         assert!(w.d.handoff_started(w.acme, s.id, true).await.is_err());
 
         // Globex's work never goes where Acme's runs.
-        let e = w
-            .d
-            .handoff_to_machine(w.globex, &on_machine(to(Engine::Claude)), By::you())
-            .await
-            .unwrap_err();
+        let e =
+            w.d.handoff_to_machine(w.globex, &on_machine(to(Engine::Claude)), By::you())
+                .await
+                .unwrap_err();
         assert!(e.to_string().contains("another group's sessions"), "{e}");
     })
     .await;
@@ -90,13 +95,15 @@ async fn a_handoff_to_a_machine_that_didnt_start_leaves_nothing() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let w = world(&pool, dir.path(), false).await;
-        let done = w
-            .d
-            .handoff_to_machine(w.acme, &on_machine(to(Engine::Claude)), By::you())
-            .await
-            .unwrap();
+        let done =
+            w.d.handoff_to_machine(w.acme, &on_machine(to(Engine::Claude)), By::you())
+                .await
+                .unwrap();
         let id = done.start.id;
-        assert!(w.d.handoff_started(w.globex, id, false).await.is_err(), "another's");
+        assert!(
+            w.d.handoff_started(w.globex, id, false).await.is_err(),
+            "another's"
+        );
         w.d.handoff_started(w.acme, id, false).await.unwrap();
         let read = brief_there(&w.d, id).await;
         assert_eq!(read["brief"], Value::Null, "{read}");
@@ -139,22 +146,25 @@ async fn only_a_folder_and_a_new_session_go_to_a_machine() {
                 "own sign-in",
             ),
         ] {
-            let e = w.d.handoff_to_machine(w.acme, &ask, By::you()).await.unwrap_err();
+            let e =
+                w.d.handoff_to_machine(w.acme, &ask, By::you())
+                    .await
+                    .unwrap_err();
             assert!(e.to_string().contains(says), "{e}");
         }
         // The usual handoff never starts one on a machine.
-        let e = w
-            .d
-            .handoff(w.acme, &on_machine(to(Engine::Claude)), By::you())
-            .await
-            .unwrap_err();
+        let e =
+            w.d.handoff(w.acme, &on_machine(to(Engine::Claude)), By::you())
+                .await
+                .unwrap_err();
         assert!(e.to_string().contains("on the machine"), "{e}");
         // A machine running Globex's sessions takes no Acme work.
         let globex = format!("session:laptop/{}", Uuid::new_v4());
-        w.d.change_layout(|l| l.put(&globex, GLOBEX, None)).await.unwrap();
-        let e = w
-            .d
-            .handoff_to_machine(
+        w.d.change_layout(|l| l.put(&globex, GLOBEX, None))
+            .await
+            .unwrap();
+        let e =
+            w.d.handoff_to_machine(
                 w.acme,
                 &Ask {
                     machine: Some("laptop".into()),
@@ -202,26 +212,31 @@ async fn a_machines_sessions_work_continues_here_from_what_was_kept() {
         let w = world(&pool, dir.path(), false).await;
         let there = Uuid::new_v4();
         let item = format!("session:{MACHINE}/{there}");
-        w.d.change_layout(|l| l.put(&item, ACME, None)).await.unwrap();
-        // Nothing kept yet: nothing to hand over but the goal.
-        let e = w
-            .d
-            .machine_handoff_preview(MACHINE, there, &to(Engine::Claude))
+        w.d.change_layout(|l| l.put(&item, ACME, None))
             .await
-            .unwrap_err();
+            .unwrap();
+        // Nothing kept yet: nothing to hand over but the goal.
+        let e =
+            w.d.machine_handoff_preview(MACHINE, there, &to(Engine::Claude))
+                .await
+                .unwrap_err();
         assert!(e.to_string().contains("remembers nothing"), "{e}");
-        let kept = w
-            .d
-            .machine_keep(MACHINE, there, "vel-15", "/home/me/acme-api", said("Move the zebracorn job to the queue."))
+        let kept =
+            w.d.machine_keep(
+                MACHINE,
+                there,
+                "vel-15",
+                "/home/me/acme-api",
+                said("Move the zebracorn job to the queue."),
+            )
             .await
             .unwrap();
         assert_eq!(kept.kept, 1);
 
-        let preview = w
-            .d
-            .machine_handoff_preview(MACHINE, there, &to(Engine::Claude))
-            .await
-            .unwrap();
+        let preview =
+            w.d.machine_handoff_preview(MACHINE, there, &to(Engine::Claude))
+                .await
+                .unwrap();
         assert!(preview.brief.contains("zebracorn"), "{}", preview.brief);
         let folder = dir.path().join("acme-api").to_string_lossy().into_owned();
         let ask = Ask {
@@ -230,28 +245,40 @@ async fn a_machines_sessions_work_continues_here_from_what_was_kept() {
             goal: Some("Queue the zebracorn job".into()),
             ..to(Engine::Claude)
         };
-        let done = w
-            .d
-            .handoff_from_machine(MACHINE, there, &ask, By::you())
-            .await
-            .unwrap();
+        let done =
+            w.d.handoff_from_machine(MACHINE, there, &ask, By::you())
+                .await
+                .unwrap();
         let here = done.session.id;
         assert_eq!(done.session.cwd, folder);
-        assert_eq!(done.session.group.as_ref().map(|g| g.id.as_str()), Some(ACME));
-        assert!(done.notes.iter().any(|n| n.contains("keeps running on devbox")));
-        let brief = w.d.line_call(here, "brief", &json!({}), None).await.unwrap();
-        assert!(brief["brief"].as_str().unwrap().contains("zebracorn"), "{brief}");
+        assert_eq!(
+            done.session.group.as_ref().map(|g| g.id.as_str()),
+            Some(ACME)
+        );
+        assert!(done
+            .notes
+            .iter()
+            .any(|n| n.contains("keeps running on devbox")));
+        let brief =
+            w.d.line_call(here, "brief", &json!({}), None)
+                .await
+                .unwrap();
+        assert!(
+            brief["brief"].as_str().unwrap().contains("zebracorn"),
+            "{brief}"
+        );
         assert_eq!(w.d.work_sessions(here), vec![there, here]);
 
         // Once the machine runs another group's session too, its sessions'
         // work isn't handed on from it.
         let globex = format!("session:{MACHINE}/{}", Uuid::new_v4());
-        w.d.change_layout(|l| l.put(&globex, GLOBEX, None)).await.unwrap();
-        let e = w
-            .d
-            .machine_handoff_preview(MACHINE, there, &to(Engine::Claude))
+        w.d.change_layout(|l| l.put(&globex, GLOBEX, None))
             .await
-            .unwrap_err();
+            .unwrap();
+        let e =
+            w.d.machine_handoff_preview(MACHINE, there, &to(Engine::Claude))
+                .await
+                .unwrap_err();
         assert!(e.to_string().contains("more than one group"), "{e}");
     })
     .await;
