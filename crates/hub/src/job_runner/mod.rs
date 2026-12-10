@@ -33,6 +33,7 @@
 
 pub mod chain;
 pub mod monitor;
+pub mod peers;
 pub mod persistence;
 pub mod recovery;
 pub mod retry;

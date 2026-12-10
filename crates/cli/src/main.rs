@@ -4585,6 +4585,9 @@ rules:
                 // Cross-instance stop: every instance listens, and every
                 // service can fan a Slack "stop" out to the fleet.
                 workforce_hub::stop_broadcast::spawn_stop_listener(nats.clone(), registry.clone());
+                // A job cancelled or streamed from another replica than the
+                // one running it reaches that one.
+                workforce_hub::job_runner::peers::serve(nats.clone());
                 // Desk's calls reach the person's Desk whichever instance it asks.
                 workforce_hub::desk_voice::jobs().serve(nats.clone());
                 workforce_hub::desk_themes::jobs().serve(nats.clone());

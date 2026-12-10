@@ -7,7 +7,7 @@
 //! Extended with chain execution, retry scheduling, and output streaming.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 use chrono::Utc;
 use eyre::{bail, Result};
@@ -20,6 +20,7 @@ use workforce_nats::client::{publish_json, JetstreamPublisher};
 
 use super::chain::{self, get_all_downstream, get_ready_steps, ChainSummary};
 use super::monitor::{parse_condition, resolve_path};
+use super::peers::{JobPeers, PeerAnswer, PeerAsk};
 use super::persistence::JobPersistence;
 use super::retry;
 use super::streaming::OutputStreamer;
@@ -119,6 +120,21 @@ struct Inner {
     chains: RwLock<HashMap<ChainId, JobChain>>,
     /// Active streamers for running jobs (for toggling).
     streamers: RwLock<HashMap<JobId, OutputStreamer>>,
+    /// The same agent's runners on the hub's other replicas, when set
+    /// for this runner alone; else [`PEERS`].
+    peers: OnceLock<Arc<dyn JobPeers>>,
+}
+
+/// Every runner in this process, by agent, for the other replicas' asks.
+static RUNNERS: LazyLock<parking_lot::Mutex<Vec<(String, Weak<Inner>)>>> =
+    LazyLock::new(Default::default);
+
+/// The hub's other replicas, once NATS is up.
+static PEERS: OnceLock<Arc<dyn JobPeers>> = OnceLock::new();
+
+/// Reaches the other replicas from every runner from now on.
+pub(crate) fn connect_all_peers(peers: Arc<dyn JobPeers>) {
+    let _ = PEERS.set(peers);
 }
 
 /// The core job runner. Cheaply cloneable via internal Arc.
@@ -174,8 +190,14 @@ impl JobRunner {
                 dequeue_tx,
                 chains: RwLock::new(HashMap::new()),
                 streamers: RwLock::new(HashMap::new()),
+                peers: OnceLock::new(),
             }),
         };
+        {
+            let mut runners = RUNNERS.lock();
+            runners.retain(|(_, inner)| inner.strong_count() > 0);
+            runners.push((runner.inner.agent_id.clone(), Arc::downgrade(&runner.inner)));
+        }
 
         // Spawn a background task that processes dequeue signals.
         let runner_clone = runner.clone();
@@ -184,6 +206,94 @@ impl JobRunner {
         });
 
         runner
+    }
+
+    /// Reaches the same agent's runners on other replicas through `peers`,
+    /// instead of the process-wide ones.
+    pub fn connect_peers(&self, peers: Arc<dyn JobPeers>) {
+        let _ = self.inner.peers.set(peers);
+    }
+
+    fn peers(&self) -> Option<&Arc<dyn JobPeers>> {
+        self.inner.peers.get().or_else(|| PEERS.get())
+    }
+
+    /// This process's live runners for `agent_id`.
+    pub(crate) fn live(agent_id: &str) -> Vec<JobRunner> {
+        RUNNERS
+            .lock()
+            .iter()
+            .filter(|(agent, _)| agent == agent_id)
+            .filter_map(|(_, inner)| inner.upgrade())
+            .map(|inner| JobRunner { inner })
+            .collect()
+    }
+
+    /// Whether this replica runs, queues or waits to retry `job_id`.
+    async fn holds_job(&self, job_id: &str) -> bool {
+        self.inner.handles.lock().await.contains_key(job_id)
+            || self
+                .inner
+                .jobs
+                .read()
+                .await
+                .get(job_id)
+                .is_some_and(|m| m.status.is_active())
+    }
+
+    /// Whether `job_id` is still going, by its file, on another replica.
+    async fn active_elsewhere(&self, job_id: &str) -> bool {
+        self.peers().is_some()
+            && !self.holds_job(job_id).await
+            && matches!(
+                self.inner.persistence.load_manifest(job_id).await,
+                Ok(Some(ref m)) if m.status.is_active()
+            )
+    }
+
+    /// Whether this replica drives the unfinished chain `chain_id`.
+    async fn holds_chain(&self, chain_id: &str) -> bool {
+        self.inner
+            .chains
+            .read()
+            .await
+            .get(chain_id)
+            .is_some_and(|c| !c.status.is_terminal())
+    }
+
+    /// What this runner answers another replica's `ask`, when it holds
+    /// what the ask names.
+    pub async fn answer(&self, ask: &PeerAsk) -> Option<PeerAnswer> {
+        let done = match ask {
+            PeerAsk::Cancel { job_id } => {
+                if !self.holds_job(job_id).await {
+                    return None;
+                }
+                self.cancel(job_id).await.unwrap_or(false)
+            }
+            PeerAsk::CancelChain { chain_id } => {
+                if !self.holds_chain(chain_id).await {
+                    return None;
+                }
+                self.cancel_chain(chain_id).await.unwrap_or(false)
+            }
+            PeerAsk::Stream { job_id, enabled } => {
+                let streamers = self.inner.streamers.read().await;
+                let streamer = streamers.get(job_id)?;
+                streamer.set_enabled(*enabled);
+                true
+            }
+            PeerAsk::StreamStatus { job_id } => {
+                self.inner.streamers.read().await.get(job_id)?.is_enabled()
+            }
+        };
+        Some(PeerAnswer { done })
+    }
+
+    /// The answer of the replica holding what `ask` names, when another
+    /// one does.
+    async fn ask_peers(&self, ask: PeerAsk) -> Option<PeerAnswer> {
+        self.peers()?.ask(&self.inner.agent_id, &ask).await
     }
 
     /// Wire the agent-job executor after construction. The first call wins;
@@ -771,6 +881,20 @@ impl JobRunner {
     ) -> Result<()> {
         let job_id = manifest.job_id.clone();
 
+        // A job cancelled while it waited in the queue never starts.
+        let cancelled = self
+            .inner
+            .jobs
+            .read()
+            .await
+            .get(&job_id)
+            .is_some_and(|m| m.status == JobStatus::Cancelled);
+        if cancelled {
+            drop(permit);
+            let _ = self.inner.dequeue_tx.try_send(());
+            return Ok(());
+        }
+
         // Update status.
         manifest.started_at = Some(Utc::now());
         manifest.status = if matches!(manifest.config, JobConfig::Monitor(_)) {
@@ -1209,6 +1333,18 @@ impl JobRunner {
 
     /// Cancel a running job.
     pub async fn cancel(&self, job_id: &str) -> Result<bool> {
+        // A job running on another replica is cancelled there: marking its
+        // file here would leave it running, and its end would overwrite
+        // the mark.
+        if self.active_elsewhere(job_id).await {
+            let ask = PeerAsk::Cancel {
+                job_id: job_id.to_string(),
+            };
+            if let Some(answer) = self.ask_peers(ask).await {
+                return Ok(answer.done);
+            }
+        }
+
         // Send cancellation signal.
         {
             let handles = self.inner.handles.lock().await;
@@ -1245,6 +1381,23 @@ impl JobRunner {
 
     /// Cancel all jobs in a chain.
     pub async fn cancel_chain(&self, chain_id: &str) -> Result<bool> {
+        // A chain driven on another replica is cancelled there, or its
+        // driver would go on starting its steps.
+        if self.peers().is_some()
+            && !self.holds_chain(chain_id).await
+            && matches!(
+                self.inner.persistence.load_chain(chain_id).await,
+                Ok(Some(ref c)) if !c.status.is_terminal()
+            )
+        {
+            let ask = PeerAsk::CancelChain {
+                chain_id: chain_id.to_string(),
+            };
+            if let Some(answer) = self.ask_peers(ask).await {
+                return Ok(answer.done);
+            }
+        }
+
         let mut chains = self.inner.chains.write().await;
         let chain = match chains.get_mut(chain_id) {
             Some(c) => c,
@@ -1292,19 +1445,35 @@ impl JobRunner {
 
     /// Toggle streaming on/off for a running job.
     pub async fn toggle_stream(&self, job_id: &str, enabled: bool) -> Result<bool> {
-        let streamers = self.inner.streamers.read().await;
-        if let Some(streamer) = streamers.get(job_id) {
-            streamer.set_enabled(enabled);
-            Ok(true)
-        } else {
-            Ok(false)
+        {
+            let streamers = self.inner.streamers.read().await;
+            if let Some(streamer) = streamers.get(job_id) {
+                streamer.set_enabled(enabled);
+                return Ok(true);
+            }
         }
+        if !self.active_elsewhere(job_id).await {
+            return Ok(false);
+        }
+        let ask = PeerAsk::Stream {
+            job_id: job_id.to_string(),
+            enabled,
+        };
+        Ok(self.ask_peers(ask).await.is_some_and(|a| a.done))
     }
 
     /// Get the stream status for a job.
     pub async fn stream_status(&self, job_id: &str) -> Option<bool> {
-        let streamers = self.inner.streamers.read().await;
-        streamers.get(job_id).map(|s| s.is_enabled())
+        if let Some(enabled) = self.inner.streamers.read().await.get(job_id) {
+            return Some(enabled.is_enabled());
+        }
+        if !self.active_elsewhere(job_id).await {
+            return None;
+        }
+        let ask = PeerAsk::StreamStatus {
+            job_id: job_id.to_string(),
+        };
+        self.ask_peers(ask).await.map(|a| a.done)
     }
 
     /// List the jobs `reader` may see, optionally filtered by status.
@@ -2783,5 +2952,148 @@ mod agent_job_tests {
 
         assert_eq!(polls, Some(2));
         assert_eq!(out.tool_result.unwrap()["status"], "done");
+    }
+
+    /// Two replicas' runners for one agent, sharing the jobs directory as
+    /// the hub's replicas share the data directory, and reaching each other
+    /// as NATS would carry their asks.
+    struct Fleet(parking_lot::Mutex<Vec<JobRunner>>);
+
+    struct Member {
+        fleet: Arc<Fleet>,
+        me: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl JobPeers for Member {
+        async fn ask(&self, _agent_id: &str, ask: &PeerAsk) -> Option<PeerAnswer> {
+            let others: Vec<JobRunner> = self
+                .fleet
+                .0
+                .lock()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != self.me)
+                .map(|(_, r)| r.clone())
+                .collect();
+            for runner in others {
+                if let Some(answer) = runner.answer(ask).await {
+                    return Some(answer);
+                }
+            }
+            None
+        }
+    }
+
+    fn two_replicas(tmp: &tempfile::TempDir) -> (JobRunner, JobRunner) {
+        let fleet = Arc::new(Fleet(parking_lot::Mutex::new(Vec::new())));
+        for me in 0..2 {
+            let runner = test_runner(tmp);
+            runner.set_agent_executor(Arc::new(PendingAgentExecutor));
+            runner.connect_peers(Arc::new(Member {
+                fleet: Arc::clone(&fleet),
+                me,
+            }));
+            fleet.0.lock().push(runner);
+        }
+        let runners = fleet.0.lock().clone();
+        (runners[0].clone(), runners[1].clone())
+    }
+
+    async fn status_of(runner: &JobRunner, job_id: &str) -> String {
+        runner.get_result(job_id, None).await.unwrap()["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_job_running_on_one_replica_is_listed_read_and_cancelled_from_the_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (here, there) = two_replicas(&tmp);
+
+        let job_id = here.submit(agent_manifest("a long look")).await.unwrap();
+        for _ in 0..100 {
+            if status_of(&there, &job_id).await == "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let listed = there.list(None, &JobReader::Admin).await;
+        assert!(
+            listed
+                .iter()
+                .any(|job| job.job_id == job_id && job.status == JobStatus::Running),
+            "listed on the other replica"
+        );
+
+        assert!(there.cancel(&job_id).await.unwrap());
+
+        for _ in 0..100 {
+            if here.active_count().await == 0 && here.inner.handles.lock().await.is_empty() {
+                let manifest = there.manifest(&job_id).await.unwrap();
+                assert!(!manifest.status.is_active(), "{:?}", manifest.status);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the job still runs on the replica that started it");
+    }
+
+    #[tokio::test]
+    async fn a_chain_driven_on_one_replica_is_cancelled_from_the_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (here, there) = two_replicas(&tmp);
+        let step = |id: &str, after: &[&str]| ChainStep {
+            id: id.to_string(),
+            config: JobConfig::Agent(agent_config(id)),
+            depends_on: after.iter().map(|s| s.to_string()).collect(),
+            label: None,
+            retry: None,
+            timeout_secs: None,
+            stream: false,
+        };
+        let (chain_id, _) = here
+            .submit_chain(
+                vec![step("first", &[]), step("second", &["first"])],
+                "test".to_string(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..100 {
+            if !here.inner.handles.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(there.cancel_chain(&chain_id).await.unwrap());
+
+        assert!(!here.holds_chain(&chain_id).await, "the driver stopped");
+        for _ in 0..100 {
+            if here.active_count().await == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the chain's step still runs on the replica driving it");
+    }
+
+    #[tokio::test]
+    async fn a_finished_job_asks_no_other_replica() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_here, there) = two_replicas(&tmp);
+        let mut done = agent_manifest("done");
+        done.status = JobStatus::Completed;
+        there.inner.persistence.save_manifest(&done).await.unwrap();
+
+        let started = std::time::Instant::now();
+        assert!(!there.cancel(&done.job_id).await.unwrap());
+        assert_eq!(there.stream_status(&done.job_id).await, None);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
