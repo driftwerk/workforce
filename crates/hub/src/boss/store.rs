@@ -48,12 +48,15 @@ impl PauseWhy {
         Self::Runaway,
     ];
 
-    /// The person's own stops outrank a missing agent, which outranks a
-    /// limit: a pause never replaces one that outranks it, so lifting a
-    /// limit can't lift what the person asked for.
+    /// The person's global stop outranks their stop of one conversation,
+    /// which outranks a missing agent, which outranks a limit: a pause never
+    /// replaces one that outranks it, so lifting one can't lift what the
+    /// person asked for, and resuming one conversation never undoes the
+    /// global stop.
     fn rank(self) -> u8 {
         match self {
-            Self::Stop | Self::GlobalStop => 2,
+            Self::GlobalStop => 3,
+            Self::Stop => 2,
             Self::Config => 1,
             Self::Plan | Self::Limit | Self::Budget | Self::Runaway => 0,
         }
@@ -311,6 +314,15 @@ pub struct Transcript {
     pub kept_at: DateTime<Utc>,
 }
 
+/// `row`, which must be `conversation`'s: an id is never shared between
+/// two conversations.
+fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T> {
+    match of(&row) == conversation {
+        true => Ok(row),
+        false => Err(eyre!("the id is another boss conversation's")),
+    }
+}
+
 #[async_trait]
 pub trait BossStore: Send + Sync {
     /// The store's clock, which every time it keeps is read on: a time
@@ -339,6 +351,8 @@ pub trait BossStore: Send + Sync {
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32>;
     /// Ends a run of failures; how many there were.
     async fn succeeded(&self, id: Uuid) -> Result<i32>;
+    /// Everyone with a conversation, and how many each has.
+    async fn people(&self) -> Result<Vec<(String, u64)>>;
     /// Removes the person's conversations and all they hold.
     async fn forget_person(&self, person: &str) -> Result<u64>;
     /// Gives `from`'s conversations to `to`. One whose key `to` already has
@@ -353,31 +367,36 @@ pub trait BossStore: Send + Sync {
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
     /// Marks what `turn` was given done.
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64>;
-    /// Returns every given notice to pending: its turn ended unkept.
-    async fn release(&self, conversation: Uuid) -> Result<u64>;
+    /// Returns what `turn` was given to pending, its turn having ended
+    /// unkept; with no `turn`, what every turn was given, its claim having
+    /// been found stale.
+    async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64>;
     /// The person's words the model may not have seen: still pending, or
     /// given after `since`, a time read from [`BossStore::now`].
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>>;
-    /// Conversations with a notice pending since before `before`.
-    async fn waiting(&self, before: DateTime<Utc>) -> Result<Vec<Conversation>>;
+    /// Unpaused conversations with a notice pending for longer than `age`.
+    async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
     /// Leaves every notice not done done, with `note`.
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
-    /// Deletes done notices done before `before`.
+    /// Deletes the notices done, and the watches ended, before `before`.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
-    /// Opens `watch` unless the conversation has `max_open` open already.
+    /// Opens `watch` unless the conversation has `max_open` open already. An
+    /// id another conversation's watch has is an error.
     async fn open_watch(&self, watch: &Watch, max_open: usize) -> Result<Opened>;
     /// The conversation's open watches, oldest first.
     async fn watches(&self, conversation: Uuid) -> Result<Vec<Watch>>;
     /// Takes up to `limit` open watches due a poll, every replica's poll
     /// excluded from them for `lease`.
     async fn take_due_watches(&self, lease: Duration, limit: usize) -> Result<Vec<Watch>>;
-    async fn polled(&self, id: Uuid, failures: i32, next_poll_at: DateTime<Utc>) -> Result<()>;
+    /// Records a poll; the next is due `after` from now.
+    async fn polled(&self, id: Uuid, failures: i32, after: Duration) -> Result<()>;
     /// Ends an open watch and records `notice` with it, at once; the
     /// notice's `seq`, or `None` when it had ended already.
     async fn end_watch(&self, id: Uuid, outcome: &str, notice: &NewNotice) -> Result<Option<i64>>;
 
-    /// Adds `item`; the one there already when its id or its `source` is.
+    /// Adds `item`; the one there already when its id or its `source` is in
+    /// its conversation. An id another conversation's item has is an error.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
     /// Saves `item`'s changes; `None` when there is no such item.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
@@ -386,8 +405,9 @@ pub trait BossStore: Send + Sync {
     async fn item(&self, id: Uuid) -> Result<Option<WorkItem>>;
     /// Up to `limit` items whose `due` notice is owed, earliest first.
     async fn due_items(&self, limit: usize) -> Result<Vec<WorkItem>>;
-    /// Marks the item's `due_at` told and records `notice` with it, at
-    /// once; the notice's `seq`, or `None` when it was told already.
+    /// Marks the open item's `due_at` told and records `notice` with it, at
+    /// once; the notice's `seq`, or `None` when it was told already, its
+    /// `due_at` moved, or it is done or dropped.
     async fn fire_due(
         &self,
         id: Uuid,
@@ -408,4 +428,68 @@ pub async fn open(config: &WorkforceConfig) -> Result<Arc<dyn BossStore>> {
     }
     let _ = config;
     Ok(Arc::new(MemoryBossStore::default()))
+}
+
+/// The install's kept store, looked for now and never made, for the
+/// identity lifecycle: a memory store is only reachable by the process
+/// holding it, and goes with it.
+async fn kept(config: &WorkforceConfig) -> Result<Option<Arc<dyn BossStore>>> {
+    #[cfg(feature = "postgres")]
+    if let Some(pg) = config.postgres.as_ref().filter(|p| p.enabled) {
+        return Ok(postgres::PostgresBossStore::existing(pg)
+            .await?
+            .map(|store| Arc::new(store) as Arc<dyn BossStore>));
+    }
+    let _ = config;
+    Ok(None)
+}
+
+/// Everyone with a kept conversation, and how many each has.
+pub async fn people(config: &WorkforceConfig) -> Result<Vec<(String, u64)>> {
+    match kept(config).await? {
+        Some(store) => store.people().await,
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The kept conversations of anyone in `names`.
+pub async fn of_people(config: &WorkforceConfig, names: &[String]) -> Result<Vec<Conversation>> {
+    let Some(store) = kept(config).await? else {
+        return Ok(Vec::new());
+    };
+    let mut theirs = Vec::new();
+    for name in names {
+        theirs.extend(store.of_person(name).await?);
+    }
+    Ok(theirs)
+}
+
+/// Gives the kept conversations of anyone in `names` to `to`, one whose key
+/// `to` has already marked with `tag`; how many moved.
+pub async fn reassign_people(
+    config: &WorkforceConfig,
+    names: &[String],
+    to: &str,
+    tag: &str,
+) -> Result<u64> {
+    let Some(store) = kept(config).await? else {
+        return Ok(0);
+    };
+    let mut moved = 0;
+    for name in names {
+        moved += store.reassign_person(name, to, tag).await?;
+    }
+    Ok(moved)
+}
+
+/// Removes the kept conversations of anyone in `names`; how many went.
+pub async fn forget_people(config: &WorkforceConfig, names: &[String]) -> Result<u64> {
+    let Some(store) = kept(config).await? else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for name in names {
+        removed += store.forget_person(name).await?;
+    }
+    Ok(removed)
 }

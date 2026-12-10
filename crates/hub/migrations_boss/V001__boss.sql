@@ -1,7 +1,7 @@
 -- The boss as one continuous conversation per (agent, person, scope): the
 -- conversation itself, its durable inbox of notices, the waits it started,
--- its work list and its kept CLI transcript. Every hub replica reads and
--- writes these; nothing about a boss lives in one process's memory.
+-- its work list and its kept CLI transcript, read and written by every hub
+-- replica.
 --
 -- New tables and indexes: no lock on anything that exists.
 
@@ -37,7 +37,9 @@ CREATE INDEX IF NOT EXISTS conversations_lapsing
 CREATE TABLE IF NOT EXISTS inbox (
     seq          BIGSERIAL PRIMARY KEY,
     conversation UUID NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
-    kind         TEXT NOT NULL,
+    kind         TEXT NOT NULL CHECK (kind IN ('turn_end', 'asked', 'request', 'failed',
+        'delivery', 'person_elsewhere', 'watch_end', 'limit', 'person', 'handed',
+        'preference', 'due', 'quiet')),
     source       TEXT NOT NULL,
     about        TEXT,
     dedupe       TEXT NOT NULL,
@@ -82,14 +84,16 @@ CREATE TABLE IF NOT EXISTS watches (
 );
 
 CREATE INDEX IF NOT EXISTS watches_due ON watches (next_poll_at) WHERE ended_at IS NULL;
-CREATE INDEX IF NOT EXISTS watches_open ON watches (conversation) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS watches_conversation ON watches (conversation);
+CREATE INDEX IF NOT EXISTS watches_ended ON watches (ended_at) WHERE ended_at IS NOT NULL;
 
 -- What the boss owes. `source` names the classic row an item was imported
 -- from, so an import runs once; `due_told_at` says its `due` notice went.
+-- A parent is an item of the same conversation.
 CREATE TABLE IF NOT EXISTS work_items (
     id           UUID PRIMARY KEY,
     conversation UUID NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
-    parent       UUID REFERENCES work_items (id) ON DELETE CASCADE,
+    parent       UUID CHECK (parent <> id),
     position     INTEGER NOT NULL DEFAULT 0,
     kind         TEXT NOT NULL CHECK (kind IN ('goal', 'task', 'ask', 'promise')),
     title        TEXT NOT NULL,
@@ -107,11 +111,15 @@ CREATE TABLE IF NOT EXISTS work_items (
     created_at   TIMESTAMPTZ NOT NULL,
     updated_at   TIMESTAMPTZ NOT NULL,
     done_at      TIMESTAMPTZ,
-    UNIQUE (conversation, source)
+    UNIQUE (conversation, source),
+    UNIQUE (conversation, id),
+    FOREIGN KEY (conversation, parent) REFERENCES work_items (conversation, id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS work_items_open
     ON work_items (conversation) WHERE state NOT IN ('done', 'dropped');
+CREATE INDEX IF NOT EXISTS work_items_children
+    ON work_items (conversation, parent) WHERE parent IS NOT NULL;
 CREATE INDEX IF NOT EXISTS work_items_due
     ON work_items (due_at) WHERE due_at IS NOT NULL AND state NOT IN ('done', 'dropped');
 

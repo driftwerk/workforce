@@ -12,7 +12,7 @@ use workforce_postgres::{
 };
 
 use super::{
-    BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
+    owned_by, BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
     NoticeState, Opened, Pause, PauseWhy, Pausing, Transcript, Watch, WatchKind, WorkItem,
 };
 use crate::boss::BossKey;
@@ -41,6 +41,8 @@ const PRUNE_BATCH: i64 = 5_000;
 
 const OPEN_ITEM: &str = "state NOT IN ('done', 'dropped')";
 
+const BY_KEY: &str = "SELECT * FROM conversations WHERE agent = $1 AND person = $2 AND scope = $3";
+
 pub struct PostgresBossStore {
     pool: PostgresPool,
 }
@@ -55,6 +57,19 @@ impl PostgresBossStore {
     pub async fn new(config: &PostgresConfig) -> Result<Self> {
         let pool = Self::build_pool(config).context("building boss store pool")?;
         Self::with_pool(pool).await
+    }
+
+    /// The store when its schema is there, as the identity lifecycle opens
+    /// it: no migration is run, so nothing is made.
+    pub async fn existing(config: &PostgresConfig) -> Result<Option<Self>> {
+        let pool = Self::build_pool(config).context("building boss store pool")?;
+        let there: bool = pool
+            .get()
+            .await?
+            .query_one("SELECT to_regclass('boss.conversations') IS NOT NULL", &[])
+            .await?
+            .try_get(0)?;
+        Ok(there.then_some(Self { pool }))
     }
 
     pub async fn with_pool(pool: PostgresPool) -> Result<Self> {
@@ -78,6 +93,22 @@ impl PostgresBossStore {
             .query_opt(sql, params)
             .await?
             .ok_or_else(|| missing(id))
+    }
+
+    async fn first<T>(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        map: fn(&Row) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(sql, params)
+            .await?
+            .as_ref()
+            .map(map)
+            .transpose()
     }
 
     async fn many<T>(
@@ -128,6 +159,10 @@ pub async fn record_in(
 
 fn missing(id: Uuid) -> eyre::Report {
     eyre!("no boss conversation {id}")
+}
+
+fn limit(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 fn engine_name(engine: CliKind) -> &'static str {
@@ -295,35 +330,28 @@ impl BossStore for PostgresBossStore {
             )
             .await?;
         client
-            .query_opt(
-                "SELECT * FROM conversations WHERE agent = $1 AND person = $2 AND scope = $3",
-                &[&key.agent, &key.person, &key.scope],
-            )
+            .query_opt(BY_KEY, &[&key.agent, &key.person, &key.scope])
             .await?
             .ok_or_else(|| eyre!("boss conversation {id} is another key's"))
             .and_then(|row| conversation_of(&row))
     }
 
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
-        Ok(self
-            .many(
-                "SELECT * FROM conversations WHERE id = $1",
-                &[&id],
-                conversation_of,
-            )
-            .await?
-            .pop())
+        self.first(
+            "SELECT * FROM conversations WHERE id = $1",
+            &[&id],
+            conversation_of,
+        )
+        .await
     }
 
     async fn find(&self, key: &BossKey) -> Result<Option<Conversation>> {
-        Ok(self
-            .many(
-                "SELECT * FROM conversations WHERE agent = $1 AND person = $2 AND scope = $3",
-                &[&key.agent, &key.person, &key.scope],
-                conversation_of,
-            )
-            .await?
-            .pop())
+        self.first(
+            BY_KEY,
+            &[&key.agent, &key.person, &key.scope],
+            conversation_of,
+        )
+        .await
     }
 
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>> {
@@ -461,6 +489,16 @@ impl BossStore for PostgresBossStore {
             .try_get(0)?)
     }
 
+    async fn people(&self) -> Result<Vec<(String, u64)>> {
+        self.many(
+            "SELECT person, COUNT(*) FROM conversations \
+             GROUP BY person ORDER BY person COLLATE \"C\"",
+            &[],
+            |row| Ok((row.try_get(0)?, u64::try_from(row.try_get::<_, i64>(1)?)?)),
+        )
+        .await
+    }
+
     async fn forget_person(&self, person: &str) -> Result<u64> {
         self.changed("DELETE FROM conversations WHERE person = $1", &[&person])
             .await
@@ -497,7 +535,7 @@ impl BossStore for PostgresBossStore {
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
              ORDER BY seq LIMIT $2",
-            &[&conversation, &i64::try_from(limit).unwrap_or(i64::MAX)],
+            &[&conversation, &self::limit(limit)],
             notice_of,
         )
         .await
@@ -526,11 +564,11 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
-    async fn release(&self, conversation: Uuid) -> Result<u64> {
+    async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
         self.changed(
             "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL \
-             WHERE conversation = $1 AND state = 'given'",
-            &[&conversation],
+             WHERE conversation = $1 AND state = 'given' AND ($2::text IS NULL OR given_turn = $2)",
+            &[&conversation, &turn],
         )
         .await
     }
@@ -546,12 +584,13 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
-    async fn waiting(&self, before: DateTime<Utc>) -> Result<Vec<Conversation>> {
+    async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>> {
         self.many(
-            "SELECT * FROM conversations c WHERE EXISTS (SELECT 1 FROM inbox i \
-                 WHERE i.conversation = c.id AND i.state = 'pending' AND i.recorded_at < $1) \
+            "SELECT * FROM conversations c WHERE c.paused_why IS NULL AND EXISTS (SELECT 1 \
+                 FROM inbox i WHERE i.conversation = c.id AND i.state = 'pending' \
+                 AND i.recorded_at < now() - make_interval(secs => $1::double precision)) \
              ORDER BY c.created_at, c.id",
-            &[&before],
+            &[&age.as_secs_f64()],
             conversation_of,
         )
         .await
@@ -568,19 +607,21 @@ impl BossStore for PostgresBossStore {
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
         let mut removed = 0;
-        loop {
-            let batch = self
-                .changed(
-                    "DELETE FROM inbox WHERE seq IN (SELECT seq FROM inbox \
-                         WHERE state = 'done' AND done_at < $1 ORDER BY done_at LIMIT $2)",
-                    &[&before, &PRUNE_BATCH],
-                )
-                .await?;
-            removed += batch;
-            if batch < PRUNE_BATCH as u64 {
-                return Ok(removed);
+        for sql in [
+            "DELETE FROM inbox WHERE seq IN (SELECT seq FROM inbox \
+                 WHERE state = 'done' AND done_at < $1 ORDER BY done_at LIMIT $2)",
+            "DELETE FROM watches WHERE id IN (SELECT id FROM watches \
+                 WHERE ended_at < $1 ORDER BY ended_at LIMIT $2)",
+        ] {
+            loop {
+                let batch = self.changed(sql, &[&before, &PRUNE_BATCH]).await?;
+                removed += batch;
+                if batch < PRUNE_BATCH as u64 {
+                    break;
+                }
             }
         }
+        Ok(removed)
     }
 
     async fn open_watch(&self, watch: &Watch, max_open: usize) -> Result<Opened> {
@@ -596,7 +637,8 @@ impl BossStore for PostgresBossStore {
             .query_opt("SELECT * FROM watches WHERE id = $1", &[&watch.id])
             .await?
         {
-            return Ok(Opened::Exists(watch_of(&there)?));
+            return owned_by(watch_of(&there)?, watch.conversation, |w| w.conversation)
+                .map(Opened::Exists);
         }
         let open = tx
             .query(
@@ -663,10 +705,7 @@ impl BossStore for PostgresBossStore {
                  FROM (SELECT id FROM watches WHERE ended_at IS NULL AND next_poll_at <= now() \
                        ORDER BY next_poll_at LIMIT $2 FOR UPDATE SKIP LOCKED) due \
                  WHERE w.id = due.id RETURNING w.*",
-                &[
-                    &lease.as_secs_f64(),
-                    &i64::try_from(limit).unwrap_or(i64::MAX),
-                ],
+                &[&lease.as_secs_f64(), &self::limit(limit)],
                 watch_of,
             )
             .await?;
@@ -674,11 +713,12 @@ impl BossStore for PostgresBossStore {
         Ok(taken)
     }
 
-    async fn polled(&self, id: Uuid, failures: i32, next_poll_at: DateTime<Utc>) -> Result<()> {
+    async fn polled(&self, id: Uuid, failures: i32, after: Duration) -> Result<()> {
         self.changed(
-            "UPDATE watches SET polled_at = now(), failures = $2, next_poll_at = $3 \
+            "UPDATE watches SET polled_at = now(), failures = $2, \
+                 next_poll_at = now() + make_interval(secs => $3::double precision) \
              WHERE id = $1 AND ended_at IS NULL",
-            &[&id, &failures, &next_poll_at],
+            &[&id, &failures, &after.as_secs_f64()],
         )
         .await
         .map(|_| ())
@@ -741,17 +781,22 @@ impl BossStore for PostgresBossStore {
             .await?;
         let row = match added {
             Some(row) => row,
-            None => {
-                client
-                    .query_one(
-                        "SELECT * FROM work_items \
-                     WHERE id = $1 OR (conversation = $2 AND source = $3) LIMIT 1",
-                        &[&item.id, &item.conversation, &item.source],
-                    )
-                    .await?
-            }
+            None => match client
+                .query_opt("SELECT * FROM work_items WHERE id = $1", &[&item.id])
+                .await?
+            {
+                Some(row) => row,
+                None => {
+                    client
+                        .query_one(
+                            "SELECT * FROM work_items WHERE conversation = $1 AND source = $2",
+                            &[&item.conversation, &item.source],
+                        )
+                        .await?
+                }
+            },
         };
-        item_of(&row)
+        owned_by(item_of(&row)?, item.conversation, |i| i.conversation)
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
@@ -799,10 +844,8 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn item(&self, id: Uuid) -> Result<Option<WorkItem>> {
-        Ok(self
-            .many("SELECT * FROM work_items WHERE id = $1", &[&id], item_of)
-            .await?
-            .pop())
+        self.first("SELECT * FROM work_items WHERE id = $1", &[&id], item_of)
+            .await
     }
 
     async fn due_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
@@ -812,7 +855,7 @@ impl BossStore for PostgresBossStore {
                  AND due_at <= now() AND (due_told_at IS NULL OR due_told_at < due_at) \
                  ORDER BY due_at, id LIMIT $1"
             ),
-            &[&i64::try_from(limit).unwrap_or(i64::MAX)],
+            &[&self::limit(limit)],
             item_of,
         )
         .await
@@ -828,10 +871,12 @@ impl BossStore for PostgresBossStore {
         let tx = client.transaction().await?;
         let Some(told) = tx
             .query_opt(
-                "UPDATE work_items SET due_told_at = GREATEST(now(), due_at) \
-                 WHERE id = $1 AND due_at = $2 \
-                   AND (due_told_at IS NULL OR due_told_at < due_at) \
-                 RETURNING conversation",
+                &format!(
+                    "UPDATE work_items SET due_told_at = GREATEST(now(), due_at) \
+                     WHERE id = $1 AND due_at = $2 AND {OPEN_ITEM} \
+                       AND (due_told_at IS NULL OR due_told_at < due_at) \
+                     RETURNING conversation"
+                ),
                 &[&id, &due_at],
             )
             .await?
@@ -870,13 +915,11 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn transcript(&self, conversation: Uuid, engine: CliKind) -> Result<Option<Transcript>> {
-        Ok(self
-            .many(
-                "SELECT * FROM transcripts WHERE conversation = $1 AND engine = $2",
-                &[&conversation, &engine_name(engine)],
-                transcript_of,
-            )
-            .await?
-            .pop())
+        self.first(
+            "SELECT * FROM transcripts WHERE conversation = $1 AND engine = $2",
+            &[&conversation, &engine_name(engine)],
+            transcript_of,
+        )
+        .await
     }
 }
