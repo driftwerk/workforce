@@ -96,6 +96,7 @@ pub(crate) fn fixture_with(enabled: bool, bind_tokens: bool) -> Fixture {
         #[cfg(feature = "oidc")]
         oidc_provider: None,
         pictures: None,
+        boss: None,
     });
     Fixture {
         state,
