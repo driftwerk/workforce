@@ -427,10 +427,16 @@ async fn kept(
 ) -> Response {
     native!(s, h, q.token.as_deref());
     if body.len() > MOST_BODY {
-        return refusal(StatusCode::PAYLOAD_TOO_LARGE, "that conversation is too large");
+        return refusal(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "that conversation is too large",
+        );
     }
     let Ok(c) = serde_json::from_slice::<Kept>(&body) else {
-        return refusal(StatusCode::BAD_REQUEST, "that isn't a machine's conversation");
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "that isn't a machine's conversation",
+        );
     };
     if !machine_ok(&c.machine)
         || c.session.trim().is_empty()
