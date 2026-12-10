@@ -3,8 +3,11 @@
 //! kept in the audit ([`ACT_FULLY_ALLOWS`]). Only these go to the boss's own
 //! model: a request that reads secrets or credentials, sends data somewhere
 //! new, or changes an agent's own settings ([`workforce_desk::Desk::risk_why`]);
-//! any request while the person has standing directives (the boss decides
-//! it by them); and any request of a held session. For those, the moment one
+//! while the person has standing directives, a request of a kind one could
+//! cover ([`workforce_desk::covered`]: production or a deploy, a migration
+//! or data change, a delete, spending, sending to people, a merge or a
+//! push), which the boss decides by them; and any request of a held
+//! session. For those, the moment one
 //! shows, the hub makes one focused call to the boss's own model with the
 //! whole request (never clipped), the session's purpose, account and last
 //! reply, and the person's preferences. It answers allow, deny (saying what
@@ -938,13 +941,17 @@ impl CrewHub {
     /// so the boss's model decides it, when it is one of the three things
     /// that stay checked (`risky`: secrets or credentials, data sent
     /// somewhere new, an agent's own settings), when the person has
-    /// standing directives (it is the boss's to decide by them), or when
-    /// the session is held (a hold stops new work).
+    /// standing directives and it is of a kind one could cover (`covered`,
+    /// read only while there are some: production, a migration or data
+    /// change, a delete, spending, sending to people, a merge or a push;
+    /// the boss decides it by them), or when the session is held (a hold
+    /// stops new work).
     async fn own_allow(
         &self,
         view: &SessionView,
         boss: &str,
         risky: Option<&str>,
+        covered: Option<workforce_desk::covered::Covered>,
     ) -> Option<Verdict> {
         // Another person's boss on another hub stays strict: each request
         // of its sessions is decided by its own model.
@@ -953,7 +960,7 @@ impl CrewHub {
         if others
             || risky.is_some()
             || !matches!(self.hold_on(view.id).await, Ok(None))
-            || self.desk.directed(boss).await
+            || covered.is_some()
         {
             return None;
         }
@@ -991,27 +998,39 @@ impl CrewHub {
         // run (`git -C`, a shell): git and GitHub are asked off the async
         // workers. And whether it is one of the three things the boss's
         // model still checks at Act fully: secrets or credentials (a read
-        // of them too), a way out, an agent's own settings.
-        let (class, past, risky) = {
+        // of them too), a way out, an agent's own settings. And the kind a
+        // standing directive could cover it is, if any, read only while the
+        // person has some.
+        let directed = self.desk.directed(boss).await;
+        let (class, past, risky, covered) = {
             let (desk, id, approval, boss) = (self.desk.clone(), view.id, p.id, boss.to_string());
             tokio::task::spawn_blocking(move || {
                 let risky = desk.risk_why(id, approval, &boss);
                 if only_reads && risky.is_none() {
-                    return (Class::Other, false, None);
+                    return (Class::Other, false, None, None);
                 }
                 let class = desk.request_class(id, approval, &boss);
                 let past = class != Class::GhPrMerge && desk.request_pushes_a_default(id, approval);
-                (class, past, risky)
+                let covered = directed
+                    .then(|| desk.covered(id, approval, &boss, class))
+                    .flatten();
+                (class, past, risky, covered)
             })
             .await
-            .unwrap_or((Class::Other, false, None))
+            // Not read: it may be any kind.
+            .unwrap_or((
+                Class::Other,
+                false,
+                None,
+                directed.then_some(workforce_desk::covered::Covered::Unread),
+            ))
         };
         let reads = only_reads && risky.is_none();
         let mut decided = match (reads, class) {
             (true, _) => Some(Verdict::Allow(ONLY_READS.into())),
             (false, Class::GhPrMerge) => self.own_merge(view, p, boss).await,
             (false, _) if past => self.own_push(boss).await,
-            (false, _) => match self.own_allow(view, boss, risky.as_deref()).await {
+            (false, _) => match self.own_allow(view, boss, risky.as_deref(), covered).await {
                 Some(v) => Some(v),
                 None => self
                     .standing_allow(&decider, view, class, boss, slot, cancel)

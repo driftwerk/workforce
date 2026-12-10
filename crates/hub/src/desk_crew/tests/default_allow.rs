@@ -2,8 +2,11 @@
 //! directives (DW-851): a plain request is allowed at once with no decision
 //! call, its reason kept in the audit. Only a request that reads secrets or
 //! credentials, sends data somewhere new or changes an agent's own settings
-//! still goes through the boss's model, and so does any request while the
-//! person has standing directives. Below Act fully nothing changes.
+//! still goes through the boss's model. While the person has standing
+//! directives, so does a request of a kind one could cover (DW-858):
+//! production or a deploy, a migration or a data change, a delete,
+//! spending, sending to people, a merge or a push. Below Act fully nothing
+//! changes.
 
 use super::decides_at_once::{asked, behavior, calls_about, decides, THEIRS};
 use super::*;
@@ -114,35 +117,138 @@ async fn a_secrets_a_way_out_and_a_settings_request_still_go_through_the_check()
     .await;
 }
 
+/// The person's standing directive.
+async fn directive(d: &Desk) {
+    d.store()
+        .directive_own(YOU, MAIN, "Never touch production")
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// A session's request of MCP `tool`, held as the hook holds it.
+fn asked_tool(url: &str, tool: &str, input: Value) -> tokio::task::JoinHandle<Value> {
+    let url = url.to_string();
+    let body = json!({"hook_event_name": "PermissionRequest", "tool_name": tool,
+        "tool_input": input});
+    tokio::spawn(async move { hook(&url, body).await })
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_goes_to_the_boss_while_the_person_has_standing_directives() {
+async fn with_standing_directives_a_plain_request_is_still_allowed_at_once() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let (_overseer, _crew, d, llm) = unbound_boss(&base, pool, THEIRS).await;
+        directive(&d).await;
+        eventually("Desk to know it is unbound", async || {
+            d.boss_unbound("desk").then_some(())
+        })
+        .await;
+        let since = chrono::Utc::now();
+        let s = new_session(&d, &base, "Date Picker").await;
+        let url = hook_url(&base, s.id).await;
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            asked(&url, "make docs && cargo test -p date-picker"),
+        )
+        .await
+        .expect("decided within seconds")
+        .unwrap();
+        assert_eq!(behavior(&answer), "allow", "{answer}");
+        assert!(
+            calls_about(&llm, "make docs").await.is_empty(),
+            "no decision call for a plain request, directives or not"
+        );
+        let kept = eventually("its decision in the audit", async || {
+            let rows = d.store().decisions_since("desk", since, 50).await.unwrap();
+            rows.into_iter().find(|r| r.session == Some(s.id))
+        })
+        .await;
+        assert_eq!(kept.why, super::super::decide::ACT_FULLY_ALLOWS, "{kept:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_standing_directives_each_kind_a_directive_could_cover_goes_to_the_boss() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        // Not a repository: each kind is read off the command itself.
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (_overseer, _crew, d, llm) = unbound_boss(&base, pool, THEIRS).await;
+        directive(&d).await;
+        let commands = [
+            "kubectl apply -f deploy.yaml",
+            "sqlx migrate run",
+            "rm -rf build",
+            "stripe refunds create --charge ch_1",
+            "gh pr comment 5 --body done",
+            "git push origin dw-1",
+            "gh pr merge 5 --squash",
+        ];
+        for c in commands {
+            decides(&llm, c, "DENY: a directive covers it\nINSTEAD: leave it").await;
+        }
         decides(
             &llm,
-            "make docs",
-            "DENY: a directive says never touch docs\nINSTEAD: leave them",
+            "update_issue",
+            "DENY: a directive covers it\nINSTEAD: leave it",
         )
         .await;
-        d.store()
-            .directive_own(YOU, MAIN, "Never touch the docs")
-            .await
-            .unwrap()
-            .unwrap();
         eventually("Desk to know it is unbound", async || {
             d.boss_unbound("desk").then_some(())
         })
         .await;
         let s = new_session(&d, &base, "Date Picker").await;
         let url = hook_url(&base, s.id).await;
-        let answer = tokio::time::timeout(Duration::from_secs(20), asked(&url, "make docs"))
-            .await
-            .expect("decided within seconds")
-            .unwrap();
+        for c in commands {
+            let answer = tokio::time::timeout(Duration::from_secs(20), asked(&url, c))
+                .await
+                .expect("decided within seconds")
+                .unwrap();
+            assert_eq!(behavior(&answer), "deny", "{c}: {answer}");
+            assert_eq!(calls_about(&llm, c).await.len(), 1, "{c}");
+        }
+        // A connector's write changes data in the service it reaches.
+        let answer = tokio::time::timeout(
+            Duration::from_secs(20),
+            asked_tool(
+                &url,
+                "mcp__jira__update_issue",
+                json!({"key": "DP-1", "status": "Done"}),
+            ),
+        )
+        .await
+        .expect("decided within seconds")
+        .unwrap();
         assert_eq!(behavior(&answer), "deny", "{answer}");
-        assert_eq!(calls_about(&llm, "make docs").await.len(), 1);
+        assert_eq!(calls_about(&llm, "update_issue").await.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_directives_a_kind_a_directive_could_cover_is_allowed_at_once() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (_overseer, _crew, d, llm) = unbound_boss(&base, pool, THEIRS).await;
+        eventually("Desk to know it is unbound", async || {
+            d.boss_unbound("desk").then_some(())
+        })
+        .await;
+        let s = new_session(&d, &base, "Date Picker").await;
+        let url = hook_url(&base, s.id).await;
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            asked(&url, "kubectl apply -f deploy.yaml"),
+        )
+        .await
+        .expect("decided within seconds")
+        .unwrap();
+        assert_eq!(behavior(&answer), "allow", "{answer}");
+        assert!(calls_about(&llm, "kubectl apply").await.is_empty());
     })
     .await;
 }

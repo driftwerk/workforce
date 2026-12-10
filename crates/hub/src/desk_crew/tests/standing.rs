@@ -3,7 +3,9 @@
 //! the boss's own decision while its verdicts are asked for beside it, one
 //! call a session; the next of a class it allows is allowed with no call
 //! of its own, and one of a class never cached (a push to the default
-//! branch) always reaches the boss's own decision.
+//! branch) always reaches the boss's own decision. With standing
+//! directives, as here, only a step of a kind one could cover reaches the
+//! boss at all (DW-858): its pushes of its own branch are the steps below.
 
 use super::act_fully::git;
 use super::decides_at_once::{asked, behavior, calls_about, decides, directed, THEIRS};
@@ -45,10 +47,15 @@ async fn a_standing_verdict_allows_its_class_at_once_and_never_a_push_to_main() 
         decides(
             &llm,
             STANDING,
-            "commit: allow ordinary work on its branch\nlocal_git: allow\ntest_build: ask",
+            "own_branch_push: allow ordinary work on its branch\nlocal_git: allow\ntest_build: ask",
         )
         .await;
-        decides(&llm, "git commit -m first", "ALLOW: its own work").await;
+        decides(
+            &llm,
+            "TZ=first git push origin feat/x",
+            "ALLOW: its own work",
+        )
+        .await;
         decides(
             &llm,
             "git push origin main",
@@ -71,8 +78,13 @@ async fn a_standing_verdict_allows_its_class_at_once_and_never_a_push_to_main() 
 
         // The first of its class: the boss's own call, and its verdicts
         // asked for beside it, once.
-        assert_eq!(decided("git commit -m first").await, "allow");
-        assert_eq!(calls_about(&llm, "git commit -m first").await.len(), 1);
+        assert_eq!(decided("TZ=first git push origin feat/x").await, "allow");
+        assert_eq!(
+            calls_about(&llm, "TZ=first git push origin feat/x")
+                .await
+                .len(),
+            1
+        );
         eventually("its standing verdicts", async || {
             (calls_about(&llm, STANDING).await.len() == 1 && crew.standings.given(s.id))
                 .then_some(())
@@ -80,8 +92,10 @@ async fn a_standing_verdict_allows_its_class_at_once_and_never_a_push_to_main() 
         .await;
 
         // The next of a class it allows: at once, with no call.
-        assert_eq!(decided("git commit -m second").await, "allow");
-        assert!(calls_about(&llm, "git commit -m second").await.is_empty());
+        assert_eq!(decided("TZ=second git push origin feat/x").await, "allow");
+        assert!(calls_about(&llm, "TZ=second git push origin feat/x")
+            .await
+            .is_empty());
         assert_eq!(calls_about(&llm, STANDING).await.len(), 1, "asked once");
 
         // Never cached: the boss's own decision every time.
@@ -125,8 +139,8 @@ async fn a_standing_verdict_gives_way_to_the_person_a_hold_a_conditional_directi
             ..Default::default()
         });
         directed(&d).await;
-        decides(&llm, STANDING, "commit: allow ordinary work on its branch").await;
-        decides(&llm, "git commit -m", "ALLOW: its own work").await;
+        decides(&llm, STANDING, "own_branch_push: allow ordinary work on its branch").await;
+        decides(&llm, "git push origin feat/x", "ALLOW: its own work").await;
         eventually("Desk to know it is unbound", async || {
             d.boss_unbound("desk").then_some(())
         })
@@ -148,9 +162,9 @@ async fn a_standing_verdict_gives_way_to_the_person_a_hold_a_conditional_directi
             })
             .await
         };
-        assert_eq!(decided("git commit -m c1").await, 1);
+        assert_eq!(decided("TZ=c1 git push origin feat/x").await, 1);
         verdicts(1, s.id).await;
-        assert_eq!(decided("git commit -m c2").await, 0, "standing");
+        assert_eq!(decided("TZ=c2 git push origin feat/x").await, 0, "standing");
 
         // The person's words to it since: asked again.
         hook(
@@ -158,18 +172,18 @@ async fn a_standing_verdict_gives_way_to_the_person_a_hold_a_conditional_directi
             json!({"hook_event_name": "UserPromptSubmit", "prompt": "only small commits from now on"}),
         )
         .await;
-        assert_eq!(decided("git commit -m c3").await, 1);
+        assert_eq!(decided("TZ=c3 git push origin feat/x").await, 1);
         verdicts(2, s.id).await;
-        assert_eq!(decided("git commit -m c4").await, 0);
+        assert_eq!(decided("TZ=c4 git push origin feat/x").await, 0);
 
         // The boss in a turn with the person: its own call, and once the
         // turn ends, its verdicts are asked again.
         let turn = crew.person_turn_began("desk");
-        assert_eq!(decided("git commit -m c5").await, 1);
+        assert_eq!(decided("TZ=c5 git push origin feat/x").await, 1);
         drop(turn);
-        assert_eq!(decided("git commit -m c6").await, 1);
+        assert_eq!(decided("TZ=c6 git push origin feat/x").await, 1);
         verdicts(3, s.id).await;
-        assert_eq!(decided("git commit -m c7").await, 0);
+        assert_eq!(decided("TZ=c7 git push origin feat/x").await, 0);
 
         // Held: every request is the boss's own call.
         let directive = d
@@ -189,7 +203,7 @@ async fn a_standing_verdict_gives_way_to_the_person_a_hold_a_conditional_directi
             })
             .await
             .unwrap();
-        assert_eq!(decided("git commit -m c8").await, 1);
+        assert_eq!(decided("TZ=c8 git push origin feat/x").await, 1);
         d.store().hold_end(s.id).await.unwrap();
 
         // Desk's breaker holds a session whatever a standing verdict says.
@@ -197,7 +211,7 @@ async fn a_standing_verdict_gives_way_to_the_person_a_hold_a_conditional_directi
         let other_url = hook_url(&base, other.id).await;
         let first = tokio::time::timeout(
             Duration::from_secs(20),
-            asked(&other_url, "git commit -m o1"),
+            asked(&other_url, "TZ=o1 git push origin feat/x"),
         )
         .await
         .expect("decided within seconds")
@@ -222,11 +236,11 @@ async fn a_standing_verdict_gives_way_to_the_person_a_hold_a_conditional_directi
                 .find(|n| n.id == format!("breaker:{subject}"))
         })
         .await;
-        let paused = asked(&other_url, "git commit -m c11");
+        let paused = asked(&other_url, "TZ=c11 git push origin feat/x");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!paused.is_finished(), "the breaker holds it");
         assert!(
-            calls_about(&llm, "git commit -m c11").await.is_empty(),
+            calls_about(&llm, "TZ=c11 git push origin feat/x").await.is_empty(),
             "its standing verdict allows it, and Desk refuses that"
         );
         d.breaker_continue(&subject, By::you()).unwrap();
@@ -240,15 +254,15 @@ async fn a_standing_verdict_gives_way_to_the_person_a_hold_a_conditional_directi
         d.store()
             .item_open(&workforce_desk::open_item::NewItem::order(
                 "desk",
-                "commit only if CI is green",
+                "push only if CI is green",
                 vec![s.id],
                 Some("m1"),
             ))
             .await
             .unwrap();
         let before = calls_about(&llm, STANDING).await.len();
-        assert_eq!(decided("git commit -m c9").await, 1);
-        assert_eq!(decided("git commit -m c10").await, 1);
+        assert_eq!(decided("TZ=c9 git push origin feat/x").await, 1);
+        assert_eq!(decided("TZ=c10 git push origin feat/x").await, 1);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(calls_about(&llm, STANDING).await.len(), before, "none asked");
 
@@ -257,7 +271,7 @@ async fn a_standing_verdict_gives_way_to_the_person_a_hold_a_conditional_directi
         d.remove(other.id, workforce_desk::Removal::default())
             .await
             .unwrap();
-        decided("git commit -m c12").await;
+        decided("TZ=c12 git push origin feat/x").await;
         assert!(!crew.standings.holds(other.id));
 
     })
