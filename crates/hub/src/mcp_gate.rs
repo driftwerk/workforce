@@ -53,6 +53,7 @@ use crate::approvals::slack::hand_off;
 use crate::ephemeral::{Ephemeral, EphemeralRegistry};
 use crate::hosts::RoutedApproval;
 use crate::mcp::{result_text, McpContent, McpReply, Surface, ToolCallExecutor};
+use crate::remote_mcp::fleet::{Fleet, Holdings, Key};
 use crate::serve::AgentService;
 use crate::subscription::pools::TurnSlot;
 
@@ -318,6 +319,7 @@ pub struct PendingCall {
     pub options: PermissionPromptOptions,
     raised: Instant,
     site: CallSite,
+    held: Holdings,
 }
 
 impl PendingCall {
@@ -338,6 +340,7 @@ impl PendingCall {
             options,
             raised: Instant::now(),
             site,
+            held: Holdings::default(),
         }
     }
 
@@ -397,11 +400,51 @@ impl Ephemeral for PendingCall {
     }
 }
 
-pub type PendingCalls = EphemeralRegistry<PendingCall>;
+/// The direct calls parked on their callers' approval, each answered for
+/// across the hub's replicas while it waits.
+pub struct PendingCalls {
+    parked: EphemeralRegistry<PendingCall>,
+    fleet: Fleet,
+}
 
 impl Default for PendingCalls {
     fn default() -> Self {
-        Self::bounded(PENDING_CALLS_PER_IDENTITY, PENDING_CALL_TTL)
+        Self::on(Fleet::default())
+    }
+}
+
+impl PendingCalls {
+    pub fn on(fleet: Fleet) -> Self {
+        Self {
+            parked: EphemeralRegistry::bounded(PENDING_CALLS_PER_IDENTITY, PENDING_CALL_TTL),
+            fleet,
+        }
+    }
+
+    /// Park `call` under a fresh request id, answered for across the fleet
+    /// before its pending outcome names the id.
+    async fn park(&self, call: PendingCall) -> serde_json::Value {
+        let request_id = Uuid::new_v4().to_string();
+        call.held
+            .hold(&self.fleet, Key::Request(request_id.clone()))
+            .await;
+        let payload = call.payload(&request_id);
+        self.parked.insert_as(request_id, Arc::new(call));
+        payload
+    }
+
+    pub fn get(&self, request_id: &str, owner: &str) -> Option<Arc<PendingCall>> {
+        self.parked.get(request_id, owner)
+    }
+
+    /// Claim the owner's parked call, so it is decided once.
+    pub fn take(&self, request_id: &str, owner: &str) -> Option<Arc<PendingCall>> {
+        self.parked.take(request_id, owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.parked.len()
     }
 }
 
@@ -756,10 +799,7 @@ impl GatedExecutor {
                     PermissionPromptOptions::ask(asked.allow_save_allow),
                     site.clone(),
                 );
-                let request_id = Uuid::new_v4().to_string();
-                let payload = call.payload(&request_id);
-                pending.insert_as(request_id, Arc::new(call));
-                ToolResult::success(payload, 0)
+                ToolResult::success(pending.park(call).await, 0)
             }
         }
     }

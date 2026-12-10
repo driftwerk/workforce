@@ -241,6 +241,30 @@ impl DeskStore {
         Ok(())
     }
 
+    /// The verdict review session `session` gave of `pr` at `head`, as Desk
+    /// kept it (`crew.record_review`, or the plan watch), if it did.
+    pub async fn pr_review_by(
+        &self,
+        session: Uuid,
+        pr: &PrRef,
+        head: &str,
+    ) -> Result<Option<PrReview>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "{REVIEW} pr_reviews \
+                     WHERE by_session = $1 AND owner = $2 AND repo = $3 AND number = $4 \
+                     AND head_sha = $5 ORDER BY at DESC LIMIT 1"
+                ),
+                &[&session, &pr.owner, &pr.repo, &pr.number, &head],
+            )
+            .await?
+            .as_ref()
+            .map(review)
+            .transpose()
+    }
+
     /// The newest review `boss` kept of `pr`, at whichever head.
     pub async fn pr_review_newest(&self, boss: &str, pr: &PrRef) -> Result<Option<PrReview>> {
         let client = self.pool().get().await?;
@@ -447,6 +471,7 @@ mod tests {
             );
             let older = at_head('a', false, 10);
             let newer = at_head('b', false, 5);
+            let newer_by = newer.by_session;
             store.pr_review_put(&older).await.unwrap();
             store.pr_review_put(&newer).await.unwrap();
             assert_eq!(
@@ -465,6 +490,31 @@ mod tests {
                 store.pr_review_newest("mia", &pr(42)).await.unwrap(),
                 None,
                 "another boss's review is never read as its own"
+            );
+            // The verdict one session gave at one head.
+            let head_a = "a".repeat(40);
+            assert_eq!(
+                store
+                    .pr_review_by(older.by_session, &pr(42), &head_a)
+                    .await
+                    .unwrap(),
+                Some(older.clone())
+            );
+            assert_eq!(
+                store
+                    .pr_review_by(older.by_session, &pr(42), &"b".repeat(40))
+                    .await
+                    .unwrap(),
+                None,
+                "not at another head"
+            );
+            assert_eq!(
+                store
+                    .pr_review_by(newer_by, &pr(42), &head_a)
+                    .await
+                    .unwrap(),
+                None,
+                "nor another session's"
             );
         })
         .await;

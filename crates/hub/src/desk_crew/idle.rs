@@ -523,7 +523,7 @@ impl CrewHub {
             Some(Next::Done(why)) => {
                 // Said finished: closed once it has rested, when nothing
                 // is left in it ([`super::closing`]).
-                self.said_done(view, &why);
+                self.said_done(&now, &why).await;
                 self.record_nothing(boss, view.id, true, &why).await;
             }
             Some(Next::Continue { text, why }) => {

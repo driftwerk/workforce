@@ -8,6 +8,7 @@ pub mod agent_tools;
 pub mod approvals;
 pub mod auth;
 pub mod command;
+pub mod fleet;
 pub mod help;
 pub mod server;
 pub(crate) mod session_context;

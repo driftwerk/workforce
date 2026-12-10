@@ -2,7 +2,7 @@
 //! (`desk` schema, V024; one per adapter instance since V064). The keys are in the hub's vault only: a row here
 //! holds the account a check named, its status and when, never a secret.
 //! `detail` reaches here already tokenised by the hub. And where each
-//! sign-in to a connection is (V106), for every hub instance to answer.
+//! sign-in to a connection is (V107), for every hub instance to answer.
 
 use std::time::Duration;
 
@@ -310,7 +310,7 @@ impl DeskStore {
     }
 }
 
-/// A sign-in to a connection, as it was started (V106).
+/// A sign-in to a connection, as it was started (V107).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionFlow {
     pub id: String,

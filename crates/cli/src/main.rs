@@ -4557,6 +4557,7 @@ rules:
                 // Desk's calls reach the person's Desk whichever instance it asks.
                 workforce_hub::desk_voice::jobs().serve(nats.clone());
                 workforce_hub::desk_themes::jobs().serve(nats.clone());
+                workforce_hub::api_handlers::lessons::serve_job_status(nats.clone());
                 for service in registry.all_services() {
                     service.set_nats(nats.clone());
                 }
@@ -4770,9 +4771,13 @@ rules:
             // Drain token — signals graceful shutdown to all dispatch loops
             let drain_token = tokio_util::sync::CancellationToken::new();
 
-            // Node invoke pending map — shared between GatewayState and NodeInvokeTool
+            // Node invoke pending map — shared between GatewayState and NodeInvokeTool,
+            // reaching devices connected to any instance in NATS mode.
             let node_invoke_pending =
                 Arc::<workforce_hub::node_invoke_tool::PendingInvokes>::default();
+            let _node_invoke_relay = nats_for_gateway
+                .clone()
+                .map(|nats| node_invoke_pending.serve(nats, broadcast_tx.clone()));
 
             // Register node_invoke tool on all agents so they can invoke device capabilities
             let broadcast_tx_for_tool = broadcast_tx.clone();
