@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Desk, UNGROUPED};
+use super::{Desk, DeskError, UNGROUPED};
 use crate::engine::Engine;
 use crate::line::{self, Call};
 use crate::memory::carried::{self, Asker, Carried, Kept, KeptAnswer, ToCarry};
@@ -191,22 +191,16 @@ impl Desk {
     /// The group of the session `id` on `machine` as the sidebar places
     /// it (none: ungrouped), or why it reads no memory: its machine runs
     /// sessions of a group it isn't in.
-    fn machine_group(&self, machine: &str, id: Uuid) -> Result<Option<String>, String> {
+    pub(super) fn machine_group(&self, machine: &str, id: Uuid) -> Result<Option<String>, String> {
         let layout = self.layout();
         let group = layout
             .group_of(&format!("session:{machine}/{id}"))
             .map(|g| g.id.clone())
             .filter(|g| g != UNGROUPED);
-        let on_it = format!("session:{machine}/");
-        let groups: BTreeSet<&str> = layout
-            .groups
-            .iter()
-            .filter(|g| g.id != UNGROUPED && g.items.iter().any(|i| i.starts_with(&on_it)))
-            .map(|g| g.id.as_str())
-            .collect();
+        let groups = self.machine_groups(machine);
         match groups.len() {
             0 => Ok(group),
-            1 if group.as_deref().is_some_and(|g| groups.contains(g)) => Ok(group),
+            1 if group.as_ref().is_some_and(|g| groups.contains(g)) => Ok(group),
             1 => {
                 tracing::info!(machine, session = %id, "a machine's session asked for memory while its machine runs another group's sessions; refused");
                 Err(OTHER_GROUP.into())
@@ -365,12 +359,40 @@ impl Desk {
         })
     }
 
+    /// The groups the sidebar places sessions on `machine` in.
+    pub(super) fn machine_groups(&self, machine: &str) -> BTreeSet<String> {
+        let on_it = format!("session:{machine}/");
+        self.layout()
+            .groups
+            .iter()
+            .filter(|g| g.id != UNGROUPED && g.items.iter().any(|i| i.starts_with(&on_it)))
+            .map(|g| g.id.clone())
+            .collect()
+    }
+
+    /// Whether work of `group` (none: ungrouped) may go on on `machine`:
+    /// none of its sessions is another group's. A machine is one OS
+    /// account, so work of one group never goes where another's runs.
+    pub(super) fn machine_takes(&self, machine: &str, group: Option<&str>) -> Result<(), DeskError> {
+        let groups = self.machine_groups(machine);
+        let fits = match group {
+            Some(g) => groups.iter().all(|have| have == g),
+            None => groups.is_empty(),
+        };
+        match fits {
+            true => Ok(()),
+            false => Err(DeskError::Conflict(format!(
+                "{machine} runs another group's sessions, so this work can't go on there: keep each group's sessions on their own machine."
+            ))),
+        }
+    }
+
     /// A machine's project as this computer names it: the one project of
     /// this computer's sessions in `group` (none: ungrouped) in a
     /// repository of the same folder name, when there is exactly one; else
     /// the machine's own path. It only narrows a read within its group,
     /// which the sidebar sets.
-    async fn home_project(&self, project: &str, group: Option<&str>) -> String {
+    pub(super) async fn home_project(&self, project: &str, group: Option<&str>) -> String {
         let Some(name) = std::path::Path::new(project)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

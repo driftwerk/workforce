@@ -148,9 +148,10 @@ pub const NO_REDACTOR: &str =
     "Desk can't hide secrets in conversations here, so it isn't remembering them.";
 /// What a session on a machine's engine reads when it asks to recall.
 pub const MACHINE_RECALL: &str = "Memory search on machines comes with group grants.";
-/// What the person reads when a handoff would start or leave a session on
-/// a machine's engine.
-pub const MACHINE_HANDOFF: &str = "Continuing on a machine comes with group grants.";
+/// What the person reads when a machine's own hub is asked to hand work on:
+/// the person's own computer keeps the groups and briefs, and does.
+pub const MACHINE_HANDOFF: &str =
+    "Desk on the person's own computer hands on a machine's sessions' work; continue it from there.";
 /// What the person reads when the install turned session memory off.
 pub const DISABLED: &str = "Remembering conversations is turned off for this Desk.";
 /// What the person reads of a session Desk no longer has.

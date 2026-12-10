@@ -4,9 +4,10 @@
 //! and makes it.
 //!
 //! A handoff never crosses groups: the session it starts is in the
-//! source's group, and a session handed back to must still be in it. It
-//! never starts or leaves a session on a machine's engine until groups are
-//! granted to machines, and never hands on the hub's own runs.
+//! source's group, and a session handed back to must still be in it. A
+//! machine's own hub never hands work on: the person's own computer does,
+//! to and from its machines ([`crate::service`]'s `machine_handoff`). It
+//! never hands on the hub's own runs.
 
 use std::collections::HashMap;
 
@@ -74,6 +75,20 @@ pub struct Ask {
     /// the source's group asks each time.
     #[serde(default)]
     pub egress_confirmed: bool,
+    /// Continue on one of the person's machines, as Desk names it: the
+    /// session that continues the work starts there, in `folder`, through
+    /// Desk on this computer, which keeps its brief.
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// The folder the session that continues the work runs in, where it
+    /// isn't the source's own: on `machine`, or on this computer for a
+    /// machine's session's work.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// A machine's session's goal as its card says it: this computer's hub
+    /// keeps no record of a machine's session.
+    #[serde(default)]
+    pub goal: Option<String>,
 }
 
 /// The facts a handoff is checked against, all read on the server.
@@ -517,7 +532,7 @@ mod tests {
         }
         assert_eq!(
             Refusal::Machine.to_string(),
-            "Continuing on a machine comes with group grants."
+            crate::memory::MACHINE_HANDOFF
         );
     }
 

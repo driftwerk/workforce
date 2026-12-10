@@ -12,7 +12,9 @@
 //! the goal, the git state) is redacted as the harvest's text is.
 //!
 //! On a hub that may be a machine's, every handoff is refused: the groups
-//! that bound a brief are kept by the Desk that drives it, not there.
+//! that bound a brief are kept by the Desk that drives it, which hands a
+//! machine's sessions' work on, and hands work to them
+//! ([`super::machine_handoff`]).
 
 use std::path::Path;
 use std::time::Duration;
@@ -48,6 +50,10 @@ const PASTE_WAIT: Duration = Duration::from_secs(120);
 /// Handoff's lineage as kept, and how long a preview waits for Desk's notes.
 pub(super) struct HandoffRun {
     pub(super) lineage: Mutex<Lineage>,
+    /// Handoffs to a machine whose session Desk is starting there, by that
+    /// session's id.
+    pub(super) to_machines:
+        Mutex<std::collections::HashMap<Uuid, super::machine_handoff::ToMachine>>,
     pub(super) wait: Mutex<Duration>,
     /// Held while a handoff is made: one at a time, so a work is never
     /// handed on twice.
@@ -58,6 +64,7 @@ impl Default for HandoffRun {
     fn default() -> Self {
         Self {
             lineage: Mutex::default(),
+            to_machines: Mutex::default(),
             wait: Mutex::new(crate::gist::WRITE_WITHIN),
             write: tokio::sync::Mutex::new(()),
         }
@@ -134,7 +141,7 @@ pub struct HandedOff {
 }
 
 /// "Handed over: the goal, 7 decisions … The rest can be searched."
-fn handed_over(i: &Included, search: bool) -> String {
+pub(super) fn handed_over(i: &Included, search: bool) -> String {
     let rest = match search {
         true => " The rest can be searched.",
         false => " Only the brief goes across.",
@@ -203,7 +210,7 @@ impl Desk {
 
     /// Whether session `id` is open: held here and not closed. A closed
     /// one isn't loaded at start, so it reads as gone.
-    fn is_open(&self, id: Uuid) -> bool {
+    pub(super) fn is_open(&self, id: Uuid) -> bool {
         self.0
             .state
             .lock()
@@ -493,7 +500,7 @@ impl Desk {
     }
 
     /// Whether `target` sessions started now have Desk's session tools.
-    fn has_tools(&self, target: Engine) -> bool {
+    pub(super) fn has_tools(&self, target: Engine) -> bool {
         let version = self.version_of(target);
         engine::session_caps(target, View::Terminal, version.as_deref(), false).line
             != Deliver::None
@@ -509,9 +516,9 @@ impl Desk {
     /// What a brief read under `group` holds of `r` for `target`, and the
     /// tokens it may take: read from `since` for a hand back.
     #[allow(clippy::too_many_arguments)]
-    async fn write_brief(
+    pub(super) async fn write_brief(
         &self,
-        r: &SessionRecord,
+        r: &Source,
         group: Option<&str>,
         target: Engine,
         content: Content,
@@ -523,7 +530,7 @@ impl Desk {
         let reader = Reader::Session {
             id: r.id,
             group: group.map(str::to_string),
-            project: self.project_of(r).await,
+            project: r.project.clone(),
             work: self.work_sessions(r.id),
         };
         let known = self.0.store.memory_groups().await?;
@@ -631,7 +638,7 @@ impl Desk {
         };
         let source = SourceInfo {
             engine: r.engine,
-            name: named(r).to_string(),
+            name: r.name.clone(),
             folder: r.cwd.clone(),
         };
         let caps = engine::caps(target, View::Terminal);
@@ -693,7 +700,7 @@ impl Desk {
 
     /// Whether Desk would note more of `id` than it has, without asking
     /// it to.
-    async fn notes_unwritten(&self, id: Uuid, group: Option<&str>) -> Result<bool, DeskError> {
+    pub(super) async fn notes_unwritten(&self, id: Uuid, group: Option<&str>) -> Result<bool, DeskError> {
         if !self.notes_allowed(id, group).await? {
             return Ok(false);
         }
@@ -702,7 +709,7 @@ impl Desk {
     }
 
     /// Whether `group`'s switches ask the person before each handoff.
-    async fn asks_each_time(&self, group: Option<&str>) -> Result<bool, DeskError> {
+    pub(super) async fn asks_each_time(&self, group: Option<&str>) -> Result<bool, DeskError> {
         let Some(g) = group else {
             return Ok(false);
         };
@@ -712,9 +719,12 @@ impl Desk {
 
     /// The facts, the target and what goes, for a handoff of `id` as `ask`
     /// asks; `ask` with what becomes of the source said.
-    async fn handoff_checked(&self, id: Uuid, ask: &Ask) -> Result<Checked, DeskError> {
+    pub(super) async fn handoff_checked(&self, id: Uuid, ask: &Ask) -> Result<Checked, DeskError> {
         if self.0.opts.memory.machine {
             return Err(DeskError::Conflict(crate::memory::MACHINE_HANDOFF.into()));
+        }
+        if let Some(m) = &ask.machine {
+            self.to_machine_asked(m, ask)?;
         }
         let r = self.load(id).await?;
         let target = self.handoff_target(id, ask).await?;
@@ -739,6 +749,11 @@ impl Desk {
         }));
         let (mut facts, back) = self.handoff_facts(&r, &ask, target).await;
         facts.memory_on = self.0.store.session_memory_on(id).await?.unwrap_or(true);
+        if let Some(m) = &ask.machine {
+            // The machine signs its engine in; Desk there says so if not.
+            facts.signed_in = true;
+            self.machine_takes(m, facts.source_group.as_deref())?;
+        }
         let content =
             rules::check(&facts, &ask).map_err(|why| DeskError::Conflict(why.to_string()))?;
         let since = match ask.back {
@@ -775,7 +790,7 @@ impl Desk {
         };
         let (b, budget) = self
             .write_brief(
-                &c.r,
+                &self.source_of(&c.r).await,
                 group,
                 c.target,
                 c.content,
@@ -835,6 +850,11 @@ impl Desk {
     /// continues it (or resumes the one it came from) with only a short
     /// prompt, its brief kept for it first.
     pub async fn handoff(&self, id: Uuid, ask: &Ask, by: By) -> Result<HandedOff, DeskError> {
+        if ask.machine.is_some() {
+            return Err(DeskError::Invalid(
+                "Desk starts the session on the machine: hand it on there from Desk.".into(),
+            ));
+        }
         let _one = self.0.handoff.write.lock().await;
         let c = self.handoff_checked(id, ask).await?;
         let group = c.facts.source_group.clone();
@@ -850,7 +870,7 @@ impl Desk {
         };
         let (b, _) = self
             .write_brief(
-                &c.r,
+                &self.source_of(&c.r).await,
                 group.as_deref(),
                 c.target,
                 c.content,
@@ -1005,7 +1025,7 @@ impl Desk {
     /// Refuses when any of `sessions` left the group `c` was checked in
     /// since: read again just before the lineage is written, so a move
     /// made meanwhile never takes a brief across groups.
-    fn still_in_group(&self, c: &Checked, sessions: &[Uuid]) -> Result<(), DeskError> {
+    pub(super) fn still_in_group(&self, c: &Checked, sessions: &[Uuid]) -> Result<(), DeskError> {
         let moved = sessions.iter().any(|s| {
             self.group_of_member(&session_item(*s))
                 .filter(|g| g != UNGROUPED)
@@ -1183,7 +1203,7 @@ impl Desk {
 
     /// What becomes of the session the work left, as `after` says; what
     /// the person should know when it couldn't be done.
-    fn source_after(&self, id: Uuid, after: After, by: &By) -> Option<String> {
+    pub(super) fn source_after(&self, id: Uuid, after: After, by: &By) -> Option<String> {
         let live = self.0.state.lock().live.contains_key(&id);
         if !live {
             return None;
@@ -1225,7 +1245,7 @@ impl Desk {
 
     /// Types `brief` into `id` once it is idle: a target without Desk's
     /// session tools has no other way to read it.
-    fn paste_brief(&self, id: Uuid, brief: String) {
+    pub(super) fn paste_brief(&self, id: Uuid, brief: String) {
         let desk = self.clone();
         tokio::spawn(async move {
             let ready = desk
@@ -1290,16 +1310,43 @@ impl Desk {
     }
 }
 
+/// What a brief is written of: a session here, or a machine's whose
+/// conversation Desk keeps here.
+pub(super) struct Source {
+    pub(super) id: Uuid,
+    pub(super) engine: Engine,
+    /// What the person calls it.
+    pub(super) name: String,
+    pub(super) cwd: String,
+    pub(super) goal: String,
+    /// Its project, as its rows here are stamped.
+    pub(super) project: String,
+}
+
+impl Desk {
+    /// `r` as a brief is written of it.
+    pub(super) async fn source_of(&self, r: &SessionRecord) -> Source {
+        Source {
+            id: r.id,
+            engine: r.engine,
+            name: named(r).to_string(),
+            cwd: r.cwd.clone(),
+            goal: r.goal.clone(),
+            project: self.project_of(r).await,
+        }
+    }
+}
+
 /// A handoff checked: its source, target, facts and what goes.
-struct Checked {
-    r: SessionRecord,
-    target: Engine,
-    facts: Facts,
-    content: Content,
+pub(super) struct Checked {
+    pub(super) r: SessionRecord,
+    pub(super) target: Engine,
+    pub(super) facts: Facts,
+    pub(super) content: Content,
     /// The session a hand back resumes.
     back: Option<SessionRecord>,
     /// As asked, with what becomes of the source said.
-    ask: Ask,
+    pub(super) ask: Ask,
     /// A hand back's: when this session was handed the work.
     since: Option<DateTime<Utc>>,
 }
@@ -1323,11 +1370,11 @@ async fn wrote(r: &SessionRecord) -> bool {
 }
 
 /// What the person calls `r`.
-fn named(r: &SessionRecord) -> &str {
+pub(super) fn named(r: &SessionRecord) -> &str {
     r.display_name.as_deref().unwrap_or(&r.name)
 }
 
 /// A fresh nonce for one brief's wrapping.
-fn nonce() -> String {
+pub(super) fn nonce() -> String {
     Uuid::new_v4().simple().to_string()[..16].to_string()
 }

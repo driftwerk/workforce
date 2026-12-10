@@ -824,6 +824,10 @@ struct Start {
     /// older than that), taken as carrying some when handed for a boss.
     #[serde(default, deserialize_with = "crate::model::present")]
     outside: Option<Option<String>>,
+    /// A session Desk starts here for work handed on from the person's own
+    /// computer, which keeps its brief for `id` ([`Desk::create_handed`]).
+    #[serde(default)]
+    handed: bool,
 }
 
 /// What a start handed for a boss whose hub didn't say what it carries in
@@ -853,8 +857,10 @@ async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>
                 .create_chosen_carrying(start.new, start.deps, start.outside.flatten())
                 .await
         }
+        (None, Some(id)) if start.handed => s.desk.create_handed(start.new, id).await,
         (None, Some(_)) => Err(DeskError::Invalid(
-            "Only a plan's ticket started for its boss names its session.".into(),
+            "Only a plan's ticket started for its boss, or work handed on, names its session."
+                .into(),
         )),
     }
     .map(Json)
@@ -1976,6 +1982,8 @@ struct HandoffParams {
     back: bool,
     #[serde(default)]
     goal_only: bool,
+    /// The machine it continues on, as Desk names it.
+    machine: Option<String>,
     /// Have Desk note what it hasn't of the session first (a model call):
     /// the dialog's preview asks it with `derive=1`, a prefetch doesn't.
     derive: Option<String>,
@@ -2012,6 +2020,7 @@ impl HandoffParams {
             place,
             back: self.back,
             goal_only: self.goal_only,
+            machine: self.machine.filter(|m| !m.is_empty()),
             ..Default::default()
         })
     }
@@ -2057,8 +2066,90 @@ async fn handoff(
         Ok(b) => b,
         Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
     };
+    match ask.machine {
+        // Desk starts it there, as the brief kept here says.
+        Some(_) => s
+            .desk
+            .handoff_to_machine(id, &ask, By::you())
+            .await
+            .map(Json)
+            .into_response(),
+        None => s
+            .desk
+            .handoff(id, &ask, By::you())
+            .await
+            .map(Json)
+            .into_response(),
+    }
+}
+
+/// Whether the session Desk started on a machine for a handoff started.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HandoffStarted {
+    session: Uuid,
+    started: bool,
+}
+
+/// Desk says whether the session it started on a machine for `id`'s
+/// handoff started: the work is handed on to it, or what was kept goes.
+async fn handoff_started(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path(id): Path<Uuid>,
+    body: Result<Json<HandoffStarted>, JsonRejection>,
+) -> Response {
+    guarded!(s, h, q);
+    let Json(b) = match body {
+        Ok(b) => b,
+        Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
+    };
     s.desk
-        .handoff(id, &ask, By::you())
+        .handoff_started(id, b.session, b.started)
+        .await
+        .map(|notes| Json(serde_json::json!({ "notes": notes })))
+        .into_response()
+}
+
+/// What continuing a machine's session on this computer would give.
+async fn machine_handoff_preview(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path((machine, id)): Path<(String, Uuid)>,
+    p: Result<Query<HandoffParams>, QueryRejection>,
+) -> Response {
+    guarded!(s, h, q);
+    let ask = match p
+        .map_err(|e| DeskError::Invalid(e.body_text()))
+        .and_then(|Query(p)| p.ask())
+    {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    s.desk
+        .machine_handoff_preview(&machine, id, &ask)
+        .await
+        .map(Json)
+        .into_response()
+}
+
+/// Continues a machine's session on this computer.
+async fn machine_handoff(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path((machine, id)): Path<(String, Uuid)>,
+    body: Result<Json<crate::handoff::Ask>, JsonRejection>,
+) -> Response {
+    guarded!(s, h, q);
+    let Json(ask) = match body {
+        Ok(b) => b,
+        Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
+    };
+    s.desk
+        .handoff_from_machine(&machine, id, &ask, By::you())
         .await
         .map(Json)
         .into_response()
@@ -2136,6 +2227,14 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
         .route(
             "/api/desk/sessions/{id}/handoff",
             get(handoff_preview).post(handoff),
+        )
+        .route(
+            "/api/desk/sessions/{id}/handoff/started",
+            post(handoff_started),
+        )
+        .route(
+            "/api/desk/machines/{machine}/sessions/{id}/handoff",
+            get(machine_handoff_preview).post(machine_handoff),
         )
         .route("/api/desk/sessions/{id}/lineage", get(session_lineage))
         .route("/api/desk/memory/items/{id}", patch(change_memory_item))

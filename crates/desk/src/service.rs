@@ -84,6 +84,9 @@ pub use knows_sync::Gather as KnowsGather;
 mod issues;
 mod lifecycle;
 mod line;
+mod machine_handoff;
+#[cfg(test)]
+mod machine_handoff_tests;
 mod machine_memory;
 #[cfg(test)]
 mod machine_memory_tests;
@@ -3903,6 +3906,19 @@ impl Desk {
             ..By::you()
         };
         self.start_session(new, None, None, Some(by), true, deps)
+            .await
+    }
+
+    /// Starts a session the person asked for in Desk, as the session `id`:
+    /// work handed on from the person's own computer, which kept its brief
+    /// for that id. An id Desk has, or had, is refused.
+    pub async fn create_handed(&self, new: NewSession, id: Uuid) -> Result<SessionView, DeskError> {
+        if id.is_nil() || self.0.store.get(id).await?.is_some() {
+            return Err(DeskError::Conflict(format!(
+                "the session {id} has started already"
+            )));
+        }
+        self.start_session(new, Some(id), None, Some(By::you()), true, false)
             .await
     }
 

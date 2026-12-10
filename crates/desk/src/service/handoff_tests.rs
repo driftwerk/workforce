@@ -25,8 +25,8 @@ const CLAUDE: &str = concat!(
     include_str!("../../fixtures/ledger/claude.jsonl"),
     include_str!("../../fixtures/memory/claude-more.jsonl")
 );
-const ACME: &str = "g-acme";
-const GLOBEX: &str = "g-globex";
+pub(super) const ACME: &str = "g-acme";
+pub(super) const GLOBEX: &str = "g-globex";
 
 /// A stand-in program that keeps what it was started with, each start on
 /// its own line, and says where a Codex app-server was told to listen.
@@ -66,7 +66,7 @@ fn serve_codex(dir: &Path) {
 
 /// What `name`'s stand-in was started with as a session, each start a
 /// line: its version and sign-in reads left out.
-fn started_with(dir: &Path, name: &str) -> String {
+pub(super) fn started_with(dir: &Path, name: &str) -> String {
     std::fs::read_to_string(dir.join(format!("{name}-args")))
         .unwrap_or_default()
         .lines()
@@ -93,7 +93,7 @@ fn session(dir: &Path, name: &str) -> crate::model::SessionRecord {
     r
 }
 
-async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+pub(super) async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
     for _ in 0..600 {
         if check().await {
             return;
@@ -132,12 +132,12 @@ async fn note(store: &DeskStore, session: Uuid, group: &str, source: Uuid, text:
         .unwrap();
 }
 
-struct World {
-    d: Desk,
-    store: DeskStore,
+pub(super) struct World {
+    pub(super) d: Desk,
+    pub(super) store: DeskStore,
     /// Acme's session, and Globex's.
-    acme: Uuid,
-    globex: Uuid,
+    pub(super) acme: Uuid,
+    pub(super) globex: Uuid,
     /// What the Floor's log was sent.
     logged: Arc<super::tests::Logged>,
     _cancel: tokio_util::sync::CancellationToken,
@@ -153,7 +153,7 @@ fn stand_ins(dir: &Path) -> super::Options {
 
 /// Desk with an Acme and a Globex session harvested, on this computer or
 /// (`machine`) a machine's engine, running stand-in CLIs.
-async fn world(pool: &workforce_postgres::PostgresPool, dir: &Path, machine: bool) -> World {
+pub(super) async fn world(pool: &workforce_postgres::PostgresPool, dir: &Path, machine: bool) -> World {
     DeskStore::migrate(pool).await.unwrap();
     let store = DeskStore::from_pool(pool.clone());
     let records = [session(dir, "acme-api"), session(dir, "globex-web")];
@@ -222,7 +222,7 @@ fn deriver() -> Arc<crate::memory::derive::fake::FakeDeriver> {
     Arc::new(d)
 }
 
-fn to(engine: Engine) -> Ask {
+pub(super) fn to(engine: Engine) -> Ask {
     Ask {
         engine: Some(engine),
         ..Ask::default()
@@ -358,12 +358,12 @@ async fn on_a_machines_engine_nothing_is_handed_on() {
             let e = w.d.handoff_preview(w.acme, &ask, false).await.unwrap_err();
             assert_eq!(
                 e.to_string(),
-                "Continuing on a machine comes with group grants."
+                crate::memory::MACHINE_HANDOFF
             );
             let e = w.d.handoff(w.acme, &ask, By::you()).await.unwrap_err();
             assert_eq!(
                 e.to_string(),
-                "Continuing on a machine comes with group grants."
+                crate::memory::MACHINE_HANDOFF
             );
         }
         assert!(started_with(dir.path(), "codex").is_empty());
@@ -371,7 +371,7 @@ async fn on_a_machines_engine_nothing_is_handed_on() {
             w.d.line_call(w.acme, "brief", &json!({}), None)
                 .await
                 .unwrap_err();
-        assert_eq!(e, "Continuing on a machine comes with group grants.");
+        assert_eq!(e, crate::memory::MACHINE_HANDOFF);
     })
     .await;
 }
