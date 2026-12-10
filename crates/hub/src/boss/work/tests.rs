@@ -336,8 +336,8 @@ pub(super) async fn what_is_refused_is_said(store: Arc<dyn BossStore>) {
 /// until it has passed.
 fn soon() -> (String, std::time::Duration) {
     (
-        when(Utc::now() + Duration::seconds(2)),
-        std::time::Duration::from_millis(2_100),
+        (Utc::now() + Duration::seconds(3)).to_rfc3339(),
+        std::time::Duration::from_millis(3_200),
     )
 }
 
@@ -635,9 +635,9 @@ mod postgres {
             let classic = Classic::read(&d, "desk").await.unwrap();
             let store = MemoryBossStore::default();
             let c = conversation(&store).await;
-            let brought = import(&store, &c, &classic).await.unwrap();
+            assert_eq!(import(&store, &c, &classic).await.unwrap(), 6);
             let items = store.items(c.id, false).await.unwrap();
-            assert!(brought >= 6 && brought == items.len(), "{items:#?}");
+            assert_eq!(items.len(), 6, "{items:#?}");
             let by = |title: &str| items.iter().find(|i| i.title == title).unwrap();
 
             let ask = by("Which branch should the fix go on?");
