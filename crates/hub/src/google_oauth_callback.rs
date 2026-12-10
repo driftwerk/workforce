@@ -3,7 +3,7 @@
 //! Completes the hub-hosted Google OAuth web-redirect flow initiated by the
 //! `google.setup(action='login')` tool. The handler:
 //!
-//! 1. Looks up the pending flow in the shared [`WebFlowStateStore`] by the
+//! 1. Looks up the pending flow in the shared [`OAuthStates`] by the
 //!    `state` query param. The entry carries the initiating user's id, the
 //!    chosen workspace, and the PKCE verifier.
 //! 2. Reads the OAuth client credentials (client_id, client_secret,
@@ -15,34 +15,26 @@
 //!    originating user on their next tool call.
 //! 5. Renders a minimal HTML success page directing the user back to Slack.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use tracing::{error, info};
+use workforce_oauth_client::OAuthStates;
 use workforce_skills::adapters::google::{
     api::build_http_client,
     oauth::{exchange_web_code, persist_tokens_at_user_scope, OAuthClientCreds},
-    web_flow::WebFlowStateStore,
 };
 
 use crate::gateway::GatewayState;
 use crate::vault::Vault;
 
-/// Process-wide shared store for in-flight Google OAuth web-redirect flows.
-///
-/// Lazily initialized on first access so both `GoogleSetupTool` (in
-/// `skill_loader`) and the callback handler here use the same instance
-/// without requiring explicit wiring at hub startup. Entries are ephemeral
-/// (10-minute TTL) so losing process state on restart only invalidates
-/// pending flows — the user re-runs `google.setup(action='login')`.
-pub fn google_web_flow_store() -> Arc<WebFlowStateStore> {
-    static STORE: OnceLock<Arc<WebFlowStateStore>> = OnceLock::new();
-    STORE
-        .get_or_init(|| Arc::new(WebFlowStateStore::new()))
-        .clone()
+/// In-flight Google OAuth web-redirect flows, shared by `GoogleSetupTool` (in
+/// `skill_loader`) and this callback on every hub instance.
+pub fn google_web_flow_store() -> OAuthStates {
+    crate::sign_in_state::oauth("google")
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,11 +78,18 @@ pub async fn google_oauth_callback(
         return failure("Callback was missing `code` or `state`");
     };
 
-    let Some(entry) = store.take(&state_token) else {
-        return failure(
-            "This login link has already been used or has expired. \
-             Ask the agent to start a fresh `google.setup(action='login')` flow.",
-        );
+    let entry = match store.take(&state_token).await {
+        Ok(Some(entry)) => entry,
+        Ok(None) => {
+            return failure(
+                "This login link has already been used or has expired. \
+                 Ask the agent to start a fresh `google.setup(action='login')` flow.",
+            );
+        }
+        Err(e) => {
+            error!(error = %e, "Google OAuth state lookup failed");
+            return failure("Could not verify the login state");
+        }
     };
 
     match complete_exchange(vault, &code, &entry.verifier, &entry.uid, &entry.workspace).await {

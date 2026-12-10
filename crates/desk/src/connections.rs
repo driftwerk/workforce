@@ -1,7 +1,10 @@
 //! What each connection to a service last said when it was checked
 //! (`desk` schema, V024; one per adapter instance since V064). The keys are in the hub's vault only: a row here
 //! holds the account a check named, its status and when, never a secret.
-//! `detail` reaches here already tokenised by the hub.
+//! `detail` reaches here already tokenised by the hub. And where each
+//! sign-in to a connection is (V107), for every hub instance to answer.
+
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
@@ -234,6 +237,122 @@ impl DeskStore {
             .await?;
         Ok(())
     }
+
+    /// Keeps sign-in `flow`, waited on for `ttl`; the ones past their time go.
+    pub async fn start_connection_flow(&self, flow: &ConnectionFlow, ttl: Duration) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute("DELETE FROM connection_flows WHERE until <= now()", &[])
+            .await?;
+        client
+            .execute(
+                "INSERT INTO connection_flows
+                   (id, person, connector, level, agent, instance, name, again, until)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(secs => $9))",
+                &[
+                    &flow.id,
+                    &flow.person,
+                    &flow.connector,
+                    &flow.level.as_str(),
+                    &flow.level.agent(),
+                    &flow.instance,
+                    &flow.name,
+                    &flow.again,
+                    &ttl.as_secs_f64(),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Sign-in `id`, while it is kept.
+    pub async fn connection_flow(&self, id: &str) -> Result<Option<ConnectionFlowNow>> {
+        let client = self.pool().get().await?;
+        let row = client
+            .query_opt(
+                "SELECT *, until > now() AS live FROM connection_flows WHERE id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(row.as_ref().map(connection_flow_now).transpose()?.flatten())
+    }
+
+    /// Ends sign-in `id` as `ended` while it is waited on (and is `person`'s,
+    /// when given), on connection `at` when given: the sign-in as it is
+    /// now, whoever ended it.
+    pub async fn end_connection_flow(
+        &self,
+        id: &str,
+        person: Option<&str>,
+        at: Option<(&Level, &str)>,
+        ended: &serde_json::Value,
+    ) -> Result<Option<ConnectionFlowNow>> {
+        let (level, agent, instance) = at.map_or((None, None, None), |(level, instance)| {
+            (Some(level.as_str()), Some(level.agent()), Some(instance))
+        });
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE connection_flows SET ended = $3, level = COALESCE($4, level),
+                   agent = COALESCE($5, agent), instance = COALESCE($6, instance)
+                 WHERE id = $1 AND ended IS NULL AND ($2::text IS NULL OR person = $2)",
+                &[&id, &person, ended, &level, &agent, &instance],
+            )
+            .await?;
+        let row = client
+            .query_opt(
+                "SELECT *, until > now() AS live FROM connection_flows
+                 WHERE id = $1 AND ($2::text IS NULL OR person = $2)",
+                &[&id, &person],
+            )
+            .await?;
+        Ok(row.as_ref().map(connection_flow_now).transpose()?.flatten())
+    }
+}
+
+/// A sign-in to a connection, as it was started (V107).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionFlow {
+    pub id: String,
+    pub person: String,
+    pub connector: String,
+    pub level: Level,
+    /// The instance it keeps, once known.
+    pub instance: Option<String>,
+    /// The name the person gave it, if any.
+    pub name: Option<String>,
+    /// It signs `instance` in again.
+    pub again: bool,
+}
+
+/// Where a sign-in is, as every hub instance sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionFlowNow {
+    pub flow: ConnectionFlow,
+    /// How it ended, as the hub put it; `None` while it is waited on.
+    pub ended: Option<serde_json::Value>,
+    /// Still within its time, by the database's clock.
+    pub live: bool,
+}
+
+fn connection_flow_now(row: &Row) -> Result<Option<ConnectionFlowNow>> {
+    let level: String = row.try_get("level")?;
+    let Some(level) = Level::of(&level, row.try_get("agent")?) else {
+        return Ok(None);
+    };
+    Ok(Some(ConnectionFlowNow {
+        flow: ConnectionFlow {
+            id: row.try_get("id")?,
+            person: row.try_get("person")?,
+            connector: row.try_get("connector")?,
+            level,
+            instance: row.try_get("instance")?,
+            name: row.try_get("name")?,
+            again: row.try_get("again")?,
+        },
+        ended: row.try_get("ended")?,
+        live: row.try_get("live")?,
+    }))
 }
 
 #[cfg(test)]
@@ -364,6 +483,91 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(store.connections("sarah").await.unwrap().len(), 1);
+        })
+        .await;
+    }
+
+    fn started(id: &str) -> ConnectionFlow {
+        ConnectionFlow {
+            id: id.into(),
+            person: "sarah".into(),
+            connector: "github".into(),
+            level: Level::All,
+            instance: None,
+            name: Some("Work".into()),
+            again: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_started_on_one_instance_is_seen_and_ended_on_another_once() {
+        with_test_pool(build_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            let (a, b) = (
+                DeskStore::from_pool(pool.clone()),
+                DeskStore::from_pool(pool),
+            );
+            let ttl = Duration::from_secs(900);
+            a.start_connection_flow(&started("f1"), ttl).await.unwrap();
+            let seen = b.connection_flow("f1").await.unwrap().unwrap();
+            assert_eq!(seen.flow, started("f1"));
+            assert_eq!((seen.ended, seen.live), (None, true));
+
+            let cancelled = serde_json::json!({ "state": "cancelled" });
+            assert!(
+                b.end_connection_flow("f1", Some("ben"), None, &cancelled)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "another person's"
+            );
+            let ended = b
+                .end_connection_flow("f1", Some("sarah"), None, &cancelled)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ended.ended.as_ref(), Some(&cancelled));
+
+            let connected = serde_json::json!({ "state": "connected", "account": "sarah" });
+            let agent = Level::Agent("allan".into());
+            let after = a
+                .end_connection_flow("f1", None, Some((&agent, "work")), &connected)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.ended, Some(cancelled), "it ended once");
+            assert_eq!((after.flow.level, after.flow.instance), (Level::All, None));
+
+            a.start_connection_flow(&started("f2"), ttl).await.unwrap();
+            let kept = b
+                .end_connection_flow("f2", None, Some((&agent, "work")), &connected)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.ended, Some(connected));
+            assert_eq!(kept.flow.level, agent);
+            assert_eq!(kept.flow.instance.as_deref(), Some("work"));
+            assert!(b.connection_flow("nope").await.unwrap().is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_past_its_time_is_not_live_and_goes_as_another_starts() {
+        with_test_pool(build_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            let store = DeskStore::from_pool(pool);
+            store
+                .start_connection_flow(&started("old"), Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(!store.connection_flow("old").await.unwrap().unwrap().live);
+            store
+                .start_connection_flow(&started("new"), Duration::from_secs(900))
+                .await
+                .unwrap();
+            assert!(store.connection_flow("old").await.unwrap().is_none());
+            assert!(store.connection_flow("new").await.unwrap().unwrap().live);
         })
         .await;
     }

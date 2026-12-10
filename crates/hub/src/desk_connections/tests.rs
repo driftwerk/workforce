@@ -5,6 +5,7 @@ use axum::extract::Form;
 use axum::routing::post as post_route;
 
 use super::*;
+use workforce_oauth_client::InMemorySignInStateStore;
 use workforce_skills::adapters::bank::model::CONSENT_DAYS;
 
 const SARAH: &str = "4f1c2d3e-0000-4000-8000-000000000001";
@@ -13,8 +14,19 @@ const BAD: &str = "lin_api_bad_key_9876543210";
 const GOOD2: &str = "lin_api_other_key_0123456789";
 const GH_GOOD: &str = "ghp_goodtoken0123456789abcdef";
 
+/// A sign-in as Desk's store keeps it: how it ended, and until when.
+type KeptFlow = (ConnectionFlow, Option<Value>, Instant);
+
 #[derive(Default)]
-struct Kept(Mutex<Vec<Checked>>);
+struct Kept(Mutex<Vec<Checked>>, Mutex<HashMap<String, KeptFlow>>);
+
+fn flow_now((flow, ended, until): &KeptFlow) -> ConnectionFlowNow {
+    ConnectionFlowNow {
+        flow: flow.clone(),
+        ended: ended.clone(),
+        live: *until > Instant::now(),
+    }
+}
 
 #[async_trait]
 impl Statuses for Kept {
@@ -80,6 +92,43 @@ impl Statuses for Kept {
             }
         }
         Ok(())
+    }
+    async fn start_connection_flow(
+        &self,
+        flow: &ConnectionFlow,
+        ttl: Duration,
+    ) -> eyre::Result<()> {
+        let now = Instant::now();
+        let mut flows = self.1.lock().unwrap();
+        flows.retain(|_, (_, _, until)| *until > now);
+        flows.insert(flow.id.clone(), (flow.clone(), None, now + ttl));
+        Ok(())
+    }
+    async fn connection_flow(&self, id: &str) -> eyre::Result<Option<ConnectionFlowNow>> {
+        Ok(self.1.lock().unwrap().get(id).map(flow_now))
+    }
+    async fn end_connection_flow(
+        &self,
+        id: &str,
+        person: Option<&str>,
+        at: Option<(&Level, &str)>,
+        ended: &Value,
+    ) -> eyre::Result<Option<ConnectionFlowNow>> {
+        let mut flows = self.1.lock().unwrap();
+        let Some(kept) = flows
+            .get_mut(id)
+            .filter(|(flow, _, _)| person.is_none_or(|p| flow.person == p))
+        else {
+            return Ok(None);
+        };
+        if kept.1.is_none() {
+            if let Some((level, instance)) = at {
+                kept.0.level = level.clone();
+                kept.0.instance = Some(instance.to_string());
+            }
+            kept.1 = Some(ended.clone());
+        }
+        Ok(Some(flow_now(kept)))
     }
 }
 
@@ -441,7 +490,24 @@ struct Hub {
     kept: Arc<Kept>,
     github: Arc<Github>,
     crew: Arc<Crew>,
+    sign_ins: Arc<InMemorySignInStateStore>,
     c: Arc<Connections>,
+}
+
+impl Hub {
+    /// Another hub instance beside this one: the same vaults, Desk store
+    /// and sign-in state, its own sign-ins in memory.
+    async fn twin(&self) -> Arc<Connections> {
+        Arc::new(Connections::new(
+            Some(Arc::clone(&self.global)),
+            self.crew.clone(),
+            self.kept.clone(),
+            services(Arc::clone(&self.github)).await,
+            Some("Iv1.driftwerk".into()),
+            "127.0.0.1:1".into(),
+            self.sign_ins.clone(),
+        ))
+    }
 }
 
 async fn hub() -> Hub {
@@ -452,6 +518,7 @@ async fn hub() -> Hub {
     let github = Arc::new(Github::default());
     *github.outcome.lock().unwrap() = "token";
     let crew = Arc::new(Crew::default());
+    let sign_ins = Arc::new(InMemorySignInStateStore::default());
     *crew.agents.lock().unwrap() = vec![
         Agent {
             id: "allan".into(),
@@ -473,6 +540,7 @@ async fn hub() -> Hub {
         services(Arc::clone(&github)).await,
         Some("Iv1.driftwerk".into()),
         "127.0.0.1:1".into(),
+        sign_ins.clone(),
     ));
     Hub {
         _dir: dir,
@@ -482,6 +550,7 @@ async fn hub() -> Hub {
         kept,
         github,
         crew,
+        sign_ins,
         c,
     }
 }
@@ -1700,6 +1769,7 @@ fn a_moved_connection_still_loads() {
         Services::live(),
         None,
         String::new(),
+        Arc::new(InMemorySignInStateStore::default()),
     );
     runtime.block_on(c.migrate(SARAH));
     assert!(global.get(&mine(&ws("default", "api_key"))).is_some());
@@ -1897,6 +1967,34 @@ async fn a_github_sign_in_turned_down_or_cancelled_keeps_nothing() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(h.c.flow(SARAH, &started.flow), Some(FlowState::Cancelled));
     assert!(keys(&h.global).is_empty());
+}
+
+/// Two hub instances behind one address: a sign-in started on one is seen
+/// and cancelled on the other, and the one polling GitHub keeps nothing.
+#[tokio::test]
+async fn a_github_sign_in_is_seen_and_cancelled_on_another_hub_instance() {
+    let h = hub().await;
+    *h.github.outcome.lock().unwrap() = "pending";
+    let other = h.twin().await;
+    let started = h.c.start(SARAH, "github", None, "all", None).await.unwrap();
+    assert_eq!(
+        other.flow_anywhere(SARAH, &started.flow).await,
+        Some(FlowState::Waiting)
+    );
+    assert_eq!(
+        other.flow_anywhere("someone-else", &started.flow).await,
+        None
+    );
+    assert!(!other.cancel_anywhere("someone-else", &started.flow).await);
+    assert!(other.cancel_anywhere(SARAH, &started.flow).await);
+    *h.github.outcome.lock().unwrap() = "token";
+    assert_eq!(settled(&h, &started.flow).await, FlowState::Cancelled);
+    assert_eq!(
+        other.flow_anywhere(SARAH, &started.flow).await,
+        Some(FlowState::Cancelled)
+    );
+    assert!(keys(&h.global).is_empty());
+    assert_eq!(other.flow_anywhere(SARAH, "no-such-sign-in").await, None);
 }
 
 #[tokio::test]
@@ -3750,7 +3848,7 @@ mod setups {
         );
         assert!(keys(&h.allan).is_empty());
         let url = approving.now.url.unwrap();
-        let pending = h.c.take_pending(&state_of(&url)).unwrap();
+        let pending = h.c.take_pending(&state_of(&url)).await.unwrap().unwrap();
         h.c.complete(pending, "work").await.unwrap();
         let done = card_shows(&s, &started.id, NowKind::Connected).await;
         assert_eq!(done.connected.unwrap().account, "work@acme.example");
@@ -3863,6 +3961,8 @@ mod setups {
         let approving = card_shows(&s, &id, NowKind::Approve).await;
         let pending =
             h.c.take_pending(&state_of(&approving.now.url.unwrap()))
+                .await
+                .unwrap()
                 .unwrap();
         h.c.complete(pending, "harbor").await.unwrap();
         card_shows(&s, &id, NowKind::Connected).await;
@@ -4638,6 +4738,8 @@ mod apps {
     async fn signs_in(h: &Hub, started: &Started, code: &str) -> Result<String, String> {
         let pending =
             h.c.take_pending(&state_of(started.url.as_deref().unwrap()))
+                .await
+                .unwrap()
                 .unwrap();
         h.c.complete(pending, code).await
     }
@@ -5025,6 +5127,46 @@ mod apps {
         assert_eq!(keys(&h.global).len(), 2, "only the app");
     }
 
+    /// The service may send the person back to another hub instance: it
+    /// completes the sign-in the first started, and both see it connected.
+    #[tokio::test]
+    async fn a_sign_in_started_on_one_hub_instance_completes_on_another() {
+        let h = hub().await;
+        h.c.keep_app(SARAH, "google", &GOOGLE_ID, &GOOGLE_SECRET)
+            .await
+            .unwrap();
+        let started =
+            h.c.start(SARAH, "google", Some("Work"), "agent", Some("allan"))
+                .await
+                .unwrap();
+        let state = state_of(started.url.as_deref().unwrap());
+        let other = h.twin().await;
+        let pending = other.take_pending(&state).await.unwrap().unwrap();
+        assert!(
+            h.c.take_pending(&state).await.unwrap().is_none(),
+            "once, anywhere"
+        );
+        assert_eq!(
+            other.complete(pending, "work").await.unwrap(),
+            "Google is connected as work@acme.example."
+        );
+        let connected = Some(FlowState::Connected {
+            account: "work@acme.example".into(),
+        });
+        assert_eq!(h.c.flow_anywhere(SARAH, &started.flow).await, connected);
+        assert_eq!(
+            h.c.flow(SARAH, &started.flow),
+            connected,
+            "the first follows"
+        );
+        assert_eq!(
+            h.allan
+                .get(&mine("skills/google/workspaces/default/email"))
+                .as_deref(),
+            Some("work@acme.example")
+        );
+    }
+
     #[tokio::test]
     async fn the_callback_takes_desk_state_and_leaves_agent_flows() {
         let h = hub().await;
@@ -5032,10 +5174,15 @@ mod apps {
             .await
             .unwrap();
         let started = h.c.start(SARAH, "google", None, "all", None).await.unwrap();
-        assert!(h.c.take_pending("an-agents-own-state").is_none());
+        assert!(h
+            .c
+            .take_pending("an-agents-own-state")
+            .await
+            .unwrap()
+            .is_none());
         let state = state_of(started.url.as_deref().unwrap());
-        assert!(h.c.take_pending(&state).is_some());
-        assert!(h.c.take_pending(&state).is_none(), "once");
+        assert!(h.c.take_pending(&state).await.unwrap().is_some());
+        assert!(h.c.take_pending(&state).await.unwrap().is_none(), "once");
     }
 
     #[tokio::test]

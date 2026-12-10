@@ -23,7 +23,7 @@ use workforce_common::settings::SecretStore;
 
 use super::oauth::{self, DevicePollOutcome, LoginOptions, OAuthClientCreds};
 use super::token_store;
-use super::web_flow::WebFlowStateStore;
+use workforce_oauth_client::{OAuthStates, StateEntry};
 
 /// Upper bound on how long a single `login_poll` call blocks. Stays well
 /// under typical LLM tool-call timeouts (~60s+) while giving the user time
@@ -33,7 +33,7 @@ const POLL_BUDGET: Duration = Duration::from_secs(25);
 /// Agent-callable setup tool, modelled after `email.setup`.
 pub struct GoogleSetupTool {
     store: Arc<dyn SecretStore>,
-    web_flow_store: Option<Arc<WebFlowStateStore>>,
+    web_flow_store: Option<OAuthStates>,
 }
 
 impl GoogleSetupTool {
@@ -47,7 +47,7 @@ impl GoogleSetupTool {
     /// Enable the hub-hosted web-redirect flow. When both this store is set
     /// and `skills/google/oauth_client/redirect_uri` is present in the vault,
     /// `action='login'` emits an authorization URL instead of a device code.
-    pub fn with_web_flow_store(mut self, store: Arc<WebFlowStateStore>) -> Self {
+    pub fn with_web_flow_store(mut self, store: OAuthStates) -> Self {
         self.web_flow_store = Some(store);
         self
     }
@@ -164,7 +164,9 @@ impl GoogleSetupTool {
         if let (Some(ref redirect_uri), Some(ref web_store)) =
             (&creds.redirect_uri, &self.web_flow_store)
         {
-            return self.start_web_login(workspace, &creds, redirect_uri, web_store);
+            return self
+                .start_web_login(workspace, &creds, redirect_uri, web_store)
+                .await;
         }
 
         let http = super::api::build_http_client()?;
@@ -225,12 +227,12 @@ impl GoogleSetupTool {
         }
     }
 
-    fn start_web_login(
+    async fn start_web_login(
         &self,
         workspace: &str,
         creds: &OAuthClientCreds,
         redirect_uri: &str,
-        web_store: &Arc<WebFlowStateStore>,
+        web_store: &OAuthStates,
     ) -> Result<serde_json::Value> {
         let uid = workforce_agent::runner::CURRENT_USER_ID
             .try_with(Clone::clone)
@@ -241,17 +243,22 @@ impl GoogleSetupTool {
                 )
             })?;
         let started = oauth::start_web_flow(creds, redirect_uri);
-        web_store.insert(
-            started.state.clone(),
-            uid,
-            workspace.to_string(),
-            started.verifier,
-        );
+        web_store
+            .put(
+                &started.state,
+                &StateEntry {
+                    provider: "google".to_string(),
+                    uid,
+                    workspace: workspace.to_string(),
+                    verifier: started.verifier,
+                },
+            )
+            .await?;
         Ok(json!({
             "status": "pending_authorization",
             "workspace": workspace,
             "authorization_url": started.authorization_url,
-            "expires_in_seconds": super::web_flow::STATE_TTL.as_secs(),
+            "expires_in_seconds": web_store.ttl().as_secs(),
             "next_step": format!(
                 "Give the user this URL to open in their browser: {}. They'll sign into the Google account they want to connect and grant access; the hub will capture the result automatically. Then call google.setup(action='login_poll', workspace='{}') — it will return 'authorized' once the tokens land.",
                 started.authorization_url, workspace

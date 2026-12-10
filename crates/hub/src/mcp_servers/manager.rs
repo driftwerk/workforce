@@ -6,7 +6,7 @@
 //!
 //! Owned per-`AgentService`. Holds the live in-memory
 //! [`McpServerRegistry`] (the spawned servers) plus shared
-//! `Arc<dyn McpServerStore>` and `Arc<dyn OAuthStateStore>` so its
+//! `Arc<dyn McpServerStore>` and [`OAuthStates`] so its
 //! mutations survive restarts.
 //!
 //! Three install paths funnel through [`Self::install`]:
@@ -38,7 +38,8 @@ use workforce_common::settings::{DiscoveredMetadata, McpAuthConfig, McpConfig, M
 use workforce_mcp_client::{McpToolDef, ToolNameInfo, ToolNameSurvey};
 use workforce_mcp_store::{InstalledVia, McpServerRecord, McpServerStore};
 use workforce_oauth_client::{
-    discover, register_client, ClientRegistrationRequest, OAuthClient, OAuthStateStore, LAPSED_AT,
+    discover, register_client, ClientRegistrationRequest, OAuthClient, OAuthStates, StateEntry,
+    LAPSED_AT,
 };
 
 use super::access::{render_sign_ins, McpToolAccess};
@@ -149,7 +150,7 @@ pub struct McpServerManager {
     tools: Arc<ToolRegistry>,
     agent_vault: Option<Arc<Vault>>,
     global_vault: Option<Arc<Vault>>,
-    oauth_state: Arc<dyn OAuthStateStore>,
+    oauth_state: OAuthStates,
     cost: Option<Arc<CostTracker>>,
     http: Arc<reqwest::Client>,
 }
@@ -263,7 +264,7 @@ impl McpServerManager {
         tools: Arc<ToolRegistry>,
         agent_vault: Option<Arc<Vault>>,
         global_vault: Option<Arc<Vault>>,
-        oauth_state: Arc<dyn OAuthStateStore>,
+        oauth_state: OAuthStates,
         cost: Option<Arc<CostTracker>>,
         http: Arc<reqwest::Client>,
     ) -> Arc<Self> {
@@ -914,19 +915,22 @@ impl McpServerManager {
         // resolve back to this server (the OAuth provider name
         // alone wouldn't tell us which install to wire tokens for).
         self.oauth_state
-            .insert(
-                started.state.clone(),
-                format!("mcp:{server_id}:{provider}"),
-                uid.to_string(),
-                self.agent_id.clone(),
-                started.verifier,
+            .put(
+                &started.state,
+                &StateEntry {
+                    provider: format!("mcp:{server_id}:{provider}"),
+                    uid: uid.to_string(),
+                    workspace: self.agent_id.clone(),
+                    verifier: started.verifier,
+                },
             )
+            .await
             .map_err(|e| eyre!("persisting OAuth state for `{server_id}`: {e}"))?;
         Ok(AuthorizeStart {
             server_id: server_id.to_string(),
             provider,
             authorization_url: started.authorization_url,
-            expires_in_secs: workforce_oauth_client::STATE_TTL.as_secs(),
+            expires_in_secs: self.oauth_state.ttl().as_secs(),
         })
     }
 
@@ -938,7 +942,7 @@ impl McpServerManager {
     /// covers the "install returned NeedsCredentials, then user
     /// authorised" path.
     ///
-    /// Callers who already hold a [`workforce_oauth_client::StateEntry`]
+    /// Callers who already hold a [`StateEntry`]
     /// (e.g. the axum callback route) should use
     /// [`Self::complete_with_entry`] instead so the state is consumed
     /// exactly once.
@@ -946,6 +950,7 @@ impl McpServerManager {
         let entry = self
             .oauth_state
             .take(state)
+            .await
             .map_err(|e| eyre!("retrieving OAuth state: {e}"))?
             .ok_or_else(|| eyre!("OAuth state `{state}` is unknown or expired"))?;
         self.complete_with_entry(entry, code).await
@@ -954,13 +959,9 @@ impl McpServerManager {
     /// Same as [`Self::authorize_complete`] but takes an
     /// already-consumed `StateEntry` directly. The callback route
     /// uses this to consume the state from the shared
-    /// `OAuthStateStore` exactly once, then dispatch to the right
+    /// [`OAuthStates`] exactly once, then dispatch to the right
     /// per-agent manager.
-    pub async fn complete_with_entry(
-        &self,
-        entry: workforce_oauth_client::StateEntry,
-        code: &str,
-    ) -> Result<String> {
+    pub async fn complete_with_entry(&self, entry: StateEntry, code: &str) -> Result<String> {
         if entry.workspace != self.agent_id {
             return Err(eyre!(
                 "OAuth state belongs to a different agent (`{}`)",
@@ -1254,7 +1255,7 @@ fn persist_tokens(
 }
 
 /// Decode the composite `provider` string we stuff into the
-/// `OAuthStateStore` on `authorize_start`. Format: `mcp:<id>:<provider>`.
+/// [`OAuthStates`] on `authorize_start`. Format: `mcp:<id>:<provider>`.
 fn parse_state_provider(s: &str) -> Result<(String, String)> {
     let mut parts = s.splitn(3, ':');
     let kind = parts.next().unwrap_or("");

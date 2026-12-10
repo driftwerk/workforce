@@ -17,7 +17,7 @@ use workforce_hub::hosts::McpHost;
 use workforce_hub::mcp_servers::{McpServerManager, McpToolAccess, ShadowSettings};
 use workforce_hub::vault::Vault;
 use workforce_mcp_store::{InstalledVia, McpServerStore};
-use workforce_oauth_client::InMemoryOAuthStateStore;
+use workforce_oauth_client::{InMemorySignInStateStore, OAuthStates, STATE_TTL};
 
 fn json_response(id: u64, result: Value) -> ResponseTemplate {
     ResponseTemplate::new(200)
@@ -109,8 +109,11 @@ fn fixture() -> Fixture {
     let tools = Arc::new(ToolRegistry::new());
     let store: Arc<dyn McpServerStore> =
         Arc::new(workforce_mcp_store::sqlite::SqliteMcpServerStore::in_memory().unwrap());
-    let oauth_state: Arc<dyn workforce_oauth_client::OAuthStateStore> =
-        Arc::new(InMemoryOAuthStateStore::default());
+    let oauth_state = OAuthStates::new(
+        Arc::new(InMemorySignInStateStore::default()),
+        "mcp",
+        STATE_TTL,
+    );
     let manager = McpServerManager::new(
         "test-agent",
         store,

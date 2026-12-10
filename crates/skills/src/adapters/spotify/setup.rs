@@ -1,7 +1,7 @@
 //! Agent-facing OAuth driver for the Spotify skill.
 //!
 //! Onboarding is two tool calls: `login` returns an authorization URL and
-//! records pending state in the shared [`OAuthStateStore`]; the hub callback
+//! records pending state in the shared [`OAuthStates`]; the hub callback
 //! exchanges the code and persists tokens; `login_poll` reports `authorized`
 //! once they land.
 
@@ -12,7 +12,7 @@ use eyre::{eyre, Result};
 use serde_json::{json, Value};
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::settings::SecretStore;
-use workforce_oauth_client::{OAuthClient, OAuthStateStore, STATE_TTL};
+use workforce_oauth_client::{OAuthClient, OAuthStates, StateEntry};
 
 use super::client::build_http_client;
 use super::provider::SpotifyProvider;
@@ -62,7 +62,7 @@ pub(super) fn input_schema() -> Value {
 
 pub struct SpotifySetupTool {
     store: Arc<dyn SecretStore>,
-    state_store: Option<Arc<dyn OAuthStateStore>>,
+    state_store: Option<OAuthStates>,
 }
 
 impl SpotifySetupTool {
@@ -76,12 +76,12 @@ impl SpotifySetupTool {
     /// The hub supplies the shared state store; without it there is no
     /// callback to come back to, so `login` is refused rather than handing out
     /// a URL that leads nowhere.
-    pub fn with_state_store(mut self, store: Arc<dyn OAuthStateStore>) -> Self {
+    pub fn with_state_store(mut self, store: OAuthStates) -> Self {
         self.state_store = Some(store);
         self
     }
 
-    fn action_login(&self) -> Result<Value> {
+    async fn action_login(&self) -> Result<Value> {
         let creds = read_client_creds(self.store.as_ref())?;
         let redirect_uri = creds.redirect_uri.clone().ok_or_else(|| {
             eyre!(
@@ -104,18 +104,22 @@ impl SpotifySetupTool {
         let http = build_http_client()?;
         let oauth = OAuthClient::new(Arc::new(SpotifyProvider::new()), creds, http);
         let started = oauth.start_web_flow(&redirect_uri, &[]);
-        state_store.insert(
-            started.state.clone(),
-            "spotify".to_string(),
-            uid,
-            ACCOUNT.to_string(),
-            started.verifier,
-        )?;
+        state_store
+            .put(
+                &started.state,
+                &StateEntry {
+                    provider: "spotify".to_string(),
+                    uid,
+                    workspace: ACCOUNT.to_string(),
+                    verifier: started.verifier,
+                },
+            )
+            .await?;
 
         Ok(json!({
             "status": "pending_authorization",
             "authorization_url": started.authorization_url,
-            "expires_in_seconds": STATE_TTL.as_secs(),
+            "expires_in_seconds": state_store.ttl().as_secs(),
             "next_step": format!(
                 "Give the user this URL to open in their browser: {}. They sign in to Spotify \
                  and approve; the hub captures the result automatically. Then call \
@@ -195,7 +199,7 @@ impl Tool for SpotifySetupTool {
     async fn execute(&self, input: Value) -> Result<ToolResult> {
         let start = std::time::Instant::now();
         let result = match input["action"].as_str().unwrap_or("") {
-            "login" => self.action_login(),
+            "login" => self.action_login().await,
             "login_poll" => Ok(self.action_login_poll()),
             "logout" => self.action_logout(),
             "status" => Ok(self.action_status()),

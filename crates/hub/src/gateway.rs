@@ -990,8 +990,8 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         // OIDC SSO — only functional when an OIDC provider is configured.
         .route("/api/auth/oidc/login", get(oidc_login))
         .route("/api/auth/oidc/callback", get(oidc_callback))
-        // Google OAuth web-redirect callback — shares a process-wide
-        // `OnceLock` store with `GoogleSetupTool` via `google_web_flow_store()`.
+        // Google OAuth web-redirect callback — shares the hub's sign-in state
+        // store with `GoogleSetupTool` via `google_web_flow_store()`.
         // Only reachable in practice when `skills/google/oauth_client/redirect_uri`
         // is set in the vault; otherwise the agent uses device flow and never
         // creates entries in the store.
@@ -999,8 +999,8 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             "/api/auth/google/callback",
             get(crate::google_oauth_callback::google_oauth_callback),
         )
-        // FreeAgent OAuth web-redirect callback — shares a process-wide
-        // `OnceLock` store with `FreeAgentSetupTool` via `freeagent_state_store()`.
+        // FreeAgent OAuth web-redirect callback — shares the hub's sign-in
+        // state store with `FreeAgentSetupTool` via `freeagent_state_store()`.
         .route(
             "/api/auth/freeagent/callback",
             get(crate::freeagent_oauth_callback::freeagent_oauth_callback),
@@ -14925,7 +14925,13 @@ async fn oidc_login(
             Json(serde_json::json!({"error": "OIDC not configured"})),
         )
     })?;
-    let url = provider.initiate().await;
+    let url = provider.initiate().await.map_err(|e| {
+        warn!(error = %format!("{e:#}"), "OIDC login: initiate() failed");
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "OIDC login could not start"})),
+        )
+    })?;
     Ok(Json(
         serde_json::json!({ "authorization_url": url.as_str() }),
     ))

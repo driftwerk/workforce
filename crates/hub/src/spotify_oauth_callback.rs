@@ -3,7 +3,7 @@
 //! Completes the hub-hosted Spotify OAuth web-redirect flow started by the
 //! `spotify.setup(action='login')` tool. The handler:
 //!
-//! 1. Looks up the pending flow in the shared [`OAuthStateStore`] by `state`.
+//! 1. Looks up the pending flow in the shared [`OAuthStates`] by `state`.
 //! 2. Reads the OAuth client credentials through a per-user view of the vault,
 //!    so the resolution chain matches what the setup tool used at auth-URL time.
 //! 3. Exchanges the authorization code for tokens.
@@ -11,14 +11,14 @@
 //!    `LayeredUserVault` resolves for that user on their next tool call.
 //! 5. Renders a minimal HTML page.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use tracing::{error, info};
 use workforce_common::settings::VaultActor;
-use workforce_oauth_client::{InMemoryOAuthStateStore, OAuthClient, OAuthStateStore, StoredTokens};
+use workforce_oauth_client::{OAuthClient, OAuthStates, StoredTokens};
 use workforce_skills::adapters::spotify::client::build_http_client;
 use workforce_skills::adapters::spotify::provider::SpotifyProvider;
 use workforce_skills::adapters::spotify::read_client_creds;
@@ -28,14 +28,10 @@ use crate::gateway::GatewayState;
 use crate::user_config::UserAwareVault;
 use crate::vault::Vault;
 
-/// Process-wide store for in-flight Spotify OAuth flows, shared by the
-/// `spotify.setup` tool and this callback. Entries are ephemeral, so a restart
-/// only invalidates logins that were mid-flight.
-pub fn spotify_state_store() -> Arc<dyn OAuthStateStore> {
-    static STORE: OnceLock<Arc<dyn OAuthStateStore>> = OnceLock::new();
-    STORE
-        .get_or_init(|| Arc::new(InMemoryOAuthStateStore::new()))
-        .clone()
+/// In-flight Spotify OAuth flows, shared by the `spotify.setup` tool and
+/// this callback on every hub instance.
+pub fn spotify_state_store() -> OAuthStates {
+    crate::sign_in_state::oauth("spotify")
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,7 +62,7 @@ pub async fn spotify_oauth_callback(
         return failure("Callback was missing `code` or `state`");
     };
 
-    let entry = match spotify_state_store().take(&state_token) {
+    let entry = match spotify_state_store().take(&state_token).await {
         Ok(Some(entry)) => entry,
         Ok(None) => {
             return failure(

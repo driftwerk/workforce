@@ -513,10 +513,9 @@ pub struct WorkforceConfig {
     /// On by default; only the person's own turns with the agent read it.
     #[serde(default)]
     pub desk_knows: DeskKnowsConfig,
-    /// OAuth pending-redirect state store. Default in-memory works
-    /// for restart-stable flows; sqlite persists across restarts so a
-    /// UI-initiated MCP install can complete its OAuth callback even
-    /// if the hub bounced between authorise-click and vendor-callback.
+    /// Where pending sign-in state is kept on a hub without Postgres: in
+    /// memory, or in SQLite across restarts. With Postgres on, every hub
+    /// instance shares it there.
     #[serde(default, rename = "oauth_state")]
     pub oauth_state: OAuthStateStoreConfig,
     /// `/cc` Claude Code chat configuration.
@@ -5412,15 +5411,16 @@ fn default_mcp_store_backend() -> String {
     "sqlite".to_string()
 }
 
-/// OAuth state store backend selector.
+/// Pending sign-in state (OIDC login, OAuth setups, MCP servers, Desk
+/// Connections) on a hub without Postgres. With `[postgres]` on and a vault
+/// key to seal with, it is kept there for every hub instance to share, and
+/// this is not read.
 ///
-/// `"memory"` (default) keeps pending redirect state in-process —
-/// fine for the original Google adapter where the user typically
-/// completes the redirect in the same hub run.
+/// `"memory"` (default) keeps it in-process: a sign-in completes on the
+/// hub run that started it.
 ///
-/// `"sqlite"` persists pending state to `oauth_state.db` under the
-/// hub's data dir so a UI-initiated MCP-install OAuth flow can
-/// complete its callback even if the hub bounced in between.
+/// `"sqlite"` keeps it in `oauth_state.db` under the hub's data dir, so a
+/// sign-in completes even if the hub restarted in between.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthStateStoreConfig {
     /// Backend: `"memory"` (default) or `"sqlite"`.

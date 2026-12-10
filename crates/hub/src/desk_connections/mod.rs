@@ -20,7 +20,7 @@
 //!   …/{connector}/{connection}/approve` signs a connection in again,
 //!   keeping its name and its agents' choice of it.
 //! - `GET|DELETE /api/desk/connection-flows/{flow}`: a sign-in's progress,
-//!   or cancelling it.
+//!   or cancelling it, on whichever hub instance started it.
 //! - `GET /api/desk/agents/{agent}/documents`: `{path}`, the agent's
 //!   documents folder.
 //! - `POST …/{connector}/test` `{level, agent?}` and `DELETE
@@ -58,7 +58,8 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 use uuid::Uuid;
 use workforce_common::settings::{VaultActor, VaultSource};
-use workforce_desk::connections::{Checked, Level, Status};
+use workforce_desk::connections::{Checked, ConnectionFlow, ConnectionFlowNow, Level, Status};
+use workforce_oauth_client::{SignInStateStore, SignInStates};
 
 use crate::gateway::{resolve_caller_context, AuthFailure, GatewayState};
 use crate::vault::{Vault, VaultOp};
@@ -204,7 +205,8 @@ pub trait Agents: Send + Sync {
     }
 }
 
-/// Where what a check found is kept.
+/// Where what a check found is kept, and where each sign-in is, for every
+/// hub instance to read.
 #[async_trait]
 pub trait Statuses: Send + Sync {
     async fn all(&self, person: &str) -> eyre::Result<Vec<Checked>>;
@@ -226,6 +228,18 @@ pub trait Statuses: Send + Sync {
         from: &str,
         to: &str,
     ) -> eyre::Result<()>;
+    async fn start_connection_flow(&self, flow: &ConnectionFlow, ttl: Duration)
+        -> eyre::Result<()>;
+    async fn connection_flow(&self, id: &str) -> eyre::Result<Option<ConnectionFlowNow>>;
+    /// Ends sign-in `id` as `ended` while it is waited on (and is `person`'s,
+    /// when given), on connection `at` when given: the sign-in as it is now.
+    async fn end_connection_flow(
+        &self,
+        id: &str,
+        person: Option<&str>,
+        at: Option<(&Level, &str)>,
+        ended: &Value,
+    ) -> eyre::Result<Option<ConnectionFlowNow>>;
 }
 
 #[async_trait]
@@ -257,6 +271,27 @@ impl Statuses for workforce_desk::Desk {
     ) -> eyre::Result<()> {
         self.store()
             .move_connection(connector, level, person, from, to)
+            .await
+    }
+    async fn start_connection_flow(
+        &self,
+        flow: &ConnectionFlow,
+        ttl: Duration,
+    ) -> eyre::Result<()> {
+        self.store().start_connection_flow(flow, ttl).await
+    }
+    async fn connection_flow(&self, id: &str) -> eyre::Result<Option<ConnectionFlowNow>> {
+        self.store().connection_flow(id).await
+    }
+    async fn end_connection_flow(
+        &self,
+        id: &str,
+        person: Option<&str>,
+        at: Option<(&Level, &str)>,
+        ended: &Value,
+    ) -> eyre::Result<Option<ConnectionFlowNow>> {
+        self.store()
+            .end_connection_flow(id, person, at, ended)
             .await
     }
 }
@@ -436,7 +471,7 @@ pub struct Disconnected {
 }
 
 /// Where a sign-in is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum FlowState {
     Waiting,
@@ -444,6 +479,36 @@ pub enum FlowState {
     Cancelled,
     Expired,
     Failed { error: String },
+}
+
+/// Where a sign-in kept for every hub instance is.
+fn state_of(now: &ConnectionFlowNow) -> FlowState {
+    match &now.ended {
+        None if now.live => FlowState::Waiting,
+        None => FlowState::Expired,
+        Some(ended) => {
+            serde_json::from_value(ended.clone()).unwrap_or_else(|_| FlowState::Failed {
+                error: "Desk couldn't read how the sign-in ended".into(),
+            })
+        }
+    }
+}
+
+/// Ends `person`'s sign-in `flow` as cancelled for every hub instance,
+/// unless it ended already: the sign-in as it is now, if there is one and
+/// it could be ended.
+async fn cancel_shared(
+    statuses: &dyn Statuses,
+    person: &str,
+    flow: &str,
+) -> Option<ConnectionFlowNow> {
+    let cancelled = serde_json::to_value(FlowState::Cancelled).expect("a sign-in's state is JSON");
+    statuses
+        .end_connection_flow(flow, Some(person), None, &cancelled)
+        .await
+        .inspect_err(|e| warn!(error = %format!("{e:#}"), "a cancelled sign-in couldn't be ended for every hub instance"))
+        .ok()
+        .flatten()
 }
 
 struct Flow {
@@ -482,9 +547,14 @@ pub struct Connections {
     /// The gateway's listen address: the port a sign-in's loopback
     /// redirect names.
     pub gateway: String,
+    /// The sign-ins this instance started or ended, for what it answers
+    /// without waiting: a setup's card, a new connection's key. Where each
+    /// sign-in is, is kept in `statuses` too: every instance answers and
+    /// ends it there, and this instance's GitHub poll follows it.
     flows: Mutex<HashMap<String, Flow>>,
-    /// Sign-ins on the person's own app, by their `state`.
-    pending: Mutex<HashMap<String, app::Pending>>,
+    /// Sign-ins on the person's own app, by their `state`, for whichever
+    /// instance the service redirects back to.
+    pending: SignInStates<app::Pending>,
     /// Held while flat connections are moved, so two requests never move
     /// one twice.
     migrating: tokio::sync::Mutex<()>,
@@ -582,6 +652,7 @@ impl Connections {
         services: Services,
         github_client_id: Option<String>,
         gateway: String,
+        sign_ins: Arc<dyn SignInStateStore>,
     ) -> Self {
         Self {
             global,
@@ -591,7 +662,7 @@ impl Connections {
             github_client_id: github_client_id.filter(|id| !id.trim().is_empty()),
             gateway,
             flows: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
+            pending: SignInStates::new(sign_ins, "desk-connection", FLOW_TTL),
             migrating: tokio::sync::Mutex::new(()),
         }
     }
@@ -1771,7 +1842,8 @@ impl Connections {
             })
     }
 
-    fn insert_flow(
+    /// Starts sign-in `id` here and where every instance reads it.
+    async fn insert_flow(
         &self,
         person: &str,
         connector: &'static str,
@@ -1779,41 +1851,43 @@ impl Connections {
         key: Option<String>,
         name: Option<String>,
         again: bool,
-    ) -> String {
+    ) -> Result<String, Refusal> {
         let id = Uuid::new_v4().simple().to_string();
+        let shared = ConnectionFlow {
+            id: id.clone(),
+            person: person.to_string(),
+            connector: connector.to_string(),
+            level: level.clone(),
+            instance: key.clone(),
+            name: name.clone(),
+            again,
+        };
         let now = Instant::now();
-        let mut flows = self.flows.lock().expect("connection flows poisoned");
-        flows.retain(|_, f| f.until > now);
-        flows.insert(
-            id.clone(),
-            Flow {
-                person: person.to_string(),
-                connector,
-                level,
-                key,
-                name,
-                again,
-                state: FlowState::Waiting,
-                until: now + FLOW_TTL,
-            },
-        );
-        id
-    }
-
-    /// [`Self::settle`], with the connection it ended on: an account
-    /// connected already is signed in again where it is kept.
-    fn settle_at(&self, flow: &str, conn: Conn, state: FlowState) {
-        if let Some(f) = self
-            .flows
-            .lock()
-            .expect("connection flows poisoned")
-            .get_mut(flow)
-            .filter(|f| f.state == FlowState::Waiting)
         {
-            f.level = conn.level;
-            f.key = Some(conn.key);
+            let mut flows = self.flows.lock().expect("connection flows poisoned");
+            flows.retain(|_, f| f.until > now);
+            flows.insert(
+                id.clone(),
+                Flow {
+                    person: person.to_string(),
+                    connector,
+                    level,
+                    key,
+                    name,
+                    again,
+                    state: FlowState::Waiting,
+                    until: now + FLOW_TTL,
+                },
+            );
         }
-        self.settle(flow, state);
+        if let Err(e) = self.statuses.start_connection_flow(&shared, FLOW_TTL).await {
+            self.flows
+                .lock()
+                .expect("connection flows poisoned")
+                .remove(&id);
+            return Err(Refusal::Internal(e.wrap_err("keeping a sign-in")));
+        }
+        Ok(id)
     }
 
     /// The connection sign-in `flow` keeps, as far as it knows it.
@@ -1826,21 +1900,102 @@ impl Connections {
         })
     }
 
-    fn settle(&self, flow: &str, state: FlowState) {
+    /// Ends sign-in `flow` as `state`, on connection `at` when given (an
+    /// account connected already is signed in again where it is kept),
+    /// unless it ended already, anywhere.
+    async fn settle(&self, flow: &str, at: Option<Conn>, state: FlowState) {
+        let ended = serde_json::to_value(&state).expect("a sign-in's state is JSON");
+        let shared = self
+            .statuses
+            .end_connection_flow(
+                flow,
+                None,
+                at.as_ref().map(|c| (&c.level, c.key.as_str())),
+                &ended,
+            )
+            .await;
+        match shared {
+            Ok(Some(now)) => self.follow(flow, &now),
+            Ok(None) => self.end_here(flow, at, state),
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "a sign-in's end couldn't be kept for every hub instance");
+                self.end_here(flow, at, state);
+            }
+        }
+    }
+
+    /// Ends sign-in `flow` here, unless it ended already.
+    fn end_here(&self, flow: &str, at: Option<Conn>, state: FlowState) {
         if let Some(f) = self
             .flows
             .lock()
             .expect("connection flows poisoned")
             .get_mut(flow)
+            .filter(|f| f.state == FlowState::Waiting)
         {
-            if f.state == FlowState::Waiting {
-                f.state = state;
+            if let Some(conn) = at {
+                f.level = conn.level;
+                f.key = Some(conn.key);
             }
+            f.state = state;
         }
     }
 
-    /// Sign-in `flow`, while it is still waited on.
-    fn waiting_flow(&self, flow: &str) -> Option<WaitingFlow> {
+    /// Takes in how sign-in `flow` ended, as every instance sees it.
+    fn follow(&self, flow: &str, now: &ConnectionFlowNow) {
+        let state = state_of(now);
+        if state != FlowState::Waiting {
+            let at = now.flow.instance.clone().map(|key| Conn {
+                level: now.flow.level.clone(),
+                key,
+            });
+            self.end_here(flow, at, state);
+        }
+    }
+
+    /// Sign-in `flow` as every instance sees it, taken in here: `None` when
+    /// it couldn't be read.
+    async fn shared(&self, flow: &str) -> Option<Option<ConnectionFlowNow>> {
+        let now = self
+            .statuses
+            .connection_flow(flow)
+            .await
+            .inspect_err(|e| warn!(error = %format!("{e:#}"), "where a sign-in is couldn't be read for every hub instance"))
+            .ok()?;
+        if let Some(now) = &now {
+            self.follow(flow, now);
+        }
+        Some(now)
+    }
+
+    /// Sign-in `flow` while it is still waited on, here and on every
+    /// instance; this instance's alone when the others can't be asked.
+    async fn waiting_flow(&self, flow: &str) -> Option<WaitingFlow> {
+        let here = self.waiting_here(flow);
+        if here.is_none()
+            && self
+                .flows
+                .lock()
+                .expect("connection flows poisoned")
+                .contains_key(flow)
+        {
+            return None;
+        }
+        let Some(now) = self.shared(flow).await else {
+            return here;
+        };
+        let now = now?;
+        (state_of(&now) == FlowState::Waiting).then_some(WaitingFlow {
+            person: now.flow.person,
+            level: now.flow.level,
+            key: now.flow.instance,
+            name: now.flow.name,
+            again: now.flow.again,
+        })
+    }
+
+    /// Sign-in `flow`, while this instance still waits on it.
+    fn waiting_here(&self, flow: &str) -> Option<WaitingFlow> {
         let flows = self.flows.lock().expect("connection flows poisoned");
         let f = flows
             .get(flow)
@@ -1854,15 +2009,7 @@ impl Connections {
         })
     }
 
-    fn waiting(&self, flow: &str) -> bool {
-        self.flows
-            .lock()
-            .expect("connection flows poisoned")
-            .get(flow)
-            .is_some_and(|f| f.state == FlowState::Waiting && f.until > Instant::now())
-    }
-
-    /// Where `person`'s sign-in `flow` is.
+    /// Where `person`'s sign-in `flow` is, as this instance knows it.
     pub fn flow(&self, person: &str, flow: &str) -> Option<FlowState> {
         let flows = self.flows.lock().expect("connection flows poisoned");
         let f = flows.get(flow).filter(|f| f.person == person)?;
@@ -1872,18 +2019,56 @@ impl Connections {
         })
     }
 
-    /// Cancels `person`'s sign-in `flow`: nothing it later finds is kept.
-    pub fn cancel(&self, person: &str, flow: &str) -> bool {
-        let mut flows = self.flows.lock().expect("connection flows poisoned");
-        match flows.get_mut(flow).filter(|f| f.person == person) {
-            Some(f) => {
-                if f.state == FlowState::Waiting {
-                    f.state = FlowState::Cancelled;
-                }
-                true
-            }
-            None => false,
+    /// Where `person`'s sign-in `flow` is, whichever instance started or
+    /// ended it: an end either side knows of is where it is.
+    pub async fn flow_anywhere(&self, person: &str, flow: &str) -> Option<FlowState> {
+        let Some(shared) = self.shared(flow).await else {
+            return self.flow(person, flow);
+        };
+        let shared = shared
+            .filter(|now| now.flow.person == person)
+            .map(|now| state_of(&now));
+        match (shared, self.flow(person, flow)) {
+            (Some(FlowState::Waiting), Some(here)) | (None, Some(here)) => Some(here),
+            (shared, _) => shared,
         }
+    }
+
+    /// Cancels `person`'s sign-in `flow` here at once, and on every
+    /// instance in a moment: nothing it later finds is kept.
+    pub fn cancel(&self, person: &str, flow: &str) -> bool {
+        let here = self.cancel_here(person, flow);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let statuses = Arc::clone(&self.statuses);
+            let (person, flow) = (person.to_string(), flow.to_string());
+            runtime.spawn(async move { cancel_shared(statuses.as_ref(), &person, &flow).await });
+        }
+        here
+    }
+
+    /// Cancels `person`'s sign-in `flow` wherever it was started: whether
+    /// there is one.
+    pub async fn cancel_anywhere(&self, person: &str, flow: &str) -> bool {
+        let here = self.cancel_here(person, flow);
+        let shared = cancel_shared(self.statuses.as_ref(), person, flow).await;
+        if let Some(now) = &shared {
+            self.follow(flow, now);
+        }
+        here || shared.is_some()
+    }
+
+    /// Cancels `person`'s sign-in `flow` here: whether this instance has it.
+    fn cancel_here(&self, person: &str, flow: &str) -> bool {
+        let mine = self
+            .flows
+            .lock()
+            .expect("connection flows poisoned")
+            .get(flow)
+            .is_some_and(|f| f.person == person);
+        if mine {
+            self.end_here(flow, None, FlowState::Cancelled);
+        }
+        mine
     }
 
     /// Starts a sign-in for a new connection of `id`, named `name`, at
@@ -1915,7 +2100,7 @@ impl Connections {
         };
         match c.sign_in {
             SignIn::Github => self.start_github(person, c, level, key, name).await,
-            SignIn::App => self.begin_app(person, c, level, key, name, false),
+            SignIn::App => self.begin_app(person, c, level, key, name, false).await,
             SignIn::Fields => Err(Refusal::Invalid(format!(
                 "{} is connected with a key",
                 c.name
@@ -1961,7 +2146,9 @@ impl Connections {
         }
         // The flow holds its key from now, before GitHub is asked: a second
         // sign-in started meanwhile takes another.
-        let flow = self.insert_flow(person, c.id, level.clone(), key, name, false);
+        let flow = self
+            .insert_flow(person, c.id, level.clone(), key, name, false)
+            .await?;
         let asked = async {
             let response = self
                 .services
@@ -1986,10 +2173,12 @@ impl Connections {
             Err(refused) => {
                 self.settle(
                     &flow,
+                    None,
                     FlowState::Failed {
                         error: "GitHub didn't start the sign-in".into(),
                     },
-                );
+                )
+                .await;
                 return Err(refused);
             }
         };
@@ -2010,7 +2199,7 @@ impl Connections {
                     interval,
                 )
                 .await;
-            this.settle(&flow_id, state);
+            this.settle(&flow_id, None, state).await;
         });
         Ok(Started {
             flow,
@@ -2034,7 +2223,7 @@ impl Connections {
     ) -> FlowState {
         loop {
             tokio::time::sleep(interval).await;
-            if !self.waiting(flow) {
+            if self.waiting_flow(flow).await.is_none() {
                 return FlowState::Cancelled;
             }
             let answer = self
@@ -2056,7 +2245,7 @@ impl Connections {
             let v: Value = answer.json().await.unwrap_or_default();
             if let Some(token) = v.get("access_token").and_then(Value::as_str) {
                 // Nothing is kept once the person cancelled.
-                if !self.waiting(flow) {
+                if self.waiting_flow(flow).await.is_none() {
                     return FlowState::Cancelled;
                 }
                 let fields = BTreeMap::from([("token".to_string(), token.to_string())]);
@@ -2328,6 +2517,7 @@ pub fn install(
                 Services::live(),
                 config.desk.github_client_id.clone(),
                 config.gateway.listen.clone(),
+                crate::sign_in_state::store(),
             );
             Arc::new(connections)
         })
@@ -2810,7 +3000,7 @@ async fn flow(
     Path(flow): Path<String>,
 ) -> Response {
     let person = person!(r, h, q);
-    match r.connections.flow(&person, &flow) {
+    match r.connections.flow_anywhere(&person, &flow).await {
         Some(state) => Json(state).into_response(),
         None => refusal(StatusCode::NOT_FOUND, "There's no such sign-in"),
     }
@@ -2823,7 +3013,7 @@ async fn cancel(
     Path(flow): Path<String>,
 ) -> Response {
     let person = person!(r, h, q);
-    match r.connections.cancel(&person, &flow) {
+    match r.connections.cancel_anywhere(&person, &flow).await {
         true => StatusCode::NO_CONTENT.into_response(),
         false => refusal(StatusCode::NOT_FOUND, "There's no such sign-in"),
     }

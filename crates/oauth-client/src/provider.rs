@@ -19,7 +19,7 @@ pub enum ClientAuth {
 #[async_trait]
 pub trait OAuthProvider: Send + Sync {
     /// Stable provider identifier — used in vault paths, log fields,
-    /// and the `OAuthStateStore` entry. Must be lowercase, no
+    /// and the [`crate::StateEntry`]. Must be lowercase, no
     /// whitespace, suitable for filesystem-style paths.
     fn name(&self) -> &str;
 

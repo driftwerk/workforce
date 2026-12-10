@@ -19,7 +19,7 @@ use workforce_common::settings::{McpAuthBinding, McpAuthConfig, McpServerConfig}
 use workforce_hub::mcp_servers::{InstallReport, McpServerManager};
 use workforce_hub::vault::Vault;
 use workforce_mcp_store::{InstalledVia, McpServerStore};
-use workforce_oauth_client::{InMemoryOAuthStateStore, OAuthStateStore};
+use workforce_oauth_client::{InMemorySignInStateStore, OAuthStates, STATE_TTL};
 
 const SITE_URL_PATH: &str = "skills/metabase/site_url";
 const PUBLIC_URL: &str = "https://hub.example";
@@ -36,7 +36,11 @@ fn fixture() -> Fixture {
     let vault = Arc::new(Vault::open(&tmp.path().join("vault.json"), "test-key").unwrap());
     let store: Arc<dyn McpServerStore> =
         Arc::new(workforce_mcp_store::sqlite::SqliteMcpServerStore::in_memory().unwrap());
-    let oauth_state: Arc<dyn OAuthStateStore> = Arc::new(InMemoryOAuthStateStore::new());
+    let oauth_state = OAuthStates::new(
+        Arc::new(InMemorySignInStateStore::default()),
+        "mcp",
+        STATE_TTL,
+    );
     let manager = McpServerManager::new(
         "agent",
         Arc::clone(&store),

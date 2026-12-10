@@ -3,7 +3,7 @@
 //! Completes the hub-hosted FreeAgent OAuth web-redirect flow started by the
 //! `freeagent.setup(action='login')` tool. The handler:
 //!
-//! 1. Looks up the pending flow in the shared [`OAuthStateStore`] by `state`.
+//! 1. Looks up the pending flow in the shared [`OAuthStates`] by `state`.
 //!    The entry carries the initiating user's id, the chosen workspace, and the
 //!    PKCE verifier (unused — FreeAgent doesn't use PKCE).
 //! 2. Reads the OAuth client credentials via a per-user-aware view of the vault
@@ -14,7 +14,7 @@
 //!    the originating user on their next tool call.
 //! 5. Renders a minimal HTML page.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{error, info};
 use workforce_common::settings::VaultActor;
-use workforce_oauth_client::{InMemoryOAuthStateStore, OAuthClient, OAuthStateStore, StoredTokens};
+use workforce_oauth_client::{OAuthClient, OAuthStates, StoredTokens};
 use workforce_skills::adapters::freeagent::client::build_http_client;
 use workforce_skills::adapters::freeagent::provider::FreeAgentProvider;
 use workforce_skills::adapters::freeagent::token_store::WORKSPACE_PREFIX;
@@ -34,14 +34,10 @@ use crate::gateway::GatewayState;
 use crate::user_config::UserAwareVault;
 use crate::vault::Vault;
 
-/// Process-wide store for in-flight FreeAgent OAuth flows, shared by the
-/// `freeagent.setup` tool (in `skill_loader`) and this callback. Entries are
-/// ephemeral (10-minute TTL) so a restart only invalidates pending logins.
-pub fn freeagent_state_store() -> Arc<dyn OAuthStateStore> {
-    static STORE: OnceLock<Arc<dyn OAuthStateStore>> = OnceLock::new();
-    STORE
-        .get_or_init(|| Arc::new(InMemoryOAuthStateStore::new()))
-        .clone()
+/// In-flight FreeAgent OAuth flows, shared by the `freeagent.setup` tool (in
+/// `skill_loader`) and this callback on every hub instance.
+pub fn freeagent_state_store() -> OAuthStates {
+    crate::sign_in_state::oauth("freeagent")
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,7 +80,7 @@ pub async fn freeagent_oauth_callback(
         return failure("Callback was missing `code` or `state`");
     };
 
-    let entry = match freeagent_state_store().take(&state_token) {
+    let entry = match freeagent_state_store().take(&state_token).await {
         Ok(Some(entry)) => entry,
         Ok(None) => {
             return failure(
@@ -221,27 +217,38 @@ const FAILURE_HTML_SUFFIX: &str =
 mod tests {
     use super::*;
 
-    #[test]
-    fn state_store_is_a_shared_singleton() {
-        // The setup tool and the callback must observe the same store, so
-        // `freeagent_state_store()` returns one process-wide instance.
-        let a = freeagent_state_store();
-        a.insert(
-            "state-xyz".into(),
-            "freeagent".into(),
-            "alice".into(),
-            "acme".into(),
-            String::new(),
-        )
-        .unwrap();
-        let entry = freeagent_state_store()
-            .take("state-xyz")
-            .unwrap()
-            .expect("entry present via a second handle");
-        assert_eq!(entry.uid, "alice");
-        assert_eq!(entry.workspace, "acme");
-        // Single-use: a second take returns None.
-        assert!(freeagent_state_store().take("state-xyz").unwrap().is_none());
+    #[tokio::test]
+    async fn the_setup_tool_and_the_callback_share_one_store() {
+        let entry = workforce_oauth_client::StateEntry {
+            provider: "freeagent".into(),
+            uid: "alice".into(),
+            workspace: "acme".into(),
+            verifier: String::new(),
+        };
+        freeagent_state_store()
+            .put("state-xyz", &entry)
+            .await
+            .unwrap();
+        assert!(
+            crate::spotify_oauth_callback::spotify_state_store()
+                .take("state-xyz")
+                .await
+                .unwrap()
+                .is_none(),
+            "another flow's"
+        );
+        assert_eq!(
+            freeagent_state_store().take("state-xyz").await.unwrap(),
+            Some(entry)
+        );
+        assert!(
+            freeagent_state_store()
+                .take("state-xyz")
+                .await
+                .unwrap()
+                .is_none(),
+            "once"
+        );
     }
 
     #[tokio::test]

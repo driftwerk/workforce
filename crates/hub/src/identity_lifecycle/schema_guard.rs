@@ -329,6 +329,8 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     // as its dispatches and cursors are.
     ("desk", "monitor_held", "owner", By(C::Definitions)),
     ("desk", "connections", "person", By(C::Vault)),
+    // A sign-in to one of those connections, under way: it goes with them.
+    ("desk", "connection_flows", "person", By(C::Vault)),
     ("desk", "sync_hubs", "person", By(C::Vault)),
     (
         "desk",
