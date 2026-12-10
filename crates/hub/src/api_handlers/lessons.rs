@@ -516,7 +516,9 @@ fn job(id: &str) -> Option<serde_json::Value> {
 pub fn serve_job_status(nats: async_nats::Client) {
     tokio::spawn(async move {
         let Ok(mut asked) = nats.subscribe(format!("{JOBS_SUBJECT}.*")).await else {
-            tracing::warn!("lessons jobs' status can't be asked across replicas: NATS refused a subscription");
+            tracing::warn!(
+                "lessons jobs' status can't be asked across replicas: NATS refused a subscription"
+            );
             return;
         };
         while let Some(msg) = futures::StreamExt::next(&mut asked).await {
@@ -716,7 +718,10 @@ mod tests {
     async fn a_job_held_here_is_read_without_a_bus_and_an_unknown_one_is_none() {
         let id = uuid::Uuid::new_v4().to_string();
         set_job(&id, json!({ "status": "running" }));
-        assert_eq!(job_anywhere(None, &id).await, Some(json!({ "status": "running" })));
+        assert_eq!(
+            job_anywhere(None, &id).await,
+            Some(json!({ "status": "running" }))
+        );
         assert_eq!(job_anywhere(None, "nope").await, None);
     }
 
