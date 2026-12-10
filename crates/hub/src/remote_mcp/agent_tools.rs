@@ -34,6 +34,7 @@ use crate::mcp_gate::{choice_names, offered, PendingCalls, DECIDE_NEXT};
 
 use super::access::{reachable, reachable_ids};
 use super::approvals::not_offered;
+use super::fleet::{answer_here, Ask, Fleet, Holdings, Key};
 use super::server::session_channel;
 use super::stream;
 
@@ -53,12 +54,24 @@ pub struct AgentToolsContext {
     pub config: RemoteMcpConfig,
     pub identity_store: Option<Arc<dyn IdentityStore>>,
     pub sentinel: SentinelConfig,
+    /// The hub's other replicas, which hold the turns and calls this one
+    /// does not.
+    pub fleet: Fleet,
 }
 
 impl AgentToolsContext {
     /// How long a call may wait on a turn: past the default only on a stream.
     pub(super) fn turn_wait(&self, requested: Option<u64>) -> Duration {
         Duration::from_secs(self.config.chat_wait_secs(requested, stream::active()))
+    }
+
+    /// `ask` answered from what this replica holds, else by the replica
+    /// holding it: `None` when none does.
+    pub(super) async fn answer(&self, caller: &str, ask: Ask) -> Option<ToolResult> {
+        match answer_here(self, caller, &ask).await {
+            Some(answer) => Some(answer),
+            None => self.fleet.ask(caller, ask, &self.config).await,
+        }
     }
 }
 
@@ -105,8 +118,12 @@ pub(super) fn reach_agent(
     })
 }
 
+pub(super) fn either(step: Result<ToolResult, ToolResult>) -> ToolResult {
+    step.unwrap_or_else(|failure| failure)
+}
+
 pub(super) fn unwrap_or_result(step: Result<ToolResult, ToolResult>) -> eyre::Result<ToolResult> {
-    Ok(step.unwrap_or_else(|failure| failure))
+    Ok(either(step))
 }
 
 // ── Turns ────────────────────────────────────────────────────────────────
@@ -172,6 +189,9 @@ pub struct ChatTurn {
     delivered: Mutex<usize>,
     inject: mpsc::Sender<InjectedMessage>,
     state: watch::Sender<TurnState>,
+    fleet: Fleet,
+    /// Its id once kept, and each prompt waiting on its caller.
+    held: Holdings,
 }
 
 impl ChatTurn {
@@ -181,12 +201,12 @@ impl ChatTurn {
     /// polling, so a turn that never ends can't hold one of its owner's
     /// slots for good.
     fn spawn(
+        ctx: &AgentToolsContext,
         owner: String,
         agent_id: String,
         progress: MessageProgress,
         cancel: CancellationToken,
         inject: mpsc::Sender<InjectedMessage>,
-        routed: mpsc::Sender<RoutedApproval>,
         slot: TurnSlot,
     ) -> Arc<Self> {
         let turn = Arc::new(Self {
@@ -199,8 +219,11 @@ impl ChatTurn {
             delivered: Mutex::new(0),
             inject,
             state: watch::Sender::new(TurnState::default()),
+            fleet: ctx.fleet.clone(),
+            held: Holdings::default(),
         });
         let collector = Arc::clone(&turn);
+        let routed = ctx.routed.clone();
         let MessageProgress {
             mut progress_rx,
             handle,
@@ -209,7 +232,7 @@ impl ChatTurn {
         tokio::spawn(async move {
             let drain = async {
                 while let Some(event) = progress_rx.recv().await {
-                    collector.observe(event, &routed);
+                    collector.observe(event, &routed).await;
                 }
             };
             let settled = async { tokio::join!(handle, drain) };
@@ -238,7 +261,9 @@ impl ChatTurn {
         turn
     }
 
-    fn observe(&self, event: ProgressEvent, routed: &mpsc::Sender<RoutedApproval>) {
+    /// Note what the turn reports. A prompt for the caller is answered for
+    /// across the fleet before it is shown.
+    async fn observe(&self, event: ProgressEvent, routed: &mpsc::Sender<RoutedApproval>) {
         match event {
             ProgressEvent::ToolStart { name, .. } => self.tools_used.lock().push(name),
             ProgressEvent::ApprovalResolved { request_id } => self.forget(&request_id),
@@ -275,16 +300,19 @@ impl ChatTurn {
                 options,
                 routing: None,
                 ..
-            } => self.state.send_modify(|s| {
-                s.pending.push(ApprovalPrompt {
-                    request_id,
-                    tool_name,
-                    detail,
-                    reason,
-                    options,
-                    raised: Instant::now(),
+            } => {
+                self.hold(Key::Request(request_id.clone())).await;
+                self.state.send_modify(|s| {
+                    s.pending.push(ApprovalPrompt {
+                        request_id,
+                        tool_name,
+                        detail,
+                        reason,
+                        options,
+                        raised: Instant::now(),
+                    })
                 })
-            }),
+            }
             _ => {}
         }
     }
@@ -304,7 +332,14 @@ impl ChatTurn {
                 outcome,
                 ..Default::default()
             }),
+            fleet: Fleet::default(),
+            held: Holdings::default(),
         })
+    }
+
+    /// Answer for `key` across the fleet from now on.
+    async fn hold(&self, key: Key) {
+        self.held.hold(&self.fleet, key).await;
     }
 
     /// Block until the turn settles or raises a prompt for the caller, or
@@ -384,6 +419,7 @@ impl ChatTurn {
     /// Drop a prompt that can no longer be answered, waking waiters only when
     /// it was still listed.
     fn forget(&self, request_id: &str) {
+        self.held.release(&Key::Request(request_id.to_string()));
         self.state.send_if_modified(|s| {
             let listed = s.pending.len();
             s.pending.retain(|p| p.request_id != request_id);
@@ -479,7 +515,7 @@ impl ChatTurns {
         if *count >= self.per_identity {
             return Err(ToolResult::failure(
                 format!(
-                    "too many turns running: you already have {} agent.chat turns running on this hub. \
+                    "too many turns running: you already have {} agent.chat turns running here. \
                      Wait for one to finish (agent.poll reports on each) and try again.",
                     self.per_identity
                 ),
@@ -525,8 +561,9 @@ impl ChatTurns {
 
 /// The caller-facing view of a turn: its reply once settled (and the turn
 /// forgotten), else its handle plus whatever it is waiting on. A turn
-/// without a handle yet is registered here.
-pub(super) fn turn_result(
+/// without a handle yet is registered here, and answered for across the
+/// fleet before its handle is handed out.
+pub(super) async fn turn_result(
     ctx: &AgentToolsContext,
     turn: &Arc<ChatTurn>,
     turn_id: Option<String>,
@@ -541,7 +578,14 @@ pub(super) fn turn_result(
             settled_result(turn, outcome, turn.tools_used(), routed)
         }
         None => {
-            let turn_id = turn_id.unwrap_or_else(|| ctx.turns.insert(Arc::clone(turn)));
+            let turn_id = match turn_id {
+                Some(turn_id) => turn_id,
+                None => {
+                    let turn_id = ctx.turns.insert(Arc::clone(turn));
+                    turn.hold(Key::Turn(turn_id.clone())).await;
+                    turn_id
+                }
+            };
             let mut payload = serde_json::json!({
                 "turn_id": turn_id,
                 "session_id": turn.session_id,
@@ -754,17 +798,9 @@ pub(super) async fn open_turn(
     wait_seconds: Option<u64>,
     slot: TurnSlot,
 ) -> ToolResult {
-    let turn = ChatTurn::spawn(
-        owner,
-        agent_id,
-        progress,
-        cancel,
-        inject,
-        ctx.routed.clone(),
-        slot,
-    );
+    let turn = ChatTurn::spawn(ctx, owner, agent_id, progress, cancel, inject, slot);
     turn.wait(ctx.turn_wait(wait_seconds)).await;
-    turn_result(ctx, &turn, None)
+    turn_result(ctx, &turn, None).await
 }
 
 fn own_session(
@@ -872,20 +908,33 @@ impl Tool for PollTool {
             Ok(a) => a,
             Err(e) => return Ok(ToolResult::failure(format!("invalid arguments: {e}"), 0)),
         };
-        let step = caller().and_then(|uid| {
-            let turn = self
-                .ctx
-                .turns
-                .get(&args.turn_id, &uid)
-                .ok_or_else(|| ToolResult::failure(UNKNOWN_TURN, 0))?;
-            reach_agent(&self.ctx, &uid, Some(&turn.agent_id))?;
-            Ok(turn)
-        });
-        Ok(match step {
-            Ok(turn) => turn_result(&self.ctx, &turn, Some(args.turn_id)),
-            Err(failure) => failure,
-        })
+        let uid = match caller() {
+            Ok(uid) => uid,
+            Err(failure) => return Ok(failure),
+        };
+        let ask = Ask::Poll {
+            turn_id: args.turn_id,
+        };
+        Ok(self
+            .ctx
+            .answer(&uid, ask)
+            .await
+            .unwrap_or_else(|| ToolResult::failure(UNKNOWN_TURN, 0)))
     }
+}
+
+/// `uid`'s turn `turn_id` as `agent.poll` reports it, when this replica
+/// holds it.
+pub(super) async fn poll_here(
+    ctx: &AgentToolsContext,
+    uid: &str,
+    turn_id: &str,
+) -> Option<ToolResult> {
+    let turn = ctx.turns.get(turn_id, uid)?;
+    Some(match reach_agent(ctx, uid, Some(&turn.agent_id)) {
+        Ok(_) => turn_result(ctx, &turn, Some(turn_id.to_string())).await,
+        Err(refused) => refused,
+    })
 }
 
 // ── agent.history ────────────────────────────────────────────────────────
@@ -1176,15 +1225,45 @@ pub(super) mod tests {
     }
 
     fn ctx_on(fx: &crate::remote_mcp::testing::Fixture) -> Arc<AgentToolsContext> {
+        ctx_with(fx, mpsc::channel(4).0, Fleet::default())
+    }
+
+    /// One replica's tools on `fx`'s hub, reaching the others over `fleet`.
+    fn ctx_with(
+        fx: &crate::remote_mcp::testing::Fixture,
+        routed: mpsc::Sender<RoutedApproval>,
+        fleet: Fleet,
+    ) -> Arc<AgentToolsContext> {
         Arc::new(AgentToolsContext {
             gateway: Arc::clone(&fx.state),
             turns: Arc::new(ChatTurns::default()),
-            pending_calls: Arc::new(PendingCalls::default()),
-            routed: mpsc::channel(4).0,
+            pending_calls: Arc::new(PendingCalls::on(fleet.clone())),
+            routed,
             config: RemoteMcpConfig::default(),
             identity_store: None,
             sentinel: SentinelConfig::default(),
+            fleet,
         })
+    }
+
+    /// The tool `name` of `ctx`'s, called as `who` through `agent`'s
+    /// endpoint.
+    async fn call_as(
+        ctx: &Arc<AgentToolsContext>,
+        who: &str,
+        name: &str,
+        input: serde_json::Value,
+    ) -> ToolResult {
+        let tool = agent_tools(Arc::clone(ctx))
+            .into_iter()
+            .chain(approval_tools(Arc::clone(ctx)))
+            .find(|t| t.name() == name)
+            .expect("the tool");
+        let call = CURRENT_USER_ID.scope(who.to_string(), tool.execute(input));
+        workforce_agent::runner::CURRENT_AGENT_ID
+            .scope("agent".to_string(), call)
+            .await
+            .expect("the tool answers")
     }
 
     struct LiveTurn {
@@ -1202,6 +1281,32 @@ pub(super) mod tests {
     }
 
     fn live_turn_in(turns: &ChatTurns) -> LiveTurn {
+        let (routed_tx, routed) = mpsc::channel(4);
+        let ctx = ctx_with(
+            &crate::remote_mcp::testing::fixture(true),
+            routed_tx,
+            Fleet::default(),
+        );
+        let (turn, progress, finish, inject) = stub_turn(&ctx, turns.admit("alice").unwrap());
+        LiveTurn {
+            turn,
+            progress,
+            finish,
+            inject,
+            routed,
+        }
+    }
+
+    /// Alice's turn with `agent` on `ctx`, under a stub runner.
+    fn stub_turn(
+        ctx: &AgentToolsContext,
+        slot: TurnSlot,
+    ) -> (
+        Arc<ChatTurn>,
+        mpsc::Sender<ProgressEvent>,
+        tokio::sync::oneshot::Sender<()>,
+        mpsc::Receiver<InjectedMessage>,
+    ) {
         let (progress_tx, progress_rx) = mpsc::channel(8);
         let (finish, finished) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -1209,8 +1314,8 @@ pub(super) mod tests {
             Err(eyre::eyre!("stopped"))
         });
         let (inject_tx, inject_rx) = mpsc::channel(4);
-        let (routed_tx, routed_rx) = mpsc::channel(4);
         let turn = ChatTurn::spawn(
+            ctx,
             "alice".into(),
             "agent".into(),
             MessageProgress {
@@ -1225,16 +1330,9 @@ pub(super) mod tests {
             },
             CancellationToken::new(),
             inject_tx,
-            routed_tx,
-            turns.admit("alice").unwrap(),
+            slot,
         );
-        LiveTurn {
-            turn,
-            progress: progress_tx,
-            finish,
-            inject: inject_rx,
-            routed: routed_rx,
-        }
+        (turn, progress_tx, finish, inject_rx)
     }
 
     fn approval_event(
@@ -1436,7 +1534,7 @@ pub(super) mod tests {
                 raised: Instant::now(),
             })
         });
-        let result = turn_result(&ctx, &waiting, None);
+        let result = turn_result(&ctx, &waiting, None).await;
         assert_eq!(result.output["status"], "approval_required");
         assert_eq!(result.output["approvals"][0]["request_id"], "r1");
         let turn_id = result.output["turn_id"].as_str().unwrap().to_string();
@@ -1444,13 +1542,13 @@ pub(super) mod tests {
 
         let running = ChatTurn::settled("alice", Instant::now(), None);
         assert_eq!(
-            turn_result(&ctx, &running, None).output["status"],
+            turn_result(&ctx, &running, None).await.output["status"],
             "running"
         );
         assert_eq!(ctx.turns.len(), 2);
 
         let settled = ChatTurn::settled("alice", Instant::now(), Some(Ok("hi".into())));
-        let result = turn_result(&ctx, &settled, Some(turn_id));
+        let result = turn_result(&ctx, &settled, Some(turn_id)).await;
         assert_eq!(result.output["status"], "done");
         assert_eq!(result.output["reply"], "hi");
         assert_eq!(ctx.turns.len(), 1, "a settled turn is forgotten");
@@ -1537,6 +1635,16 @@ pub(super) mod tests {
             let fx = crate::remote_mcp::testing::fixture(true);
             crate::remote_mcp::testing::with_agents(&fx, data.path(), &["agent"]).await;
             let ctx = ctx_on(&fx);
+            let opened = open_gated_chat_on(&ctx, model, tool).await;
+            (ctx, opened, data)
+        }
+
+        /// Start a real gated runner under the bridge on `ctx`'s replica.
+        async fn open_gated_chat_on(
+            ctx: &Arc<AgentToolsContext>,
+            model: ScriptedModel,
+            tool: &Arc<RecordingTool>,
+        ) -> ToolResult {
             let runner = gated_runner(model, Arc::clone(tool));
             let (progress_tx, progress_rx) = mpsc::channel(64);
             let (inject_tx, inject_rx) = mpsc::channel(INJECT_BUFFER);
@@ -1564,8 +1672,8 @@ pub(super) mod tests {
                 code_citations: Vec::new(),
                 served: Default::default(),
             };
-            let opened = open_turn(
-                &ctx,
+            open_turn(
+                ctx,
                 MEMBER.into(),
                 "agent".into(),
                 progress,
@@ -1574,8 +1682,7 @@ pub(super) mod tests {
                 Some(PATIENCE),
                 ctx.turns.admit(MEMBER).unwrap(),
             )
-            .await;
-            (ctx, opened, data)
+            .await
         }
 
         fn turn_id(result: &ToolResult) -> &str {
@@ -1738,6 +1845,191 @@ pub(super) mod tests {
             assert_eq!(decided.output["status"], "done", "{}", decided.output);
             assert_eq!(tool.runs(), [entry("probe")]);
         }
+
+        mod across_replicas {
+            use super::*;
+            use crate::remote_mcp::fleet::testing::{over_nats, Replicas};
+            use crate::remote_mcp::fleet::{serve, Inbox};
+
+            fn in_memory() -> [(Fleet, Inbox); 2] {
+                let replicas = Arc::new(Replicas::default());
+                [replicas.join(), replicas.join()]
+            }
+
+            /// Two replicas of one hub with `agent` on it, each answering
+            /// what the other asks; the hub's data lives as long as the
+            /// returned directory.
+            async fn replicas(
+                fleets: [(Fleet, Inbox); 2],
+            ) -> ([Arc<AgentToolsContext>; 2], tempfile::TempDir) {
+                let data = tempfile::tempdir().unwrap();
+                let fx = crate::remote_mcp::testing::fixture(true);
+                crate::remote_mcp::testing::with_agents(&fx, data.path(), &["agent"]).await;
+                let ctxs = fleets.map(|(fleet, inbox)| {
+                    let ctx = ctx_with(&fx, mpsc::channel(4).0, fleet);
+                    serve(Arc::downgrade(&ctx), inbox);
+                    ctx
+                });
+                (ctxs, data)
+            }
+
+            async fn poll(ctx: &Arc<AgentToolsContext>, who: &str, turn_id: &str) -> ToolResult {
+                call_as(
+                    ctx,
+                    who,
+                    "agent.poll",
+                    serde_json::json!({ "turn_id": turn_id }),
+                )
+                .await
+            }
+
+            /// A turn kept on one replica is polled from the other through
+            /// to its end, by its owner only.
+            async fn a_kept_turn_is_polled_from_another_replica(fleets: [(Fleet, Inbox); 2]) {
+                let ([a, b], _data) = replicas(fleets).await;
+                let (turn, progress, finish, _inject) =
+                    stub_turn(&a, a.turns.admit(MEMBER).unwrap());
+                let kept = turn_result(&a, &turn, None).await;
+                let turn_id = turn_id(&kept).to_string();
+
+                let running = poll(&b, MEMBER, &turn_id).await;
+                assert_eq!(running.output["status"], "running", "{running:?}");
+                assert_eq!(running.output["turn_id"], turn_id.as_str());
+                let refused = poll(&b, "bob", &turn_id).await.error.unwrap_or_default();
+                assert!(refused.starts_with("unknown turn"), "{refused}");
+
+                drop(progress);
+                finish.send(()).unwrap();
+                state_once(&turn, |s| s.outcome.is_some()).await;
+                let ended = poll(&b, MEMBER, &turn_id).await;
+                assert_eq!(ended.error.as_deref(), Some("turn failed: stopped"));
+                assert_eq!(a.turns.len(), 0, "reported once, the turn is forgotten");
+                let gone = poll(&b, MEMBER, &turn_id).await.error.unwrap_or_default();
+                assert!(gone.starts_with("unknown turn"), "{gone}");
+            }
+
+            /// The prompts a turn raises on one replica are shown and
+            /// answered from the other, with the turn's id or without it:
+            /// the call runs once, where the turn runs, and the turn ends.
+            async fn a_turns_prompts_are_answered_from_another_replica(
+                fleets: [(Fleet, Inbox); 2],
+            ) {
+                let ([a, b], _data) = replicas(fleets).await;
+                let tool = Arc::new(RecordingTool::default());
+                let model = ScriptedModel::new([entry("figma"), entry("probe")], entry("figma"), 4);
+                let opened = open_gated_chat_on(&a, model, &tool).await;
+                let turn_id = turn_id(&opened).to_string();
+                let turn = a.turns.get(&turn_id, MEMBER).expect("the turn");
+                let state = state_once(&turn, |s| s.pending.len() == 2).await;
+                let prompt_for = |detail: &str| {
+                    state
+                        .pending
+                        .iter()
+                        .find(|p| p.detail == detail)
+                        .map(|p| p.request_id.clone())
+                        .expect("a prompt per call")
+                };
+                let (figma, probe) = (prompt_for("figma"), prompt_for("probe"));
+
+                let shown = call_as(
+                    &b,
+                    MEMBER,
+                    "approval.status",
+                    serde_json::json!({ "request_id": probe }),
+                )
+                .await;
+                assert_eq!(shown.output["kind"], "turn", "{shown:?}");
+                assert_eq!(shown.output["turn_id"], turn_id.as_str());
+                let refused = call_as(
+                    &b,
+                    "bob",
+                    "approval.decide",
+                    serde_json::json!({ "request_id": probe, "choice": "allow_once" }),
+                )
+                .await;
+                assert_eq!(refused.error.as_deref(), Some("unknown request"));
+
+                let denied = call_as(
+                    &b,
+                    MEMBER,
+                    "approval.decide",
+                    serde_json::json!({
+                        "request_id": figma,
+                        "choice": "deny_once",
+                        "turn_id": turn_id,
+                        "wait_seconds": PATIENCE,
+                    }),
+                )
+                .await;
+                let still: Vec<serde_json::Value> = approvals(&denied)
+                    .iter()
+                    .map(|p| p["request_id"].clone())
+                    .collect();
+                assert_eq!(still, [serde_json::json!(probe)], "{}", denied.output);
+
+                let decided = call_as(
+                    &b,
+                    MEMBER,
+                    "approval.decide",
+                    serde_json::json!({
+                        "request_id": probe,
+                        "choice": "allow_once",
+                        "wait_seconds": PATIENCE,
+                    }),
+                )
+                .await;
+                assert_eq!(decided.output["status"], "done", "{}", decided.output);
+                assert_eq!(tool.runs(), [entry("probe")]);
+                assert_eq!(a.turns.len(), 0, "reported once, the turn is forgotten");
+            }
+
+            #[tokio::test]
+            async fn in_memory_a_kept_turn_is_polled_from_another_replica() {
+                a_kept_turn_is_polled_from_another_replica(in_memory()).await;
+            }
+
+            #[tokio::test]
+            async fn in_memory_a_turns_prompts_are_answered_from_another_replica() {
+                a_turns_prompts_are_answered_from_another_replica(in_memory()).await;
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn over_nats_a_kept_turn_is_polled_from_another_replica() {
+                if let Some(fleets) = over_nats().await {
+                    a_kept_turn_is_polled_from_another_replica(fleets).await;
+                }
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn over_nats_a_turns_prompts_are_answered_from_another_replica() {
+                if let Some(fleets) = over_nats().await {
+                    a_turns_prompts_are_answered_from_another_replica(fleets).await;
+                }
+            }
+
+            /// Without a bus, a replica holds only its own: another's turn
+            /// reads as unknown there, as before.
+            #[tokio::test]
+            async fn without_a_bus_another_replicas_turn_is_unknown() {
+                let ([a, b], _data) = replicas(
+                    [Fleet::default(), Fleet::default()].map(|fleet| (fleet, mpsc::channel(1).1)),
+                )
+                .await;
+                let (turn, _progress, finish, _inject) =
+                    stub_turn(&a, a.turns.admit(MEMBER).unwrap());
+                let kept = turn_result(&a, &turn, None).await;
+                let unknown = poll(&b, MEMBER, turn_id(&kept))
+                    .await
+                    .error
+                    .unwrap_or_default();
+                assert!(unknown.starts_with("unknown turn"), "{unknown}");
+                assert_eq!(
+                    poll(&a, MEMBER, turn_id(&kept)).await.output["status"],
+                    "running"
+                );
+                drop(finish);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1781,22 +2073,6 @@ pub(super) mod tests {
             ctx_on(&fx)
         }
 
-        async fn call(
-            ctx: &Arc<AgentToolsContext>,
-            who: &str,
-            tool: &str,
-            input: serde_json::Value,
-        ) -> ToolResult {
-            let tool = agent_tools(Arc::clone(ctx))
-                .into_iter()
-                .find(|t| t.name() == tool)
-                .expect("the tool");
-            CURRENT_USER_ID
-                .scope(who.to_string(), tool.execute(input))
-                .await
-                .expect("the tool answers")
-        }
-
         fn listed(result: &ToolResult) -> Vec<String> {
             result.output["agents"]
                 .as_array()
@@ -1810,9 +2086,9 @@ pub(super) mod tests {
         async fn the_list_shows_only_agents_whose_policy_admits_the_caller() {
             let tmp = tempfile::tempdir().unwrap();
             let ctx = hub(tmp.path()).await;
-            let all = call(&ctx, "alice", "agent.list", serde_json::json!({})).await;
+            let all = call_as(&ctx, "alice", "agent.list", serde_json::json!({})).await;
             assert_eq!(listed(&all), ["default", "private"]);
-            let some = call(&ctx, "bob", "agent.list", serde_json::json!({})).await;
+            let some = call_as(&ctx, "bob", "agent.list", serde_json::json!({})).await;
             assert_eq!(listed(&some), ["default"]);
         }
 
@@ -1828,7 +2104,7 @@ pub(super) mod tests {
                 ("agent.history", "removed"),
             ] {
                 let input = serde_json::json!({ "message": "hi", "agent_id": agent });
-                let refused = call(&ctx, "bob", tool, input).await;
+                let refused = call_as(&ctx, "bob", tool, input).await;
                 assert_eq!(
                     refused.error.as_deref(),
                     Some(
@@ -1851,7 +2127,7 @@ pub(super) mod tests {
                     .all(|m| m.role != MessageRole::User),
                 "nothing reached the default agent"
             );
-            let history = call(
+            let history = call_as(
                 &ctx,
                 "alice",
                 "agent.history",
@@ -1868,7 +2144,7 @@ pub(super) mod tests {
             let _held: Vec<TurnSlot> = (0..TURNS_PER_IDENTITY)
                 .map(|_| ctx.turns.admit("alice").unwrap())
                 .collect();
-            let refused = call(
+            let refused = call_as(
                 &ctx,
                 "alice",
                 "agent.chat",

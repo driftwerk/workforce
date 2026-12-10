@@ -31,6 +31,7 @@ use super::access::{reachable, reachable_ids, Unreachable};
 use super::agent_tools::{agent_tools, AgentToolsContext, ChatTurns};
 use super::approvals::approval_tools;
 use super::auth::authenticate;
+use super::fleet::{self, Fleet, NatsBus};
 use super::help::help_tools;
 use super::skill_tools::skill_tools;
 use super::stream;
@@ -77,7 +78,14 @@ pub(crate) fn adapter_checks() -> AdapterChecks {
 
 impl RemoteMcpState {
     pub fn new(gateway: Arc<GatewayState>) -> Arc<Self> {
-        let pending_calls = Arc::new(PendingCalls::default());
+        let (fleet, inbox) = match &gateway.nats {
+            Some(nats) => {
+                let (bus, inbox) = NatsBus::new(nats.clone());
+                (Fleet::over(Arc::new(bus)), Some(inbox))
+            }
+            None => (Fleet::default(), None),
+        };
+        let pending_calls = Arc::new(PendingCalls::on(fleet.clone()));
         let routed = gateway.registry.routed_delivery();
         let ctx = Arc::new(AgentToolsContext {
             gateway: Arc::clone(&gateway),
@@ -87,7 +95,11 @@ impl RemoteMcpState {
             config: gateway.remote_mcp.clone(),
             identity_store: gateway.identity_store.clone(),
             sentinel: gateway.sentinel.clone(),
+            fleet,
         });
+        if let Some(inbox) = inbox {
+            fleet::serve(Arc::downgrade(&ctx), inbox);
+        }
         let bridge: Arc<[Arc<dyn Tool>]> = approval_tools(Arc::clone(&ctx)).into();
         let mut tools = agent_tools(Arc::clone(&ctx));
         tools.extend(bridge.iter().cloned());
@@ -910,6 +922,9 @@ mod tests {
         router: Option<Arc<dyn ApprovalRouter>>,
         routed: mpsc::Sender<RoutedApproval>,
         revoked: Arc<AtomicBool>,
+        gateway: Arc<GatewayState>,
+        fleet: Fleet,
+        ctx: std::sync::OnceLock<Arc<AgentToolsContext>>,
         tools: std::sync::OnceLock<Arc<[Arc<dyn Tool>]>>,
     }
 
@@ -920,28 +935,51 @@ mod tests {
                 router: None,
                 routed: mpsc::channel(4).0,
                 revoked: Arc::new(AtomicBool::new(false)),
+                gateway: Arc::clone(&fixture(true).state),
+                fleet: Fleet::default(),
+                ctx: Default::default(),
                 tools: Default::default(),
             }
         }
     }
 
     impl Bridge {
-        /// The `approval.*` tools, wired to the same parked calls as the
-        /// executor under test and built once, so the surface and the
-        /// executor hold the same instances.
-        fn tools(&self) -> Arc<[Arc<dyn Tool>]> {
-            Arc::clone(self.tools.get_or_init(|| {
-                approval_tools(Arc::new(AgentToolsContext {
-                    gateway: Arc::clone(&fixture(true).state),
+        /// One replica of `gateway`'s hub, answering what the others on its
+        /// fleet ask.
+        fn replica(gateway: &Arc<GatewayState>, (fleet, inbox): (Fleet, fleet::Inbox)) -> Self {
+            let bridge = Self {
+                pending_calls: Arc::new(PendingCalls::on(fleet.clone())),
+                gateway: Arc::clone(gateway),
+                fleet,
+                ..Default::default()
+            };
+            fleet::serve(Arc::downgrade(bridge.ctx()), inbox);
+            bridge
+        }
+
+        fn ctx(&self) -> &Arc<AgentToolsContext> {
+            self.ctx.get_or_init(|| {
+                Arc::new(AgentToolsContext {
+                    gateway: Arc::clone(&self.gateway),
                     turns: Arc::new(ChatTurns::default()),
                     pending_calls: Arc::clone(&self.pending_calls),
                     routed: self.routed.clone(),
                     config: RemoteMcpConfig::default(),
                     identity_store: None,
                     sentinel: SentinelConfig::default(),
-                }))
-                .into()
-            }))
+                    fleet: self.fleet.clone(),
+                })
+            })
+        }
+
+        /// The `approval.*` tools, wired to the same parked calls as the
+        /// executor under test and built once, so the surface and the
+        /// executor hold the same instances.
+        fn tools(&self) -> Arc<[Arc<dyn Tool>]> {
+            Arc::clone(
+                self.tools
+                    .get_or_init(|| approval_tools(Arc::clone(self.ctx())).into()),
+            )
         }
     }
 
@@ -1572,6 +1610,86 @@ mod tests {
         assert_eq!(text, "unknown request");
         assert_eq!(runs.load(Ordering::SeqCst), 0);
         assert!(bridge.pending_calls.get(request_id, "alice").is_some());
+    }
+
+    /// A call parked on one replica of a hub with `agent` and `other` is
+    /// shown and decided from the other as on its own: by its caller only,
+    /// through its own agent only, run once, as the caller, where it was
+    /// parked.
+    async fn a_call_parked_on_one_replica_is_decided_from_another(
+        fleets: [(Fleet, fleet::Inbox); 2],
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let fx = fixture(true);
+        crate::remote_mcp::testing::with_agents(&fx, data.path(), &["agent", "other"]).await;
+        let [a, b] = fleets.map(|fleet| Bridge::replica(&fx.state, fleet));
+        let (surface_a, runs) = bridged_surface(&a);
+        let (surface_b, _) = bridged_surface(&b);
+        let parked = park_whoami(&surface_a, &a).await;
+        let request_id = parked["request_id"].as_str().unwrap();
+
+        let status = executor_as("alice", Arc::clone(&surface_b), None, CascadeState::Ask, &b);
+        let args = serde_json::json!({ "request_id": request_id });
+        let (is_error, text) =
+            text_of(&call_with(&surface_b, status, "approval_status", args).await);
+        assert!(!is_error, "{text}");
+        let shown: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(shown["kind"], "call");
+        assert_eq!(shown["tool"], "test.whoami");
+
+        let (is_error, text) = decide(&surface_b, &b, "bob", request_id, "allow_once").await;
+        assert!(is_error);
+        assert_eq!(text, "unknown request");
+        let elsewhere = executor_on(
+            "other",
+            "alice",
+            Arc::clone(&surface_b),
+            None,
+            CascadeState::Allow,
+            &b,
+        );
+        let args = serde_json::json!({ "request_id": request_id, "choice": "allow_once" });
+        let (is_error, text) =
+            text_of(&call_with(&surface_b, elsewhere, "approval_decide", args).await);
+        assert!(is_error);
+        assert!(text.contains("belongs to agent agent"), "{text}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        let (is_error, text) = decide(&surface_b, &b, "alice", request_id, "allow_once").await;
+        assert!(!is_error, "{text}");
+        let output: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(output["identity"], "alice");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(a.pending_calls.get(request_id, "alice").is_none());
+        let (is_error, text) = decide(&surface_a, &a, "alice", request_id, "allow_once").await;
+        assert!(is_error);
+        assert_eq!(text, "unknown request", "a decision is consumed");
+
+        let parked = park_whoami(&surface_a, &a).await;
+        let request_id = parked["request_id"].as_str().unwrap();
+        let (here, there) = tokio::join!(
+            decide(&surface_a, &a, "alice", request_id, "allow_once"),
+            decide(&surface_b, &b, "alice", request_id, "allow_once"),
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_ne!(
+            here.0, there.0,
+            "exactly one decision wins: {here:?} {there:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_a_call_parked_on_one_replica_is_decided_from_another() {
+        let replicas = Arc::new(fleet::testing::Replicas::default());
+        a_call_parked_on_one_replica_is_decided_from_another([replicas.join(), replicas.join()])
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_nats_a_call_parked_on_one_replica_is_decided_from_another() {
+        if let Some(fleets) = fleet::testing::over_nats().await {
+            a_call_parked_on_one_replica_is_decided_from_another(fleets).await;
+        }
     }
 
     #[tokio::test]
