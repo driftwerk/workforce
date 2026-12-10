@@ -187,8 +187,68 @@ pub(crate) async fn folder(cwd: &str) -> Folder {
     workspace_of(cwd).await.folder()
 }
 
+/// What closing `cwd`'s session would leave behind, its untracked files
+/// aside: for a review's own worktree, where they are its report, filed
+/// away as the worktree goes ([`file_untracked`]).
+pub(crate) async fn tracked_folder(cwd: &str) -> Folder {
+    read(cwd, false).await.folder()
+}
+
 /// The folder `cwd` as git reads it now.
 pub(crate) async fn workspace_of(cwd: &str) -> Workspace {
+    read(cwd, true).await
+}
+
+/// Where the untracked files of a review's worktree are filed, under its
+/// repository's own git folder: out of every checkout's way, so none of
+/// them reads as work left, and kept with the repository.
+pub(crate) const FILED: &str = "desk-reviews";
+
+/// Moves the untracked files of the worktree `cwd` (a review's own: what it
+/// wrote is its report) into its repository's git folder, under
+/// [`FILED`]`/<its folder's name>/`, their paths kept: where they went,
+/// none when there were none. A file that couldn't be moved is said, and
+/// the rest stay where they are.
+pub(crate) async fn file_untracked(cwd: &str) -> Result<Option<PathBuf>, String> {
+    let dir = Path::new(cwd);
+    let listed = git(dir, &["ls-files", "--others", "--exclude-standard", "-z"])
+        .await
+        .map_err(|_| "its untracked files couldn't be listed".to_string())?;
+    let files: Vec<&str> = listed.split('\0').filter(|f| !f.is_empty()).collect();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let common = git(dir, &["rev-parse", "--git-common-dir"])
+        .await
+        .map_err(|_| "its repository couldn't be found".to_string())?;
+    let name = dir
+        .file_name()
+        .ok_or("its folder has no name")?
+        .to_string_lossy()
+        .into_owned();
+    let into = dir.join(common).join(FILED).join(name);
+    for f in files {
+        // Only paths inside the worktree, as git lists them.
+        if Path::new(f)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("{f} isn't a path inside it"));
+        }
+        let to = into.join(f);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        if to.exists() {
+            return Err(format!("{} is there already", to.display()));
+        }
+        std::fs::rename(dir.join(f), &to).map_err(|e| format!("{f}: {e}"))?;
+    }
+    Ok(Some(std::fs::canonicalize(&into).unwrap_or(into)))
+}
+
+/// [`workspace_of`], its untracked files read when `untracked` says so.
+async fn read(cwd: &str, untracked: bool) -> Workspace {
     let dir = Path::new(cwd);
     if cwd.trim().is_empty() || !dir.is_dir() {
         return Workspace::Nothing;
@@ -224,7 +284,10 @@ pub(crate) async fn workspace_of(cwd: &str) -> Workspace {
             "--porcelain=v2",
             "-z",
             "--branch",
-            "--untracked-files=normal",
+            match untracked {
+                true => "--untracked-files=normal",
+                false => "--untracked-files=no",
+            },
         ],
     )
     .await

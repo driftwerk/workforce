@@ -1081,7 +1081,11 @@ impl CrewHub {
         match self.perform(&Action::Close { session: r.id }, by).await {
             Ok(_) => true,
             Err(why) => {
-                tracing::info!(session = %r.id, %why, "a review session stays open");
+                self.kept_open(
+                    service.agent_id.as_str(),
+                    r,
+                    &format!("its review is done, and its close was refused: {why}"),
+                );
                 false
             }
         }

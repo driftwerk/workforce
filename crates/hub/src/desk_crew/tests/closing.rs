@@ -23,6 +23,10 @@
 //!   never with uncommitted or unpushed work or the person in it; at Act
 //!   fully what it still asks is cleared as moot first; and what was left
 //!   finished before the hub started is closed as it starts.
+//! - DW-860: a review closes once its boss recorded its verdict itself or
+//!   its pull request moved on, whether the sweep or the boss closes it,
+//!   its reviewer's report filed and kept; and a session judged done still
+//!   closes after a restart.
 
 use super::super::github_seen::Pull;
 use super::act_fully::{git, repo};
@@ -71,7 +75,7 @@ async fn finished(
         d.view(s.id).ok().filter(|v| v.state == SessionState::Done)
     })
     .await;
-    crew.said_done(&v, "the release is out");
+    crew.said_done(&v, "the release is out").await;
     v
 }
 
@@ -148,7 +152,7 @@ async fn a_boss_closes_the_finished_sessions_it_started_and_never_what_holds_wor
                 .filter(|v| v.state == SessionState::Done && v.prompts > typed.prompts)
         })
         .await;
-        crew.said_done(&typed, "it did the one more thing");
+        crew.said_done(&typed, "it did the one more thing").await;
 
         // Rested: the boss looks.
         *crew.close_settle.lock() = chrono::Duration::zero();
@@ -1077,6 +1081,259 @@ async fn the_finished_sessions_left_open_before_the_hub_started_are_closed_as_it
             (state(&d, left.id) == SessionState::Closed).then_some(())
         })
         .await;
+    })
+    .await;
+}
+
+/// A worktree of `main` (a repository of `acme/web`) as Desk makes one for
+/// a review of `acme/web#n` at its HEAD, detached there: its path and head.
+fn review_worktree(main: &Path, n: i64) -> (std::path::PathBuf, String) {
+    let head = super::ships::head_of(main);
+    let at = main.join(".worktrees").join(workforce_desk::worktree::slug(
+        &workforce_desk::plan::review_worktree(&web(n), &head),
+    ));
+    git(
+        main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            at.to_str().unwrap(),
+            &head,
+        ],
+    );
+    (at, head)
+}
+
+/// `s`'s boss recorded its verdict at `head`, as `crew.record_review` does.
+async fn recorded(d: &Desk, s: &SessionView, n: i64, head: &str) {
+    d.store()
+        .pr_review_put(&workforce_desk::plan::PrReview {
+            boss: "desk".into(),
+            pr: web(n),
+            head_sha: head.to_string(),
+            clean: true,
+            by_session: s.id,
+            at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+}
+
+/// A review the boss started closes once its verdict is recorded (by the
+/// boss itself, with `crew.record_review`) or its pull request moved past
+/// the head it read, the report its reviewer wrote in its worktree filed in
+/// the repository's git folder and kept, the worktree gone (DW-860: every
+/// reviewer writes one, and it held every review open). A tracked file
+/// changed there still keeps it open, and so does a review whose pull
+/// request is still open at its head with no verdict.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_closes_once_its_verdict_is_recorded_or_its_pr_moved_on_its_report_filed() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let since = chrono::Utc::now();
+        let main = base.join("web");
+        repo(&main, "git@github.com:acme/web.git");
+        let mut made = Vec::new();
+        for n in [41, 42, 43, 44] {
+            let (at, head) = review_worktree(&main, n);
+            let name = format!("review-web-{n}");
+            let s = finished(&d, &crew, &base, &at, &name, &boss, How::Started).await;
+            reviews(&d, &s, n, &head).await;
+            made.push((s, at, head));
+        }
+        let [(verdict, verdict_at, head), (moved, moved_at, _), (dirty, dirty_at, _), (open, _, _)] =
+            &made[..]
+        else {
+            unreachable!()
+        };
+        // Each reviewer wrote its report where it read.
+        for (n, at) in [(41, verdict_at), (42, moved_at)] {
+            std::fs::write(at.join(format!("REVIEW-{n}.md")), "Looks good.\n").unwrap();
+        }
+        recorded(&d, verdict, 41, head).await;
+        seen(&crew, 41, head, true, false);
+        seen(&crew, 42, &"9".repeat(40), true, false);
+        std::fs::write(dirty_at.join("package.json"), "{}\n").unwrap();
+        seen(&crew, 43, head, false, true);
+        seen(&crew, 44, head, true, false);
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        eventually("the recorded and the moved review closed", async || {
+            [verdict, moved]
+                .iter()
+                .all(|s| state(&d, s.id) == SessionState::Closed)
+                .then_some(())
+        })
+        .await;
+        let mut want = vec![
+            (verdict.id, "Its review is done.".to_string()),
+            (
+                moved.id,
+                "Its PR #42 moved past the head it reviewed.".to_string(),
+            ),
+        ];
+        want.sort();
+        eventually("each close kept with its why", async || {
+            (closed_why(&d, since).await == want).then_some(())
+        })
+        .await;
+        let filed = main.join(".git").join(super::super::workspace::FILED);
+        for (n, at) in [(41, verdict_at), (42, moved_at)] {
+            eventually("its worktree gone", async || (!at.exists()).then_some(())).await;
+            let report = filed
+                .join(at.file_name().unwrap())
+                .join(format!("REVIEW-{n}.md"));
+            assert_eq!(
+                std::fs::read_to_string(&report).unwrap(),
+                "Looks good.\n",
+                "its report kept"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_ne!(state(&d, dirty.id), SessionState::Closed, "a tracked file changed");
+        assert!(dirty_at.join("package.json").exists());
+        assert_ne!(
+            state(&d, open.id),
+            SessionState::Closed,
+            "open at its head, no verdict"
+        );
+        assert_eq!(closed_why(&d, since).await.len(), 2, "nothing else closed");
+        // Why each stays is said once in the hub's log.
+        let dirty_v = d.view(dirty.id).unwrap();
+        assert!(
+            !crew.kept_open("desk", &dirty_v, "its folder holds work (1 uncommitted file)"),
+            "said already"
+        );
+        let open_v = d.view(open.id).unwrap();
+        assert!(!crew.kept_open(
+            "desk",
+            &open_v,
+            "no verdict of its review is recorded, and its PR #44 is still open at the head it read"
+        ));
+    })
+    .await;
+}
+
+/// Asked to close a review it started, a boss closes it once it recorded
+/// its verdict itself or the pull request moved past the head it read
+/// (DW-860: both were refused as "not recorded yet"); one still open at
+/// its head with no verdict stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn asked_to_close_a_review_a_boss_closes_one_it_recorded_or_whose_pr_moved_on() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", FULL, &[]).await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let main = base.join("web");
+        repo(&main, "git@github.com:acme/web.git");
+        let mut made = Vec::new();
+        for n in [51, 52, 53] {
+            let (at, head) = review_worktree(&main, n);
+            let name = format!("review-web-{n}");
+            let s = finished(&d, &crew, &base, &at, &name, &boss, How::Started).await;
+            reviews(&d, &s, n, &head).await;
+            made.push((s, head));
+        }
+        let [(verdict, head), (moved, _), (waiting, _)] = &made[..] else {
+            unreachable!()
+        };
+        recorded(&d, verdict, 51, head).await;
+        seen(&crew, 51, head, true, false);
+        seen(&crew, 52, &"8".repeat(40), true, false);
+        seen(&crew, 53, head, true, false);
+        *crew.close_settle.lock() = chrono::Duration::zero();
+
+        let close = overseer
+            .tools
+            .get(super::super::closing::TOOL)
+            .unwrap();
+        let ask = |s: &SessionView| {
+            json!({ "session_id": s.id.to_string(), "reason": "Its review is done." })
+        };
+        for s in [verdict, moved] {
+            let r = close.execute(ask(s)).await.unwrap();
+            assert!(r.success, "{}: {r:?}", s.name);
+            assert_eq!(state(&d, s.id), SessionState::Closed);
+            let link = d.store().pr_review_of(s.id).await.unwrap().unwrap();
+            assert!(link.settled, "Desk is done with {}'s review", s.name);
+        }
+        let r = close.execute(ask(waiting)).await.unwrap();
+        assert!(!r.success, "{r:?}");
+        assert!(
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains("isn't recorded yet")),
+            "{r:?}"
+        );
+        assert_eq!(state(&d, waiting.id), SessionState::Done);
+    })
+    .await;
+}
+
+/// A session its boss judged done closes even when the hub started again
+/// before it had rested (DW-860: the word was kept only in memory, and the
+/// nightly update lost it); one the person typed into since stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_judged_done_closes_after_a_restart_and_never_one_the_person_typed_into() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let since = chrono::Utc::now();
+        let plain = base.join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        let done = finished(&d, &crew, &base, &plain, "task-done", &boss, How::Started).await;
+        let typed = finished(&d, &crew, &base, &plain, "task-typed", &boss, How::Started).await;
+        // The hub starts again: what it held in memory is gone.
+        crew.forget_said_done();
+        typed_into(&d, &base, &typed).await;
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        eventually("the one judged done closed", async || {
+            (state(&d, done.id) == SessionState::Closed).then_some(())
+        })
+        .await;
+        eventually("its close kept with its why", async || {
+            (closed_why(&d, since).await
+                == vec![(
+                    done.id,
+                    "It finished its work: the release is out.".to_string(),
+                )])
+            .then_some(())
+        })
+        .await;
+        assert_eq!(
+            d.store().said_done_of(done.id).await.unwrap(),
+            None,
+            "forgotten once closed"
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_ne!(
+            state(&d, typed.id),
+            SessionState::Closed,
+            "the person typed into it"
+        );
+        let typed_v = d.view(typed.id).unwrap();
+        assert!(!crew.kept_open(
+            "desk",
+            &typed_v,
+            "the person typed into it or held it in the last 2 hours"
+        ));
     })
     .await;
 }
