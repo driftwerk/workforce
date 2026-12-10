@@ -495,16 +495,20 @@ fn state_of(now: &ConnectionFlowNow) -> FlowState {
 }
 
 /// Ends `person`'s sign-in `flow` as cancelled for every hub instance,
-/// unless it ended already: the sign-in as it is now.
+/// unless it ended already: the sign-in as it is now, if there is one and
+/// it could be ended.
 async fn cancel_shared(
     statuses: &dyn Statuses,
     person: &str,
     flow: &str,
-) -> eyre::Result<Option<ConnectionFlowNow>> {
-    let cancelled = serde_json::to_value(FlowState::Cancelled)?;
+) -> Option<ConnectionFlowNow> {
+    let cancelled = serde_json::to_value(FlowState::Cancelled).expect("a sign-in's state is JSON");
     statuses
         .end_connection_flow(flow, Some(person), None, &cancelled)
         .await
+        .inspect_err(|e| warn!(error = %format!("{e:#}"), "a cancelled sign-in couldn't be ended for every hub instance"))
+        .ok()
+        .flatten()
 }
 
 struct Flow {
@@ -1949,6 +1953,21 @@ impl Connections {
         }
     }
 
+    /// Sign-in `flow` as every instance sees it, taken in here: `None` when
+    /// it couldn't be read.
+    async fn shared(&self, flow: &str) -> Option<Option<ConnectionFlowNow>> {
+        let now = self
+            .statuses
+            .connection_flow(flow)
+            .await
+            .inspect_err(|e| warn!(error = %format!("{e:#}"), "where a sign-in is couldn't be read for every hub instance"))
+            .ok()?;
+        if let Some(now) = &now {
+            self.follow(flow, now);
+        }
+        Some(now)
+    }
+
     /// Sign-in `flow` while it is still waited on, here and on every
     /// instance; this instance's alone when the others can't be asked.
     async fn waiting_flow(&self, flow: &str) -> Option<WaitingFlow> {
@@ -1962,14 +1981,10 @@ impl Connections {
         {
             return None;
         }
-        let now = match self.statuses.connection_flow(flow).await {
-            Ok(now) => now?,
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "where a sign-in is couldn't be read for every hub instance");
-                return here;
-            }
+        let Some(now) = self.shared(flow).await else {
+            return here;
         };
-        self.follow(flow, &now);
+        let now = now?;
         (state_of(&now) == FlowState::Waiting).then_some(WaitingFlow {
             person: now.flow.person,
             level: now.flow.level,
@@ -2007,17 +2022,13 @@ impl Connections {
     /// Where `person`'s sign-in `flow` is, whichever instance started or
     /// ended it: an end either side knows of is where it is.
     pub async fn flow_anywhere(&self, person: &str, flow: &str) -> Option<FlowState> {
-        let shared = match self.statuses.connection_flow(flow).await {
-            Ok(now) => now.filter(|now| now.flow.person == person),
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "where a sign-in is couldn't be read for every hub instance");
-                return self.flow(person, flow);
-            }
+        let Some(shared) = self.shared(flow).await else {
+            return self.flow(person, flow);
         };
-        if let Some(now) = &shared {
-            self.follow(flow, now);
-        }
-        match (shared.as_ref().map(state_of), self.flow(person, flow)) {
+        let shared = shared
+            .filter(|now| now.flow.person == person)
+            .map(|now| state_of(&now));
+        match (shared, self.flow(person, flow)) {
             (Some(FlowState::Waiting), Some(here)) | (None, Some(here)) => Some(here),
             (shared, _) => shared,
         }
@@ -2030,11 +2041,7 @@ impl Connections {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let statuses = Arc::clone(&self.statuses);
             let (person, flow) = (person.to_string(), flow.to_string());
-            runtime.spawn(async move {
-                if let Err(e) = cancel_shared(statuses.as_ref(), &person, &flow).await {
-                    warn!(error = %format!("{e:#}"), "a cancelled sign-in couldn't be ended for every hub instance");
-                }
-            });
+            runtime.spawn(async move { cancel_shared(statuses.as_ref(), &person, &flow).await });
         }
         here
     }
@@ -2043,18 +2050,11 @@ impl Connections {
     /// there is one.
     pub async fn cancel_anywhere(&self, person: &str, flow: &str) -> bool {
         let here = self.cancel_here(person, flow);
-        match cancel_shared(self.statuses.as_ref(), person, flow).await {
-            Ok(now) => {
-                if let Some(now) = &now {
-                    self.follow(flow, now);
-                }
-                here || now.is_some()
-            }
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "a cancelled sign-in couldn't be ended for every hub instance");
-                here
-            }
+        let shared = cancel_shared(self.statuses.as_ref(), person, flow).await;
+        if let Some(now) = &shared {
+            self.follow(flow, now);
         }
+        here || shared.is_some()
     }
 
     /// Cancels `person`'s sign-in `flow` here: whether this instance has it.

@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use eyre::{eyre, Result, WrapErr};
-use tracing::{info, warn};
+use tracing::info;
 use workforce_common::settings::WorkforceConfig;
 use workforce_oauth_client::{
     InMemorySignInStateStore, OAuthStates, SignInStateStore, SqliteSignInStateStore, STATE_TTL,
@@ -67,7 +67,7 @@ pub async fn open(config: &WorkforceConfig) -> Result<Arc<dyn SignInStateStore>>
                         .context("opening the Postgres sign-in state store")?,
                 ));
             }
-            None => warn!(
+            None => tracing::warn!(
                 "No vault master key to seal sign-in state with: a sign-in completes only on \
                  the hub instance that started it"
             ),
