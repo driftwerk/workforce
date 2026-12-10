@@ -133,6 +133,33 @@ impl DeskStore {
         Ok(())
     }
 
+    /// On the person's own computer: what it keeps of a machine's session
+    /// `session`: its name and engine, and the folder and project of its
+    /// latest exchange; none when it keeps nothing of it.
+    pub async fn machine_source(
+        &self,
+        session: Uuid,
+    ) -> Result<Option<(String, Engine, String, String)>> {
+        let client = self.pool().get().await?;
+        let row = client
+            .query_opt(
+                "SELECT m.name, m.engine, e.folder, e.project FROM memory_sessions m \
+                 JOIN memory_exchanges e ON e.session = m.session \
+                 WHERE m.session = $1 ORDER BY e.seq DESC LIMIT 1",
+                &[&session],
+            )
+            .await?;
+        row.map(|r| {
+            Ok((
+                r.try_get(0)?,
+                Engine::parse(r.try_get(1)?)?,
+                r.try_get(2)?,
+                r.try_get(3)?,
+            ))
+        })
+        .transpose()
+    }
+
     /// On the person's own computer: a machine's session's exchanges kept,
     /// in one transaction, as [`DeskStore::record_write`] keeps a session's
     /// here: each once by its key, never one forgotten, the first session
