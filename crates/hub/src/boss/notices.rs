@@ -743,5 +743,5 @@ fn charge_draft(c: &Charge, agent: &str, label: &str) -> Option<Draft> {
 pub(crate) mod machine;
 mod quiet;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 mod unanswered;

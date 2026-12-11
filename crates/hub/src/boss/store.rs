@@ -443,16 +443,16 @@ pub trait BossStore: Send + Sync {
     async fn tally(&self, conversation: Uuid) -> Result<Tally>;
     /// Leaves every notice not done done, with `note`.
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
-    /// Deletes the notices done, the watches ended and the sessions last
-    /// seen running, before `before`.
+    /// Deletes the notices done, and the watches ended, before `before`.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
-    /// Stamps `sessions` seen running now by `holder`, a replica for its own
-    /// Desk's or `machine:<id>` for a machine's, as all it runs: a session
-    /// it was stamped with before and isn't now is no longer running.
-    async fn seen_running(&self, sessions: &[Uuid], holder: &str) -> Result<()>;
-    /// The sessions seen running, by any holder, within `within` of now.
-    async fn running(&self, within: Duration) -> Result<HashSet<Uuid>>;
+    /// Stamps `sessions` as all `holder` runs, each stamp holding for
+    /// `holds` unless renewed: a session it stamped before and leaves out
+    /// now is no longer its, and every stamp past its hold goes.
+    async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration)
+        -> Result<()>;
+    /// The sessions some holder's stamp says run now.
+    async fn running(&self) -> Result<HashSet<Uuid>>;
 
     /// Opens `watch` unless the conversation has `max_open` open already, or
     /// an open one that waits on the same ([`Watch::same_wait`]). An id

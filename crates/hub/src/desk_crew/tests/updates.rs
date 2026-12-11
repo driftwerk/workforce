@@ -237,14 +237,25 @@ async fn nothing_changed_is_no_post_and_a_result_goes_out_within_the_gather() {
 }
 
 /// A boss that runs as one conversation tells the person itself: what
-/// would be a classic update or catch-up is never written into its DM.
+/// would be a classic update or catch-up is never written into its DM, as
+/// the same news makes one for a classic boss.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_boss_that_runs_as_one_conversation_writes_no_classic_update() {
+    classic_updates_of(ACT, 1).await;
+    classic_updates_of(
+        "[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n\
+         act = { nudge = true }\n",
+        0,
+    )
+    .await;
+}
+
+/// That a boss overseeing as `oversight` writes `want` classic updates or
+/// catch-ups into its DM for a PR one of its sessions opened.
+async fn classic_updates_of(oversight: &'static str, want: usize) {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let conversing = "[oversight]\nenabled = true\nlevel = \"act\"\n\
-                          runtime = \"conversation\"\nact = { nudge = true }\n";
-        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", conversing, &[]).await;
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", oversight, &[]).await;
         crew.set_update_writer(Arc::new(Writer(Some("PR #622 is up.".into()))));
         begun(&crew).await;
         let s = new_session(&d, dir.path(), "acme-web").await;
@@ -268,7 +279,7 @@ async fn a_boss_that_runs_as_one_conversation_writes_no_classic_update() {
             .filter_map(|m| m.desk.and_then(|d| d.delivery))
             .filter(|k| matches!(k, DeliveryKind::Update | DeliveryKind::Away))
             .count();
-        assert_eq!(classic, 0);
+        assert_eq!(classic, want, "{oversight}");
     })
     .await;
 }

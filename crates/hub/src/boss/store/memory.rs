@@ -24,7 +24,8 @@ pub struct MemoryBossStore {
 #[derive(Default)]
 struct Rows {
     conversations: BTreeMap<Uuid, Conversation>,
-    seen: HashMap<Uuid, (String, DateTime<Utc>)>,
+    /// Each session's stamps of running, by holder, and until when each holds.
+    seen: HashMap<(Uuid, String), DateTime<Utc>>,
     inbox: BTreeMap<i64, Notice>,
     seq: i64,
     watches: BTreeMap<Uuid, Watch>,
@@ -519,36 +520,40 @@ impl BossStore for MemoryBossStore {
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
         let mut rows = self.rows.lock();
-        let held = |rows: &Rows| rows.inbox.len() + rows.watches.len() + rows.seen.len();
-        let had = held(&rows);
+        let had = rows.inbox.len() + rows.watches.len();
         rows.inbox.retain(|_, n| {
             !(n.state == NoticeState::Done && n.done_at.is_some_and(|at| at < before))
         });
         rows.watches
             .retain(|_, w| w.ended_at.is_none_or(|at| at >= before));
-        rows.seen.retain(|_, (_, at)| *at >= before);
-        Ok(count(had - held(&rows)))
+        Ok(count(had - rows.inbox.len() - rows.watches.len()))
     }
 
-    async fn seen_running(&self, sessions: &[Uuid], holder: &str) -> Result<()> {
+    async fn seen_running(
+        &self,
+        sessions: &[Uuid],
+        holder: &str,
+        holds: Duration,
+    ) -> Result<()> {
         let now = Utc::now();
+        let until = now + chrono::Duration::from_std(holds)?;
         let mut rows = self.rows.lock();
         rows.seen
-            .retain(|s, (by, _)| by != holder || sessions.contains(s));
+            .retain(|(s, by), at| *at >= now && (by != holder || sessions.contains(s)));
         rows.seen
-            .extend(sessions.iter().map(|s| (*s, (holder.to_string(), now))));
+            .extend(sessions.iter().map(|s| ((*s, holder.to_string()), until)));
         Ok(())
     }
 
-    async fn running(&self, within: Duration) -> Result<HashSet<Uuid>> {
-        let since = Utc::now() - chrono::Duration::from_std(within)?;
+    async fn running(&self) -> Result<HashSet<Uuid>> {
+        let now = Utc::now();
         Ok(self
             .rows
             .lock()
             .seen
             .iter()
-            .filter(|(_, (_, at))| *at >= since)
-            .map(|(s, _)| *s)
+            .filter(|(_, at)| **at >= now)
+            .map(|((s, _), _)| *s)
             .collect())
     }
 

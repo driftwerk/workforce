@@ -384,7 +384,13 @@ async fn attempt(
         reply_id: None,
         command: false,
     });
-    for p in conducted.closing(service).into_iter().chain([end]) {
+    // A turn that failed is said in words by the runner, once it keeps
+    // failing: its raw error is logged, never shown.
+    let closing = conducted
+        .closing(service)
+        .into_iter()
+        .filter(|p| !matches!(p, ChatProgress::Error { .. }));
+    for p in closing.chain([end]) {
         shown.say(&session_id, p).await;
     }
     drop(live);
@@ -435,7 +441,9 @@ impl Shown {
         sid: &str,
     ) -> impl FnOnce(tokio::sync::mpsc::Receiver<ProgressEvent>) -> BoxFuture<'static, ()> {
         let (shown, sid) = (self.clone(), sid.to_string());
-        let mentions = crate::gateway::mentions_for(service, &sid);
+        let mentions = matches!(shown, Self::Here(_))
+            .then(|| crate::gateway::mentions_for(service, &sid))
+            .flatten();
         move |rx| match shown {
             Self::Bus { nats, subject } => {
                 crate::chat_worker::forward_progress(rx, nats, subject, true).boxed()

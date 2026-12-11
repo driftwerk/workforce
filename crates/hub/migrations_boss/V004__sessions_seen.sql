@@ -1,10 +1,12 @@
 -- The sessions known to run, stamped by whoever runs them: each replica its
--- own Desk's, the Mac each machine's from its relay takes. Any replica
--- reads them; a stamp no one renews ages out, as a session no one runs.
+-- own Desk's, the Mac each machine's from its relay takes. Each holder's
+-- stamp holds until its own next stamp leaves the session out, or until
+-- `holds_until`; any replica reads them.
 CREATE TABLE IF NOT EXISTS sessions_seen (
-    session UUID PRIMARY KEY,
-    holder  TEXT        NOT NULL,
-    seen_at TIMESTAMPTZ NOT NULL
+    session     UUID        NOT NULL,
+    holder      TEXT        NOT NULL,
+    holds_until TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (session, holder)
 );
 
-CREATE INDEX IF NOT EXISTS sessions_seen_at ON sessions_seen (seen_at);
+CREATE INDEX IF NOT EXISTS sessions_seen_holds_until ON sessions_seen (holds_until);

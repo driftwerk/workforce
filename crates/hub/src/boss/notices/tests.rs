@@ -17,7 +17,9 @@ use crate::boss::bus::LocalBus;
 use crate::boss::store::postgres::PostgresBossStore;
 use crate::boss::{BossKey, Bosses};
 use crate::desk_crew::tests::decides_at_once::{asked as requested, behavior, decides, THEIRS};
-use crate::desk_crew::tests::{eventually, hook, hook_url, new_session, overseeing, PERSON};
+use crate::desk_crew::tests::{
+    eventually, hook, hook_url, new_session, overseeing, ticket_doing, PERSON,
+};
 
 const BOSS: &str = "desk";
 
@@ -1307,8 +1309,6 @@ async fn a_session_the_boss_runs_gone_quiet_mid_turn_is_told_once() {
 /// board its boss sees.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ticket_in_doing_whose_session_has_gone_is_told_once() {
-    use workforce_desk::board::TicketState;
-    use workforce_desk::{AssignTo, NewBoard, NewTicket};
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
@@ -1318,31 +1318,7 @@ async fn a_ticket_in_doing_whose_session_has_gone_is_told_once() {
             json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
         )
         .await;
-        let board = d
-            .create_board(NewBoard {
-                name: "Acme".into(),
-                group: None,
-                prefix: Some("ACM".into()),
-            })
-            .await
-            .unwrap()
-            .id;
-        let ticket = d
-            .create_ticket(
-                NewTicket {
-                    board,
-                    title: "Retry budget".into(),
-                    body: String::new(),
-                    state: Some(TicketState::Doing),
-                    needs: vec![],
-                },
-                &By::you(),
-            )
-            .await
-            .unwrap();
-        d.assign_ticket(ticket.ticket.id, Some(AssignTo::Session(s.id)), &By::you())
-            .await
-            .unwrap();
+        let ticket = ticket_doing(&d, "Retry budget", s.id).await;
         let swept = crew.conversation_notices().unwrap();
         tokio::time::sleep(PAST_QUIET).await;
         swept.sweep().await;
@@ -1379,41 +1355,6 @@ async fn a_ticket_in_doing_whose_session_has_gone_is_told_once() {
             .contains(&reported("Retry budget", &format!("ticket {key}"))));
     })
     .await;
-}
-
-/// The board in Doing with one ticket, `title`, on `d`, its session `s`'s.
-pub(crate) async fn ticket_doing(
-    d: &workforce_desk::Desk,
-    title: &str,
-    s: Uuid,
-) -> workforce_desk::TicketView {
-    use workforce_desk::board::TicketState;
-    use workforce_desk::{AssignTo, NewBoard, NewTicket};
-    let board = d
-        .create_board(NewBoard {
-            name: "Acme".into(),
-            group: None,
-            prefix: Some("ACM".into()),
-        })
-        .await
-        .unwrap()
-        .id;
-    let ticket = d
-        .create_ticket(
-            NewTicket {
-                board,
-                title: title.into(),
-                body: String::new(),
-                state: Some(TicketState::Doing),
-                needs: vec![],
-            },
-            &By::you(),
-        )
-        .await
-        .unwrap();
-    d.assign_ticket(ticket.ticket.id, Some(AssignTo::Session(s)), &By::you())
-        .await
-        .unwrap()
 }
 
 /// A ticket whose session runs on the other replica is no orphan of this

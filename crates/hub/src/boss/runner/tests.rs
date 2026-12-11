@@ -463,7 +463,7 @@ pub(super) async fn each_round_shows_what_it_gives_before_the_boss_has_it(
     let c = conversation(store.as_ref()).await;
     let first = notice(store.as_ref(), &c, "Ticket 1 finished.").await;
     *fake.unshowable.lock() = true;
-    assert!(r.woken(c.id).await.is_err());
+    r.woken(c.id).await.unwrap();
     assert!(fake.inputs().is_empty(), "never given unshown");
     let pending = store.pending(c.id, 10).await.unwrap();
     assert_eq!(
@@ -471,7 +471,14 @@ pub(super) async fn each_round_shows_what_it_gives_before_the_boss_has_it(
         (1, 0),
         "as never given, and tried again"
     );
+    let failing = store.conversation(c.id).await.unwrap().unwrap();
+    assert_eq!(
+        (failing.pause.map(|p| p.why), failing.failures),
+        (Some(PauseWhy::Failing), 1),
+        "a failure of its turn, waited out and said as one, never silent"
+    );
 
+    store.resume(c.id, &[PauseWhy::Failing]).await.unwrap();
     *fake.unshowable.lock() = false;
     fake.hold();
     let task = begun(&r, &fake, &c).await;

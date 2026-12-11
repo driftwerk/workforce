@@ -19,9 +19,10 @@ use crate::boss::store::NoticeKind;
 use crate::boss::BossStore;
 use crate::desk_crew::CrewHub;
 
-/// How long a session's stamp of running holds: a few sweeps, so one late
-/// sweep of the replica or take of the machine that runs it is no orphan.
-const RUNNING_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * SWEEP.as_secs());
+/// How long a replica's stamp of the sessions its Desk runs holds without
+/// its next sweep: ten sweeps, so a slow or late one is no orphan, and only
+/// a replica gone that long has its sessions taken as stopped.
+const REPLICA_HOLDS: std::time::Duration = std::time::Duration::from_secs(10 * SWEEP.as_secs());
 
 /// What a sweep reads once for every boss: the tickets in Doing, board by
 /// board, and the sessions seen running on any replica or machine.
@@ -56,9 +57,9 @@ pub(super) fn drafts(crew: &CrewHub, agent: &str, o: &Oversight, doing: &Doing) 
 /// The tickets in Doing on every board, and the sessions running, when a
 /// boss of `listeners` is told of quiet: none read otherwise. This Desk's
 /// own running sessions are stamped first, in `store` as `holder`'s, for
-/// every replica.
-/// What can't be stamped or read leaves no ticket to tell of: a ticket
-/// said orphaned whose session runs would have it started twice.
+/// every replica. What can't be stamped or read leaves no ticket to tell
+/// of: a ticket said orphaned whose session runs would have it started
+/// twice.
 pub(super) async fn doing(
     crew: &CrewHub,
     store: &dyn BossStore,
@@ -78,11 +79,11 @@ pub(super) async fn doing(
         .filter(|v| v.live && v.state != SessionState::Closed)
         .map(|v| v.id)
         .collect();
-    let running = match store.seen_running(&here, holder).await {
-        Ok(()) => store.running(RUNNING_WITHIN).await,
-        Err(e) => Err(e),
+    let running = async {
+        store.seen_running(&here, holder, REPLICA_HOLDS).await?;
+        store.running().await
     };
-    let running = match running {
+    let running = match running.await {
         Ok(running) => running,
         Err(e) => {
             tracing::warn!(

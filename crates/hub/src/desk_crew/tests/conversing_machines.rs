@@ -502,8 +502,8 @@ async fn a_take_whose_notices_werent_kept_is_read_again_and_its_reports_left_una
 }
 
 /// A ticket in Doing whose session this Desk no longer runs but a machine's
-/// take says runs there is no orphan; once the machine's takes stop carrying it,
-/// it is told.
+/// take says runs there is no orphan, whatever its other grants' takes say;
+/// once that grant's takes stop carrying it, it is told.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
     with_stores(|pool, store| async move {
@@ -528,7 +528,7 @@ async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
             .find(|(s, _)| s.agent_id.as_str() == "desk")
             .unwrap();
         let s = new_session(&b.d, dir.path(), "acme-web").await;
-        crate::boss::notices::tests::ticket_doing(&b.d, "Retry budget", s.id).await;
+        crate::desk_crew::tests::ticket_doing(&b.d, "Retry budget", s.id).await;
         b.d.end(s.id, Some(By::you())).await.unwrap();
         let take = |sessions: serde_json::Value| -> crate::desk_crew::relayed_work::Taken {
             serde_json::from_value(json!({
@@ -559,6 +559,16 @@ async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
             .await;
         swept.sweep().await;
         assert_eq!(orphans().await, 0, "its session runs on devbox");
+        let other = ("devbox".to_string(), "docs".to_string());
+        b.crew
+            .machine_noticed(&b.overseer, &o, &other, &take(json!([])), &pumps)
+            .await;
+        swept.sweep().await;
+        assert_eq!(
+            orphans().await,
+            0,
+            "a take under another grant on devbox says nothing of this one's"
+        );
 
         b.crew
             .machine_noticed(&b.overseer, &o, &k, &take(json!([])), &pumps)

@@ -1240,7 +1240,7 @@ impl CrewHub {
         t: &Taken,
         pumps: &Pumps,
     ) {
-        crate::boss::notices::machine::seen(self, &k.0, t).await;
+        crate::boss::notices::machine::seen(self, service.agent_id.as_str(), k, t).await;
         let heard = crate::boss::notices::machine::taken(&k.0, t, Utc::now());
         let fresh: Vec<_> = {
             let p = pumps.lock();

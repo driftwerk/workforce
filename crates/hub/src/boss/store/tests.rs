@@ -936,42 +936,51 @@ fn an_item_is_due_once_per_due_time_while_open() {
 
 pub(super) async fn running_sessions(store: &dyn BossStore) {
     let (here, there, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    store.seen_running(&[], "replica-a").await.unwrap();
+    let holds = Duration::from_secs(60);
+    let running = async || store.running().await.unwrap();
     store
-        .seen_running(&[here, gone], "replica-a")
+        .seen_running(&[here, gone], "replica-a", holds)
         .await
         .unwrap();
     store
-        .seen_running(&[there], "machine:devbox")
+        .seen_running(&[there], "machine:devbox", holds)
         .await
         .unwrap();
-    store.seen_running(&[here], "replica-b").await.unwrap();
-    let window = Duration::from_secs(60);
+    store
+        .seen_running(&[here], "replica-b", holds)
+        .await
+        .unwrap();
     assert_eq!(
-        store.running(window).await.unwrap(),
+        running().await,
         HashSet::from([here, there, gone]),
         "by any holder, each once"
     );
-    store.seen_running(&[], "replica-a").await.unwrap();
+    store.seen_running(&[], "replica-b", holds).await.unwrap();
     assert_eq!(
-        store.running(window).await.unwrap(),
+        running().await,
+        HashSet::from([here, there, gone]),
+        "a holder that stops running a session leaves another's stamp of it"
+    );
+    store
+        .seen_running(&[here], "replica-a", holds)
+        .await
+        .unwrap();
+    assert_eq!(
+        running().await,
         HashSet::from([here, there]),
         "what a holder no longer runs, and only its own"
     );
-    store.seen_running(&[gone], "replica-a").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    store.seen_running(&[here], "replica-b").await.unwrap();
+    store
+        .seen_running(&[gone], "replica-c", Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert!(running().await.contains(&gone));
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert_eq!(
-        store.running(Duration::from_millis(20)).await.unwrap(),
-        HashSet::from([here]),
+        running().await,
+        HashSet::from([here, there]),
         "a stamp no one renews ages out"
     );
-    assert_eq!(
-        store.prune(Utc::now() + minutes(1)).await.unwrap(),
-        3,
-        "forgotten in time"
-    );
-    assert!(store.running(window).await.unwrap().is_empty());
 }
 
 pub(super) async fn tally(store: &dyn BossStore) {

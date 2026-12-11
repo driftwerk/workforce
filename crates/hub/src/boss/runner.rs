@@ -312,7 +312,11 @@ impl Runner {
         if batch.is_empty() {
             return Ok(true);
         }
-        self.shown(c, &batch, &turn).await?;
+        if let Err(e) = self.shown(c, &batch, &turn).await {
+            self.failed(c, &format!("its notices couldn't be shown in its DM: {e:#}"))
+                .await?;
+            return Ok(false);
+        }
         *gives.lock().await = Gives {
             turn: Some(turn.clone()),
             follow_ups: Vec::new(),

@@ -119,5 +119,6 @@ fn a_notice_row_never_shows_a_secret() {
         )],
     )
     .unwrap();
-    assert!(!shown(&sessions, c)[0].content.contains(token));
+    let row = &shown(&sessions, c)[0].content;
+    assert!(!row.contains("ghp_"), "nor any of its prefix: {row}");
 }
