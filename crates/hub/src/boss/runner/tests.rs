@@ -56,6 +56,8 @@ struct Fake {
     limits: Option<Arc<Limits>>,
     /// What each turn ran within.
     works: Mutex<Vec<Work>>,
+    /// Its limits can't be read.
+    unweighable: Mutex<bool>,
 }
 
 impl Fake {
@@ -75,6 +77,7 @@ impl Fake {
             gate: Notify::new(),
             limits: None,
             works: Mutex::default(),
+            unweighable: Mutex::new(false),
         })
     }
 
@@ -134,6 +137,9 @@ impl Hands for Fake {
     }
 
     async fn before_round(&self, c: &Conversation) -> Result<Round> {
+        if *self.unweighable.lock() {
+            return Err(eyre::eyre!("the store is away"));
+        }
         match &self.limits {
             Some(limits) => limits.before_round(c).await,
             None => Ok(Round::Run(Work::coordination(
@@ -627,6 +633,33 @@ pub(super) async fn a_spent_plan_pauses_its_turns_and_is_back_once_at_the_reset(
     until(|| async { store.pending(c.id, 10).await.unwrap().is_empty() }).await;
 }
 
+/// §15.11: a round whose limits can't be read is never run unweighed nor
+/// left silent: it fails as a turn does, waits, and is said if it keeps on.
+pub(super) async fn a_round_its_limits_cant_weigh_fails_as_a_turn_does(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    *fake.unweighable.lock() = true;
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+
+    assert!(fake.inputs().is_empty(), "nothing ran unweighed");
+    let now = store.conversation(c.id).await.unwrap().unwrap();
+    assert_eq!(now.pause.map(|p| p.why), Some(PauseWhy::Failing));
+    assert_eq!(now.failures, 1);
+    assert_eq!(
+        store.pending(c.id, 10).await.unwrap().len(),
+        1,
+        "still owed"
+    );
+
+    *fake.unweighable.lock() = false;
+    store.resume(c.id, &[PauseWhy::Failing]).await.unwrap();
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1);
+}
+
 #[test]
 fn the_wait_doubles_to_its_most() {
     assert_eq!(backoff(1), SWEEP);
@@ -687,4 +720,5 @@ contract!(
     failing_turns_back_off_say_so_once_and_say_when_back,
     at_the_limit_a_conversing_boss_keeps_coordinating,
     a_spent_plan_pauses_its_turns_and_is_back_once_at_the_reset,
+    a_round_its_limits_cant_weigh_fails_as_a_turn_does,
 );

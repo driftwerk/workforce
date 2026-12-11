@@ -264,8 +264,14 @@ impl Runner {
             }
             // Weighed first: what a crossing of the limit tells the boss is
             // in this round.
-            let Round::Run(work) = self.hands.before_round(&c).await? else {
-                return Ok(true);
+            let work = match self.hands.before_round(&c).await {
+                Ok(Round::Run(work)) => work,
+                Ok(Round::Held) => return Ok(true),
+                Err(e) => {
+                    self.failed(&c, &format!("its plan limit couldn't be read: {e:#}"))
+                        .await?;
+                    return Ok(false);
+                }
             };
             let pending = store.pending(id, ROUND_NOTICES).await?;
             if pending.is_empty() {
@@ -331,20 +337,26 @@ impl Runner {
             Ended::Cut | Ended::Unrun => {}
             // A turn refused for a spent plan pauses until its reset, said as
             // that, never as failing.
-            Ended::Failed(_) if self.hands.before_round(c).await? == Round::Held => {}
-            Ended::Failed(error) => {
-                tracing::warn!(conversation = %c.id, error, "a boss conversation's turn failed");
-                let failures = store.failed(c.id, error).await?;
-                let until = Utc::now() + chrono::Duration::from_std(backoff(failures))?;
-                store.pause(c.id, PauseWhy::Failing, Some(until)).await?;
-                if failures == SAY_FAILING_AT {
-                    self.hands
-                        .say(c, format!("I'm failing to run: {error}"))
-                        .await;
-                }
-            }
+            Ended::Failed(_) if matches!(self.hands.before_round(c).await, Ok(Round::Held)) => {}
+            Ended::Failed(error) => self.failed(c, error).await?,
         }
         Ok(matches!(ended, Ended::Kept { .. }))
+    }
+
+    /// `c`'s turn failed with `error`: it waits longer each time, and the
+    /// person is told once it keeps failing.
+    async fn failed(&self, c: &Conversation, error: &str) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        tracing::warn!(conversation = %c.id, error, "a boss conversation's turn failed");
+        let failures = store.failed(c.id, error).await?;
+        let until = Utc::now() + chrono::Duration::from_std(backoff(failures))?;
+        store.pause(c.id, PauseWhy::Failing, Some(until)).await?;
+        if failures == SAY_FAILING_AT {
+            self.hands
+                .say(c, format!("I'm failing to run: {error}"))
+                .await;
+        }
+        Ok(())
     }
 
     /// Gives as many of `pending` as one round holds to `give`; those it

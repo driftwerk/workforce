@@ -136,6 +136,7 @@ mod tests {
             Refusal::JobHeld,
             Refusal::Unrecorded,
             Refusal::PersonSpoke,
+            Refusal::PastLimit,
             Refusal::Other,
         ];
         for k in all {

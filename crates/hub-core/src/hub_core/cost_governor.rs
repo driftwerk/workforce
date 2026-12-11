@@ -308,35 +308,49 @@ impl CostGovernor {
         if budgets.is_empty() && held.is_none() {
             return Admission::Proceed;
         }
-        let now = Utc::now();
-        let mut standings = Vec::with_capacity(budgets.len());
-        for b in &budgets {
-            match self.used_since(agent_id, b.period, now) {
-                Ok((usd, tokens)) => {
-                    let used = match b.unit {
-                        Unit::Usd => usd,
-                        Unit::Tokens => tokens as f64,
-                    };
-                    standings.push(budget::standing_of(
-                        b,
-                        used,
-                        budget::window_start(b.period, now, self.tz),
-                        budget::window_end(b.period, now, self.tz),
-                    ));
-                }
-                Err(e) => {
-                    warn!(error = %e, agent = %agent_id, "Agent use lookup failed — admitting turn");
-                    // What already holds it still does.
-                    return held.map_or(Admission::Proceed, Admission::Held);
-                }
+        let standings = match self.standings(agent_id, &budgets) {
+            Ok(standings) => standings,
+            Err(e) => {
+                warn!(error = %e, agent = %agent_id, "Agent use lookup failed — admitting turn");
+                // What already holds it still does.
+                return held.map_or(Admission::Proceed, Admission::Held);
             }
-        }
+        };
         // Stood every time, held or not: a hold lapses when its period ends.
         match ceilings.stand(agent_id, standings, preflight) {
             Verdict::Proceed => Admission::Proceed,
             Verdict::Warn(w) => Admission::Warn(w),
             Verdict::Held(why) => Admission::Held(why),
         }
+    }
+
+    /// Where `agent_id` stands on each of `budgets` now.
+    fn standings(&self, agent_id: &str, budgets: &[Budget]) -> eyre::Result<Vec<Standing>> {
+        let now = Utc::now();
+        budgets
+            .iter()
+            .map(|b| {
+                let (usd, tokens) = self.used_since(agent_id, b.period, now)?;
+                let used = match b.unit {
+                    Unit::Usd => usd,
+                    Unit::Tokens => tokens as f64,
+                };
+                Ok(budget::standing_of(
+                    b,
+                    used,
+                    budget::window_start(b.period, now, self.tz),
+                    budget::window_end(b.period, now, self.tz),
+                ))
+            })
+            .collect()
+    }
+
+    /// The person's budget of `agent_id`'s that is past its warning now,
+    /// the tightest when more are: read alone, nothing is stood on it.
+    pub fn budget_warning(&self, agent_id: &str) -> Option<Standing> {
+        let budgets = self.ceilings()?.budgets(agent_id);
+        let standings = self.standings(agent_id, &budgets).ok()?;
+        budget::tightest(standings).filter(|s| s.status != budget::Status::Under)
     }
 
     pub fn config(&self) -> &BudgetConfig {

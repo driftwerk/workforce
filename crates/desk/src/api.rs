@@ -3401,6 +3401,43 @@ mod tests {
         .await;
     }
 
+    /// Today's Desk sets the plan limit alone and reads a number back; the
+    /// "keep coordinating" switch is set alone or with it; a body saying
+    /// neither is refused.
+    #[tokio::test]
+    async fn the_plan_limit_and_keeping_coordinating_are_set_through_their_route() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            DeskStore::migrate(&pool).await.unwrap();
+            let desk = crate::Desk::start(
+                DeskStore::from_pool(pool),
+                options(dir.path()),
+                Default::default(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let app = super::sessions_router(desk.clone(), allow_all());
+            let uri = "/api/desk/breaker/plan";
+            let (status, body) = call(&app, "PUT", uri, Some(json!({ "percent": 95 }))).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["planPauseAt"], json!(95.0));
+            let (status, body) =
+                call(&app, "PUT", uri, Some(json!({ "coordinatePast": false }))).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(
+                body,
+                json!({ "planPauseAt": 95.0, "coordinatePast": false })
+            );
+            assert_eq!(desk.plan_coordinate_past(), Some(false));
+            let (status, _) = call(&app, "PUT", uri, Some(json!({}))).await;
+            assert_eq!(status, 400);
+            let (status, _) = call(&app, "PUT", uri, Some(json!({ "percent": 0 }))).await;
+            assert_eq!(status, 400);
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn spend_and_the_ledger_are_read_through_their_routes() {
         with_test_pool(build_pool, |pool| async move {

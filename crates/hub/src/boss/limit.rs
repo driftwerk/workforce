@@ -19,6 +19,7 @@ use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_common::work_use::{self, Allowed, Work};
+use workforce_core::budget::Standing;
 
 use super::store::{
     BossStore, Conversation, ItemKind, ItemState, NewNotice, NoticeKind, Pause, PauseWhy, Pausing,
@@ -56,6 +57,8 @@ pub struct Reading {
     pub spent_until: Option<DateTime<Utc>>,
     /// The sessions it runs that are starting or working.
     pub running: usize,
+    /// The person's budget of it past its warning, the tightest.
+    pub budget: Option<Standing>,
 }
 
 /// Where `c`'s boss, called `name`, stands on `governor` for its next turn
@@ -83,6 +86,7 @@ pub fn reading_of(
         held: login.and_then(|l| governor.plan_holds(l, Utc::now())),
         spent_until,
         running,
+        budget: governor.budget_warning(agent),
     }
 }
 
@@ -307,6 +311,40 @@ fn crossing(conversation: Uuid, held: &Held, now: DateTime<Utc>, tz: Tz) -> NewN
     )
 }
 
+/// What the person is told as their budget of the boss passes its
+/// warning, or its end where it only warns.
+fn budget_words(budget: &Standing, now: DateTime<Utc>, tz: Tz) -> String {
+    format!(
+        "I've used {} of my {} budget ({}). I'm still coordinating; if it runs out I pause until it resets, {}, or you raise it.",
+        budget.percent(),
+        budget.period.words(),
+        budget.amounts(),
+        at_time(budget.to, now, tz)
+    )
+}
+
+/// The `limit` notice of the boss's budget passing its warning: one per
+/// budget, period and status.
+fn budget_crossing(conversation: Uuid, budget: &Standing, now: DateTime<Utc>, tz: Tz) -> NewNotice {
+    notice(
+        conversation,
+        format!(
+            "limit-budget:{}:{}:{:?}",
+            budget.budget,
+            budget.from.timestamp(),
+            budget.status
+        ),
+        format!(
+            "You've used {} of your {} budget ({}); it resets {}. Spend turns on what matters; when it runs out you pause. The person has been told.",
+            budget.percent(),
+            budget.period.words(),
+            budget.amounts(),
+            at_time(budget.to, now, tz)
+        ),
+        now,
+    )
+}
+
 /// The `limit` notice of `pause` lifting.
 fn back(conversation: Uuid, pause: &Pause, now: DateTime<Utc>, tz: Tz) -> NewNotice {
     notice(
@@ -423,6 +461,16 @@ impl Limits {
                     .ask_go_on(c, card_key(c.id, &what), text.clone())
                     .await;
                 self.hub.say(c, text).await;
+            }
+        }
+        if let Some(budget) = &r.budget {
+            if self
+                .store
+                .record(&budget_crossing(c.id, budget, now, tz))
+                .await?
+                .is_some()
+            {
+                self.hub.say(c, budget_words(budget, now, tz)).await;
             }
         }
         Ok(Round::Run(r.work))

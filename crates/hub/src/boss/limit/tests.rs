@@ -24,11 +24,12 @@ use crate::hub_core::plan_guard::PlanGuard;
 struct Settings {
     pause_at: f64,
     coordinate_past: Option<bool>,
+    budgets: Vec<Budget>,
 }
 
 impl Ceilings for Settings {
     fn budgets(&self, _: &str) -> Vec<Budget> {
-        Vec::new()
+        self.budgets.clone()
     }
     fn held(&self, _: &str) -> Option<String> {
         None
@@ -126,6 +127,8 @@ pub(crate) struct Install {
     token: String,
     cfg: BudgetConfig,
     settings: Option<(f64, Option<bool>)>,
+    /// The person's budgets of the boss.
+    budgets: Vec<Budget>,
     pub(crate) told: Arc<Told>,
 }
 
@@ -138,6 +141,7 @@ impl Install {
             token: format!("limit-{}", Uuid::new_v4().simple()),
             cfg: BudgetConfig::default(),
             settings,
+            budgets: Vec::new(),
             told: Arc::default(),
         }
     }
@@ -155,6 +159,7 @@ impl Install {
             governor.use_ceilings(Arc::new(Settings {
                 pause_at,
                 coordinate_past,
+                budgets: self.budgets.clone(),
             }));
         }
         let replica = Arc::new(Replica {
@@ -597,6 +602,7 @@ async fn turning_the_setting_on_while_paused_lets_it_coordinate_and_says_so_once
         token: install.token.clone(),
         cfg: install.cfg.clone(),
         settings: Some((95.0, Some(true))),
+        budgets: Vec::new(),
         told: Arc::clone(&install.told),
     }
     .replica();
@@ -684,4 +690,55 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_budget_past_its_warning_is_told_once_and_the_boss_goes_on() {
+    use workforce_core::budget::{BudgetScope, OnExceed, Period, Unit, WARN_AT};
+    let mut install = Install::new(memory(), Some((95.0, None)));
+    install.budgets = vec![Budget {
+        id: Uuid::new_v4(),
+        scope: BudgetScope::Agent("desk".into()),
+        group: None,
+        period: Period::Day,
+        unit: Unit::Usd,
+        amount: 10.0,
+        warn_at: WARN_AT,
+        on_exceed: OnExceed::Pause,
+        updated_at: Utc::now(),
+    }];
+    let (_, limits) = install.replica();
+    let (_, other) = install.replica();
+    let c = install.conversation().await;
+    install
+        .usage
+        .record_cost(&workforce_common::persistence::CostRecord {
+            agent_id: "desk".into(),
+            cost_usd: 8.5,
+            ..workforce_common::persistence::CostRecord::default()
+        })
+        .unwrap();
+
+    let (one, two) = tokio::join!(limits.before_round(&c), other.before_round(&c));
+    assert!(matches!(one.unwrap(), Round::Run(_)));
+    assert!(matches!(two.unwrap(), Round::Run(_)));
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "told once across replicas: {said:?}");
+    assert!(
+        said[0].starts_with("I've used 85% of my day budget ($8.50 of $10)."),
+        "{}",
+        said[0]
+    );
+    let notices = install.limit_notices(c.id).await;
+    assert_eq!(notices.len(), 1);
+    assert!(
+        notices[0].starts_with("You've used 85% of your day budget"),
+        "{}",
+        notices[0]
+    );
+    assert!(matches!(
+        limits.before_round(&c).await.unwrap(),
+        Round::Run(_)
+    ));
+    assert_eq!(install.told.said().len(), 1);
 }
