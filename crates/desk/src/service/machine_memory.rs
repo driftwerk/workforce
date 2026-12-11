@@ -6,8 +6,9 @@
 //!   this hub's registry, never from the tool's input.
 //! - **On the person's own computer** the call is answered as a session of
 //!   its own in the same group, project and work is answered: its group is
-//!   the sidebar's for `session:<machine>/<id>`, as its Linear and Jira
-//!   calls' is, and it reads as [`Reader::Session`] does.
+//!   the one its Linear and Jira calls work in (the sidebar's for
+//!   `session:<machine>/<id>`, else its tickets' boards'), and it reads as
+//!   [`Reader::Session`] does.
 //!
 //! A machine is one OS account: what one session on it is given every
 //! other can reach. So a machine whose sessions Desk places in groups
@@ -21,7 +22,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Desk, DeskError, UNGROUPED};
+use super::{Desk, DeskError, Layout, UNGROUPED};
 use crate::engine::Engine;
 use crate::line::{self, Call};
 use crate::memory::carried::{self, Asker, Carried, Kept, KeptAnswer, ToCarry};
@@ -162,7 +163,7 @@ impl Desk {
             ));
         }
         let call = line::call_of(tool, input)?;
-        let group = self.machine_group(machine, id)?;
+        let group = self.machine_group(machine, id).await?;
         let project = self.home_project(project, group.as_deref()).await;
         let reader = Reader::Session {
             id,
@@ -188,16 +189,25 @@ impl Desk {
         }
     }
 
-    /// The group of the session `id` on `machine` as the sidebar places
-    /// it (none: ungrouped), or why it reads no memory: its machine runs
-    /// sessions of a group it isn't in.
-    pub(super) fn machine_group(&self, machine: &str, id: Uuid) -> Result<Option<String>, String> {
+    /// The group the session `id` on `machine` works in (none: ungrouped),
+    /// as its Linear and Jira calls do: the sidebar's, else, before it is
+    /// placed, its tickets' boards'. Or why it reads no memory: its machine
+    /// runs sessions of a group it isn't in.
+    pub(super) async fn machine_group(
+        &self,
+        machine: &str,
+        id: Uuid,
+    ) -> Result<Option<String>, String> {
         let layout = self.layout();
-        let group = layout
-            .group_of(&format!("session:{machine}/{id}"))
-            .map(|g| g.id.clone())
+        let group = self
+            .session_group(&layout, &format!("{machine}/{id}"))
+            .await
+            .map_err(|e| {
+                tracing::warn!(machine, session = %id, error = %e, "a machine's session's group couldn't be read");
+                "Desk couldn't read this session's group just now; try again.".to_string()
+            })?
             .filter(|g| g != UNGROUPED);
-        let groups = self.machine_groups(machine);
+        let groups = groups_on(&layout, machine);
         match groups.len() {
             0 => Ok(group),
             1 if group.as_ref().is_some_and(|g| groups.contains(g)) => Ok(group),
@@ -280,7 +290,7 @@ impl Desk {
         if self.memory_full() {
             return Err(crate::memory::FULL.into());
         }
-        let group = match self.machine_group(machine, id) {
+        let group = match self.machine_group(machine, id).await {
             Ok(g) => g,
             Err(why) => return not(&why),
         };
@@ -364,13 +374,7 @@ impl Desk {
 
     /// The groups the sidebar places sessions on `machine` in.
     pub(super) fn machine_groups(&self, machine: &str) -> BTreeSet<String> {
-        let on_it = format!("session:{machine}/");
-        self.layout()
-            .groups
-            .iter()
-            .filter(|g| g.id != UNGROUPED && g.items.iter().any(|i| i.starts_with(&on_it)))
-            .map(|g| g.id.clone())
-            .collect()
+        groups_on(&self.layout(), machine)
     }
 
     /// Whether work of `group` (none: ungrouped) may go on on `machine`:
@@ -440,4 +444,15 @@ impl Desk {
             _ => project.to_string(),
         }
     }
+}
+
+/// The groups `layout` places sessions on `machine` in.
+fn groups_on(layout: &Layout, machine: &str) -> BTreeSet<String> {
+    let on_it = format!("session:{machine}/");
+    layout
+        .groups
+        .iter()
+        .filter(|g| g.id != UNGROUPED && g.items.iter().any(|i| i.starts_with(&on_it)))
+        .map(|g| g.id.clone())
+        .collect()
 }

@@ -77,8 +77,9 @@ impl Desk {
     /// else, while the sidebar has it in none, the one group of the boards
     /// whose tickets it was given. A machine's session is placed in its
     /// group only after it starts (by the page that started it, once it is
-    /// given its ticket), and its first calls come before that.
-    async fn session_group(
+    /// given its ticket), and its first calls, of Linear, Jira or Desk's
+    /// memory, come before that.
+    pub(super) async fn session_group(
         &self,
         layout: &Layout,
         session: &str,
