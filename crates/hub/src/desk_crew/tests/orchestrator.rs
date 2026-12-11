@@ -11,7 +11,7 @@ use workforce_desk::crew::Party;
 use workforce_desk::plan::{Draft, DraftTicket, PlanState};
 use workforce_desk::NewPlan;
 
-use super::super::orchestrator::Notice;
+use super::super::orchestrator::{Notice, TURN_MINUTES};
 use super::super::watcher::check_in_channel;
 
 const FULL: &str =
@@ -29,6 +29,7 @@ async fn hub_on(
     dir: &Path,
     pool: workforce_postgres::PostgresPool,
     gh: &wiremock::MockServer,
+    timing: Timing,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let uri = gh.uri();
     let (overseer, llm) = agent_configured(dir, "desk", OWN_WORDS, &[], |c| {
@@ -70,7 +71,7 @@ async fn hub_on(
         home: dir.to_path_buf(),
         ..Default::default()
     });
-    let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+    let crew = CrewHub::start(state, d.clone(), timing, CancellationToken::new());
     *crew.close_settle.lock() = chrono::Duration::zero();
     eventually("Desk to know it is unbound", async || {
         d.boss_unbound("desk").then_some(())
@@ -205,7 +206,7 @@ async fn a_plan_of_chained_tickets_runs_to_its_end_with_no_word_from_the_person(
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = github(2).await;
-        let (overseer, crew, d, llm) = hub_on(&base, pool, &gh).await;
+        let (overseer, crew, d, llm) = hub_on(&base, pool, &gh, FAST).await;
 
         // The person's plan: the logout page needs the login page done.
         let folder = base.to_string_lossy().into_owned();
@@ -450,7 +451,12 @@ async fn notices_wait_their_turn_and_the_persons_dm_words_come_with_them() {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = github(0).await;
-        let (overseer, crew, _d, llm) = hub_on(&base, pool, &gh).await;
+        // A long crew minute keeps the turn cutoff out of reach of a slow runner.
+        let calm = Timing {
+            minute: Duration::from_secs(10),
+            ..FAST
+        };
+        let (overseer, crew, _d, llm) = hub_on(&base, pool, &gh, calm).await;
         // The person answered in the DM (after the boss's own first words
         // there, its ask for their directives): the next turn has it.
         eventually("the boss's first words in its DM", async || {
@@ -513,6 +519,49 @@ async fn notices_wait_their_turn_and_the_persons_dm_words_come_with_them() {
             let given = t.rsplit(NOTICES).next().unwrap_or("");
             given.contains("FIRST-NOTICE") && given.contains("SECOND-NOTICE")
         }));
+    })
+    .await;
+}
+
+/// A notices turn that runs past its time is cut off, and its notices are
+/// given again, in front of those that came meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notices_turn_that_runs_too_long_is_cut_off_and_its_notices_given_again() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let gh = github(0).await;
+        let (_overseer, crew, _d, llm) = hub_on(&base, pool, &gh, FAST).await;
+        super::one_picture::slow_once(
+            &llm,
+            "FIRST-NOTICE",
+            FAST.minute * (TURN_MINUTES * 2),
+            super::one_picture::Answer::Tool("crew_watches", json!({})),
+        )
+        .await;
+        crew.notify("desk", PERSON, Notice::new("FIRST-NOTICE"));
+        eventually("the first turn", async || {
+            notices_turns(&llm)
+                .await
+                .iter()
+                .any(|t| t.contains("FIRST-NOTICE"))
+                .then_some(())
+        })
+        .await;
+        crew.notify("desk", PERSON, Notice::new("SECOND-NOTICE"));
+        let again = eventually("the turn that tries them again", async || {
+            notices_turns(&llm)
+                .await
+                .into_iter()
+                .find(|t| t.contains("(again, as the last turn didn't run)"))
+        })
+        .await;
+        let given = again.rsplit(NOTICES).next().unwrap_or("");
+        let (first, second) = (given.find("FIRST-NOTICE"), given.find("SECOND-NOTICE"));
+        assert!(
+            first.is_some() && first < second,
+            "the cut-off turn's notice comes first, then the one that came meanwhile"
+        );
     })
     .await;
 }
