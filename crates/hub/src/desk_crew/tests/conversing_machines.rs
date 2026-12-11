@@ -130,8 +130,33 @@ impl Drop for Devbox {
     }
 }
 
-/// Acme's conversing boss at `level` with `act`, VEL-9 on devbox in Acme,
-/// devbox carried.
+/// Acme's conversing boss at `level` with `act`, VEL-9 on devbox in Acme:
+/// the boss, its oversight here, and VEL-9.
+async fn acme_boss(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+    store: Arc<dyn crate::boss::BossStore>,
+    level: &str,
+    act: &str,
+) -> (Boss, workforce_common::oversight::Oversight, Uuid) {
+    let b = Boss::in_scope(dir, pool, store, &acme(level, act), "acme").await;
+    b.overseer
+        .sessions
+        .get_or_create(DESK_CHANNEL, PERSON, "desk")
+        .unwrap();
+    let vel9 = Uuid::new_v4();
+    b.d.change_layout(|l| l.create("acme", "Acme", &[format!("session:devbox/{vel9}")], None))
+        .await
+        .unwrap();
+    let (_, o) = eventually("Acme's boss", async || {
+        b.crew
+            .overseer_for(&workforce_common::oversight::Scope::Group("acme".into()))
+    })
+    .await;
+    (b, o, vel9)
+}
+
+/// [`acme_boss`], devbox carried.
 async fn acme_on_devbox(
     dir: &Path,
     pool: workforce_postgres::PostgresPool,
@@ -139,17 +164,7 @@ async fn acme_on_devbox(
     level: &str,
     act: &str,
 ) -> (Boss, Devbox) {
-    let b = Boss::in_scope(dir, pool, store, &acme(level, act), "acme").await;
-    let vel9 = Uuid::new_v4();
-    b.d.change_layout(|l| l.create("acme", "Acme", &[format!("session:devbox/{vel9}")], None))
-        .await
-        .unwrap();
-    eventually("Acme's boss", async || {
-        b.crew
-            .overseer_for(&workforce_common::oversight::Scope::Group("acme".into()))
-            .map(drop)
-    })
-    .await;
+    let (b, _, vel9) = acme_boss(dir, pool, store, level, act).await;
     let devbox = Devbox::start(&b.crew, vel9);
     eventually("Desk relaying", async || b.crew.relaying().then_some(())).await;
     (b, devbox)
@@ -362,6 +377,42 @@ async fn at_suggest_a_machine_call_is_a_card_here_and_accepting_it_relays_it_as_
         })
         .await;
         assert_eq!(told.about, Some(format!("session:{}", devbox.named())));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_take_heard_on_two_replicas_is_each_notice_once() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, o, vel9) = acme_boss(dir.path(), pool, store, "act", "nudge = true").await;
+        let (ask, report) = (Uuid::new_v4(), Uuid::new_v4());
+        let line = |id: Uuid, kind: &str, text: &str| {
+            json!([{"session": vel9, "hop": 0, "id": id, "kind": kind, "inReplyTo": null, "text": text}])
+        };
+        let t: crate::desk_crew::relayed_work::Taken = serde_json::from_value(json!({
+            "now": 0, "requests": [],
+            "sessions": [{"id": vel9, "name": "VEL-9", "engine": "Claude Code", "state": "working",
+                          "wheel": "boss", "goal": "Ship VEL-9", "folder": "/work/vel"}],
+            "events": [{"id": "e-1", "subject": vel9, "line": "VEL-9 failed", "kind": "failed"}],
+            "asks": line(ask, "ask", "Ship VEL-9 now?"),
+            "reports": line(report, "tell", "CI is green."),
+        }))
+        .unwrap();
+        let k = ("devbox".to_string(), "acme".to_string());
+        let replicas: [crate::desk_crew::relayed_work::Pumps; 2] = Default::default();
+        for pumps in replicas.iter().chain(replicas.iter()) {
+            b.crew.machine_noticed(&b.overseer, &o, &k, &t, pumps).await;
+        }
+        let mut kinds: Vec<_> = b.notices().await.into_iter().map(|n| n.dedupe).collect();
+        kinds.sort();
+        let mut want = vec![
+            format!("asked:{ask}"),
+            format!("failed:devbox/{vel9}:e-1"),
+            format!("told:{report}"),
+        ];
+        want.sort();
+        assert_eq!(kinds, want, "one row each, whichever replica heard it");
     })
     .await;
 }

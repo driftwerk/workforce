@@ -766,7 +766,7 @@ impl Work {
 }
 
 /// One machine's grant, as the Mac's work loop keeps it.
-struct Pump {
+pub(super) struct Pump {
     next: Instant,
     busy: bool,
     /// Where the next take reads from: past the latest event read.
@@ -904,7 +904,7 @@ impl Pump {
     }
 }
 
-type Pumps = Arc<Mutex<HashMap<(String, String), Pump>>>;
+pub(super) type Pumps = Arc<Mutex<HashMap<(String, String), Pump>>>;
 
 /// How often the Mac takes, by the crew's tick (30 s): every 3 s while its
 /// boss runs sessions there, every 15 s while it runs none or the machine
@@ -1222,7 +1222,7 @@ impl CrewHub {
     /// `t`, a take from `k`'s machine, handed: each notice once while takes
     /// hand it, and each report it was told of acknowledged on the next
     /// take, never before it was kept.
-    async fn machine_noticed(
+    pub(super) async fn machine_noticed(
         &self,
         service: &AgentService,
         o: &Oversight,
