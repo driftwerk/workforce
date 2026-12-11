@@ -108,6 +108,8 @@ mod tests {
             gives,
             done_at: None,
             note: None,
+            waited_at: None,
+            wait_claimed_at: None,
         }
     }
 

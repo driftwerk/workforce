@@ -179,6 +179,12 @@ pub struct Notice {
     pub gives: i32,
     pub done_at: Option<DateTime<Utc>>,
     pub note: Option<String>,
+    /// When the hub looked past it, as a question waiting on the boss
+    /// ([`BossStore::mark_waited`]).
+    pub waited_at: Option<DateTime<Utc>>,
+    /// When a replica last claimed it to give it to the person
+    /// ([`BossStore::claim_ask`]).
+    pub wait_claimed_at: Option<DateTime<Utc>>,
 }
 
 text_enum!(WatchKind {
@@ -430,6 +436,21 @@ pub trait BossStore: Send + Sync {
     /// longer than `age`: one a kick missed, or whose turn was lost with its
     /// replica.
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
+    /// Up to `limit` of its `asked` notices the hub hasn't looked past yet,
+    /// oldest first.
+    async fn open_asks(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>>;
+    /// Claims its `asked` notice `seq`, not looked past and claimed by no
+    /// replica since `lapsed_before`, to give it to the person; whether
+    /// this call claimed it, so of every replica claiming one only one is
+    /// told it did.
+    async fn claim_ask(
+        &self,
+        conversation: Uuid,
+        seq: i64,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<bool>;
+    /// Marks its `asked` notice `seq` looked past; whether this call did.
+    async fn mark_waited(&self, conversation: Uuid, seq: i64) -> Result<bool>;
     /// What `conversation` holds now.
     async fn tally(&self, conversation: Uuid) -> Result<Tally>;
     /// Leaves every notice not done done, with `note`.

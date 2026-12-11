@@ -51,7 +51,7 @@ const MAX_MISSES: u32 = 5;
 
 /// The longest a notices turn runs before it is let go as failed, in the
 /// crew's minutes: its notices are tried again, and the sweep comes back.
-const TURN_MINUTES: u32 = 30;
+pub(super) const TURN_MINUTES: u32 = 30;
 
 /// How long after a failed turn its notices are tried again, in the crew's
 /// minutes: once soon, then after a while.

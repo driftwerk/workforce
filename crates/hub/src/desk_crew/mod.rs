@@ -100,6 +100,7 @@ mod waiting;
 mod watches;
 mod workspace;
 pub(crate) use updates::HubWriter;
+pub(crate) use waiting::Unanswered;
 mod watcher;
 mod work;
 
@@ -1628,7 +1629,7 @@ impl CrewHub {
     /// What the person calls boss `boss`: its name now, whether or not it
     /// still oversees; a boss gone from the hub is
     /// [`workforce_desk::crew::UNNAMED_BOSS`].
-    pub(super) fn boss_name_of(&self, boss: &str) -> String {
+    pub(crate) fn boss_name_of(&self, boss: &str) -> String {
         self.state.registry.get(boss).map_or_else(
             || workforce_desk::crew::shown_name(boss, None, true),
             |s| name_of(&s),

@@ -111,6 +111,8 @@ impl Fake {
 impl Hands for Fake {
     async fn ready(&self) {}
 
+    async fn look(&self) {}
+
     fn conversing(&self, _: &Conversation) -> bool {
         true
     }

@@ -129,14 +129,39 @@ impl DeskNotices {
         else {
             return;
         };
-        let notice = request_draft(view, p, class).to(listener.conversation);
+        self.tell(request_draft(view, p, class).to(listener.conversation))
+            .await;
+    }
+
+    /// The hub's own look on its conversation bosses' behalf, each sweep:
+    /// the sessions each runs gone quiet mid-turn and the tickets in Doing
+    /// it sees whose session no longer runs, as `quiet` notices; and what a
+    /// session asked it that it left unanswered past its bound, given the
+    /// person.
+    pub(crate) async fn sweep(&self) {
+        let Some(crew) = self.crew.upgrade() else {
+            return;
+        };
+        let listeners = self.listeners(&crew).await;
+        let doing = quiet::doing(&crew, &listeners).await;
+        for l in &listeners {
+            for draft in quiet::drafts(&crew, &l.agent, &l.oversight, &doing) {
+                self.tell(draft.to(l.conversation)).await;
+            }
+            unanswered::pass_on(&crew, self.store.as_ref(), l).await;
+        }
+    }
+
+    /// Records `notice`, its conversation woken when it is new.
+    async fn tell(&self, notice: NewNotice) {
         match self.store.record(&notice).await {
-            Ok(Some(_)) => self.bus.kick(listener.conversation).await,
+            Ok(Some(_)) => self.bus.kick(notice.conversation).await,
             Ok(None) => {}
             Err(e) => tracing::warn!(
-                session = %view.id,
+                about = ?notice.about,
+                kind = notice.kind.as_str(),
                 error = format!("{e:#}"),
-                "a request's notice for its boss couldn't be recorded"
+                "a notice for its boss couldn't be recorded"
             ),
         }
     }
@@ -707,6 +732,7 @@ fn charge_draft(c: &Charge, agent: &str, label: &str) -> Option<Draft> {
 }
 
 pub(crate) mod machine;
-
+mod quiet;
 #[cfg(test)]
 mod tests;
+mod unanswered;
