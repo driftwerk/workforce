@@ -21,7 +21,7 @@ use workforce_desk::charge::How;
 use workforce_desk::crew::Party;
 
 /// The person's own `[oversight]` that day, as their config had it.
-pub(super) const THEIRS: &str = "[oversight]\nenabled = true\nlevel = \"full\"\n\
+pub(crate) const THEIRS: &str = "[oversight]\nenabled = true\nlevel = \"full\"\n\
     max_checkins_per_day = 150\nmax_checkins_per_hour = 6\n\
     [oversight.wake]\nwaiting_minutes = 5\nquiet_minutes = 30\n\
     [oversight.act]\nnudge = true\nresume_restart = true\nread_only_approvals = true\n\
@@ -49,19 +49,19 @@ pub(super) async fn directed(d: &Desk) {
         .unwrap();
 }
 
-pub(super) fn asked(url: &str, command: &str) -> tokio::task::JoinHandle<Value> {
+pub(crate) fn asked(url: &str, command: &str) -> tokio::task::JoinHandle<Value> {
     let url = url.to_string();
     let body = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
         "tool_input": {"command": command}});
     tokio::spawn(async move { hook(&url, body).await })
 }
 
-pub(super) fn behavior(v: &Value) -> Value {
+pub(crate) fn behavior(v: &Value) -> Value {
     v["hookSpecificOutput"]["decision"]["behavior"].clone()
 }
 
 /// The boss's model answers a decision call naming `about` with `answer`.
-pub(super) async fn decides(llm: &wiremock::MockServer, about: &str, answer: &str) {
+pub(crate) async fn decides(llm: &wiremock::MockServer, about: &str, answer: &str) {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, ResponseTemplate};
     Mock::given(method("POST"))
@@ -80,7 +80,7 @@ pub(super) async fn decides(llm: &wiremock::MockServer, about: &str, answer: &st
 }
 
 /// The decision calls made about `about`.
-pub(super) async fn calls_about(llm: &wiremock::MockServer, about: &str) -> Vec<String> {
+pub(crate) async fn calls_about(llm: &wiremock::MockServer, about: &str) -> Vec<String> {
     llm.received_requests()
         .await
         .unwrap_or_default()

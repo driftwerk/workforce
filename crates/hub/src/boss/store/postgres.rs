@@ -300,7 +300,7 @@ async fn locked_pause(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Pause>> {
     pause_of(
         &tx.query_opt(
             "SELECT paused_why, paused_at, paused_until FROM conversations WHERE id = $1 \
-             FOR UPDATE",
+             FOR NO KEY UPDATE",
             &[&id],
         )
         .await?
@@ -482,7 +482,7 @@ impl BossStore for PostgresBossStore {
             .one(
                 id,
                 "UPDATE conversations c SET failures = 0, last_failure = NULL \
-                 FROM (SELECT id, failures FROM conversations WHERE id = $1 FOR UPDATE) old \
+                 FROM (SELECT id, failures FROM conversations WHERE id = $1 FOR NO KEY UPDATE) old \
                  WHERE c.id = old.id RETURNING old.failures",
                 &[&id],
             )
@@ -629,7 +629,7 @@ impl BossStore for PostgresBossStore {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         tx.query_opt(
-            "SELECT id FROM conversations WHERE id = $1 FOR UPDATE",
+            "SELECT id FROM conversations WHERE id = $1 FOR NO KEY UPDATE",
             &[&watch.conversation],
         )
         .await?

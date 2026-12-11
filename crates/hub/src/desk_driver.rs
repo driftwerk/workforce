@@ -1239,6 +1239,9 @@ pub async fn mount(
             fallback: config.floor.fallback_providers,
         },
     }));
+    if let Some(boss) = &state.boss {
+        crate::boss::notices::install(&crew, Arc::clone(boss));
+    }
     // The boss links this engine holds, its key, and its uplinks to their
     // boss hubs.
     let app = app.merge(crate::gateway::hardened(crate::desk_uplink::routes(
