@@ -192,6 +192,7 @@ impl CodingSandbox for LocalSandbox {
             allow_retry: false,
             env: self.env.iter().cloned().chain(command.env).collect(),
             stdin: command.stdin,
+            stdin_open: false,
             scope: None,
             mcp: None,
         };

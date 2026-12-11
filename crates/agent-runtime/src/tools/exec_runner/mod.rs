@@ -23,9 +23,9 @@ mod tls;
 mod transport;
 
 pub use client::{
-    cancel_job, dispatch, dispatch_exec, dispatch_interactive, dispatch_job, dispatch_with,
-    forget_job, observe_protocol, DurableJob, LinkLost, Liveness, McpResponder, Outcome,
-    ProtocolEvent, ProtocolObserver,
+    cancel_job, dispatch, dispatch_exec, dispatch_exec_fed, dispatch_interactive, dispatch_job,
+    dispatch_with, forget_job, observe_protocol, DurableJob, LinkLost, Liveness, McpResponder,
+    Outcome, ProtocolEvent, ProtocolObserver,
 };
 pub use env_policy::{validate_overrides, EnvPolicy};
 pub use handler::{JobHandler, LocalJobHandler};
@@ -39,8 +39,8 @@ pub use protocol::{
     SCOPE_BENCH, SCOPE_HOME, SCOPE_MCP_CONFIG_PATH, SCOPE_WORK_ROOT,
 };
 pub use run_exec::{
-    is_transient_error, run_exec, run_interactive, validate_workdir, EnvMode, MAX_OUTPUT_SIZE,
-    MAX_RETRIES,
+    feed_stdin, is_transient_error, run_exec, run_interactive, validate_workdir, EnvMode,
+    MAX_OUTPUT_SIZE, MAX_RETRIES,
 };
 pub use run_or_dispatch::{run_or_dispatch, spawn_interactive, ExecOutcome, Interactive};
 pub use server::{serve, serve_on};
@@ -77,6 +77,7 @@ mod integration_tests {
             allow_retry: false,
             env: Vec::new(),
             stdin: None,
+            stdin_open: false,
             scope: None,
             mcp: None,
         }
@@ -390,6 +391,34 @@ mod integration_tests {
         let (out, _err, summary) = collect(&endpoint, r).await.unwrap();
         assert_eq!(summary.exit_code, Some(0));
         assert_eq!(out, "sub-token:absent:the-prompt");
+    }
+
+    /// A command run with its stdin open takes its payload, then what the
+    /// client streams while it runs, and sees the end of its input when the
+    /// client's stream ends: how a Claude Code round takes follow-ups.
+    #[tokio::test]
+    async fn a_command_with_stdin_open_is_fed_after_its_payload_until_the_input_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = spawn_daemon(dir.path(), current_uid()).await;
+        let mut r = req("cat", &[]);
+        r.stdin = Some("first\n".into());
+        r.stdin_open = true;
+        let (tx, mut output) = mpsc::channel::<ServerFrame>(64);
+        let (input, fed) = mpsc::channel(8);
+        let run = tokio::spawn(async move {
+            super::dispatch_exec_fed(&endpoint, r, tx, Some(fed), CancellationToken::new(), None)
+                .await
+        });
+        assert_eq!(read_until(&mut output, 6).await, "first\n");
+        input.send("second\n".into()).await.unwrap();
+        assert_eq!(read_until(&mut output, 7).await, "second\n");
+        drop(input);
+        let summary = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.exit_code, Some(0), "cat sees the end of its input");
     }
 
     /// The daemon announces its protocol before any output, so a client can

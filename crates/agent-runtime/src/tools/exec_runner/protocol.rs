@@ -15,7 +15,7 @@ use super::setup::SetupReport;
 /// may depend on. A request that needs one asserts the daemon announced at
 /// least this version, so a skewed pair fails loudly instead of running the
 /// command with the new fields silently dropped.
-pub const PROTOCOL_VERSION: u32 = PROTOCOL_FAIR_QUEUE;
+pub const PROTOCOL_VERSION: u32 = PROTOCOL_STREAMED_STDIN;
 
 /// Revision that introduced the environment and stdin fields.
 const PROTOCOL_ENV_STDIN: u32 = 1;
@@ -54,6 +54,13 @@ pub const PROTOCOL_IDLE_YIELD: u32 = 7;
 /// daemon drops the field and refuses at capacity, which the hub waits out
 /// as it always did.
 pub const PROTOCOL_FAIR_QUEUE: u32 = 8;
+
+/// Revision whose daemon keeps a command's stdin open after its payload when
+/// asked ([`ExecRequest::stdin_open`]), for the client to stream more in
+/// [`ClientFrame::Stdin`] frames. Announced, never required: an older daemon
+/// drops the field and closes stdin after the payload, so the command takes
+/// its payload alone, and the input streamed after it is dropped unread.
+pub const PROTOCOL_STREAMED_STDIN: u32 = 9;
 
 /// Where a scope mounts its repositories and its home: the only roots a job's
 /// working directory and file paths may reach.
@@ -228,10 +235,16 @@ pub struct ExecRequest {
     /// hub from its own vault and config — a guest can never ask for one.
     #[serde(default)]
     pub env: Vec<(String, String)>,
-    /// Payload written to the child's stdin, which is then closed. `None`
-    /// attaches `/dev/null`, as before.
+    /// Payload written to the child's stdin, which is then closed unless
+    /// `stdin_open`. `None` attaches `/dev/null`, as before.
     #[serde(default)]
     pub stdin: Option<String>,
+    /// Keeps stdin open after `stdin` for what the client streams in
+    /// [`ClientFrame::Stdin`] frames, until [`ClientFrame::CloseStdin`] or
+    /// the client goes. Such a command is never retried. Left out of the
+    /// frame when false, so every other request reads as it always did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdin_open: bool,
     /// The materialised scope to run inside; `None` runs on the daemon's own
     /// filesystem, which is the only form the hub-local daemon accepts.
     #[serde(default)]
@@ -484,11 +497,12 @@ pub enum ClientFrame {
         id: u64,
         body: String,
     },
-    /// Input for an interactive command's stdin.
+    /// Input for the stdin of an interactive command, or of one run with
+    /// [`ExecRequest::stdin_open`].
     Stdin {
         chunk: String,
     },
-    /// The interactive command's stdin ends.
+    /// That stdin ends.
     CloseStdin,
 }
 
@@ -697,6 +711,7 @@ mod tests {
             allow_retry: false,
             env: vec![],
             stdin: None,
+            stdin_open: false,
             scope: None,
             mcp: None,
         }
