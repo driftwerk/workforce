@@ -19,7 +19,7 @@ use crate::boss::store::{NewNotice, NoticeKind};
 use crate::boss::{BossKey, BossStore};
 
 /// A Desk pool and a boss store beside it, on one test database.
-async fn with_stores<F, Fut>(test: F)
+pub(super) async fn with_stores<F, Fut>(test: F)
 where
     F: FnOnce(PostgresPool, Arc<dyn BossStore>) -> Fut,
     Fut: Future<Output = ()>,
@@ -40,19 +40,19 @@ where
     .await;
 }
 
-fn conversing(level: &str, act: &str) -> String {
+pub(super) fn conversing(level: &str, act: &str) -> String {
     format!(
         "[oversight]\nenabled = true\nlevel = \"{level}\"\nruntime = \"conversation\"\nact = {{ {act} }}\n"
     )
 }
 
 /// The boss's conversation, and a turn of it running.
-struct Boss {
-    overseer: Arc<AgentService>,
-    crew: Arc<CrewHub>,
-    d: Desk,
-    store: Arc<dyn BossStore>,
-    conversation: Uuid,
+pub(super) struct Boss {
+    pub(super) overseer: Arc<AgentService>,
+    pub(super) crew: Arc<CrewHub>,
+    pub(super) d: Desk,
+    pub(super) store: Arc<dyn BossStore>,
+    pub(super) conversation: Uuid,
 }
 
 impl Boss {
@@ -62,12 +62,24 @@ impl Boss {
         store: Arc<dyn BossStore>,
         oversight: &str,
     ) -> Self {
+        Self::in_scope(dir, pool, store, oversight, BossKey::MAIN).await
+    }
+
+    /// [`Boss::new`], its conversation the one over `scope`.
+    pub(super) async fn in_scope(
+        dir: &Path,
+        pool: PostgresPool,
+        store: Arc<dyn BossStore>,
+        oversight: &str,
+        scope: &str,
+    ) -> Self {
         let (overseer, crew, d, _llm) =
             overseeing_conversing(dir, pool, oversight, Arc::clone(&store)).await;
-        let c = store
-            .ensure(Uuid::new_v4(), &BossKey::main("desk", PERSON))
-            .await
-            .unwrap();
+        let key = BossKey {
+            scope: scope.into(),
+            ..BossKey::main("desk", PERSON)
+        };
+        let c = store.ensure(Uuid::new_v4(), &key).await.unwrap();
         store.begin_turn(c.id).await.unwrap();
         Self {
             overseer,
@@ -79,7 +91,7 @@ impl Boss {
     }
 
     /// `tool` called with `input` in the conversation's running turn.
-    async fn call(&self, tool: &str, input: Value) -> Result<Value, String> {
+    pub(super) async fn call(&self, tool: &str, input: Value) -> Result<Value, String> {
         let t = self
             .overseer
             .tools
@@ -115,7 +127,7 @@ impl Boss {
             .collect()
     }
 
-    async fn notices(&self) -> Vec<NewNotice> {
+    pub(super) async fn notices(&self) -> Vec<NewNotice> {
         self.store
             .pending(self.conversation, 100)
             .await
@@ -125,7 +137,7 @@ impl Boss {
             .collect()
     }
 
-    async fn decisions(&self) -> Vec<workforce_desk::decision::BossDecision> {
+    pub(super) async fn decisions(&self) -> Vec<workforce_desk::decision::BossDecision> {
         self.d
             .store()
             .decisions_since("desk", Utc::now() - chrono::Duration::hours(1), 50)
@@ -418,6 +430,86 @@ async fn a_preference_change_is_a_card_at_every_level_and_a_list_is_read() {
     }
 }
 
+/// §15.4: past the person's plan limit a conversation boss is refused a
+/// new session in words, recorded as its decision; taking on a session
+/// the person runs starts none and isn't refused for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn past_the_plan_limit_a_new_session_is_refused_in_words_and_recorded() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(
+            dir.path(),
+            pool,
+            Arc::clone(&store),
+            &conversing("act", "hand_out_work = true"),
+        )
+        .await;
+        crate::boss::limit::desk::install(&b.crew, store);
+        b.overseer
+            .vault
+            .as_ref()
+            .unwrap()
+            .set(
+                "claude_code/oauth_token",
+                &format!("token-{}", Uuid::new_v4()),
+            )
+            .unwrap();
+        *b.overseer.active_model.write() = Some("claude-code:sonnet".into());
+        let login = crate::turn_loop::route_login(&b.overseer, None)
+            .await
+            .expect("the boss's plan login");
+        b.overseer.cost_governor.plan_guard().observe(
+            &login,
+            &[workforce_common::usage::Window {
+                used_percent: 96.0,
+                resets_at: Some(Utc::now() + chrono::Duration::days(2)),
+                minutes: workforce_common::usage::SEVEN_DAY,
+            }],
+            Utc::now(),
+        );
+        let folder = dir.path().join("acme-web");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let refused = b
+            .call(
+                "crew.start",
+                json!({ "folder": folder, "goal": "Fix the build", "reason": "Ticket 4 is next." }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .starts_with("Not started: your weekly Claude plan is at 96%, past the person's "),
+            "{refused}"
+        );
+        assert!(b.d.list().iter().all(|s| s.goal != "Fix the build"));
+        let d = b
+            .decisions()
+            .await
+            .into_iter()
+            .find(|d| d.kind == DecisionKind::Refused)
+            .expect("its decision");
+        assert_eq!(d.why, refused);
+        assert_eq!(d.action["refused"], "past_limit");
+
+        let s = new_session(&b.d, dir.path(), "acme-api").await;
+        let taken = b
+            .call(
+                "crew.start",
+                json!({ "take_on": s.id, "reason": "They asked me to." }),
+            )
+            .await;
+        assert!(
+            taken
+                .as_ref()
+                .err()
+                .is_none_or(|e| !e.starts_with("Not started:")),
+            "{taken:?}"
+        );
+    })
+    .await;
+}
+
 /// A turn its runner runs is its conversation's: the boss's acting call in
 /// it passes the turn check and is done.
 #[tokio::test(flavor = "multi_thread")]
@@ -455,7 +547,10 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         )
         .await;
 
-        let ended = hands.run(&c, "Tell them it's done.").await;
+        let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+        let ended = hands.run(&c, "Tell them it's done.", work).await;
 
         assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
         let sent: Vec<String> = llm

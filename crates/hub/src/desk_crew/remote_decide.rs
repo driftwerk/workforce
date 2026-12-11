@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::relayed_decide::Call;
+use super::relayed_decide::{Asking, Call};
 use super::CrewHub;
 use crate::boss_links::decide::Code;
 
@@ -344,8 +344,15 @@ impl CrewHub {
 
     /// One decision call by `d` on `prompt`: its model's text, or why there
     /// is none.
-    pub(crate) async fn decide_by(&self, d: &Decider, prompt: &str) -> Result<String, Failed> {
-        self.answer_by(d, Call::Request, prompt).await
+    /// When it is a session's request, `asking` says which, for a boss
+    /// relayed from the home to hear of it.
+    pub(crate) async fn decide_by(
+        &self,
+        d: &Decider,
+        prompt: &str,
+        asking: Option<&Asking>,
+    ) -> Result<String, Failed> {
+        self.answer_by(d, Call::Request, prompt, asking).await
     }
 
     /// Whether `d` makes `call` itself, now: this hub's own boss, and the
@@ -368,6 +375,7 @@ impl CrewHub {
         d: &Decider,
         call: Call,
         prompt: &str,
+        asking: Option<&Asking>,
     ) -> Result<String, Failed> {
         match &d.how {
             How::Here(service) => self
@@ -375,7 +383,8 @@ impl CrewHub {
                 .await
                 .map_err(Failed::from),
             How::Relayed { boss, group } => {
-                self.relayed_decision_call(boss, group, prompt, call).await
+                self.relayed_decision_call(boss, group, prompt, call, asking)
+                    .await
             }
             How::Remote { boss, group } if call == Call::Request => {
                 self.remote_decision_call(boss, group, prompt).await

@@ -286,6 +286,84 @@ async fn a_take_hands_the_home_its_sessions_work_and_their_line_waits_for_it_whi
     .await;
 }
 
+/// On devbox: a take for notices hands each event's kind, the person
+/// taking the wheel, and what the boss sent that never went in; a classic
+/// take hands neither of the last two.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_for_notices_hands_the_persons_wheel_and_what_never_went_in() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, [vel9, vel15, _, _]) = devbox(dir.path(), pool).await;
+        let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
+        let token = crew.state.auth_token.clone();
+        let out = post(&app, &token, take_on(vel9.id, true)).await;
+        assert_eq!(out["status"], "ok", "{out}");
+        let notices = json!({ super::super::relayed_work::NOTICES: true });
+        take(&app, &token, notices.clone()).await;
+        let event = |kind, text: &str| {
+            workforce_desk::crew::Event::new(
+                kind,
+                workforce_desk::crew::Party::you(),
+                Some(workforce_desk::crew::Party::session(&vel9)),
+                text.to_string(),
+            )
+        };
+        let driving = event(workforce_desk::crew::Kind::Driving, "is driving VEL-9");
+        let back = event(workforce_desk::crew::Kind::HandedBack, "handed VEL-9 back");
+        d.store().add_event(&driving).await.unwrap();
+        d.store().add_event(&back).await.unwrap();
+        let unsent = |to: &workforce_desk::model::SessionView| {
+            let mut m = workforce_desk::line::LineMessage::new(
+                workforce_desk::crew::Party::manager(HOME_DESK, "Desk"),
+                workforce_desk::crew::Party::session(to),
+                workforce_desk::line::LineKind::Tell,
+                "Rebase first.".into(),
+                1,
+            );
+            m.delivery = workforce_desk::line::Delivery::Unreceived;
+            m.updated_at = chrono::Utc::now();
+            m
+        };
+        let (ours, theirs) = (unsent(&vel9), unsent(&vel15));
+        d.store().put_line(&ours).await.unwrap();
+        d.store().put_line(&theirs).await.unwrap();
+        let kinds = |t: &Taken| -> Vec<(String, Option<String>)> {
+            t.events
+                .iter()
+                .map(|e| (e.id.clone(), e.kind.clone()))
+                .collect()
+        };
+
+        let heard = take(&app, &token, notices).await;
+        assert_eq!(
+            kinds(&heard),
+            [
+                (driving.id.clone(), Some("driving".into())),
+                (back.id.clone(), Some("handed_back".into()))
+            ]
+        );
+        assert_eq!(
+            heard
+                .undelivered
+                .iter()
+                .map(|u| (u.said.id, u.session, u.delivery))
+                .collect::<Vec<_>>(),
+            [(ours.id, vel9.id, workforce_desk::line::Delivery::Unreceived)],
+            "never another session's"
+        );
+
+        let again = event(
+            workforce_desk::crew::Kind::Driving,
+            "is driving VEL-9 again",
+        );
+        d.store().add_event(&again).await.unwrap();
+        let classic = take(&app, &token, json!({})).await;
+        assert!(kinds(&classic).is_empty(), "{classic:?}");
+        assert!(classic.undelivered.is_empty(), "{classic:?}");
+    })
+    .await;
+}
+
 /// On devbox: an event stamped before the last a take handed back, but
 /// saved after that take, is handed back by the next, and never again.
 #[tokio::test(flavor = "multi_thread")]
@@ -674,6 +752,7 @@ async fn a_machine_session_gone_quiet_is_said_in_the_check_in_as_one_here_is() {
                                     reply_page: None,
                                     answered: false,
                                     item: shown.lock().clone(),
+                                    persons: false,
                                 }],
                                 ..Taken::default()
                             }),

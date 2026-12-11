@@ -1,0 +1,501 @@
+//! A boss that runs as one conversation, overseeing Acme, whose VEL-9 runs
+//! on devbox (DW-868 H10): what devbox's sessions do and ask reaches it as
+//! notices from its takes, never as a classic turn of its own; what it does
+//! to them goes through the relay under devbox's grant, said in each
+//! result; at Suggest it is a card here, never one on devbox.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use uuid::Uuid;
+use workforce_desk::decision::DecisionKind;
+
+use super::conversing::{with_stores, Boss};
+use super::*;
+use crate::boss::store::NoticeKind;
+use crate::desk_crew::relay::{RelayAnswer, RelayCall};
+use crate::desk_crew::relayed_decide::TAKE;
+use crate::desk_crew::relayed_work::{NOTICES, WORK_TAKE};
+use crate::desk_crew::served::ServedStatus;
+
+/// Acme's boss, its level and switches as `level` and `act` say.
+fn acme(level: &str, act: &str) -> String {
+    format!(
+        "[oversight]\nenabled = true\ngroup = \"acme\"\nlevel = \"{level}\"\n\
+         runtime = \"conversation\"\nact = {{ {act} }}\n\n\
+         [oversight.full]\nrepos = []\nworkflows = []\nbudget_usd_per_day = 25\n"
+    )
+}
+
+/// What devbox's grant says of an interrupt.
+const REFUSED: &str = "Acme's grant doesn't let you interrupt its sessions.";
+
+/// devbox, as Desk's native side carries its calls: VEL-9 runs there for
+/// the boss, asks it whether to ship and reports CI green; at Act fully it
+/// leaves its request to the boss once. Every call it was sent is kept.
+struct Devbox {
+    vel9: Uuid,
+    ask: Uuid,
+    report: Uuid,
+    approval: Uuid,
+    carried: Arc<parking_lot::Mutex<Vec<RelayCall>>>,
+    poller: tokio::task::JoinHandle<()>,
+}
+
+impl Devbox {
+    fn start(crew: &Arc<CrewHub>, vel9: Uuid) -> Self {
+        let (ask, report, approval) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
+        let handed = Arc::new(AtomicBool::new(false));
+        let taken = json!({
+            "now": 0,
+            "sessions": [{"id": vel9, "name": "VEL-9", "engine": "Claude Code",
+                          "state": "asking", "wheel": "boss", "goal": "Ship VEL-9",
+                          "folder": "/work/vel", "lastReply": "Built it."}],
+            "events": [], "requests": [],
+            "asks": [{"session": vel9, "hop": 0, "id": ask, "kind": "ask",
+                      "inReplyTo": null, "text": "Ship VEL-9 now?"}],
+        });
+        let poller = {
+            let (crew, carried) = (Arc::clone(crew), Arc::clone(&carried));
+            tokio::spawn(async move {
+                loop {
+                    for c in crew.relay_take(Duration::from_millis(200)).await {
+                        carried.lock().push(c.clone());
+                        let body = match c.tool.as_str() {
+                            WORK_TAKE => {
+                                let acked = c.input["taken"]
+                                    .as_array()
+                                    .is_some_and(|t| t.contains(&json!(report)));
+                                let mut t = taken.clone();
+                                t["reports"] = match acked {
+                                    true => json!([]),
+                                    false => json!([{"session": vel9, "hop": 0, "id": report,
+                                                     "kind": "tell", "inReplyTo": null,
+                                                     "text": "CI is green."}]),
+                                };
+                                t
+                            }
+                            TAKE => {
+                                let in_force = c.input["inForce"] == true;
+                                let decisions = match in_force
+                                    && !handed.swap(true, Ordering::SeqCst)
+                                {
+                                    true => json!([{"decideId": Uuid::new_v4(),
+                                        "prompt": format!("{} decide `psql $PROD_URL`", super::super::decide::MARK),
+                                        "asking": {"session": vel9, "name": "VEL-9", "approval": approval,
+                                                   "tool": "Bash", "detail": "psql $PROD_URL",
+                                                   "class": "prod_read", "since": chrono::Utc::now()}}]),
+                                    false => json!([]),
+                                };
+                                json!({"full": in_force, "decisions": decisions,
+                                       "countFrom": c.input["countFrom"], "spentUsd": 0.0})
+                            }
+                            "crew.interrupt" => json!({"error": REFUSED}),
+                            _ => json!({"done": "done"}),
+                        };
+                        let status = match body.get("error") {
+                            Some(_) => ServedStatus::Refused,
+                            None => ServedStatus::Ok,
+                        };
+                        crew.relay_answer(c.id, RelayAnswer { status, body });
+                    }
+                }
+            })
+        };
+        Self {
+            vel9,
+            ask,
+            report,
+            approval,
+            carried,
+            poller,
+        }
+    }
+
+    fn sent(&self, tool: &str) -> Vec<RelayCall> {
+        self.carried
+            .lock()
+            .iter()
+            .filter(|c| c.tool == tool)
+            .cloned()
+            .collect()
+    }
+
+    fn named(&self) -> String {
+        format!("devbox/{}", self.vel9)
+    }
+}
+
+impl Drop for Devbox {
+    fn drop(&mut self) {
+        self.poller.abort();
+    }
+}
+
+/// Acme's conversing boss at `level` with `act`, VEL-9 on devbox in Acme:
+/// the boss, its oversight here, and VEL-9.
+async fn acme_boss(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+    store: Arc<dyn crate::boss::BossStore>,
+    level: &str,
+    act: &str,
+) -> (Boss, workforce_common::oversight::Oversight, Uuid) {
+    let b = Boss::in_scope(dir, pool, store, &acme(level, act), "acme").await;
+    b.overseer
+        .sessions
+        .get_or_create(DESK_CHANNEL, PERSON, "desk")
+        .unwrap();
+    let vel9 = Uuid::new_v4();
+    b.d.change_layout(|l| l.create("acme", "Acme", &[format!("session:devbox/{vel9}")], None))
+        .await
+        .unwrap();
+    let (_, o) = eventually("Acme's boss", async || {
+        b.crew
+            .overseer_for(&workforce_common::oversight::Scope::Group("acme".into()))
+    })
+    .await;
+    (b, o, vel9)
+}
+
+/// [`acme_boss`], devbox carried.
+async fn acme_on_devbox(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+    store: Arc<dyn crate::boss::BossStore>,
+    level: &str,
+    act: &str,
+) -> (Boss, Devbox) {
+    let (b, _, vel9) = acme_boss(dir, pool, store, level, act).await;
+    let devbox = Devbox::start(&b.crew, vel9);
+    eventually("Desk relaying", async || b.crew.relaying().then_some(())).await;
+    (b, devbox)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devbox_sessions_question_reaches_the_boss_as_a_notice_and_its_answer_goes_back_by_the_relay(
+) {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(
+            dir.path(),
+            pool,
+            store,
+            "act",
+            "nudge = true, answer_sessions = true",
+        )
+        .await;
+        let asked = eventually("the question's notice", async || {
+            b.notices()
+                .await
+                .into_iter()
+                .find(|n| n.kind == NoticeKind::Asked)
+        })
+        .await;
+        assert_eq!(asked.dedupe, format!("asked:{}", devbox.ask));
+        assert_eq!(asked.about, Some(format!("session:{}", devbox.named())));
+        assert_eq!(asked.source, "machine:devbox");
+        assert!(asked.text.contains("Ship VEL-9 now?"), "{}", asked.text);
+        assert!(
+            devbox
+                .sent(WORK_TAKE)
+                .iter()
+                .all(|c| c.input[NOTICES] == true && c.group == "acme"),
+            "it takes for notices"
+        );
+        // Its report is acknowledged once it was kept, and told once.
+        eventually("the report acknowledged", async || {
+            devbox
+                .sent(WORK_TAKE)
+                .iter()
+                .any(|c| c.input["taken"] == json!([devbox.report]))
+                .then_some(())
+        })
+        .await;
+        let takes = devbox.sent(WORK_TAKE).len();
+        eventually("more takes", async || {
+            (devbox.sent(WORK_TAKE).len() > takes + 2).then_some(())
+        })
+        .await;
+        let notices = b.notices().await;
+        let told: Vec<_> = notices
+            .iter()
+            .filter(|n| n.dedupe == format!("told:{}", devbox.report))
+            .collect();
+        assert_eq!(told.len(), 1, "{notices:?}");
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|n| n.kind == NoticeKind::Asked)
+                .count(),
+            1,
+            "a question handed on every take is one notice"
+        );
+        assert!(
+            b.overseer
+                .sessions
+                .list(Some(&format!("desk:line:{}", devbox.named())), 1)
+                .unwrap()
+                .is_empty(),
+            "no classic turn of its own on the machine session's line"
+        );
+
+        let answered = b
+            .call(
+                "crew.send",
+                json!({"session_id": devbox.named(), "reply_to": devbox.ask.to_string(),
+                       "message": "Yes, ship it.", "reason": "CI is green."}),
+            )
+            .await;
+        assert!(answered.is_ok(), "{answered:?}");
+        let [nudge] = devbox.sent("crew.nudge").try_into().unwrap();
+        assert_eq!(nudge.machine, "devbox");
+        assert_eq!(nudge.group, "acme");
+        assert_eq!(nudge.input["session_id"], json!(devbox.vel9.to_string()));
+        assert_eq!(nudge.input["reply_to"], json!(devbox.ask.to_string()));
+        assert_eq!(nudge.input["message"], "Yes, ship it.");
+
+        // Read through the relay too.
+        let read = b
+            .call("crew.read", json!({"session_id": devbox.named()}))
+            .await;
+        assert!(read.is_ok(), "{read:?}");
+        assert_eq!(
+            devbox.sent("crew.history")[0].input["session_id"],
+            json!(devbox.vel9.to_string())
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_request_left_to_the_boss_is_a_notice_it_decides_through_the_relay() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "full", "").await;
+        b.crew.read_spent_today(&b.crew.overseers()).await;
+        let request = eventually("the request's notice", async || {
+            b.notices()
+                .await
+                .into_iter()
+                .find(|n| n.kind == NoticeKind::Request)
+        })
+        .await;
+        assert_eq!(request.dedupe, format!("request:{}", devbox.approval));
+        assert_eq!(request.about, Some(format!("session:{}", devbox.named())));
+        assert!(request.text.contains("psql $PROD_URL"), "{}", request.text);
+
+        let decided = b
+            .call(
+                "crew.decide",
+                json!({"session_id": devbox.named(), "approval_id": devbox.approval.to_string(),
+                       "decision": "allow", "reason": "It only reads."}),
+            )
+            .await;
+        assert!(decided.is_ok(), "{decided:?}");
+        let [approve] = devbox.sent("crew.approve").try_into().unwrap();
+        assert_eq!(approve.group, "acme");
+        assert_eq!(approve.input["session_id"], json!(devbox.vel9.to_string()));
+        assert_eq!(
+            approve.input["approval_id"],
+            json!(devbox.approval.to_string())
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_devboxs_grant_doesnt_hold_is_refused_in_words_and_never_sent() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "act", "nudge = true").await;
+        let outside = format!("devbox/{}", Uuid::new_v4());
+        let refused = b
+            .call(
+                "crew.send",
+                json!({"session_id": outside, "message": "Rebase.", "reason": "Behind main."}),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("Acme"), "{refused}");
+        assert!(devbox.sent("crew.nudge").is_empty(), "never sent");
+        assert!(
+            b.decisions()
+                .await
+                .iter()
+                .any(|d| d.kind == DecisionKind::Refused && d.why == refused),
+            "recorded as refused"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_suggest_a_machine_call_is_a_card_here_and_accepting_it_relays_it_as_the_persons() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "suggest", "nudge = true").await;
+        let carded = b
+            .call(
+                "crew.send",
+                json!({"session_id": devbox.named(), "message": "Rebase on main.",
+                       "reason": "Behind main."}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            carded["said"]
+                .as_str()
+                .unwrap()
+                .starts_with("Suggested to the person (card "),
+            "{carded}"
+        );
+        assert!(devbox.sent("crew.nudge").is_empty(), "nothing done yet");
+        let card =
+            b.d.store()
+                .suggestions(10)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == carded["card"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            card.text,
+            format!("Tell {}: Rebase on main.", devbox.named())
+        );
+        b.crew.accept(&card).await.unwrap();
+        let [nudge] = devbox.sent("crew.nudge").try_into().unwrap();
+        assert_eq!(nudge.input["session_id"], json!(devbox.vel9.to_string()));
+        assert_eq!(
+            nudge.input["reason"], "Behind main. (the person accepted it in Desk)",
+            "devbox serves no call without its reason"
+        );
+        assert_eq!(nudge.level, workforce_common::oversight::Level::Act);
+        assert_eq!(nudge.act["nudge"], true);
+        let mut done = card;
+        done.state = SuggestionState::Done;
+        b.crew.card_answered(&done).await;
+        let told = eventually("the card's answer", async || {
+            b.notices()
+                .await
+                .into_iter()
+                .find(|n| n.kind == NoticeKind::PersonElsewhere)
+        })
+        .await;
+        assert_eq!(told.about, Some(format!("session:{}", devbox.named())));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_take_heard_on_two_replicas_is_each_notice_once() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, o, vel9) = acme_boss(dir.path(), pool, store, "act", "nudge = true").await;
+        let (ask, report) = (Uuid::new_v4(), Uuid::new_v4());
+        let line = |id: Uuid, kind: &str, text: &str| {
+            json!([{"session": vel9, "hop": 0, "id": id, "kind": kind, "inReplyTo": null, "text": text}])
+        };
+        let t: crate::desk_crew::relayed_work::Taken = serde_json::from_value(json!({
+            "now": 0, "requests": [],
+            "sessions": [{"id": vel9, "name": "VEL-9", "engine": "Claude Code", "state": "working",
+                          "wheel": "boss", "goal": "Ship VEL-9", "folder": "/work/vel"}],
+            "events": [{"id": "e-1", "subject": vel9, "line": "VEL-9 failed", "kind": "failed"}],
+            "asks": line(ask, "ask", "Ship VEL-9 now?"),
+            "reports": line(report, "tell", "CI is green."),
+        }))
+        .unwrap();
+        let k = ("devbox".to_string(), "acme".to_string());
+        let replicas: [crate::desk_crew::relayed_work::Pumps; 2] = Default::default();
+        for pumps in replicas.iter().chain(replicas.iter()) {
+            b.crew.machine_noticed(&b.overseer, &o, &k, &t, pumps).await;
+        }
+        let mut kinds: Vec<_> = b.notices().await.into_iter().map(|n| n.dedupe).collect();
+        kinds.sort();
+        let mut want = vec![
+            format!("asked:{ask}"),
+            format!("failed:devbox/{vel9}:e-1"),
+            format!("told:{report}"),
+        ];
+        want.sort();
+        assert_eq!(kinds, want, "one row each, whichever replica heard it");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_devbox_refuses_is_said_in_words_and_recorded_as_refused() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "act", "interrupt = true").await;
+        let refused = b
+            .call(
+                "crew.control",
+                json!({"action": "interrupt", "session_id": devbox.named(),
+                       "reason": "It went the wrong way."}),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.starts_with("Not sent: "), "{refused}");
+        assert!(refused.contains(REFUSED), "{refused}");
+        assert_eq!(devbox.sent("crew.interrupt").len(), 1);
+        assert!(
+            b.decisions()
+                .await
+                .iter()
+                .any(|d| d.kind == DecisionKind::Refused && d.why == refused),
+            "recorded as refused"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_whose_notices_werent_kept_is_read_again_and_its_reports_left_unacknowledged() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = pool.clone();
+        let (b, o, vel9) = acme_boss(dir.path(), pool, store, "act", "nudge = true").await;
+        let report = Uuid::new_v4();
+        let t: crate::desk_crew::relayed_work::Taken = serde_json::from_value(json!({
+            "now": 0, "requests": [], "asks": [],
+            "after": {"at": chrono::Utc::now(), "id": "e-1"},
+            "sessions": [{"id": vel9, "name": "VEL-9", "engine": "Claude Code", "state": "working",
+                          "wheel": "boss", "goal": "Ship VEL-9", "folder": "/work/vel"}],
+            "events": [{"id": "e-1", "subject": vel9, "line": "VEL-9 finished", "kind": "finished"}],
+            "reports": [{"session": vel9, "hop": 0, "id": report, "kind": "tell",
+                         "inReplyTo": null, "text": "CI is green."}],
+        }))
+        .unwrap();
+        let k = ("devbox".to_string(), "acme".to_string());
+        let pumps = crate::desk_crew::relayed_work::Pumps::default();
+        let run = |statement: &'static str| {
+            let sql = sql.clone();
+            async move {
+                sql.get()
+                    .await
+                    .unwrap()
+                    .batch_execute(statement)
+                    .await
+                    .unwrap()
+            }
+        };
+        let read = |pumps: &crate::desk_crew::relayed_work::Pumps| {
+            pumps
+                .lock()
+                .get(&k)
+                .map(|p| (p.cursor.clone(), p.acked.clone()))
+        };
+
+        run("ALTER TABLE boss.inbox ADD CONSTRAINT held CHECK (false) NOT VALID").await;
+        b.crew.machine_noticed(&b.overseer, &o, &k, &t, &pumps).await;
+        assert_eq!(read(&pumps), Some((None, Vec::new())), "read again, nothing acknowledged");
+        assert!(b.notices().await.is_empty());
+
+        run("ALTER TABLE boss.inbox DROP CONSTRAINT held").await;
+        b.crew.machine_noticed(&b.overseer, &o, &k, &t, &pumps).await;
+        assert_eq!(read(&pumps), Some((t.after.clone(), vec![report])));
+        assert_eq!(b.notices().await.len(), 2);
+    })
+    .await;
+}

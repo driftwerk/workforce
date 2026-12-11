@@ -621,6 +621,31 @@ async fn an_agents_hold_lapses_when_its_period_ends() {
 }
 
 #[tokio::test]
+async fn keeping_coordinating_past_the_plan_limit_is_the_hubs_default_until_set_and_kept() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        assert_eq!(d.plan_coordinate_past(), None, "the hub's default, on");
+        assert_eq!(d.budgets_view().await.unwrap().coordinate_past, None);
+        assert!(!d.set_plan_coordinate_past(false).await.unwrap());
+        assert_eq!(d.plan_coordinate_past(), Some(false));
+        assert_eq!(
+            d.budgets_view().await.unwrap().coordinate_past,
+            Some(false),
+            "the settings view says it"
+        );
+        assert_eq!(d.plan_pause_at(), None, "the limit is its own setting");
+        let again = desk(pool, dir.path()).await;
+        assert_eq!(
+            again.plan_coordinate_past(),
+            Some(false),
+            "read again as kept"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_persons_plan_limit_is_a_share_of_a_window_kept_across_a_restart() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();

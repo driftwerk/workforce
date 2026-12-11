@@ -72,6 +72,7 @@ pub fn prunes(
 ) -> Vec<Prune> {
     let activity = Arc::clone(&telemetry);
     let costs = Arc::clone(&telemetry);
+    let work_use = Arc::clone(&telemetry);
     let mut prunes = vec![
         Prune::new(
             "task telemetry",
@@ -88,7 +89,14 @@ pub fn prunes(
         Prune::new(
             "background work's use",
             WORK_USE_RETENTION_DAYS,
-            move |before| telemetry.prune_work_use(before),
+            move |before| work_use.prune_work_use(before),
+        ),
+        // No plan window is longer than a week: a reading or a resume
+        // older than that says nothing.
+        Prune::new(
+            "plan readings and resumes",
+            WORK_USE_RETENTION_DAYS,
+            move |before| telemetry.prune_plan_guard(before),
         ),
     ];
     prunes.extend(approvals.map(|store| {
@@ -261,12 +269,13 @@ mod tests {
                 ("task telemetry", 0),
                 ("cost records", 0),
                 ("background work's use", 35),
+                ("plan readings and resumes", 35),
                 ("resolved approvals", 30)
             ]
         );
         assert_eq!(
             windows(None).len(),
-            3,
+            4,
             "no approvals store, nothing to prune"
         );
     }
@@ -293,7 +302,7 @@ mod tests {
                         .collect::<Vec<_>>()
                 };
                 assert_eq!(
-                    windows(Some(Arc::clone(&shadow)))[3..],
+                    windows(Some(Arc::clone(&shadow)))[4..],
                     [
                         ("shadow comparisons", 14),
                         ("shadow verdicts", 180),
@@ -302,7 +311,7 @@ mod tests {
                         ("shadow known items", 180)
                     ]
                 );
-                assert_eq!(windows(None).len(), 3, "nothing shadowed, nothing to prune");
+                assert_eq!(windows(None).len(), 4, "nothing shadowed, nothing to prune");
 
                 let conn = pool.get().await.unwrap();
                 let old = Utc::now() - chrono::Duration::days(20);

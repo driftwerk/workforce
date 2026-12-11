@@ -1024,6 +1024,35 @@ impl DeskStore {
             .collect()
     }
 
+    /// What boss `from` sent any of `sessions` on its line that ended never
+    /// to go in (refused, withdrawn or unreceived) at or after `since`,
+    /// oldest first.
+    pub async fn line_undelivered_from(
+        &self,
+        from: &str,
+        sessions: &[Uuid],
+        since: DateTime<Utc>,
+    ) -> Result<Vec<LineMessage>> {
+        let ids: Vec<String> = sessions.iter().map(Uuid::to_string).collect();
+        let client = self.pool().get().await?;
+        client
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM line_messages \
+                     WHERE sender ->> 'kind' = 'manager' AND sender ->> 'id' = $1 \
+                       AND recipient ->> 'kind' = 'session' AND recipient ->> 'id' = ANY($2) \
+                       AND delivery IN ('refused', 'withdrawn', 'unreceived') \
+                       AND updated_at >= $3 \
+                     ORDER BY updated_at"
+                ),
+                &[&from, &ids, &since],
+            )
+            .await?
+            .iter()
+            .map(message)
+            .collect()
+    }
+
     /// When boss `from` last sent each of `sessions` a message on its line
     /// after `since`: those it sent none have no row.
     pub async fn line_sent_by(
@@ -1301,6 +1330,53 @@ mod tests {
             );
             assert_eq!(got[0].0, a);
             assert_eq!(got[0].1.timestamp_micros(), newest.at.timestamp_micros());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn what_a_boss_sent_that_never_went_in_is_read_since_a_time_oldest_first() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let s = DeskStore::with_pool(pool).await.unwrap();
+            let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let boss = Party::manager("home/desk", "Desk");
+            let since = crate::crew::now();
+            let sent = |to: Uuid, from: &Party, delivery: Delivery, after: i64| {
+                let mut m = LineMessage::new(
+                    from.clone(),
+                    session_party(to),
+                    LineKind::Tell,
+                    "go".into(),
+                    1,
+                );
+                m.delivery = delivery;
+                m.updated_at = since + chrono::Duration::seconds(after);
+                m
+            };
+            let withdrawn = sent(a, &boss, Delivery::Withdrawn, 2);
+            let unreceived = sent(b, &boss, Delivery::Unreceived, 1);
+            for m in [
+                &withdrawn,
+                &unreceived,
+                &sent(a, &boss, Delivery::Delivered, 3),
+                &sent(a, &boss, Delivery::Refused, -60),
+                &sent(c, &boss, Delivery::Refused, 4),
+                &sent(a, &Party::manager("home/sam", "Sam"), Delivery::Refused, 5),
+            ] {
+                s.put_line(m).await.unwrap();
+            }
+            let got: Vec<Uuid> = s
+                .line_undelivered_from("home/desk", &[a, b], since)
+                .await
+                .unwrap()
+                .iter()
+                .map(|m| m.id)
+                .collect();
+            assert_eq!(
+                got,
+                [unreceived.id, withdrawn.id],
+                "delivered, older, another session's and another boss's aren't"
+            );
         })
         .await;
     }

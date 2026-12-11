@@ -9133,6 +9133,11 @@ pub struct PlanGuardConfig {
     /// a run already under way goes on. The person's own setting in Desk
     /// takes its place. Default 90.
     pub pause_at_percent: f64,
+    /// A boss coordinating what already runs keeps going past
+    /// `pause_at_percent` ("Keep coordinating past my background limit");
+    /// it never starts new sessions there. The person's own setting in Desk
+    /// takes its place. Default on.
+    pub coordinate_past: bool,
     /// A unit of work using this many times its usual hourly share of the
     /// plan (or turns) is a runaway.
     pub runaway_multiple: f64,
@@ -9159,6 +9164,7 @@ impl Default for PlanGuardConfig {
         Self {
             enabled: true,
             pause_at_percent: 90.0,
+            coordinate_past: true,
             runaway_multiple: 10.0,
             runaway_min_percent: 3.0,
             runaway_turns_per_hour: 120,

@@ -31,6 +31,8 @@ const RULES_KEY: &str = "hub.breaker.rules";
 /// Where the person's own threshold for background work on their plans is
 /// kept.
 const PLAN_PAUSE_KEY: &str = "hub.plan.pause_at";
+/// Where the person's "Keep coordinating past my background limit" is kept.
+const COORDINATE_PAST_KEY: &str = "hub.plan.coordinate_past";
 /// How often held breakers are looked at again, so a hold whose period
 /// ended lifts without new spend.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -56,6 +58,8 @@ pub(super) struct BreakerRun {
     plans: HashMap<Uuid, PlanFacts>,
     /// The person's own threshold for background work on their plans.
     plan_pause_at: Option<f64>,
+    /// Whether their bosses keep coordinating past it.
+    coordinate_past: Option<bool>,
 }
 
 /// What a plan's breaker says of it.
@@ -227,6 +231,10 @@ pub struct BudgetsView {
     /// The person's own plan limit (1-100): new background work pauses from
     /// this share of a plan window. `None`: the hub's default, 90.
     pub plan_pause_at: Option<f64>,
+    /// "Keep coordinating past my background limit": a boss keeps steering
+    /// what runs past the plan limit, starting nothing new. `None`: the
+    /// hub's default, on.
+    pub coordinate_past: Option<bool>,
 }
 
 /// A budget to set: one for the same group, scope, period and unit is
@@ -357,6 +365,16 @@ impl Desk {
                 None
             }
         };
+        let coordinate_past = match store.state(COORDINATE_PAST_KEY).await {
+            Ok(e) => e.and_then(|e| e.value.as_bool()),
+            Err(e) => {
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    "couldn't read whether bosses coordinate past the plan limit"
+                );
+                None
+            }
+        };
         let plans: Vec<Uuid> = states
             .keys()
             .filter_map(|k| match BreakerOf::parse(k) {
@@ -370,6 +388,7 @@ impl Desk {
             run.states = states;
             run.rules = rules;
             run.plan_pause_at = plan_pause_at;
+            run.coordinate_past = coordinate_past;
         }
         // What a plan's hold says of it, from the start.
         self.read_plan_facts(&plans).await;
@@ -1604,6 +1623,23 @@ impl Desk {
         Ok(percent)
     }
 
+    /// The person's own "Keep coordinating past my background limit", when
+    /// they set it.
+    pub fn plan_coordinate_past(&self) -> Option<bool> {
+        self.0.breakers.lock().coordinate_past
+    }
+
+    /// Whether the person's bosses keep coordinating past their plan limit,
+    /// from now on.
+    pub async fn set_plan_coordinate_past(&self, on: bool) -> Result<bool, DeskError> {
+        self.0
+            .store
+            .put_state(COORDINATE_PAST_KEY, &serde_json::json!(on))
+            .await?;
+        self.0.breakers.lock().coordinate_past = Some(on);
+        Ok(on)
+    }
+
     // ── Budgets ─────────────────────────────────────────────────────────
 
     pub fn budget_list(&self) -> Vec<Budget> {
@@ -1709,6 +1745,7 @@ impl Desk {
             breakers: self.breakers(),
             rules: self.rules(),
             plan_pause_at: self.plan_pause_at(),
+            coordinate_past: self.plan_coordinate_past(),
         })
     }
 

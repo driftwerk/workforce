@@ -5,8 +5,11 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::boss::bus::LocalBus;
+use crate::boss::limit::tests::{read, Install};
+use crate::boss::limit::Limits;
 use crate::boss::store::{MemoryBossStore, NewNotice, NoticeKind};
 use crate::boss::{BossKey, BossStore};
+use workforce_common::work_use::WorkClass;
 
 /// How a scripted turn ends, once the test lets it.
 #[derive(Clone)]
@@ -49,6 +52,12 @@ struct Fake {
     held: Mutex<bool>,
     began: Notify,
     gate: Notify,
+    /// The plan limit and budget its turns are weighed on, if any.
+    limits: Option<Arc<Limits>>,
+    /// What each turn ran within.
+    works: Mutex<Vec<Work>>,
+    /// Its limits can't be read.
+    unweighable: Mutex<bool>,
 }
 
 impl Fake {
@@ -66,7 +75,21 @@ impl Fake {
             held: Mutex::new(false),
             began: Notify::new(),
             gate: Notify::new(),
+            limits: None,
+            works: Mutex::default(),
+            unweighable: Mutex::new(false),
         })
+    }
+
+    /// [`Fake::new`], its turns weighed on `limits`.
+    fn limited(
+        fleet: &Fleet,
+        limits: Arc<Limits>,
+        script: impl IntoIterator<Item = Turn>,
+    ) -> Arc<Self> {
+        let mut fake = Arc::into_inner(Self::new(fleet, true, script)).unwrap();
+        fake.limits = Some(limits);
+        Arc::new(fake)
     }
 
     /// Turns from now on wait at the gate until [`Fake::open`].
@@ -115,7 +138,29 @@ impl Hands for Fake {
         Ok(())
     }
 
-    async fn run(&self, _: &Conversation, input: &str) -> Ended {
+    async fn before_round(&self, c: &Conversation) -> Result<Round> {
+        if *self.unweighable.lock() {
+            return Err(eyre::eyre!("the store is away"));
+        }
+        match &self.limits {
+            Some(limits) => limits.before_round(c).await,
+            None => Ok(Round::Run(Work::coordination(
+                &c.key.agent,
+                &c.key.person,
+                "Desk",
+            ))),
+        }
+    }
+
+    async fn lifted(&self) -> Vec<Uuid> {
+        match &self.limits {
+            Some(limits) => limits.sweep().await,
+            None => Vec::new(),
+        }
+    }
+
+    async fn run(&self, _: &Conversation, input: &str, work: Work) -> Ended {
+        self.works.lock().push(work);
         self.inputs.lock().push(input.to_string());
         let gate = self.gate.notified();
         self.began.notify_waiters();
@@ -501,6 +546,122 @@ pub(super) async fn failing_turns_back_off_say_so_once_and_say_when_back(
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
 }
 
+/// §15.4: past the person's limit a conversing boss's turn still runs, as
+/// coordination, its crossing told once with no model call; and it is
+/// refused a new session.
+pub(super) async fn at_the_limit_a_conversing_boss_keeps_coordinating(store: Arc<dyn BossStore>) {
+    let install = Install::new(Arc::clone(&store), Some((95.0, None)));
+    let (replica, limits) = install.replica();
+    read(&replica, 96.0);
+    let fleet = Fleet::default();
+    let fake = Fake::limited(&fleet, Arc::clone(&limits), []);
+    let r = runner(&store, &fake);
+    let c = install.conversation().await;
+    notice(store.as_ref(), &c, "Ticket 3 finished.").await;
+
+    r.woken(c.id).await.unwrap();
+
+    assert_eq!(fake.inputs().len(), 1, "its turn ran");
+    assert_eq!(fake.works.lock()[0].class, WorkClass::Coordination);
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("I'm still coordinating"), "{}", said[0]);
+    assert!(store
+        .conversation(c.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .pause
+        .is_none());
+    assert!(limits
+        .start_refused(&c)
+        .await
+        .is_some_and(|why| why.starts_with("Not started: ")));
+
+    notice(store.as_ref(), &c, "Ticket 4 finished.").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 2);
+    assert_eq!(install.told.said().len(), 1, "told once");
+}
+
+/// §15.4: a turn the spent plan refused pauses the conversation for the
+/// plan, said once and never as failing; nothing runs while it waits, and
+/// at the reset it is back once and one turn runs on what is pending.
+pub(super) async fn a_spent_plan_pauses_its_turns_and_is_back_once_at_the_reset(
+    store: Arc<dyn BossStore>,
+) {
+    let install = Install::new(Arc::clone(&store), Some((95.0, None)));
+    let (replica, limits) = install.replica();
+    let fleet = Fleet::default();
+    let fake = Fake::limited(&fleet, limits, [Turn::Failed]);
+    let r = runner(&store, &fake);
+    let c = install.conversation().await;
+    notice(store.as_ref(), &c, "Ticket 3 finished.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    *replica.spent.lock() = Some(Utc::now() + chrono::Duration::milliseconds(300));
+    fake.open();
+    task.await.unwrap();
+
+    let now = store.conversation(c.id).await.unwrap().unwrap();
+    assert_eq!(now.pause.map(|p| p.why), Some(PauseWhy::Plan));
+    assert_eq!(now.failures, 0, "not failing");
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("I've hit your plan's limit."),
+        "{}",
+        said[0]
+    );
+    notice(store.as_ref(), &c, "PR #618 is green.").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1, "nothing runs while paused");
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    *replica.spent.lock() = None;
+    r.sweep().await.unwrap();
+    until(|| async { fake.inputs().len() == 2 }).await;
+    let said = install.told.said();
+    assert_eq!(
+        said.iter().filter(|s| s.starts_with("Back")).count(),
+        1,
+        "{said:?}"
+    );
+    let input = &fake.inputs()[1];
+    assert!(
+        input.contains("Ticket 3 finished.") && input.contains("PR #618 is green."),
+        "{input}"
+    );
+    until(|| async { store.pending(c.id, 10).await.unwrap().is_empty() }).await;
+}
+
+/// §15.11: a round whose limits can't be read is never run unweighed nor
+/// left silent: it fails as a turn does, waits, and is said if it keeps on.
+pub(super) async fn a_round_its_limits_cant_weigh_fails_as_a_turn_does(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    *fake.unweighable.lock() = true;
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+
+    assert!(fake.inputs().is_empty(), "nothing ran unweighed");
+    let now = store.conversation(c.id).await.unwrap().unwrap();
+    assert_eq!(now.pause.map(|p| p.why), Some(PauseWhy::Failing));
+    assert_eq!(now.failures, 1);
+    assert_eq!(
+        store.pending(c.id, 10).await.unwrap().len(),
+        1,
+        "still owed"
+    );
+
+    *fake.unweighable.lock() = false;
+    store.resume(c.id, &[PauseWhy::Failing]).await.unwrap();
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1);
+}
+
 #[test]
 fn the_wait_doubles_to_its_most() {
     assert_eq!(backoff(1), SWEEP);
@@ -559,4 +720,7 @@ contract!(
     stop_pauses_and_keeps_the_notices_until_the_person_speaks,
     the_list_is_given_again_after_a_compaction_only,
     failing_turns_back_off_say_so_once_and_say_when_back,
+    at_the_limit_a_conversing_boss_keeps_coordinating,
+    a_spent_plan_pauses_its_turns_and_is_back_once_at_the_reset,
+    a_round_its_limits_cant_weigh_fails_as_a_turn_does,
 );

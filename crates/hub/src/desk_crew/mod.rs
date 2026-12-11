@@ -52,6 +52,8 @@ mod goal_check;
 mod handed;
 pub(crate) use down::{data_volume_filling, data_volume_ok};
 pub(crate) use handed::delivering;
+pub(crate) use items::needs_you;
+pub(crate) use plan_limit::at_time;
 mod handover;
 mod held;
 mod hold;
@@ -218,6 +220,9 @@ pub struct CrewHub {
     /// What the bosses that run as one conversation hear, once the hub
     /// opened their store ([`crate::boss::notices`]).
     conversation_notices: std::sync::OnceLock<Arc<crate::boss::notices::DeskNotices>>,
+    /// The plan limit and budget of the bosses that run as one
+    /// conversation, once the hub opened their store ([`crate::boss::limit`]).
+    conversation_limits: std::sync::OnceLock<Arc<crate::boss::limit::Limits>>,
     /// On the Mac: its bosses' work on machines.
     work_away: Mutex<relayed_work::Away>,
     /// When the overseer's turns in its DM started, by session.
@@ -882,6 +887,7 @@ impl CrewHub {
             waits_woken: Mutex::default(),
             keeping: decisions::Kept::default(),
             conversation_notices: std::sync::OnceLock::new(),
+            conversation_limits: std::sync::OnceLock::new(),
             relayed: Mutex::default(),
             work_homes: Mutex::default(),
             work_away: Mutex::default(),
@@ -1110,9 +1116,27 @@ impl CrewHub {
         list
     }
 
+    /// Where this hub keeps the conversations of its bosses that run as
+    /// one, and the bus that wakes them.
+    pub(crate) fn bosses(&self) -> Option<&crate::boss::Bosses> {
+        self.state.boss.as_ref()
+    }
+
     /// What the bosses that run as one conversation hear, once installed.
     pub(crate) fn conversation_notices(&self) -> Option<&Arc<crate::boss::notices::DeskNotices>> {
         self.conversation_notices.get()
+    }
+
+    /// The limits of the bosses that run as one conversation, once installed.
+    pub(crate) fn conversation_limits(&self) -> Option<&Arc<crate::boss::limit::Limits>> {
+        self.conversation_limits.get()
+    }
+
+    /// Holds the bosses that run as one conversation to `limits`.
+    pub(crate) fn limit_with(&self, limits: Arc<crate::boss::limit::Limits>) {
+        if self.conversation_limits.set(limits).is_err() {
+            tracing::warn!("the bosses' limits were installed twice; the first stays");
+        }
     }
 
     /// Has the bosses that run as one conversation hear what `notices`
@@ -1921,6 +1945,9 @@ impl Crew for CrewHub {
     }
 
     async fn accept(&self, suggestion: &Suggestion) -> Result<(), String> {
+        if let Some(done) = self.accept_machine(suggestion).await {
+            return done;
+        }
         let action = actions::Action::from_suggestion(&suggestion.action)?;
         let mut by = By::you();
         by.suggestion_id = Some(suggestion.id.clone());

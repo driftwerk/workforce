@@ -19,7 +19,9 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Oversight, Runtime};
 use workforce_common::session::Session;
 use workforce_common::trust::TrustLevel;
+use workforce_common::work_use::{self, Work};
 
+use super::limit::Round;
 use super::runner::{Ended, Hands};
 use super::store::Conversation;
 use super::transcript::KeptTranscripts;
@@ -196,7 +198,32 @@ impl Hands for HubHands {
         )
     }
 
-    async fn run(&self, c: &Conversation, input: &str) -> Ended {
+    async fn before_round(&self, c: &Conversation) -> Result<Round> {
+        let Some((crew, service, _)) = self.boss(c) else {
+            return Ok(Round::Held);
+        };
+        match crew.conversation_limits() {
+            Some(limits) => limits.before_round(c).await,
+            None => Ok(Round::Run(Work::coordination(
+                &c.key.agent,
+                &c.key.person,
+                &crate::desk_crew::name_of(&service),
+            ))),
+        }
+    }
+
+    async fn lifted(&self) -> Vec<Uuid> {
+        let limits = self
+            .crew
+            .upgrade()
+            .and_then(|crew| crew.conversation_limits().cloned());
+        match limits {
+            Some(limits) => limits.sweep().await,
+            None => Vec::new(),
+        }
+    }
+
+    async fn run(&self, c: &Conversation, input: &str, work: Work) -> Ended {
         let Some((crew, service, o)) = self.boss(c) else {
             return Ended::Failed(format!("the boss {} is gone", c.key.agent));
         };
@@ -206,7 +233,12 @@ impl Hands for HubHands {
             || Some(sid.clone()),
             FREE_WITHIN,
             crate::shutdown::begun(),
-            || attempt(&crew, &service, &o, c, &sid, input, &self.live),
+            || {
+                work_use::within(
+                    work.clone(),
+                    attempt(&crew, &service, &o, c, &sid, input, &self.live),
+                )
+            },
         )
         .await
         {

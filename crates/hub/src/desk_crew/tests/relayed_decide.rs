@@ -333,6 +333,43 @@ async fn a_machine_unbinds_the_homes_boss_only_while_its_home_holds_it_and_takes
         assert!(row.what.contains("(by sarah at home)"), "{}", row.what);
         assert!(row.why.contains("the fix is ready to ship"), "{}", row.why);
 
+        // Her conversation's own call on a request handed to her home, said
+        // in one of its turns there (`crew.decide`), is the waiting call's
+        // answer: done as it is, and her home's model's answer after it
+        // decides nothing. With none waiting, an allow is refused.
+        let asked = ask(&url, "make ship");
+        let turn = pending(&d, started, "make ship").await;
+        let given = taken(async || take(true, "full").await).await;
+        assert_eq!(given["asking"]["approval"], json!(turn), "{given}");
+        let decide = |tool: &'static str, approval: uuid::Uuid| {
+            let (app, token) = (app.clone(), token.clone());
+            async move {
+                post(
+                    &app,
+                    &token,
+                    relayed(
+                        tool,
+                        json!({"session_id": started.to_string(), "approval_id": approval.to_string(),
+                               "reason": "It ships what was reviewed."}),
+                        "local:sarah",
+                        "full",
+                    ),
+                )
+                .await
+            }
+        };
+        let out = decide("crew.approve", turn).await;
+        assert_eq!(out["status"], "ok", "{out}");
+        let answered = asked.await.unwrap();
+        assert_eq!(
+            answered["hookSpecificOutput"]["decision"]["behavior"], "allow",
+            "{answered}"
+        );
+        let late = answer(given["decideId"].clone(), json!({"text": "DENY: no"})).await;
+        assert_eq!(late["status"], "refused", "{late}");
+        let out = decide("crew.approve", turn).await;
+        assert_eq!(out["status"], "refused", "{out}");
+
         // Its home holding it for its budget, as its code says: not asked
         // again, and the person's.
         // A delete: of a kind the person's directives could cover, so
@@ -364,7 +401,7 @@ async fn a_machine_unbinds_the_homes_boss_only_while_its_home_holds_it_and_takes
         // A decision call begun after that finds Act fully not in force
         // there, never a link to wait for.
         let after = crew
-            .relayed_decision_call(SARAH, "acme", "ALLOW?", Call::Request)
+            .relayed_decision_call(SARAH, "acme", "ALLOW?", Call::Request, None)
             .await
             .unwrap_err();
         assert_eq!(
