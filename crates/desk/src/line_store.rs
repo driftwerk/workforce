@@ -5,12 +5,14 @@
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
-use tokio_postgres::Row;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{GenericClient, Row, Transaction};
 use uuid::Uuid;
 
+use crate::boss_notice::Noticed;
 use crate::crew::Party;
 use crate::line::{Asked, Delivery, LineKind, LineMessage, Urgency};
-use crate::store::DeskStore;
+use crate::store::{record_notices, DeskStore};
 
 const COLUMNS: &str = "id, at, sender, recipient, kind, text, in_reply_to, hop, delivery, \
     asked, escalation, group_id, delivered_at, handed_at, updated_at, chose, about, why, details, \
@@ -73,49 +75,99 @@ pub enum NotAnswered {
 /// A session's report to its boss, in a `line_messages` query.
 const BOSS_REPORT: &str = "kind = 'tell' AND recipient ->> 'kind' = 'manager'";
 
+/// Writes `m` whole, new or changed, on `client`.
+async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> Result<()> {
+    client
+        .execute(
+            &format!(
+                "INSERT INTO line_messages ({COLUMNS}) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
+                 ON CONFLICT (id) DO UPDATE SET recipient = EXCLUDED.recipient, \
+                 text = EXCLUDED.text, delivery = EXCLUDED.delivery, \
+                 asked = EXCLUDED.asked, escalation = EXCLUDED.escalation, \
+                 delivered_at = EXCLUDED.delivered_at, handed_at = EXCLUDED.handed_at, \
+                 updated_at = EXCLUDED.updated_at"
+            ),
+            &[
+                &m.id,
+                &m.at,
+                &serde_json::to_value(&m.from)?,
+                &serde_json::to_value(&m.to)?,
+                &m.kind.as_str(),
+                &m.text,
+                &m.in_reply_to,
+                &m.hop,
+                &m.delivery.as_str(),
+                &m.asked.map(|a| a.as_str()),
+                &m.escalation
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()?,
+                &m.group,
+                &m.delivered_at,
+                &m.handed_at,
+                &m.updated_at,
+                &m.chose,
+                &m.about,
+                &m.why,
+                &m.details,
+                &m.urgency.map(Urgency::as_str),
+                &m.outside,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
 impl DeskStore {
-    /// Writes `m` whole, new or changed.
+    /// Writes `m` whole, new or changed, with the notices it makes for
+    /// the bosses that hear of it.
     pub async fn put_line(&self, m: &LineMessage) -> Result<()> {
-        let client = self.pool().get().await?;
-        client
-            .execute(
-                &format!(
-                    "INSERT INTO line_messages ({COLUMNS}) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
-                     ON CONFLICT (id) DO UPDATE SET recipient = EXCLUDED.recipient, \
-                     text = EXCLUDED.text, delivery = EXCLUDED.delivery, \
-                     asked = EXCLUDED.asked, escalation = EXCLUDED.escalation, \
-                     delivered_at = EXCLUDED.delivered_at, handed_at = EXCLUDED.handed_at, \
-                     updated_at = EXCLUDED.updated_at"
-                ),
-                &[
-                    &m.id,
-                    &m.at,
-                    &serde_json::to_value(&m.from)?,
-                    &serde_json::to_value(&m.to)?,
-                    &m.kind.as_str(),
-                    &m.text,
-                    &m.in_reply_to,
-                    &m.hop,
-                    &m.delivery.as_str(),
-                    &m.asked.map(|a| a.as_str()),
-                    &m.escalation
-                        .as_ref()
-                        .map(serde_json::to_value)
-                        .transpose()?,
-                    &m.group,
-                    &m.delivered_at,
-                    &m.handed_at,
-                    &m.updated_at,
-                    &m.chose,
-                    &m.about,
-                    &m.why,
-                    &m.details,
-                    &m.urgency.map(Urgency::as_str),
-                    &m.outside,
-                ],
-            )
-            .await?;
+        match self.addressed(Some(Noticed::Line(m))).await {
+            None => put_line_on(&**self.pool().get().await?, m).await,
+            Some(notices) => {
+                self.with_notices(&*notices, async |tx| put_line_on(tx, m).await)
+                    .await
+            }
+        }
+    }
+
+    /// Runs `sql`, which changes line rows and returns them, with the
+    /// notices each changed row makes for the bosses that hear of it.
+    async fn lines_changed(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<LineMessage>> {
+        let mut client = self.pool().get().await?;
+        if self.listening().is_none() {
+            return client
+                .query(sql, params)
+                .await?
+                .iter()
+                .map(message)
+                .collect();
+        }
+        let mut tx = client.transaction().await?;
+        let rows = tx
+            .query(sql, params)
+            .await?
+            .iter()
+            .map(message)
+            .collect::<Result<Vec<_>>>()?;
+        self.notice_lines(&mut tx, &rows).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// Records on `tx` the notices each of `rows`, as written there, makes
+    /// for the bosses that hear of it.
+    async fn notice_lines(&self, tx: &mut Transaction<'_>, rows: &[LineMessage]) -> Result<()> {
+        for row in rows {
+            if let Some(notices) = self.addressed(Some(Noticed::Line(row))).await {
+                record_notices(tx, &*notices).await?;
+            }
+        }
         Ok(())
     }
 
@@ -190,49 +242,38 @@ impl DeskStore {
     /// Withdraws what the overseer said to the session `recipient` that
     /// hasn't gone in: it never will.
     pub async fn line_withdraw_overseers(&self, recipient: &str) -> Result<Vec<LineMessage>> {
-        let client = self.pool().get().await?;
-        client
-            .query(
-                &format!(
-                    "UPDATE line_messages SET delivery = 'withdrawn', updated_at = now() \
-                     WHERE recipient ->> 'id' = $1 AND sender ->> 'kind' = 'manager' \
-                     AND kind = 'tell' AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
-                ),
-                &[&recipient],
-            )
-            .await?
-            .iter()
-            .map(message)
-            .collect()
+        self.lines_changed(
+            &format!(
+                "UPDATE line_messages SET delivery = 'withdrawn', updated_at = now() \
+                 WHERE recipient ->> 'id' = $1 AND sender ->> 'kind' = 'manager' \
+                 AND kind = 'tell' AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
+            ),
+            &[&recipient],
+        )
+        .await
     }
 
     /// Withdraws what the boss `boss` said to any session that hasn't gone
     /// in: it is held by Desk's breaker, so it never will.
     pub async fn line_withdraw_from_boss(&self, boss: &str) -> Result<Vec<LineMessage>> {
-        let client = self.pool().get().await?;
-        client
-            .query(
-                &format!(
-                    "UPDATE line_messages SET delivery = 'withdrawn', updated_at = now() \
-                     WHERE sender ->> 'kind' = 'manager' AND sender ->> 'id' = $1 \
-                     AND recipient ->> 'kind' = 'session' \
-                     AND kind = 'tell' AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
-                ),
-                &[&boss],
-            )
-            .await?
-            .iter()
-            .map(message)
-            .collect()
+        self.lines_changed(
+            &format!(
+                "UPDATE line_messages SET delivery = 'withdrawn', updated_at = now() \
+                 WHERE sender ->> 'kind' = 'manager' AND sender ->> 'id' = $1 \
+                 AND recipient ->> 'kind' = 'session' \
+                 AND kind = 'tell' AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
+            ),
+            &[&boss],
+        )
+        .await
     }
 
     /// Withdraws one row the overseer said to a session, while it waits in
     /// the queue: put back from a hand-off, it never goes in. The row as it
     /// now is, or `None` when it had moved on.
     pub async fn line_withdraw_queued(&self, id: Uuid) -> Result<Option<LineMessage>> {
-        let client = self.pool().get().await?;
-        client
-            .query_opt(
+        Ok(self
+            .lines_changed(
                 &format!(
                     "UPDATE line_messages SET delivery = 'withdrawn', updated_at = now() \
                      WHERE id = $1 AND sender ->> 'kind' = 'manager' AND kind = 'tell' \
@@ -241,9 +282,7 @@ impl DeskStore {
                 &[&id],
             )
             .await?
-            .as_ref()
-            .map(message)
-            .transpose()
+            .pop())
     }
 
     /// Withdraws the one message `id` a boss sent a session (a tell, or its
@@ -258,7 +297,7 @@ impl DeskStore {
         escalation: &crate::line::Escalation,
     ) -> Result<Option<(LineMessage, Option<LineMessage>)>> {
         let mut client = self.pool().get().await?;
-        let tx = client.transaction().await?;
+        let mut tx = client.transaction().await?;
         let Some(row) = tx
             .query_opt(
                 &format!(
@@ -273,6 +312,8 @@ impl DeskStore {
             return Ok(None);
         };
         let withdrawn = message(&row)?;
+        self.notice_lines(&mut tx, std::slice::from_ref(&withdrawn))
+            .await?;
         let mut reopened = None;
         if let (LineKind::Answer, Some(ask)) = (withdrawn.kind, withdrawn.in_reply_to) {
             reopened = tx
@@ -419,9 +460,8 @@ impl DeskStore {
         id: Uuid,
         before: DateTime<Utc>,
     ) -> Result<Option<LineMessage>> {
-        let client = self.pool().get().await?;
-        client
-            .query_opt(
+        Ok(self
+            .lines_changed(
                 &format!(
                     "UPDATE line_messages SET delivery = 'unreceived', updated_at = now(), \
                      asked = CASE WHEN asked IN ('open', 'escalated', 'lapsed') \
@@ -431,9 +471,7 @@ impl DeskStore {
                 &[&id, &before],
             )
             .await?
-            .as_ref()
-            .map(message)
-            .transpose()
+            .pop())
     }
 
     /// The rows given up on ([`crate::line::Delivery::Unreceived`]) since

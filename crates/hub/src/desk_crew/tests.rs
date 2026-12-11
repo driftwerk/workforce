@@ -30,7 +30,7 @@ pub(super) const FAST: Timing = Timing {
     minute: Duration::from_millis(100),
 };
 
-pub(super) const PERSON: &str = "person-1";
+pub(crate) const PERSON: &str = "person-1";
 
 /// An agent `id` whose model answers everything with `reply`.
 pub(super) async fn agent(
@@ -482,7 +482,7 @@ pub(crate) async fn hook_url(dir: &Path, id: uuid::Uuid) -> String {
     panic!("the session's CLI never started");
 }
 
-async fn hook(url: &str, body: Value) -> Value {
+pub(crate) async fn hook(url: &str, body: Value) -> Value {
     let response = reqwest::Client::new()
         .post(url)
         .json(&body)

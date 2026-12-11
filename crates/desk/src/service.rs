@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::adopt::{self, External, HubInternal};
 use crate::asking::{self, Asked, Call, Denied, Reading};
 use crate::background::{Background, CutOff, Reported, TaskKind};
+use crate::boss_notice::{Happened, SessionChange};
 use crate::claude::{self, Hook};
 use crate::codex::{self, AppServer, CodexEvent, Seen};
 use crate::crew::{self, By, Event, Kind, Party};
@@ -845,6 +846,9 @@ struct State {
     working_noted: HashMap<Uuid, std::time::Instant>,
     /// Sessions whose next stop or resume someone's action already recorded.
     acted: HashSet<Uuid>,
+    /// The person's own words to each session, until the change they
+    /// start is saved.
+    person_said: HashMap<Uuid, String>,
     /// Codex sessions resumed out of a dropped mode, until a turn has run
     /// in what they were put back in ([`modes::StartIn::Reset`]).
     resetting: HashSet<Uuid>,
@@ -1044,6 +1048,18 @@ const WORKING_EVERY: Duration = Duration::from_secs(60);
 
 /// How often a busy session's progress is written to the floor's log.
 const PROGRESS_EVERY: Duration = Duration::from_secs(15);
+
+/// A session lost from under Desk, in Activity's words and its bosses'.
+const LOST: &str = "stopped unexpectedly";
+
+/// A session that stopped by itself, in Activity's words and its bosses':
+/// `closed` in its terminal, or otherwise.
+fn stopped_words(closed: bool) -> &'static str {
+    match closed {
+        true => "closed in its terminal",
+        false => "stopped",
+    }
+}
 
 /// Where a session's background work runs.
 struct Look {
@@ -1263,7 +1279,9 @@ impl Drop for Starting {
 enum Persist {
     Terminal(Box<TerminalRecord>),
     DeleteTerminal(Uuid),
-    Put(Box<SessionRecord>),
+    /// A session's record, with what its change tells the bosses that hear
+    /// of it ([`crate::boss_notice`]).
+    Put(Box<SessionRecord>, Option<Box<SessionChange>>),
     /// A session was closed, or runs again when not: its tickets say so
     /// ([`DeskStore::close_session_tickets`]).
     Closed(Uuid, bool),
@@ -2773,6 +2791,13 @@ impl Desk {
                 st.decided.remove(&pending.id);
             }
         });
+        let said = st.person_said.remove(&r.id);
+        let change = self
+            .0
+            .store
+            .notices_bosses()
+            .then(|| Self::boss_change(st, said, &transitions, &view))
+            .flatten();
         let events = Self::session_events(st, &transitions, &view);
         let open_turn = st.turns.get(&r.id).map(|o| o.id);
         let mut ops = Self::turn_ops(st, &transitions, &view);
@@ -2869,7 +2894,10 @@ impl Desk {
                 }
             });
         }
-        let _ = self.0.persist.send(Persist::Put(Box::new(r)));
+        let _ = self
+            .0
+            .persist
+            .send(Persist::Put(Box::new(r), change.map(Box::new)));
         let closed = view.state == SessionState::Closed;
         if before
             .as_ref()
@@ -3415,6 +3443,49 @@ impl Desk {
         });
     }
 
+    /// What a boss may hear of `transitions`, the change of a session from
+    /// `before` to `now` ([`crate::boss_notice`]): never what a boss or the
+    /// person did to it through Desk, who recorded that, nor its progress.
+    fn boss_change(
+        st: &State,
+        said: Option<String>,
+        transitions: &[Transition<'_>],
+        now: &SessionView,
+    ) -> Option<SessionChange> {
+        let acted = st.acted.contains(&now.id);
+        let died = now.ended_as_started().map(Exited::told);
+        let happened: Vec<Happened> = said
+            .map(Happened::PersonSaid)
+            .into_iter()
+            .chain(transitions.iter().filter_map(|t| match *t {
+                Transition::Blocked { pending } => {
+                    Some(Happened::Requested(Box::new(pending.clone())))
+                }
+                Transition::Asked { asked, .. } => Some(Happened::Asked(crew::ItemQuestion {
+                    text: asked.ask.clone(),
+                    options: asked.options.clone(),
+                })),
+                Transition::Finished { reply } => Some(match transition::finished(reply, now) {
+                    (Outcome::Asked, _, Some(question)) => Happened::Asked(question),
+                    (outcome, ..) => Happened::Ended(outcome),
+                }),
+                Transition::Stopped { .. } | Transition::Interrupted if died.is_some() => {
+                    died.clone().map(Happened::Stopped)
+                }
+                Transition::Stopped { closed } => {
+                    (!acted).then(|| Happened::Stopped(stopped_words(closed).into()))
+                }
+                Transition::Interrupted => Some(Happened::Stopped(LOST.into())),
+                _ => None,
+            }))
+            .collect();
+        (!happened.is_empty()).then(|| SessionChange {
+            session: now.clone(),
+            happened,
+            reply: st.replies.get(&now.id).map(|r| r.text.clone()),
+        })
+    }
+
     /// The events a session's own change makes: what it started, needs,
     /// finished, asked or hit.
     fn session_events(
@@ -3511,17 +3582,8 @@ impl Desk {
                     st.acted.remove(&now.id);
                     died.clone()
                 }
-                Transition::Stopped { closed } => (!st.acted.remove(&now.id)).then(|| {
-                    own(
-                        Kind::Stopped,
-                        if closed {
-                            "closed in its terminal"
-                        } else {
-                            "stopped"
-                        }
-                        .into(),
-                    )
-                }),
+                Transition::Stopped { closed } => (!st.acted.remove(&now.id))
+                    .then(|| own(Kind::Stopped, stopped_words(closed).into())),
                 Transition::Background { from, count } => (from == 0 && count > 0).then(|| {
                     own(
                         Kind::Working,
@@ -3530,7 +3592,7 @@ impl Desk {
                 }),
                 Transition::Interrupted => {
                     st.acted.remove(&now.id);
-                    Some(own(Kind::Failed, "stopped unexpectedly".into()))
+                    Some(own(Kind::Failed, LOST.into()))
                 }
                 Transition::Resumed => {
                     (!st.acted.remove(&now.id)).then(|| own(Kind::Resumed, "resumed".into()))
@@ -7503,6 +7565,7 @@ impl Desk {
                     if at_terminal {
                         self.picture_person_said(id, &p);
                     }
+                    self.person_typed(id, &p);
                     self.person_spoke(id);
                     self.person_drove(id);
                 }
@@ -8011,6 +8074,12 @@ impl Desk {
                 };
             }
         });
+    }
+
+    /// The person typed `p` into `id` themselves: the bosses that hear of
+    /// it do with the change it starts.
+    fn person_typed(&self, id: Uuid, p: &str) {
+        self.0.state.lock().person_said.insert(id, p.to_string());
     }
 
     /// A turn started on `p`: the person's own words when `person`.
@@ -8945,6 +9014,7 @@ impl Desk {
                             if at_terminal {
                                 self.picture_person_said(id, p);
                             }
+                            self.person_typed(id, p);
                             self.person_spoke(id);
                             self.person_drove(id);
                         }
@@ -9861,8 +9931,8 @@ async fn persist_loop(
     let mut unwritten: HashMap<Uuid, Vec<asks::KeptAsk>> = HashMap::new();
     while let Some(op) = rx.recv().await {
         let result = match op {
-            Persist::Put(r) => {
-                let put = store.put(&r).await;
+            Persist::Put(r, change) => {
+                let put = store.put_noticed(&r, change.as_deref()).await;
                 for (session, asks) in std::mem::take(&mut unwritten) {
                     if let Err(e) = store.put_open_asks(session, &asks).await {
                         tracing::warn!(%session, error = format!("{e:#}"), "couldn't keep what a session asks; trying again");
