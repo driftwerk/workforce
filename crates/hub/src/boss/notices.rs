@@ -29,9 +29,10 @@ use workforce_desk::crew::{ItemQuestion, Party, PartyKind};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{PendingApproval, SessionView};
 
+use super::bus::BossBus;
 use super::store::postgres::record_in;
 use super::store::{NewNotice, NoticeKind};
-use super::{BossKey, BossStore};
+use super::{BossStore, Bosses};
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
 
@@ -51,13 +52,16 @@ const PERSONS: &str =
 pub struct DeskNotices {
     crew: Weak<CrewHub>,
     store: Arc<dyn BossStore>,
+    bus: Arc<dyn BossBus>,
 }
 
-/// Installs Desk's notices for `crew`'s conversation bosses, kept in `store`.
-pub fn install(crew: &Arc<CrewHub>, store: Arc<dyn BossStore>) {
+/// Installs Desk's notices for `crew`'s conversation bosses, kept in
+/// `bosses`' store and woken on its bus.
+pub fn install(crew: &Arc<CrewHub>, bosses: &Bosses) {
     let notices = Arc::new(DeskNotices {
         crew: Arc::downgrade(crew),
-        store,
+        store: Arc::clone(&bosses.store),
+        bus: Arc::clone(&bosses.bus),
     });
     crew.desk()
         .store()
@@ -74,10 +78,9 @@ impl DeskNotices {
         service: &AgentService,
         o: &Oversight,
     ) -> Result<Option<Uuid>> {
-        let Some(person) = crew.person(Some(service)) else {
+        let Some(key) = super::conversation::key_of(crew, service, o) else {
             return Ok(None);
         };
-        let key = BossKey::of(service.agent_id.as_str(), person, &o.scope);
         Ok(self.store.find(&key).await?.map(|c| c.id))
     }
 
@@ -125,12 +128,14 @@ impl DeskNotices {
             return;
         };
         let notice = request_draft(view, p, class).to(listener.conversation);
-        if let Err(e) = self.store.record(&notice).await {
-            tracing::warn!(
+        match self.store.record(&notice).await {
+            Ok(Some(_)) => self.bus.kick(listener.conversation).await,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
                 session = %view.id,
                 error = format!("{e:#}"),
                 "a request's notice for its boss couldn't be recorded"
-            );
+            ),
         }
     }
 }
@@ -140,8 +145,13 @@ impl BossNotices for DeskNotices {
     async fn listening(&self) -> Option<Box<dyn Listening>> {
         let crew = self.crew.upgrade()?;
         let listeners = self.listeners(&crew).await;
-        (!listeners.is_empty())
-            .then(|| Box::new(Listeners { crew, listeners }) as Box<dyn Listening>)
+        (!listeners.is_empty()).then(|| {
+            Box::new(Listeners {
+                crew,
+                listeners,
+                bus: Arc::clone(&self.bus),
+            }) as Box<dyn Listening>
+        })
     }
 }
 
@@ -156,6 +166,7 @@ struct Listener {
 struct Listeners {
     crew: Arc<CrewHub>,
     listeners: Vec<Listener>,
+    bus: Arc<dyn BossBus>,
 }
 
 #[async_trait]
@@ -170,20 +181,37 @@ impl Listening for Listeners {
                     .map(|d| d.to(l.conversation)),
             );
         }
-        (!inbox.is_empty()).then(|| Box::new(Inbox(inbox)) as Box<dyn Addressed>)
+        (!inbox.is_empty()).then(|| {
+            Box::new(Inbox {
+                notices: inbox,
+                bus: Arc::clone(&self.bus),
+            }) as Box<dyn Addressed>
+        })
     }
 }
 
-/// Notices addressed, written together.
-struct Inbox(Vec<NewNotice>);
+/// Notices addressed, written together, and their conversations woken once
+/// they are.
+struct Inbox {
+    notices: Vec<NewNotice>,
+    bus: Arc<dyn BossBus>,
+}
 
 #[async_trait]
 impl Addressed for Inbox {
     async fn record(&self, tx: &Transaction<'_>) -> Result<()> {
-        for notice in &self.0 {
+        for notice in &self.notices {
             record_in(tx, notice).await?;
         }
         Ok(())
+    }
+
+    async fn committed(&self) {
+        let woken: std::collections::BTreeSet<Uuid> =
+            self.notices.iter().map(|n| n.conversation).collect();
+        for conversation in woken {
+            self.bus.kick(conversation).await;
+        }
     }
 }
 

@@ -22,7 +22,7 @@
 //!   their sessions are. Below Act fully, or with Act fully not in force,
 //!   what was queued goes the old way, as a check-in.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -244,6 +244,9 @@ impl CrewHub {
     /// Tells `boss`'s oversight conversation with `person` of `notice`; its
     /// turn starts now unless one runs, or it is held.
     pub(super) fn notify(self: &Arc<Self>, boss: &str, person: &str, notice: Notice) {
+        if !self.runs_classic(boss) {
+            return;
+        }
         let key = (boss.to_string(), person.to_string());
         let start = {
             let mut all = self.notices.0.lock();
@@ -259,10 +262,19 @@ impl CrewHub {
     /// Starts every conversation whose notices wait and may go now: the
     /// watch loop's tick.
     pub(super) fn kick_notices(self: &Arc<Self>) {
+        let conversing: HashSet<String> = self
+            .conversing()
+            .into_iter()
+            .map(|(s, _)| s.agent_id.as_str().to_string())
+            .collect();
         let due: Vec<(String, String)> = {
             let mut all = self.notices.0.lock();
-            all.retain(|_, q| {
-                !q.pending.is_empty() || q.running || q.last_turn.is_some() || q.hold.is_some()
+            all.retain(|(boss, _), q| {
+                !conversing.contains(boss)
+                    && (!q.pending.is_empty()
+                        || q.running
+                        || q.last_turn.is_some()
+                        || q.hold.is_some())
             });
             all.iter_mut()
                 .filter_map(|(k, q)| claim(q).then(|| k.clone()))

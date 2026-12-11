@@ -3209,8 +3209,16 @@ impl AgentService {
     }
 
     /// Seal the active session for the given channel/user and start a fresh
-    /// one in its place; returns the new session's id.
+    /// one in its place; returns the new session's id. A boss's one
+    /// conversation is kept: its id is returned.
     pub fn create_new_session(&self, channel: &str, user: &str) -> Result<String> {
+        if let Some(boss) = self
+            .sessions
+            .find(channel, user)?
+            .filter(|s| s.is_boss_conversation())
+        {
+            return Ok(boss.id);
+        }
         self.sessions
             .start_fresh(channel, user, self.agent_id.as_str())
             .map(|session| session.id)

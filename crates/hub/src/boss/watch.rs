@@ -24,7 +24,7 @@ use workforce_agent::security::external_content::wrap_external_content;
 use workforce_desk::store::DeskStore;
 
 use super::store::{BossStore, Conversation, NewNotice, NoticeKind, Opened, Watch, WatchKind};
-use super::BossKey;
+use super::{BossBus, BossKey, Bosses};
 use crate::agent_registry::AgentRegistry;
 use crate::desk_crew::github::{self, GithubError};
 
@@ -462,17 +462,22 @@ impl Github for AsPerson {
 /// Polls every conversation's watches, on every replica.
 pub struct Poller {
     store: Arc<dyn BossStore>,
+    bus: Arc<dyn BossBus>,
     github: Arc<dyn Github>,
 }
 
 impl Poller {
     /// The poller of this hub, reading GitHub as its agents' people.
-    pub fn of_hub(store: Arc<dyn BossStore>, agents: Arc<AgentRegistry>) -> Self {
-        Self::new(store, Arc::new(AsPerson(agents)))
+    pub fn of_hub(bosses: Bosses, agents: Arc<AgentRegistry>) -> Self {
+        Self::new(bosses, Arc::new(AsPerson(agents)))
     }
 
-    pub(crate) fn new(store: Arc<dyn BossStore>, github: Arc<dyn Github>) -> Self {
-        Self { store, github }
+    pub(crate) fn new(bosses: Bosses, github: Arc<dyn Github>) -> Self {
+        Self {
+            store: bosses.store,
+            bus: bosses.bus,
+            github,
+        }
     }
 
     /// Looks for watches due every 30 seconds until `cancel`.
@@ -528,7 +533,9 @@ impl Poller {
         match step {
             Step::End(outcome) => {
                 let told = notice(&w, &outcome, said.as_ref(), now);
-                self.store.end_watch(w.id, &outcome, &told).await?;
+                if self.store.end_watch(w.id, &outcome, &told).await?.is_some() {
+                    self.bus.kick(w.conversation).await;
+                }
             }
             Step::Again { failures, at } => {
                 let after = (at - now).to_std().unwrap_or_default();

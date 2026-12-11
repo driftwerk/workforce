@@ -1,0 +1,413 @@
+//! Runs every boss conversation's turns, on whichever replica takes them:
+//! one at a time fleet-wide, woken by a kick or the sweep, given its
+//! pending notices oldest first, and given what arrives while it runs.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use chrono_tz::Tz;
+use eyre::Result;
+use futures::StreamExt;
+use parking_lot::Mutex;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
+use super::store::{Conversation, Notice, PauseWhy};
+use super::{work, Bosses};
+
+/// How often every replica looks for conversations a kick missed, and how
+/// long a notice waits before the sweep takes it.
+pub(crate) const SWEEP: Duration = Duration::from_secs(30);
+const WAITING: Duration = Duration::from_secs(10);
+/// Due items told per sweep.
+const DUE_PER_SWEEP: usize = 100;
+/// Failed turns in a row before the person is told, and the longest wait
+/// between tries.
+pub(crate) const SAY_FAILING_AT: i32 = 3;
+const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
+/// The hub's side of a conversation's turns: who its boss is now, the
+/// claim that keeps its turns one at a time across the fleet, and the
+/// engine its turns run on.
+#[async_trait]
+pub(crate) trait Hands: Send + Sync {
+    /// Makes every conversing boss's conversation and brings it what its
+    /// classic boss held; hands back those whose boss no longer runs them.
+    async fn ready(&self);
+    /// Whether `c`'s boss runs it as one conversation now.
+    fn conversing(&self, c: &Conversation) -> bool;
+    /// The fleet-wide claim on `c`'s turns, held while what it gives lives;
+    /// `None` while another holds it.
+    fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>>;
+    /// Where `c`'s context stands now, and where its last kept turn left it:
+    /// a change between them is a context that started over.
+    async fn context(&self, c: &Conversation) -> Result<Value>;
+    async fn kept_context(&self, c: &Conversation) -> Result<Option<Value>>;
+    async fn keep_context(&self, c: &Conversation, mark: &Value) -> Result<()>;
+    /// Runs a turn of `c` on `input`.
+    async fn run(&self, c: &Conversation, input: &str) -> Ended;
+    /// Gives `text` to `c`'s own turn running here, known as `external_id`
+    /// once taken; whether it went in.
+    async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
+    /// Tells `c`'s person `text`.
+    async fn say(&self, c: &Conversation, text: String);
+    fn timezone(&self) -> Tz;
+}
+
+/// How a turn ended, for its notices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// Answered: what it was given is done but the follow-ups it never
+    /// took, by their external ids.
+    Kept {
+        took: HashSet<String>,
+    },
+    /// The person stopped it: the conversation pauses, its notices wait.
+    Stopped,
+    /// Cut off by the hub shutting down: tried again, on any replica.
+    Cut,
+    /// Never begun: the DM stayed busy with the person's own turn, or the
+    /// hub began shutting down first. What it was given is as never given.
+    Unrun,
+    Failed(String),
+}
+
+/// The boss conversations' runner of one replica.
+pub(crate) struct Runner {
+    hands: Arc<dyn Hands>,
+    bosses: Bosses,
+    /// The conversations this replica runs turns of now, and what the turn
+    /// running was given.
+    running: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<Gives>>>>,
+    /// Due items whose notice failed to record of late, tried after the rest.
+    due_failing: Mutex<HashSet<Uuid>>,
+}
+
+/// What a running turn was given: its id once it has one, and the ids its
+/// follow-ups were given under.
+#[derive(Default)]
+struct Gives {
+    turn: Option<String>,
+    follow_ups: Vec<String>,
+}
+
+impl Runner {
+    pub(crate) fn new(hands: Arc<dyn Hands>, bosses: Bosses) -> Arc<Self> {
+        Arc::new(Self {
+            hands,
+            bosses,
+            running: Mutex::default(),
+            due_failing: Mutex::default(),
+        })
+    }
+
+    /// Runs the kicks and the sweep until `cancel`.
+    pub(crate) fn spawn(self: &Arc<Self>, cancel: CancellationToken) {
+        let kicks = Arc::clone(self);
+        let until = cancel.clone();
+        tokio::spawn(async move {
+            let mut stream = match kicks.bosses.bus.kicks().await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "the boss runner can't hear kicks; only its sweep wakes conversations");
+                    return;
+                }
+            };
+            loop {
+                tokio::select! {
+                    () = until.cancelled() => return,
+                    kick = stream.next() => match kick {
+                        Some(id) => kicks.wake(id),
+                        None => {
+                            tracing::warn!("the boss runner stopped hearing kicks; only its sweep wakes conversations");
+                            return;
+                        }
+                    },
+                }
+            }
+        });
+        let sweeper = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(SWEEP);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    _ = tick.tick() => {}
+                }
+                if let Err(e) = sweeper.sweep().await {
+                    tracing::warn!(error = %format!("{e:#}"), "the boss conversations couldn't be swept");
+                }
+            }
+        });
+    }
+
+    /// Readies every conversing boss's conversation; lifts the pauses whose
+    /// time came; records the due items' notices; and wakes every
+    /// conversation with notices waiting, or held by a turn that was lost.
+    pub(crate) async fn sweep(self: &Arc<Self>) -> Result<()> {
+        self.swept(WAITING).await
+    }
+
+    /// [`Self::sweep`], waking those with a notice `waiting` that long.
+    async fn swept(self: &Arc<Self>, waiting: Duration) -> Result<()> {
+        self.hands.ready().await;
+        let store = self.bosses.store.as_ref();
+        for c in store.lapsed().await? {
+            if let Some(pause) = &c.pause {
+                store.resume(c.id, &[pause.why]).await?;
+            }
+            self.wake(c.id);
+        }
+        let skipping = self.due_failing.lock().clone();
+        let due = work::tell_due(store, DUE_PER_SWEEP, &skipping).await?;
+        *self.due_failing.lock() = due.failed.into_iter().collect();
+        for (conversation, _) in due.told {
+            self.wake(conversation);
+        }
+        for c in store.waiting(waiting).await? {
+            self.wake(c.id);
+        }
+        Ok(())
+    }
+
+    /// Wakes `conversation`: what is pending goes into its turn running
+    /// here, or a turn starts on it unless another replica runs one.
+    pub(crate) fn wake(self: &Arc<Self>, conversation: Uuid) {
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = me.woken(conversation).await {
+                tracing::warn!(%conversation, error = %format!("{e:#}"), "a boss conversation's turn couldn't be run");
+            }
+        });
+    }
+
+    /// [`Self::wake`], to its end.
+    pub(crate) async fn woken(self: &Arc<Self>, conversation: Uuid) -> Result<()> {
+        let running = self.running.lock().get(&conversation).cloned();
+        match running {
+            Some(gives) => self.follow_up(conversation, &gives).await,
+            None => self.run(conversation).await,
+        }
+    }
+
+    /// Runs `id`'s turns while it has notices pending, holding its claim,
+    /// and looks once more after letting it go for what came meanwhile.
+    async fn run(self: &Arc<Self>, id: Uuid) -> Result<()> {
+        loop {
+            let gives = Arc::new(tokio::sync::Mutex::new(Gives::default()));
+            {
+                let mut running = self.running.lock();
+                if running.contains_key(&id) {
+                    return Ok(());
+                }
+                running.insert(id, Arc::clone(&gives));
+            }
+            let ran = self.claimed(id, &gives).await;
+            self.running.lock().remove(&id);
+            if !ran? || !self.owed(id).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Whether `id` is unpaused with notices pending.
+    async fn owed(&self, id: Uuid) -> Result<bool> {
+        let store = self.bosses.store.as_ref();
+        Ok(match store.conversation(id).await? {
+            Some(c) if c.pause.is_none() => !store.pending(id, 1).await?.is_empty(),
+            _ => false,
+        })
+    }
+
+    /// Takes `id`'s claim and runs its turns while notices are pending;
+    /// whether it held the claim and ran them all.
+    async fn claimed(&self, id: Uuid, gives: &tokio::sync::Mutex<Gives>) -> Result<bool> {
+        let store = self.bosses.store.as_ref();
+        let Some(c) = store.conversation(id).await? else {
+            return Ok(false);
+        };
+        if !self.hands.conversing(&c) {
+            return Ok(false);
+        }
+        let Some(_claim) = self.hands.claim(&c)? else {
+            return Ok(false);
+        };
+        store.release(id, None).await?;
+        loop {
+            let Some(c) = store.conversation(id).await? else {
+                return Ok(true);
+            };
+            if c.pause.is_some() {
+                return Ok(true);
+            }
+            let pending = store.pending(id, ROUND_NOTICES).await?;
+            if pending.is_empty() {
+                return Ok(true);
+            }
+            if !self.turn(&c, &pending, gives).await? {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// One turn of `c` on `pending`; whether its notices were kept.
+    async fn turn(
+        &self,
+        c: &Conversation,
+        pending: &[Notice],
+        gives: &tokio::sync::Mutex<Gives>,
+    ) -> Result<bool> {
+        let store = self.bosses.store.as_ref();
+        let mark = self.hands.context(c).await?;
+        let owed = c.reseed || self.hands.kept_context(c).await?.as_ref() != Some(&mark);
+        let regiven = match owed {
+            true => Some(self.regiven(c).await?),
+            false => None,
+        };
+        let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
+        let batch = self.give(c.id, pending, &turn).await?;
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        *gives.lock().await = Gives {
+            turn: Some(turn.clone()),
+            follow_ups: Vec::new(),
+        };
+        let input = round(regiven.as_deref(), &batch, self.hands.timezone());
+        let ended = self.hands.run(c, &input).await;
+        let gives = std::mem::take(&mut *gives.lock().await);
+        for id in std::iter::once(&turn).chain(&gives.follow_ups) {
+            match &ended {
+                Ended::Kept { took } if id == &turn || took.contains(&given_as(id)) => {
+                    store.settle(c.id, id).await?
+                }
+                Ended::Kept { .. } | Ended::Unrun => store.withdraw(c.id, id).await?,
+                Ended::Stopped | Ended::Cut | Ended::Failed(_) => {
+                    store.release(c.id, Some(id)).await?
+                }
+            };
+        }
+        match &ended {
+            Ended::Kept { .. } => {
+                let after = self.hands.context(c).await?;
+                self.hands.keep_context(c, &after).await?;
+                store.set_reseed(c.id, after != mark).await?;
+                if store.succeeded(c.id).await? >= SAY_FAILING_AT {
+                    self.hands.say(c, "Back: I'm running again.".into()).await;
+                }
+            }
+            Ended::Stopped => {
+                store.pause(c.id, PauseWhy::Stop, None).await?;
+            }
+            Ended::Cut | Ended::Unrun => {}
+            Ended::Failed(error) => {
+                tracing::warn!(conversation = %c.id, error, "a boss conversation's turn failed");
+                let failures = store.failed(c.id, error).await?;
+                let until = Utc::now() + chrono::Duration::from_std(backoff(failures))?;
+                store.pause(c.id, PauseWhy::Failing, Some(until)).await?;
+                if failures == SAY_FAILING_AT {
+                    self.hands
+                        .say(c, format!("I'm failing to run: {error}"))
+                        .await;
+                }
+            }
+        }
+        Ok(matches!(ended, Ended::Kept { .. }))
+    }
+
+    /// Gives as many of `pending` as one round holds to `give`; those it
+    /// gave, oldest first.
+    async fn give(&self, id: Uuid, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
+        let seqs: Vec<i64> = pending[..next_batch(pending)]
+            .iter()
+            .map(|n| n.seq)
+            .collect();
+        let given: HashSet<i64> = self
+            .bosses
+            .store
+            .give(id, &seqs, give)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(pending
+            .iter()
+            .filter(|n| given.contains(&n.seq))
+            .cloned()
+            .collect())
+    }
+
+    /// What is owed whole to a round when the context started over: the
+    /// work list and the open watches.
+    async fn regiven(&self, c: &Conversation) -> Result<String> {
+        let store = self.bosses.store.as_ref();
+        let items = store.items(c.id, false).await?;
+        let watches = store.watches(c.id).await?;
+        let tz = self.hands.timezone();
+        let open = match watches.is_empty() {
+            true => "No watch is open.".to_string(),
+            false => watches
+                .iter()
+                .map(|w| {
+                    format!(
+                        "- {} (watch_id {}, until {}): {}",
+                        super::watch::what(w),
+                        w.id,
+                        w.expires_at.with_timezone(&tz).format("%Y-%m-%d %H:%M"),
+                        w.note
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        Ok(format!(
+            "{}\n\n[Your open watches, as crew.watches gives them]\n{open}",
+            work::regiven(&items)
+        ))
+    }
+
+    /// Gives what is pending for `id` to its turn running here, as a
+    /// follow-up it takes at its next step (Claude Code) or its next round
+    /// (Codex, once its run ends).
+    async fn follow_up(&self, id: Uuid, gives: &tokio::sync::Mutex<Gives>) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        let mut gives = gives.lock().await;
+        let Some(turn) = gives.turn.clone() else {
+            return Ok(());
+        };
+        let Some(c) = store.conversation(id).await? else {
+            return Ok(());
+        };
+        let pending = store.pending(id, ROUND_NOTICES).await?;
+        let give = format!("{turn}:{}", gives.follow_ups.len() + 1);
+        let batch = self.give(id, &pending, &give).await?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let text = round(None, &batch, self.hands.timezone());
+        match self.hands.follow_up(&c, text, given_as(&give)).await {
+            true => gives.follow_ups.push(give),
+            false => {
+                store.withdraw(id, &give).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How long the conversation waits after `failures` turns failed in a row.
+fn backoff(failures: i32) -> Duration {
+    let doublings = u32::try_from(failures.clamp(1, 16) - 1).unwrap_or(0);
+    SWEEP
+        .saturating_mul(2u32.saturating_pow(doublings))
+        .min(MOST_BACKOFF)
+}
+
+#[cfg(test)]
+#[path = "runner/tests.rs"]
+mod tests;

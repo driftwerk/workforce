@@ -55,13 +55,15 @@ pub fn should_roll(
 
 /// Whether either rollover trigger has fired: the token watermark, or the
 /// conversational message-count ceiling. Cheap (no engine), so callers use
-/// it as a pre-check before building a [`CompactionEngine`].
+/// it as a pre-check before building a [`CompactionEngine`]. A boss's one
+/// conversation never rolls over.
 pub fn rollover_pressure(
     session: &Session,
     config: &CompactionConfig,
     reserved: ReservedContext,
 ) -> bool {
-    crossed_watermark(session, config, reserved) || count_pressure(session, config)
+    !session.is_boss_conversation()
+        && (crossed_watermark(session, config, reserved) || count_pressure(session, config))
 }
 
 /// Conversational-channel turns are tiny, so a chat thread degrades on
@@ -278,7 +280,11 @@ fn last_dialogue_at(session: &Session) -> Option<DateTime<Utc>> {
 /// are never stale; sessions without genuine dialogue (empty, or seeded only
 /// with a carry-over) have nothing to go stale.
 pub fn is_stale(session: &Session, config: &CompactionConfig, now: DateTime<Utc>) -> bool {
-    if config.stale_rollover_hours == 0 || session.is_sealed() || session.rollover_pending() {
+    if config.stale_rollover_hours == 0
+        || session.is_sealed()
+        || session.rollover_pending()
+        || session.is_boss_conversation()
+    {
         return false;
     }
     let threshold_secs =
@@ -324,7 +330,12 @@ pub fn roll_if_over_ceiling(
         .iter()
         .filter(|m| m.role != MessageRole::System)
         .count();
-    if ceiling == 0 || replayed < ceiling || session.is_sealed() || session.rollover_pending() {
+    if ceiling == 0
+        || replayed < ceiling
+        || session.is_sealed()
+        || session.rollover_pending()
+        || session.is_boss_conversation()
+    {
         return Ok(session);
     }
     let carryover = format!(
@@ -648,6 +659,27 @@ mod tests {
             ReservedContext::default(),
             6
         ));
+    }
+
+    #[test]
+    fn a_boss_s_one_conversation_never_rolls_over() {
+        let mut boss = session_with("ios", "u", 10, 30);
+        boss.metadata[workforce_common::session::BOSS_KEY] = serde_json::json!({"agent": "desk"});
+        assert!(!should_roll(
+            &boss,
+            &small_config(),
+            ReservedContext::default(),
+            6
+        ));
+        backdate(&mut boss, at("2026-05-25T18:00:00Z"));
+        assert!(!is_stale(
+            &boss,
+            &CompactionConfig::default(),
+            at("2026-07-11T18:00:00Z")
+        ));
+        let store = InMemorySessionStore::new();
+        let kept = roll_if_over_ceiling(&store, boss.clone(), 2, Utc::now()).unwrap();
+        assert_eq!(kept.id, boss.id);
     }
 
     #[test]

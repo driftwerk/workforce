@@ -30,13 +30,19 @@ pub(crate) struct Unread {
 /// [`Unread`] for a turn asked in `desk`. In the person's DM they are the
 /// next turn's, each under an id a Desk can know it by (the client's, else
 /// one of the hub's); anywhere else (a room, a chat that isn't Desk's) they
-/// are kept as the turn always kept them.
+/// are kept as the turn always kept them. Notices a boss's runner gave the
+/// turn are neither: the runner gives them again.
 pub(crate) fn unread_plan(desk: Option<&DeskTurnContext>, unread: Vec<Heard>) -> Unread {
+    let unread = unread.into_iter().filter(|heard| {
+        !heard
+            .external_id
+            .as_deref()
+            .is_some_and(crate::boss::inbox::is_given)
+    });
     match desk {
         Some(desk) if matches!(desk.turn.place, DeskPlace::Dm { .. }) => Unread {
             now: Vec::new(),
             after: unread
-                .into_iter()
                 .map(|heard| Heard {
                     external_id: Some(asked_as(heard.external_id.as_deref()).to_string()),
                     ..heard
@@ -44,7 +50,7 @@ pub(crate) fn unread_plan(desk: Option<&DeskTurnContext>, unread: Vec<Heard>) ->
                 .collect(),
         },
         _ => Unread {
-            now: unread,
+            now: unread.collect(),
             after: Vec::new(),
         },
     }

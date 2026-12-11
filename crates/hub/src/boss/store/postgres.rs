@@ -465,6 +465,26 @@ impl BossStore for PostgresBossStore {
             .try_get(0)?)
     }
 
+    async fn owe_import(&self, id: Uuid) -> Result<()> {
+        self.one(
+            id,
+            "UPDATE conversations SET imported_at = NULL WHERE id = $1 RETURNING id",
+            &[&id],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn rescope(&self, id: Uuid, scope: &str) -> Result<()> {
+        self.one(
+            id,
+            "UPDATE conversations SET scope = $2 WHERE id = $1 RETURNING id",
+            &[&id, &scope],
+        )
+        .await
+        .map(|_| ())
+    }
+
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32> {
         Ok(self
             .one(
@@ -574,6 +594,16 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn withdraw(&self, conversation: Uuid, turn: &str) -> Result<u64> {
+        self.changed(
+            "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL, \
+             gives = GREATEST(gives - 1, 0) \
+             WHERE conversation = $1 AND state = 'given' AND given_turn = $2",
+            &[&conversation, &turn],
+        )
+        .await
+    }
+
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>> {
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 \
@@ -588,8 +618,9 @@ impl BossStore for PostgresBossStore {
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>> {
         self.many(
             "SELECT * FROM conversations c WHERE c.paused_why IS NULL AND EXISTS (SELECT 1 \
-                 FROM inbox i WHERE i.conversation = c.id AND i.state = 'pending' \
-                 AND i.recorded_at < now() - make_interval(secs => $1::double precision)) \
+                 FROM inbox i WHERE i.conversation = c.id \
+                 AND CASE i.state WHEN 'pending' THEN i.recorded_at WHEN 'given' THEN i.given_at END \
+                     < now() - make_interval(secs => $1::double precision)) \
              ORDER BY c.created_at, c.id",
             &[&age.as_secs_f64()],
             conversation_of,

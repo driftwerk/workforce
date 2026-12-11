@@ -1,17 +1,49 @@
 //! The boss as one continuous agent conversation per [`BossKey`] (DW-868).
 
+pub mod bus;
+#[cfg(feature = "postgres")]
+pub(crate) mod conversation;
+#[cfg(feature = "postgres")]
+pub(crate) mod hands;
+pub mod inbox;
 pub mod newer_word;
 #[cfg(feature = "postgres")]
 pub mod notices;
+#[cfg(feature = "postgres")]
+pub mod prompt;
+#[cfg(feature = "postgres")]
+pub(crate) mod runner;
 pub mod store;
 #[cfg(feature = "postgres")]
 pub mod tools;
+pub mod transcript;
 #[cfg(feature = "postgres")]
 pub mod watch;
 pub mod work;
 
+use std::sync::Arc;
+
+pub use bus::BossBus;
 pub use store::BossStore;
 use workforce_core::scope::Scope;
+
+/// A hub's boss conversations: where they are kept, and the bus that wakes
+/// them.
+#[derive(Clone)]
+pub struct Bosses {
+    pub store: Arc<dyn BossStore>,
+    pub bus: Arc<dyn BossBus>,
+}
+
+impl Bosses {
+    /// `store`'s conversations, woken within this process alone.
+    pub fn local(store: Arc<dyn BossStore>) -> Self {
+        Self {
+            store,
+            bus: Arc::new(bus::LocalBus::default()),
+        }
+    }
+}
 
 /// Whose conversation: the boss agent, the person it works for, and what it
 /// oversees for them.

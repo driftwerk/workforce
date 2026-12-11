@@ -12252,6 +12252,7 @@ dependencies = [
  "workforce-wasm-runtime",
  "zeroize",
  "zip",
+ "zstd",
 ]
 
 [[package]]

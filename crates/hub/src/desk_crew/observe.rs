@@ -75,6 +75,29 @@ impl CrewHub {
         self.update_poke.notify_one();
     }
 
+    /// The person wrote to the boss `service` in its DM: the Stop they put
+    /// on its conversation is lifted, and what waited for it runs.
+    fn lift_stop(&self, service: &AgentService) {
+        let Some(bosses) = self.state.boss.clone() else {
+            return;
+        };
+        let Some((_, o)) = self
+            .conversing()
+            .into_iter()
+            .find(|(s, _)| s.agent_id == service.agent_id)
+        else {
+            return;
+        };
+        let Some(key) = crate::boss::conversation::key_of(self, service, &o) else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(e) = crate::boss::conversation::person_spoke(&bosses, &key).await {
+                tracing::warn!(error = %format!("{e:#}"), "the boss's Stop couldn't be lifted");
+            }
+        });
+    }
+
     /// Starts recording a turn of `service`'s, unless it is one the crew
     /// leaves out.
     pub(super) fn track(
@@ -122,6 +145,7 @@ impl CrewHub {
                 !message.starts_with(CHECK_IN) && !self.relayed_turns.lock().contains(&sid);
             let person = theirs.then(|| self.person_turn_began(&agent_id));
             if theirs {
+                self.lift_stop(service);
                 // Sent: no longer typing it, and here.
                 self.dm_sent(&agent_id);
                 // Messages queued into one turn are all its asks.

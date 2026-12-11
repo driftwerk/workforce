@@ -446,17 +446,14 @@ pub(super) async fn a_due_item_comes_back_once(store: Arc<dyn BossStore>) {
     .await;
     assert!(ok);
     let item = titled(store.as_ref(), &c, "Check the deploy").await;
-    assert!(
-        tell_due(store.as_ref(), 10).await.unwrap().is_empty(),
-        "not before its time"
-    );
+    assert!(told_due(&store).await.is_empty(), "not before its time");
     tokio::time::sleep(wait).await;
 
-    let (one, two) = tokio::join!(tell_due(store.as_ref(), 10), tell_due(store.as_ref(), 10));
-    let told: Vec<(Uuid, i64)> = one.unwrap().into_iter().chain(two.unwrap()).collect();
+    let (one, two) = tokio::join!(told_due(&store), told_due(&store));
+    let told: Vec<(Uuid, i64)> = one.into_iter().chain(two).collect();
     assert_eq!(told.len(), 1, "once, however many sweep: {told:?}");
     assert_eq!(told[0].0, c.id);
-    assert!(tell_due(store.as_ref(), 10).await.unwrap().is_empty());
+    assert!(told_due(&store).await.is_empty());
     let pending = store.pending(c.id, 40).await.unwrap();
     assert_eq!(pending.len(), 1);
     let n = &pending[0];
@@ -484,7 +481,7 @@ pub(super) async fn a_due_item_comes_back_once(store: Arc<dyn BossStore>) {
     assert!(ok);
     tokio::time::sleep(wait).await;
     assert_eq!(
-        tell_due(store.as_ref(), 10).await.unwrap().len(),
+        told_due(&store).await.len(),
         1,
         "a new time comes back again"
     );
@@ -506,9 +503,17 @@ pub(super) async fn a_due_item_comes_back_once(store: Arc<dyn BossStore>) {
     assert!(ok, "a promise is done without evidence");
     tokio::time::sleep(wait).await;
     assert!(
-        tell_due(store.as_ref(), 10).await.unwrap().is_empty(),
+        told_due(&store).await.is_empty(),
         "a closed item never comes back"
     );
+}
+
+/// The due notices one sweep records, skipping nothing.
+async fn told_due(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
+    tell_due(store.as_ref(), 10, &HashSet::new())
+        .await
+        .unwrap()
+        .told
 }
 
 pub(super) async fn the_list_is_given_again_whole(store: Arc<dyn BossStore>) {

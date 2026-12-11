@@ -23,7 +23,7 @@ use super::store::{
 };
 
 #[cfg(feature = "postgres")]
-mod import;
+pub(crate) mod import;
 #[cfg(test)]
 mod tests;
 
@@ -422,21 +422,39 @@ pub fn due_notice(item: &WorkItem, due_at: DateTime<Utc>) -> NewNotice {
     }
 }
 
+/// What a sweep of due items did: the conversations it recorded a `due`
+/// notice for, with its `seq`, to wake; and the items it couldn't.
+#[derive(Debug, Default)]
+pub struct Told {
+    pub told: Vec<(Uuid, i64)>,
+    pub failed: Vec<Uuid>,
+}
+
 /// Records the `due` notice of up to `limit` items whose time has come,
-/// each once however many replicas sweep; the conversations it recorded
-/// one for, with its `seq`, to wake.
-pub async fn tell_due(store: &dyn BossStore, limit: usize) -> Result<Vec<(Uuid, i64)>> {
-    let mut told = Vec::new();
-    for item in store.due_items(limit).await? {
+/// each once however many replicas sweep, past the items in `skipping`
+/// (ones that failed of late), so they never hold up the rest.
+pub async fn tell_due(
+    store: &dyn BossStore,
+    limit: usize,
+    skipping: &HashSet<Uuid>,
+) -> Result<Told> {
+    let mut told = Told::default();
+    let due = store.due_items(limit + skipping.len()).await?;
+    for item in due
+        .into_iter()
+        .filter(|i| !skipping.contains(&i.id))
+        .take(limit)
+    {
         let Some(due_at) = item.due_at else { continue };
         match store
             .fire_due(item.id, due_at, &due_notice(&item, due_at))
             .await
         {
-            Ok(Some(seq)) => told.push((item.conversation, seq)),
+            Ok(Some(seq)) => told.told.push((item.conversation, seq)),
             Ok(None) => {}
             Err(e) => {
-                tracing::warn!(item = %item.id, error = %e, "a work item's due notice wasn't recorded")
+                tracing::warn!(item = %item.id, error = %e, "a work item's due notice wasn't recorded");
+                told.failed.push(item.id);
             }
         }
     }

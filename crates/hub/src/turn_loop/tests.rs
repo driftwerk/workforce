@@ -2126,6 +2126,35 @@ async fn an_unread_dm_follow_up_runs_as_the_next_turn_with_no_client() {
     assert_eq!(read[2].1.as_deref(), Some(steered.to_string().as_str()));
 }
 
+/// Notices a boss's runner gave its turn, never read, are the runner's to
+/// give again: never kept, nor answered as the next turn.
+#[test]
+fn a_boss_s_notices_its_run_never_read_are_left_to_its_runner() {
+    let asked = uuid::Uuid::new_v4();
+    let given = crate::boss::inbox::given_as("c:1:1");
+    let unread = crate::turn_loop::next_turn::unread_plan(
+        Some(&dm_turn(asked)),
+        vec![
+            heard_now("1. 14:02 · turn_end", Some(&given)),
+            heard_now("and who wrote it?", None),
+        ],
+    );
+    assert!(unread.now.is_empty());
+    assert_eq!(
+        unread
+            .after
+            .iter()
+            .map(|h| h.text.as_str())
+            .collect::<Vec<_>>(),
+        ["and who wrote it?"]
+    );
+    let elsewhere = crate::turn_loop::next_turn::unread_plan(
+        None,
+        vec![heard_now("1. 14:02 · turn_end", Some(&given))],
+    );
+    assert!(elsewhere.now.is_empty() && elsewhere.after.is_empty());
+}
+
 /// A Desk that names no id for its follow-ups (an older one) still has an
 /// unread one answered as the next turn, under an id the hub gives it.
 #[test]

@@ -1,0 +1,160 @@
+//! What a round of a boss conversation is given: its pending notices,
+//! oldest first, as many as one round holds, rendered as one input.
+
+use chrono_tz::Tz;
+
+use super::store::{Notice, NoticeKind};
+use crate::desk_surface::CHECK_IN;
+
+/// The most notices one round is given, and the most of their text: the
+/// rest wait for the next round.
+pub const ROUND_NOTICES: usize = 40;
+pub const ROUND_CHARS: usize = 120_000;
+
+const HEAD: &str = "[Notices since your last look, oldest first]";
+const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
+/// What the notices a runner gives a running turn are known by there.
+const GIVEN: &str = "boss:";
+
+/// What notices given to a running turn under `give` are known by in it.
+pub fn given_as(give: &str) -> String {
+    format!("{GIVEN}{give}")
+}
+
+/// Whether `external_id` is of notices a boss's runner gave a running turn:
+/// ones its run never read are the runner's to give again.
+pub fn is_given(external_id: &str) -> bool {
+    external_id.starts_with(GIVEN)
+}
+
+/// How many of `pending`, oldest first, one round is given: up to
+/// [`ROUND_NOTICES`] and [`ROUND_CHARS`], and never none of a nonempty
+/// inbox, however long its first notice.
+pub fn next_batch(pending: &[Notice]) -> usize {
+    let taken = pending
+        .iter()
+        .take(ROUND_NOTICES)
+        .scan(0usize, |chars, n| {
+            *chars += n.notice.text.chars().count();
+            Some(*chars)
+        })
+        .take_while(|&chars| chars <= ROUND_CHARS)
+        .count();
+    taken.max(usize::from(!pending.is_empty()))
+}
+
+/// A round's input: Desk's mark that it isn't the person's own message,
+/// what is owed whole first (`regiven`), then `batch` numbered in order.
+pub fn round(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> String {
+    let notices = (!batch.is_empty()).then(|| {
+        let lines: Vec<String> = batch
+            .iter()
+            .enumerate()
+            .map(|(i, n)| entry(i + 1, n, tz))
+            .collect();
+        format!("{HEAD}\n\n{}", lines.join("\n\n"))
+    });
+    std::iter::once(CHECK_IN.to_string())
+        .chain(regiven.map(str::to_string))
+        .chain(notices)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Notice `n` as entry `number`: the person's own words said as theirs.
+fn entry(number: usize, n: &Notice, tz: Tz) -> String {
+    let at = n.notice.at.with_timezone(&tz).format("%H:%M");
+    let again = match n.gives > 0 {
+        true => format!(" {AGAIN}"),
+        false => String::new(),
+    };
+    match n.notice.kind {
+        NoticeKind::Person => format!(
+            "{number}. {at} · the person wrote to you{again}:\n{}",
+            n.notice.text
+        ),
+        kind => format!(
+            "{number}. {at} · {}{again}\n{}",
+            kind.as_str(),
+            n.notice.text
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::boss::store::{NewNotice, NoticeState};
+
+    fn notice(seq: i64, kind: NoticeKind, text: &str, gives: i32) -> Notice {
+        Notice {
+            seq,
+            notice: NewNotice {
+                conversation: Uuid::nil(),
+                kind,
+                source: "desk".into(),
+                about: None,
+                dedupe: seq.to_string(),
+                text: text.into(),
+                at: Utc.with_ymd_and_hms(2026, 12, 11, 14, 2, 0).unwrap(),
+            },
+            recorded_at: Utc::now(),
+            state: NoticeState::Pending,
+            given_turn: None,
+            given_at: None,
+            gives,
+            done_at: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn a_round_takes_the_oldest_up_to_its_count_or_its_length_and_never_none() {
+        let many: Vec<Notice> = (0..50)
+            .map(|i| notice(i, NoticeKind::TurnEnd, "done", 0))
+            .collect();
+        assert_eq!(next_batch(&many), ROUND_NOTICES);
+
+        let long = "x".repeat(50_000);
+        let heavy: Vec<Notice> = (0..5)
+            .map(|i| notice(i, NoticeKind::TurnEnd, &long, 0))
+            .collect();
+        assert_eq!(next_batch(&heavy), 2, "120k characters hold two of 50k");
+
+        let huge = [notice(0, NoticeKind::TurnEnd, &"x".repeat(200_000), 0)];
+        assert_eq!(next_batch(&huge), 1, "one too long for a round still goes");
+        assert_eq!(next_batch(&[]), 0);
+    }
+
+    #[test]
+    fn a_round_is_marked_not_the_person_s_numbers_its_notices_and_says_which_may_be_seen() {
+        let batch = [
+            notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
+            notice(2, NoticeKind::WatchEnd, "PR #618 is green.", 1),
+            notice(3, NoticeKind::Person, "Leave the export alone.", 0),
+        ];
+        let said = round(Some("[Your work list, whole]"), &batch, chrono_tz::UTC);
+        assert!(said.starts_with(CHECK_IN), "{said}");
+        let (list, notices) = (
+            said.find("[Your work list, whole]").unwrap(),
+            said.find(HEAD).unwrap(),
+        );
+        assert!(list < notices, "the list comes before the notices");
+        assert!(
+            said.contains("1. 14:02 · turn_end\nTicket 3 finished."),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("2. 14:02 · watch_end {AGAIN}")),
+            "{said}"
+        );
+        assert!(
+            said.contains("3. 14:02 · the person wrote to you:\nLeave the export alone."),
+            "{said}"
+        );
+        assert_eq!(round(None, &[], chrono_tz::UTC), CHECK_IN);
+    }
+}

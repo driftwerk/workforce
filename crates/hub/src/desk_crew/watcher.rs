@@ -553,8 +553,8 @@ impl CrewHub {
     /// the crew's classic ones for its level.
     fn tools_of(&self, agent: &str, o: &Oversight) -> Vec<Arc<dyn Tool>> {
         match (o.runtime, self.state.boss.as_ref()) {
-            (Runtime::Conversation, Some(store)) => {
-                crate::boss::tools::for_boss(&self.me(), store, agent, &o.scope)
+            (Runtime::Conversation, Some(bosses)) => {
+                crate::boss::tools::for_boss(&self.me(), &bosses.store, agent, &o.scope)
             }
             _ => CrewTool::for_level(&self.me(), agent, &o.scope, o.level == Level::Watch)
                 .into_iter()
@@ -1150,6 +1150,14 @@ impl CrewHub {
         )
     }
 
+    /// What a boss overseeing as `o` is told it may do, every turn alike.
+    pub(crate) fn standing(o: &Oversight) -> String {
+        match o.level {
+            Level::Full => Self::boss_hint(o),
+            level => Self::level_hint(level, o),
+        }
+    }
+
     /// What the overseer is told it may do at `level`, under `o`'s
     /// switches: at Act and Act fully, also which of them are off, so what
     /// becomes a suggestion is said with the switch that would let it act.
@@ -1378,6 +1386,10 @@ impl CrewHub {
         listed: Option<Vec<MentionedApproval>>,
         quiet: bool,
     ) -> Option<String> {
+        // A boss that runs as one conversation is woken by its notices.
+        if !self.runs_classic(service.agent_id.as_str()) {
+            return None;
+        }
         let record = CheckIn {
             id: crew::new_id(),
             at: crew::now(),
@@ -1759,6 +1771,9 @@ pub(super) fn wake_loop(
                 let Some((_, o)) = crew.overseer_named(&id) else {
                     continue;
                 };
+                if o.runtime != Runtime::Classic {
+                    continue;
+                }
                 let remind = (o.wake.remind_minutes > 0).then(|| {
                     chrono::Duration::from_std(crew.timing.minute * o.wake.remind_minutes)
                         .unwrap_or(RAISED_FOR)
@@ -1792,7 +1807,10 @@ pub(super) fn wake_loop(
                 if w.held_until.is_some_and(|until| Utc::now() < until) {
                     continue;
                 }
-                let Some((service, o)) = crew.overseer_named(&id) else {
+                let Some((service, o)) = crew
+                    .overseer_named(&id)
+                    .filter(|(_, o)| o.runtime == Runtime::Classic)
+                else {
                     w.window = None;
                     w.pending.clear();
                     continue;

@@ -5256,9 +5256,13 @@ rules:
                 .inspect_err(|e| {
                     tracing::warn!(error = %format!("{e:#}"), "the boss store couldn't be opened; conversation bosses can't run")
                 })
-                .ok();
-            if let Some(store) = boss.clone() {
-                workforce_hub::boss::watch::Poller::of_hub(store, Arc::clone(&registry))
+                .ok()
+                .map(|store| workforce_hub::boss::Bosses {
+                    store,
+                    bus: workforce_hub::boss::bus::of_hub(nats_for_gateway.clone()),
+                });
+            if let Some(bosses) = boss.clone() {
+                workforce_hub::boss::watch::Poller::of_hub(bosses, Arc::clone(&registry))
                     .spawn(background_cancel.clone());
             }
             if let Some(store) = pictures.clone() {
