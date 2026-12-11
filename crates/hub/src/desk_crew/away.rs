@@ -86,7 +86,7 @@ impl CrewHub {
 
     /// The person sent `boss` a message: they aren't typing it any more,
     /// and they are here.
-    pub(super) fn dm_sent(&self, boss: &str) {
+    pub(crate) fn dm_sent(&self, boss: &str) {
         self.dm_typing.lock().remove(boss);
         // What waits on their typing goes now.
         self.typing_done.notify_waiters();

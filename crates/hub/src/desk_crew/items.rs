@@ -399,9 +399,12 @@ impl CrewHub {
                 .map(str::to_string)
         };
         let cant_decide = some_of("cant_decide");
+        // A boss that runs as one conversation asks at every level, and
+        // keeps no plans to ask about: its goals are on its work list.
+        let classic = b.oversight.runtime != workforce_common::oversight::Runtime::Conversation;
         // Whether to end or remove a plan of its own: asked in Desk's words,
         // on Desk's buttons, and done by the person's answer there alone.
-        if let Some(ending) = input["proposal"]["ending"].as_str() {
+        if let Some(ending) = input["proposal"]["ending"].as_str().filter(|_| classic) {
             let ending = workforce_desk::plan::Ending::parse(ending.trim())
                 .ok_or("proposal.ending is end or remove.")?;
             let id: Uuid = input["plan_id"]
@@ -414,7 +417,7 @@ impl CrewHub {
         }
         // A question about a goal of its own: what it proposes is checked
         // now, so the person's answer applies only that.
-        let about_goal = match input["plan_id"].as_str() {
+        let about_goal = match input["plan_id"].as_str().filter(|_| classic) {
             Some(id) => {
                 let id: Uuid = id
                     .trim()
@@ -427,7 +430,7 @@ impl CrewHub {
                 };
                 Some((plan, proposal))
             }
-            None if input.get("proposal").is_some_and(|p| !p.is_null()) => {
+            None if classic && input.get("proposal").is_some_and(|p| !p.is_null()) => {
                 return Err("A proposal is about a plan's goal: give its plan_id too.".into())
             }
             None => None,
@@ -451,7 +454,7 @@ impl CrewHub {
         // A goal and how it's measured are the person's at every level:
         // asked about, never decided.
         let mut at_full = false;
-        if kind != OpenKind::Todo && about_goal.is_none() {
+        if classic && kind != OpenKind::Todo && about_goal.is_none() {
             let full = self.overseer_named(boss).filter(|(_, o)| {
                 self.level_now(boss, o).0 == workforce_common::oversight::Level::Full
             });
@@ -1506,6 +1509,15 @@ impl CrewHub {
                 })?;
             return Ok("Sent.".into());
         }
+        // One conversation's boss is told before the item closes, so an
+        // answer it never heard leaves the item open to answer again.
+        let conversing = !self.runs_classic(&item.boss);
+        if conversing && goes_to_boss(&item, answer) {
+            let said =
+                crate::boss::notices::quoted_own(&answer_message(&item, answer), "the person");
+            self.item_noticed(&item, &format!("answered:{answer}"), said)
+                .await?;
+        }
         let closed = store
             .item_close(
                 id,
@@ -1529,7 +1541,7 @@ impl CrewHub {
         if let Some(done) = self.overrule_answered(&closed, answer).await {
             return Ok(done);
         }
-        if self.item_answered(&closed, answer).await {
+        if conversing {
             return Ok("Answered.".into());
         }
         let Some((service, _)) = self.overseer_named(&closed.boss) else {
@@ -1552,16 +1564,31 @@ impl CrewHub {
         Ok("Answered.".into())
     }
 
-    /// The person's `answer` to `closed`, told to its boss as a notice when
-    /// it runs as one conversation: whether it was.
-    async fn item_answered(&self, closed: &OpenItem, answer: &str) -> bool {
-        self.notice_conversing(
-            &closed.boss,
-            closed.session.map(|s| format!("session:{s}")),
-            format!("item:{}:answered", closed.id),
-            crate::boss::notices::quoted_own(&answer_message(closed, answer), "the person"),
-        )
-        .await
+    /// Tells the conversation of `item`'s boss `text`, what the person did
+    /// with it (`how`, once for each different thing they do): refused
+    /// when it didn't reach it, so the item stays as it was.
+    async fn item_noticed(
+        &self,
+        item: &OpenItem,
+        how: &str,
+        text: String,
+    ) -> Result<(), ItemRefused> {
+        let told = self
+            .notice_conversing(
+                &item.boss,
+                item.session.map(|s| format!("session:{s}")),
+                format!("item:{}:{how}", item.id),
+                text,
+            )
+            .await;
+        match told {
+            true => Ok(()),
+            false => Err(ItemRefused::Cant(format!(
+                "That didn't reach {} just now, so nothing changed: try again.",
+                self.overseer_named(&item.boss)
+                    .map_or_else(|| "your boss".to_string(), |(s, _)| super::name_of(&s))
+            ))),
+        }
     }
 
     /// The person's `answer` to `closed` goes to its boss as their message:
@@ -1689,7 +1716,8 @@ impl CrewHub {
                     .to_string();
                 let (service, _) = self.overseer_named(&item.boss)?;
                 let owner = self.person(Some(&service))?;
-                (goes_to_boss(&item, &answer)
+                (self.runs_classic(&item.boss)
+                    && goes_to_boss(&item, &answer)
                     && !DELIVERING.lock().contains(&answer_id(&item))
                     && !reached(&service, &owner, &item, &answer).unwrap_or(true))
                 .then_some((service, owner, item))
@@ -1756,6 +1784,13 @@ impl CrewHub {
         if item.state == OpenState::Closed {
             return Err(ItemRefused::Closed);
         }
+        if !self.runs_classic(&item.boss) && item.line_message.is_none() {
+            let said = format!(
+                "The person dropped what you asked them, unanswered: {}",
+                crate::boss::notices::quoted_own(&item.text, "your question")
+            );
+            self.item_noticed(&item, "dropped", said).await?;
+        }
         if let Some(ask) = item.line_message {
             // Set aside, or already settled: either way the item closes.
             if let Err(e) = self.desk.line_dismiss(ask).await {
@@ -1785,6 +1820,13 @@ impl CrewHub {
             return Err(ItemRefused::Cant(
                 "That asks for an answer, not Done.".into(),
             ));
+        }
+        if !self.runs_classic(&item.boss) {
+            let said = format!(
+                "The person did what you left to them: {}",
+                crate::boss::notices::quoted_own(&item.text, "your note")
+            );
+            self.item_noticed(&item, "done", said).await?;
         }
         match store
             .item_close(id, ClosedBy::Person, DONE_WHY)

@@ -269,6 +269,9 @@ pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
             properties.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
+    for k in classic_only(tool) {
+        properties.remove(*k);
+    }
     for (k, v) in own_fields(tool) {
         properties.insert(k.into(), v);
     }
@@ -292,6 +295,15 @@ fn required_of(tool: &str) -> &'static [&'static str] {
     match tool {
         "crew.start" => &["reason"],
         "crew.tell_person" => &["text"],
+        _ => &[],
+    }
+}
+
+/// The fields of `tool`'s crew calls only a classic boss takes: one
+/// conversation asks at every level, and keeps no plans.
+fn classic_only(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "crew.ask_person" => &["cant_decide", "plan_id", "proposal"],
         _ => &[],
     }
 }

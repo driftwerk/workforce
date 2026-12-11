@@ -754,6 +754,34 @@ fn assistant_message_is_masked_at_rest() {
     );
 }
 
+#[test]
+fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_not() {
+    let note = |boss: bool, asked: &str| {
+        let mut session = workforce_common::session::Session::new("desk", "u", "agent");
+        if boss {
+            session.metadata = serde_json::json!({
+                (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+            });
+        }
+        session.add_user_message(asked, None);
+        add_redacted_assistant_message(&mut session, "Ticket 3 is merged.", None);
+        session
+            .messages
+            .last()
+            .unwrap()
+            .desk
+            .clone()
+            .is_some_and(|d| d.note)
+    };
+    let round = format!(
+        "{} [Notices since your last look]",
+        crate::desk_surface::CHECK_IN
+    );
+    assert!(note(true, &round));
+    assert!(!note(true, "how is ticket 3 going?"));
+    assert!(!note(false, &round));
+}
+
 // ── should_inject_session_intro visibility gating ──────────────────
 
 #[test]

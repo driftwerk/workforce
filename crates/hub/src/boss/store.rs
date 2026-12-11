@@ -115,6 +115,17 @@ pub struct Conversation {
     pub imported_at: Option<DateTime<Utc>>,
 }
 
+/// What a conversation holds now: the notices it hasn't been given, those
+/// a turn has in hand (while any has, a turn runs), and what it owes and
+/// waits on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub pending: u64,
+    pub given: u64,
+    pub open_work: u64,
+    pub open_watches: u64,
+}
+
 text_enum!(NoticeKind {
     TurnEnd => "turn_end",
     Asked => "asked",
@@ -406,6 +417,8 @@ pub trait BossStore: Send + Sync {
     /// longer than `age`: one a kick missed, or whose turn was lost with its
     /// replica.
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
+    /// What `conversation` holds now.
+    async fn tally(&self, conversation: Uuid) -> Result<Tally>;
     /// Leaves every notice not done done, with `note`.
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
     /// Deletes the notices done, and the watches ended, before `before`.

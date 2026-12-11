@@ -475,3 +475,75 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
     })
     .await;
 }
+
+/// The item id in what `crew.ask_person` said.
+fn item_of(said: &Value) -> Uuid {
+    let said = said.as_str().unwrap();
+    let id = said
+        .split("item ")
+        .nth(1)
+        .and_then(|rest| rest.get(..36))
+        .unwrap_or_else(|| panic!("no item in {said}"));
+    id.parse().unwrap()
+}
+
+/// What the boss asks the person at Act fully is asked, with no reason it
+/// can't decide; their answer, a drop or a Done comes back to it as a
+/// notice, never a turn of its own in the DM.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_answer_drop_and_done_come_back_to_the_conversation_as_notices() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let ask = |text: &'static str, kind: &'static str| {
+            b.call("crew.ask_person", json!({ "text": text, "kind": kind }))
+        };
+        let asked = item_of(&ask("Ship the billing fix today?", "ask").await.unwrap());
+        let dropped = item_of(&ask("Rename the staging bucket?", "ask").await.unwrap());
+        let todo = item_of(&ask("Plug in the YubiKey.", "todo").await.unwrap());
+
+        assert_eq!(
+            b.crew.answer_item(asked, "Yes, ship it").await.unwrap(),
+            "Answered."
+        );
+        b.crew.drop_item(dropped).await.unwrap();
+        b.crew.done_item(todo).await.unwrap();
+
+        let notices = b.notices().await;
+        let of = |id: Uuid, how: &str| {
+            notices
+                .iter()
+                .find(|n| n.dedupe.starts_with(&format!("item:{id}:{how}")))
+                .unwrap_or_else(|| panic!("no {how} notice in {notices:?}"))
+        };
+        assert!(of(asked, "answered").text.contains("Yes, ship it"));
+        assert!(of(dropped, "dropped")
+            .text
+            .contains("Rename the staging bucket?"));
+        assert!(of(todo, "done").text.contains("Plug in the YubiKey."));
+        assert!(notices
+            .iter()
+            .all(|n| n.kind == NoticeKind::PersonElsewhere));
+        for id in [asked, dropped, todo] {
+            assert!(
+                b.d.store()
+                    .open_item(id)
+                    .await
+                    .unwrap()
+                    .is_none_or(|i| i.closed_at.is_some()),
+                "item {id} is closed"
+            );
+        }
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        assert!(
+            dm.messages.is_empty(),
+            "nothing ran in the DM: {:?}",
+            dm.messages
+        );
+    })
+    .await;
+}

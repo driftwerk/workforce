@@ -3176,6 +3176,53 @@ async fn handle_ws(
                                 ));
                                 continue;
                             }
+                            // The person's words to a boss that runs its DM
+                            // as one conversation are that conversation's to
+                            // take, never a turn of their own.
+                            #[cfg(feature = "postgres")]
+                            if let Some(d) = desk.as_ref() {
+                                let words = crate::boss::person::Words {
+                                    id: d
+                                        .turn
+                                        .message
+                                        .map(|id| id.to_string())
+                                        .or_else(|| d.turn_ref.clone())
+                                        .unwrap_or_else(|| d.reply_id.clone()),
+                                    text: &content,
+                                    shown: &raw_content,
+                                    mark: d.turn.mark(),
+                                    trust: gateway_trust,
+                                    edit: d.turn.edit.is_some(),
+                                };
+                                let given = crate::boss::person::given(
+                                    &service,
+                                    &effective_session_id,
+                                    session_owner,
+                                    d,
+                                    words,
+                                    has_attachments,
+                                )
+                                .await;
+                                if let Some(given) = given {
+                                    let ended = BroadcastMessage::turn_end(
+                                        effective_session_id.clone(),
+                                        workforce_common::channels::desk::TurnEnd {
+                                            turn_ref: d.turn_ref.clone(),
+                                            reply_id: None,
+                                            command: false,
+                                        },
+                                    );
+                                    given
+                                        .err()
+                                        .map(|why| refused(effective_session_id.clone(), why))
+                                        .into_iter()
+                                        .chain([ended])
+                                        .for_each(|frame| {
+                                            let _ = broadcast_tx.send(frame);
+                                        });
+                                    continue;
+                                }
+                            }
                             let queued = client_msg.mode
                                 == Some(workforce_gateway_client::protocol::SendMode::Queue);
                             if steers(desk.as_ref(), has_attachments, queued) {

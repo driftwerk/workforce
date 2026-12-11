@@ -16,7 +16,7 @@ use workforce_agent::runner::InjectedMessage;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{Oversight, Runtime};
+use workforce_common::oversight::Oversight;
 use workforce_common::session::Session;
 use workforce_common::trust::TrustLevel;
 
@@ -153,10 +153,9 @@ impl Hands for HubHands {
     /// A conversation of a scope its boss has left is done with, as is one
     /// of a boss switched back to classic.
     fn conversing(&self, c: &Conversation) -> bool {
-        self.boss(c).is_some_and(|(_, _, o)| {
-            o.runtime == Runtime::Conversation
-                && BossKey::of(&c.key.agent, &c.key.person, &o.scope).scope == c.key.scope
-        })
+        self.crew
+            .upgrade()
+            .is_some_and(|crew| conversation::running(&crew, c).is_some())
     }
 
     fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {

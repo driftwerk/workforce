@@ -71,7 +71,7 @@ mod orchestrator;
 mod own_settings;
 mod picture;
 mod plan;
-mod plan_limit;
+pub(crate) mod plan_limit;
 mod plan_watch;
 mod preferences;
 mod read_only;
@@ -1030,6 +1030,11 @@ impl CrewHub {
 
     pub fn desk(&self) -> &Desk {
         &self.desk
+    }
+
+    /// The hub's boss conversations, where it keeps them.
+    pub(crate) fn bosses(&self) -> Option<crate::boss::Bosses> {
+        self.state.boss.clone()
     }
 
     /// Where the hub tells its clients what happens.
