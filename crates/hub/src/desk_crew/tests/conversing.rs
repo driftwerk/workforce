@@ -766,13 +766,15 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
     .await;
 }
 
-/// Desk's banner over the boss's conversations, asked with real tokens:
-/// a person reads and resumes their own alone, by their sign-in or a
-/// device paired to them; the hub's own token is no one, and no id is
-/// said.
+/// Desk's banner over the boss's conversations, and its Floor's work list
+/// and watches, asked with real tokens: a person reads and resumes their
+/// own alone, by their sign-in or a device paired to them; the hub's own
+/// token is no one, and no id but a holding session's is said.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_banner_reads_and_resumes_only_the_callers_own_conversations() {
-    use crate::boss::store::PauseWhy;
+async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
+    use crate::boss::store::{
+        Holder, ItemKind, ItemState, Opened, PauseWhy, Watch, WatchKind, WorkItem,
+    };
     use crate::remote_mcp::testing::{fixture_with_devices, pair_device};
     use workforce_identity::store::IdentityStore;
     use workforce_identity::types::{Identity, IdentityRole};
@@ -832,6 +834,7 @@ async fn the_banner_reads_and_resumes_only_the_callers_own_conversations() {
         };
         let state_path = || "/api/desk/boss/desk/state".to_string();
         let resume_path = || "/api/desk/boss/desk/resume".to_string();
+        let work_path = || "/api/desk/boss/desk/work".to_string();
 
         let anns = store
             .ensure(Uuid::new_v4(), &BossKey::main("desk", ann.id.to_string()))
@@ -849,6 +852,12 @@ async fn the_banner_reads_and_resumes_only_the_callers_own_conversations() {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{bearer:?} reads");
             let (status, _) = ask("POST", resume_path(), bearer.clone()).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{bearer:?} resumes");
+            let (status, _) = ask("GET", work_path(), bearer.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{bearer:?} reads the work"
+            );
         }
         let (status, _) = ask(
             "GET",
@@ -871,6 +880,119 @@ async fn the_banner_reads_and_resumes_only_the_callers_own_conversations() {
                 assert!(!said.contains(&id.simple().to_string()), "no id in {said}");
             }
         }
+
+        let now = store.now().await.unwrap();
+        let item = |conversation: Uuid, title: &str| WorkItem {
+            title: title.into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), conversation, now, now)
+        };
+        let goal = WorkItem {
+            kind: ItemKind::Goal,
+            ..item(anns.id, "Ship the export")
+        };
+        let session = Uuid::new_v4();
+        let held = WorkItem {
+            parent: Some(goal.id),
+            position: 1,
+            state: ItemState::Doing,
+            holder: Holder::Session(session),
+            ticket: Some("ACM-3".into()),
+            ..item(anns.id, "Build the CSV writer")
+        };
+        let finished = WorkItem {
+            parent: Some(goal.id),
+            state: ItemState::Done,
+            evidence: Some("PR 12 merged".into()),
+            done_at: Some(now),
+            ..item(anns.id, "Agree the columns")
+        };
+        let dropped = WorkItem {
+            state: ItemState::Dropped,
+            ..item(anns.id, "Old idea")
+        };
+        for i in [
+            &goal,
+            &held,
+            &finished,
+            &dropped,
+            &item(bobs.id, "Bob's own"),
+        ] {
+            store.add_item(i).await.unwrap();
+        }
+        let watch = Watch {
+            id: Uuid::new_v4(),
+            conversation: anns.id,
+            kind: WatchKind::Pr,
+            repo: Some("acme/web".into()),
+            number: Some(12),
+            run_id: Some(9_876_543),
+            branch: None,
+            until_merged: true,
+            note: "Start the docs once it merges".into(),
+            session: Some(session),
+            item: Some(held.id),
+            created_at: now,
+            due_at: None,
+            expires_at: now + chrono::Duration::hours(72),
+            next_poll_at: now,
+            polled_at: None,
+            failures: 0,
+            ended_at: None,
+            outcome: None,
+        };
+        assert!(matches!(
+            store.open_watch(&watch, 50).await.unwrap(),
+            Opened::New(_)
+        ));
+        for bearer in [ann_jwt.clone(), ann_desk.clone()] {
+            let (status, read) = ask("GET", work_path(), Some(bearer)).await;
+            assert_eq!(status, StatusCode::OK, "{read}");
+            assert_eq!(read["runtime"], "conversation");
+            assert_eq!(
+                read["conversations"],
+                json!([{
+                    "scope": "main",
+                    "work": [{
+                        "kind": "goal", "title": "Ship the export", "detail": "",
+                        "state": "open", "holder": { "kind": "boss" },
+                        "ticket": null, "pr": null, "waitsOn": null, "dueAt": null,
+                        "evidence": null,
+                        "children": [
+                            {
+                                "kind": "task", "title": "Agree the columns", "detail": "",
+                                "state": "done", "holder": { "kind": "boss" },
+                                "ticket": null, "pr": null, "waitsOn": null, "dueAt": null,
+                                "evidence": "PR 12 merged", "children": []
+                            },
+                            {
+                                "kind": "task", "title": "Build the CSV writer", "detail": "",
+                                "state": "doing",
+                                "holder": { "kind": "session", "session": session },
+                                "ticket": "ACM-3", "pr": null, "waitsOn": null, "dueAt": null,
+                                "evidence": null, "children": []
+                            }
+                        ]
+                    }],
+                    "watches": [{
+                        "kind": "pr", "repo": "acme/web", "number": 12, "branch": null,
+                        "untilMerged": true, "note": "Start the docs once it merges",
+                        "dueAt": null, "expiresAt": watch.expires_at, "failures": 0
+                    }]
+                }]),
+                "Ann's open work, its latest closed under an open goal, and her watch: {read}"
+            );
+            let said = read.to_string();
+            for id in [anns.id, bobs.id, goal.id, held.id, watch.id] {
+                assert!(!said.contains(&id.to_string()), "no id in {said}");
+            }
+            assert!(!said.contains("9876543"), "no run id in {said}");
+        }
+        let (_, bobs_read) = ask("GET", work_path(), Some(bob_jwt.clone())).await;
+        assert_eq!(
+            bobs_read["conversations"][0]["work"][0]["title"],
+            "Bob's own"
+        );
+        assert_eq!(bobs_read["conversations"][0]["watches"], json!([]));
 
         let (status, resumed) = ask("POST", resume_path(), Some(ann_desk.clone())).await;
         assert_eq!(status, StatusCode::OK);

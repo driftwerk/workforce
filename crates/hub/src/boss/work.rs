@@ -11,6 +11,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
 use eyre::Result;
+use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::runner::CURRENT_SESSION_ID;
@@ -244,7 +245,7 @@ pub(super) fn clip(text: &str, max: usize) -> String {
 }
 
 /// A new open task of the boss's, made at `created_at`.
-pub(super) fn blank(
+pub(crate) fn blank(
     id: Uuid,
     conversation: Uuid,
     created_at: DateTime<Utc>,
@@ -316,9 +317,9 @@ fn line(item: &WorkItem) -> String {
     .join(" · ")
 }
 
-/// `items` as a tree under their parents, in their order; an item whose
-/// parent isn't among them stands at the top.
-pub fn render(items: &[WorkItem]) -> String {
+/// `items` under the parent each stands under, in their order; an item
+/// whose parent isn't among them stands at the top, under `None`.
+fn by_parent(items: &[WorkItem]) -> HashMap<Option<Uuid>, Vec<&WorkItem>> {
     let ids: HashSet<Uuid> = items.iter().map(|i| i.id).collect();
     let mut children: HashMap<Option<Uuid>, Vec<&WorkItem>> = HashMap::new();
     for item in items {
@@ -327,6 +328,12 @@ pub fn render(items: &[WorkItem]) -> String {
             .or_default()
             .push(item);
     }
+    children
+}
+
+/// `items` as a tree under their parents, in their order; an item whose
+/// parent isn't among them stands at the top.
+pub fn render(items: &[WorkItem]) -> String {
     fn walk(
         under: Option<Uuid>,
         depth: usize,
@@ -346,8 +353,81 @@ pub fn render(items: &[WorkItem]) -> String {
         }
     }
     let mut out = Vec::new();
-    walk(None, 0, &children, &mut out);
+    walk(None, 0, &by_parent(items), &mut out);
     out.join("\n")
+}
+
+/// Who holds an item, as the person's Floor shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShownHolder {
+    /// The session, by its id, so Desk shows the item on its tile.
+    Session {
+        session: Uuid,
+    },
+    Person,
+    Boss,
+    Outside {
+        who: String,
+    },
+}
+
+impl From<&Holder> for ShownHolder {
+    fn from(holder: &Holder) -> Self {
+        match holder {
+            Holder::Session(session) => Self::Session { session: *session },
+            Holder::Person => Self::Person,
+            Holder::Boss => Self::Boss,
+            Holder::Outside(who) => Self::Outside { who: who.clone() },
+        }
+    }
+}
+
+/// An item as the person's Floor shows it: no id of its own, its children
+/// under it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShownItem {
+    pub kind: ItemKind,
+    pub title: String,
+    pub detail: String,
+    pub state: ItemState,
+    pub holder: ShownHolder,
+    pub ticket: Option<String>,
+    pub pr: Option<String>,
+    pub waits_on: Option<String>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub evidence: Option<String>,
+    pub children: Vec<ShownItem>,
+}
+
+/// The list as the person's Floor shows it: what the boss is given of it
+/// ([`current`]), as a tree in its order.
+pub fn shown(items: &[WorkItem]) -> Vec<ShownItem> {
+    fn under(
+        parent: Option<Uuid>,
+        children: &HashMap<Option<Uuid>, Vec<&WorkItem>>,
+    ) -> Vec<ShownItem> {
+        children
+            .get(&parent)
+            .into_iter()
+            .flatten()
+            .map(|item| ShownItem {
+                kind: item.kind,
+                title: item.title.clone(),
+                detail: clip(&item.detail, SHOWN_MAX),
+                state: item.state,
+                holder: (&item.holder).into(),
+                ticket: item.ticket.clone(),
+                pr: item.pr.clone(),
+                waits_on: item.waits_on.clone(),
+                due_at: item.due_at,
+                evidence: item.evidence.as_deref().map(|e| clip(e, SHOWN_MAX)),
+                children: under(Some(item.id), children),
+            })
+            .collect()
+    }
+    under(None, &by_parent(&current(items)))
 }
 
 /// What the boss is given of its list: every open item, and the latest

@@ -606,6 +606,55 @@ fn an_open_goal_shows_only_its_latest_closed_items() {
 }
 
 #[test]
+fn the_floor_is_shown_what_the_boss_is_given_as_a_tree() {
+    let c = Uuid::new_v4();
+    let goal = item(c, "goal", None, 0);
+    let session = Uuid::new_v4();
+    let held = WorkItem {
+        holder: Holder::Session(session),
+        state: ItemState::Waiting,
+        waits_on: Some("review".into()),
+        ..item(c, "held", Some(goal.id), 1)
+    };
+    let first = WorkItem {
+        state: ItemState::Done,
+        evidence: Some("e".repeat(TEXT_MAX)),
+        ..item(c, "first", Some(goal.id), 0)
+    };
+    let orphan = WorkItem {
+        holder: Holder::Outside("the design team".into()),
+        ..item(c, "orphan", Some(Uuid::new_v4()), 0)
+    };
+    let closed = WorkItem {
+        state: ItemState::Dropped,
+        ..item(c, "closed", None, 0)
+    };
+    let tree = shown(&[goal, first, held, orphan, closed]);
+    let titles = |items: &[ShownItem]| items.iter().map(|i| i.title.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        titles(&tree),
+        ["goal", "orphan"],
+        "a closed top item is left out"
+    );
+    assert_eq!(titles(&tree[0].children), ["first", "held"]);
+    assert_eq!(tree[0].children[1].holder, ShownHolder::Session { session });
+    assert_eq!(tree[0].children[1].waits_on.as_deref(), Some("review"));
+    assert!(
+        tree[0].children[0]
+            .evidence
+            .as_ref()
+            .unwrap()
+            .chars()
+            .count()
+            <= SHOWN_MAX
+    );
+    assert_eq!(
+        serde_json::to_value(&tree[1].holder).unwrap(),
+        json!({ "kind": "outside", "who": "the design team" })
+    );
+}
+
+#[test]
 fn a_due_notice_is_one_per_item_and_time() {
     let check = item(Uuid::new_v4(), "check", None, 0);
     let at = Utc::now();
