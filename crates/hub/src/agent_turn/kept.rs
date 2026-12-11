@@ -50,10 +50,7 @@ pub fn transcript_path(
 ) -> Option<PathBuf> {
     match cli {
         CliKind::ClaudeCode => Some(
-            sandbox
-                .home()
-                .join(".claude")
-                .join("projects")
+            crate::coding_sandbox::claude_projects(&sandbox.home())
                 .join(project_dir(sandbox.workdir()))
                 .join(format!("{}.jsonl", slot.id)),
         ),

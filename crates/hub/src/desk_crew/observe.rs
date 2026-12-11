@@ -136,7 +136,6 @@ impl CrewHub {
             let sid = session_id?.to_string();
             if !message.starts_with(CHECK_IN) {
                 self.person_spoke();
-                self.lift_stop(service);
             }
             // The reply is running before anything waiting on the person
             // looks again, so nothing posts into the middle of it.
@@ -145,6 +144,7 @@ impl CrewHub {
                 !message.starts_with(CHECK_IN) && !self.relayed_turns.lock().contains(&sid);
             let person = theirs.then(|| self.person_turn_began(&agent_id));
             if theirs {
+                self.lift_stop(service);
                 // Sent: no longer typing it, and here.
                 self.dm_sent(&agent_id);
                 // Messages queued into one turn are all its asks.

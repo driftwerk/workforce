@@ -15,8 +15,8 @@ use workforce_agent::tools::exec_runner::{
 use workforce_agent::tools::paths::CanonicalRoots;
 
 use super::{
-    head_utf8, sandbox_path, CodingSandbox, DirEntry, EntryKind, McpSurface, SandboxCommand,
-    SandboxLauncher, WorkspaceSpec,
+    claude_projects, head_utf8, sandbox_path, CodingSandbox, DirEntry, EntryKind, McpSurface,
+    SandboxCommand, SandboxLauncher, WorkspaceSpec,
 };
 use crate::claude_code::{self, RemotePlacement};
 use crate::projects::layout::WorkRoots;
@@ -220,11 +220,6 @@ async fn read_held(roots: CanonicalRoots, real: PathBuf) -> std::io::Result<Vec<
     .map_err(std::io::Error::other)?
 }
 
-/// Where Claude Code keeps its transcripts under `home`.
-fn claude_projects(home: &Path) -> PathBuf {
-    home.join(".claude").join("projects")
-}
-
 #[async_trait]
 impl CodingSandbox for LocalSandbox {
     fn workdir(&self) -> &Path {
@@ -357,11 +352,14 @@ impl CodingSandbox for LocalSandbox {
     /// Written here, or through the runner when the CLI runs as the
     /// runner's user, so the file is that user's to go on writing.
     async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let projects = claude_projects(&self.home());
-        tokio::fs::create_dir_all(&projects)
-            .await
-            .wrap_err_with(|| format!("making {}", projects.display()))?;
-        let (real, roots) = self.kept(path)?;
+        let projects = claude_projects(&self.home);
+        let lexical = sandbox_path(&self.workdir, path, &[&self.workdir, &projects])?;
+        if lexical.starts_with(&projects) {
+            tokio::fs::create_dir_all(&projects)
+                .await
+                .wrap_err_with(|| format!("making {}", projects.display()))?;
+        }
+        let (real, roots) = self.kept(&lexical)?;
         if self.runner.is_some() {
             return super::write_by_exec(self, &real, bytes).await;
         }
@@ -543,11 +541,15 @@ mod tests {
         assert!(super::super::read_by_exec(&sandbox, &path, 10)
             .await
             .is_err());
-        assert!(
-            super::super::write_by_exec(&sandbox, Path::new("/etc/x"), b"x")
-                .await
-                .is_err()
-        );
+        for outside in [Path::new("/etc/x"), &home.join(".profile")] {
+            assert!(
+                super::super::write_by_exec(&sandbox, outside, b"x")
+                    .await
+                    .is_err(),
+                "{} is no transcript's",
+                outside.display()
+            );
+        }
     }
 
     #[tokio::test]

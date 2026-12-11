@@ -16,7 +16,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::inbox::{next_batch, round, ROUND_NOTICES};
+use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
 use super::store::{Conversation, Notice, PauseWhy};
 use super::{work, Bosses};
 
@@ -37,11 +37,10 @@ const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
 #[async_trait]
 pub(crate) trait Hands: Send + Sync {
     /// Makes every conversing boss's conversation and brings it what its
-    /// classic boss held.
+    /// classic boss held; hands back those whose boss no longer runs them.
     async fn ready(&self);
-    /// Whether `c`'s boss runs as one conversation now; `None` once it is
-    /// gone.
-    fn conversing(&self, c: &Conversation) -> Option<bool>;
+    /// Whether `c`'s boss runs it as one conversation now.
+    fn conversing(&self, c: &Conversation) -> bool;
     /// The fleet-wide claim on `c`'s turns, held while what it gives lives;
     /// `None` while another holds it.
     fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>>;
@@ -52,7 +51,7 @@ pub(crate) trait Hands: Send + Sync {
     async fn keep_context(&self, c: &Conversation, mark: &Value) -> Result<()>;
     /// Runs a turn of `c` on `input`.
     async fn run(&self, c: &Conversation, input: &str) -> Ended;
-    /// Gives `text` to `c`'s turn running here, known as `external_id`
+    /// Gives `text` to `c`'s own turn running here, known as `external_id`
     /// once taken; whether it went in.
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
     /// Tells `c`'s person `text`.
@@ -70,10 +69,11 @@ pub(crate) enum Ended {
     },
     /// The person stopped it: the conversation pauses, its notices wait.
     Stopped,
-    /// Not run to its end through no fault of its own: the DM stayed busy
-    /// with the person's own turn, or the hub is shutting down. Tried again
-    /// later, as it was.
-    Busy,
+    /// Cut off by the hub shutting down: tried again, on any replica.
+    Cut,
+    /// Never begun: the DM stayed busy with the person's own turn, or the
+    /// hub began shutting down first. What it was given is as never given.
+    Unrun,
     Failed(String),
 }
 
@@ -123,7 +123,10 @@ impl Runner {
                     () = until.cancelled() => return,
                     kick = stream.next() => match kick {
                         Some(id) => kicks.wake(id),
-                        None => return,
+                        None => {
+                            tracing::warn!("the boss runner stopped hearing kicks; only its sweep wakes conversations");
+                            return;
+                        }
                     },
                 }
             }
@@ -146,8 +149,13 @@ impl Runner {
 
     /// Readies every conversing boss's conversation; lifts the pauses whose
     /// time came; records the due items' notices; and wakes every
-    /// conversation with notices waiting.
+    /// conversation with notices waiting, or held by a turn that was lost.
     pub(crate) async fn sweep(self: &Arc<Self>) -> Result<()> {
+        self.swept(WAITING).await
+    }
+
+    /// [`Self::sweep`], waking those with a notice `waiting` that long.
+    async fn swept(self: &Arc<Self>, waiting: Duration) -> Result<()> {
         self.hands.ready().await;
         let store = self.bosses.store.as_ref();
         for c in store.lapsed().await? {
@@ -162,7 +170,7 @@ impl Runner {
         for (conversation, _) in due.told {
             self.wake(conversation);
         }
-        for c in store.waiting(WAITING).await? {
+        for c in store.waiting(waiting).await? {
             self.wake(c.id);
         }
         Ok(())
@@ -224,13 +232,8 @@ impl Runner {
         let Some(c) = store.conversation(id).await? else {
             return Ok(false);
         };
-        match self.hands.conversing(&c) {
-            None => return Ok(false),
-            Some(false) => {
-                store.pause(id, PauseWhy::Config, None).await?;
-                return Ok(false);
-            }
-            Some(true) => {}
+        if !self.hands.conversing(&c) {
+            return Ok(false);
         }
         let Some(_claim) = self.hands.claim(&c)? else {
             return Ok(false);
@@ -268,16 +271,7 @@ impl Runner {
             false => None,
         };
         let turn = format!("{}:{}", c.id, store.begin_turn(c.id).await?);
-        let seqs: Vec<i64> = pending[..next_batch(pending)]
-            .iter()
-            .map(|n| n.seq)
-            .collect();
-        let given: HashSet<i64> = store.give(c.id, &seqs, &turn).await?.into_iter().collect();
-        let batch: Vec<Notice> = pending
-            .iter()
-            .filter(|n| given.contains(&n.seq))
-            .cloned()
-            .collect();
+        let batch = self.give(c.id, pending, &turn).await?;
         if batch.is_empty() {
             return Ok(true);
         }
@@ -288,20 +282,16 @@ impl Runner {
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
         let ended = self.hands.run(c, &input).await;
         let gives = std::mem::take(&mut *gives.lock().await);
-        let (settled, released): (Vec<&String>, Vec<&String>) = match &ended {
-            Ended::Kept { took } => std::iter::once(&turn)
-                .chain(&gives.follow_ups)
-                .partition(|id| *id == &turn || took.contains(&external_id(id))),
-            _ => (
-                Vec::new(),
-                std::iter::once(&turn).chain(&gives.follow_ups).collect(),
-            ),
-        };
-        for id in settled {
-            store.settle(c.id, id).await?;
-        }
-        for id in released {
-            store.release(c.id, Some(id)).await?;
+        for id in std::iter::once(&turn).chain(&gives.follow_ups) {
+            match &ended {
+                Ended::Kept { took } if id == &turn || took.contains(&given_as(id)) => {
+                    store.settle(c.id, id).await?
+                }
+                Ended::Kept { .. } | Ended::Unrun => store.withdraw(c.id, id).await?,
+                Ended::Stopped | Ended::Cut | Ended::Failed(_) => {
+                    store.release(c.id, Some(id)).await?
+                }
+            };
         }
         match &ended {
             Ended::Kept { .. } => {
@@ -315,7 +305,7 @@ impl Runner {
             Ended::Stopped => {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
             }
-            Ended::Busy => {}
+            Ended::Cut | Ended::Unrun => {}
             Ended::Failed(error) => {
                 tracing::warn!(conversation = %c.id, error, "a boss conversation's turn failed");
                 let failures = store.failed(c.id, error).await?;
@@ -329,6 +319,27 @@ impl Runner {
             }
         }
         Ok(matches!(ended, Ended::Kept { .. }))
+    }
+
+    /// Gives as many of `pending` as one round holds to `give`; those it
+    /// gave, oldest first.
+    async fn give(&self, id: Uuid, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
+        let seqs: Vec<i64> = pending[..next_batch(pending)]
+            .iter()
+            .map(|n| n.seq)
+            .collect();
+        let given: HashSet<i64> = self
+            .bosses
+            .store
+            .give(id, &seqs, give)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(pending
+            .iter()
+            .filter(|n| given.contains(&n.seq))
+            .cloned()
+            .collect())
     }
 
     /// What is owed whole to a round when the context started over: the
@@ -373,24 +384,20 @@ impl Runner {
             return Ok(());
         };
         let pending = store.pending(id, ROUND_NOTICES).await?;
-        let batch = &pending[..next_batch(&pending)];
+        let give = format!("{turn}:{}", gives.follow_ups.len() + 1);
+        let batch = self.give(id, &pending, &give).await?;
         if batch.is_empty() {
             return Ok(());
         }
-        let give = format!("{turn}:{}", gives.follow_ups.len() + 1);
-        let text = round(None, batch, self.hands.timezone());
-        if self.hands.follow_up(&c, text, external_id(&give)).await {
-            let seqs: Vec<i64> = batch.iter().map(|n| n.seq).collect();
-            store.give(id, &seqs, &give).await?;
-            gives.follow_ups.push(give);
+        let text = round(None, &batch, self.hands.timezone());
+        match self.hands.follow_up(&c, text, given_as(&give)).await {
+            true => gives.follow_ups.push(give),
+            false => {
+                store.withdraw(id, &give).await?;
+            }
         }
         Ok(())
     }
-}
-
-/// What a follow-up given under `give` is known by once its turn took it.
-pub(crate) fn external_id(give: &str) -> String {
-    format!("boss:{give}")
 }
 
 /// How long the conversation waits after `failures` turns failed in a row.

@@ -2,7 +2,7 @@
 //! boss agent's own route (Claude Code, Codex or a runner model) as the
 //! person's own turns there are.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use crate::agent_turn::AgentTurnRig;
 use crate::desk_crew::CrewHub;
 use crate::hub_core::live_turns::{Applied, Control};
 use crate::hub_core::subscriptions::CliKind;
-use crate::live_turns::Ending;
+use crate::live_turns::{Ending, Unfreed};
 use crate::serve::AgentService;
 use crate::session_turn_claim::{held, SessionTurnClaim};
 
@@ -38,20 +38,12 @@ const FREE_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// its last kept turn ended.
 const CONTEXT_KEY: &str = "boss_context";
 
-/// Sweeps that bring a conversation what its classic boss held once it
-/// runs as one: the first, and one more for what a classic turn still
-/// going then left.
-const CLASSIC_PASSES: u8 = 2;
-
 pub(crate) struct HubHands {
     crew: Weak<CrewHub>,
     bosses: Bosses,
     /// The conversations whose own turn is live here now: what a kick
     /// brings goes into it, never into a turn of the person's.
     live: Arc<Mutex<HashSet<Uuid>>>,
-    /// How many sweeps brought each conversation its classic boss's work
-    /// since it began running as one here.
-    brought: Mutex<HashMap<Uuid, u8>>,
 }
 
 impl HubHands {
@@ -60,20 +52,38 @@ impl HubHands {
             crew: Arc::downgrade(crew),
             bosses,
             live: Arc::default(),
-            brought: Mutex::default(),
         }
     }
 
-    /// Readies `c`: lifts the pause a switch to classic left, and brings
-    /// it its classic boss's work on its first sweeps as one conversation.
-    async fn ready_one(&self, crew: &CrewHub, c: &Conversation) -> Result<()> {
-        if conversation::switched_on(&self.bosses, c).await? {
-            self.brought.lock().remove(&c.id);
+    /// The conversation of the boss `service` overseeing as `o`, made and
+    /// readied, its transcripts kept from now on.
+    async fn ready_one(
+        &self,
+        crew: &CrewHub,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+    ) -> Result<Option<Conversation>> {
+        if let Some(rig) = service.turn_rig.get::<AgentTurnRig>() {
+            rig.keep_transcripts_with(Arc::new(KeptTranscripts(Arc::clone(&self.bosses.store))));
         }
-        let passes = *self.brought.lock().get(&c.id).unwrap_or(&0);
-        if passes < CLASSIC_PASSES {
-            conversation::bring_classic(crew, &self.bosses, c).await?;
-            self.brought.lock().insert(c.id, passes + 1);
+        let Some(c) = conversation::ensure(crew, &self.bosses, service, o).await? else {
+            return Ok(None);
+        };
+        conversation::readied(crew, &self.bosses, &c).await?;
+        Ok(Some(c))
+    }
+
+    /// Hands back every conversation of `person`'s its boss no longer runs:
+    /// it runs classic now, oversees another scope, or nothing.
+    async fn hand_back_others(&self, crew: &CrewHub, person: &str) -> Result<()> {
+        for c in self.bosses.store.of_person(person).await? {
+            if self.conversing(&c) {
+                continue;
+            }
+            let left = crew.overseer_named(&c.key.agent).is_some_and(|(_, o)| {
+                BossKey::of(&c.key.agent, person, &o.scope).scope != c.key.scope
+            });
+            conversation::switched_off(&self.bosses, &c, left).await?;
         }
         Ok(())
     }
@@ -124,28 +134,26 @@ impl Hands for HubHands {
         let Some(crew) = self.crew.upgrade() else {
             return;
         };
+        let mut people: BTreeSet<String> = crew.person(None).into_iter().collect();
         for (service, o) in crew.conversing() {
-            if let Some(rig) = service.turn_rig.get::<AgentTurnRig>() {
-                rig.keep_transcripts_with(Arc::new(KeptTranscripts(Arc::clone(
-                    &self.bosses.store,
-                ))));
-            }
-            let readied = async {
-                if let Some(c) = conversation::ensure(&crew, &self.bosses, &service, &o).await? {
-                    self.ready_one(&crew, &c).await?;
+            match self.ready_one(&crew, &service, &o).await {
+                Ok(c) => people.extend(c.map(|c| c.key.person)),
+                Err(e) => {
+                    tracing::warn!(agent = %service.agent_id, error = %format!("{e:#}"), "a boss's conversation couldn't be readied");
                 }
-                eyre::Ok(())
-            };
-            if let Err(e) = readied.await {
-                tracing::warn!(agent = %service.agent_id, error = %format!("{e:#}"), "a boss's conversation couldn't be readied");
+            }
+        }
+        for person in people {
+            if let Err(e) = self.hand_back_others(&crew, &person).await {
+                tracing::warn!(error = %format!("{e:#}"), "the conversations of bosses that no longer run them couldn't be handed back");
             }
         }
     }
 
     /// A conversation of a scope its boss has left is done with, as is one
     /// of a boss switched back to classic.
-    fn conversing(&self, c: &Conversation) -> Option<bool> {
-        self.boss(c).map(|(_, _, o)| {
+    fn conversing(&self, c: &Conversation) -> bool {
+        self.boss(c).is_some_and(|(_, _, o)| {
             o.runtime == Runtime::Conversation
                 && BossKey::of(&c.key.agent, &c.key.person, &o.scope).scope == c.key.scope
         })
@@ -193,7 +201,8 @@ impl Hands for HubHands {
         .await
         {
             Ok(ended) => ended,
-            Err(e) if held(&e) => Ended::Busy,
+            Err(e) if held(&e) || e.downcast_ref::<Unfreed>().is_some() => Ended::Unrun,
+            Err(_) if crate::shutdown::in_progress() => Ended::Cut,
             Err(e) => Ended::Failed(format!("{e:#}")),
         }
     }
@@ -220,7 +229,7 @@ impl Hands for HubHands {
             return;
         };
         if let Err(e) = crate::desk_surface::notice(&service, &c.key.person, text).await {
-            tracing::info!(error = %e, "the boss's word in its DM couldn't be posted");
+            tracing::warn!(error = %e, "the boss's word in its DM couldn't be posted");
         }
     }
 
@@ -261,7 +270,7 @@ async fn attempt(
     let (mut live, inbox) = service
         .begin_live_turn(sid, SelfServe::answerable_if(false), None)
         .await?;
-    let _own = Own::mark(own, c.id);
+    let ours = Own::mark(own, c.id);
     let person = c.key.person.as_str();
     let scope = DeskScope {
         target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
@@ -317,11 +326,12 @@ async fn attempt(
                 .filter_map(|m| m.external_id.clone())
                 .collect(),
         },
+        _ if crate::shutdown::in_progress() => Ended::Cut,
         Ending::Finished(Err(e)) => Ended::Failed(format!("{e:#}")),
-        Ending::Stopped if crate::shutdown::in_progress() => Ended::Busy,
         Ending::Stopped => Ended::Stopped,
         Ending::Failed(e) => Ended::Failed(e.clone()),
     };
+    drop(ours);
     for message in conducted
         .closing(service)
         .into_iter()

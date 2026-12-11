@@ -1,7 +1,7 @@
 //! A boss conversation's CLI transcript, kept in its store after every turn
 //! and put back on any replica, or in a fresh home, before the next.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -36,21 +36,28 @@ fn sha256(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn compress(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(bytes)?;
-    Ok(gz.finish()?)
+    Ok(zstd::encode_all(bytes, 0)?)
 }
 
-fn decompress(body: &[u8], size: usize) -> Result<Vec<u8>> {
+/// `kept`'s file as it was, or `None` when its copy is damaged.
+fn unpack(kept: &Transcript) -> Option<Vec<u8>> {
+    let size = usize::try_from(kept.size)
+        .ok()
+        .filter(|&size| size <= MOST)?;
     let mut bytes = Vec::with_capacity(size);
-    flate2::read::GzDecoder::new(body)
+    zstd::stream::read::Decoder::new(kept.body.as_slice())
+        .ok()?
         .take(MOST as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() == size && sha256(&bytes) == kept.sha256).then_some(bytes)
 }
 
 #[async_trait]
 impl TranscriptKeeper for KeptTranscripts {
+    /// The kept copy is the transcript: a file in the home that isn't as it
+    /// was kept (one left by a turn on another replica since, or one never
+    /// kept) is put back as it was.
     async fn restore(
         &self,
         session: &Session,
@@ -61,23 +68,28 @@ impl TranscriptKeeper for KeptTranscripts {
         let Some(path) = transcript_path(cli, sandbox, slot) else {
             return Ok(false);
         };
-        if sandbox.size_of(&path).await?.is_some() {
-            return Ok(true);
-        }
+        let here = sandbox.size_of(&path).await?;
         let kept = self
             .0
             .transcript(conversation_of(session)?, cli)
             .await?
             .filter(|t| t.thread == slot.id.to_string());
         let Some(kept) = kept else {
-            return Ok(false);
+            return Ok(here.is_some());
         };
-        let bytes = decompress(&kept.body, usize::try_from(kept.size)?)?;
-        if sha256(&bytes) != kept.sha256 {
-            return Err(eyre!("the kept transcript {} is damaged", kept.thread));
+        if here == u64::try_from(kept.size).ok() {
+            return Ok(true);
         }
-        sandbox.write_bytes(&path, &bytes).await?;
-        Ok(true)
+        match unpack(&kept) {
+            Some(bytes) => {
+                sandbox.write_bytes(&path, &bytes).await?;
+                Ok(true)
+            }
+            None => {
+                tracing::warn!(thread = %kept.thread, "the kept transcript is damaged; the conversation goes on in the one here, or a fresh one given its work again");
+                Ok(here.is_some())
+            }
+        }
     }
 
     async fn keep(
@@ -195,12 +207,45 @@ mod tests {
         }
     }
 
+    fn kept(bytes: &[u8]) -> Transcript {
+        Transcript {
+            conversation: Uuid::nil(),
+            engine: CliKind::ClaudeCode,
+            thread: "t".into(),
+            body: compress(bytes).unwrap(),
+            sha256: sha256(bytes),
+            size: i64::try_from(bytes.len()).unwrap(),
+            turn: 1,
+            kept_at: chrono::Utc::now(),
+        }
+    }
+
     #[test]
-    fn a_transcript_comes_back_as_it_was_kept() {
+    fn a_transcript_comes_back_as_it_was_kept_and_a_damaged_one_never() {
         let bytes = b"{\"type\":\"user\"}\n".repeat(1000);
-        let body = compress(&bytes).unwrap();
-        assert!(body.len() < bytes.len());
-        assert_eq!(decompress(&body, bytes.len()).unwrap(), bytes);
+        let whole = kept(&bytes);
+        assert!(whole.body.len() < bytes.len());
+        assert_eq!(unpack(&whole), Some(bytes.clone()));
+
+        let flipped = Transcript {
+            sha256: sha256(b"other"),
+            ..whole.clone()
+        };
+        let cut = Transcript {
+            body: whole.body[..whole.body.len() / 2].to_vec(),
+            ..whole.clone()
+        };
+        let huge = Transcript {
+            size: i64::MAX,
+            ..whole.clone()
+        };
+        let shorter = Transcript {
+            size: whole.size - 1,
+            ..whole
+        };
+        for damaged in [flipped, cut, huge, shorter] {
+            assert_eq!(unpack(&damaged), None);
+        }
     }
 
     #[tokio::test]
@@ -252,7 +297,27 @@ mod tests {
             .restore(&session, CliKind::ClaudeCode, &slot, &fresh)
             .await
             .unwrap());
-        assert_eq!(fresh.read_bytes(&path, MOST).await.unwrap(), Some(lines));
+        assert_eq!(
+            fresh.read_bytes(&path, MOST).await.unwrap(),
+            Some(lines.clone())
+        );
+
+        let later = [lines, b"{\"type\":\"user\"}\n".to_vec()].concat();
+        fresh.write_bytes(&path, &later).await.unwrap();
+        store.begin_turn(c.id).await.unwrap();
+        keeper
+            .keep(&session, CliKind::ClaudeCode, &slot, &fresh)
+            .await
+            .unwrap();
+        assert!(keeper
+            .restore(&session, CliKind::ClaudeCode, &slot, &ran)
+            .await
+            .unwrap());
+        assert_eq!(
+            ran.read_bytes(&path, MOST).await.unwrap(),
+            Some(later),
+            "a home a turn elsewhere left behind is put back as kept"
+        );
 
         let other = EngineSlot::fresh();
         let empty = Home::default();

@@ -393,12 +393,18 @@ fn failed(what: &str, path: &Path, out: &ExecOutcome) -> eyre::Report {
     )
 }
 
-/// `path` as the byte helpers may reach it: under the workdir or the home.
+/// Where Claude Code keeps its transcripts under `home`.
+pub(crate) fn claude_projects(home: &Path) -> PathBuf {
+    home.join(".claude").join("projects")
+}
+
+/// `path` as the byte helpers may reach it: under the workdir, or where
+/// the CLI keeps its transcripts in the home.
 fn kept_path<S: CodingSandbox + ?Sized>(sandbox: &S, path: &Path) -> Result<PathBuf> {
     sandbox_path(
         sandbox.workdir(),
         path,
-        &[sandbox.workdir(), &sandbox.home()],
+        &[sandbox.workdir(), &claude_projects(&sandbox.home())],
     )
 }
 
@@ -550,21 +556,22 @@ pub trait CodingSandbox: Send + Sync {
     /// The home its CLI runs with, where the CLI keeps its transcripts.
     fn home(&self) -> PathBuf;
 
-    /// How long a file under the workdir or [`Self::home`] is, or `None`
-    /// when there is none.
+    /// How long a file under the workdir or the CLI's transcripts in
+    /// [`Self::home`] is, or `None` when there is none.
     async fn size_of(&self, path: &Path) -> Result<Option<u64>> {
         size_by_exec(self, path).await
     }
 
-    /// A file under the workdir or [`Self::home`], whole, or `None` when
-    /// there is none; one longer than `max_bytes` is an error.
+    /// A file under the workdir or the CLI's transcripts in [`Self::home`],
+    /// whole, or `None` when there is none; one longer than `max_bytes` is
+    /// an error.
     async fn read_bytes(&self, path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
         read_by_exec(self, path, max_bytes).await
     }
 
-    /// Writes `bytes` whole to a file under the workdir or [`Self::home`],
-    /// making its directories; what was there is replaced only once all of
-    /// it is written.
+    /// Writes `bytes` whole to a file under the workdir or the CLI's
+    /// transcripts in [`Self::home`], making its directories; what was there
+    /// is replaced only once all of it is written.
     async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         write_by_exec(self, path, bytes).await
     }

@@ -601,6 +601,77 @@ async fn a_conversing_boss_s_conversation_is_its_dm_and_the_classic_crew_leaves_
     .await;
 }
 
+/// A boss switched back to classic has its conversation handed back on the
+/// next sweep, though nothing woke it: what waited is left done, and it
+/// pauses. Switched on again, it goes on in the same conversation, brought
+/// its classic boss's work again; and once its DM went with a scope it
+/// left, a new one is made and the old one set aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_switched_off_hands_its_conversation_back_and_switched_on_goes_on_in_it() {
+    use crate::boss::runner::Hands as _;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, _llm) = overseeing(dir.path(), pool, "ok", CONVERSING, &[]).await;
+        let bosses = Bosses::local(Arc::clone(&store));
+        let hands = crate::boss::hands::HubHands::new(&crew, bosses);
+        let key = BossKey::main(BOSS, PERSON);
+        hands.ready().await;
+        let c = store
+            .find(&key)
+            .await
+            .unwrap()
+            .expect("made on the first sweep");
+        assert!(c.imported_at.is_some());
+        store
+            .record(&NewNotice {
+                conversation: c.id,
+                kind: NoticeKind::TurnEnd,
+                source: "desk".into(),
+                about: None,
+                dedupe: "switched".into(),
+                text: "Ticket 1 finished.".into(),
+                at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        crate::desk_crew::tests::write_config(
+            &overseer,
+            "[oversight]\nenabled = true\nlevel = \"act\"\n",
+        );
+        hands.ready().await;
+        let off = store.conversation(c.id).await.unwrap().unwrap();
+        assert_eq!(
+            off.pause.map(|p| p.why),
+            Some(crate::boss::store::PauseWhy::Config)
+        );
+        assert!(off.imported_at.is_none());
+        assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+
+        crate::desk_crew::tests::write_config(&overseer, CONVERSING);
+        hands.ready().await;
+        let on = store.find(&key).await.unwrap().unwrap();
+        assert_eq!(on.id, c.id, "the same conversation goes on");
+        assert!(on.pause.is_none());
+        assert!(on.imported_at.is_some(), "brought its classic work again");
+
+        overseer
+            .sessions
+            .start_fresh(workforce_common::channels::DESK_CHANNEL, PERSON, BOSS)
+            .unwrap();
+        hands.ready().await;
+        let next = store.find(&key).await.unwrap().unwrap();
+        assert_ne!(next.id, c.id, "a new one on the DM there is now");
+        let aside = store.conversation(c.id).await.unwrap().unwrap();
+        assert!(
+            aside.key.scope.starts_with("main#left-"),
+            "{}",
+            aside.key.scope
+        );
+    })
+    .await;
+}
+
 /// A notice wakes its conversation once it is committed, so the runner
 /// that reads it on the kick finds it.
 #[tokio::test(flavor = "multi_thread")]

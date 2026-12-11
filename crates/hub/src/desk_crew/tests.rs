@@ -192,7 +192,7 @@ async fn answers_once(
         .await;
 }
 
-fn write_config(service: &AgentService, toml: &str) {
+pub(crate) fn write_config(service: &AgentService, toml: &str) {
     AgentWorkspaceConfig::write(&service.workspace, &all_at_once(toml)).unwrap();
 }
 

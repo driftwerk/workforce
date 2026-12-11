@@ -14,8 +14,12 @@ enum Turn {
     Kept,
     /// Kept, the engine having compacted its context on the way.
     Compacted,
+    /// Kept, taking none of what it was given mid-run.
+    TookNothing,
     Failed,
     Stopped,
+    Cut,
+    Unrun,
 }
 
 /// The claims of a fleet: one set every replica's hands share.
@@ -84,8 +88,8 @@ impl Fake {
 impl Hands for Fake {
     async fn ready(&self) {}
 
-    fn conversing(&self, _: &Conversation) -> Option<bool> {
-        Some(true)
+    fn conversing(&self, _: &Conversation) -> bool {
+        true
     }
 
     fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {
@@ -126,8 +130,16 @@ impl Hands for Fake {
                     took: self.follow_ups.lock().drain(..).collect(),
                 }
             }
+            Turn::TookNothing => {
+                self.follow_ups.lock().clear();
+                Ended::Kept {
+                    took: HashSet::new(),
+                }
+            }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
             Turn::Stopped => Ended::Stopped,
+            Turn::Cut => Ended::Cut,
+            Turn::Unrun => Ended::Unrun,
         }
     }
 
@@ -182,6 +194,17 @@ async fn notice(store: &dyn BossStore, c: &Conversation, text: &str) -> i64 {
         .await
         .unwrap()
         .unwrap()
+}
+
+/// Waits, a little at most, for `done`.
+async fn until<F: std::future::Future<Output = bool>>(done: impl Fn() -> F) {
+    for _ in 0..200 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never came to pass");
 }
 
 /// Runs `woken` in the background and waits for its turn to begin.
@@ -320,19 +343,52 @@ pub(super) async fn a_turn_lost_with_its_replica_is_given_again_said_so(store: A
         "given to the turn that was lost"
     );
 
-    runner(&store, &next).woken(c.id).await.unwrap();
+    runner(&store, &next).swept(Duration::ZERO).await.unwrap();
+    let (kept, ran, id) = (&store, &next, c.id);
+    until(
+        || async move { kept.pending(id, 10).await.unwrap().is_empty() && ran.inputs().len() == 1 },
+    )
+    .await;
     let inputs = next.inputs();
-    assert_eq!(
-        inputs.len(),
-        1,
-        "the plan goes on on the replica that took it"
-    );
     assert!(
         inputs[0].contains("(again: you may have seen this"),
-        "{}",
+        "the sweep found it, no new notice needed: {}",
         inputs[0]
     );
-    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    let left = store.conversation(c.id).await.unwrap().unwrap();
+    assert!(left.pause.is_none());
+}
+
+pub(super) async fn what_never_reached_the_boss_is_given_again_unmarked(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Unrun, Turn::TookNothing, Turn::Cut]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(
+        store.pending(c.id, 10).await.unwrap()[0].gives,
+        0,
+        "the DM stayed busy"
+    );
+
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    notice(store.as_ref(), &c, "PR #618 is green.").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.followed.lock().len(), 1);
+    fake.open();
+    task.await.unwrap();
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 3, "the follow-up it never took came next");
+    assert!(inputs[2].contains("PR #618 is green."), "{}", inputs[2]);
+    assert!(!inputs[2].contains("(again"), "never taken: {}", inputs[2]);
+
+    r.woken(c.id).await.unwrap();
+    assert!(
+        fake.inputs()[3].contains("(again"),
+        "cut off by a shutdown, it may have been seen"
+    );
 }
 
 pub(super) async fn stop_pauses_and_keeps_the_notices_until_the_person_speaks(
@@ -497,6 +553,7 @@ contract!(
     a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,
     two_replicas_run_one_turn_and_give_no_notice_twice,
     a_turn_lost_with_its_replica_is_given_again_said_so,
+    what_never_reached_the_boss_is_given_again_unmarked,
     stop_pauses_and_keeps_the_notices_until_the_person_speaks,
     the_list_is_given_again_after_a_compaction_only,
     failing_turns_back_off_say_so_once_and_say_when_back,

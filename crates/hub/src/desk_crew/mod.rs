@@ -1121,8 +1121,6 @@ impl CrewHub {
         }
     }
 
-    /// The overseers that run as one conversation, and their settings, as
-    /// their configs say now ([`Self::overseeing`]).
     /// Whether the classic crew runs `agent`'s turns: not for a boss that
     /// runs as one conversation, whose runner (`crate::boss::runner`) does.
     pub(crate) fn runs_classic(&self, agent: &str) -> bool {
@@ -1130,6 +1128,8 @@ impl CrewHub {
             .is_none_or(|(_, o)| o.runtime == Runtime::Classic)
     }
 
+    /// The overseers that run as one conversation, and their settings, as
+    /// their configs say now ([`Self::overseeing`]).
     pub(crate) fn conversing(&self) -> Vec<(Arc<AgentService>, Oversight)> {
         self.overseeing()
             .into_iter()

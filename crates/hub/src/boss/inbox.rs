@@ -13,6 +13,19 @@ pub const ROUND_CHARS: usize = 120_000;
 
 const HEAD: &str = "[Notices since your last look, oldest first]";
 const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
+/// What the notices a runner gives a running turn are known by there.
+const GIVEN: &str = "boss:";
+
+/// What notices given to a running turn under `give` are known by in it.
+pub fn given_as(give: &str) -> String {
+    format!("{GIVEN}{give}")
+}
+
+/// Whether `external_id` is of notices a boss's runner gave a running turn:
+/// ones its run never read are the runner's to give again.
+pub fn is_given(external_id: &str) -> bool {
+    external_id.starts_with(GIVEN)
+}
 
 /// How many of `pending`, oldest first, one round is given: up to
 /// [`ROUND_NOTICES`] and [`ROUND_CHARS`], and never none of a nonempty

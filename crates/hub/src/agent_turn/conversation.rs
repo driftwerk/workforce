@@ -124,10 +124,9 @@ pub(super) fn opening(
 /// `slot` once a turn of `task` was answered in it on `channel`, its last
 /// call reading `context_tokens`, the CLI having `compacted` the transcript
 /// itself during it or not, counted with a fall in its size. A boss's own
-/// conversation keeps the passages it
-/// was given, to be left out of the next turn's; none once the CLI
-/// compacted, or when the size is unknown or fell (a compaction it didn't
-/// say).
+/// conversation keeps the passages it was given, to be left out of the next
+/// turn's; none once the CLI compacted, or when the size is unknown or fell
+/// (a compaction it didn't say).
 pub(super) fn answered(
     slot: EngineSlot,
     channel: Option<&str>,
