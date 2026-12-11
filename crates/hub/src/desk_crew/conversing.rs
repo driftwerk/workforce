@@ -7,6 +7,7 @@
 //! back, the person's parallel limit, budget, Stop and the loop guard on
 //! agents' hops.
 
+mod machine;
 mod route;
 
 use std::sync::Arc;
@@ -580,7 +581,18 @@ impl CrewHub {
                         .await,
                 )
             }
-            _ => return None,
+            Doing::Machine {
+                tool,
+                machine,
+                grant,
+                input,
+            } => {
+                return Some(
+                    self.machine_card(b, tool, machine, grant, input, why, conversation)
+                        .await,
+                )
+            }
+            Doing::Tool { .. } => return None,
         };
         let by = self.conversing_by(b, prepared);
         let made = self
@@ -678,10 +690,12 @@ impl CrewHub {
             SuggestionState::Dismissed => ("dismissed", "dismissed your card; nothing was done"),
             SuggestionState::Open => return,
         };
-        let about = Action::from_suggestion(&s.action)
-            .ok()
-            .and_then(|a| Self::session_of(&a))
-            .map(|id| format!("session:{id}"));
+        let about = machine::about(&s.action).or_else(|| {
+            Action::from_suggestion(&s.action)
+                .ok()
+                .and_then(|a| Self::session_of(&a))
+                .map(|id| format!("session:{id}"))
+        });
         self.notice(
             conversation,
             about,

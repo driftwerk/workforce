@@ -364,7 +364,7 @@ async fn a_machine_unbinds_the_homes_boss_only_while_its_home_holds_it_and_takes
         // A decision call begun after that finds Act fully not in force
         // there, never a link to wait for.
         let after = crew
-            .relayed_decision_call(SARAH, "acme", "ALLOW?", Call::Request)
+            .relayed_decision_call(SARAH, "acme", "ALLOW?", Call::Request, None)
             .await
             .unwrap_err();
         assert_eq!(

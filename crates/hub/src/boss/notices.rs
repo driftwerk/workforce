@@ -351,7 +351,7 @@ fn named(view: &SessionView) -> String {
 }
 
 /// The session `id`, labelled `label`, as a boss reads it named.
-fn named_as(label: &str, id: Uuid) -> String {
+fn named_as(label: &str, id: impl std::fmt::Display) -> String {
     format!("“{label}” (session {id})")
 }
 
@@ -524,32 +524,56 @@ fn asked(view: &SessionView, q: &ItemQuestion, reply: Option<&str>, persons: boo
 
 /// The notice of `view`'s request `p`, a `class` step its boss decides.
 fn request_draft(view: &SessionView, p: &PendingApproval, class: Class) -> Draft {
-    let from = from_session(view.label());
-    let mut lines = vec![
-        format!(
-            "{} waits on your decision to allow a {} step ({}):",
-            named(view),
-            class.as_str().replace('_', " "),
-            p.tool
-        ),
-        quoted(&p.detail, &from),
-    ];
-    lines.extend(
-        p.why
-            .as_ref()
-            .map(|why| format!("Its engine says: {}", quoted(why, &from))),
-    );
-    lines.push(format!(
-        "Allow or deny it with crew.decide (request {}).",
-        p.id
-    ));
     Draft {
         kind: NoticeKind::Request,
         about: Some(about_session(view.id)),
         dedupe: format!("request:{}", p.id),
-        text: lines.join("\n"),
+        text: request_text(
+            &Asker {
+                named: named(view),
+                label: view.label(),
+            },
+            &p.tool,
+            &p.detail,
+            p.why.as_deref(),
+            class.as_str(),
+            p.id,
+        ),
         at: p.since,
     }
+}
+
+/// A session as a notice names it, and its label, which its own words are
+/// fenced as coming from.
+struct Asker<'a> {
+    named: String,
+    label: &'a str,
+}
+
+/// What a boss is told of a request, `approval`, of `asker` to run `tool`
+/// on `detail`, a `class` step, its engine saying `why`.
+fn request_text(
+    asker: &Asker<'_>,
+    tool: &str,
+    detail: &str,
+    why: Option<&str>,
+    class: &str,
+    approval: Uuid,
+) -> String {
+    let from = from_session(asker.label);
+    let mut lines = vec![
+        format!(
+            "{} waits on your decision to allow a {} step ({tool}):",
+            asker.named,
+            class.replace('_', " "),
+        ),
+        quoted(detail, &from),
+    ];
+    lines.extend(why.map(|why| format!("Its engine says: {}", quoted(why, &from))));
+    lines.push(format!(
+        "Allow or deny it with crew.decide (request {approval})."
+    ));
+    lines.join("\n")
 }
 
 /// What line message `m`, as its row now is, tells the boss `agent`.
@@ -564,13 +588,25 @@ fn line_draft(m: &LineMessage, agent: &str, standing: &LineStanding) -> Option<D
             NoticeKind::Asked,
             m.from_session(),
             format!("asked:{}", m.id),
-            line_asked(m, standing.persons),
+            line_asked(
+                &Asker {
+                    named: format!("“{}”", m.from.name),
+                    label: &m.from.name,
+                },
+                &OnLine {
+                    id: m.id,
+                    text: &m.text,
+                    details: m.details.as_deref(),
+                    chose: m.chose.as_deref(),
+                },
+                standing.persons,
+            ),
         ),
         (_, PartyKind::Manager) if from_agent => (
             NoticeKind::Delivery,
             m.to_session(),
             format!("delivery:{}:{}", m.id, m.delivery.as_str()),
-            delivery(m, undelivered(m.delivery)?),
+            delivery(&m.to.name, m.id, &m.text, undelivered(m.delivery)?),
         ),
         (LineKind::Tell | LineKind::Answer, PartyKind::You) if standing.runs_recipient => (
             NoticeKind::PersonElsewhere,
@@ -608,14 +644,22 @@ fn undelivered(d: Delivery) -> Option<&'static str> {
     }
 }
 
-fn line_asked(m: &LineMessage, persons: bool) -> String {
-    let from = from_session(&m.from.name);
+/// A message on a session's line, as a notice quotes it.
+struct OnLine<'a> {
+    id: Uuid,
+    text: &'a str,
+    details: Option<&'a str>,
+    chose: Option<&'a str>,
+}
+
+fn line_asked(asker: &Asker<'_>, m: &OnLine<'_>, persons: bool) -> String {
+    let from = from_session(asker.label);
     let mut lines = vec![
-        format!("“{}” asks you on its line (message {}):", m.from.name, m.id),
-        quoted(&m.text, &from),
+        format!("{} asks you on its line (message {}):", asker.named, m.id),
+        quoted(m.text, &from),
     ];
-    lines.extend(m.details.as_ref().map(|d| quoted(d, &from)));
-    lines.extend(m.chose.as_ref().map(|c| {
+    lines.extend(m.details.map(|d| quoted(d, &from)));
+    lines.extend(m.chose.map(|c| {
         format!(
             "If no answer comes in time, it goes ahead with: {}",
             quoted(c, &from)
@@ -625,12 +669,11 @@ fn line_asked(m: &LineMessage, persons: bool) -> String {
     lines.join("\n")
 }
 
-fn delivery(m: &LineMessage, why: &str) -> String {
+/// Your message `id` to `to`, saying `text`, never delivered for `why`.
+fn delivery(to: &str, id: Uuid, text: &str, why: &str) -> String {
     format!(
-        "Your message to “{}” (message {}) was not delivered: {why}. It said:\n{}",
-        m.to.name,
-        m.id,
-        quoted_own(&m.text, "you")
+        "Your message to “{to}” (message {id}) was not delivered: {why}. It said:\n{}",
+        quoted_own(text, "you")
     )
 }
 
@@ -660,6 +703,8 @@ fn charge_draft(c: &Charge, agent: &str, label: &str) -> Option<Draft> {
         at,
     })
 }
+
+pub(crate) mod machine;
 
 #[cfg(test)]
 mod tests;

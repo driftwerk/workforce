@@ -189,6 +189,45 @@ impl Call {
     }
 }
 
+/// The session's request a relayed decision is for, as its take hands it:
+/// what a home's boss that runs as one conversation is told of it, to
+/// decide with `crew.decide` while its call decides it too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Asking {
+    pub session: Uuid,
+    pub name: String,
+    pub approval: Uuid,
+    pub tool: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Desk's class of it ([`workforce_desk::computer::boss::Class`]).
+    pub class: String,
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
+impl Asking {
+    /// `view`'s request `p`, a `class` step, its secrets hidden.
+    pub(crate) fn of(
+        view: &workforce_desk::model::SessionView,
+        p: &workforce_desk::model::PendingApproval,
+        class: workforce_desk::computer::boss::Class,
+    ) -> Self {
+        let hidden = |t: &str| crate::redact::hide_secrets(t);
+        Self {
+            session: view.id,
+            name: view.label().to_string(),
+            approval: p.id,
+            tool: p.tool.clone(),
+            detail: hidden(&p.detail),
+            why: p.why.as_deref().map(hidden),
+            class: class.as_str().to_string(),
+            since: p.since,
+        }
+    }
+}
+
 /// The most notices for the person a machine keeps for one boss until its
 /// home takes them.
 const MOST_NOTES: usize = 16;
@@ -221,8 +260,8 @@ pub(crate) struct Outbox {
     /// When the home last said Act fully is in force for each, and what
     /// was spent.
     homes: HashMap<Key, Home>,
-    /// What waits to be taken, oldest first.
-    queued: HashMap<Key, VecDeque<(Uuid, String, Call)>>,
+    /// What waits to be taken, oldest first, with the request each is for.
+    queued: HashMap<Key, VecDeque<(Uuid, String, Call, Option<Asking>)>>,
     /// What each boss (`home/<agent>`) leaves to the person, oldest first,
     /// and whether a take handed it yet: each of its home's takes hands it
     /// until one says it was taken.
@@ -468,15 +507,17 @@ impl CrewHub {
     }
 
     /// One decision call by `boss` (`home/<agent>`), relayed from the home,
-    /// for a session of `group`, on `prompt`, for `call`: the text its model
-    /// answered at home, or why there is none. Its secrets are hidden
-    /// before it leaves. The caller bounds how long it waits.
+    /// for a session of `group`, on `prompt`, for `call` (`asking`, when
+    /// it is a request): the text its model answered at home, or why there
+    /// is none. Its secrets are hidden before it leaves. The caller bounds
+    /// how long it waits.
     pub(crate) async fn relayed_decision_call(
         &self,
         boss: &str,
         group: &str,
         prompt: &str,
         call: Call,
+        asking: Option<&Asking>,
     ) -> Result<String, Failed> {
         let prompt = crate::redact::hide_secrets(prompt);
         if prompt.chars().count() > MAX_PROMPT {
@@ -500,7 +541,7 @@ impl CrewHub {
                     code: Some(Code::Paced),
                 });
             }
-            q.push_back((id, prompt, call));
+            q.push_back((id, prompt, call, asking.cloned()));
             out.waiting.insert(id, (key, tx));
         }
         let _forget = Forget { crew: self, id };
@@ -617,7 +658,7 @@ impl CrewHub {
                 }
                 let mut handed = Vec::new();
                 while handed.len() < most {
-                    let Some((id, prompt, call)) =
+                    let Some((id, prompt, call, asking)) =
                         out.queued.get_mut(&key).and_then(VecDeque::pop_front)
                     else {
                         break;
@@ -627,6 +668,9 @@ impl CrewHub {
                         let mut d = json!({"decideId": id, "prompt": prompt});
                         if let Some(kind) = call.said() {
                             d["kind"] = json!(kind);
+                        }
+                        if let Some(a) = asking {
+                            d["asking"] = json!(a);
                         }
                         handed.push(d);
                     }
@@ -1174,6 +1218,16 @@ async fn take(
                 .notes_taken
                 .push(note.id);
         }
+    }
+    // Left to a boss that runs as one conversation: told it as a notice,
+    // to decide with `crew.decide`, while its call decides it too.
+    if o.runtime == workforce_common::oversight::Runtime::Conversation {
+        let asked: Vec<_> = decisions
+            .iter()
+            .filter_map(|d| serde_json::from_value::<Asking>(d["asking"].clone()).ok())
+            .map(|a| crate::boss::notices::machine::asking(machine, &a))
+            .collect();
+        crate::boss::notices::machine::record(&crew, &service, &o, &asked).await;
     }
     for d in decisions {
         let (Some(id), Some(prompt)) = (d["decideId"].as_str(), d["prompt"].as_str()) else {
