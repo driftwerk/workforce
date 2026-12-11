@@ -29,6 +29,7 @@ async fn hub_on(
     dir: &Path,
     pool: workforce_postgres::PostgresPool,
     gh: &wiremock::MockServer,
+    timing: Timing,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let uri = gh.uri();
     let (overseer, llm) = agent_configured(dir, "desk", OWN_WORDS, &[], |c| {
@@ -70,7 +71,7 @@ async fn hub_on(
         home: dir.to_path_buf(),
         ..Default::default()
     });
-    let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+    let crew = CrewHub::start(state, d.clone(), timing, CancellationToken::new());
     *crew.close_settle.lock() = chrono::Duration::zero();
     eventually("Desk to know it is unbound", async || {
         d.boss_unbound("desk").then_some(())
@@ -205,7 +206,7 @@ async fn a_plan_of_chained_tickets_runs_to_its_end_with_no_word_from_the_person(
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = github(2).await;
-        let (overseer, crew, d, llm) = hub_on(&base, pool, &gh).await;
+        let (overseer, crew, d, llm) = hub_on(&base, pool, &gh, FAST).await;
 
         // The person's plan: the logout page needs the login page done.
         let folder = base.to_string_lossy().into_owned();
@@ -450,7 +451,17 @@ async fn notices_wait_their_turn_and_the_persons_dm_words_come_with_them() {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = github(0).await;
-        let (overseer, crew, _d, llm) = hub_on(&base, pool, &gh).await;
+        // A turn is cut off after thirty crew minutes (3 s at FAST's
+        // 100 ms), and the first turn here is held 1.2 s: on a slow runner
+        // that turn ran past the cutoff, was retried with its notice back in
+        // front of the later ones, and the next turn carried all three. The
+        // cutoff isn't what this test is about, so its minute is long enough
+        // (cutoff 300 s) that no runner reaches it.
+        let calm = Timing {
+            minute: Duration::from_secs(10),
+            ..FAST
+        };
+        let (overseer, crew, _d, llm) = hub_on(&base, pool, &gh, calm).await;
         // The person answered in the DM (after the boss's own first words
         // there, its ask for their directives): the next turn has it.
         eventually("the boss's first words in its DM", async || {
