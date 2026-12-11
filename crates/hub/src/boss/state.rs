@@ -156,10 +156,14 @@ fn waiting(t: Tally) -> String {
 
 /// One conversation as the Floor shows it, known by its scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OnTheFloor {
     /// `main`, or the bossed group's key.
     pub scope: String,
+    /// Its first [`work::FLOOR_MAX`] items.
     pub work: Vec<ShownItem>,
+    /// The items past those.
+    pub more_work: usize,
     pub watches: Vec<ShownWatch>,
 }
 
@@ -266,7 +270,16 @@ async fn state_of(
         }
         eyre::Ok(conversations)
     };
-    match read.await {
+    answer(&agent, runtime, read.await)
+}
+
+/// The conversations read of the boss `agent`, running as `runtime`.
+fn answer<T: Serialize>(
+    agent: &str,
+    runtime: Runtime,
+    conversations: eyre::Result<Vec<T>>,
+) -> Response {
+    match conversations {
         Ok(conversations) => Json(json!({
             "agent": agent,
             "runtime": runtime.as_str(),
@@ -290,9 +303,12 @@ async fn work_shown(
     let read = async {
         let mut conversations = Vec::new();
         for c in theirs(&bosses, &person, &agent).await? {
+            let (work, more_work) =
+                work::shown(&bosses.store.items(c.id, false).await?, work::FLOOR_MAX);
             conversations.push(OnTheFloor {
                 scope: c.key.scope.clone(),
-                work: work::shown(&bosses.store.items(c.id, false).await?),
+                work,
+                more_work,
                 watches: bosses
                     .store
                     .watches(c.id)
@@ -304,15 +320,7 @@ async fn work_shown(
         }
         eyre::Ok(conversations)
     };
-    match read.await {
-        Ok(conversations) => Json(json!({
-            "agent": agent,
-            "runtime": runtime.as_str(),
-            "conversations": conversations,
-        }))
-        .into_response(),
-        Err(e) => failed(e),
-    }
+    answer(&agent, runtime, read.await)
 }
 
 async fn resume(

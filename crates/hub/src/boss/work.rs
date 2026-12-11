@@ -47,6 +47,9 @@ const TEXT_MAX: usize = 2_000;
 const SHOWN_MAX: usize = 300;
 /// The most closed items the list shows under one open parent: the latest.
 const CLOSED_SHOWN: usize = 5;
+/// The most items the Floor is shown of one list, in its order: past it, as
+/// an import can take a list, it is told how many more there are.
+pub const FLOOR_MAX: usize = 250;
 
 const DESCRIPTION: &str = "Your work list: what you owe the person, who holds each piece and what it waits on. It outlives your turns, restarts and compaction, it is given back to you whole after a compaction, and the person sees it on the Floor. Keep it as you decide, not afterwards. add an item (a goal with its tasks in order, a task, an ask of the person, a promise you made), update what changes (its state, holder, ticket, PR, watch, what it waits on, when it is due), done with evidence (the merged PR, the green run, the ticket's column) once you have checked it, drop what is no longer owed, list to read it. due_at brings the item back to you as a notice at that time.";
 
@@ -317,8 +320,7 @@ fn line(item: &WorkItem) -> String {
     .join(" · ")
 }
 
-/// `items` under the parent each stands under, in their order; an item
-/// whose parent isn't among them stands at the top, under `None`.
+/// `items` by the parent each stands under, `None` for the top.
 fn by_parent(items: &[WorkItem]) -> HashMap<Option<Uuid>, Vec<&WorkItem>> {
     let ids: HashSet<Uuid> = items.iter().map(|i| i.id).collect();
     let mut children: HashMap<Option<Uuid>, Vec<&WorkItem>> = HashMap::new();
@@ -402,32 +404,40 @@ pub struct ShownItem {
 }
 
 /// The list as the person's Floor shows it: what the boss is given of it
-/// ([`current`]), as a tree in its order.
-pub fn shown(items: &[WorkItem]) -> Vec<ShownItem> {
+/// ([`current`]), as a tree in its order, cut after `max` items; and how
+/// many more there are.
+pub fn shown(items: &[WorkItem], max: usize) -> (Vec<ShownItem>, usize) {
     fn under(
         parent: Option<Uuid>,
         children: &HashMap<Option<Uuid>, Vec<&WorkItem>>,
+        room: &mut usize,
     ) -> Vec<ShownItem> {
         children
             .get(&parent)
             .into_iter()
             .flatten()
-            .map(|item| ShownItem {
-                kind: item.kind,
-                title: item.title.clone(),
-                detail: clip(&item.detail, SHOWN_MAX),
-                state: item.state,
-                holder: (&item.holder).into(),
-                ticket: item.ticket.clone(),
-                pr: item.pr.clone(),
-                waits_on: item.waits_on.clone(),
-                due_at: item.due_at,
-                evidence: item.evidence.as_deref().map(|e| clip(e, SHOWN_MAX)),
-                children: under(Some(item.id), children),
+            .map_while(|item| {
+                *room = room.checked_sub(1)?;
+                Some(ShownItem {
+                    kind: item.kind,
+                    title: item.title.clone(),
+                    detail: clip(&item.detail, SHOWN_MAX),
+                    state: item.state,
+                    holder: (&item.holder).into(),
+                    ticket: item.ticket.clone(),
+                    pr: item.pr.clone(),
+                    waits_on: item.waits_on.as_deref().map(|w| clip(w, SHOWN_MAX)),
+                    due_at: item.due_at,
+                    evidence: item.evidence.as_deref().map(|e| clip(e, SHOWN_MAX)),
+                    children: under(Some(item.id), children, room),
+                })
             })
             .collect()
     }
-    under(None, &by_parent(&current(items)))
+    let current = current(items);
+    let mut room = max;
+    let tree = under(None, &by_parent(&current), &mut room);
+    (tree, current.len() - (max - room))
 }
 
 /// What the boss is given of its list: every open item, and the latest

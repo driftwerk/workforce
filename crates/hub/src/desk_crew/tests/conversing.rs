@@ -940,10 +940,22 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
             ended_at: None,
             outcome: None,
         };
-        assert!(matches!(
-            store.open_watch(&watch, 50).await.unwrap(),
-            Opened::New(_)
-        ));
+        let ended = Watch {
+            id: Uuid::new_v4(),
+            number: Some(13),
+            run_id: None,
+            ..watch.clone()
+        };
+        for w in [&watch, &ended] {
+            assert!(matches!(
+                store.open_watch(w, 50).await.unwrap(),
+                Opened::New(_)
+            ));
+        }
+        assert!(store
+            .cancel_watch(anns.id, ended.id, "not needed")
+            .await
+            .unwrap());
         for bearer in [ann_jwt.clone(), ann_desk.clone()] {
             let (status, read) = ask("GET", work_path(), Some(bearer)).await;
             assert_eq!(status, StatusCode::OK, "{read}");
@@ -973,17 +985,19 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
                             }
                         ]
                     }],
+                    "moreWork": 0,
                     "watches": [{
                         "kind": "pr", "repo": "acme/web", "number": 12, "branch": null,
                         "untilMerged": true, "note": "Start the docs once it merges",
                         "dueAt": null, "expiresAt": watch.expires_at, "failures": 0
                     }]
                 }]),
-                "Ann's open work, its latest closed under an open goal, and her watch: {read}"
+                "Ann's open work, its latest closed under an open goal, and her open watch: {read}"
             );
             let said = read.to_string();
-            for id in [anns.id, bobs.id, goal.id, held.id, watch.id] {
+            for id in [anns.id, bobs.id, goal.id, held.id, watch.id, ended.id] {
                 assert!(!said.contains(&id.to_string()), "no id in {said}");
+                assert!(!said.contains(&id.simple().to_string()), "no id in {said}");
             }
             assert!(!said.contains("9876543"), "no run id in {said}");
         }
