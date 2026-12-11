@@ -785,7 +785,30 @@ impl CrewHub {
 
     /// The person's `answer` to waiting item `i`: to its session, in reply
     /// to what it waits on when that was its message, and the item closed.
+    ///
+    /// The item is closed first, as answered: once the answer is the
+    /// person's own message in the session, the crew's tick reads it as
+    /// them settling it there and closes the item with that, in its own
+    /// words and a line of its own. If the answer doesn't go, it reopens.
     pub(super) async fn answer_wait(&self, i: &OpenItem, answer: &str) -> Result<(), String> {
+        let store = self.desk.store();
+        let why = format!("You answered: {answer}");
+        match store.item_close(i.id, ClosedBy::Person, &why).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err("It is closed already.".into()),
+            Err(e) => return Err(format!("Desk couldn't close it, so nothing was sent: {e}")),
+        }
+        let sent = self.send_wait_answer(i, answer).await;
+        if sent.is_err() {
+            if let Err(e) = store.item_reopen(i.id).await {
+                tracing::warn!(item = %i.id, error = %e, "reopening a waiting item whose answer didn't go failed");
+            }
+        }
+        sent
+    }
+
+    /// `answer` to the session waiting item `i` waits on.
+    async fn send_wait_answer(&self, i: &OpenItem, answer: &str) -> Result<(), String> {
         let refused = |e: workforce_desk::LineError| match e {
             workforce_desk::LineError::Refused(r) => r.to_string(),
             workforce_desk::LineError::Desk(e) => format!("Desk couldn't send it: {e}"),
@@ -810,11 +833,6 @@ impl CrewHub {
             }
             (None, None) => return Err("Its session is gone.".into()),
         }
-        self.desk
-            .store()
-            .item_close(i.id, ClosedBy::Person, &format!("You answered: {answer}"))
-            .await
-            .map_err(|e| format!("The answer went, but the item didn't close: {e}"))?;
         Ok(())
     }
 
