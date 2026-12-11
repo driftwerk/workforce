@@ -745,6 +745,27 @@ impl DeskStore {
             .collect()
     }
 
+    /// Closes `boss`'s items not closed whose key starts with `prefix`: how
+    /// many. Read on the boss's open items alone, so it is cheap to ask
+    /// often.
+    pub async fn item_close_of_boss_key_prefix(
+        &self,
+        boss: &str,
+        prefix: &str,
+        by: ClosedBy,
+        why: &str,
+    ) -> Result<u64> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .execute(
+                "UPDATE boss_open_items SET state = 'closed', closed_at = now(), changed_at = now(), \
+                 closed_by = $3, closed_why = $4 \
+                 WHERE boss = $1 AND state <> 'closed' AND left(dedupe_key, length($2)) = $2",
+                &[&boss, &prefix, &by.as_str(), &why],
+            )
+            .await?)
+    }
+
     /// Closes every boss's item not closed whose key starts with `prefix`
     /// (the stalls a restart forgot): how many.
     pub async fn item_close_of_key_prefix(

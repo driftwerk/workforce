@@ -1221,7 +1221,7 @@ pub fn work_usage_of(
     rows: Vec<workforce_common::work_use::WorkUseRow>,
     now: DateTime<Utc>,
 ) -> WorkUsageView {
-    use workforce_common::work_use::{fold, Work};
+    use workforce_common::work_use::{fold, WorkKind};
     let day_from = now - Duration::hours(24);
     let day: Vec<_> = rows.iter().filter(|r| r.at >= day_from).cloned().collect();
     let day = fold(day);
@@ -1229,13 +1229,7 @@ pub fn work_usage_of(
         .into_iter()
         .map(|week| {
             let today = day.iter().find(|d| d.work == week.work).cloned();
-            let kind = Work {
-                key: week.work.clone(),
-                label: String::new(),
-                agent_id: String::new(),
-                allowed: Default::default(),
-            }
-            .kind();
+            let kind = WorkKind::of(&week.work);
             WorkUsage {
                 work: week.work.clone(),
                 label: week.label.clone(),

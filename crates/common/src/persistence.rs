@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::{AuditEntry, AuditOutcome};
@@ -482,6 +482,19 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS idx_work_use_work_at ON work_use(work, at);
              CREATE INDEX IF NOT EXISTS idx_work_use_payer_at ON work_use(payer, at);
              CREATE INDEX IF NOT EXISTS idx_work_use_agent_at ON work_use(agent_id, at);",
+        )?;
+        // Mirrors telemetry V037: the plan guard's readings and resumes.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS plan_readings (
+                 key TEXT PRIMARY KEY,
+                 plan TEXT NOT NULL,
+                 windows TEXT NOT NULL,
+                 observed_us INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS work_resumes (
+                 work TEXT PRIMARY KEY,
+                 resumed_us INTEGER NOT NULL
+             );",
         )?;
         // Mirrors telemetry V022: a call recorded again under its ledger key
         // (a durable round collected after a restart) is kept once.
@@ -1247,6 +1260,98 @@ impl SqliteStore {
             |row| row.get(0),
         )?;
         Ok(u32::try_from(hours).unwrap_or(0))
+    }
+
+    /// Keep `reading` as its key's, unless a later one is kept.
+    pub fn keep_plan_reading(&self, reading: &crate::usage::PlanReading) -> Result<()> {
+        self.conn
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?
+            .execute(
+                "INSERT INTO plan_readings (key, plan, windows, observed_us) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (key) DO UPDATE SET plan = excluded.plan, windows = excluded.windows,
+                     observed_us = excluded.observed_us
+                 WHERE excluded.observed_us > plan_readings.observed_us",
+                params![
+                    reading.key,
+                    reading.plan.as_str(),
+                    serde_json::to_string(&reading.windows)?,
+                    reading.at.timestamp_micros(),
+                ],
+            )?;
+        Ok(())
+    }
+
+    /// The readings kept under any of `keys`.
+    pub fn plan_readings(&self, keys: &[String]) -> Result<Vec<crate::usage::PlanReading>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        let mut stmt = conn
+            .prepare("SELECT key, plan, windows, observed_us FROM plan_readings WHERE key = ?1")?;
+        let mut readings = Vec::new();
+        for key in keys {
+            let rows = stmt.query_map(params![key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (key, plan, windows, at) = row?;
+                readings.extend(plan_reading(key, &plan, &windows, at));
+            }
+        }
+        Ok(readings)
+    }
+
+    /// The person let `work` go on at `at`, unless a later resume is kept.
+    pub fn keep_work_resumed(&self, work: &str, at: DateTime<Utc>) -> Result<()> {
+        self.conn
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?
+            .execute(
+                "INSERT INTO work_resumes (work, resumed_us) VALUES (?1, ?2)
+                 ON CONFLICT (work) DO UPDATE SET resumed_us = excluded.resumed_us
+                 WHERE excluded.resumed_us > work_resumes.resumed_us",
+                params![work, at.timestamp_micros()],
+            )?;
+        Ok(())
+    }
+
+    /// When the person last let `work` go on.
+    pub fn work_resumed(&self, work: &str) -> Result<Option<DateTime<Utc>>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        let at: Option<i64> = conn
+            .query_row(
+                "SELECT resumed_us FROM work_resumes WHERE work = ?1",
+                params![work],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(at.and_then(DateTime::from_timestamp_micros))
+    }
+
+    /// Delete the plan readings and resumes kept before `before`.
+    pub fn prune_plan_guard(&self, before: DateTime<Utc>) -> Result<usize> {
+        let before = before.timestamp_micros();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        Ok(conn.execute(
+            "DELETE FROM plan_readings WHERE observed_us < ?1",
+            params![before],
+        )? + conn.execute(
+            "DELETE FROM work_resumes WHERE resumed_us < ?1",
+            params![before],
+        )?)
     }
 
     /// Delete what background work used before `before`.
@@ -4602,6 +4707,21 @@ fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
     })
 }
 
+/// A kept plan reading's row, unless it can't be read.
+fn plan_reading(
+    key: String,
+    plan: &str,
+    windows: &str,
+    at_micros: i64,
+) -> Option<crate::usage::PlanReading> {
+    Some(crate::usage::PlanReading {
+        key,
+        plan: crate::usage::PlanKind::parse(plan)?,
+        windows: serde_json::from_str(windows).ok()?,
+        at: DateTime::from_timestamp_micros(at_micros)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5371,6 +5491,13 @@ mod tests {
             children,
             (1, 1),
             "a pruned task's rounds and tool calls go with it"
+        );
+    }
+
+    #[test]
+    fn plan_readings_and_resumes_keep_the_newest() {
+        crate::telemetry::conformance::plan_readings_and_resumes_keep_the_newest(
+            &SqliteStore::in_memory().unwrap(),
         );
     }
 

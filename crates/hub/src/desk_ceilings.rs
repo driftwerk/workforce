@@ -44,6 +44,10 @@ impl Ceilings for DeskCeilings {
     fn plan_pause_at(&self) -> Option<f64> {
         self.desk.plan_pause_at()
     }
+
+    fn plan_coordinate_past(&self) -> Option<bool> {
+        self.desk.plan_coordinate_past()
+    }
 }
 
 /// The hub's agents' use for the desk's totals: the money they spent (a

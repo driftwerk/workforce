@@ -17,6 +17,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
+use workforce_common::work_use::Work;
+
+use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, PauseWhy};
 use super::{work, Bosses};
 
@@ -49,8 +52,14 @@ pub(crate) trait Hands: Send + Sync {
     async fn context(&self, c: &Conversation) -> Result<Value>;
     async fn kept_context(&self, c: &Conversation) -> Result<Option<Value>>;
     async fn keep_context(&self, c: &Conversation, mark: &Value) -> Result<()>;
-    /// Runs a turn of `c` on `input`.
-    async fn run(&self, c: &Conversation, input: &str) -> Ended;
+    /// What `c`'s next round runs within, or that its plan limit or budget
+    /// holds it, which was said ([`super::limit::Limits::before_round`]).
+    async fn before_round(&self, c: &Conversation) -> Result<Round>;
+    /// The conversations whose limit's pause is over and lifted now
+    /// ([`super::limit::Limits::sweep`]).
+    async fn lifted(&self) -> Vec<Uuid>;
+    /// Runs a turn of `c` on `input`, within `work`.
+    async fn run(&self, c: &Conversation, input: &str, work: Work) -> Ended;
     /// Gives `text` to `c`'s own turn running here, known as `external_id`
     /// once taken; whether it went in.
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
@@ -159,10 +168,17 @@ impl Runner {
         self.hands.ready().await;
         let store = self.bosses.store.as_ref();
         for c in store.lapsed().await? {
-            if let Some(pause) = &c.pause {
-                store.resume(c.id, &[pause.why]).await?;
+            match &c.pause {
+                Some(pause) if PAUSES.contains(&pause.why) => continue,
+                Some(pause) => {
+                    store.resume(c.id, &[pause.why]).await?;
+                }
+                None => {}
             }
             self.wake(c.id);
+        }
+        for id in self.hands.lifted().await {
+            self.wake(id);
         }
         let skipping = self.due_failing.lock().clone();
         let due = work::tell_due(store, DUE_PER_SWEEP, &skipping).await?;
@@ -246,22 +262,35 @@ impl Runner {
             if c.pause.is_some() {
                 return Ok(true);
             }
+            // Weighed first: what a crossing of the limit tells the boss is
+            // in this round.
+            let work = match self.hands.before_round(&c).await {
+                Ok(Round::Run(work)) => work,
+                Ok(Round::Held) => return Ok(true),
+                Err(e) => {
+                    self.failed(&c, &format!("its plan limit couldn't be read: {e:#}"))
+                        .await?;
+                    return Ok(false);
+                }
+            };
             let pending = store.pending(id, ROUND_NOTICES).await?;
             if pending.is_empty() {
                 return Ok(true);
             }
-            if !self.turn(&c, &pending, gives).await? {
+            if !self.turn(&c, &pending, gives, work).await? {
                 return Ok(false);
             }
         }
     }
 
-    /// One turn of `c` on `pending`; whether its notices were kept.
+    /// One turn of `c` on `pending`, within `work`; whether its notices
+    /// were kept.
     async fn turn(
         &self,
         c: &Conversation,
         pending: &[Notice],
         gives: &tokio::sync::Mutex<Gives>,
+        work: Work,
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
         let mark = self.hands.context(c).await?;
@@ -280,7 +309,7 @@ impl Runner {
             follow_ups: Vec::new(),
         };
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
-        let ended = self.hands.run(c, &input).await;
+        let ended = self.hands.run(c, &input, work).await;
         let gives = std::mem::take(&mut *gives.lock().await);
         for id in std::iter::once(&turn).chain(&gives.follow_ups) {
             match &ended {
@@ -306,19 +335,28 @@ impl Runner {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
             }
             Ended::Cut | Ended::Unrun => {}
-            Ended::Failed(error) => {
-                tracing::warn!(conversation = %c.id, error, "a boss conversation's turn failed");
-                let failures = store.failed(c.id, error).await?;
-                let until = Utc::now() + chrono::Duration::from_std(backoff(failures))?;
-                store.pause(c.id, PauseWhy::Failing, Some(until)).await?;
-                if failures == SAY_FAILING_AT {
-                    self.hands
-                        .say(c, format!("I'm failing to run: {error}"))
-                        .await;
-                }
-            }
+            // A turn refused for a spent plan pauses until its reset, said as
+            // that, never as failing.
+            Ended::Failed(_) if matches!(self.hands.before_round(c).await, Ok(Round::Held)) => {}
+            Ended::Failed(error) => self.failed(c, error).await?,
         }
         Ok(matches!(ended, Ended::Kept { .. }))
+    }
+
+    /// `c`'s turn failed with `error`: it waits longer each time, and the
+    /// person is told once it keeps failing.
+    async fn failed(&self, c: &Conversation, error: &str) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        tracing::warn!(conversation = %c.id, error, "a boss conversation's turn failed");
+        let failures = store.failed(c.id, error).await?;
+        let until = Utc::now() + chrono::Duration::from_std(backoff(failures))?;
+        store.pause(c.id, PauseWhy::Failing, Some(until)).await?;
+        if failures == SAY_FAILING_AT {
+            self.hands
+                .say(c, format!("I'm failing to run: {error}"))
+                .await;
+        }
+        Ok(())
     }
 
     /// Gives as many of `pending` as one round holds to `give`; those it

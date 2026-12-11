@@ -40,6 +40,16 @@ pub struct Window {
     pub minutes: u32,
 }
 
+/// A plan's windows as read at `at`, kept under `key`: a login, or the
+/// plan's account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanReading {
+    pub key: String,
+    pub plan: PlanKind,
+    pub windows: Vec<Window>,
+    pub at: DateTime<Utc>,
+}
+
 /// Claude's five-hour window, in minutes.
 pub const FIVE_HOUR: u32 = 300;
 /// Claude's weekly window, in minutes.
