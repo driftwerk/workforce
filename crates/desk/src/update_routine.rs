@@ -27,7 +27,7 @@ use crate::update_write::{capitalised, EventKind, Said, SessionLink};
 pub fn is_routine(d: &BossDecision) -> bool {
     match d.kind {
         DecisionKind::Acted => d.important.is_none() && !is_close(d),
-        DecisionKind::LeftAlone => true,
+        DecisionKind::LeftAlone | DecisionKind::Refused => true,
         DecisionKind::Escalated | DecisionKind::Undone => false,
     }
 }
@@ -316,7 +316,7 @@ pub fn told<'a>(
             (DecisionKind::Acted, true, _) => listed.push(d),
             (DecisionKind::Acted, false, Decided::All) => every.push(d),
             (DecisionKind::Acted, false, _) => routine.push(d),
-            (DecisionKind::Escalated | DecisionKind::Undone, _, _) => {}
+            (DecisionKind::Escalated | DecisionKind::Undone | DecisionKind::Refused, _, _) => {}
         }
     }
     Told {

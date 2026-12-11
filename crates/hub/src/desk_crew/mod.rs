@@ -37,6 +37,7 @@ mod cadence_tool;
 mod checkpoint;
 mod closing;
 pub(crate) mod context;
+pub(crate) mod conversing;
 pub(crate) mod decide;
 mod decisions;
 mod deliver;
@@ -247,8 +248,8 @@ pub struct CrewHub {
     /// ([`shared_budget`]): one Act fully budget across them all.
     machine_spent: Mutex<shared_budget::Machines>,
     /// The overseers the tools were last set up for, by agent: each one's
-    /// scope and level.
-    tooled: Mutex<HashMap<String, (Scope, String)>>,
+    /// scope, level and runtime.
+    tooled: Mutex<HashMap<String, (Scope, Level, Runtime)>>,
     /// Ask the sync loop to look again now (a config was saved).
     poke: tokio::sync::Notify,
     /// How many syncs have run ([`Self::tooled`]).
@@ -1279,7 +1280,7 @@ impl CrewHub {
                 .into_iter()
                 .find(|(s, _)| s.agent_id == service.agent_id)
                 .is_none_or(|(_, o)| {
-                    self.tooled.lock().get(id) == Some(&(o.scope, o.level.as_str().to_string()))
+                    self.tooled.lock().get(id) == Some(&(o.scope, o.level, o.runtime))
                 })
         };
         let mut synced = self.synced.subscribe();
@@ -1936,6 +1937,10 @@ impl Crew for CrewHub {
         Box::pin(self.me().perform_with(&action, by, &order))
             .await
             .map(drop)
+    }
+
+    async fn answered(&self, suggestion: &Suggestion) {
+        self.card_answered(suggestion).await;
     }
 
     /// The needs of `person`, else of the person whose Desk this is, as the

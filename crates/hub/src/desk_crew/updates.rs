@@ -230,7 +230,9 @@ impl Batch {
             .decisions
             .into_iter()
             .filter(|d| match d.kind {
-                DecisionKind::LeftAlone | DecisionKind::Undone => now(EventKind::Routine),
+                DecisionKind::LeftAlone | DecisionKind::Undone | DecisionKind::Refused => {
+                    now(EventKind::Routine)
+                }
                 DecisionKind::Escalated => now(EventKind::NeedsYou),
                 DecisionKind::Acted if update::is_close(d) => now(EventKind::Finished),
                 DecisionKind::Acted => {
