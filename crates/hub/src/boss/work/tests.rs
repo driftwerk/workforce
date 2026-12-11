@@ -1,0 +1,872 @@
+use std::sync::Arc;
+
+use chrono::{Duration, SubsecRound, Utc};
+use serde_json::{json, Value};
+use uuid::Uuid;
+use workforce_agent::runner::CURRENT_SESSION_ID;
+use workforce_agent::tools::{Tool, ToolResult};
+
+use super::*;
+use crate::boss::store::{MemoryBossStore, NoticeState};
+use crate::boss::BossKey;
+
+async fn conversation(store: &dyn BossStore) -> Conversation {
+    store
+        .ensure(
+            Uuid::new_v4(),
+            &BossKey::main("desk", format!("kingsley-{}", Uuid::new_v4().simple())),
+        )
+        .await
+        .unwrap()
+}
+
+async fn call_as(
+    store: &Arc<dyn BossStore>,
+    agent: &str,
+    session: Option<Uuid>,
+    input: Value,
+) -> ToolResult {
+    let tool = WorkTool::new(Arc::clone(store), agent);
+    match session {
+        Some(id) => CURRENT_SESSION_ID
+            .scope(id.to_string(), tool.execute(input))
+            .await
+            .unwrap(),
+        None => tool.execute(input).await.unwrap(),
+    }
+}
+
+/// What the boss is told of a call: its result, or why it was refused.
+async fn call(store: &Arc<dyn BossStore>, c: &Conversation, input: Value) -> (bool, String) {
+    let r = call_as(store, "desk", Some(c.id), input).await;
+    let said = match r.success {
+        true => r.output.as_str().unwrap_or_default().to_string(),
+        false => r.error.unwrap_or_default(),
+    };
+    (r.success, said)
+}
+
+async fn titled(store: &dyn BossStore, c: &Conversation, title: &str) -> WorkItem {
+    store
+        .items(c.id, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.title == title)
+        .unwrap_or_else(|| panic!("no item {title:?}"))
+}
+
+fn item(conversation: Uuid, title: &str, parent: Option<Uuid>, position: i32) -> WorkItem {
+    let now = Utc::now().trunc_subsecs(6);
+    WorkItem {
+        title: title.into(),
+        parent,
+        position,
+        ..blank(Uuid::new_v4(), conversation, now, now)
+    }
+}
+
+/// The 15.1 shape: a goal with three chained tasks, kept to the end.
+pub(super) async fn a_goal_is_kept_to_its_end(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({
+            "action": "add", "kind": "goal", "title": "Ship A, B and C in order",
+            "detail": "Merge each when green.",
+            "tasks": [{ "title": "A" }, { "title": "B", "ticket": "DW-2" }, { "title": "C" }]
+        }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    let goal = titled(store.as_ref(), &c, "Ship A, B and C in order").await;
+    let a = titled(store.as_ref(), &c, "A").await;
+    let b = titled(store.as_ref(), &c, "B").await;
+    assert_eq!(goal.kind, ItemKind::Goal);
+    assert_eq!(
+        (
+            a.parent,
+            a.position,
+            a.kind,
+            b.position,
+            b.ticket.as_deref()
+        ),
+        (Some(goal.id), 0, ItemKind::Task, 1, Some("DW-2"))
+    );
+
+    let session = Uuid::new_v4();
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": a.id.to_string(), "state": "doing", "holder": format!("session:{session}"), "pr": "driftwerk/workforce#10" }),
+    )
+    .await;
+    assert!(
+        ok && said.contains(&format!("held by session {session}")),
+        "{said}"
+    );
+
+    let (ok, said) = call(&store, &c, json!({ "action": "list" })).await;
+    assert!(ok, "{said}");
+    let (g, first, last) = (
+        said.find("- “Ship A, B and C in order” [open] goal")
+            .unwrap(),
+        said.find("  - “A” [doing] task").unwrap(),
+        said.find("  - “C” [open] task").unwrap(),
+    );
+    assert!(g < first && first < last, "{said}");
+    assert!(
+        said.contains("PR driftwerk/workforce#10") && said.contains("4 open"),
+        "{said}"
+    );
+
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": a.id.to_string() }),
+    )
+    .await;
+    assert!(
+        !ok && said.contains("evidence"),
+        "a task is done only with evidence: {said}"
+    );
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": a.id.to_string(), "state": "done" }),
+    )
+    .await;
+    assert!(!ok && said.contains("action done"), "{said}");
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": goal.id.to_string(), "evidence": "all merged" }),
+    )
+    .await;
+    assert!(
+        !ok && said.contains("Still open under") && said.contains("“B”"),
+        "{said}"
+    );
+
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": a.id.to_string(), "evidence": "PR #10 merged, checks green" }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    assert!(said.contains("Next under its goal: “B”"), "{said}");
+    let a = titled(store.as_ref(), &c, "A").await;
+    assert_eq!(a.state, ItemState::Done);
+    assert_eq!(a.evidence.as_deref(), Some("PR #10 merged, checks green"));
+    assert!(a.done_at.is_some());
+
+    let (ok, said) = call(&store, &c, json!({ "action": "list" })).await;
+    assert!(
+        ok && said.contains("“A” [done]") && said.contains("shown by: PR #10 merged"),
+        "a goal's closed task shows beside the rest: {said}"
+    );
+
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "drop", "id": goal.id.to_string(), "why": "The person called it off." }),
+    )
+    .await;
+    assert!(ok && said.contains("And the 2 open under it."), "{said}");
+    for t in ["B", "C"] {
+        assert_eq!(
+            titled(store.as_ref(), &c, t).await.state,
+            ItemState::Dropped
+        );
+    }
+    assert_eq!(
+        titled(store.as_ref(), &c, "A").await.state,
+        ItemState::Done,
+        "what was done stays done"
+    );
+    let (_, said) = call(&store, &c, json!({ "action": "list" })).await;
+    assert_eq!(said, "Your work list is empty.");
+    let (_, said) = call(&store, &c, json!({ "action": "list", "all": true })).await;
+    assert!(said.contains("why: The person called it off."), "{said}");
+
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": goal.id.to_string(), "state": "open" }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    let goal = titled(store.as_ref(), &c, "Ship A, B and C in order").await;
+    assert_eq!(
+        (goal.state, goal.evidence, goal.done_at),
+        (ItemState::Open, None, None)
+    );
+}
+
+pub(super) async fn what_is_refused_is_said(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let (_, _) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "kind": "goal", "title": "G", "tasks": [{ "title": "T" }] }),
+    )
+    .await;
+    let goal = titled(store.as_ref(), &c, "G").await;
+    let task = titled(store.as_ref(), &c, "T").await;
+    for (input, says) in [
+        (json!({ "action": "nope" }), "action is"),
+        (json!({ "action": "add" }), "title"),
+        (json!({ "action": "add", "title": "  " }), "can't be empty"),
+        (
+            json!({ "action": "add", "title": "x", "kind": "chore" }),
+            "kind is",
+        ),
+        (
+            json!({ "action": "add", "title": "x", "holder": "someone" }),
+            "holder is",
+        ),
+        (
+            json!({ "action": "add", "title": "x", "due_at": "at four" }),
+            "due_at is",
+        ),
+        (
+            json!({ "action": "add", "title": "x", "tasks": [{ "title": "y" }] }),
+            "goal's",
+        ),
+        (
+            json!({ "action": "add", "title": "x", "parent": Uuid::new_v4().to_string() }),
+            "No item",
+        ),
+        (
+            json!({ "action": "add", "title": "x".repeat(201) }),
+            "at most 200",
+        ),
+        (
+            json!({ "action": "update", "id": goal.id.to_string() }),
+            "Say what changes",
+        ),
+        (json!({ "action": "update", "id": "seven" }), "is an id"),
+        (
+            json!({ "action": "update", "id": goal.id.to_string(), "parent": task.id.to_string() }),
+            "under itself",
+        ),
+        (json!({ "action": "done" }), "Say which item"),
+        (
+            json!({ "action": "add", "title": "x", "tasks": (0..51).map(|n| json!({ "title": n.to_string() })).collect::<Vec<_>>() }),
+            "tasks are a goal's",
+        ),
+        (
+            json!({ "action": "add", "kind": "goal", "title": "x", "tasks": (0..51).map(|n| json!({ "title": n.to_string() })).collect::<Vec<_>>() }),
+            "at most 50 tasks",
+        ),
+        (
+            json!({ "action": "add", "title": "x", "watch": Uuid::new_v4().to_string() }),
+            "No watch",
+        ),
+    ] {
+        let (ok, said) = call(&store, &c, input.clone()).await;
+        assert!(!ok && said.contains(says), "{input}: {said}");
+    }
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": task.id.to_string(), "ticket": "DW-9" }),
+    )
+    .await;
+    assert!(ok);
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": task.id.to_string(), "ticket": null }),
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(
+        titled(store.as_ref(), &c, "T").await.ticket,
+        None,
+        "null clears it"
+    );
+
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "title": "  two\n lines  " }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    titled(store.as_ref(), &c, "two lines").await;
+
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "title": "Q", "kind": "promise" }),
+    )
+    .await;
+    assert!(ok);
+    let q = titled(store.as_ref(), &c, "Q").await;
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": q.id.to_string() }),
+    )
+    .await;
+    assert!(ok, "a promise is done without evidence");
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": q.id.to_string(), "kind": "task" }),
+    )
+    .await;
+    assert!(
+        !ok && said.contains("reopen it to change its kind"),
+        "a done item's kind stays, so done's evidence rule holds: {said}"
+    );
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "drop", "id": q.id.to_string() }),
+    )
+    .await;
+    assert!(!ok && said.contains("is done"), "{said}");
+    assert_eq!(titled(store.as_ref(), &c, "Q").await.state, ItemState::Done);
+
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "kind": "goal", "title": "H", "tasks": [{ "title": "U" }] }),
+    )
+    .await;
+    assert!(ok);
+    let h = titled(store.as_ref(), &c, "H").await;
+    let u = titled(store.as_ref(), &c, "U").await;
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": u.id.to_string(), "evidence": "merged" }),
+    )
+    .await;
+    assert!(ok);
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": h.id.to_string(), "evidence": "all merged" }),
+    )
+    .await;
+    assert!(ok);
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": u.id.to_string(), "state": "open" }),
+    )
+    .await;
+    assert!(
+        !ok && said.contains("“H” is done: reopen it first"),
+        "nothing open stays under a closed goal: {said}"
+    );
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": h.id.to_string(), "parent": u.id.to_string() }),
+    )
+    .await;
+    assert!(!ok, "{said}");
+
+    let other = conversation(store.as_ref()).await;
+    let (ok, said) = call(
+        &store,
+        &other,
+        json!({ "action": "done", "id": task.id.to_string(), "evidence": "x" }),
+    )
+    .await;
+    assert!(
+        !ok && said.contains("No item"),
+        "another conversation's item: {said}"
+    );
+    let r = call_as(&store, "lattice", Some(c.id), json!({ "action": "list" })).await;
+    assert!(!r.success, "another agent's conversation");
+    let r = call_as(&store, "desk", None, json!({ "action": "list" })).await;
+    assert!(!r.success, "a turn that isn't a boss conversation's");
+
+    let full = conversation(store.as_ref()).await;
+    for n in 0..OPEN_MAX - 1 {
+        store
+            .add_item(&item(full.id, &format!("item {n}"), None, n as i32))
+            .await
+            .unwrap();
+    }
+    let (ok, said) = call(
+        &store,
+        &full,
+        json!({ "action": "add", "kind": "goal", "title": "G", "tasks": [{ "title": "T" }] }),
+    )
+    .await;
+    assert!(!ok && said.contains("at most 200"), "{said}");
+    let (ok, said) = call(
+        &store,
+        &full,
+        json!({ "action": "add", "title": "the last one" }),
+    )
+    .await;
+    assert!(ok, "{said}");
+}
+
+/// A time a couple of seconds from now, as the boss writes one, and a wait
+/// until it has passed.
+fn soon() -> (String, std::time::Duration) {
+    (
+        (Utc::now() + Duration::seconds(3)).to_rfc3339(),
+        std::time::Duration::from_millis(3_200),
+    )
+}
+
+pub(super) async fn a_due_item_comes_back_once(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "title": "x", "due_at": when(Utc::now() - Duration::minutes(1)) }),
+    )
+    .await;
+    assert!(!ok && said.contains("passed"), "{said}");
+    let (due, wait) = soon();
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "kind": "promise", "title": "Check the deploy", "due_at": due }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "title": "Later", "due_at": when(Utc::now() + Duration::hours(1)) }),
+    )
+    .await;
+    assert!(ok);
+    let item = titled(store.as_ref(), &c, "Check the deploy").await;
+    assert!(
+        tell_due(store.as_ref(), 10).await.unwrap().is_empty(),
+        "not before its time"
+    );
+    tokio::time::sleep(wait).await;
+
+    let (one, two) = tokio::join!(tell_due(store.as_ref(), 10), tell_due(store.as_ref(), 10));
+    let told: Vec<(Uuid, i64)> = one.unwrap().into_iter().chain(two.unwrap()).collect();
+    assert_eq!(told.len(), 1, "once, however many sweep: {told:?}");
+    assert_eq!(told[0].0, c.id);
+    assert!(tell_due(store.as_ref(), 10).await.unwrap().is_empty());
+    let pending = store.pending(c.id, 40).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let n = &pending[0];
+    assert_eq!(
+        (n.notice.kind, n.state, n.notice.about.clone()),
+        (
+            NoticeKind::Due,
+            NoticeState::Pending,
+            Some(format!("item:{}", item.id))
+        )
+    );
+    assert!(
+        n.notice.text.contains("“Check the deploy”"),
+        "{}",
+        n.notice.text
+    );
+
+    let (due, wait) = soon();
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": item.id.to_string(), "due_at": due }),
+    )
+    .await;
+    assert!(ok);
+    tokio::time::sleep(wait).await;
+    assert_eq!(
+        tell_due(store.as_ref(), 10).await.unwrap().len(),
+        1,
+        "a new time comes back again"
+    );
+
+    let (due, wait) = soon();
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": item.id.to_string(), "due_at": due }),
+    )
+    .await;
+    assert!(ok);
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": item.id.to_string() }),
+    )
+    .await;
+    assert!(ok, "a promise is done without evidence");
+    tokio::time::sleep(wait).await;
+    assert!(
+        tell_due(store.as_ref(), 10).await.unwrap().is_empty(),
+        "a closed item never comes back"
+    );
+}
+
+pub(super) async fn the_list_is_given_again_whole(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let (ok, _) = call(&store, &c, json!({ "action": "add", "kind": "goal", "title": "G", "tasks": [{ "title": "A" }, { "title": "B" }] })).await;
+    assert!(ok);
+    let (ok, _) = call(&store, &c, json!({ "action": "add", "title": "Gone" })).await;
+    assert!(ok);
+    let a = titled(store.as_ref(), &c, "A").await;
+    let gone = titled(store.as_ref(), &c, "Gone").await;
+    call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": a.id.to_string(), "evidence": "merged" }),
+    )
+    .await;
+    call(
+        &store,
+        &c,
+        json!({ "action": "drop", "id": gone.id.to_string() }),
+    )
+    .await;
+
+    assert_eq!(
+        regive(store.as_ref(), &c).await.unwrap(),
+        None,
+        "nothing owed"
+    );
+    store.set_reseed(c.id, true).await.unwrap();
+    let c = store.conversation(c.id).await.unwrap().unwrap();
+    let block = regive(store.as_ref(), &c).await.unwrap().expect("owed");
+    assert!(block.starts_with("[Your work list, whole"), "{block}");
+    for shown in ["“G” [open] goal", "“A” [done] task", "“B” [open] task"] {
+        assert!(block.contains(shown), "{shown}: {block}");
+    }
+    assert!(!block.contains("Gone"), "{block}");
+    assert!(
+        store.conversation(c.id).await.unwrap().unwrap().reseed,
+        "owed until the round that carries it is kept"
+    );
+}
+
+#[test]
+fn a_tree_keeps_its_order_and_an_orphan_stands_at_the_top() {
+    let c = Uuid::new_v4();
+    let goal = item(c, "goal", None, 0);
+    let second = item(c, "second", Some(goal.id), 1);
+    let first = WorkItem {
+        detail: "two\nlines".into(),
+        ..item(c, "first", Some(goal.id), 0)
+    };
+    let orphan = item(c, "orphan", Some(Uuid::new_v4()), 0);
+    let shown = render(&[goal.clone(), first, second, orphan]);
+    let lines: Vec<&str> = shown.lines().collect();
+    assert!(lines[0].starts_with("- “goal”"), "{shown}");
+    assert!(lines[1].starts_with("  - “first”"), "{shown}");
+    assert_eq!(lines[2], "    two lines");
+    assert!(lines[3].starts_with("  - “second”"), "{shown}");
+    assert!(lines[4].starts_with("- “orphan”"), "{shown}");
+}
+
+#[test]
+fn an_open_goal_shows_only_its_latest_closed_items() {
+    let c = Uuid::new_v4();
+    let goal = item(c, "goal", None, 0);
+    let now = Utc::now();
+    let closed = (0..CLOSED_SHOWN + 2).map(move |n| WorkItem {
+        state: ItemState::Done,
+        done_at: Some(now + Duration::minutes(n as i64)),
+        ..item(c, &format!("done {n}"), Some(goal.id), n as i32)
+    });
+    let open = item(c, "open", Some(goal.id), 99);
+    let items: Vec<WorkItem> = std::iter::once(goal)
+        .chain(closed)
+        .chain(std::iter::once(open))
+        .collect();
+    let shown: Vec<String> = current(&items).into_iter().map(|i| i.title).collect();
+    assert_eq!(shown.len(), 1 + CLOSED_SHOWN + 1, "{shown:?}");
+    assert!(
+        !shown.contains(&"done 0".to_string()) && !shown.contains(&"done 1".to_string()),
+        "{shown:?}"
+    );
+    let long = WorkItem {
+        detail: "d".repeat(TEXT_MAX),
+        evidence: Some("e".repeat(TEXT_MAX)),
+        state: ItemState::Done,
+        ..item(c, "long", None, 0)
+    };
+    assert!(render(&[long]).chars().count() < 3 * SHOWN_MAX);
+}
+
+#[test]
+fn a_due_notice_is_one_per_item_and_time() {
+    let check = item(Uuid::new_v4(), "check", None, 0);
+    let at = Utc::now();
+    assert_eq!(due_notice(&check, at).dedupe, due_notice(&check, at).dedupe);
+    assert_ne!(
+        due_notice(&check, at).dedupe,
+        due_notice(&check, at + Duration::minutes(5)).dedupe
+    );
+    assert_eq!(due_notice(&check, at).at, at);
+    assert!(
+        due_notice(&check, at).text.contains("<<<OWN_DATA_"),
+        "its item is fenced as the boss's own data"
+    );
+}
+
+mod memory {
+    use super::*;
+
+    macro_rules! contract {
+        ($($name:ident),+) => {$(
+            #[tokio::test]
+            async fn $name() {
+                super::$name(Arc::new(MemoryBossStore::default())).await;
+            }
+        )+};
+    }
+
+    contract!(
+        a_goal_is_kept_to_its_end,
+        what_is_refused_is_said,
+        a_due_item_comes_back_once,
+        the_list_is_given_again_whole
+    );
+}
+
+#[cfg(feature = "postgres")]
+mod postgres {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use workforce_desk::assignment::Assignment;
+    use workforce_desk::crew::{By, Party};
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    use workforce_desk::plan::{Draft, DraftTicket};
+    use workforce_desk::NewPlan;
+    use workforce_postgres::test_support::with_test_pool;
+
+    use super::*;
+    use crate::boss::store::postgres::PostgresBossStore;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn postgres_keeps_the_work_list() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&ran);
+        with_test_pool(PostgresBossStore::build_pool, |pool| async move {
+            let store: Arc<dyn BossStore> =
+                Arc::new(PostgresBossStore::with_pool(pool).await.expect("store"));
+            a_goal_is_kept_to_its_end(Arc::clone(&store)).await;
+            what_is_refused_is_said(Arc::clone(&store)).await;
+            a_due_item_comes_back_once(Arc::clone(&store)).await;
+            the_list_is_given_again_whole(store).await;
+            reached.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert!(
+            ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
+            "the Postgres test body ran"
+        );
+    }
+
+    /// The 1 Dec shape of a classic boss: an ask, a promise with its
+    /// chase, a proposed plan of two tickets, and an order a session holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn classic_state_is_brought_over_once() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&ran);
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = crate::desk_crew::tests::desk(pool, dir.path()).await;
+            let folder = dir.path().to_string_lossy().into_owned();
+            d.store()
+                .item_open(&NewItem::ask(
+                    "desk",
+                    OpenKind::Ask,
+                    None,
+                    "Which branch should the fix go on?\nmain is frozen today.",
+                ))
+                .await
+                .unwrap();
+            d.store()
+                .item_open(&NewItem::ask(
+                    "allan",
+                    OpenKind::Ask,
+                    None,
+                    "Not this boss's",
+                ))
+                .await
+                .unwrap();
+            let chase = (Utc::now() + Duration::hours(2)).trunc_subsecs(6);
+            d.store()
+                .item_open(&NewItem {
+                    done_when: Some("merged".into()),
+                    due_at: Some(chase),
+                    dedupe_key: "promise:pr-620".into(),
+                    ..NewItem::ask(
+                        "desk",
+                        OpenKind::Promise,
+                        None,
+                        "I'll tell you when PR #620 merges",
+                    )
+                })
+                .await
+                .unwrap();
+            let plan = d
+                .propose_plan(
+                    NewPlan {
+                        draft: Draft {
+                            goal: "Make the suite green".into(),
+                            tickets: ["Fix the flaky test", "Turn the check back on"]
+                                .into_iter()
+                                .map(|title| DraftTicket {
+                                    title: title.into(),
+                                    folder: folder.clone(),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                        },
+                        board: None,
+                        parallel: None,
+                        engine: workforce_desk::engine::Engine::Claude,
+                        group: None,
+                        budget: None,
+                        result: None,
+                        goal_ticket: None,
+                    },
+                    &Party::manager("desk", "Desk"),
+                    &By::manager("desk", "Desk", "Sam asked for a green suite."),
+                )
+                .await
+                .unwrap();
+            let session = Uuid::new_v4();
+            d.store()
+                .assignment_reserve(&Assignment::new("desk", session, "Rebase onto main"), None)
+                .await
+                .unwrap();
+
+            let classic = Classic::read(&d, "desk").await.unwrap();
+            let store = MemoryBossStore::default();
+            let c = conversation(&store).await;
+            assert_eq!(import(&store, &c, &classic).await.unwrap(), 6);
+            let items = store.items(c.id, false).await.unwrap();
+            assert_eq!(items.len(), 6, "{items:#?}");
+            let by = |title: &str| items.iter().find(|i| i.title == title).unwrap();
+
+            let ask = by("Which branch should the fix go on?");
+            assert_eq!(
+                (ask.kind, ask.state, &ask.holder, ask.waits_on.as_deref()),
+                (
+                    ItemKind::Ask,
+                    ItemState::Waiting,
+                    &Holder::Person,
+                    Some("the person's answer")
+                )
+            );
+            assert!(
+                ask.detail.contains("main is frozen today."),
+                "{}",
+                ask.detail
+            );
+            let promise = by("I'll tell you when PR #620 merges");
+            assert_eq!(
+                (promise.kind, &promise.holder, promise.due_at),
+                (ItemKind::Promise, &Holder::Boss, Some(chase))
+            );
+            assert!(promise.detail.contains("Done when: merged"));
+            let goal = by("Make the suite green");
+            assert_eq!(
+                (goal.kind, goal.state, goal.source.clone()),
+                (
+                    ItemKind::Goal,
+                    ItemState::Waiting,
+                    Some(format!("plan:{}", plan.summary.plan.id))
+                )
+            );
+            assert_eq!(
+                goal.waits_on.as_deref(),
+                Some("the person's approval of the plan")
+            );
+            let tasks: Vec<&WorkItem> =
+                items.iter().filter(|i| i.parent == Some(goal.id)).collect();
+            assert_eq!(
+                tasks
+                    .iter()
+                    .map(|t| (t.title.as_str(), t.position))
+                    .collect::<Vec<_>>(),
+                [("Fix the flaky test", 0), ("Turn the check back on", 1)]
+            );
+            assert!(tasks
+                .iter()
+                .all(|t| t.ticket.is_some() && t.kind == ItemKind::Task));
+            let order = by("Rebase onto main");
+            assert_eq!(
+                (order.state, &order.holder),
+                (ItemState::Doing, &Holder::Session(session))
+            );
+            assert!(!items.iter().any(|i| i.title == "Not this boss's"));
+            let c = store.conversation(c.id).await.unwrap().unwrap();
+            assert!(c.reseed, "the list is owed whole to its first turn");
+            assert!(regive(&store, &c)
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("Make the suite green"));
+
+            store.set_reseed(c.id, false).await.unwrap();
+            assert_eq!(import(&store, &c, &classic).await.unwrap(), 0, "once");
+            assert!(!store.conversation(c.id).await.unwrap().unwrap().reseed);
+            store.mark_imported(c.id).await.unwrap();
+            let c = store.conversation(c.id).await.unwrap().unwrap();
+            d.store()
+                .item_open(&NewItem::ask("desk", OpenKind::Ask, None, "Asked later"))
+                .await
+                .unwrap();
+            let later = Classic::read(&d, "desk").await.unwrap();
+            assert_eq!(
+                import(&store, &c, &later).await.unwrap(),
+                0,
+                "not once it is marked"
+            );
+
+            with_test_pool(PostgresBossStore::build_pool, |pool| async move {
+                let store = PostgresBossStore::with_pool(pool).await.expect("store");
+                let c = conversation(&store).await;
+                let (one, two) =
+                    tokio::join!(import(&store, &c, &classic), import(&store, &c, &classic));
+                assert!(one.is_ok() && two.is_ok(), "{one:?} {two:?}");
+                let items = store.items(c.id, false).await.unwrap();
+                assert_eq!(items.len(), 6, "two replicas at once, one copy");
+                let goal = items.iter().find(|i| i.kind == ItemKind::Goal).unwrap();
+                assert_eq!(
+                    items.iter().filter(|i| i.parent == Some(goal.id)).count(),
+                    2
+                );
+                assert_eq!(import(&store, &c, &classic).await.unwrap(), 0);
+                reached.store(true, Ordering::SeqCst);
+            })
+            .await;
+        })
+        .await;
+        assert!(
+            ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
+            "the Postgres test body ran"
+        );
+    }
+
+    #[test]
+    fn an_import_names_the_same_ids_every_time() {
+        let c = Uuid::new_v4();
+        let classic = Classic {
+            assignments: vec![Assignment::new("desk", Uuid::new_v4(), "Rebase\nthen push")],
+            ..Classic::default()
+        };
+        let now = Utc::now();
+        let (one, two) = (work_of(c, &classic, now), work_of(c, &classic, now));
+        assert_eq!(one, two);
+        assert_eq!(one[0].title, "Rebase");
+        assert_eq!(one[0].detail, "Rebase\nthen push");
+        assert_ne!(work_of(Uuid::new_v4(), &classic, now)[0].id, one[0].id);
+    }
+}
