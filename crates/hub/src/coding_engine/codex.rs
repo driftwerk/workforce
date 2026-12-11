@@ -39,7 +39,7 @@ use crate::mcp_turn::{ClientTimeout, LocalMcp, RoundTools};
 use crate::subscription::limits::{codex_limit_reached, codex_limit_text};
 use crate::subscription::{write_back, AuthJson, Login, RefreshError, TokenRefresher, VaultSlot};
 use crate::vault::Vault;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub const LABEL: &str = "codex";
 pub const API_LABEL: &str = "codex_api";
@@ -266,7 +266,8 @@ impl RoundHome {
 
     /// Whether the workspace a thread recorded here worked in may be gone: a
     /// home on this host outlives its workspace, while a scope's home is new
-    /// exactly when its scope is.
+    /// exactly when its scope is. A contained round's workspace is empty, so
+    /// its thread never depended on it.
     fn outlived(&self, sandbox: &dyn CodingSandbox) -> bool {
         matches!(self, Self::Local { .. }) && sandbox.fresh()
     }
@@ -359,12 +360,212 @@ async fn sweep(sandbox: &dyn CodingSandbox, dir: &Path, first: Option<&std::io::
     }
 }
 
+/// Where Codex keeps a home's threads, each in a rollout file of its own.
+const SESSIONS_DIR: &str = "sessions";
+
+impl RoundHome {
+    /// The thread its rounds go on in, where the hub reads it itself: in a
+    /// home on this host.
+    fn rollout(&self) -> Option<Rollout> {
+        match self {
+            Self::Local { dir, .. } => Some(Rollout { home: dir.clone() }),
+            Self::Remote(_) => None,
+        }
+    }
+}
+
+/// A session's thread in its home on this host: the rollout Codex goes on
+/// in, with the thread id and the usage beside it that the next round
+/// resumes from, put back together so a fresh home goes on in it as its
+/// own.
+pub(crate) struct Rollout {
+    home: PathBuf,
+}
+
+impl Rollout {
+    /// The thread of session `id`'s contained rounds in `sandbox`, on a hub
+    /// keeping their homes under `data_dir`; `None` for rounds on the coding
+    /// worker, whose scope's keyed home keeps it.
+    pub(crate) fn of(sandbox: &dyn CodingSandbox, id: Uuid, data_dir: &Path) -> Option<Self> {
+        RoundHome::new(
+            sandbox.placement().is_some(),
+            Continuity::Session { id, resume: true },
+            &session_home_root(data_dir),
+        )
+        .rollout()
+    }
+
+    /// The thread the home's rounds left, and its rollout when Codex wrote
+    /// one.
+    async fn found(&self) -> Result<Option<(String, PathBuf)>> {
+        let thread = match tokio::fs::read_to_string(self.home.join(THREAD_FILE)).await {
+            Ok(thread) => thread.trim().to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).wrap_err("reading the codex thread id"),
+        };
+        match thread.is_empty() {
+            true => Ok(None),
+            false => Ok(self.located(&thread).await?.map(|path| (thread, path))),
+        }
+    }
+
+    /// Where the rollout of `thread` is in the home, wherever Codex filed it.
+    async fn located(&self, thread: &str) -> Result<Option<PathBuf>> {
+        let (sessions, name) = (self.home.join(SESSIONS_DIR), format!("{thread}.jsonl"));
+        tokio::task::spawn_blocking(move || rollout_in(&sessions, &name))
+            .await?
+            .wrap_err("looking for the codex rollout")
+    }
+
+    /// The thread the home's rounds left and how long its rollout is now,
+    /// when it has one.
+    async fn sized(&self) -> Option<(String, u64)> {
+        let (thread, path) = self.found().await.ok().flatten()?;
+        let size = tokio::fs::metadata(&path).await.ok()?.len();
+        Some((thread, size))
+    }
+
+    /// Whether the thread compacted itself since `before`: the rollout's
+    /// thread and length then. A thread other than that one is read whole.
+    async fn compacted_since(&self, before: Option<&(String, u64)>) -> bool {
+        let read = async {
+            let Some((thread, path)) = self.found().await? else {
+                return Ok(false);
+            };
+            let from = before
+                .filter(|(was, _)| *was == thread)
+                .map_or(0, |(_, size)| *size);
+            let mut file = tokio::fs::File::open(&path).await?;
+            file.seek(std::io::SeekFrom::Start(from)).await?;
+            let mut added = Vec::new();
+            file.read_to_end(&mut added).await?;
+            Ok::<_, eyre::Report>(compacted_in(&added))
+        };
+        read.await.unwrap_or_else(|e| {
+            warn!(target: "codex", error = %format!("{e:#}"), "whether the codex thread compacted itself couldn't be read");
+            false
+        })
+    }
+}
+
+#[async_trait]
+impl crate::agent_turn::kept::TranscriptFile for Rollout {
+    async fn size(&self) -> Result<Option<u64>> {
+        match self.found().await? {
+            Some((_, path)) => Ok(Some(tokio::fs::metadata(&path).await?.len())),
+            None => Ok(None),
+        }
+    }
+
+    async fn read(&self, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        let Some((_, path)) = self.found().await? else {
+            return Ok(None);
+        };
+        let bytes = tokio::fs::read(&path)
+            .await
+            .wrap_err_with(|| format!("reading {}", path.display()))?;
+        match bytes.len() > max_bytes {
+            true => Err(eyre!("{} is longer than {max_bytes} bytes", path.display())),
+            false => Ok(Some(bytes)),
+        }
+    }
+
+    /// The rollout in its place, then what the thread has used, then the
+    /// thread itself, which a round resumes only once all is there.
+    async fn write(&self, bytes: &[u8]) -> Result<()> {
+        let thread = thread_of(bytes).ok_or_else(|| eyre!("the kept rollout names no thread"))?;
+        let path = match self.located(&thread).await? {
+            Some(path) => path,
+            None => self
+                .home
+                .join(SESSIONS_DIR)
+                .join(format!("rollout-{thread}.jsonl")),
+        };
+        write_shared(&path, bytes).await?;
+        let used = ThreadUsage {
+            thread: thread.clone(),
+            used: used_in(bytes),
+        };
+        write_shared(&self.home.join(USAGE_FILE), serde_json::to_string(&used)?).await?;
+        write_shared(&self.home.join(THREAD_FILE), &thread).await
+    }
+
+    fn shown(&self) -> String {
+        self.home.join(SESSIONS_DIR).display().to_string()
+    }
+}
+
+/// The file under `dir` whose name ends `name`, at any depth.
+fn rollout_in(dir: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    entries
+        .map(|entry| {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            match kind.is_dir() {
+                true => rollout_in(&entry.path(), name),
+                false => Ok((kind.is_file()
+                    && entry.file_name().to_string_lossy().ends_with(name))
+                .then(|| entry.path())),
+            }
+        })
+        .find_map(Result::transpose)
+        .transpose()
+}
+
+/// A rollout's lines that are records, each parsed.
+fn records(rollout: &[u8]) -> impl DoubleEndedIterator<Item = serde_json::Value> + '_ {
+    rollout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+
+/// The thread a rollout records: its opening `session_meta`'s id, which
+/// names a file, so one that would name anything else is none.
+fn thread_of(rollout: &[u8]) -> Option<String> {
+    records(rollout)
+        .next()
+        .filter(|record| record["type"] == "session_meta")?
+        .pointer("/payload/id")?
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .map(str::to_string)
+}
+
+/// What a rollout's thread has used in all: its last token count's total,
+/// as a round's `turn.completed` reports it.
+fn used_in(rollout: &[u8]) -> Usage {
+    records(rollout)
+        .rev()
+        .find(|record| record["payload"]["type"] == "token_count")
+        .and_then(|record| {
+            record
+                .pointer("/payload/info/total_token_usage")
+                .map(Usage::of)
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a stretch of a rollout records the thread compacting itself.
+fn compacted_in(rollout: &[u8]) -> bool {
+    records(rollout).any(|record| record["type"] == "compacted")
+}
+
 /// Write a file the hub-local runner's user can read and Codex can write
 /// beside: the directory and file are group-accessible, nothing wider. The
 /// content lands in a fresh file that is renamed over the target, so a file
 /// the runner's user rewrote on an earlier turn (Codex persists its project
 /// trust in `config.toml`) never blocks the next turn's write.
-async fn write_shared(path: &Path, content: &str) -> Result<()> {
+async fn write_shared(path: &Path, content: impl AsRef<[u8]>) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| eyre!("{} has no parent", path.display()))?;
@@ -380,7 +581,7 @@ async fn write_shared(path: &Path, content: &str) -> Result<()> {
         #[cfg(unix)]
         options.mode(0o660);
         let mut file = options.open(&staged).await?;
-        file.write_all(content.as_bytes()).await?;
+        file.write_all(content.as_ref()).await?;
         file.sync_all().await?;
         drop(file);
         #[cfg(unix)]
@@ -643,13 +844,9 @@ impl Usage {
         }
     }
 
-    fn from_event(event: &serde_json::Value) -> Self {
-        let count = |key: &str| {
-            event
-                .pointer(&format!("/usage/{key}"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-        };
+    /// The totals a `usage` object reports.
+    fn of(usage: &serde_json::Value) -> Self {
+        let count = |key: &str| usage[key].as_u64().unwrap_or(0);
         Self {
             input: count("input_tokens"),
             cached: count("cached_input_tokens"),
@@ -691,7 +888,7 @@ impl StreamGrammar for ThreadCapture {
                 self.item_completed(event)
             }
             Some("turn.completed") => {
-                self.used = Some(Usage::from_event(event));
+                self.used = Some(Usage::of(&event["usage"]));
                 self.failure = None;
                 self.completed = true;
                 let usage = self.usage();
@@ -1039,7 +1236,7 @@ impl CodexEngine {
         let remote = placement.is_some();
         let keeps_home = matches!(round.continuity, Continuity::Session { .. });
         let asks_resume = matches!(round.continuity, Continuity::Session { resume: true, .. })
-            && !home.outlived(sandbox);
+            && (self.policy == CodexPolicy::Contained || !home.outlived(sandbox));
         let resume_thread = match asks_resume {
             true => home
                 .read(sandbox, THREAD_FILE)
@@ -1277,10 +1474,12 @@ impl CodexEngine {
 
     /// Run `round` on Codex in `sandbox` on `login`, contained to answering:
     /// a one-shot completion, or one round of an agent turn served `tools`
-    /// and shown `images`. Returns the result, unpriced.
+    /// and shown `images`, its thread's home on this host kept under
+    /// `data_dir` when one is given. Returns the result, unpriced.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn drive_contained(
         subscriptions: &crate::hub_core::subscriptions::SharedSubscriptions,
+        data_dir: Option<&Path>,
         sandbox: &dyn CodingSandbox,
         round: &CodingRound,
         login: &Login,
@@ -1289,22 +1488,26 @@ impl CodexEngine {
         cancel: Option<CancellationToken>,
         progress: Option<tokio::sync::mpsc::Sender<ProgressEvent>>,
     ) -> Result<CliRoundResult> {
-        Self::contained(subscriptions.codex().clone())
-            .drive(
-                sandbox,
-                round,
-                Credential::of_login(login)?,
-                RoundAids {
-                    refresher: subscriptions.chatgpt().refresher(),
-                    gh_token: None,
-                    tools,
-                    images,
-                },
-                cancel,
-                progress,
-            )
-            .await
-            .map(|driven| driven.result)
+        let engine = Self::contained(subscriptions.codex().clone());
+        match data_dir {
+            Some(data_dir) => engine.with_data_dir(data_dir),
+            None => engine,
+        }
+        .drive(
+            sandbox,
+            round,
+            Credential::of_login(login)?,
+            RoundAids {
+                refresher: subscriptions.chatgpt().refresher(),
+                gh_token: None,
+                tools,
+                images,
+            },
+            cancel,
+            progress,
+        )
+        .await
+        .map(|driven| driven.result)
     }
 
     /// Run one round on `credential` in `sandbox`: its home written, a
@@ -1341,6 +1544,7 @@ impl CodexEngine {
             (Some(tools), None) => Some(tools.serve_local().await?),
             _ => None,
         };
+        let rollout = home.rollout();
         let prepared = self
             .prepare(
                 sandbox,
@@ -1379,6 +1583,11 @@ impl CodexEngine {
                 login: credential.into_login(),
             });
         }
+        let rollout = rollout.filter(|_| keeps_home);
+        let before = match (&rollout, resumed) {
+            (Some(rollout), true) => rollout.sized().await,
+            _ => None,
+        };
         let start = Instant::now();
         let grammar = ThreadCapture::shaped(self.policy.shape(), used_before);
         let run = match progress {
@@ -1414,14 +1623,21 @@ impl CodexEngine {
                 record_thread(&home, sandbox, thread, run.capture.used).await?;
             }
             let last_message = home.read(sandbox, LAST_MESSAGE_FILE).await?;
-            Ok::<_, eyre::Report>(result_of(
-                run,
-                &model,
-                resumed,
-                last_message,
-                round.timeout,
-                start.elapsed(),
-            ))
+            let compacted = match &rollout {
+                Some(rollout) => rollout.compacted_since(before.as_ref()).await,
+                None => false,
+            };
+            Ok::<_, eyre::Report>(CliRoundResult {
+                compacted,
+                ..result_of(
+                    run,
+                    &model,
+                    resumed,
+                    last_message,
+                    round.timeout,
+                    start.elapsed(),
+                )
+            })
         }
         .await;
         if let Credential::Login { login, .. } = &credential {
@@ -2025,6 +2241,69 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
             result.completion,
             Completion::Failed,
             "a clean exit that said nothing and finished no turn is not a result"
+        );
+    }
+
+    #[test]
+    fn a_rollout_names_its_thread_its_usage_in_all_and_its_compactions() {
+        let meta = |id: &str| {
+            serde_json::json!({"type": "session_meta", "payload": {"id": id}}).to_string()
+        };
+        let count = |input: u64| {
+            serde_json::json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": input, "cached_input_tokens": 5, "output_tokens": 3}
+            }}})
+            .to_string()
+        };
+        let compacted =
+            serde_json::json!({"type": "compacted", "payload": {"message": "so far"}}).to_string();
+        let rollout = [meta("019a-c1"), count(10), "not json".into(), count(40)].join("\n");
+
+        assert_eq!(thread_of(rollout.as_bytes()).as_deref(), Some("019a-c1"));
+        assert_eq!(
+            used_in(rollout.as_bytes()),
+            Usage {
+                input: 40,
+                cached: 5,
+                cache_write: 0,
+                output: 3
+            },
+            "the last count is the thread's whole"
+        );
+        assert!(!compacted_in(rollout.as_bytes()));
+        assert!(compacted_in(format!("{rollout}\n{compacted}\n").as_bytes()));
+        assert_eq!(used_in(meta("t").as_bytes()), Usage::default());
+        for named in ["../escape", "a/b", ""] {
+            assert_eq!(thread_of(meta(named).as_bytes()), None, "{named:?}");
+        }
+        assert_eq!(
+            thread_of(count(1).as_bytes()),
+            None,
+            "a rollout opens on its thread"
+        );
+    }
+
+    #[test]
+    fn a_rollout_is_found_by_its_thread_wherever_codex_filed_it() {
+        let sessions = tempfile::tempdir().unwrap();
+        let dated = sessions.path().join("2026/12/11");
+        std::fs::create_dir_all(&dated).unwrap();
+        std::fs::write(dated.join("rollout-2026-12-11T10-00-00-thr-a.jsonl"), "").unwrap();
+        std::fs::write(sessions.path().join("rollout-thr-b.jsonl"), "").unwrap();
+
+        assert_eq!(
+            rollout_in(sessions.path(), "thr-a.jsonl").unwrap(),
+            Some(dated.join("rollout-2026-12-11T10-00-00-thr-a.jsonl"))
+        );
+        assert_eq!(
+            rollout_in(sessions.path(), "thr-b.jsonl").unwrap(),
+            Some(sessions.path().join("rollout-thr-b.jsonl"))
+        );
+        assert_eq!(rollout_in(sessions.path(), "thr-c.jsonl").unwrap(), None);
+        assert_eq!(
+            rollout_in(&sessions.path().join("none"), "thr-a.jsonl").unwrap(),
+            None,
+            "a home whose rounds wrote no thread yet"
         );
     }
 

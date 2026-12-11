@@ -23,7 +23,7 @@ use workforce_common::session::{EngineSlot, Session};
 use workforce_common::subscription::Served;
 
 use super::conversation::{answered, opening, Conversation, Transcript};
-use super::kept::{Kept, TranscriptKeeper};
+use super::kept::{transcript_file, Kept, TranscriptKeeper};
 use super::round::{continued, drain, Round, RoundEnd, RoundInput};
 use super::{model_id, spec, tools_model, CliKind, Oversight, RouteMiss, ANSWER_RESERVE};
 use crate::claude_code::{ClaudeCodeResult, Completion};
@@ -56,8 +56,12 @@ is `mcp__workforce__a_b`. Load a tool's schema with ToolSearch before you first 
 pub struct AgentTurnRig {
     /// Where Claude Code turns run.
     launcher: Arc<dyn SandboxLauncher>,
-    /// The hub's remote coding worker, where Codex turns alone run.
+    /// The hub's remote coding worker, where Codex turns run but a boss's
+    /// one conversation's on a Desk hub ([`super::codex_here`]).
     codex_worker: Option<Arc<dyn SandboxLauncher>>,
+    /// The hub's data directory, under which Codex turns seated on this
+    /// host keep their homes.
+    data_dir: PathBuf,
     rotation: RotationPolicy,
     /// How long a turn's keyed home outlives its last turn on a worker.
     home_ttl: Duration,
@@ -106,6 +110,7 @@ impl AgentTurnRig {
     pub fn new(
         launcher: Arc<dyn SandboxLauncher>,
         codex_worker: Option<Arc<dyn SandboxLauncher>>,
+        data_dir: PathBuf,
         rotation: RotationPolicy,
         home_ttl: Duration,
         idle_release: Duration,
@@ -113,6 +118,7 @@ impl AgentTurnRig {
         Self {
             launcher,
             codex_worker,
+            data_dir,
             rotation,
             home_ttl,
             seat_wait: SeatWait::default(),
@@ -153,7 +159,7 @@ impl AgentTurnRig {
         self
     }
 
-    /// Whether the rig seats Codex turns: on the hub's coding worker only.
+    /// Whether the rig seats every Codex turn, on the hub's coding worker.
     pub(crate) fn has_codex_worker(&self) -> bool {
         self.codex_worker.is_some()
     }
@@ -165,14 +171,16 @@ impl AgentTurnRig {
         self
     }
 
-    /// Where `cli`'s turns are seated: Codex's only on the remote coding
-    /// worker, as its patch tool has no switch.
-    fn launcher(&self, cli: CliKind) -> Result<Arc<dyn SandboxLauncher>, String> {
+    /// Where `cli`'s turns are seated: Codex's on the remote coding worker,
+    /// as its patch tool has no switch, else on this host when the turn may
+    /// run `here` in Codex's read-only sandbox ([`super::codex_here`]).
+    fn launcher(&self, cli: CliKind, here: bool) -> Result<Arc<dyn SandboxLauncher>, String> {
         match cli {
             CliKind::ClaudeCode => Ok(Arc::clone(&self.launcher)),
             CliKind::Codex => self
                 .codex_worker
                 .clone()
+                .or_else(|| here.then(|| Arc::clone(&self.launcher)))
                 .ok_or_else(|| codex::WORKER_ONLY.to_string()),
         }
     }
@@ -502,7 +510,8 @@ impl AgentTurnRig {
             Ok(login) => login,
             Err(no_login) => return Ok(unserved(SubscriptionError::NoLogin(no_login).to_string())),
         };
-        let launcher = match self.launcher(turn.cli) {
+        let here = conversation.is_some_and(|c| super::codex_here(service, c.session));
+        let launcher = match self.launcher(turn.cli, here) {
             Ok(launcher) => launcher,
             Err(reason) => return Ok(unserved(reason)),
         };
@@ -668,10 +677,15 @@ impl AgentTurnRig {
             kept,
             conversation.and_then(|c| c.session.engine_slot(turn.cli.slot_key())),
         ) {
-            (Some((session, keeper)), Some(slot)) => keeper
-                .restore(session, turn.cli, &slot, sandbox.as_ref())
-                .await
-                .wrap_err("the conversation's transcript couldn't be put back")?,
+            (Some((session, keeper)), Some(slot)) => {
+                match transcript_file(turn.cli, sandbox.as_ref(), &slot, &self.data_dir) {
+                    Some(file) => keeper
+                        .restore(session, turn.cli, &slot, file.as_ref())
+                        .await
+                        .wrap_err("the conversation's transcript couldn't be put back")?,
+                    None => false,
+                }
+            }
             _ => false,
         };
         let mut transcript = Transcript::of(
@@ -707,6 +721,7 @@ impl AgentTurnRig {
                 tools: tools.as_ref(),
                 transcript: &transcript,
                 pinned_effort: conversation.and_then(|c| c.session.claude_chat_effort()),
+                data_dir: &self.data_dir,
                 deadline,
                 #[cfg(test)]
                 program: self.programs.get(&turn.cli),
@@ -787,16 +802,24 @@ impl AgentTurnRig {
                 tally.compacted,
             )
         });
-        if let (Some((session, keeper)), Some(answered)) = (kept, &slot) {
-            let outgrown = keeper
-                .keep(session, turn.cli, answered, sandbox.as_ref())
-                .await
-                .wrap_err("the conversation's transcript couldn't be kept")?
-                == Kept::Outgrown;
-            if outgrown {
-                tracing::warn!(agent = %service.agent_id, route = %route, "the conversation's transcript is too long to keep; its next turn starts a fresh one");
-                slot = Some(EngineSlot::fresh());
+        let outgrown = match (kept, &slot) {
+            (Some((session, keeper)), Some(answered)) => {
+                match transcript_file(turn.cli, sandbox.as_ref(), answered, &self.data_dir) {
+                    Some(file) => {
+                        keeper
+                            .keep(session, turn.cli, answered, file.as_ref())
+                            .await
+                            .wrap_err("the conversation's transcript couldn't be kept")?
+                            == Kept::Outgrown
+                    }
+                    None => false,
+                }
             }
+            _ => false,
+        };
+        if outgrown {
+            tracing::warn!(agent = %service.agent_id, route = %route, "the conversation's transcript is too long to keep; its next turn starts a fresh one");
+            slot = Some(EngineSlot::fresh());
         }
         let served_turn = CliServed {
             text: answer.text.clone(),

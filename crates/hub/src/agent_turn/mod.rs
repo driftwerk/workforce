@@ -134,6 +134,7 @@ pub fn wire(
     exec: &workforce_common::settings::ExecConfig,
     codex_worker: Option<Arc<dyn crate::coding_sandbox::SandboxLauncher>>,
 ) {
+    let data_dir = roots.data_dir.clone();
     match crate::coding_sandbox::hub_launcher(
         roots,
         coding,
@@ -145,6 +146,7 @@ pub fn wire(
         Ok(launcher) => service.turn_rig.set(Arc::new(AgentTurnRig::new(
             launcher,
             codex_worker,
+            data_dir,
             crate::cli_session::RotationPolicy::of(&service.config.claude_chat),
             std::time::Duration::from_secs(coding.executor.scope_ttl_secs),
             std::time::Duration::from_secs(agent_turn_idle_secs(
@@ -168,10 +170,14 @@ pub(crate) async fn personal_if<F: std::future::Future>(personal: bool, work: F)
     }
 }
 
-/// What runs a CLI `route` on this hub, else the route's miss.
-/// A person's own Codex route on a hub without its coding worker misses
-/// with the reason they read, rather than the CLI's own.
-fn rig_or_miss(service: &AgentService, route: &TurnRoute) -> Result<Arc<AgentTurnRig>, RouteMiss> {
+/// What runs a CLI `route` on this hub for a turn in `session`, else the
+/// route's miss. A person's own Codex route on a hub that can't seat it
+/// misses with the reason they read, rather than the CLI's own.
+fn rig_or_miss(
+    service: &AgentService,
+    route: &TurnRoute,
+    session: Option<&Session>,
+) -> Result<Arc<AgentTurnRig>, RouteMiss> {
     let rig = service
         .turn_rig
         .get::<AgentTurnRig>()
@@ -181,25 +187,50 @@ fn rig_or_miss(service: &AgentService, route: &TurnRoute) -> Result<Arc<AgentTur
             cli,
             personal: true,
             ..
-        } if !seats_personal(&rig, *cli) => {
+        } if !seats(&rig, *cli, || {
+            session.is_some_and(|s| codex_here(service, s))
+        }) =>
+        {
             Err(route.miss(crate::personal_route::CODEX_NEEDS_WORKER))
         }
         _ => Ok(rig),
     }
 }
 
-/// Whether `rig` seats a person's own route on `cli`: Codex only on the
-/// hub's coding worker.
-fn seats_personal(rig: &AgentTurnRig, cli: CliKind) -> bool {
-    cli != CliKind::Codex || rig.has_codex_worker()
+/// Whether `rig` seats a turn on `cli`: Codex's on the hub's coding worker,
+/// or on this host when the turn may run `here` ([`codex_here`]).
+fn seats(rig: &AgentTurnRig, cli: CliKind, here: impl FnOnce() -> bool) -> bool {
+    cli != CliKind::Codex || rig.has_codex_worker() || here()
+}
+
+/// Whether a Codex turn of `service` in `session` may be seated on this
+/// host, in Codex's read-only sandbox with every write refused: a boss's one
+/// conversation on a Desk hub, which acts through the hub's tools alone.
+pub(crate) fn codex_here(service: &AgentService, session: &Session) -> bool {
+    session.is_boss_conversation() && converses_here(service)
+}
+
+/// Whether `service` is a boss running as one conversation on this Desk hub.
+pub(crate) fn converses_here(service: &AgentService) -> bool {
+    service.config.desk.enabled
+        && workforce_common::settings::AgentWorkspaceConfig::load(&service.workspace)
+            .ok()
+            .flatten()
+            .and_then(|c| c.oversight().ok())
+            .is_some_and(|o| {
+                o.enabled && o.runtime == workforce_common::oversight::Runtime::Conversation
+            })
 }
 
 /// Why a person's own route on `cli` can't take `service`'s turns, in the
-/// words a turn misses with; `None` when it can. A hub whose CLI turns
-/// aren't wired is left to the turn to say.
+/// words a turn misses with; `None` when it can. A boss running as one
+/// conversation on a Desk hub takes Codex there, its conversation being
+/// the person's with it. A hub whose CLI turns aren't wired is left to the
+/// turn to say.
 pub(crate) fn personal_refusal(service: &AgentService, cli: CliKind) -> Option<&'static str> {
     let rig = service.turn_rig.get::<AgentTurnRig>()?;
-    (!seats_personal(&rig, cli)).then_some(crate::personal_route::CODEX_NEEDS_WORKER)
+    (!seats(&rig, cli, || converses_here(service)))
+        .then_some(crate::personal_route::CODEX_NEEDS_WORKER)
 }
 
 /// A turn's routes, in the order the chain is configured.
@@ -865,7 +896,7 @@ impl TurnChain {
                     model,
                     personal,
                 } => {
-                    let rig = match rig_or_miss(service, route) {
+                    let rig = match rig_or_miss(service, route, Some(conversation.session)) {
                         Ok(rig) => rig,
                         Err(miss) => {
                             misses.push(miss.on_plan(*cli, *personal));

@@ -12,8 +12,7 @@ use workforce_common::session::{EngineSlot, Session};
 
 use super::store::Transcript;
 use super::BossStore;
-use crate::agent_turn::kept::{transcript_path, Kept, TranscriptKeeper};
-use crate::coding_sandbox::CodingSandbox;
+use crate::agent_turn::kept::{Kept, TranscriptFile, TranscriptKeeper};
 use crate::hub_core::subscriptions::CliKind;
 
 /// The longest transcript kept; a longer one is left, and its conversation
@@ -63,12 +62,9 @@ impl TranscriptKeeper for KeptTranscripts {
         session: &Session,
         cli: CliKind,
         slot: &EngineSlot,
-        sandbox: &dyn CodingSandbox,
+        file: &dyn TranscriptFile,
     ) -> Result<bool> {
-        let Some(path) = transcript_path(cli, sandbox, slot) else {
-            return Ok(false);
-        };
-        let here = sandbox.size_of(&path).await?;
+        let here = file.size().await?;
         let kept = self
             .0
             .transcript(conversation_of(session)?, cli)
@@ -82,7 +78,7 @@ impl TranscriptKeeper for KeptTranscripts {
         }
         match unpack(&kept) {
             Some(bytes) => {
-                sandbox.write_bytes(&path, &bytes).await?;
+                file.write(&bytes).await?;
                 Ok(true)
             }
             None => {
@@ -97,23 +93,20 @@ impl TranscriptKeeper for KeptTranscripts {
         session: &Session,
         cli: CliKind,
         slot: &EngineSlot,
-        sandbox: &dyn CodingSandbox,
+        file: &dyn TranscriptFile,
     ) -> Result<Kept> {
-        let Some(path) = transcript_path(cli, sandbox, slot) else {
-            return Ok(Kept::Kept);
-        };
-        match sandbox.size_of(&path).await? {
+        match file.size().await? {
             None => {
-                tracing::warn!(path = %path.display(), "the CLI left no transcript where it keeps them; this conversation's can't be put back elsewhere");
+                tracing::warn!(path = %file.shown(), "the CLI left no transcript where it keeps them; this conversation's can't be put back elsewhere");
                 return Ok(Kept::Kept);
             }
             Some(size) if size > MOST as u64 => return Ok(Kept::Outgrown),
             Some(_) => {}
         }
-        let bytes = sandbox
-            .read_bytes(&path, MOST)
+        let bytes = file
+            .read(MOST)
             .await?
-            .ok_or_else(|| eyre!("the transcript at {} went", path.display()))?;
+            .ok_or_else(|| eyre!("the transcript at {} went", file.shown()))?;
         let conversation = conversation_of(session)?;
         let sha256 = sha256(&bytes);
         let same = self
@@ -154,9 +147,10 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::*;
+    use crate::agent_turn::kept::transcript_file;
     use crate::boss::store::MemoryBossStore;
     use crate::boss::BossKey;
-    use crate::coding_sandbox::{DirEntry, ExecOutcome, SandboxCommand};
+    use crate::coding_sandbox::{CodingSandbox, DirEntry, ExecOutcome, SandboxCommand};
     use crate::projects::setup::SetupReport;
 
     /// A home whose files are kept in memory: a replica's, or a fresh one.
@@ -248,35 +242,49 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_kept_transcript_is_put_back_in_a_fresh_home_and_only_its_own() {
-        let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    /// Where `home` keeps Claude Code's transcript `slot`.
+    fn claude<'a>(home: &'a Home, slot: &EngineSlot) -> Box<dyn TranscriptFile + 'a> {
+        transcript_file(CliKind::ClaudeCode, home, slot, Path::new("/data")).unwrap()
+    }
+
+    /// A conversation of its own in `store`, and its Desk DM's session.
+    async fn conversation(store: &Arc<dyn BossStore>) -> Session {
         let c = store
             .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
             .await
             .unwrap();
         store.begin_turn(c.id).await.unwrap();
-        let keeper = KeptTranscripts(Arc::clone(&store));
         let mut session = Session::new("desk", "kingsley", "desk");
         session.id = c.id.to_string();
-        let slot = EngineSlot::fresh();
-        let path = transcript_path(CliKind::ClaudeCode, &Home::default(), &slot).unwrap();
-        assert_eq!(
-            path,
-            PathBuf::from(format!(
-                "/home/agent/.claude/projects/-work-at-1/{}.jsonl",
-                slot.id
-            ))
-        );
+        session
+    }
 
+    #[tokio::test]
+    async fn a_kept_transcript_is_put_back_in_a_fresh_home_and_only_its_own() {
+        let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+        let session = conversation(&store).await;
+        let c: Uuid = session.id.parse().unwrap();
+        let keeper = KeptTranscripts(Arc::clone(&store));
+        let slot = EngineSlot::fresh();
+        let path = PathBuf::from(format!(
+            "/home/agent/.claude/projects/-work-at-1/{}.jsonl",
+            slot.id
+        ));
         let ran = Home::default();
+        assert_eq!(claude(&ran, &slot).shown(), path.display().to_string());
+
         keeper
-            .keep(&session, CliKind::ClaudeCode, &slot, &ran)
+            .keep(
+                &session,
+                CliKind::ClaudeCode,
+                &slot,
+                claude(&ran, &slot).as_ref(),
+            )
             .await
             .unwrap();
         assert!(
             store
-                .transcript(c.id, CliKind::ClaudeCode)
+                .transcript(c, CliKind::ClaudeCode)
                 .await
                 .unwrap()
                 .is_none(),
@@ -286,7 +294,12 @@ mod tests {
         ran.write_bytes(&path, &lines).await.unwrap();
         assert_eq!(
             keeper
-                .keep(&session, CliKind::ClaudeCode, &slot, &ran)
+                .keep(
+                    &session,
+                    CliKind::ClaudeCode,
+                    &slot,
+                    claude(&ran, &slot).as_ref()
+                )
                 .await
                 .unwrap(),
             Kept::Kept
@@ -294,7 +307,12 @@ mod tests {
 
         let fresh = Home::default();
         assert!(keeper
-            .restore(&session, CliKind::ClaudeCode, &slot, &fresh)
+            .restore(
+                &session,
+                CliKind::ClaudeCode,
+                &slot,
+                claude(&fresh, &slot).as_ref()
+            )
             .await
             .unwrap());
         assert_eq!(
@@ -304,13 +322,23 @@ mod tests {
 
         let later = [lines, b"{\"type\":\"user\"}\n".to_vec()].concat();
         fresh.write_bytes(&path, &later).await.unwrap();
-        store.begin_turn(c.id).await.unwrap();
+        store.begin_turn(c).await.unwrap();
         keeper
-            .keep(&session, CliKind::ClaudeCode, &slot, &fresh)
+            .keep(
+                &session,
+                CliKind::ClaudeCode,
+                &slot,
+                claude(&fresh, &slot).as_ref(),
+            )
             .await
             .unwrap();
         assert!(keeper
-            .restore(&session, CliKind::ClaudeCode, &slot, &ran)
+            .restore(
+                &session,
+                CliKind::ClaudeCode,
+                &slot,
+                claude(&ran, &slot).as_ref()
+            )
             .await
             .unwrap());
         assert_eq!(
@@ -323,17 +351,81 @@ mod tests {
         let empty = Home::default();
         assert!(
             !keeper
-                .restore(&session, CliKind::ClaudeCode, &other, &empty)
+                .restore(
+                    &session,
+                    CliKind::ClaudeCode,
+                    &other,
+                    claude(&empty, &other).as_ref()
+                )
                 .await
                 .unwrap(),
             "another transcript's copy is never put back as this one"
         );
+    }
+
+    #[tokio::test]
+    async fn a_codex_thread_is_kept_and_put_back_whole_in_a_fresh_home_on_this_host() {
+        let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+        let session = conversation(&store).await;
+        let keeper = KeptTranscripts(Arc::clone(&store));
+        let slot = EngineSlot::fresh();
+        let data = tempfile::tempdir().unwrap();
+        let sandbox = Home::default();
+        let rollout = || transcript_file(CliKind::Codex, &sandbox, &slot, data.path()).unwrap();
+        let home = data.path().join(format!("codex-homes/.codex-{}", slot.id));
+        let thread = "019a0000-0000-7000-8000-00000000000b";
+        let lines = format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "session_meta", "payload": {"id": thread}}),
+            serde_json::json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 900, "cached_input_tokens": 400, "output_tokens": 70}
+            }}}),
+        );
+        let dated = home.join(format!(
+            "sessions/2026/12/11/rollout-2026-12-11T10-00-00-{thread}.jsonl"
+        ));
+        std::fs::create_dir_all(dated.parent().unwrap()).unwrap();
+        std::fs::write(&dated, &lines).unwrap();
+        std::fs::write(home.join("thread-id"), thread).unwrap();
+
+        keeper
+            .keep(&session, CliKind::Codex, &slot, rollout().as_ref())
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(keeper
+            .restore(&session, CliKind::Codex, &slot, rollout().as_ref())
+            .await
+            .unwrap());
+
+        assert_eq!(
+            std::fs::read_to_string(home.join(format!("sessions/rollout-{thread}.jsonl"))).unwrap(),
+            lines,
+            "where Codex finds a thread by its id"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("thread-id")).unwrap(),
+            thread
+        );
+        let used: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("thread-usage")).unwrap())
+                .unwrap();
+        assert_eq!(used["thread"], thread);
+        assert_eq!(
+            (
+                used["used"]["input"].as_u64(),
+                used["used"]["cached"].as_u64(),
+                used["used"]["output"].as_u64()
+            ),
+            (Some(900), Some(400), Some(70)),
+            "the next round is billed what it adds, not the thread's whole"
+        );
         assert!(
-            !keeper
-                .restore(&session, CliKind::Codex, &slot, &empty)
+            keeper
+                .restore(&session, CliKind::Codex, &slot, rollout().as_ref())
                 .await
                 .unwrap(),
-            "Codex's aren't kept yet"
+            "found where it was put"
         );
     }
 }
