@@ -252,7 +252,10 @@ pub(crate) fn answers_boss_round(session: &Session) -> bool {
             .messages
             .iter()
             .rev()
-            .find(|m| m.role == workforce_common::session::MessageRole::User)
+            .find(|m| {
+                m.role == workforce_common::session::MessageRole::User
+                    && !m.desk.as_ref().is_some_and(|d| d.noticed)
+            })
             .is_some_and(|m| m.content.starts_with(crate::desk_surface::CHECK_IN))
 }
 

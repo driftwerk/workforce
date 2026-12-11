@@ -495,6 +495,12 @@ async fn the_persons_answer_drop_and_done_come_back_to_the_conversation_as_notic
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        b.overseer.sessions.save(&dm).unwrap();
         let ask = |text: &'static str, kind: &'static str| {
             b.call("crew.ask_person", json!({ "text": text, "kind": kind }))
         };
@@ -534,14 +540,12 @@ async fn the_persons_answer_drop_and_done_come_back_to_the_conversation_as_notic
                 "item {id} is closed"
             );
         }
-        let dm = b
-            .overseer
-            .sessions
-            .get_or_create(DESK_CHANNEL, PERSON, "desk")
-            .unwrap();
+        let dm = b.overseer.sessions.get(&dm.id).unwrap().unwrap();
         assert!(
-            dm.messages.is_empty(),
-            "nothing ran in the DM: {:?}",
+            dm.messages
+                .iter()
+                .all(|m| m.desk.as_ref().is_some_and(|d| d.delivery.is_some())),
+            "only Desk's cards are in the DM, and no turn ran there: {:?}",
             dm.messages
         );
     })
