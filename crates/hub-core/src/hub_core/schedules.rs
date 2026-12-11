@@ -106,6 +106,7 @@ impl ScheduledJob {
             workforce_common::work_use::Allowed {
                 hourly_limit: self.plan_hourly_limit,
                 resumed_at: self.plan_resumed_at,
+                past_limit_until: None,
             },
         )
     }

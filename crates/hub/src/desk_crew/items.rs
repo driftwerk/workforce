@@ -223,7 +223,7 @@ fn asks_of_sessions(items: &[OpenItem]) -> HashMap<Uuid, String> {
 
 /// An item as a needs-you post: one line, the rest behind "more" in its
 /// extras ([`OpenItem::detail`]); what only the person can do is "For you".
-pub(super) fn needs_you(i: &OpenItem) -> String {
+pub(crate) fn needs_you(i: &OpenItem) -> String {
     match i.kind {
         OpenKind::Todo => format!("**For you.** {}", i.headline()),
         _ => format!("**Needs you.** {}", i.headline()),
@@ -1529,6 +1529,9 @@ impl CrewHub {
         if let Some(said) = self.plan_limit_answer(&closed, answer).await {
             return said.map_err(ItemRefused::Cant);
         }
+        if let Some(said) = self.go_on_answer(&closed, answer).await {
+            return said.map_err(ItemRefused::Cant);
+        }
         if let Some(said) = self.runaway_answer(&closed, answer) {
             return Ok(said);
         }
@@ -2467,9 +2470,11 @@ fn answer_message(item: &OpenItem, answer: &str) -> String {
 }
 
 /// Whether an item keyed `key` is the person's alone to settle, never its
-/// boss's: a runaway stop, a plan-limit pause, or a plan's ending.
+/// boss's: a runaway stop, a plan-limit pause, a plan's ending, or a
+/// conversation boss's go-on card.
 pub(super) fn persons_own(key: &str) -> bool {
     super::runaway::asks_of(key)
+        || crate::boss::limit::card_of(key).is_some()
         || workforce_desk::plan::limit_plan(key).is_some()
         || workforce_desk::plan::ending_of(key).is_some()
 }
@@ -2482,6 +2487,7 @@ fn goes_to_boss(item: &OpenItem, answer: &str) -> bool {
         && super::preferences::overrule_of(item, answer).is_none()
         && !super::plan_limit::answers(item, answer)
         && !super::runaway::answers(item, answer)
+        && crate::boss::limit::go_on_of(&item.dedupe_key, &item.options, answer).is_none()
         && super::plan::ending_answered(item, answer).is_none()
 }
 

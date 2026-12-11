@@ -23,6 +23,21 @@ pub struct Work {
     /// What the person said of it.
     #[serde(default)]
     pub allowed: Allowed,
+    #[serde(default)]
+    pub class: WorkClass,
+}
+
+/// What the person's plan limit does to a unit of work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkClass {
+    /// Held from starting at the limit.
+    #[default]
+    Background,
+    /// A boss coordinating what already runs: held at the limit only when
+    /// the person turned off "Keep coordinating past my background limit".
+    /// Never past a runaway or a spent plan.
+    Coordination,
 }
 
 /// What the person said of one unit of work, which the plan guard judges a
@@ -34,6 +49,15 @@ pub struct Allowed {
     pub hourly_limit: Option<f64>,
     /// When they last resumed it: what it did before is not held against it.
     pub resumed_at: Option<DateTime<Utc>>,
+    /// Until when they let it go on past their plan limit.
+    pub past_limit_until: Option<DateTime<Utc>>,
+}
+
+impl Allowed {
+    /// Whether the person's plan limit lets it go on at `now`.
+    pub fn past_limit(&self, now: DateTime<Utc>) -> bool {
+        self.past_limit_until.is_some_and(|until| until > now)
+    }
 }
 
 /// What kind of work a [`Work`] is, by its key.
@@ -45,6 +69,19 @@ pub enum WorkKind {
     Boss,
     Heartbeat,
     Other,
+}
+
+impl WorkKind {
+    /// The kind of the work keyed `key`.
+    pub fn of(key: &str) -> Self {
+        match key.split_once(':').map(|(k, _)| k) {
+            Some("job") => Self::Job,
+            Some("monitor") => Self::Monitor,
+            Some("boss") => Self::Boss,
+            Some("heartbeat") => Self::Heartbeat,
+            _ => Self::Other,
+        }
+    }
 }
 
 impl Work {
@@ -66,6 +103,15 @@ impl Work {
         )
     }
 
+    /// A boss's turns coordinating what runs for `owner`: its own turns,
+    /// as [`Self::boss`], in the [`WorkClass::Coordination`] class.
+    pub fn coordination(agent_id: &str, owner: &str, name: &str) -> Self {
+        Self {
+            class: WorkClass::Coordination,
+            ..Self::boss(agent_id, owner, name)
+        }
+    }
+
     pub fn heartbeat(agent_id: &str, name: &str) -> Self {
         Self::new(
             format!("heartbeat:{agent_id}"),
@@ -80,6 +126,7 @@ impl Work {
             label: label.to_string(),
             agent_id: agent_id.to_string(),
             allowed: Allowed::default(),
+            class: WorkClass::default(),
         }
     }
 
@@ -90,13 +137,7 @@ impl Work {
     }
 
     pub fn kind(&self) -> WorkKind {
-        match self.key.split_once(':').map(|(k, _)| k) {
-            Some("job") => WorkKind::Job,
-            Some("monitor") => WorkKind::Monitor,
-            Some("boss") => WorkKind::Boss,
-            Some("heartbeat") => WorkKind::Heartbeat,
-            _ => WorkKind::Other,
-        }
+        WorkKind::of(&self.key)
     }
 
     /// The job's id, for a job's work.

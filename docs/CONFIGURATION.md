@@ -601,6 +601,7 @@ by it. It applies whether or not `[budget] enabled` is on.
 [budget.plan]
 enabled = true
 pause_at_percent = 80.0       # background work waits from here, in any window
+coordinate_past = true        # a boss keeps coordinating past it (never starts new work)
 runaway_multiple = 10.0       # an hour this many times its usual is a runaway
 runaway_min_percent = 3.0     # ...once it is at least this share of the plan
 runaway_turns_per_hour = 120  # or began this many turns in an hour
@@ -613,6 +614,7 @@ notable_daily_percent = 5.0   # the boss's roundup names work above this a day
 |-------|------|---------|
 | `enabled` | bool | `true` |
 | `pause_at_percent` | f64 | `80.0` (clamped to 1–100) |
+| `coordinate_past` | bool | `true` |
 | `runaway_multiple` | f64 | `10.0` |
 | `runaway_min_percent` | f64 | `3.0` |
 | `runaway_turns_per_hour` | u32 | `120` |
@@ -624,6 +626,13 @@ Past `pause_at_percent` in any reported window, background work waits (a
 job's run is skipped, a monitor's event retried, a boss's check-in left for
 the next) and goes on by itself once a newer reading is under it or the
 window resets.
+
+A boss that runs as one conversation coordinates, it isn't background work:
+with `coordinate_past` on (the default, and the person's "Keep coordinating
+past my background limit" on Desk) its turns go on past `pause_at_percent`,
+it is told so and starts no new sessions, and the person is told once. Off,
+it pauses there too, and says so. A runaway or a spent plan stops it either
+way.
 
 A runaway is judged against what the work uses in an hour it runs in, so a
 job that runs once a day is held to its own run. Its share is of the plan the

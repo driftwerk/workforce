@@ -96,26 +96,36 @@ pub(crate) async fn given(
         return Some(Err(NO_EDITS.into()));
     }
     crew.dm_sent(&c.key.agent);
-    Some(
-        take(&bosses, service.sessions.as_ref(), &c, words)
-            .await
-            .map_err(|e| {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
-                UNKEPT.to_string()
-            }),
-    )
+    let said = words.text;
+    let new = match take(&bosses, service.sessions.as_ref(), &c, words).await {
+        Ok(new) => new,
+        Err(e) => {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
+            return Some(Err(UNKEPT.into()));
+        }
+    };
+    if let Some(limits) = crew.conversation_limits().filter(|_| new) {
+        match limits.person_wrote(&c.key, said).await {
+            Ok(Some(id)) => bosses.bus.kick(id).await,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's go on to their boss wasn't kept")
+            }
+        }
+    }
+    Some(Ok(()))
 }
 
 /// Gives `words` to `c`: its `person` notice recorded, then their message
 /// kept in its DM and its archive unless there already, and `c` woken; the
 /// first time either is new, their Stop is lifted. Given again, nothing is
-/// kept twice, and a Stop put on since stays.
+/// kept twice, and a Stop put on since stays. Whether they were new.
 pub(crate) async fn take(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
     c: &Conversation,
     words: Words<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let noticed = bosses.store.record(&notice(c.id, &words)).await?.is_some();
     let message = row(c.id, words);
     let sid = c.id.to_string();
@@ -135,13 +145,12 @@ pub(crate) async fn take(
             tracing::warn!(session = %kept, error = %e, "archiving the person's message to their boss");
         }
     }
-    match noticed || shown {
-        true => conversation::person_spoke(bosses, c).await,
-        false => {
-            bosses.bus.kick(c.id).await;
-            Ok(())
-        }
+    let new = noticed || shown;
+    match new {
+        true => conversation::person_spoke(bosses, c).await?,
+        false => bosses.bus.kick(c.id).await,
     }
+    Ok(new)
 }
 
 /// The DM's row of `words` in conversation `conversation`: its id the same
