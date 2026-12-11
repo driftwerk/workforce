@@ -236,6 +236,43 @@ async fn nothing_changed_is_no_post_and_a_result_goes_out_within_the_gather() {
     .await;
 }
 
+/// A boss that runs as one conversation tells the person itself: what
+/// would be a classic update or catch-up is never written into its DM.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_that_runs_as_one_conversation_writes_no_classic_update() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let conversing = "[oversight]\nenabled = true\nlevel = \"act\"\n\
+                          runtime = \"conversation\"\nact = { nudge = true }\n";
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", conversing, &[]).await;
+        crew.set_update_writer(Arc::new(Writer(Some("PR #622 is up.".into()))));
+        begun(&crew).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        account(
+            &d,
+            s.id,
+            &["Opened PR #622 for the lead picker"],
+            "Waiting on CI",
+            "Merge it",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        crew.look_at_updates().await;
+        let classic = overseer
+            .sessions
+            .find(DESK_CHANNEL, PERSON)
+            .unwrap()
+            .map(|s| s.messages)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| m.desk.and_then(|d| d.delivery))
+            .filter(|k| matches!(k, DeliveryKind::Update | DeliveryKind::Away))
+            .count();
+        assert_eq!(classic, 0);
+    })
+    .await;
+}
+
 /// A decision reads as its row, word for word, in the text and the extras;
 /// the composer off gives the plain update, and so does a writer that
 /// fails.

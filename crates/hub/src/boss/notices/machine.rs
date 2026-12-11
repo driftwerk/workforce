@@ -27,6 +27,18 @@ fn source(machine: &str) -> String {
     format!("machine:{machine}")
 }
 
+/// Stamps the sessions `t`, a take from `machine`, says run there, so
+/// every replica's sweep knows them running ([`super::quiet`]).
+pub(crate) async fn seen(crew: &CrewHub, machine: &str, t: &Taken) {
+    let Some(bosses) = crew.bosses() else {
+        return;
+    };
+    let sessions: Vec<Uuid> = t.sessions.iter().map(|s| s.id).collect();
+    if let Err(e) = bosses.store.seen_running(&sessions, &source(machine)).await {
+        tracing::warn!(machine, error = %format!("{e:#}"), "a machine's running sessions weren't stamped");
+    }
+}
+
 /// The most of a name a machine gives that a notice repeats.
 const NAME_MAX: usize = 200;
 

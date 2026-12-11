@@ -62,6 +62,8 @@ pub(crate) trait Hands: Send + Sync {
     /// The conversations whose limit's pause is over and lifted now
     /// ([`super::limit::Limits::sweep`]).
     async fn lifted(&self) -> Vec<Uuid>;
+    /// Shows `given`, notices of `c` a round gave it, in its DM.
+    async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()>;
     /// Runs a turn of `c` on `input`, within `work`.
     async fn run(&self, c: &Conversation, input: &str, work: Work) -> Ended;
     /// Gives `text` to `c`'s own turn running here, known as `external_id`
@@ -310,6 +312,7 @@ impl Runner {
         if batch.is_empty() {
             return Ok(true);
         }
+        self.shown(c, &batch, &turn).await?;
         *gives.lock().await = Gives {
             turn: Some(turn.clone()),
             follow_ups: Vec::new(),
@@ -358,9 +361,11 @@ impl Runner {
         let until = Utc::now() + chrono::Duration::from_std(backoff(failures))?;
         store.pause(c.id, PauseWhy::Failing, Some(until)).await?;
         if failures == SAY_FAILING_AT {
-            self.hands
-                .say(c, format!("I'm failing to run: {error}"))
-                .await;
+            let said = format!(
+                "{}. I'll keep trying; Resume tries again now.",
+                super::state::failing(failures)
+            );
+            self.hands.say(c, said).await;
         }
         Ok(())
     }
@@ -384,6 +389,16 @@ impl Runner {
             .filter(|n| given.contains(&n.seq))
             .cloned()
             .collect())
+    }
+
+    /// Shows `batch`, given to `c`'s `give`, in its DM before the boss has
+    /// it: when it can't be, it is as never given, and tried again.
+    async fn shown(&self, c: &Conversation, batch: &[Notice], give: &str) -> Result<()> {
+        if let Err(e) = self.hands.show(c, batch).await {
+            self.bosses.store.withdraw(c.id, give).await?;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// What is owed whole to a round when the context started over: the
@@ -433,6 +448,7 @@ impl Runner {
         if batch.is_empty() {
             return Ok(());
         }
+        self.shown(&c, &batch, &give).await?;
         let text = round(None, &batch, self.hands.timezone());
         match self.hands.follow_up(&c, text, given_as(&give)).await {
             true => gives.follow_ups.push(give),

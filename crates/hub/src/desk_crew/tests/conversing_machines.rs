@@ -500,3 +500,72 @@ async fn a_take_whose_notices_werent_kept_is_read_again_and_its_reports_left_una
     })
     .await;
 }
+
+/// A ticket in Doing whose session this Desk no longer runs but a machine's
+/// take says runs there is no orphan; once the machine's takes stop carrying it,
+/// it is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(
+            dir.path(),
+            pool,
+            store,
+            "[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n\
+             act = { nudge = true }\nwake = { quiet_minutes = 10 }\n",
+        )
+        .await;
+        b.overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::notices::install(&b.crew, b.crew.bosses().unwrap());
+        let (_, o) = b
+            .crew
+            .conversing()
+            .into_iter()
+            .find(|(s, _)| s.agent_id.as_str() == "desk")
+            .unwrap();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        crate::boss::notices::tests::ticket_doing(&b.d, "Retry budget", s.id).await;
+        b.d.end(s.id, Some(By::you())).await.unwrap();
+        let take = |sessions: serde_json::Value| -> crate::desk_crew::relayed_work::Taken {
+            serde_json::from_value(json!({
+                "now": 0, "requests": [], "events": [], "asks": [], "reports": [],
+                "sessions": sessions,
+            }))
+            .unwrap()
+        };
+        let k = ("devbox".to_string(), "acme".to_string());
+        let pumps = crate::desk_crew::relayed_work::Pumps::default();
+        let swept = b.crew.conversation_notices().unwrap();
+        let orphans = async || {
+            b.notices()
+                .await
+                .into_iter()
+                .filter(|n| n.kind == NoticeKind::Quiet)
+                .count()
+        };
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+        let running = take(
+            json!([{"id": s.id, "name": "acme-web", "engine": "Claude Code",
+                                   "state": "working", "wheel": "boss", "goal": "Retry budget",
+                                   "folder": "/work/acme"}]),
+        );
+        b.crew
+            .machine_noticed(&b.overseer, &o, &k, &running, &pumps)
+            .await;
+        swept.sweep().await;
+        assert_eq!(orphans().await, 0, "its session runs on devbox");
+
+        b.crew
+            .machine_noticed(&b.overseer, &o, &k, &take(json!([])), &pumps)
+            .await;
+        swept.sweep().await;
+        swept.sweep().await;
+        assert_eq!(orphans().await, 1, "devbox no longer runs it");
+    })
+    .await;
+}

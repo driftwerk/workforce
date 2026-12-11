@@ -4,6 +4,8 @@ pub mod bus;
 #[cfg(feature = "postgres")]
 pub(crate) mod conversation;
 #[cfg(feature = "postgres")]
+pub(crate) mod dm;
+#[cfg(feature = "postgres")]
 pub(crate) mod hands;
 pub mod inbox;
 #[cfg(feature = "postgres")]

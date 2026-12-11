@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -710,6 +711,8 @@ impl BossStore for PostgresBossStore {
                  WHERE state = 'done' AND done_at < $1 ORDER BY done_at LIMIT $2)",
             "DELETE FROM watches WHERE id IN (SELECT id FROM watches \
                  WHERE ended_at < $1 ORDER BY ended_at LIMIT $2)",
+            "DELETE FROM sessions_seen WHERE session IN (SELECT session FROM sessions_seen \
+                 WHERE seen_at < $1 ORDER BY seen_at LIMIT $2)",
         ] {
             loop {
                 let batch = self.changed(sql, &[&before, &PRUNE_BATCH]).await?;
@@ -720,6 +723,37 @@ impl BossStore for PostgresBossStore {
             }
         }
         Ok(removed)
+    }
+
+    async fn seen_running(&self, sessions: &[Uuid], holder: &str) -> Result<()> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "DELETE FROM sessions_seen WHERE holder = $2 AND session <> ALL($1::uuid[])",
+            &[&sessions, &holder],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO sessions_seen (session, holder, seen_at) \
+             SELECT unnest($1::uuid[]), $2, now() \
+             ON CONFLICT (session) DO UPDATE SET holder = EXCLUDED.holder, seen_at = EXCLUDED.seen_at",
+            &[&sessions, &holder],
+        )
+        .await?;
+        Ok(tx.commit().await?)
+    }
+
+    async fn running(&self, within: Duration) -> Result<HashSet<Uuid>> {
+        Ok(self
+            .many(
+                "SELECT session FROM sessions_seen \
+                 WHERE seen_at >= now() - make_interval(secs => $1::double precision)",
+                &[&within.as_secs_f64()],
+                |row| Ok(row.try_get::<_, Uuid>(0)?),
+            )
+            .await?
+            .into_iter()
+            .collect())
     }
 
     async fn open_watch(&self, watch: &Watch, max_open: usize) -> Result<Opened> {

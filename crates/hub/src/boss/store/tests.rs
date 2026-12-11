@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -933,6 +934,46 @@ fn an_item_is_due_once_per_due_time_while_open() {
     .due_by(now));
 }
 
+pub(super) async fn running_sessions(store: &dyn BossStore) {
+    let (here, there, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    store.seen_running(&[], "replica-a").await.unwrap();
+    store
+        .seen_running(&[here, gone], "replica-a")
+        .await
+        .unwrap();
+    store
+        .seen_running(&[there], "machine:devbox")
+        .await
+        .unwrap();
+    store.seen_running(&[here], "replica-b").await.unwrap();
+    let window = Duration::from_secs(60);
+    assert_eq!(
+        store.running(window).await.unwrap(),
+        HashSet::from([here, there, gone]),
+        "by any holder, each once"
+    );
+    store.seen_running(&[], "replica-a").await.unwrap();
+    assert_eq!(
+        store.running(window).await.unwrap(),
+        HashSet::from([here, there]),
+        "what a holder no longer runs, and only its own"
+    );
+    store.seen_running(&[gone], "replica-a").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    store.seen_running(&[here], "replica-b").await.unwrap();
+    assert_eq!(
+        store.running(Duration::from_millis(20)).await.unwrap(),
+        HashSet::from([here]),
+        "a stamp no one renews ages out"
+    );
+    assert_eq!(
+        store.prune(Utc::now() + minutes(1)).await.unwrap(),
+        3,
+        "forgotten in time"
+    );
+    assert!(store.running(window).await.unwrap().is_empty());
+}
+
 pub(super) async fn tally(store: &dyn BossStore) {
     let c = conversation(store, &unique("kingsley"), BossKey::MAIN).await;
     let other = conversation(store, &unique("sam"), BossKey::MAIN).await;
@@ -1006,7 +1047,8 @@ mod memory {
         work,
         transcripts,
         people,
-        tally
+        tally,
+        running_sessions
     );
 }
 
@@ -1091,7 +1133,8 @@ mod postgres {
         work,
         transcripts,
         people,
-        tally
+        tally,
+        running_sessions
     );
 
     const ROUNDS: usize = 20;
