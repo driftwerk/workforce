@@ -56,29 +56,13 @@ async fn titled(store: &dyn BossStore, c: &Conversation, title: &str) -> WorkIte
         .unwrap_or_else(|| panic!("no item {title:?}"))
 }
 
-fn blank(conversation: Uuid, title: &str, parent: Option<Uuid>, position: i32) -> WorkItem {
+fn item(conversation: Uuid, title: &str, parent: Option<Uuid>, position: i32) -> WorkItem {
     let now = Utc::now().trunc_subsecs(6);
     WorkItem {
-        id: Uuid::new_v4(),
-        conversation,
+        title: title.into(),
         parent,
         position,
-        kind: ItemKind::Task,
-        title: title.into(),
-        detail: String::new(),
-        state: ItemState::Open,
-        holder: Holder::Boss,
-        ticket: None,
-        pr: None,
-        watch: None,
-        waits_on: None,
-        due_at: None,
-        due_told_at: None,
-        evidence: None,
-        source: None,
-        created_at: now,
-        updated_at: now,
-        done_at: None,
+        ..blank(Uuid::new_v4(), conversation, now, now)
     }
 }
 
@@ -269,6 +253,18 @@ pub(super) async fn what_is_refused_is_said(store: Arc<dyn BossStore>) {
             "under itself",
         ),
         (json!({ "action": "done" }), "Say which item"),
+        (
+            json!({ "action": "add", "title": "x", "tasks": (0..51).map(|n| json!({ "title": n.to_string() })).collect::<Vec<_>>() }),
+            "tasks are a goal's",
+        ),
+        (
+            json!({ "action": "add", "kind": "goal", "title": "x", "tasks": (0..51).map(|n| json!({ "title": n.to_string() })).collect::<Vec<_>>() }),
+            "at most 50 tasks",
+        ),
+        (
+            json!({ "action": "add", "title": "x", "watch": Uuid::new_v4().to_string() }),
+            "No watch",
+        ),
     ] {
         let (ok, said) = call(&store, &c, input.clone()).await;
         assert!(!ok && said.contains(says), "{input}: {said}");
@@ -293,6 +289,90 @@ pub(super) async fn what_is_refused_is_said(store: Arc<dyn BossStore>) {
         "null clears it"
     );
 
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "title": "  two\n lines  " }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    titled(store.as_ref(), &c, "two lines").await;
+
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "title": "Q", "kind": "promise" }),
+    )
+    .await;
+    assert!(ok);
+    let q = titled(store.as_ref(), &c, "Q").await;
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": q.id.to_string() }),
+    )
+    .await;
+    assert!(ok, "a promise is done without evidence");
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": q.id.to_string(), "kind": "task" }),
+    )
+    .await;
+    assert!(
+        !ok && said.contains("reopen it to change its kind"),
+        "a done item's kind stays, so done's evidence rule holds: {said}"
+    );
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "drop", "id": q.id.to_string() }),
+    )
+    .await;
+    assert!(!ok && said.contains("is done"), "{said}");
+    assert_eq!(titled(store.as_ref(), &c, "Q").await.state, ItemState::Done);
+
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "kind": "goal", "title": "H", "tasks": [{ "title": "U" }] }),
+    )
+    .await;
+    assert!(ok);
+    let h = titled(store.as_ref(), &c, "H").await;
+    let u = titled(store.as_ref(), &c, "U").await;
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": u.id.to_string(), "evidence": "merged" }),
+    )
+    .await;
+    assert!(ok);
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "done", "id": h.id.to_string(), "evidence": "all merged" }),
+    )
+    .await;
+    assert!(ok);
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": u.id.to_string(), "state": "open" }),
+    )
+    .await;
+    assert!(
+        !ok && said.contains("“H” is done: reopen it first"),
+        "nothing open stays under a closed goal: {said}"
+    );
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": h.id.to_string(), "parent": u.id.to_string() }),
+    )
+    .await;
+    assert!(!ok, "{said}");
+
     let other = conversation(store.as_ref()).await;
     let (ok, said) = call(
         &store,
@@ -312,7 +392,7 @@ pub(super) async fn what_is_refused_is_said(store: Arc<dyn BossStore>) {
     let full = conversation(store.as_ref()).await;
     for n in 0..OPEN_MAX - 1 {
         store
-            .add_item(&blank(full.id, &format!("item {n}"), None, n as i32))
+            .add_item(&item(full.id, &format!("item {n}"), None, n as i32))
             .await
             .unwrap();
     }
@@ -474,13 +554,13 @@ pub(super) async fn the_list_is_given_again_whole(store: Arc<dyn BossStore>) {
 #[test]
 fn a_tree_keeps_its_order_and_an_orphan_stands_at_the_top() {
     let c = Uuid::new_v4();
-    let goal = blank(c, "goal", None, 0);
-    let second = blank(c, "second", Some(goal.id), 1);
+    let goal = item(c, "goal", None, 0);
+    let second = item(c, "second", Some(goal.id), 1);
     let first = WorkItem {
         detail: "two\nlines".into(),
-        ..blank(c, "first", Some(goal.id), 0)
+        ..item(c, "first", Some(goal.id), 0)
     };
-    let orphan = blank(c, "orphan", Some(Uuid::new_v4()), 0);
+    let orphan = item(c, "orphan", Some(Uuid::new_v4()), 0);
     let shown = render(&[goal.clone(), first, second, orphan]);
     let lines: Vec<&str> = shown.lines().collect();
     assert!(lines[0].starts_with("- “goal”"), "{shown}");
@@ -491,15 +571,49 @@ fn a_tree_keeps_its_order_and_an_orphan_stands_at_the_top() {
 }
 
 #[test]
-fn a_due_notice_is_one_per_item_and_time() {
-    let item = blank(Uuid::new_v4(), "check", None, 0);
-    let at = Utc::now();
-    assert_eq!(due_notice(&item, at).dedupe, due_notice(&item, at).dedupe);
-    assert_ne!(
-        due_notice(&item, at).dedupe,
-        due_notice(&item, at + Duration::minutes(5)).dedupe
+fn an_open_goal_shows_only_its_latest_closed_items() {
+    let c = Uuid::new_v4();
+    let goal = item(c, "goal", None, 0);
+    let now = Utc::now();
+    let closed = (0..CLOSED_SHOWN + 2).map(move |n| WorkItem {
+        state: ItemState::Done,
+        done_at: Some(now + Duration::minutes(n as i64)),
+        ..item(c, &format!("done {n}"), Some(goal.id), n as i32)
+    });
+    let open = item(c, "open", Some(goal.id), 99);
+    let items: Vec<WorkItem> = std::iter::once(goal)
+        .chain(closed)
+        .chain(std::iter::once(open))
+        .collect();
+    let shown: Vec<String> = current(&items).into_iter().map(|i| i.title).collect();
+    assert_eq!(shown.len(), 1 + CLOSED_SHOWN + 1, "{shown:?}");
+    assert!(
+        !shown.contains(&"done 0".to_string()) && !shown.contains(&"done 1".to_string()),
+        "{shown:?}"
     );
-    assert_eq!(due_notice(&item, at).at, at);
+    let long = WorkItem {
+        detail: "d".repeat(TEXT_MAX),
+        evidence: Some("e".repeat(TEXT_MAX)),
+        state: ItemState::Done,
+        ..item(c, "long", None, 0)
+    };
+    assert!(render(&[long]).chars().count() < 3 * SHOWN_MAX);
+}
+
+#[test]
+fn a_due_notice_is_one_per_item_and_time() {
+    let check = item(Uuid::new_v4(), "check", None, 0);
+    let at = Utc::now();
+    assert_eq!(due_notice(&check, at).dedupe, due_notice(&check, at).dedupe);
+    assert_ne!(
+        due_notice(&check, at).dedupe,
+        due_notice(&check, at + Duration::minutes(5)).dedupe
+    );
+    assert_eq!(due_notice(&check, at).at, at);
+    assert!(
+        due_notice(&check, at).text.contains("<<<OWN_DATA_"),
+        "its item is fenced as the boss's own data"
+    );
 }
 
 mod memory {
@@ -715,7 +829,24 @@ mod postgres {
                 0,
                 "not once it is marked"
             );
-            reached.store(true, Ordering::SeqCst);
+
+            with_test_pool(PostgresBossStore::build_pool, |pool| async move {
+                let store = PostgresBossStore::with_pool(pool).await.expect("store");
+                let c = conversation(&store).await;
+                let (one, two) =
+                    tokio::join!(import(&store, &c, &classic), import(&store, &c, &classic));
+                assert!(one.is_ok() && two.is_ok(), "{one:?} {two:?}");
+                let items = store.items(c.id, false).await.unwrap();
+                assert_eq!(items.len(), 6, "two replicas at once, one copy");
+                let goal = items.iter().find(|i| i.kind == ItemKind::Goal).unwrap();
+                assert_eq!(
+                    items.iter().filter(|i| i.parent == Some(goal.id)).count(),
+                    2
+                );
+                assert_eq!(import(&store, &c, &classic).await.unwrap(), 0);
+                reached.store(true, Ordering::SeqCst);
+            })
+            .await;
         })
         .await;
         assert!(

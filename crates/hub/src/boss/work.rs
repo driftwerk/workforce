@@ -38,7 +38,14 @@ pub const OPEN_MAX: usize = 200;
 /// The most tasks one goal is added with.
 const TASKS_MAX: usize = 50;
 const TITLE_MAX: usize = 200;
+/// A ticket's key, a PR, an id or a time.
+const REF_MAX: usize = 100;
+const WAITS_MAX: usize = 500;
 const TEXT_MAX: usize = 2_000;
+/// How much of an item's detail and evidence the list shows.
+const SHOWN_MAX: usize = 300;
+/// The most closed items the list shows under one open parent: the latest.
+const CLOSED_SHOWN: usize = 5;
 
 const DESCRIPTION: &str = "Your work list: what you owe the person, who holds each piece and what it waits on. It outlives your turns, restarts and compaction, it is given back to you whole after a compaction, and the person sees it on the Floor. Keep it as you decide, not afterwards. add an item (a goal with its tasks in order, a task, an ask of the person, a promise you made), update what changes (its state, holder, ticket, PR, watch, what it waits on, when it is due), done with evidence (the merged PR, the green run, the ticket's column) once you have checked it, drop what is no longer owed, list to read it. due_at brings the item back to you as a notice at that time.";
 
@@ -102,7 +109,10 @@ impl Fields {
                 })
                 .transpose()?,
             title: text(input, "title", TITLE_MAX)?
-                .map(|t| t.ok_or_else(|| "A title can't be empty.".to_string()))
+                .map(|t| {
+                    t.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .ok_or_else(|| "A title can't be empty.".to_string())
+                })
                 .transpose()?,
             detail: text(input, "detail", TEXT_MAX)?.map(Option::unwrap_or_default),
             parent: id(input, "parent")?,
@@ -123,11 +133,11 @@ impl Fields {
                     })
                 })
                 .transpose()?,
-            ticket: text(input, "ticket", TITLE_MAX)?,
-            pr: text(input, "pr", TITLE_MAX)?,
+            ticket: text(input, "ticket", REF_MAX)?,
+            pr: text(input, "pr", REF_MAX)?,
             watch: id(input, "watch")?,
-            waits_on: text(input, "waits_on", TEXT_MAX)?,
-            due_at: text(input, "due_at", TITLE_MAX)?
+            waits_on: text(input, "waits_on", WAITS_MAX)?,
+            due_at: text(input, "due_at", REF_MAX)?
                 .map(|due| due.as_deref().map(due_time).transpose())
                 .transpose()?,
         })
@@ -175,12 +185,12 @@ fn text(input: &Value, key: &str, max: usize) -> Result<Option<Option<String>>, 
 
 /// A word at `key`, when one is said.
 fn word(input: &Value, key: &str) -> Result<Option<String>, String> {
-    Ok(text(input, key, TITLE_MAX)?.flatten())
+    Ok(text(input, key, REF_MAX)?.flatten())
 }
 
 /// An item's or a watch's id at `key`: absent, or said, to none when empty.
 fn id(input: &Value, key: &str) -> Result<Option<Option<Uuid>>, String> {
-    text(input, key, TITLE_MAX)?
+    text(input, key, REF_MAX)?
         .map(|v| {
             v.map(|s| {
                 s.parse()
@@ -191,12 +201,16 @@ fn id(input: &Value, key: &str) -> Result<Option<Option<Uuid>>, String> {
         .transpose()
 }
 
-/// Refuses a due time already passed: it would never come back.
-fn to_come(fields: &Fields, now: DateTime<Utc>) -> Result<(), String> {
-    match fields.due_at {
-        Some(Some(due)) if due <= now => Err(format!(
+/// Refuses a due time already passed, as it would never come back, and a
+/// watch that isn't one of the conversation's open `watches`.
+fn checked(fields: &Fields, now: DateTime<Utc>, watches: &HashSet<Uuid>) -> Result<(), String> {
+    match (fields.due_at, fields.watch) {
+        (Some(Some(due)), _) if due <= now => Err(format!(
             "due_at {} has passed: say a time to come.",
             when(due)
+        )),
+        (_, Some(Some(watch))) if !watches.contains(&watch) => Err(format!(
+            "No watch {watch} is open: start one with crew.watch, or say the id it gave."
         )),
         _ => Ok(()),
     }
@@ -220,6 +234,50 @@ fn when(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+/// `text` trimmed, and cut to at most `max` characters.
+pub(super) fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    match text.chars().count() > max {
+        true => format!("{}…", text.chars().take(max - 1).collect::<String>()),
+        false => text.to_string(),
+    }
+}
+
+/// A new open task of the boss's, made at `created_at`.
+pub(super) fn blank(
+    id: Uuid,
+    conversation: Uuid,
+    created_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> WorkItem {
+    WorkItem {
+        id,
+        conversation,
+        parent: None,
+        position: 0,
+        kind: ItemKind::Task,
+        title: String::new(),
+        detail: String::new(),
+        state: ItemState::Open,
+        holder: Holder::Boss,
+        ticket: None,
+        pr: None,
+        watch: None,
+        waits_on: None,
+        due_at: None,
+        due_told_at: None,
+        evidence: None,
+        source: None,
+        created_at,
+        updated_at: now,
+        done_at: None,
+    }
+}
+
+fn open_count(items: &[WorkItem]) -> usize {
+    items.iter().filter(|i| i.state.is_open()).count()
+}
+
 fn holder_words(holder: &Holder) -> String {
     match holder {
         Holder::Session(id) => format!("session {id}"),
@@ -231,11 +289,11 @@ fn holder_words(holder: &Holder) -> String {
 
 /// One item on one line, as the boss reads it.
 fn line(item: &WorkItem) -> String {
-    let closed = match item.state {
-        ItemState::Done => item.evidence.as_ref().map(|e| format!("shown by: {e}")),
-        ItemState::Dropped => item.evidence.as_ref().map(|e| format!("why: {e}")),
+    let closed = item.evidence.as_deref().and_then(|e| match item.state {
+        ItemState::Done => Some(format!("shown by: {}", clip(e, SHOWN_MAX))),
+        ItemState::Dropped => Some(format!("why: {}", clip(e, SHOWN_MAX))),
         _ => None,
-    };
+    });
     [
         Some(format!(
             "“{}” [{}] {} {}",
@@ -279,7 +337,10 @@ pub fn render(items: &[WorkItem]) -> String {
             let indent = "  ".repeat(depth);
             out.push(format!("{indent}- {}", line(item)));
             if !item.detail.is_empty() {
-                out.push(format!("{indent}  {}", item.detail.replace('\n', " ")));
+                out.push(format!(
+                    "{indent}  {}",
+                    clip(&item.detail.replace('\n', " "), SHOWN_MAX)
+                ));
             }
             walk(Some(item.id), depth + 1, children, out);
         }
@@ -289,18 +350,31 @@ pub fn render(items: &[WorkItem]) -> String {
     out.join("\n")
 }
 
-/// What the boss is given of its list: every open item, and the closed
-/// ones beside them under an open parent, so a goal's finished tasks
-/// still show where it stands.
+/// What the boss is given of its list: every open item, and the latest
+/// closed ones beside them under an open parent, so a goal's finished
+/// tasks still show where it stands.
 pub fn current(items: &[WorkItem]) -> Vec<WorkItem> {
     let open: HashSet<Uuid> = items
         .iter()
         .filter(|i| i.state.is_open())
         .map(|i| i.id)
         .collect();
+    let mut closed: HashMap<Uuid, Vec<&WorkItem>> = HashMap::new();
+    for item in items.iter().filter(|i| !i.state.is_open()) {
+        if let Some(parent) = item.parent.filter(|p| open.contains(p)) {
+            closed.entry(parent).or_default().push(item);
+        }
+    }
+    let shown: HashSet<Uuid> = closed
+        .into_values()
+        .flat_map(|mut under| {
+            under.sort_by_key(|i| std::cmp::Reverse((i.done_at, i.updated_at)));
+            under.into_iter().take(CLOSED_SHOWN).map(|i| i.id)
+        })
+        .collect();
     items
         .iter()
-        .filter(|i| i.state.is_open() || i.parent.is_some_and(|p| open.contains(&p)))
+        .filter(|i| i.state.is_open() || shown.contains(&i.id))
         .cloned()
         .collect()
 }
@@ -342,7 +416,7 @@ pub fn due_notice(item: &WorkItem, due_at: DateTime<Utc>) -> NewNotice {
         text: format!(
             "Due now: you set this to come back to you at {}.\n{}",
             when(due_at),
-            line(item)
+            fenced(&line(item))
         ),
         at: due_at,
     }
@@ -425,6 +499,7 @@ fn next_position(items: &[WorkItem], parent: Option<Uuid>) -> i32 {
 fn change(
     conversation: Uuid,
     items: &[WorkItem],
+    watches: &HashSet<Uuid>,
     act: Act,
     input: &Value,
     now: DateTime<Utc>,
@@ -437,7 +512,7 @@ fn change(
                 true => items.to_vec(),
                 false => current(items),
             };
-            let open = items.iter().filter(|i| i.state.is_open()).count();
+            let open = open_count(items);
             Ok(Change {
                 said: match shown.is_empty() {
                     true => "Your work list is empty.".into(),
@@ -446,25 +521,32 @@ fn change(
                 ..Change::default()
             })
         }
-        Act::Add => add(conversation, items, input, now),
+        Act::Add => add(conversation, items, watches, input, now),
         Act::Update => {
             let item = item()?;
             let fields = Fields::read(input)?;
-            to_come(&fields, now)?;
+            checked(&fields, now, watches)?;
             if fields.is_empty() {
                 return Err("Say what changes.".into());
             }
-            if let Some(parent) = fields.parent {
-                placed(items, item.id, parent)?;
-            }
             let reopens = !item.state.is_open() && fields.state.is_some();
-            let open = items.iter().filter(|i| i.state.is_open()).count();
+            if !item.state.is_open() && !reopens && fields.kind.is_some_and(|k| k != item.kind) {
+                return Err(format!(
+                    "“{}” is {}: reopen it to change its kind.",
+                    item.title,
+                    item.state.as_str()
+                ));
+            }
+            let open = open_count(items);
             if reopens && open >= OPEN_MAX {
                 return Err(format!(
                     "{open} items are open, the most a list keeps: close some first."
                 ));
             }
             let updated = fields.onto(item.clone());
+            if reopens || updated.parent != item.parent {
+                placed(items, item.id, updated.parent)?;
+            }
             Ok(Change {
                 said: format!("Updated: {}", line(&updated)),
                 save: vec![updated],
@@ -531,11 +613,20 @@ fn change(
         }
         Act::Drop => {
             let item = item()?;
-            if item.state == ItemState::Dropped {
-                return Ok(Change {
-                    said: format!("Already dropped: {}", line(item)),
-                    ..Change::default()
-                });
+            match item.state {
+                ItemState::Dropped => {
+                    return Ok(Change {
+                        said: format!("Already dropped: {}", line(item)),
+                        ..Change::default()
+                    })
+                }
+                ItemState::Done => {
+                    return Err(format!(
+                        "“{}” is done, so nothing of it is owed: give it an open state to reopen it first.",
+                        item.title
+                    ))
+                }
+                _ => {}
             }
             let why = text(input, "why", TEXT_MAX)?.flatten();
             let dropped = |i: &WorkItem, why: Option<String>| WorkItem {
@@ -567,62 +658,46 @@ fn change(
 fn add(
     conversation: Uuid,
     items: &[WorkItem],
+    watches: &HashSet<Uuid>,
     input: &Value,
     now: DateTime<Utc>,
 ) -> Result<Change, String> {
     let fields = Fields::read(input)?;
-    to_come(&fields, now)?;
+    checked(&fields, now, watches)?;
     if fields.title.is_none() {
         return Err("Give it a title.".into());
     }
     let parent = fields.parent.flatten();
     placed(items, Uuid::nil(), parent)?;
-    let blank = |parent: Option<Uuid>, position: i32| WorkItem {
-        id: Uuid::new_v4(),
-        conversation,
+    let fresh = |parent: Option<Uuid>, position: i32| WorkItem {
         parent,
         position,
-        kind: ItemKind::Task,
-        title: String::new(),
-        detail: String::new(),
-        state: ItemState::Open,
-        holder: Holder::Boss,
-        ticket: None,
-        pr: None,
-        watch: None,
-        waits_on: None,
-        due_at: None,
-        due_told_at: None,
-        evidence: None,
-        source: None,
-        created_at: now,
-        updated_at: now,
-        done_at: None,
+        ..blank(Uuid::new_v4(), conversation, now, now)
     };
-    let item = fields.onto(blank(parent, next_position(items, parent)));
-    let tasks = match &input["tasks"] {
-        Value::Null => Vec::new(),
-        Value::Array(tasks) if item.kind == ItemKind::Goal && tasks.len() <= TASKS_MAX => tasks
+    let item = fields.onto(fresh(parent, next_position(items, parent)));
+    let tasks = match (&input["tasks"], item.kind) {
+        (Value::Null, _) => Vec::new(),
+        (Value::Array(tasks), ItemKind::Goal) if tasks.len() > TASKS_MAX => {
+            return Err(format!("A goal is added with at most {TASKS_MAX} tasks."))
+        }
+        (Value::Array(tasks), ItemKind::Goal) => tasks
             .iter()
             .enumerate()
             .map(|(n, task)| {
                 let fields = Fields::read(task)?;
-                to_come(&fields, now)?;
+                checked(&fields, now, watches)?;
                 if fields.title.is_none() {
                     return Err(format!("Task {} has no title.", n + 1));
                 }
                 Ok(WorkItem {
                     parent: Some(item.id),
-                    ..fields.onto(blank(Some(item.id), n as i32))
+                    ..fields.onto(fresh(Some(item.id), n as i32))
                 })
             })
             .collect::<Result<_, String>>()?,
-        Value::Array(tasks) if tasks.len() > TASKS_MAX => {
-            return Err(format!("A goal is added with at most {TASKS_MAX} tasks."))
-        }
         _ => return Err("tasks are a goal's, as a list of items in order.".into()),
     };
-    let open = items.iter().filter(|i| i.state.is_open()).count();
+    let open = open_count(items);
     if open + 1 + tasks.len() > OPEN_MAX {
         return Err(format!(
             "{open} items are open; a list keeps at most {OPEN_MAX}: close some first."
@@ -680,7 +755,15 @@ impl WorkTool {
             .await
             .map_err(unread)?;
         let now = self.store.now().await.map_err(unread)?;
-        let change = change(conversation.id, &items, act, input, now)?;
+        let watches: HashSet<Uuid> = self
+            .store
+            .watches(conversation.id)
+            .await
+            .map_err(unread)?
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        let change = change(conversation.id, &items, &watches, act, input, now)?;
         for item in &change.add {
             self.store.add_item(item).await.map_err(unkept)?;
         }

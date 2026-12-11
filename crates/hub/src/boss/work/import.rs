@@ -10,14 +10,13 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use eyre::Result;
 use uuid::Uuid;
-use workforce_common::text::truncate_with_ellipsis;
 use workforce_desk::assignment::{Assignment, AssignmentState};
 use workforce_desk::board::TicketState;
 use workforce_desk::open_item::{OpenItem, OpenKind, OpenState};
 use workforce_desk::plan::PlanState;
 use workforce_desk::{Desk, PlanDetail};
 
-use super::{TEXT_MAX, TITLE_MAX};
+use super::{blank, clip, TEXT_MAX, TITLE_MAX, WAITS_MAX};
 use crate::boss::store::{BossStore, Conversation, Holder, ItemKind, ItemState, WorkItem};
 
 /// What a classic boss still owes.
@@ -53,8 +52,21 @@ impl Classic {
     }
 }
 
+/// A title from `text`: its first line with words on it.
 fn first_line(text: &str) -> String {
-    truncate_with_ellipsis(text.lines().next().unwrap_or_default(), TITLE_MAX)
+    clip(
+        text.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("(no words)"),
+        TITLE_MAX,
+    )
+}
+
+/// `text` whole, when its title doesn't say all of it.
+fn beyond_title(text: &str) -> Option<String> {
+    (text.trim().lines().count() > 1 || text.trim().chars().count() > TITLE_MAX)
+        .then(|| text.to_string())
 }
 
 fn detail(parts: impl IntoIterator<Item = Option<String>>) -> String {
@@ -64,7 +76,7 @@ fn detail(parts: impl IntoIterator<Item = Option<String>>) -> String {
         .filter(|p| !p.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    truncate_with_ellipsis(&joined, TEXT_MAX)
+    clip(&joined, TEXT_MAX)
 }
 
 /// The item for the classic row `source`, with its id made from it.
@@ -77,26 +89,15 @@ fn item(
     now: DateTime<Utc>,
 ) -> WorkItem {
     WorkItem {
-        id: Uuid::new_v5(&conversation, source.as_bytes()),
-        conversation,
-        parent: None,
-        position: 0,
         kind,
         title,
-        detail: String::new(),
-        state: ItemState::Open,
-        holder: Holder::Boss,
-        ticket: None,
-        pr: None,
-        watch: None,
-        waits_on: None,
-        due_at: None,
-        due_told_at: None,
-        evidence: None,
-        source: Some(source),
-        created_at,
-        updated_at: now,
-        done_at: None,
+        source: Some(source.clone()),
+        ..blank(
+            Uuid::new_v5(&conversation, source.as_bytes()),
+            conversation,
+            created_at,
+            now,
+        )
     }
 }
 
@@ -109,7 +110,7 @@ fn of_open_item(conversation: Uuid, i: &OpenItem, now: DateTime<Utc>) -> WorkIte
         i.opened_at,
         now,
     );
-    let rest = (i.text.lines().count() > 1).then(|| i.text.clone());
+    let rest = beyond_title(&i.text);
     let parked = (i.state == OpenState::Parked)
         .then(|| format!(" (put to them {} times, then parked)", i.said_count));
     match i.kind {
@@ -125,13 +126,16 @@ fn of_open_item(conversation: Uuid, i: &OpenItem, now: DateTime<Utc>) -> WorkIte
             ]),
             state: ItemState::Waiting,
             holder: Holder::Person,
-            waits_on: Some(format!(
-                "{}{}",
-                match i.kind {
-                    OpenKind::Todo => "the person to do it",
-                    _ => "the person's answer",
-                },
-                parked.unwrap_or_default()
+            waits_on: Some(clip(
+                &format!(
+                    "{}{}",
+                    match i.kind {
+                        OpenKind::Todo => "the person to do it",
+                        _ => "the person's answer",
+                    },
+                    parked.unwrap_or_default()
+                ),
+                WAITS_MAX,
             )),
             ..base
         },
@@ -191,19 +195,21 @@ fn of_plan(conversation: Uuid, plan: &PlanDetail, now: DateTime<Utc>) -> Vec<Wor
         _ => (ItemState::Doing, Holder::Boss, None),
     };
     let goal = WorkItem {
-        detail: detail([p
-            .agreed
-            .as_ref()
-            .map(|a| format!("Agreed in the person's words: {a}"))]),
+        detail: detail([
+            beyond_title(&p.goal),
+            p.agreed
+                .as_ref()
+                .map(|a| format!("Agreed in the person's words: {a}")),
+        ]),
         state,
         holder,
-        waits_on,
+        waits_on: waits_on.map(|w| clip(&w, WAITS_MAX)),
         ticket: p.goal_ticket.and_then(|t| keys.get(&t).cloned()),
         ..item(
             conversation,
             format!("plan:{}", p.id),
             ItemKind::Goal,
-            truncate_with_ellipsis(&p.goal, TITLE_MAX),
+            first_line(&p.goal),
             p.created_at,
             now,
         )
@@ -227,7 +233,7 @@ fn of_plan(conversation: Uuid, plan: &PlanDetail, now: DateTime<Utc>) -> Vec<Wor
             waits_on: match ticket.state {
                 TicketState::Review => Some("review and merge".into()),
                 _ if state.is_open() && !after.is_empty() => {
-                    Some(format!("{} first", after.join(", ")))
+                    Some(clip(&format!("{} first", after.join(", ")), WAITS_MAX))
                 }
                 _ => None,
             },
@@ -245,7 +251,7 @@ fn of_plan(conversation: Uuid, plan: &PlanDetail, now: DateTime<Utc>) -> Vec<Wor
                 conversation,
                 format!("ticket:{}", ticket.id),
                 ItemKind::Task,
-                truncate_with_ellipsis(&ticket.said_title(), TITLE_MAX),
+                first_line(&ticket.said_title()),
                 ticket.created_at,
                 now,
             )
@@ -267,9 +273,11 @@ fn of_assignment(
         conversation,
         format!("assignment:{}", a.id),
         ItemKind::Task,
-        a.job.as_deref().map_or_else(
-            || first_line(&a.text),
-            |j| truncate_with_ellipsis(j, TITLE_MAX),
+        first_line(
+            a.job
+                .as_deref()
+                .filter(|j| !j.trim().is_empty())
+                .unwrap_or(&a.text),
         ),
         a.sent_at,
         now,
