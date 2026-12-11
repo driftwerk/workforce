@@ -1,0 +1,628 @@
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use eyre::{eyre, Result};
+use parking_lot::Mutex;
+use uuid::Uuid;
+use workforce_common::session::reassigned_channel;
+
+use super::{
+    owned_by, BossStore, Conversation, NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause,
+    PauseWhy, Pausing, Transcript, Watch, WorkItem,
+};
+use crate::boss::BossKey;
+use crate::hub_core::subscriptions::CliKind;
+
+/// The store of a hub that is its only instance.
+#[derive(Default)]
+pub struct MemoryBossStore {
+    rows: Mutex<Rows>,
+}
+
+#[derive(Default)]
+struct Rows {
+    conversations: BTreeMap<Uuid, Conversation>,
+    inbox: BTreeMap<i64, Notice>,
+    seq: i64,
+    watches: BTreeMap<Uuid, Watch>,
+    items: BTreeMap<Uuid, WorkItem>,
+    transcripts: HashMap<(Uuid, CliKind), Transcript>,
+}
+
+impl Rows {
+    fn conversation(&mut self, id: Uuid) -> Result<&mut Conversation> {
+        self.conversations
+            .get_mut(&id)
+            .ok_or_else(|| eyre!("no boss conversation {id}"))
+    }
+
+    fn of(&self, key: &BossKey) -> Option<&Conversation> {
+        self.conversations.values().find(|c| &c.key == key)
+    }
+
+    fn record(&mut self, notice: &NewNotice) -> Result<Option<i64>> {
+        self.conversation(notice.conversation)?;
+        if self.inbox.values().any(|n| {
+            n.notice.conversation == notice.conversation && n.notice.dedupe == notice.dedupe
+        }) {
+            return Ok(None);
+        }
+        self.seq += 1;
+        self.inbox.insert(
+            self.seq,
+            Notice {
+                seq: self.seq,
+                notice: notice.clone(),
+                recorded_at: Utc::now(),
+                state: NoticeState::Pending,
+                given_turn: None,
+                given_at: None,
+                gives: 0,
+                done_at: None,
+                note: None,
+            },
+        );
+        Ok(Some(self.seq))
+    }
+
+    fn notices(&mut self, conversation: Uuid) -> impl Iterator<Item = &mut Notice> {
+        self.inbox
+            .values_mut()
+            .filter(move |n| n.notice.conversation == conversation)
+    }
+
+    fn open_watches(&self, conversation: Uuid) -> Vec<Watch> {
+        let mut open: Vec<Watch> = self
+            .watches
+            .values()
+            .filter(|w| w.conversation == conversation && w.ended_at.is_none())
+            .cloned()
+            .collect();
+        open.sort_by_key(|w| (w.created_at, w.id));
+        open
+    }
+
+    fn parent_kept(&self, item: &WorkItem) -> Result<()> {
+        match item.parent.filter(|p| {
+            *p == item.id
+                || self
+                    .items
+                    .get(p)
+                    .is_none_or(|parent| parent.conversation != item.conversation)
+        }) {
+            Some(parent) => Err(eyre!("no work item {parent} to hold {}", item.id)),
+            None => Ok(()),
+        }
+    }
+
+    fn sorted(&self, keep: impl Fn(&Conversation) -> bool) -> Vec<Conversation> {
+        let mut kept: Vec<Conversation> = self
+            .conversations
+            .values()
+            .filter(|c| keep(c))
+            .cloned()
+            .collect();
+        kept.sort_by_key(|c| (c.created_at, c.id));
+        kept
+    }
+
+    fn drop_conversation(&mut self, id: Uuid) {
+        self.conversations.remove(&id);
+        self.inbox.retain(|_, n| n.notice.conversation != id);
+        self.watches.retain(|_, w| w.conversation != id);
+        self.items.retain(|_, i| i.conversation != id);
+        self.transcripts.retain(|(c, _), _| *c != id);
+    }
+}
+
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+fn after(lease: Duration) -> Result<DateTime<Utc>> {
+    Ok(Utc::now() + chrono::Duration::from_std(lease)?)
+}
+
+#[async_trait]
+impl BossStore for MemoryBossStore {
+    async fn now(&self) -> Result<DateTime<Utc>> {
+        Ok(Utc::now())
+    }
+
+    async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation> {
+        let mut rows = self.rows.lock();
+        if let Some(found) = rows.of(key) {
+            return Ok(found.clone());
+        }
+        if rows.conversations.contains_key(&id) {
+            return Err(eyre!("boss conversation {id} is another key's"));
+        }
+        let made = Conversation {
+            id,
+            key: key.clone(),
+            created_at: Utc::now(),
+            turns: 0,
+            pause: None,
+            go_on_until: None,
+            failures: 0,
+            last_failure: None,
+            reseed: false,
+            imported_at: None,
+        };
+        rows.conversations.insert(id, made.clone());
+        Ok(made)
+    }
+
+    async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
+        Ok(self.rows.lock().conversations.get(&id).cloned())
+    }
+
+    async fn find(&self, key: &BossKey) -> Result<Option<Conversation>> {
+        Ok(self.rows.lock().of(key).cloned())
+    }
+
+    async fn of_person(&self, person: &str) -> Result<Vec<Conversation>> {
+        Ok(self.rows.lock().sorted(|c| c.key.person == person))
+    }
+
+    async fn begin_turn(&self, id: Uuid) -> Result<i64> {
+        let mut rows = self.rows.lock();
+        let conversation = rows.conversation(id)?;
+        conversation.turns += 1;
+        Ok(conversation.turns)
+    }
+
+    async fn pause(
+        &self,
+        id: Uuid,
+        why: PauseWhy,
+        until: Option<DateTime<Utc>>,
+    ) -> Result<Pausing> {
+        let mut rows = self.rows.lock();
+        let conversation = rows.conversation(id)?;
+        let pausing = why.over(conversation.pause.as_ref().map(|p| p.why));
+        match pausing {
+            Pausing::Paused => {
+                conversation.pause = Some(Pause {
+                    why,
+                    at: Utc::now(),
+                    until,
+                })
+            }
+            Pausing::Renewed => {
+                if let Some(pause) = conversation.pause.as_mut() {
+                    pause.until = until;
+                }
+            }
+            Pausing::Outranked => {}
+        }
+        Ok(pausing)
+    }
+
+    async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
+        let mut rows = self.rows.lock();
+        let conversation = rows.conversation(id)?;
+        Ok(match &conversation.pause {
+            Some(pause) if whys.contains(&pause.why) => conversation.pause.take(),
+            _ => None,
+        })
+    }
+
+    async fn lapsed(&self) -> Result<Vec<Conversation>> {
+        let now = Utc::now();
+        let until = |c: &Conversation| c.pause.as_ref().and_then(|p| p.until);
+        let mut lapsed = self
+            .rows
+            .lock()
+            .sorted(|c| until(c).is_some_and(|until| until <= now));
+        lapsed.sort_by_key(|c| (until(c), c.id));
+        Ok(lapsed)
+    }
+
+    async fn go_on(&self, id: Uuid, until: Option<DateTime<Utc>>) -> Result<()> {
+        self.rows.lock().conversation(id)?.go_on_until = until;
+        Ok(())
+    }
+
+    async fn set_reseed(&self, id: Uuid, owed: bool) -> Result<()> {
+        self.rows.lock().conversation(id)?.reseed = owed;
+        Ok(())
+    }
+
+    async fn mark_imported(&self, id: Uuid) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let conversation = rows.conversation(id)?;
+        let first = conversation.imported_at.is_none();
+        if first {
+            conversation.imported_at = Some(Utc::now());
+        }
+        Ok(first)
+    }
+
+    async fn failed(&self, id: Uuid, error: &str) -> Result<i32> {
+        let mut rows = self.rows.lock();
+        let conversation = rows.conversation(id)?;
+        conversation.failures += 1;
+        conversation.last_failure = Some(error.into());
+        Ok(conversation.failures)
+    }
+
+    async fn succeeded(&self, id: Uuid) -> Result<i32> {
+        let mut rows = self.rows.lock();
+        let conversation = rows.conversation(id)?;
+        conversation.last_failure = None;
+        Ok(std::mem::take(&mut conversation.failures))
+    }
+
+    async fn people(&self) -> Result<Vec<(String, u64)>> {
+        let mut people = BTreeMap::<String, u64>::new();
+        for c in self.rows.lock().conversations.values() {
+            *people.entry(c.key.person.clone()).or_default() += 1;
+        }
+        Ok(people.into_iter().collect())
+    }
+
+    async fn forget_person(&self, person: &str) -> Result<u64> {
+        let mut rows = self.rows.lock();
+        let theirs: Vec<Uuid> = rows
+            .conversations
+            .values()
+            .filter(|c| c.key.person == person)
+            .map(|c| c.id)
+            .collect();
+        theirs.iter().for_each(|id| rows.drop_conversation(*id));
+        Ok(count(theirs.len()))
+    }
+
+    async fn reassign_person(&self, from: &str, to: &str, tag: &str) -> Result<u64> {
+        if from == to {
+            return Ok(0);
+        }
+        let mut rows = self.rows.lock();
+        let theirs: Vec<Uuid> = rows
+            .conversations
+            .values()
+            .filter(|c| c.key.person == from)
+            .map(|c| c.id)
+            .collect();
+        for id in &theirs {
+            let mut key = rows.conversations[id].key.clone();
+            key.person = to.into();
+            if rows.of(&key).is_some() {
+                key.scope = reassigned_channel(&key.scope, tag);
+            }
+            rows.conversation(*id)?.key = key;
+        }
+        Ok(count(theirs.len()))
+    }
+
+    async fn record(&self, notice: &NewNotice) -> Result<Option<i64>> {
+        self.rows.lock().record(notice)
+    }
+
+    async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .inbox
+            .values()
+            .filter(|n| n.notice.conversation == conversation && n.state == NoticeState::Pending)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>> {
+        let now = Utc::now();
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .filter(|n| n.state == NoticeState::Pending && seqs.contains(&n.seq))
+            .map(|n| {
+                n.state = NoticeState::Given;
+                n.given_turn = Some(turn.into());
+                n.given_at = Some(now);
+                n.gives += 1;
+                n.seq
+            })
+            .collect())
+    }
+
+    async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64> {
+        let now = Utc::now();
+        Ok(count(
+            self.rows
+                .lock()
+                .notices(conversation)
+                .filter(|n| n.state == NoticeState::Given && n.given_turn.as_deref() == Some(turn))
+                .map(|n| {
+                    n.state = NoticeState::Done;
+                    n.done_at = Some(now);
+                })
+                .count(),
+        ))
+    }
+
+    async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
+        Ok(count(
+            self.rows
+                .lock()
+                .notices(conversation)
+                .filter(|n| {
+                    n.state == NoticeState::Given
+                        && turn.is_none_or(|turn| n.given_turn.as_deref() == Some(turn))
+                })
+                .map(|n| {
+                    n.state = NoticeState::Pending;
+                    n.given_turn = None;
+                    n.given_at = None;
+                })
+                .count(),
+        ))
+    }
+
+    async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .inbox
+            .values()
+            .filter(|n| {
+                n.notice.conversation == conversation
+                    && matches!(
+                        n.notice.kind,
+                        NoticeKind::Person | NoticeKind::PersonElsewhere
+                    )
+                    && (n.state == NoticeState::Pending || n.given_at.is_some_and(|at| at > since))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>> {
+        let before = Utc::now() - chrono::Duration::from_std(age)?;
+        let rows = self.rows.lock();
+        Ok(rows.sorted(|c| {
+            c.pause.is_none()
+                && rows.inbox.values().any(|n| {
+                    n.notice.conversation == c.id
+                        && n.state == NoticeState::Pending
+                        && n.recorded_at < before
+                })
+        }))
+    }
+
+    async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64> {
+        let now = Utc::now();
+        Ok(count(
+            self.rows
+                .lock()
+                .notices(conversation)
+                .filter(|n| n.state != NoticeState::Done)
+                .map(|n| {
+                    n.state = NoticeState::Done;
+                    n.done_at = Some(now);
+                    n.note = Some(note.into());
+                })
+                .count(),
+        ))
+    }
+
+    async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
+        let mut rows = self.rows.lock();
+        let had = rows.inbox.len() + rows.watches.len();
+        rows.inbox.retain(|_, n| {
+            !(n.state == NoticeState::Done && n.done_at.is_some_and(|at| at < before))
+        });
+        rows.watches
+            .retain(|_, w| w.ended_at.is_none_or(|at| at >= before));
+        Ok(count(had - rows.inbox.len() - rows.watches.len()))
+    }
+
+    async fn open_watch(&self, watch: &Watch, max_open: usize) -> Result<Opened> {
+        let mut rows = self.rows.lock();
+        rows.conversation(watch.conversation)?;
+        if let Some(there) = rows.watches.get(&watch.id) {
+            return owned_by(there.clone(), watch.conversation, |w| w.conversation)
+                .map(Opened::Exists);
+        }
+        let open = rows.open_watches(watch.conversation);
+        if open.len() >= max_open {
+            return Ok(Opened::Full(open));
+        }
+        rows.watches.insert(watch.id, watch.clone());
+        Ok(Opened::New(watch.clone()))
+    }
+
+    async fn watches(&self, conversation: Uuid) -> Result<Vec<Watch>> {
+        Ok(self.rows.lock().open_watches(conversation))
+    }
+
+    async fn take_due_watches(&self, lease: Duration, limit: usize) -> Result<Vec<Watch>> {
+        let now = Utc::now();
+        let until = after(lease)?;
+        let mut rows = self.rows.lock();
+        let mut due: Vec<&mut Watch> = rows
+            .watches
+            .values_mut()
+            .filter(|w| w.ended_at.is_none() && w.next_poll_at <= now)
+            .collect();
+        due.sort_by_key(|w| (w.next_poll_at, w.id));
+        let mut taken: Vec<Watch> = due
+            .into_iter()
+            .take(limit)
+            .map(|w| {
+                w.next_poll_at = until;
+                w.clone()
+            })
+            .collect();
+        taken.sort_by_key(|w| (w.created_at, w.id));
+        Ok(taken)
+    }
+
+    async fn polled(&self, id: Uuid, failures: i32, after: Duration) -> Result<()> {
+        let next_poll_at = self::after(after)?;
+        if let Some(watch) = self
+            .rows
+            .lock()
+            .watches
+            .get_mut(&id)
+            .filter(|w| w.ended_at.is_none())
+        {
+            watch.polled_at = Some(Utc::now());
+            watch.failures = failures;
+            watch.next_poll_at = next_poll_at;
+        }
+        Ok(())
+    }
+
+    async fn end_watch(&self, id: Uuid, outcome: &str, notice: &NewNotice) -> Result<Option<i64>> {
+        let mut rows = self.rows.lock();
+        let Some(watch) = rows.watches.get(&id).filter(|w| w.ended_at.is_none()) else {
+            return Ok(None);
+        };
+        if watch.conversation != notice.conversation {
+            return Err(eyre!("watch {id}'s notice is for another conversation"));
+        }
+        let seq = rows.record(notice)?;
+        if let Some(watch) = rows.watches.get_mut(&id) {
+            watch.ended_at = Some(Utc::now());
+            watch.outcome = Some(outcome.into());
+        }
+        Ok(seq)
+    }
+
+    async fn add_item(&self, item: &WorkItem) -> Result<WorkItem> {
+        let mut rows = self.rows.lock();
+        rows.conversation(item.conversation)?;
+        let there = rows.items.get(&item.id).or_else(|| {
+            item.source.as_ref().and_then(|source| {
+                rows.items.values().find(|i| {
+                    i.conversation == item.conversation && i.source.as_ref() == Some(source)
+                })
+            })
+        });
+        if let Some(there) = there {
+            return owned_by(there.clone(), item.conversation, |i| i.conversation);
+        }
+        rows.parent_kept(item)?;
+        rows.items.insert(item.id, item.clone());
+        Ok(item.clone())
+    }
+
+    async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        let mut rows = self.rows.lock();
+        if rows
+            .items
+            .get(&item.id)
+            .is_none_or(|i| i.conversation != item.conversation)
+        {
+            return Ok(None);
+        }
+        rows.parent_kept(item)?;
+        let Some(kept) = rows
+            .items
+            .get_mut(&item.id)
+            .filter(|i| i.conversation == item.conversation)
+        else {
+            return Ok(None);
+        };
+        *kept = WorkItem {
+            due_told_at: kept.due_told_at,
+            source: kept.source.clone(),
+            created_at: kept.created_at,
+            updated_at: Utc::now(),
+            ..item.clone()
+        };
+        Ok(Some(kept.clone()))
+    }
+
+    async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>> {
+        let mut items: Vec<WorkItem> = self
+            .rows
+            .lock()
+            .items
+            .values()
+            .filter(|i| i.conversation == conversation && (!open_only || i.state.is_open()))
+            .cloned()
+            .collect();
+        items.sort_by_key(|i| (i.position, i.created_at, i.id));
+        Ok(items)
+    }
+
+    async fn item(&self, id: Uuid) -> Result<Option<WorkItem>> {
+        Ok(self.rows.lock().items.get(&id).cloned())
+    }
+
+    async fn due_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
+        let now = Utc::now();
+        let mut due: Vec<WorkItem> = self
+            .rows
+            .lock()
+            .items
+            .values()
+            .filter(|i| i.due_by(now))
+            .cloned()
+            .collect();
+        due.sort_by_key(|i| (i.due_at, i.id));
+        due.truncate(limit);
+        Ok(due)
+    }
+
+    async fn fire_due(
+        &self,
+        id: Uuid,
+        due_at: DateTime<Utc>,
+        notice: &NewNotice,
+    ) -> Result<Option<i64>> {
+        let mut rows = self.rows.lock();
+        let Some(item) = rows.items.get(&id).filter(|i| {
+            i.state.is_open()
+                && i.due_at == Some(due_at)
+                && i.due_told_at.is_none_or(|told| told < due_at)
+        }) else {
+            return Ok(None);
+        };
+        if item.conversation != notice.conversation {
+            return Err(eyre!("work item {id}'s notice is for another conversation"));
+        }
+        let seq = rows.record(notice)?;
+        if let Some(item) = rows.items.get_mut(&id) {
+            item.due_told_at = Some(Utc::now().max(due_at));
+        }
+        Ok(seq)
+    }
+
+    async fn keep_transcript(&self, transcript: &Transcript) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        rows.conversation(transcript.conversation)?;
+        let key = (transcript.conversation, transcript.engine);
+        if rows
+            .transcripts
+            .get(&key)
+            .is_some_and(|kept| kept.turn > transcript.turn)
+        {
+            return Ok(false);
+        }
+        rows.transcripts.insert(
+            key,
+            Transcript {
+                kept_at: Utc::now(),
+                ..transcript.clone()
+            },
+        );
+        Ok(true)
+    }
+
+    async fn transcript(&self, conversation: Uuid, engine: CliKind) -> Result<Option<Transcript>> {
+        Ok(self
+            .rows
+            .lock()
+            .transcripts
+            .get(&(conversation, engine))
+            .cloned())
+    }
+}

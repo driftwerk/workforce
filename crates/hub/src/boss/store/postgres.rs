@@ -1,0 +1,926 @@
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use eyre::{eyre, Context, Result};
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{GenericClient, Row, Transaction};
+use uuid::Uuid;
+use workforce_common::session::reassigned_channel;
+use workforce_postgres::{
+    MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
+};
+
+use super::{
+    owned_by, BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
+    NoticeState, Opened, Pause, PauseWhy, Pausing, Transcript, Watch, WatchKind, WorkItem,
+};
+use crate::boss::BossKey;
+use crate::hub_core::subscriptions::CliKind;
+
+// Own directory, never a subdir of another embed root — refinery's
+// embed_migrations is recursive.
+mod embedded {
+    refinery::embed_migrations!("migrations_boss");
+}
+
+struct Migrations;
+
+#[async_trait]
+impl MigrationRun for Migrations {
+    async fn run(&self, client: &mut tokio_postgres::Client) -> Result<(), PostgresError> {
+        workforce_postgres::run_embedded(embedded::migrations::runner(), client).await?;
+        Ok(())
+    }
+}
+
+const SEARCH_PATH: &str = "SET search_path TO boss, public";
+
+/// Rows one prune statement removes, so no delete holds its locks for long.
+const PRUNE_BATCH: i64 = 5_000;
+
+const OPEN_ITEM: &str = "state NOT IN ('done', 'dropped')";
+
+const BY_KEY: &str = "SELECT * FROM conversations WHERE agent = $1 AND person = $2 AND scope = $3";
+
+pub struct PostgresBossStore {
+    pool: PostgresPool,
+}
+
+impl PostgresBossStore {
+    pub const SCHEMA: &'static str = "boss";
+
+    pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
+        PostgresPool::from_config_with_session_init(config, &[SEARCH_PATH])
+    }
+
+    pub async fn new(config: &PostgresConfig) -> Result<Self> {
+        let pool = Self::build_pool(config).context("building boss store pool")?;
+        Self::with_pool(pool).await
+    }
+
+    /// The store when its schema is there, as the identity lifecycle opens
+    /// it: no migration is run, so nothing is made.
+    pub async fn existing(config: &PostgresConfig) -> Result<Option<Self>> {
+        let pool = Self::build_pool(config).context("building boss store pool")?;
+        let there: bool = pool
+            .get()
+            .await?
+            .query_one("SELECT to_regclass('boss.conversations') IS NOT NULL", &[])
+            .await?
+            .try_get(0)?;
+        Ok(there.then_some(Self { pool }))
+    }
+
+    pub async fn with_pool(pool: PostgresPool) -> Result<Self> {
+        MigrationRunner::run(
+            &pool,
+            &[MigrationSet::new(
+                Self::SCHEMA,
+                Box::new(Migrations) as Box<dyn MigrationRun>,
+            )],
+        )
+        .await
+        .context("running boss store migrations")?;
+        Ok(Self { pool })
+    }
+
+    /// The row `sql` returns for conversation `id`, which must be there.
+    async fn one(&self, id: Uuid, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(sql, params)
+            .await?
+            .ok_or_else(|| missing(id))
+    }
+
+    async fn first<T>(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        map: fn(&Row) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(sql, params)
+            .await?
+            .as_ref()
+            .map(map)
+            .transpose()
+    }
+
+    async fn many<T>(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        map: fn(&Row) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        self.pool
+            .get()
+            .await?
+            .query(sql, params)
+            .await?
+            .iter()
+            .map(map)
+            .collect()
+    }
+
+    async fn changed(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
+        Ok(self.pool.get().await?.execute(sql, params).await?)
+    }
+}
+
+/// Records `notice` on `client`, inside the caller's transaction when it is
+/// one, so a notice commits with the change it reports.
+pub async fn record_in(
+    client: &(impl GenericClient + Sync),
+    notice: &NewNotice,
+) -> Result<Option<i64>> {
+    Ok(client
+        .query_opt(
+            "INSERT INTO boss.inbox (conversation, kind, source, about, dedupe, text, at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (conversation, dedupe) DO NOTHING RETURNING seq",
+            &[
+                &notice.conversation,
+                &notice.kind.as_str(),
+                &notice.source,
+                &notice.about,
+                &notice.dedupe,
+                &notice.text,
+                &notice.at,
+            ],
+        )
+        .await?
+        .map(|row| row.get(0)))
+}
+
+fn missing(id: Uuid) -> eyre::Report {
+    eyre!("no boss conversation {id}")
+}
+
+fn limit(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn engine_name(engine: CliKind) -> &'static str {
+    match engine {
+        CliKind::ClaudeCode => "claude_code",
+        CliKind::Codex => "codex",
+    }
+}
+
+fn engine_of(name: &str) -> Result<CliKind> {
+    match name {
+        "claude_code" => Ok(CliKind::ClaudeCode),
+        "codex" => Ok(CliKind::Codex),
+        other => Err(eyre!("unknown transcript engine {other:?}")),
+    }
+}
+
+fn pause_of(row: &Row) -> Result<Option<Pause>> {
+    row.try_get::<_, Option<String>>("paused_why")?
+        .map(|why| {
+            Ok(Pause {
+                why: PauseWhy::parse(&why)?,
+                at: row.try_get("paused_at")?,
+                until: row.try_get("paused_until")?,
+            })
+        })
+        .transpose()
+}
+
+fn conversation_of(row: &Row) -> Result<Conversation> {
+    Ok(Conversation {
+        id: row.try_get("id")?,
+        key: BossKey {
+            agent: row.try_get("agent")?,
+            person: row.try_get("person")?,
+            scope: row.try_get("scope")?,
+        },
+        created_at: row.try_get("created_at")?,
+        turns: row.try_get("turns")?,
+        pause: pause_of(row)?,
+        go_on_until: row.try_get("go_on_until")?,
+        failures: row.try_get("failures")?,
+        last_failure: row.try_get("last_failure")?,
+        reseed: row.try_get("reseed")?,
+        imported_at: row.try_get("imported_at")?,
+    })
+}
+
+fn notice_of(row: &Row) -> Result<Notice> {
+    Ok(Notice {
+        seq: row.try_get("seq")?,
+        notice: NewNotice {
+            conversation: row.try_get("conversation")?,
+            kind: NoticeKind::parse(row.try_get("kind")?)?,
+            source: row.try_get("source")?,
+            about: row.try_get("about")?,
+            dedupe: row.try_get("dedupe")?,
+            text: row.try_get("text")?,
+            at: row.try_get("at")?,
+        },
+        recorded_at: row.try_get("recorded_at")?,
+        state: NoticeState::parse(row.try_get("state")?)?,
+        given_turn: row.try_get("given_turn")?,
+        given_at: row.try_get("given_at")?,
+        gives: row.try_get("gives")?,
+        done_at: row.try_get("done_at")?,
+        note: row.try_get("note")?,
+    })
+}
+
+fn watch_of(row: &Row) -> Result<Watch> {
+    Ok(Watch {
+        id: row.try_get("id")?,
+        conversation: row.try_get("conversation")?,
+        kind: WatchKind::parse(row.try_get("kind")?)?,
+        repo: row.try_get("repo")?,
+        number: row.try_get("number")?,
+        run_id: row.try_get("run_id")?,
+        branch: row.try_get("branch")?,
+        until_merged: row.try_get("until_merged")?,
+        note: row.try_get("note")?,
+        session: row.try_get("session")?,
+        item: row.try_get("item")?,
+        created_at: row.try_get("created_at")?,
+        due_at: row.try_get("due_at")?,
+        expires_at: row.try_get("expires_at")?,
+        next_poll_at: row.try_get("next_poll_at")?,
+        polled_at: row.try_get("polled_at")?,
+        failures: row.try_get("failures")?,
+        ended_at: row.try_get("ended_at")?,
+        outcome: row.try_get("outcome")?,
+    })
+}
+
+fn item_of(row: &Row) -> Result<WorkItem> {
+    Ok(WorkItem {
+        id: row.try_get("id")?,
+        conversation: row.try_get("conversation")?,
+        parent: row.try_get("parent")?,
+        position: row.try_get("position")?,
+        kind: ItemKind::parse(row.try_get("kind")?)?,
+        title: row.try_get("title")?,
+        detail: row.try_get("detail")?,
+        state: ItemState::parse(row.try_get("state")?)?,
+        holder: Holder::parse(row.try_get("holder")?)?,
+        ticket: row.try_get("ticket")?,
+        pr: row.try_get("pr")?,
+        watch: row.try_get("watch")?,
+        waits_on: row.try_get("waits_on")?,
+        due_at: row.try_get("due_at")?,
+        due_told_at: row.try_get("due_told_at")?,
+        evidence: row.try_get("evidence")?,
+        source: row.try_get("source")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        done_at: row.try_get("done_at")?,
+    })
+}
+
+fn transcript_of(row: &Row) -> Result<Transcript> {
+    Ok(Transcript {
+        conversation: row.try_get("conversation")?,
+        engine: engine_of(row.try_get("engine")?)?,
+        thread: row.try_get("thread")?,
+        body: row.try_get("body")?,
+        sha256: row.try_get("sha256")?,
+        size: row.try_get("size")?,
+        turn: row.try_get("turn")?,
+        kept_at: row.try_get("kept_at")?,
+    })
+}
+
+/// The conversation's pause, its row locked for the rest of `tx`.
+async fn locked_pause(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Pause>> {
+    pause_of(
+        &tx.query_opt(
+            "SELECT paused_why, paused_at, paused_until FROM conversations WHERE id = $1 \
+             FOR UPDATE",
+            &[&id],
+        )
+        .await?
+        .ok_or_else(|| missing(id))?,
+    )
+}
+
+#[async_trait]
+impl BossStore for PostgresBossStore {
+    async fn now(&self) -> Result<DateTime<Utc>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_one("SELECT now()", &[])
+            .await?
+            .try_get(0)?)
+    }
+
+    async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO conversations (id, agent, person, scope) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT DO NOTHING",
+                &[&id, &key.agent, &key.person, &key.scope],
+            )
+            .await?;
+        client
+            .query_opt(BY_KEY, &[&key.agent, &key.person, &key.scope])
+            .await?
+            .ok_or_else(|| eyre!("boss conversation {id} is another key's"))
+            .and_then(|row| conversation_of(&row))
+    }
+
+    async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
+        self.first(
+            "SELECT * FROM conversations WHERE id = $1",
+            &[&id],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn find(&self, key: &BossKey) -> Result<Option<Conversation>> {
+        self.first(
+            BY_KEY,
+            &[&key.agent, &key.person, &key.scope],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn of_person(&self, person: &str) -> Result<Vec<Conversation>> {
+        self.many(
+            "SELECT * FROM conversations WHERE person = $1 ORDER BY created_at, id",
+            &[&person],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn begin_turn(&self, id: Uuid) -> Result<i64> {
+        Ok(self
+            .one(
+                id,
+                "UPDATE conversations SET turns = turns + 1 WHERE id = $1 RETURNING turns",
+                &[&id],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
+    async fn pause(
+        &self,
+        id: Uuid,
+        why: PauseWhy,
+        until: Option<DateTime<Utc>>,
+    ) -> Result<Pausing> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let pausing = why.over(locked_pause(&tx, id).await?.map(|p| p.why));
+        match pausing {
+            Pausing::Paused => {
+                tx.execute(
+                    "UPDATE conversations SET paused_why = $2, paused_at = now(), \
+                     paused_until = $3 WHERE id = $1",
+                    &[&id, &why.as_str(), &until],
+                )
+                .await?;
+            }
+            Pausing::Renewed => {
+                tx.execute(
+                    "UPDATE conversations SET paused_until = $2 WHERE id = $1",
+                    &[&id, &until],
+                )
+                .await?;
+            }
+            Pausing::Outranked => {}
+        }
+        tx.commit().await?;
+        Ok(pausing)
+    }
+
+    async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let lifted = locked_pause(&tx, id)
+            .await?
+            .filter(|pause| whys.contains(&pause.why));
+        if lifted.is_some() {
+            tx.execute(
+                "UPDATE conversations SET paused_why = NULL, paused_at = NULL, \
+                 paused_until = NULL WHERE id = $1",
+                &[&id],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(lifted)
+    }
+
+    async fn lapsed(&self) -> Result<Vec<Conversation>> {
+        self.many(
+            "SELECT * FROM conversations WHERE paused_until <= now() ORDER BY paused_until, id",
+            &[],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn go_on(&self, id: Uuid, until: Option<DateTime<Utc>>) -> Result<()> {
+        self.one(
+            id,
+            "UPDATE conversations SET go_on_until = $2 WHERE id = $1 RETURNING id",
+            &[&id, &until],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn set_reseed(&self, id: Uuid, owed: bool) -> Result<()> {
+        self.one(
+            id,
+            "UPDATE conversations SET reseed = $2 WHERE id = $1 RETURNING id",
+            &[&id, &owed],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn mark_imported(&self, id: Uuid) -> Result<bool> {
+        Ok(self
+            .one(
+                id,
+                "WITH marked AS (UPDATE conversations SET imported_at = now() \
+                     WHERE id = $1 AND imported_at IS NULL RETURNING id) \
+                 SELECT EXISTS (SELECT 1 FROM marked) FROM conversations WHERE id = $1",
+                &[&id],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
+    async fn failed(&self, id: Uuid, error: &str) -> Result<i32> {
+        Ok(self
+            .one(
+                id,
+                "UPDATE conversations SET failures = failures + 1, last_failure = $2 \
+                 WHERE id = $1 RETURNING failures",
+                &[&id, &error],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
+    async fn succeeded(&self, id: Uuid) -> Result<i32> {
+        Ok(self
+            .one(
+                id,
+                "UPDATE conversations c SET failures = 0, last_failure = NULL \
+                 FROM (SELECT id, failures FROM conversations WHERE id = $1 FOR UPDATE) old \
+                 WHERE c.id = old.id RETURNING old.failures",
+                &[&id],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
+    async fn people(&self) -> Result<Vec<(String, u64)>> {
+        self.many(
+            "SELECT person, COUNT(*) FROM conversations \
+             GROUP BY person ORDER BY person COLLATE \"C\"",
+            &[],
+            |row| Ok((row.try_get(0)?, u64::try_from(row.try_get::<_, i64>(1)?)?)),
+        )
+        .await
+    }
+
+    async fn forget_person(&self, person: &str) -> Result<u64> {
+        self.changed("DELETE FROM conversations WHERE person = $1", &[&person])
+            .await
+    }
+
+    async fn reassign_person(&self, from: &str, to: &str, tag: &str) -> Result<u64> {
+        if from == to {
+            return Ok(0);
+        }
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "UPDATE conversations a SET scope = a.scope || $3 \
+             WHERE a.person = $1 AND EXISTS (SELECT 1 FROM conversations b \
+                 WHERE b.person = $2 AND b.agent = a.agent AND b.scope = a.scope)",
+            &[&from, &to, &reassigned_channel("", tag)],
+        )
+        .await?;
+        let moved = tx
+            .execute(
+                "UPDATE conversations SET person = $2 WHERE person = $1",
+                &[&from, &to],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(moved)
+    }
+
+    async fn record(&self, notice: &NewNotice) -> Result<Option<i64>> {
+        record_in(&**self.pool.get().await?, notice).await
+    }
+
+    async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
+             ORDER BY seq LIMIT $2",
+            &[&conversation, &self::limit(limit)],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>> {
+        let mut given = self
+            .many(
+                "UPDATE inbox SET state = 'given', given_turn = $3, given_at = now(), \
+                 gives = gives + 1 \
+                 WHERE conversation = $1 AND seq = ANY($2) AND state = 'pending' RETURNING seq",
+                &[&conversation, &seqs, &turn],
+                |row| Ok(row.try_get(0)?),
+            )
+            .await?;
+        given.sort_unstable();
+        Ok(given)
+    }
+
+    async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64> {
+        self.changed(
+            "UPDATE inbox SET state = 'done', done_at = now() \
+             WHERE conversation = $1 AND state = 'given' AND given_turn = $2",
+            &[&conversation, &turn],
+        )
+        .await
+    }
+
+    async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
+        self.changed(
+            "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL \
+             WHERE conversation = $1 AND state = 'given' AND ($2::text IS NULL OR given_turn = $2)",
+            &[&conversation, &turn],
+        )
+        .await
+    }
+
+    async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 \
+             AND kind IN ('person', 'person_elsewhere') \
+             AND (state = 'pending' OR given_at > $2) ORDER BY seq",
+            &[&conversation, &since],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>> {
+        self.many(
+            "SELECT * FROM conversations c WHERE c.paused_why IS NULL AND EXISTS (SELECT 1 \
+                 FROM inbox i WHERE i.conversation = c.id AND i.state = 'pending' \
+                 AND i.recorded_at < now() - make_interval(secs => $1::double precision)) \
+             ORDER BY c.created_at, c.id",
+            &[&age.as_secs_f64()],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64> {
+        self.changed(
+            "UPDATE inbox SET state = 'done', done_at = now(), note = $2 \
+             WHERE conversation = $1 AND state <> 'done'",
+            &[&conversation, &note],
+        )
+        .await
+    }
+
+    async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
+        let mut removed = 0;
+        for sql in [
+            "DELETE FROM inbox WHERE seq IN (SELECT seq FROM inbox \
+                 WHERE state = 'done' AND done_at < $1 ORDER BY done_at LIMIT $2)",
+            "DELETE FROM watches WHERE id IN (SELECT id FROM watches \
+                 WHERE ended_at < $1 ORDER BY ended_at LIMIT $2)",
+        ] {
+            loop {
+                let batch = self.changed(sql, &[&before, &PRUNE_BATCH]).await?;
+                removed += batch;
+                if batch < PRUNE_BATCH as u64 {
+                    break;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    async fn open_watch(&self, watch: &Watch, max_open: usize) -> Result<Opened> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.query_opt(
+            "SELECT id FROM conversations WHERE id = $1 FOR UPDATE",
+            &[&watch.conversation],
+        )
+        .await?
+        .ok_or_else(|| missing(watch.conversation))?;
+        if let Some(there) = tx
+            .query_opt("SELECT * FROM watches WHERE id = $1", &[&watch.id])
+            .await?
+        {
+            return owned_by(watch_of(&there)?, watch.conversation, |w| w.conversation)
+                .map(Opened::Exists);
+        }
+        let open = tx
+            .query(
+                "SELECT * FROM watches WHERE conversation = $1 AND ended_at IS NULL \
+                 ORDER BY created_at, id",
+                &[&watch.conversation],
+            )
+            .await?
+            .iter()
+            .map(watch_of)
+            .collect::<Result<Vec<_>>>()?;
+        if open.len() >= max_open {
+            return Ok(Opened::Full(open));
+        }
+        let row = tx
+            .query_one(
+                "INSERT INTO watches (id, conversation, kind, repo, number, run_id, branch, \
+                     until_merged, note, session, item, created_at, due_at, expires_at, \
+                     next_poll_at, polled_at, failures, ended_at, outcome) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                     $16, $17, $18, $19) RETURNING *",
+                &[
+                    &watch.id,
+                    &watch.conversation,
+                    &watch.kind.as_str(),
+                    &watch.repo,
+                    &watch.number,
+                    &watch.run_id,
+                    &watch.branch,
+                    &watch.until_merged,
+                    &watch.note,
+                    &watch.session,
+                    &watch.item,
+                    &watch.created_at,
+                    &watch.due_at,
+                    &watch.expires_at,
+                    &watch.next_poll_at,
+                    &watch.polled_at,
+                    &watch.failures,
+                    &watch.ended_at,
+                    &watch.outcome,
+                ],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(Opened::New(watch_of(&row)?))
+    }
+
+    async fn watches(&self, conversation: Uuid) -> Result<Vec<Watch>> {
+        self.many(
+            "SELECT * FROM watches WHERE conversation = $1 AND ended_at IS NULL \
+             ORDER BY created_at, id",
+            &[&conversation],
+            watch_of,
+        )
+        .await
+    }
+
+    async fn take_due_watches(&self, lease: Duration, limit: usize) -> Result<Vec<Watch>> {
+        let mut taken = self
+            .many(
+                "UPDATE watches w \
+                 SET next_poll_at = now() + make_interval(secs => $1::double precision) \
+                 FROM (SELECT id FROM watches WHERE ended_at IS NULL AND next_poll_at <= now() \
+                       ORDER BY next_poll_at LIMIT $2 FOR UPDATE SKIP LOCKED) due \
+                 WHERE w.id = due.id RETURNING w.*",
+                &[&lease.as_secs_f64(), &self::limit(limit)],
+                watch_of,
+            )
+            .await?;
+        taken.sort_by_key(|w| (w.created_at, w.id));
+        Ok(taken)
+    }
+
+    async fn polled(&self, id: Uuid, failures: i32, after: Duration) -> Result<()> {
+        self.changed(
+            "UPDATE watches SET polled_at = now(), failures = $2, \
+                 next_poll_at = now() + make_interval(secs => $3::double precision) \
+             WHERE id = $1 AND ended_at IS NULL",
+            &[&id, &failures, &after.as_secs_f64()],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn end_watch(&self, id: Uuid, outcome: &str, notice: &NewNotice) -> Result<Option<i64>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let Some(ended) = tx
+            .query_opt(
+                "UPDATE watches SET ended_at = now(), outcome = $2 \
+                 WHERE id = $1 AND ended_at IS NULL RETURNING conversation",
+                &[&id, &outcome],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if ended.try_get::<_, Uuid>(0)? != notice.conversation {
+            return Err(eyre!("watch {id}'s notice is for another conversation"));
+        }
+        let seq = record_in(&*tx, notice).await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    async fn add_item(&self, item: &WorkItem) -> Result<WorkItem> {
+        let client = self.pool.get().await?;
+        let added = client
+            .query_opt(
+                "INSERT INTO work_items (id, conversation, parent, position, kind, title, \
+                     detail, state, holder, ticket, pr, watch, waits_on, due_at, due_told_at, \
+                     evidence, source, created_at, updated_at, done_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                     $16, $17, $18, $19, $20) \
+                 ON CONFLICT DO NOTHING RETURNING *",
+                &[
+                    &item.id,
+                    &item.conversation,
+                    &item.parent,
+                    &item.position,
+                    &item.kind.as_str(),
+                    &item.title,
+                    &item.detail,
+                    &item.state.as_str(),
+                    &item.holder.to_string(),
+                    &item.ticket,
+                    &item.pr,
+                    &item.watch,
+                    &item.waits_on,
+                    &item.due_at,
+                    &item.due_told_at,
+                    &item.evidence,
+                    &item.source,
+                    &item.created_at,
+                    &item.updated_at,
+                    &item.done_at,
+                ],
+            )
+            .await?;
+        let row = match added {
+            Some(row) => row,
+            None => match client
+                .query_opt("SELECT * FROM work_items WHERE id = $1", &[&item.id])
+                .await?
+            {
+                Some(row) => row,
+                None => {
+                    client
+                        .query_one(
+                            "SELECT * FROM work_items WHERE conversation = $1 AND source = $2",
+                            &[&item.conversation, &item.source],
+                        )
+                        .await?
+                }
+            },
+        };
+        owned_by(item_of(&row)?, item.conversation, |i| i.conversation)
+    }
+
+    async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        Ok(self
+            .many(
+                "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
+                     detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
+                     waits_on = $13, due_at = $14, evidence = $15, done_at = $16, \
+                     updated_at = now() \
+                 WHERE id = $1 AND conversation = $2 RETURNING *",
+                &[
+                    &item.id,
+                    &item.conversation,
+                    &item.parent,
+                    &item.position,
+                    &item.kind.as_str(),
+                    &item.title,
+                    &item.detail,
+                    &item.state.as_str(),
+                    &item.holder.to_string(),
+                    &item.ticket,
+                    &item.pr,
+                    &item.watch,
+                    &item.waits_on,
+                    &item.due_at,
+                    &item.evidence,
+                    &item.done_at,
+                ],
+                item_of,
+            )
+            .await?
+            .pop())
+    }
+
+    async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>> {
+        self.many(
+            &format!(
+                "SELECT * FROM work_items WHERE conversation = $1 AND (NOT $2 OR {OPEN_ITEM}) \
+                 ORDER BY position, created_at, id"
+            ),
+            &[&conversation, &open_only],
+            item_of,
+        )
+        .await
+    }
+
+    async fn item(&self, id: Uuid) -> Result<Option<WorkItem>> {
+        self.first("SELECT * FROM work_items WHERE id = $1", &[&id], item_of)
+            .await
+    }
+
+    async fn due_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
+        self.many(
+            &format!(
+                "SELECT * FROM work_items WHERE due_at IS NOT NULL AND {OPEN_ITEM} \
+                 AND due_at <= now() AND (due_told_at IS NULL OR due_told_at < due_at) \
+                 ORDER BY due_at, id LIMIT $1"
+            ),
+            &[&self::limit(limit)],
+            item_of,
+        )
+        .await
+    }
+
+    async fn fire_due(
+        &self,
+        id: Uuid,
+        due_at: DateTime<Utc>,
+        notice: &NewNotice,
+    ) -> Result<Option<i64>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let Some(told) = tx
+            .query_opt(
+                &format!(
+                    "UPDATE work_items SET due_told_at = GREATEST(now(), due_at) \
+                     WHERE id = $1 AND due_at = $2 AND {OPEN_ITEM} \
+                       AND (due_told_at IS NULL OR due_told_at < due_at) \
+                     RETURNING conversation"
+                ),
+                &[&id, &due_at],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if told.try_get::<_, Uuid>(0)? != notice.conversation {
+            return Err(eyre!("work item {id}'s notice is for another conversation"));
+        }
+        let seq = record_in(&*tx, notice).await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    async fn keep_transcript(&self, transcript: &Transcript) -> Result<bool> {
+        Ok(self
+            .changed(
+                "INSERT INTO transcripts (conversation, engine, thread, body, sha256, size, turn) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 ON CONFLICT (conversation, engine) DO UPDATE SET thread = EXCLUDED.thread, \
+                     body = EXCLUDED.body, sha256 = EXCLUDED.sha256, size = EXCLUDED.size, \
+                     turn = EXCLUDED.turn, kept_at = now() \
+                 WHERE transcripts.turn <= EXCLUDED.turn",
+                &[
+                    &transcript.conversation,
+                    &engine_name(transcript.engine),
+                    &transcript.thread,
+                    &transcript.body,
+                    &transcript.sha256,
+                    &transcript.size,
+                    &transcript.turn,
+                ],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn transcript(&self, conversation: Uuid, engine: CliKind) -> Result<Option<Transcript>> {
+        self.first(
+            "SELECT * FROM transcripts WHERE conversation = $1 AND engine = $2",
+            &[&conversation, &engine_name(engine)],
+            transcript_of,
+        )
+        .await
+    }
+}

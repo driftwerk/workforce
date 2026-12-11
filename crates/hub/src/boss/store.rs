@@ -1,0 +1,495 @@
+//! Where a boss conversation keeps everything that must outlive a turn, a
+//! restart and a replica: the conversation's own state, its inbox, its
+//! watches, its work list and its kept CLI transcript. Pure row mapping:
+//! what a row means is decided by the modules that read it.
+//!
+//! Postgres (schema `boss`) wherever the hub has it; this process's memory
+//! otherwise, where it is the only instance.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use eyre::{eyre, Result};
+use uuid::Uuid;
+use workforce_common::settings::WorkforceConfig;
+use workforce_core::text_enum;
+
+use super::BossKey;
+use crate::hub_core::subscriptions::CliKind;
+
+mod memory;
+#[cfg(feature = "postgres")]
+pub mod postgres;
+#[cfg(test)]
+mod tests;
+
+pub use memory::MemoryBossStore;
+
+text_enum!(PauseWhy {
+    Stop => "stop",
+    GlobalStop => "global_stop",
+    Config => "config",
+    Plan => "plan",
+    Limit => "limit",
+    Budget => "budget",
+    Runaway => "runaway",
+});
+
+impl PauseWhy {
+    pub const ALL: [Self; 7] = [
+        Self::Stop,
+        Self::GlobalStop,
+        Self::Config,
+        Self::Plan,
+        Self::Limit,
+        Self::Budget,
+        Self::Runaway,
+    ];
+
+    /// The person's global stop outranks their stop of one conversation,
+    /// which outranks a missing agent, which outranks a limit: a pause never
+    /// replaces one that outranks it, so lifting one can't lift what the
+    /// person asked for, and resuming one conversation never undoes the
+    /// global stop.
+    fn rank(self) -> u8 {
+        match self {
+            Self::GlobalStop => 3,
+            Self::Stop => 2,
+            Self::Config => 1,
+            Self::Plan | Self::Limit | Self::Budget | Self::Runaway => 0,
+        }
+    }
+
+    /// What pausing for `self` does to a conversation paused for `current`.
+    pub fn over(self, current: Option<Self>) -> Pausing {
+        match current {
+            None => Pausing::Paused,
+            Some(held) if held == self => Pausing::Renewed,
+            Some(held) if held.rank() <= self.rank() => Pausing::Paused,
+            Some(_) => Pausing::Outranked,
+        }
+    }
+}
+
+/// The answer to a pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pausing {
+    /// It is paused for this reason now, and wasn't before: say so.
+    Paused,
+    /// It was already paused for this reason; only its end moved.
+    Renewed,
+    /// A pause that outranks it holds, and stays.
+    Outranked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pause {
+    pub why: PauseWhy,
+    pub at: DateTime<Utc>,
+    /// When it lifts on its own: a plan's reset, a budget's midnight.
+    pub until: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    /// The hub session it runs in.
+    pub id: Uuid,
+    pub key: BossKey,
+    pub created_at: DateTime<Utc>,
+    /// Turns begun: the number of the latest.
+    pub turns: i64,
+    pub pause: Option<Pause>,
+    /// Until when the person's "go on" lifts the refusal to start work.
+    pub go_on_until: Option<DateTime<Utc>>,
+    /// Turns failed in a row, and the latest failure.
+    pub failures: i32,
+    pub last_failure: Option<String>,
+    /// The work list, watches and preferences are owed whole to the next
+    /// round, after a compaction or a fresh transcript.
+    pub reseed: bool,
+    /// When classic state was imported into it.
+    pub imported_at: Option<DateTime<Utc>>,
+}
+
+text_enum!(NoticeKind {
+    TurnEnd => "turn_end",
+    Asked => "asked",
+    Request => "request",
+    Failed => "failed",
+    Delivery => "delivery",
+    PersonElsewhere => "person_elsewhere",
+    WatchEnd => "watch_end",
+    Limit => "limit",
+    Person => "person",
+    Handed => "handed",
+    Preference => "preference",
+    Due => "due",
+    Quiet => "quiet",
+});
+
+text_enum!(NoticeState {
+    Pending => "pending",
+    Given => "given",
+    Done => "done",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewNotice {
+    pub conversation: Uuid,
+    pub kind: NoticeKind,
+    /// Where it came from: `desk`, `machine:<id>`, `link:<id>`, `slack` or
+    /// `hub`.
+    pub source: String,
+    /// What it is about: `session:<id>`, `ticket:<key>`, `watch:<id>` or
+    /// `item:<id>`.
+    pub about: Option<String>,
+    /// The same event recorded twice has the same key, and is one row.
+    pub dedupe: String,
+    pub text: String,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub seq: i64,
+    pub notice: NewNotice,
+    pub recorded_at: DateTime<Utc>,
+    pub state: NoticeState,
+    pub given_turn: Option<String>,
+    pub given_at: Option<DateTime<Utc>>,
+    /// How many turns were given it: past 0, it may have been seen.
+    pub gives: i32,
+    pub done_at: Option<DateTime<Utc>>,
+    pub note: Option<String>,
+}
+
+text_enum!(WatchKind {
+    Pr => "pr",
+    Run => "run",
+    Branch => "branch",
+    Time => "time",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watch {
+    pub id: Uuid,
+    pub conversation: Uuid,
+    pub kind: WatchKind,
+    pub repo: Option<String>,
+    pub number: Option<i64>,
+    pub run_id: Option<i64>,
+    pub branch: Option<String>,
+    pub until_merged: bool,
+    /// The boss's own words: why it waits and what it does next.
+    pub note: String,
+    pub session: Option<Uuid>,
+    /// The work item it serves.
+    pub item: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub expires_at: DateTime<Utc>,
+    pub next_poll_at: DateTime<Utc>,
+    pub polled_at: Option<DateTime<Utc>>,
+    /// Polls in a row that failed.
+    pub failures: i32,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub outcome: Option<String>,
+}
+
+/// The answer to opening a watch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opened {
+    New(Watch),
+    /// One with its id was there already, as it is.
+    Exists(Watch),
+    /// The conversation has its most open already: these.
+    Full(Vec<Watch>),
+}
+
+text_enum!(ItemKind {
+    Goal => "goal",
+    Task => "task",
+    Ask => "ask",
+    Promise => "promise",
+});
+
+text_enum!(ItemState {
+    Open => "open",
+    Doing => "doing",
+    Waiting => "waiting",
+    Done => "done",
+    Dropped => "dropped",
+});
+
+impl ItemState {
+    pub fn is_open(self) -> bool {
+        !matches!(self, Self::Done | Self::Dropped)
+    }
+}
+
+/// Who holds a work item.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Holder {
+    Session(Uuid),
+    Person,
+    Boss,
+    Outside(String),
+}
+
+impl Holder {
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.split_once(':') {
+            None if text == "person" => Ok(Self::Person),
+            None if text == "boss" => Ok(Self::Boss),
+            Some(("session", id)) => Ok(Self::Session(id.parse()?)),
+            Some(("outside", who)) if !who.is_empty() => Ok(Self::Outside(who.into())),
+            _ => Err(eyre!("unknown holder {text:?}")),
+        }
+    }
+}
+
+impl std::fmt::Display for Holder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session(id) => write!(f, "session:{id}"),
+            Self::Person => f.write_str("person"),
+            Self::Boss => f.write_str("boss"),
+            Self::Outside(who) => write!(f, "outside:{who}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkItem {
+    pub id: Uuid,
+    pub conversation: Uuid,
+    pub parent: Option<Uuid>,
+    /// Its place among its parent's children.
+    pub position: i32,
+    pub kind: ItemKind,
+    pub title: String,
+    pub detail: String,
+    pub state: ItemState,
+    pub holder: Holder,
+    pub ticket: Option<String>,
+    pub pr: Option<String>,
+    pub watch: Option<Uuid>,
+    pub waits_on: Option<String>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub due_told_at: Option<DateTime<Utc>>,
+    /// What shows it done: the merged PR, the green run, the ticket's column.
+    pub evidence: Option<String>,
+    /// The classic row it was imported from.
+    pub source: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub done_at: Option<DateTime<Utc>>,
+}
+
+impl WorkItem {
+    /// Whether its `due` notice is owed by `now`.
+    pub fn due_by(&self, now: DateTime<Utc>) -> bool {
+        self.state.is_open()
+            && self
+                .due_at
+                .is_some_and(|due| due <= now && self.due_told_at.is_none_or(|told| told < due))
+    }
+}
+
+/// A CLI's transcript file as kept: `body` is compressed, `sha256` and
+/// `size` are of the file itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transcript {
+    pub conversation: Uuid,
+    pub engine: CliKind,
+    /// The CLI's own id for it: Claude Code's session, Codex's thread.
+    pub thread: String,
+    pub body: Vec<u8>,
+    pub sha256: Vec<u8>,
+    pub size: i64,
+    /// The conversation's turn that kept it.
+    pub turn: i64,
+    pub kept_at: DateTime<Utc>,
+}
+
+/// `row`, which must be `conversation`'s: an id is never shared between
+/// two conversations.
+fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T> {
+    match of(&row) == conversation {
+        true => Ok(row),
+        false => Err(eyre!("the id is another boss conversation's")),
+    }
+}
+
+#[async_trait]
+pub trait BossStore: Send + Sync {
+    /// The store's clock, which every time it keeps is read on: a time
+    /// compared with one it kept, such as [`BossStore::person_words`]'s
+    /// `since`, is taken from here, never from a replica's own clock.
+    async fn now(&self) -> Result<DateTime<Utc>>;
+
+    /// The conversation for `key`, made with `id` when there is none.
+    async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation>;
+    async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>>;
+    async fn find(&self, key: &BossKey) -> Result<Option<Conversation>>;
+    async fn of_person(&self, person: &str) -> Result<Vec<Conversation>>;
+    /// Counts a turn begun; its number.
+    async fn begin_turn(&self, id: Uuid) -> Result<i64>;
+    async fn pause(&self, id: Uuid, why: PauseWhy, until: Option<DateTime<Utc>>)
+        -> Result<Pausing>;
+    /// Lifts the pause when it is for one of `whys`; the pause lifted.
+    async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>>;
+    /// Those whose pause has an end that has passed.
+    async fn lapsed(&self) -> Result<Vec<Conversation>>;
+    async fn go_on(&self, id: Uuid, until: Option<DateTime<Utc>>) -> Result<()>;
+    async fn set_reseed(&self, id: Uuid, owed: bool) -> Result<()>;
+    /// Marks classic state imported; true only the first time.
+    async fn mark_imported(&self, id: Uuid) -> Result<bool>;
+    /// Counts a failed turn; the failures in a row now.
+    async fn failed(&self, id: Uuid, error: &str) -> Result<i32>;
+    /// Ends a run of failures; how many there were.
+    async fn succeeded(&self, id: Uuid) -> Result<i32>;
+    /// Everyone with a conversation, and how many each has.
+    async fn people(&self) -> Result<Vec<(String, u64)>>;
+    /// Removes the person's conversations and all they hold.
+    async fn forget_person(&self, person: &str) -> Result<u64>;
+    /// Gives `from`'s conversations to `to`. One whose key `to` already has
+    /// is kept beside it, its scope marked with `tag`.
+    async fn reassign_person(&self, from: &str, to: &str, tag: &str) -> Result<u64>;
+
+    /// Records a notice; its `seq`, or `None` when its `dedupe` was there.
+    async fn record(&self, notice: &NewNotice) -> Result<Option<i64>>;
+    /// The oldest `limit` pending notices.
+    async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>>;
+    /// Marks those of `seqs` still pending as given to `turn`; those it marked.
+    async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
+    /// Marks what `turn` was given done.
+    async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64>;
+    /// Returns what `turn` was given to pending, its turn having ended
+    /// unkept; with no `turn`, what every turn was given, its claim having
+    /// been found stale.
+    async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64>;
+    /// The person's words the model may not have seen: still pending, or
+    /// given after `since`, a time read from [`BossStore::now`].
+    async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>>;
+    /// Unpaused conversations with a notice pending for longer than `age`.
+    async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
+    /// Leaves every notice not done done, with `note`.
+    async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
+    /// Deletes the notices done, and the watches ended, before `before`.
+    async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
+
+    /// Opens `watch` unless the conversation has `max_open` open already. An
+    /// id another conversation's watch has is an error.
+    async fn open_watch(&self, watch: &Watch, max_open: usize) -> Result<Opened>;
+    /// The conversation's open watches, oldest first.
+    async fn watches(&self, conversation: Uuid) -> Result<Vec<Watch>>;
+    /// Takes up to `limit` open watches due a poll, every replica's poll
+    /// excluded from them for `lease`.
+    async fn take_due_watches(&self, lease: Duration, limit: usize) -> Result<Vec<Watch>>;
+    /// Records a poll; the next is due `after` from now.
+    async fn polled(&self, id: Uuid, failures: i32, after: Duration) -> Result<()>;
+    /// Ends an open watch and records `notice` with it, at once; the
+    /// notice's `seq`, or `None` when it had ended already.
+    async fn end_watch(&self, id: Uuid, outcome: &str, notice: &NewNotice) -> Result<Option<i64>>;
+
+    /// Adds `item`; the one there already when its id or its `source` is in
+    /// its conversation. An id another conversation's item has is an error.
+    async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
+    /// Saves `item`'s changes; `None` when there is no such item.
+    async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
+    /// The conversation's items, ordered by position, then age.
+    async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>>;
+    async fn item(&self, id: Uuid) -> Result<Option<WorkItem>>;
+    /// Up to `limit` items whose `due` notice is owed, earliest first.
+    async fn due_items(&self, limit: usize) -> Result<Vec<WorkItem>>;
+    /// Marks the open item's `due_at` told and records `notice` with it, at
+    /// once; the notice's `seq`, or `None` when it was told already, its
+    /// `due_at` moved, or it is done or dropped.
+    async fn fire_due(
+        &self,
+        id: Uuid,
+        due_at: DateTime<Utc>,
+        notice: &NewNotice,
+    ) -> Result<Option<i64>>;
+
+    /// Keeps `transcript` unless a later turn's copy is kept; whether it was.
+    async fn keep_transcript(&self, transcript: &Transcript) -> Result<bool>;
+    async fn transcript(&self, conversation: Uuid, engine: CliKind) -> Result<Option<Transcript>>;
+}
+
+/// The install's store: Postgres when it is on, else this process's memory.
+pub async fn open(config: &WorkforceConfig) -> Result<Arc<dyn BossStore>> {
+    #[cfg(feature = "postgres")]
+    if let Some(pg) = config.postgres.as_ref().filter(|p| p.enabled) {
+        return Ok(Arc::new(postgres::PostgresBossStore::new(pg).await?));
+    }
+    let _ = config;
+    Ok(Arc::new(MemoryBossStore::default()))
+}
+
+/// The install's kept store, looked for now and never made, for the
+/// identity lifecycle: a memory store is only reachable by the process
+/// holding it, and goes with it.
+async fn kept(config: &WorkforceConfig) -> Result<Option<Arc<dyn BossStore>>> {
+    #[cfg(feature = "postgres")]
+    if let Some(pg) = config.postgres.as_ref().filter(|p| p.enabled) {
+        return Ok(postgres::PostgresBossStore::existing(pg)
+            .await?
+            .map(|store| Arc::new(store) as Arc<dyn BossStore>));
+    }
+    let _ = config;
+    Ok(None)
+}
+
+/// Everyone with a kept conversation, and how many each has.
+pub async fn people(config: &WorkforceConfig) -> Result<Vec<(String, u64)>> {
+    match kept(config).await? {
+        Some(store) => store.people().await,
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The kept conversations of anyone in `names`.
+pub async fn of_people(config: &WorkforceConfig, names: &[String]) -> Result<Vec<Conversation>> {
+    let Some(store) = kept(config).await? else {
+        return Ok(Vec::new());
+    };
+    let mut theirs = Vec::new();
+    for name in names {
+        theirs.extend(store.of_person(name).await?);
+    }
+    Ok(theirs)
+}
+
+/// Gives the kept conversations of anyone in `names` to `to`, one whose key
+/// `to` has already marked with `tag`; how many moved.
+pub async fn reassign_people(
+    config: &WorkforceConfig,
+    names: &[String],
+    to: &str,
+    tag: &str,
+) -> Result<u64> {
+    let Some(store) = kept(config).await? else {
+        return Ok(0);
+    };
+    let mut moved = 0;
+    for name in names {
+        moved += store.reassign_person(name, to, tag).await?;
+    }
+    Ok(moved)
+}
+
+/// Removes the kept conversations of anyone in `names`; how many went.
+pub async fn forget_people(config: &WorkforceConfig, names: &[String]) -> Result<u64> {
+    let Some(store) = kept(config).await? else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for name in names {
+        removed += store.forget_person(name).await?;
+    }
+    Ok(removed)
+}
