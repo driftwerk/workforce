@@ -648,3 +648,40 @@ fn a_cards_key_names_its_conversation() {
     assert_eq!(card_of("runaway:boss:x:1"), None);
     assert!(card_key(id, "x").starts_with(&cards_of(id)));
 }
+
+#[tokio::test]
+async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
+    let install = Install::new(memory(), Some((95.0, Some(false))));
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    let key = BossKey::main("desk", &install.person);
+    read(&a, 96.0);
+    assert_eq!(limits.person_wrote(&key, "Go on.").await.unwrap(), None);
+
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+    assert_eq!(
+        limits
+            .person_wrote(&key, "go on with the review")
+            .await
+            .unwrap(),
+        None,
+        "only go on itself"
+    );
+    assert_eq!(
+        limits.person_wrote(&key, " Go on! ").await.unwrap(),
+        Some(c.id)
+    );
+    let now = install.now(c.id).await;
+    assert!(now.pause.is_none());
+    assert!(now.go_on_until.is_some_and(|u| u > Utc::now()));
+    assert_eq!(limits.person_wrote(&key, "go on").await.unwrap(), None);
+    assert_eq!(
+        install
+            .told
+            .said()
+            .iter()
+            .filter(|s| s.starts_with("Back"))
+            .count(),
+        1
+    );
+}
