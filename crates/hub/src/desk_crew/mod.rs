@@ -1124,9 +1124,13 @@ impl CrewHub {
 
     /// Whether the classic crew runs `agent`'s turns: not for a boss that
     /// runs as one conversation, whose runner (`crate::boss::runner`) does.
+    /// Read from the configs alone ([`Self::conversing`]), never telling
+    /// Desk of its bosses as [`Self::overseers`] does.
     pub(crate) fn runs_classic(&self, agent: &str) -> bool {
-        self.overseer_named(agent)
-            .is_none_or(|(_, o)| o.runtime == Runtime::Classic)
+        !self
+            .conversing()
+            .iter()
+            .any(|(s, _)| s.agent_id.as_str() == agent)
     }
 
     /// The overseers that run as one conversation, and their settings, as

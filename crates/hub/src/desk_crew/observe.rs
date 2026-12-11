@@ -78,15 +78,16 @@ impl CrewHub {
     /// The person wrote to the boss `service` in its DM: the Stop they put
     /// on its conversation is lifted, and what waited for it runs.
     fn lift_stop(&self, service: &AgentService) {
-        let (Some((_, o)), Some(bosses)) = (
-            self.overseer_named(service.agent_id.as_str()),
-            self.state.boss.clone(),
-        ) else {
+        let Some(bosses) = self.state.boss.clone() else {
             return;
         };
-        if o.runtime != workforce_common::oversight::Runtime::Conversation {
+        let Some((_, o)) = self
+            .conversing()
+            .into_iter()
+            .find(|(s, _)| s.agent_id == service.agent_id)
+        else {
             return;
-        }
+        };
         let Some(key) = crate::boss::conversation::key_of(self, service, &o) else {
             return;
         };
