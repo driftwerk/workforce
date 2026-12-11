@@ -305,7 +305,7 @@ async fn a_send_to_a_session_gone_is_refused_in_words_and_recorded() {
             .into_iter()
             .find(|d| d.kind == DecisionKind::Refused)
             .expect("its decision");
-        assert_eq!(d.session, Some(s.id));
+        assert_eq!(d.session, None, "a session it can't see isn't named");
         assert_eq!(d.why, refused);
     })
     .await;
@@ -332,12 +332,26 @@ async fn at_act_it_stops_a_session_it_runs_and_cards_one_it_doesnt() {
         .unwrap();
         let stop =
             |s: Uuid| json!({ "action": "stop", "session_id": s, "reason": "Its ticket is done." });
-        let mine_said = format!("{:?}", b.call("crew.control", stop(mine.id)).await);
-        assert!(!mine_said.contains("Suggested"), "{mine_said}");
+        match b.call("crew.control", stop(mine.id)).await {
+            Ok(done) => assert!(done.get("suggested").is_none(), "{done}"),
+            Err(why) => assert!(
+                why.contains("not running"),
+                "only Desk's own stop refuses it: {why}"
+            ),
+        }
         let carded = b.call("crew.control", stop(theirs.id)).await.unwrap();
         assert!(
             carded["said"].as_str().unwrap().starts_with("Suggested"),
             "{carded}"
+        );
+        assert_eq!(
+            b.decisions()
+                .await
+                .iter()
+                .filter(|d| d.session == Some(theirs.id))
+                .count(),
+            1,
+            "its card is drafted as a decision"
         );
     })
     .await;

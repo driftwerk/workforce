@@ -397,7 +397,10 @@ impl CrewHub {
         let w = match self.weigh(b, level, tool, input).await {
             Ok(w) => w,
             Err(why) => {
-                let session = input["session_id"].as_str().and_then(|s| s.parse().ok());
+                let session = input["session_id"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|s| self.session_seen(*s, &b.seen).is_ok());
                 self.record_not_done(b, tool, session, &Refused::other(why.clone()))
                     .await;
                 return Err(why);
