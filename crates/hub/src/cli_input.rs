@@ -11,6 +11,7 @@
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
 /// How long a CLI that has said all it will may linger before its run is
@@ -19,7 +20,8 @@ use tokio::sync::{mpsc, watch};
 /// round is over.
 pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(10);
 
-/// Lines the keeper may have written ahead of the transport.
+/// Lines the keeper may have written ahead of the transport: a CLI this far
+/// behind has stopped reading its stdin.
 const BACKLOG: usize = 64;
 
 /// What a CLI run reads on stdin.
@@ -53,6 +55,12 @@ enum Fed {
     Message(String),
     /// A request that the CLI end the turn it is running.
     Interrupt(String),
+}
+
+impl Fed {
+    fn interrupts(&self) -> bool {
+        matches!(self, Self::Interrupt(_))
+    }
 }
 
 /// A held stdin's two ends.
@@ -167,6 +175,7 @@ impl Keeper {
 /// still untaken then would run as turns of their own, so the CLI is ended
 /// at once; with none, stdin closes and it may exit on its own. A result
 /// with lines untaken and nothing failed waits for the turn that takes them.
+/// A CLI that stops reading its stdin is ended at once.
 async fn hold(
     mut intake: Intake,
     sink: mpsc::Sender<String>,
@@ -180,13 +189,14 @@ async fn hold(
         tokio::select! {
             fed = intake.0.recv(), if open => match fed {
                 Some(fed) => {
-                    stopping |= matches!(fed, Fed::Interrupt(_));
-                    match write(&sink, fed).await {
-                        Some(count) => written += count,
-                        None => {
+                    stopping |= fed.interrupts();
+                    match write(&sink, fed) {
+                        Ok(count) => written += count,
+                        Err(TrySendError::Closed(_)) => {
                             intake.0.close();
                             open = false;
                         }
+                        Err(TrySendError::Full(_)) => return Some(Duration::ZERO),
                     }
                 }
                 None => open = false,
@@ -198,8 +208,7 @@ async fn hold(
                     continue;
                 }
                 results = now.results;
-                let taken = now.taken.max(1);
-                let settled = taken >= written;
+                let settled = now.taken.max(1) >= written;
                 let ends = stopping || now.failed || now.taken == 0;
                 if !ends && !settled {
                     continue;
@@ -207,25 +216,29 @@ async fn hold(
                 intake.0.close();
                 open = false;
                 let late: Vec<Fed> = std::iter::from_fn(|| intake.0.try_recv().ok()).collect();
-                if ends || late.is_empty() {
+                if ends || late.is_empty() || late.iter().any(Fed::interrupts) {
                     return Some(if settled { EXIT_GRACE } else { Duration::ZERO });
                 }
                 for fed in late {
-                    written += write(&sink, fed).await.unwrap_or(0);
+                    match write(&sink, fed) {
+                        Ok(count) => written += count,
+                        Err(TrySendError::Closed(_)) => break,
+                        Err(TrySendError::Full(_)) => return Some(Duration::ZERO),
+                    }
                 }
             }
         }
     }
 }
 
-/// Write `fed` into `sink`: how many user messages that adds, or `None`
-/// once the transport takes no more.
-async fn write(sink: &mpsc::Sender<String>, fed: Fed) -> Option<usize> {
+/// Write `fed` into `sink` without waiting on it: how many user messages
+/// that adds.
+fn write(sink: &mpsc::Sender<String>, fed: Fed) -> Result<usize, TrySendError<String>> {
     let (line, count) = match fed {
         Fed::Message(line) => (line, 1),
         Fed::Interrupt(line) => (line, 0),
     };
-    sink.send(line).await.ok().map(|()| count)
+    sink.try_send(line).map(|()| count)
 }
 
 /// Resolves once `ending` has said the run is over and its grace has passed;
@@ -350,6 +363,27 @@ mod tests {
         assert_eq!(line["request"]["subtype"], "interrupt");
         kept.stand(1, 1, false);
         assert_eq!(kept.verdict().await, Some(EXIT_GRACE));
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_arriving_with_the_result_ends_the_run() {
+        let mut kept = kept();
+        assert!(kept.feed.send(&text("also staging")));
+        assert!(kept.feed.interrupt());
+        kept.stand(1, 1, false);
+        assert!(
+            kept.verdict().await.is_some(),
+            "the run is not left waiting"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_stops_reading_its_stdin_is_ended_at_once() {
+        let mut kept = kept();
+        for _ in 0..=BACKLOG {
+            assert!(kept.feed.send(&text("more")));
+        }
+        assert_eq!(kept.verdict().await, Some(Duration::ZERO));
     }
 
     #[tokio::test]

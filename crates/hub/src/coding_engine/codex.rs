@@ -1166,7 +1166,7 @@ impl CodexEngine {
             lost: asks_resume && resume_thread.is_none() && self.policy == CodexPolicy::Contained,
             invocation: CliInvocation {
                 command: cmd,
-                stdin: claude_code::Stdin::Once(prompt),
+                stdin: crate::cli_input::Stdin::Once(prompt),
                 timeout: round.timeout,
                 remote: placement,
                 mcp: tunnelled.map(|tools| tools.endpoint().clone()),

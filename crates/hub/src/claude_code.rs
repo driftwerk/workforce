@@ -35,8 +35,7 @@ use workforce_agent::tools::exec_runner::{
     McpResponder, RunnerEndpoint, ScopeId,
 };
 
-use crate::cli_input::Standing;
-pub use crate::cli_input::{feed, Feed, Intake, Stdin};
+use crate::cli_input::{Intake, Standing, Stdin};
 use crate::mcp::{McpEndpoint, MCP_SERVER_KEY};
 use crate::subscription::limits::{is_rate_limited, is_usage_capped, looks_like_auth_failure};
 use crate::vault::Vault;

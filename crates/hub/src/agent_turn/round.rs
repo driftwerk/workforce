@@ -19,9 +19,9 @@ use super::cli::{raster_extension, CliTurn, Instructions, Placed};
 use super::conversation::Transcript;
 use super::CliKind;
 use crate::claude_code::{
-    self, ClaudeCodeConfig, ClaudeCodeResult, Completion, Contained, Feed, Intake, Interrupted,
-    RemotePlacement,
+    self, ClaudeCodeConfig, ClaudeCodeResult, Completion, Contained, Interrupted, RemotePlacement,
 };
+use crate::cli_input::{self, Feed, Intake};
 use crate::coding_engine::{CodingRound, Continuity};
 use crate::coding_sandbox::CodingSandbox;
 use crate::mcp_turn::RoundTools;
@@ -34,7 +34,7 @@ pub const TOOL_SEARCH: &str = "ToolSearch";
 
 /// How long a CLI asked to end its turn is given to report that it has,
 /// before its run is cut short.
-const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What a turn is told when the person asks it to stop.
 const STOP_REQUEST: &str = "[SYSTEM] The user asked you to stop. Wrap up your current operation, \
@@ -42,6 +42,7 @@ summarize what you've done so far, and acknowledge the user's request. Do NOT st
 calls.";
 
 /// What one round saw besides its result.
+#[derive(Default)]
 pub(super) struct Seen {
     /// The model answered at least once.
     replied: bool,
@@ -50,6 +51,8 @@ pub(super) struct Seen {
     /// The follow-ups written into the running CLI that a turn of it
     /// answered.
     pub(super) answered: Vec<InjectedUserMessage>,
+    /// The person asked the turn to stop while the round ran.
+    pub(super) stopped: bool,
 }
 
 impl Seen {
@@ -130,9 +133,9 @@ enum Invocation {
 impl Round<'_> {
     /// Run the round on `input`. Follow-ups arriving meanwhile are written
     /// into the running CLI when it takes them, and otherwise wait in
-    /// `pending` for the next round, as do those it took but never
-    /// answered; a stop asks the CLI to end its turn, or cuts the round
-    /// short.
+    /// `pending` for the next round, after those already waiting, as do
+    /// those it took but never answered; a stop asks the CLI to end its
+    /// turn, or cuts the round short.
     pub(super) async fn run(
         &self,
         input: &RoundInput,
@@ -142,12 +145,13 @@ impl Round<'_> {
         let cancel = self.turn.cancel.child_token();
         let (progress, watched) = mpsc::channel(64);
         let watcher = tokio::spawn(watch(watched, self.turn.progress.clone()));
-        let (feed, intake) = match self.turn.cli.mid_run_input() {
-            MidRunInput::Yes => {
-                let (feed, intake) = claude_code::feed();
+        let held = pending.len();
+        let (feed, intake) = match (self.turn.cli.mid_run_input(), &inbox) {
+            (MidRunInput::Yes, Some(_)) => {
+                let (feed, intake) = cli_input::feed();
                 (Some(feed), Some(intake))
             }
-            MidRunInput::No => (None, None),
+            _ => (None, None),
         };
         let token = cancel.clone();
         let run = Box::pin(async move {
@@ -192,13 +196,13 @@ impl Round<'_> {
             .into_iter()
             .enumerate()
             .partition(|(i, _)| fates.get(*i).copied().unwrap_or(false));
-        pending.splice(0..0, unanswered.into_iter().map(|(_, message)| message));
-        let mut seen = watcher.await.unwrap_or(Seen {
-            replied: false,
-            streamed: String::new(),
-            answered: Vec::new(),
-        });
+        pending.splice(
+            held..held,
+            unanswered.into_iter().map(|(_, message)| message),
+        );
+        let mut seen = watcher.await.unwrap_or_default();
         seen.answered = answered.into_iter().map(|(_, message)| message).collect();
+        seen.stopped = stopped;
         match outcome {
             Ok(result) if stopped && !result.completion.is_usable() => Ok((
                 RoundEnd::Stopped {
@@ -426,11 +430,7 @@ async fn watch(
     mut events: mpsc::Receiver<ProgressEvent>,
     progress: Option<mpsc::Sender<ProgressEvent>>,
 ) -> Seen {
-    let mut seen = Seen {
-        replied: false,
-        streamed: String::new(),
-        answered: Vec::new(),
-    };
+    let mut seen = Seen::default();
     while let Some(event) = events.recv().await {
         match &event {
             ProgressEvent::LlmCall { .. } => seen.replied = true,

@@ -679,6 +679,7 @@ impl AgentTurnRig {
             };
             let (end, mut seen) = Box::pin(round.run(&input, inbox.as_mut(), &mut pending)).await?;
             produced |= seen.produced();
+            stopping |= seen.stopped;
             tally.injected.append(&mut seen.answered);
             let result = match end {
                 RoundEnd::Stopped { spent, compacted } => {

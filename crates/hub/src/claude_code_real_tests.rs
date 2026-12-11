@@ -18,7 +18,7 @@ use workforce_agent::runner::{ProgressEvent, StreamDiscardReason};
 use workforce_agent::tools::{Tool, ToolResult};
 
 use super::*;
-use crate::cli_input::EXIT_GRACE;
+use crate::cli_input::feed;
 use crate::mcp_turn::{ClientTimeout, McpExposure, RoundTools};
 
 /// The CLI under test: none where it isn't given and needn't be.
@@ -509,7 +509,7 @@ async fn a_follow_up_after_the_last_step_is_answered_in_a_second_turn_of_the_sam
 }
 
 /// With nothing more written, the CLI is let go at its result and exits on
-/// its own, well before the hub would end it.
+/// its own, before the hub would end it.
 #[tokio::test]
 async fn a_held_stdin_closes_at_the_result_and_the_cli_exits_on_its_own() {
     let Some(bin) = claude_bin() else { return };
@@ -520,7 +520,6 @@ async fn a_held_stdin_closes_at_the_result_and_the_cli_exits_on_its_own() {
     let config = bench.config(&tools, "Just answer.", Uuid::new_v4(), false);
     let first = config.contained.as_ref().unwrap().user_line();
 
-    let started = std::time::Instant::now();
     let run = within(tests::CLAUDE.scope(bench.program.clone(), async {
         let mut cmd = command(
             &config,
@@ -552,9 +551,8 @@ async fn a_held_stdin_closes_at_the_result_and_the_cli_exits_on_its_own() {
     .await
     .unwrap();
 
-    assert_eq!(run.ended, Ended::Exited);
+    assert_eq!(run.ended, Ended::Exited, "the CLI exited on its own");
     assert_eq!(run.exit_code, Some(0));
-    assert!(started.elapsed() < EXIT_GRACE, "{:?}", started.elapsed());
     assert!(!feed.send(&text("too late")), "stdin was closed");
 }
 

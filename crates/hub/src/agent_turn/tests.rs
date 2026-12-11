@@ -406,6 +406,10 @@ async fn process_message_with_progress_serves_claude_code_route() {
     let result = result.unwrap();
     assert_eq!(result.response, "Streamed from Claude.");
     assert_eq!(result.model, "claude-code:sonnet");
+    assert!(
+        !hub.claude.calls()[0].has("--replay-user-messages"),
+        "a turn no follow-up can reach closes its stdin with its prompt"
+    );
     assert!(events.iter().any(|e| matches!(
         e,
         ProgressEvent::Response { text } if text == "Streamed from Claude."
@@ -1312,6 +1316,96 @@ async fn a_stop_interrupts_the_running_claude_turn_then_wraps_up() {
 }
 
 #[tokio::test]
+async fn a_stop_landing_as_the_turn_ends_well_keeps_its_answer_and_runs_no_more() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.claude.script(
+        Some(1),
+        &format!(
+            "{}{READ_LINE}{READ_LINE}{}",
+            print(&[assistant("msg-1", "Working on it.")]),
+            print(&answer("All done."))
+        ),
+    );
+    let (tx, rx) = mpsc::channel(8);
+    let running = hub.claude.started(1);
+    let sent = tokio::spawn(async move {
+        running.await;
+        for message in [
+            InjectedMessage::UserMessage {
+                text: "also check staging".into(),
+                user: ALICE.into(),
+                external_id: None,
+            },
+            InjectedMessage::SteerStop {
+                text: "stop".into(),
+                user: ALICE.into(),
+            },
+        ] {
+            tx.send(message).await.unwrap();
+        }
+        tx
+    });
+
+    let (_, result) = hub.stream(ALICE, "do the thing", Some(rx), None).await;
+    drop(sent.await);
+
+    assert_eq!(result.unwrap().response, "All done.");
+    assert_eq!(
+        hub.claude.runs(),
+        1,
+        "Stop holds back the untaken follow-up"
+    );
+}
+
+#[tokio::test]
+async fn follow_ups_left_by_rounds_in_a_row_are_given_in_the_order_sent() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.claude.script(
+        Some(1),
+        &format!("sleep 1\n{}", print(&answer("First draft."))),
+    );
+    hub.claude.script(
+        Some(2),
+        "sleep 1\necho 'No conversation found with session ID' >&2\nexit 1\n",
+    );
+    hub.claude.script(
+        Some(3),
+        &format!("sleep 1\n{}", print(&answer("Second draft."))),
+    );
+    hub.claude.reply(Some(4), &answer("All of it."));
+    let (tx, rx) = mpsc::channel(8);
+    let runs = [1, 2, 3].map(|n| hub.claude.started(n));
+    let sent = tokio::spawn(async move {
+        for (running, text) in runs
+            .into_iter()
+            .zip(["see prod", "then staging", "then dev"])
+        {
+            running.await;
+            tx.send(InjectedMessage::UserMessage {
+                text: text.into(),
+                user: ALICE.into(),
+                external_id: None,
+            })
+            .await
+            .unwrap();
+        }
+        tx
+    });
+
+    let (_, result) = hub.stream(ALICE, "check", Some(rx), None).await;
+    drop(sent.await);
+
+    assert_eq!(result.unwrap().response, "All of it.");
+    let calls = hub.claude.calls();
+    assert_eq!(calls.len(), 4);
+    let last = calls[3].text();
+    let at = |text: &str| last.find(text).unwrap_or_else(|| panic!("{text}: {last}"));
+    assert!(at("then staging") < at("then dev"), "{last}");
+}
+
+#[tokio::test]
 async fn session_not_found_retry_keeps_the_rounds_follow_ups() {
     let hub = hub(claude_first).await;
     hub.claude_login(ALICE);
@@ -1382,8 +1476,9 @@ async fn steer_stop_cancels_cli_round() {
     drop(stop.await);
 
     assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "the round was cut short"
+        (super::round::STOP_GRACE..Duration::from_secs(30)).contains(&started.elapsed()),
+        "a CLI deaf to the interrupt is cut short at Stop's fallback: {:?}",
+        started.elapsed()
     );
     assert_eq!(result.unwrap().response, "Stopped as asked.");
     let calls = hub.claude.calls();
