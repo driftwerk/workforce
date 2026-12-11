@@ -1721,6 +1721,7 @@ impl CrewHub {
                 return;
             }
         };
+        self.reopen_unsent_answers(&answered).await;
         let lost: Vec<_> = answered
             .into_iter()
             .filter_map(|item| {
