@@ -17,7 +17,7 @@ use workforce_desk::sight::lasted;
 use super::Listener;
 use crate::boss::store::{Notice, NoticeState};
 use crate::boss::BossStore;
-use crate::desk_crew::CrewHub;
+use crate::desk_crew::{CrewHub, Unanswered};
 
 /// The most of one conversation's questions looked at in a sweep.
 const ASKS_PER_SWEEP: usize = 50;
@@ -94,9 +94,10 @@ fn superseded(asks: &[Notice]) -> HashSet<i64> {
         .collect()
 }
 
-/// Looks past question `n` once it is settled, or no longer `open`, or
-/// gives it to the person once it has waited `bound` by `now` with no turn
-/// of its boss's holding it: on whichever replica marks it first.
+/// Looks past question `n` once it is settled or no longer `open`, leaves
+/// it while it is not yet the boss's, or gives it to the person once it
+/// has waited `bound` by `now` with no turn of its boss's holding it: on
+/// whichever replica marks it first.
 async fn look_at(
     crew: &CrewHub,
     store: &dyn BossStore,
@@ -106,13 +107,17 @@ async fn look_at(
     now: DateTime<Utc>,
     bound: chrono::Duration,
 ) -> Result<()> {
-    let question = match open {
+    let standing = match open {
         true => waiting(crew, &l.agent, n).await?,
-        false => None,
+        false => Unanswered::Settled,
     };
-    let Some(question) = question else {
-        store.mark_waited(l.conversation, n.seq, true).await?;
-        return Ok(());
+    let question = match standing {
+        Unanswered::Waiting(question) => question,
+        Unanswered::NotYet => return Ok(()),
+        Unanswered::Settled => {
+            store.mark_waited(l.conversation, n.seq, true).await?;
+            return Ok(());
+        }
     };
     if now - n.recorded_at < bound
         || n.state == NoticeState::Given
@@ -138,21 +143,26 @@ async fn look_at(
     given
 }
 
-/// What `n` asked the boss `agent`, while it still waits on an answer.
-async fn waiting(crew: &CrewHub, agent: &str, n: &Notice) -> Result<Option<Question>> {
+/// Where what `n` asked the boss `agent` stands.
+async fn waiting(crew: &CrewHub, agent: &str, n: &Notice) -> Result<Unanswered<Question>> {
     Ok(match Asking::of(&n.notice.dedupe) {
-        Some(Asking::Line(ask)) => crew
-            .desk()
-            .store()
-            .line_message(ask)
-            .await?
-            .filter(|m| m.asked == Some(Asked::Open))
-            .map(|_| Question::Line(ask)),
+        Some(Asking::Line(ask)) => {
+            let open = crew
+                .desk()
+                .store()
+                .line_message(ask)
+                .await?
+                .is_some_and(|m| m.asked == Some(Asked::Open));
+            match open {
+                true => Unanswered::Waiting(Question::Line(ask)),
+                false => Unanswered::Settled,
+            }
+        }
         Some(Asking::Turn(s)) => crew
             .still_asks(agent, s, n.notice.at)
             .await?
-            .map(|(view, q)| Question::Turn(Box::new(view), q)),
-        None => None,
+            .map(|(view, q)| Question::Turn(view, q)),
+        None => Unanswered::Settled,
     })
 }
 

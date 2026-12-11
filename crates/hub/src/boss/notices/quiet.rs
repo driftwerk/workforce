@@ -63,9 +63,13 @@ async fn orphaned(
             return Vec::new();
         }
     };
+    let doing = TicketQuery {
+        state: Some(TicketState::Doing),
+        ..TicketQuery::default()
+    };
     let mut drafts = Vec::new();
     for b in boards.iter().filter(|b| seen.sees(b.group.as_deref())) {
-        let tickets = match crew.desk().tickets(b.id, &TicketQuery::default()).await {
+        let tickets = match crew.desk().tickets(b.id, &doing).await {
             Ok(tickets) => tickets,
             Err(e) => {
                 tracing::warn!(board = %b.id, error = %e, "a board couldn't be read for tickets left with no session");

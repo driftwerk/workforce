@@ -163,6 +163,28 @@ fn question_of(view: &SessionView) -> Option<crew::ItemQuestion> {
     }
 }
 
+/// Where a question to a boss stands now.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Unanswered<T> {
+    /// Answered, or no longer asked: nothing to give anyone.
+    Settled,
+    /// Not the boss's for now (the person is in its session, or the session
+    /// is out of reach a moment): looked at again later.
+    NotYet,
+    /// Waiting on the boss's answer.
+    Waiting(T),
+}
+
+impl<T> Unanswered<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Unanswered<U> {
+        match self {
+            Self::Settled => Unanswered::Settled,
+            Self::NotYet => Unanswered::NotYet,
+            Self::Waiting(t) => Unanswered::Waiting(f(t)),
+        }
+    }
+}
+
 /// What the person's item for a wait says, and where its answer goes.
 struct WaitCard {
     key: String,
@@ -740,31 +762,31 @@ impl CrewHub {
         Ok(())
     }
 
-    /// Session `s`'s question to `boss`, its turn having ended on it at
-    /// `at`, while nothing settled it since: not the session going on or
-    /// ending, the person taking part, nor the boss's word to it. The
-    /// session and the question it stands on then.
+    /// Where session `s`'s question to `boss` stands, its turn having ended
+    /// on it at `at`: settled once the session went on or ended, the person
+    /// took part, or the boss's word went to it; not yet the boss's while
+    /// the person was in it lately or it is out of reach; else waiting, on
+    /// the question it stands on.
     pub(crate) async fn still_asks(
         &self,
         boss: &str,
         s: Uuid,
         at: DateTime<Utc>,
-    ) -> eyre::Result<Option<(SessionView, crew::ItemQuestion)>> {
+    ) -> eyre::Result<Unanswered<(Box<SessionView>, crew::ItemQuestion)>> {
         let view = match self.desk.view(s) {
             Ok(v) => v,
-            Err(workforce_desk::DeskError::NotFound) => return Ok(None),
+            Err(workforce_desk::DeskError::NotFound) => return Ok(Unanswered::Settled),
             Err(e) => return Err(e.into()),
         };
         let stopped = matches!(
             view.state,
             SessionState::Asking | SessionState::Done | SessionState::Idle
         );
-        if !stopped
-            || !view.live
-            || self.person_has_questions(&view, boss)
-            || self.person_since(boss, s, at).is_some()
-        {
-            return Ok(None);
+        if !stopped || self.person_since(boss, s, at).is_some() {
+            return Ok(Unanswered::Settled);
+        }
+        if !view.live || self.person_has_questions(&view, boss) {
+            return Ok(Unanswered::NotYet);
         }
         let thread = self.desk.line_thread(s, None, Some(LOOK_BACK)).await?;
         let answered = thread.iter().any(|m| {
@@ -777,10 +799,10 @@ impl CrewHub {
                     Delivery::Refused | Delivery::Withdrawn | Delivery::Unreceived
                 )
         });
-        if answered {
-            return Ok(None);
-        }
-        Ok(question_of(&view).map(|q| (view, q)))
+        Ok(match (answered, question_of(&view)) {
+            (false, Some(q)) => Unanswered::Waiting((Box::new(view), q)),
+            _ => Unanswered::Settled,
+        })
     }
 
     /// Gives the person question `q` of session `view`, asked at `since`,

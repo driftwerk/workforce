@@ -98,6 +98,7 @@ mod waiting;
 mod watches;
 mod workspace;
 pub(crate) use updates::HubWriter;
+pub(crate) use waiting::Unanswered;
 mod watcher;
 mod work;
 

@@ -1388,7 +1388,9 @@ async fn a_question_its_boss_leaves_unanswered_goes_to_the_person_once_across_re
 
 /// What its boss answered before the bound never goes to the person: an
 /// ask on the line, or the question a turn ended on, once the boss's word
-/// went to it. The one it left goes, once, as the person's to answer.
+/// went to it. While the person's prompt keeps a session's questions
+/// theirs, nothing is looked past; after, the one the boss left goes, once,
+/// as the person's to answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_answered_in_time_is_never_the_persons_and_one_left_is_given_once() {
     with_stores(|pool, store| async move {
@@ -1446,8 +1448,25 @@ async fn a_question_answered_in_time_is_never_the_persons_and_one_left_is_given_
         );
         d.store().put_line(&told).await.unwrap();
 
-        tokio::time::sleep(PAST_THE_BOUND).await;
         let swept = crew.conversation_notices().unwrap();
+        swept.sweep().await;
+        let open: Vec<_> = store
+            .open_asks(conversation, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.notice.about)
+            .collect();
+        assert_eq!(
+            open,
+            turns
+                .iter()
+                .map(|s| Some(format!("session:{}", s.id)))
+                .collect::<Vec<_>>(),
+            "the answered ask is looked past; the person's prompts keep the turns' for later"
+        );
+
+        tokio::time::sleep(PAST_THE_BOUND).await;
         swept.sweep().await;
         swept.sweep().await;
         assert_eq!(
@@ -1526,39 +1545,44 @@ async fn a_classic_boss_hears_nothing_of_the_hubs_look() {
 }
 
 /// The classic look for what waits on a boss in silence leaves a
-/// conversing boss's sessions to its notices.
+/// conversing boss's sessions to its notices, as it doesn't a classic
+/// boss's.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_classic_look_for_silent_waits_leaves_a_conversing_boss_alone() {
-    with_stores(|pool, store| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let (crew, d, _, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
-        let s = new_session(&d, dir.path(), "Cufflink Migration").await;
-        let url = hook_url(dir.path(), s.id).await;
-        for hooked in [
-            json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
-            json!({"hook_event_name": "UserPromptSubmit", "prompt": "Get the staging drill green"}),
-            json!({"hook_event_name": "Stop", "last_assistant_message": "Reported to Desk."}),
-        ] {
-            hook(&url, hooked).await;
-        }
-        tokio::time::sleep(PAST_THE_BOUND).await;
-        d.line_call(
-            s.id,
-            "tell",
-            &json!({"to": BOSS, "text": "Both need your decision.\n\nOptions:\n(a) Upgrade staging to 16.16.\n(b) Pin the drill's minor.\nI recommend (a)."}),
-            None,
-        )
-        .await
-        .unwrap();
-        tokio::time::sleep(PAST_THE_BOUND).await;
-        crew.look_for_silent_waits().await;
-        assert!(d
-            .store()
-            .items_not_closed(Some(BOSS))
+    let classic = FOLLOWING.replace("runtime = \"conversation\"\n", "");
+    for (oversight, carded) in [(FOLLOWING, false), (classic.as_str(), true)] {
+        with_stores(|pool, store| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (crew, d, _, _llm) = bossed(dir.path(), pool, &store, oversight).await;
+            let s = new_session(&d, dir.path(), "Cufflink Migration").await;
+            let url = hook_url(dir.path(), s.id).await;
+            for hooked in [
+                json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+                json!({"hook_event_name": "UserPromptSubmit", "prompt": "Get the staging drill green"}),
+                json!({"hook_event_name": "Stop", "last_assistant_message": "Reported to Desk."}),
+            ] {
+                hook(&url, hooked).await;
+            }
+            tokio::time::sleep(PAST_THE_BOUND).await;
+            d.line_call(
+                s.id,
+                "tell",
+                &json!({"to": BOSS, "text": "Both need your decision.\n\nOptions:\n(a) Upgrade staging to 16.16.\n(b) Pin the drill's minor.\nI recommend (a)."}),
+                None,
+            )
             .await
-            .unwrap()
-            .iter()
-            .all(|i| !i.dedupe_key.starts_with("waiting:")));
-    })
-    .await;
+            .unwrap();
+            tokio::time::sleep(PAST_THE_BOUND).await;
+            crew.look_for_silent_waits().await;
+            let waits = d
+                .store()
+                .items_not_closed(Some(BOSS))
+                .await
+                .unwrap()
+                .iter()
+                .any(|i| i.dedupe_key.starts_with("waiting:"));
+            assert_eq!(waits, carded, "{oversight}");
+        })
+        .await;
+    }
 }
