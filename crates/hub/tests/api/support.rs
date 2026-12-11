@@ -136,6 +136,7 @@ impl GatewayParts {
             #[cfg(feature = "oidc")]
             oidc_provider: None,
             pictures: self.pictures,
+            boss: None,
         })
     }
 }

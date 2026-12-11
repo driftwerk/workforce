@@ -194,6 +194,9 @@ pub struct GatewayState {
     pub oidc_provider: Option<Arc<crate::oidc::OidcProvider>>,
     /// Agents' and people's pictures. `None` without Postgres.
     pub pictures: Option<Arc<dyn crate::pictures::PictureStore>>,
+    /// The boss conversations' store (DW-868). `None` only when the hub's
+    /// Postgres couldn't open it.
+    pub boss: Option<Arc<dyn crate::boss::BossStore>>,
 }
 
 impl GatewayState {}

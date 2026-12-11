@@ -430,6 +430,9 @@ impl BossStore for MemoryBossStore {
                 .map(Opened::Exists);
         }
         let open = rows.open_watches(watch.conversation);
+        if let Some(same) = open.iter().find(|o| o.same_wait(watch)) {
+            return Ok(Opened::Exists(same.clone()));
+        }
         if open.len() >= max_open {
             return Ok(Opened::Full(open));
         }
@@ -493,6 +496,20 @@ impl BossStore for MemoryBossStore {
             watch.outcome = Some(outcome.into());
         }
         Ok(seq)
+    }
+
+    async fn cancel_watch(&self, conversation: Uuid, id: Uuid, outcome: &str) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .watches
+            .get_mut(&id)
+            .filter(|w| w.conversation == conversation && w.ended_at.is_none())
+            .map(|w| {
+                w.ended_at = Some(Utc::now());
+                w.outcome = Some(outcome.into());
+            })
+            .is_some())
     }
 
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem> {

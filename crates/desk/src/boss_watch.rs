@@ -20,6 +20,9 @@ pub const MAX_OPEN: usize = 20;
 pub const DEFAULT_HOURS: i64 = 24;
 pub const MAX_HOURS: i64 = 72;
 
+/// The outcome of a watch moved into its boss's conversation (DW-868).
+const MOVED: &str = "moved into the boss's conversation";
+
 /// What a watch waits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchKind {
@@ -319,6 +322,33 @@ impl DeskStore {
         Ok(n > 0)
     }
 
+    /// Ends `boss`'s open watch `id` for `person` as moved into its boss's
+    /// conversation, told nowhere here: whether it is moved, by this call or
+    /// an earlier one. False when it ended otherwise, so was told here.
+    pub async fn watch_move(&self, boss: &str, person: &str, id: Uuid) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let moved = client
+            .execute(
+                "UPDATE boss_watches SET ended_at = now(), outcome = $4, delivered_at = now() \
+                 WHERE id = $1 AND boss = $2 AND person = $3 AND ended_at IS NULL",
+                &[&id, &boss, &person, &MOVED],
+            )
+            .await?;
+        if moved > 0 {
+            return Ok(true);
+        }
+        // A statement of its own: it sees a move another call committed
+        // while this one waited on the row.
+        Ok(client
+            .query_opt(
+                "SELECT 1 FROM boss_watches \
+                 WHERE id = $1 AND boss = $2 AND person = $3 AND outcome = $4",
+                &[&id, &boss, &person, &MOVED],
+            )
+            .await?
+            .is_some())
+    }
+
     /// Ends plan `plan`'s open watches with `outcome`, as told: its closing
     /// turn says why they ended. How many.
     pub async fn watches_end_plan(&self, plan: Uuid, outcome: &str) -> Result<u64> {
@@ -454,6 +484,31 @@ mod tests {
             );
             assert!(store.watches_undelivered().await.unwrap().is_empty());
 
+            // Moved into the boss's conversation: once, and said so again.
+            let started = |n| {
+                let store = &store;
+                async move {
+                    match store.watch_open(&pr("desk", "sam", n)).await.unwrap() {
+                        Opened::Started(w) => w,
+                        other => panic!("started, not {other:?}"),
+                    }
+                }
+            };
+            let (moving, told) = (started(30).await, started(31).await);
+            assert!(
+                !store.watch_move("desk", "kim", moving.id).await.unwrap(),
+                "only theirs"
+            );
+            assert!(store.watch_move("desk", "sam", moving.id).await.unwrap());
+            assert!(store.watch_move("desk", "sam", moving.id).await.unwrap());
+            store.watch_end(told.id, "the time came").await.unwrap();
+            assert!(
+                !store.watch_move("desk", "sam", told.id).await.unwrap(),
+                "ended and told here"
+            );
+            store.watches_delivered(&[told.id]).await.unwrap();
+            assert!(store.watches_undelivered().await.unwrap().is_empty());
+
             // Told a while ago: forgotten.
             assert_eq!(
                 store
@@ -467,7 +522,7 @@ mod tests {
                     .watches_prune(Utc::now() + chrono::Duration::seconds(1))
                     .await
                     .unwrap(),
-                2
+                4
             );
         })
         .await;

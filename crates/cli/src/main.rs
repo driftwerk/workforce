@@ -5251,6 +5251,16 @@ rules:
             let external_skills =
                 workforce_hub::external_skills::ExternalSkills::shared(&skills_dir);
             let pictures = workforce_hub::pictures::open(&wf_config).await;
+            let boss = workforce_hub::boss::store::open(&wf_config)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "the boss store couldn't be opened; conversation bosses can't run")
+                })
+                .ok();
+            if let Some(store) = boss.clone() {
+                workforce_hub::boss::watch::Poller::of_hub(store, Arc::clone(&registry))
+                    .spawn(background_cancel.clone());
+            }
             if let Some(store) = pictures.clone() {
                 let agents = Arc::clone(&registry);
                 workforce_hub::pictures::refresh::Refresher::new(
@@ -5339,6 +5349,7 @@ rules:
                 external_skills,
                 oidc_provider,
                 pictures: pictures.clone(),
+                boss,
             });
             if let Some(store) = identity_store.clone() {
                 workforce_hub::identity_lifecycle::install(

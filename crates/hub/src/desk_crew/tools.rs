@@ -170,6 +170,14 @@ pub struct CrewTool {
 }
 
 impl CrewTool {
+    /// Whether its overseer runs as one conversation now.
+    fn converses(&self) -> bool {
+        self.crew
+            .upgrade()
+            .and_then(|c| c.overseer_named(&self.agent))
+            .is_some_and(|(_, o)| o.runtime == workforce_common::oversight::Runtime::Conversation)
+    }
+
     /// The tools the overseer `agent` of `scope` has at its level: the
     /// reading ones, and the acting ones unless it only watches.
     pub fn for_level(
@@ -1571,7 +1579,10 @@ impl Tool for CrewTool {
     }
 
     fn description(&self) -> &str {
-        describe(self.name)
+        match self.name == super::watches::WATCH && self.converses() {
+            true => crate::boss::watch::WATCH_DESCRIPTION,
+            false => describe(self.name),
+        }
     }
 
     /// The person's standing choice lets this call run when the overseer
@@ -1603,6 +1614,9 @@ impl Tool for CrewTool {
     }
 
     fn input_schema(&self) -> Value {
+        if self.name == super::watches::WATCH && self.converses() {
+            return crate::boss::watch::schema(self.name);
+        }
         schema(self.name, || {
             self.crew
                 .upgrade()
