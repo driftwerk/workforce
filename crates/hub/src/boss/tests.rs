@@ -6,6 +6,7 @@ mod chained;
 mod restart;
 mod rounds;
 mod scopes;
+mod stops;
 mod transcripts;
 
 use std::future::Future;
@@ -23,6 +24,7 @@ use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::{PostgresConfig, PostgresPool};
 
 use super::hands::HubHands;
+use super::inbox::AGAIN;
 use super::runner::{Hands as _, Runner};
 use super::store::postgres::PostgresBossStore;
 use super::store::{Conversation, ItemState, NewNotice, NoticeKind, Watch, WatchKind, WorkItem};
@@ -37,9 +39,7 @@ use crate::serve::AgentService;
 const BOSS: &str = "desk";
 
 fn conversing(scope: &str) -> String {
-    format!(
-        "[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n{scope}"
-    )
+    format!("[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n{scope}")
 }
 
 /// A scenario's Postgres: Desk's pool, and the boss store on the same
@@ -110,15 +110,16 @@ impl Kept {
 
     /// Moves everything `conversation` keeps `by` into the past: the hub
     /// was away that long.
-    async fn earlier(&self, conversation: Uuid, by: &str) {
+    async fn earlier(&self, conversation: Uuid, by: std::time::Duration) {
         let client = self.rows.get().await.unwrap();
         for sql in [
-            "UPDATE inbox SET recorded_at = recorded_at - $2::interval, \
-             given_at = given_at - $2::interval WHERE conversation = $1",
-            "UPDATE conversations SET imported_at = imported_at - $2::interval WHERE id = $1",
+            "UPDATE inbox SET recorded_at = recorded_at - make_interval(secs => $2), \
+             given_at = given_at - make_interval(secs => $2) WHERE conversation = $1",
+            "UPDATE conversations SET imported_at = imported_at - make_interval(secs => $2) \
+             WHERE id = $1",
         ] {
             client
-                .execute(sql, &[&conversation, &by.to_string()])
+                .execute(sql, &[&conversation, &by.as_secs_f64()])
                 .await
                 .unwrap();
         }
@@ -253,6 +254,20 @@ impl Hub {
         .await;
     }
 
+    /// The boss's model never answers a round carrying `marker` in time.
+    async fn stalls(&self, marker: &str) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(marker))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(600)))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&self.llm)
+            .await;
+    }
+
     /// What the boss's model was sent, in order.
     async fn sent(&self) -> Vec<String> {
         self.llm
@@ -294,8 +309,10 @@ struct Green;
 #[async_trait]
 impl Github for Green {
     async fn fetch(&self, _: &BossKey, _: &str, input: &Value) -> Result<Value, Unread> {
-        Ok(json!({ "number": input["number"], "state": "open", "merged": false,
-            "checks": { "overall": "success", "total": 3, "pending": 0, "success": 3, "failure": 0 } }))
+        Ok(
+            json!({ "number": input["number"], "state": "open", "merged": false,
+            "checks": { "overall": "success", "total": 3, "pending": 0, "success": 3, "failure": 0 } }),
+        )
     }
 }
 

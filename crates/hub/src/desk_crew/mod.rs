@@ -1038,6 +1038,11 @@ impl CrewHub {
         &self.desk
     }
 
+    /// The hub's boss conversations, where it keeps them.
+    pub(crate) fn bosses(&self) -> Option<crate::boss::Bosses> {
+        self.state.boss.clone()
+    }
+
     /// Where the hub tells its clients what happens.
     pub(crate) fn broadcast_tx(
         &self,

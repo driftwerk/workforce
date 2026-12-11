@@ -14,9 +14,9 @@ use crate::boss::transcript::KeptTranscripts;
 use crate::boss::work::WHOLE;
 use crate::hub_core::subscriptions::CliKind;
 
-/// A boss's conversation with Alice on Claude Code, kept in `store`: its
-/// DM's transcript `slot`, kept as `body` unless the copy is `damaged`, and
-/// "Ticket B" on its work list.
+/// A boss's conversation with Alice on Claude Code, one turn in, kept in
+/// `store`: its transcript `slot`, kept as `body` unless the copy is
+/// `damaged`, and "Ticket B" on its work list.
 async fn conversing_on_claude(
     store: &Arc<dyn BossStore>,
     body: &[u8],
@@ -33,15 +33,13 @@ async fn conversing_on_claude(
             store: Arc::clone(store),
             tz: chrono_tz::UTC,
         }));
+    claude.ask(ALICE, "Start on the export.").await.unwrap();
     let agent = claude.service.agent_id.as_str().to_string();
     let sessions = &claude.service.sessions;
-    let mut dm = sessions.get_or_create(DESK_CHANNEL, ALICE, &agent).unwrap();
-    let slot = EngineSlot {
-        turns: 1,
-        ..EngineSlot::fresh()
-    };
-    dm.set_engine_slot(CliKind::ClaudeCode.slot_key(), &slot);
-    sessions.save(&dm).unwrap();
+    let dm = sessions.get_or_create("web", ALICE, &agent).unwrap();
+    let slot = dm
+        .engine_slot(CliKind::ClaudeCode.slot_key())
+        .expect("its first turn's transcript");
     sessions
         .merge_metadata(
             &dm.id,
@@ -105,22 +103,18 @@ async fn conversing_on_claude(
 
 /// Alice's next word to the boss, answered.
 async fn turn(claude: &Claude) {
-    claude
-        .stream_at((DESK_CHANNEL, None, None), ALICE, "What's next?", None, None)
-        .await
-        .1
-        .unwrap();
+    claude.ask(ALICE, "What's next?").await.unwrap();
 }
 
-/// Where under `dir` the file `name` is.
-fn found(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
-        let path = entry.path();
-        match path.is_dir() {
-            true => found(&path, name),
-            false => (path.file_name()? == name).then_some(path),
-        }
-    })
+/// Where a local round's Claude Code reads the transcript `name`: in one of
+/// its projects under the hub's own home.
+fn put_back(name: &str) -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    std::fs::read_dir(crate::coding_sandbox::claude_projects(&home))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(name))
+        .find(|path| path.is_file())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -131,11 +125,13 @@ async fn a_home_that_lost_the_transcript_is_given_it_back_and_the_turn_resumes_i
 
         turn(&claude).await;
 
-        let call = &claude.claude.calls()[0];
+        let call = &claude.claude.calls()[1];
         assert_eq!(call.flag("--resume"), Some(slot.id.to_string().as_str()));
-        let file = found(claude.dir.path(), &format!("{}.jsonl", slot.id))
-            .expect("put back where Claude Code reads it");
-        assert_eq!(std::fs::read(file).unwrap(), body);
+        let file =
+            put_back(&format!("{}.jsonl", slot.id)).expect("put back where Claude Code reads it");
+        let restored = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(restored, body);
         assert!(!call.text().contains(WHOLE), "it holds its list");
     })
     .await;
@@ -144,21 +140,28 @@ async fn a_home_that_lost_the_transcript_is_given_it_back_and_the_turn_resumes_i
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_copy_starts_a_fresh_transcript_given_what_it_is_owed_in_that_turn() {
     on_postgres(|_, kept| async move {
-        let (claude, slot) = conversing_on_claude(&kept.store, b"{\"type\":\"user\"}\n", true).await;
+        let (claude, slot) =
+            conversing_on_claude(&kept.store, b"{\"type\":\"user\"}\n", true).await;
         claude.claude.script(
-            Some(1),
+            Some(2),
             "echo 'No conversation found with session ID: gone' >&2\nexit 1\n",
         );
 
         turn(&claude).await;
 
         let calls = claude.claude.calls();
-        assert_eq!(calls.len(), 2, "tried, then started afresh");
-        assert_eq!(calls[0].flag("--resume"), Some(slot.id.to_string().as_str()));
-        assert!(!calls[0].text().contains(WHOLE));
-        assert!(!calls[1].has("--resume"));
-        let fresh = calls[1].text();
-        assert!(fresh.contains(WHOLE) && fresh.contains("Ticket B"), "{fresh}");
+        assert_eq!(calls.len(), 3, "tried, then started afresh");
+        assert_eq!(
+            calls[1].flag("--resume"),
+            Some(slot.id.to_string().as_str())
+        );
+        assert!(!calls[1].text().contains(WHOLE));
+        assert!(!calls[2].has("--resume"));
+        let fresh = calls[2].text();
+        assert!(
+            fresh.contains(WHOLE) && fresh.contains("Ticket B"),
+            "{fresh}"
+        );
     })
     .await;
 }

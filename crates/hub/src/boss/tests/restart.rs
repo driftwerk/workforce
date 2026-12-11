@@ -60,7 +60,7 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
                 .then_some(())
         })
         .await;
-        kept.earlier(c.id, "1 minute").await;
+        kept.earlier(c.id, std::time::Duration::from_secs(60)).await;
 
         hub.calls(
             "Opened PR #10",
@@ -92,7 +92,7 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
             "oldest first: {resumed}"
         );
         assert_eq!(
-            resumed.matches("(again: you may have seen this").count(),
+            resumed.matches(AGAIN).count(),
             1,
             "only what the lost turn was given may have been seen: {resumed}"
         );

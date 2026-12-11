@@ -10,11 +10,13 @@ use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
 use workforce_common::session::{Session, BOSS_KEY};
+use workforce_nats::chat::TurnControl;
 
 use super::store::{Conversation, PauseWhy, Pausing};
 use super::work::import::{self, Classic};
 use super::{BossKey, Bosses};
 use crate::desk_crew::CrewHub;
+use crate::gateway::steer;
 use crate::serve::AgentService;
 use crate::session_turn_claim::SessionTurnClaim;
 
@@ -92,16 +94,15 @@ async fn dm_for(
     let Some(left) = bosses.store.conversation(id_of(&dm)?).await? else {
         return Ok(Some(dm));
     };
-    let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &claim_key(left.id))? else {
+    let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &claim_key(left.id))?
+    else {
         return Ok(None);
     };
     switched_off(bosses, &left, true).await?;
-    Ok(Some(
-        match service.sessions.find(DESK_CHANNEL, person)? {
-            Some(active) if active.id != dm.id && !active.is_sealed() => active,
-            _ => service.sessions.start_fresh(DESK_CHANNEL, person, agent)?,
-        },
-    ))
+    Ok(Some(match service.sessions.find(DESK_CHANNEL, person)? {
+        Some(active) if active.id != dm.id && !active.is_sealed() => active,
+        _ => service.sessions.start_fresh(DESK_CHANNEL, person, agent)?,
+    }))
 }
 
 /// The conversation `session` runs, by its id.
@@ -211,6 +212,30 @@ pub(crate) async fn person_spoke(bosses: &Bosses, key: &BossKey) -> Result<()> {
         bosses.bus.kick(c.id).await;
     }
     Ok(())
+}
+
+/// Stops all of `person`'s bosses' conversations, cutting each turn that
+/// runs wherever it runs (over `nats` when the hub has a bus), or lets them
+/// go on again, waking each: those whose pause changed.
+pub(crate) async fn stop_all(
+    crew: &CrewHub,
+    bosses: &Bosses,
+    nats: Option<&async_nats::Client>,
+    person: &str,
+    stopped: bool,
+) -> Result<Vec<Uuid>> {
+    let changed = bosses.store.stop_person(person, stopped).await?;
+    let theirs = bosses.store.of_person(person).await?;
+    for c in theirs.iter().filter(|c| changed.contains(&c.id)) {
+        match (stopped, crew.overseer_named(&c.key.agent)) {
+            (true, Some((service, _))) => {
+                steer(nats, &service, &c.id.to_string(), TurnControl::Cancel).await;
+            }
+            (true, None) => {}
+            (false, _) => bosses.bus.kick(c.id).await,
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]

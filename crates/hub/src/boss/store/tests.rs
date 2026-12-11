@@ -807,6 +807,114 @@ pub(super) async fn people(store: &dyn BossStore) {
     assert_eq!(store.people().await.unwrap(), [(sam, 1)]);
 }
 
+pub(super) async fn stops(store: &dyn BossStore) {
+    let (kingsley, sam) = (unique("kingsley"), unique("sam"));
+    let why = async |id: Uuid| {
+        store
+            .conversation(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pause
+            .map(|p| p.why)
+    };
+    let main = conversation(store, &kingsley, "main").await;
+    let stopped = conversation(store, &kingsley, "group-a").await;
+    let held = conversation(store, &kingsley, "group-b").await;
+    let sams = conversation(store, &sam, "main").await;
+    store.pause(stopped.id, PauseWhy::Stop, None).await.unwrap();
+    store.pause(held.id, PauseWhy::Config, None).await.unwrap();
+    assert_eq!(store.person_stopped(&kingsley).await.unwrap(), None);
+    assert!(
+        store
+            .stop_person(&kingsley, false)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing to lift"
+    );
+
+    let mut changed = store.stop_person(&kingsley, true).await.unwrap();
+    changed.sort();
+    let mut all = vec![main.id, stopped.id];
+    all.sort();
+    assert_eq!(changed, all, "it outranks every other pause");
+    assert_eq!(
+        why(held.id).await,
+        Some(PauseWhy::Config),
+        "handed back, it stays so"
+    );
+    let since = store
+        .person_stopped(&kingsley)
+        .await
+        .unwrap()
+        .expect("stopped");
+    assert!(
+        store.stop_person(&kingsley, true).await.unwrap().is_empty(),
+        "once"
+    );
+    assert_eq!(
+        store.person_stopped(&kingsley).await.unwrap(),
+        Some(since),
+        "since the first"
+    );
+    assert_eq!(why(sams.id).await, None, "theirs alone");
+    assert_eq!(
+        store
+            .resume(main.id, &[PauseWhy::Stop, PauseWhy::Failing])
+            .await
+            .unwrap(),
+        None,
+        "a conversation's own resume leaves it"
+    );
+    let made = conversation(store, &kingsley, "group-c").await;
+    let pause = made.pause.expect("made while stopped");
+    assert_eq!((pause.why, pause.at), (PauseWhy::GlobalStop, since));
+    assert_eq!(conversation(store, &sam, "group-c").await.pause, None);
+
+    let mut lifted = store.stop_person(&kingsley, false).await.unwrap();
+    lifted.sort();
+    let mut all = vec![main.id, stopped.id, made.id];
+    all.sort();
+    assert_eq!(lifted, all);
+    assert_eq!(store.person_stopped(&kingsley).await.unwrap(), None);
+    for id in all {
+        assert_eq!(why(id).await, None, "one pause each: lifting it lifts all");
+    }
+    assert_eq!(why(held.id).await, Some(PauseWhy::Config));
+    assert_eq!(conversation(store, &kingsley, "group-d").await.pause, None);
+
+    store.stop_person(&kingsley, true).await.unwrap();
+    store.stop_person(&sam, true).await.unwrap();
+    let to = unique("kingsley-new");
+    store.reassign_person(&kingsley, &to, "x").await.unwrap();
+    assert_eq!(
+        store.person_stopped(&kingsley).await.unwrap(),
+        None,
+        "a stop is the person's own"
+    );
+    assert_eq!(store.person_stopped(&to).await.unwrap(), None);
+    assert_eq!(why(main.id).await, None, "stopped as the one they are now");
+    assert_eq!(why(held.id).await, Some(PauseWhy::Config));
+    store.stop_person(&to, true).await.unwrap();
+    let other = unique("kingsley-other");
+    conversation(store, &other, "elsewhere").await;
+    store.reassign_person(&other, &to, "y").await.unwrap();
+    assert!(store
+        .of_person(&to)
+        .await
+        .unwrap()
+        .iter()
+        .all(|c| c.id == held.id || c.pause.as_ref().map(|p| p.why) == Some(PauseWhy::GlobalStop)));
+    store.forget_person(&sam).await.unwrap();
+    assert_eq!(
+        store.person_stopped(&sam).await.unwrap(),
+        None,
+        "forgotten with them"
+    );
+    assert_eq!(conversation(store, &sam, "main").await.pause, None);
+}
+
 #[test]
 fn a_pause_never_replaces_one_that_outranks_it() {
     use PauseWhy::*;
@@ -881,7 +989,15 @@ mod memory {
         )+};
     }
 
-    contract!(conversations, inbox, watches, work, transcripts, people);
+    contract!(
+        conversations,
+        inbox,
+        watches,
+        work,
+        transcripts,
+        people,
+        stops
+    );
 }
 
 #[cfg(feature = "postgres")]
@@ -957,7 +1073,15 @@ mod postgres {
         )+};
     }
 
-    contract!(conversations, inbox, watches, work, transcripts, people);
+    contract!(
+        conversations,
+        inbox,
+        watches,
+        work,
+        transcripts,
+        people,
+        stops
+    );
 
     const ROUNDS: usize = 20;
 

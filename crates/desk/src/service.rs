@@ -3882,12 +3882,7 @@ impl Desk {
             else {
                 continue;
             };
-            if let Err(e) = self
-                .0
-                .store
-                .with_notices(&*notices, async |_| Ok(()))
-                .await
-            {
+            if let Err(e) = self.0.store.with_notices(&*notices, async |_| Ok(())).await {
                 tracing::warn!(session = %change.session.id, error = %format!("{e:#}"), "the bosses weren't told of a session lost with the hub");
             }
         }

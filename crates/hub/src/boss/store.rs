@@ -379,7 +379,7 @@ pub trait BossStore: Send + Sync {
     async fn succeeded(&self, id: Uuid) -> Result<i32>;
     /// Stops all of `person`'s conversations, and each one made while the
     /// stop lasts, or lifts that stop: the conversations whose pause it
-    /// changed.
+    /// changed. One handed back, paused for its boss's config, is left so.
     async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Uuid>>;
     /// Since when `person` has stopped all their conversations.
     async fn person_stopped(&self, person: &str) -> Result<Option<DateTime<Utc>>>;
@@ -388,7 +388,8 @@ pub trait BossStore: Send + Sync {
     /// Removes the person's conversations and all they hold.
     async fn forget_person(&self, person: &str) -> Result<u64>;
     /// Gives `from`'s conversations to `to`. One whose key `to` already has
-    /// is kept beside it, its scope marked with `tag`.
+    /// is kept beside it, its scope marked with `tag`. They are stopped as
+    /// `to` is: `from`'s stop goes with `from`.
     async fn reassign_person(&self, from: &str, to: &str, tag: &str) -> Result<u64>;
 
     /// Records a notice; its `seq`, or `None` when its `dedupe` was there.

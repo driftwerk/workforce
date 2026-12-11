@@ -298,7 +298,10 @@ impl BossStore for MemoryBossStore {
             .filter(|c| c.key.person == person)
             .filter_map(|c| {
                 let changed = match stopped {
-                    true => PauseWhy::GlobalStop.over(held(c)) == Pausing::Paused,
+                    true => {
+                        held(c) != Some(PauseWhy::Config)
+                            && PauseWhy::GlobalStop.over(held(c)) == Pausing::Paused
+                    }
                     false => held(c) == Some(PauseWhy::GlobalStop),
                 };
                 changed.then(|| {
@@ -358,6 +361,19 @@ impl BossStore for MemoryBossStore {
             rows.conversation(*id)?.key = key;
         }
         rows.stops.remove(from);
+        let stop = rows.stops.get(to).map(|&at| Pause {
+            why: PauseWhy::GlobalStop,
+            at,
+            until: None,
+        });
+        rows.conversations
+            .values_mut()
+            .filter(|c| c.key.person == to)
+            .filter(|c| match c.pause.as_ref().map(|p| p.why) {
+                Some(PauseWhy::Config) => false,
+                held => held == Some(PauseWhy::GlobalStop) || stop.is_some(),
+            })
+            .for_each(|c| c.pause = stop.clone());
         Ok(count(theirs.len()))
     }
 

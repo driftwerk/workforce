@@ -1,0 +1,89 @@
+//! §8 and §15: the person stops all their bosses' conversations. A turn
+//! running is cut and what it held waits; nothing runs while the stop
+//! lasts; letting them go on wakes each for what waited.
+
+use serde_json::json;
+
+use super::*;
+use crate::boss::conversation::stop_all;
+use crate::boss::store::PauseWhy;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waited() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        hub.stalls("Deploy the export.").await;
+        hub.tell(&c, NoticeKind::Person, "Deploy the export.").await;
+        eventually("a turn running on it", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Deploy the export."))
+                .then_some(())
+        })
+        .await;
+
+        let stopped = stop_all(&hub.crew, &hub.bosses, None, PERSON, true)
+            .await
+            .unwrap();
+        assert_eq!(stopped, [c.id]);
+        eventually("cut, what it held waiting", async || {
+            let rows = kept.inbox(c.id).await;
+            (rows[0].state == "pending" && rows[0].gives == 1).then_some(())
+        })
+        .await;
+        let paused = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(
+            paused.map(|p| p.why),
+            Some(PauseWhy::GlobalStop),
+            "never as failing"
+        );
+        assert!(store.person_stopped(PERSON).await.unwrap().is_some());
+
+        hub.tell(&c, NoticeKind::TurnEnd, "Ticket 3 finished.")
+            .await;
+        hub.replica()
+            .swept(std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(
+            !hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Ticket 3 finished.")),
+            "nothing runs while stopped"
+        );
+        assert_eq!(kept.inbox(c.id).await[1].gives, 0);
+
+        let said = "Back on the export and ticket 3.";
+        hub.calls(
+            "Ticket 3 finished.",
+            "crew.tell_person",
+            json!({ "text": said }),
+        )
+        .await;
+        let resumed = stop_all(&hub.crew, &hub.bosses, None, PERSON, false)
+            .await
+            .unwrap();
+        assert_eq!(resumed, [c.id]);
+        eventually("told once going on", async || {
+            (hub.posted(said) == 1).then_some(())
+        })
+        .await;
+        let given = hub
+            .sent()
+            .await
+            .into_iter()
+            .find(|b| b.contains("Ticket 3 finished."))
+            .unwrap();
+        assert!(
+            given.contains("Deploy the export.") && given.contains(AGAIN),
+            "what the cut turn held, said maybe seen: {given}"
+        );
+        assert_eq!(store.conversation(c.id).await.unwrap().unwrap().pause, None);
+    })
+    .await;
+}

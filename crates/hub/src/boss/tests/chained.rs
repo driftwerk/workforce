@@ -93,7 +93,7 @@ async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
         assert_eq!((of("person"), of("turn_end"), of("watch_end")), (1, 3, 3), "{rows:?}");
         assert!(rows.iter().all(|r| r.gives == 1), "each given once: {rows:?}");
         let sent = hub.sent().await;
-        assert!(!sent.iter().any(|b| b.contains("(again")), "nothing was lost");
+        assert!(!sent.iter().any(|b| b.contains(AGAIN)), "nothing was lost");
         for (ticket, number) in [("A", 10), ("B", 11), ("C", 12)] {
             assert_eq!(
                 hub.posted(&format!("Ticket {ticket} is merged (PR #{number}) and done.")),

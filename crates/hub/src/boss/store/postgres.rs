@@ -535,7 +535,8 @@ impl BossStore for PostgresBossStore {
                 "INSERT INTO stops (person) VALUES ($1) ON CONFLICT DO NOTHING",
                 "UPDATE conversations SET paused_why = 'global_stop', paused_at = now(), \
                  paused_until = NULL \
-                 WHERE person = $1 AND paused_why IS DISTINCT FROM 'global_stop' RETURNING id",
+                 WHERE person = $1 AND paused_why IS DISTINCT FROM 'global_stop' \
+                   AND paused_why IS DISTINCT FROM 'config' RETURNING id",
             ),
             false => (
                 "DELETE FROM stops WHERE person = $1",
@@ -606,6 +607,17 @@ impl BossStore for PostgresBossStore {
             .await?;
         tx.execute("DELETE FROM stops WHERE person = $1", &[&from])
             .await?;
+        stops_locked(&tx, to).await?;
+        tx.execute(
+            "UPDATE conversations c SET paused_why = CASE WHEN s.at IS NULL THEN NULL \
+                 ELSE 'global_stop' END, paused_at = s.at, paused_until = NULL \
+             FROM (SELECT $1::text AS person) p LEFT JOIN stops s ON s.person = p.person \
+             WHERE c.person = p.person \
+               AND c.paused_why IS DISTINCT FROM 'config' \
+               AND COALESCE(c.paused_why = 'global_stop', false) <> (s.at IS NOT NULL)",
+            &[&to],
+        )
+        .await?;
         tx.commit().await?;
         Ok(moved)
     }

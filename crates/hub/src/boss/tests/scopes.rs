@@ -48,14 +48,21 @@ async fn each_switch_on_brings_the_classic_boss_s_work_for_a_minute_and_no_longe
 
         ask("Which region should the export run in?").await;
         hub.ready().await;
-        assert_eq!(asks().await, ["Which region should the export run in?"], "within the minute");
+        assert_eq!(
+            asks().await,
+            ["Which region should the export run in?"],
+            "within the minute"
+        );
 
-        kept.earlier(c.id, "61 seconds").await;
+        kept.earlier(c.id, std::time::Duration::from_secs(61)).await;
         ask("Should the old export be deleted?").await;
         hub.ready().await;
         assert_eq!(asks().await.len(), 1, "a minute on, the classic boss's own");
 
-        write_config(&hub.overseer, "[oversight]\nenabled = true\nlevel = \"act\"\n");
+        write_config(
+            &hub.overseer,
+            "[oversight]\nenabled = true\nlevel = \"act\"\n",
+        );
         hub.ready().await;
         let off = store.conversation(c.id).await.unwrap().unwrap();
         assert_eq!(off.pause.map(|p| p.why), Some(PauseWhy::Config));
@@ -64,7 +71,12 @@ async fn each_switch_on_brings_the_classic_boss_s_work_for_a_minute_and_no_longe
         hub.ready().await;
         let on = store.conversation(c.id).await.unwrap().unwrap();
         assert_eq!(on.pause, None, "the same conversation goes on");
-        assert_eq!(asks().await.len(), 2, "brought what it held again: {:?}", asks().await);
+        assert_eq!(
+            asks().await.len(),
+            2,
+            "brought what it held again: {:?}",
+            asks().await
+        );
         hub.ready().await;
         assert_eq!(asks().await.len(), 2, "once");
     })
@@ -83,16 +95,33 @@ async fn a_boss_that_leaves_its_scope_and_comes_back_has_a_conversation_and_dm_e
         hub.record(&main, NoticeKind::TurnEnd, "Ticket 1 finished.")
             .await;
 
+        hub.d
+            .change_layout(|l| l.create("acme", "Acme", &[], None))
+            .await
+            .unwrap();
         write_config(&hub.overseer, &conversing("group = \"acme\"\n"));
         hub.ready().await;
-        let acme = of_scope(store, "acme").await.expect("a conversation of its own");
+        let acme = of_scope(store, "acme")
+            .await
+            .expect("a conversation of its own");
         assert_ne!(acme.id, main.id);
         assert_eq!(dm().id, acme.id.to_string(), "in a DM of its own");
-        assert!(sessions.get(&main.id.to_string()).unwrap().unwrap().is_sealed());
+        assert!(sessions
+            .get(&main.id.to_string())
+            .unwrap()
+            .unwrap()
+            .is_sealed());
         let left = store.conversation(main.id).await.unwrap().unwrap();
-        assert!(left.key.scope.starts_with("main#left-"), "{}", left.key.scope);
+        assert!(
+            left.key.scope.starts_with("main#left-"),
+            "{}",
+            left.key.scope
+        );
         assert_eq!(left.pause.map(|p| p.why), Some(PauseWhy::Config));
-        assert!(store.pending(main.id, 10).await.unwrap().is_empty(), "handed back");
+        assert!(
+            store.pending(main.id, 10).await.unwrap().is_empty(),
+            "handed back"
+        );
         assert_eq!(of_scope(store, "main").await, None);
 
         store.stop_person(PERSON, true).await.unwrap();
@@ -109,9 +138,21 @@ async fn a_boss_that_leaves_its_scope_and_comes_back_has_a_conversation_and_dm_e
 
         store.stop_person(PERSON, false).await.unwrap();
         hub.ready().await;
-        let pauses = async |id: Uuid| store.conversation(id).await.unwrap().unwrap().pause.map(|p| p.why);
+        let pauses = async |id: Uuid| {
+            store
+                .conversation(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pause
+                .map(|p| p.why)
+        };
         assert_eq!(pauses(back.id).await, None);
-        assert_eq!(pauses(acme.id).await, Some(PauseWhy::Config), "set aside, it stays so");
+        assert_eq!(
+            pauses(acme.id).await,
+            Some(PauseWhy::Config),
+            "set aside, it stays so"
+        );
         assert_eq!(pauses(main.id).await, Some(PauseWhy::Config));
     })
     .await;

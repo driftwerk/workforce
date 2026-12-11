@@ -15,15 +15,26 @@ async fn a_turn_lost_with_its_replica_comes_back_on_another_said_so() {
         let store = kept.store.as_ref();
         let c = hub.conversation().await;
         let seq = hub
-            .record(&c, NoticeKind::TurnEnd, "Ticket 1 finished: PR #618 is open.")
+            .record(
+                &c,
+                NoticeKind::TurnEnd,
+                "Ticket 1 finished: PR #618 is open.",
+            )
             .await;
         let lost = format!("{}:{}", c.id, store.begin_turn(c.id).await.unwrap());
         assert_eq!(store.give(c.id, &[seq], &lost).await.unwrap(), [seq]);
         let said = "Ticket 1's PR #618 is open.";
-        hub.calls("PR #618 is open", "crew.tell_person", json!({ "text": said }))
-            .await;
+        hub.calls(
+            "PR #618 is open",
+            "crew.tell_person",
+            json!({ "text": said }),
+        )
+        .await;
 
-        hub.replica().swept(std::time::Duration::ZERO).await.unwrap();
+        hub.replica()
+            .swept(std::time::Duration::ZERO)
+            .await
+            .unwrap();
 
         let rows = eventually("its notice kept", async || {
             let rows = kept.inbox(c.id).await;
@@ -37,10 +48,7 @@ async fn a_turn_lost_with_its_replica_comes_back_on_another_said_so() {
             .into_iter()
             .find(|body| body.contains("PR #618 is open"))
             .expect("given again");
-        assert!(
-            given.contains("(again: you may have seen this"),
-            "{given}"
-        );
+        assert!(given.contains(AGAIN), "{given}");
         eventually("one turn told the person", async || {
             (hub.posted(said) == 1).then_some(())
         })
@@ -58,7 +66,8 @@ async fn a_busy_dm_leaves_what_waited_unmarked_and_it_is_given_once_free() {
         let c = hub.conversation().await;
         let (person, _inbox) = hold_session(&hub.overseer, &c.id.to_string()).await;
 
-        hub.tell(&c, NoticeKind::TurnEnd, "Ticket 2 finished.").await;
+        hub.tell(&c, NoticeKind::TurnEnd, "Ticket 2 finished.")
+            .await;
 
         eventually("a turn that never began", async || {
             let turns = store.conversation(c.id).await.unwrap().unwrap().turns;
@@ -67,12 +76,18 @@ async fn a_busy_dm_leaves_what_waited_unmarked_and_it_is_given_once_free() {
         })
         .await;
         assert!(
-            !hub.sent().await.iter().any(|b| b.contains("Ticket 2 finished.")),
+            !hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Ticket 2 finished.")),
             "the boss never saw it"
         );
 
         drop(person);
-        hub.replica().swept(std::time::Duration::ZERO).await.unwrap();
+        hub.replica()
+            .swept(std::time::Duration::ZERO)
+            .await
+            .unwrap();
         let given = eventually("given once the DM is free", async || {
             hub.sent()
                 .await
@@ -80,7 +95,7 @@ async fn a_busy_dm_leaves_what_waited_unmarked_and_it_is_given_once_free() {
                 .find(|b| b.contains("Ticket 2 finished."))
         })
         .await;
-        assert!(!given.contains("(again"), "never seen: {given}");
+        assert!(!given.contains(AGAIN), "never seen: {given}");
         eventually("kept", async || {
             let rows = kept.inbox(c.id).await;
             (rows[0].state == "done" && rows[0].gives == 1).then_some(())

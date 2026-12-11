@@ -412,7 +412,11 @@ impl Runner {
 /// What is owed whole to a round of `conversation` when its context
 /// started over: the work list and the open watches, their times read in
 /// `tz`.
-pub(crate) async fn owed_whole(store: &dyn BossStore, conversation: Uuid, tz: Tz) -> Result<String> {
+pub(crate) async fn owed_whole(
+    store: &dyn BossStore,
+    conversation: Uuid,
+    tz: Tz,
+) -> Result<String> {
     let items = store.items(conversation, false).await?;
     let watches = store.watches(conversation).await?;
     let open = match watches.is_empty() {

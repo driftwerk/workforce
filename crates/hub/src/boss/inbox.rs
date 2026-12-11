@@ -12,7 +12,7 @@ pub const ROUND_NOTICES: usize = 40;
 pub const ROUND_CHARS: usize = 120_000;
 
 const HEAD: &str = "[Notices since your last look, oldest first]";
-const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
+pub(crate) const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
 /// What the notices a runner gives a running turn are known by there.
 const GIVEN: &str = "boss:";
 
