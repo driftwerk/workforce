@@ -4483,6 +4483,10 @@ async fn a_desk_hubs_codex_boss_runs_here_read_only_and_goes_on_in_its_kept_thre
     );
     hub.codex.script(
         Some(2),
+        &codex_rollout_run(THREAD, &usage((200, 30, 10)), "On it.", (200, 30, 10)),
+    );
+    hub.codex.script(
+        Some(3),
         &codex_rollout_run(
             THREAD,
             &json!({"type": "compacted", "payload": {"message": "what came before"}}),
@@ -4498,6 +4502,10 @@ async fn a_desk_hubs_codex_boss_runs_here_read_only_and_goes_on_in_its_kept_thre
     assert_eq!(config["sandbox_mode"].as_str(), Some("read-only"));
     assert_eq!(config["approval_policy"].as_str(), Some("never"));
     assert_eq!(config["features"]["shell_tool"].as_bool(), Some(false));
+    assert!(
+        config["mcp_servers"]["workforce"].is_table(),
+        "the hub's tools are served to it: {config:?}"
+    );
     let workdir = PathBuf::from(hub.codex.recorded(1, "cwd").trim());
     assert!(
         workdir.starts_with(hub.dir.path()),
@@ -4516,45 +4524,64 @@ async fn a_desk_hubs_codex_boss_runs_here_read_only_and_goes_on_in_its_kept_thre
         .path()
         .join(format!("codex-homes/.codex-{}", slot.id));
     assert!(home.is_dir(), "its home is under the hub's data directory");
-    std::fs::remove_dir_all(&home).unwrap();
+    let resumes = |n: usize| {
+        let args: Vec<String> = hub
+            .codex
+            .recorded(n, "args")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            args.windows(2).any(|w| w[0] == "resume" && w[1] == THREAD),
+            "run {n} goes on in the thread: {args:?}"
+        );
+    };
+    let used = |result: &RunResult| {
+        (
+            result.total_usage.input_tokens,
+            result.total_usage.cache_read_input_tokens,
+            result.total_usage.output_tokens,
+        )
+    };
 
     let (_, second) = hub.stream(ALICE, "And ticket B.", None, None).await;
 
     let second = second.unwrap();
-    assert_eq!(second.response, "Still here.");
-    let args: Vec<String> = hub
-        .codex
-        .recorded(2, "args")
-        .lines()
-        .map(str::to_string)
-        .collect();
+    assert_eq!(second.response, "On it.");
+    resumes(2);
     assert!(
-        args.windows(2).any(|w| w[0] == "resume" && w[1] == THREAD),
-        "the thread kept goes on: {args:?}"
+        hub.codex.recorded(2, "rollout").contains("/2026/12/11/"),
+        "the home that ran it is left as Codex filed it"
     );
+    assert_eq!(used(&second), (70, 10, 3));
+    let slot = hub.session(ALICE).engine_slot(CODEX_SLOT).unwrap();
+    assert_eq!((slot.turns, slot.compactions), (2, 0));
+    std::fs::remove_dir_all(&home).unwrap();
+
+    let (_, third) = hub.stream(ALICE, "And ticket C.", None, None).await;
+
+    let third = third.unwrap();
+    assert_eq!(third.response, "Still here.");
+    resumes(3);
     assert!(
         hub.codex
-            .recorded(2, "rollout")
+            .recorded(3, "rollout")
             .trim()
-            .ends_with(&format!("{THREAD}.jsonl")),
+            .ends_with(&format!("sessions/rollout-{THREAD}.jsonl")),
         "put back where Codex finds it"
     );
     assert_eq!(
-        (
-            second.total_usage.input_tokens,
-            second.total_usage.cache_read_input_tokens,
-            second.total_usage.output_tokens
-        ),
-        (150, 30, 12),
+        used(&third),
+        (80, 20, 9),
         "billed what the turn added to the thread put back, not its whole"
     );
     let slot = hub.session(ALICE).engine_slot(CODEX_SLOT).unwrap();
-    assert_eq!(slot.turns, 2);
+    assert_eq!(slot.turns, 3);
     assert_eq!(
         slot.compactions, 1,
         "the thread compacting itself is counted, so its work list is given again"
     );
-    assert_eq!(hub.codex.runs(), 2);
+    assert_eq!(hub.codex.runs(), 3);
 }
 
 #[tokio::test]
