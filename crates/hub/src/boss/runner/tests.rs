@@ -198,7 +198,7 @@ pub(super) async fn notices_are_given_oldest_first_and_done_once_kept(store: Arc
     let fake = Fake::new(&fleet, true, []);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
-    for text in ["first", "second", "third"] {
+    for text in ["alpha", "bravo", "charlie"] {
         notice(store.as_ref(), &c, text).await;
     }
     r.woken(c.id).await.unwrap();
@@ -211,8 +211,9 @@ pub(super) async fn notices_are_given_oldest_first_and_done_once_kept(store: Arc
         said.contains("[Your work list, whole"),
         "a first turn is given its list: {said}"
     );
-    let at = |t: &str| said.find(t).unwrap();
-    assert!(at("1. ") < at("first") && at("first") < at("second") && at("second") < at("third"));
+    let notices = &said[said.find("[Notices since").unwrap()..];
+    let at = |t: &str| notices.find(t).unwrap();
+    assert!(at("1. ") < at("alpha") && at("alpha") < at("bravo") && at("bravo") < at("charlie"));
     assert!(
         store.pending(c.id, 10).await.unwrap().is_empty(),
         "all done"

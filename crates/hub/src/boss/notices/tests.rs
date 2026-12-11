@@ -486,20 +486,13 @@ async fn a_conversing_boss_s_conversation_is_its_dm_and_the_classic_crew_leaves_
         let (overseer, crew, _d, _llm) = overseeing(dir.path(), pool, "ok", CONVERSING, &[]).await;
         let bosses = crate::boss::Bosses::local(Arc::clone(&store));
         let o = crew.overseer_named(BOSS).unwrap().1;
-        assert!(
-            crate::boss::conversation::ensure(&crew, &bosses, &overseer, &o)
-                .await
-                .unwrap()
-                .is_none(),
-            "no one has a Desk conversation with it yet"
-        );
-        let dm = overseer
-            .sessions
-            .get_or_create(workforce_common::channels::DESK_CHANNEL, PERSON, BOSS)
-            .unwrap();
-
         let c = crate::boss::conversation::ensure(&crew, &bosses, &overseer, &o)
             .await
+            .unwrap()
+            .expect("the person's DM with it");
+        let dm = overseer
+            .sessions
+            .find(workforce_common::channels::DESK_CHANNEL, PERSON)
             .unwrap()
             .unwrap();
         assert_eq!(c.id.to_string(), dm.id, "the conversation is the DM");
