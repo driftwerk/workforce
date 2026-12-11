@@ -541,6 +541,26 @@ impl CrewHub {
         }
     }
 
+    /// `call`, an allow or deny from a turn of the home's boss of `group`,
+    /// as the decision call waiting here on its request takes it
+    /// ([`CrewHub::relayed_decided_in_turn`]): none when none waits.
+    fn decided_in_turn(
+        &self,
+        tool: &str,
+        call: &ServedCall,
+        group: &str,
+    ) -> Option<(ServedStatus, Value)> {
+        let approval = call.input["approval_id"].as_str()?.parse().ok()?;
+        let Some(reason) = call.input["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        else {
+            return Some(refused("Give the reason: the person reads it in Activity."));
+        };
+        self.relayed_decided_in_turn(&call.boss, group, approval, tool == "crew.approve", reason)
+    }
+
     async fn decide_served(
         self: &Arc<Self>,
         tool: &'static str,
@@ -568,13 +588,20 @@ impl CrewHub {
             ));
         }
         // At Act fully each request of its sessions is decided by its own
-        // decision call, at once ([`super::decide`]): not allowed besides
-        // from one of its turns, where Desk wouldn't judge it either.
-        if tool == "crew.approve" && self.desk.boss_unbound(&boss) {
-            return refused(
-                "At Act fully each request is decided by your decision call the moment it is \
-                 asked, so it isn't approved from here.",
-            );
+        // decision call, at once ([`super::decide`]): one of its turns at
+        // home answers the call waiting on it, never besides it, where Desk
+        // wouldn't judge it.
+        if matches!(tool, "crew.approve" | "crew.deny") && self.desk.boss_unbound(&boss) {
+            match self.decided_in_turn(tool, call, group) {
+                Some(decided) => return decided,
+                None if tool == "crew.approve" => {
+                    return refused(
+                        "At Act fully each request is decided by your decision call the moment \
+                         it is asked, so it isn't approved from here.",
+                    )
+                }
+                None => {}
+            }
         }
         let result = if SERVED_READ.contains(&tool) {
             self.served_read(tool, &call.input, &grant, &boss)
