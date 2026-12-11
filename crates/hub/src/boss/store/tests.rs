@@ -269,13 +269,26 @@ pub(super) async fn inbox(store: &dyn BossStore) {
     );
     assert!(store.pending(c, 40).await.unwrap().is_empty());
     assert_eq!(store.settle(c, "t0").await.unwrap(), 0, "only its turn's");
-    assert_eq!(store.release(c).await.unwrap(), 2);
+    assert_eq!(
+        store.release(c, Some("t0")).await.unwrap(),
+        0,
+        "a late release never returns another turn's"
+    );
+    assert_eq!(store.release(c, Some("t1")).await.unwrap(), 2);
     let again = store.pending(c, 40).await.unwrap();
     assert!(again.iter().all(|n| n.gives == 1 && n.given_turn.is_none()));
     assert_eq!(store.give(c, &[a], "t2").await.unwrap(), [a]);
-    assert_eq!(store.settle(c, "t2").await.unwrap(), 1);
+    assert_eq!(store.give(c, &[b], "t3").await.unwrap(), [b]);
+    assert_eq!(
+        store.release(c, None).await.unwrap(),
+        2,
+        "a stale claim returns every turn's"
+    );
+    assert_eq!(store.give(c, &[a], "t4").await.unwrap(), [a]);
+    assert_eq!(store.settle(c, "t4").await.unwrap(), 1);
     let left = store.pending(c, 40).await.unwrap();
     assert_eq!(left.iter().map(|n| n.seq).collect::<Vec<_>>(), [b]);
+    assert_eq!(left[0].gives, 2, "given twice, so it may have been seen");
 
     let said = store
         .record(&notice(c, NoticeKind::Person, "said"))
@@ -302,22 +315,28 @@ pub(super) async fn inbox(store: &dyn BossStore) {
         [said, typed]
     );
 
-    let waiting = |at| async move {
+    let waiting = |age| async move {
         store
-            .waiting(at)
+            .waiting(age)
             .await
             .unwrap()
             .into_iter()
             .map(|c| c.id)
             .collect::<Vec<_>>()
     };
-    assert!(waiting(Utc::now() - minutes(1)).await.is_empty());
-    let soon = waiting(Utc::now() + minutes(1)).await;
-    assert!(soon.contains(&c) && soon.contains(&other));
+    assert!(waiting(Duration::from_secs(60)).await.is_empty());
+    assert_eq!(waiting(Duration::ZERO).await, [c, other]);
+    store.pause(c, PauseWhy::Stop, None).await.unwrap();
+    assert_eq!(
+        waiting(Duration::ZERO).await,
+        [other],
+        "a paused conversation runs no turns"
+    );
+    store.resume(c, &[PauseWhy::Stop]).await.unwrap();
 
     assert_eq!(store.hand_back(other, "runtime off").await.unwrap(), 1);
     assert!(store.pending(other, 40).await.unwrap().is_empty());
-    assert!(!waiting(Utc::now() + minutes(1)).await.contains(&other));
+    assert_eq!(waiting(Duration::ZERO).await, [c]);
     assert_eq!(store.prune(Utc::now() - minutes(1)).await.unwrap(), 0);
     assert_eq!(
         store.prune(Utc::now() + minutes(1)).await.unwrap(),
@@ -354,6 +373,19 @@ pub(super) async fn watches(store: &dyn BossStore) {
         .is_err());
     let theirs = watch(other, Utc::now() - minutes(1));
     store.open_watch(&theirs, 2).await.unwrap();
+    assert!(
+        store
+            .open_watch(
+                &Watch {
+                    conversation: c,
+                    ..theirs.clone()
+                },
+                50
+            )
+            .await
+            .is_err(),
+        "another conversation's watch is never this one's"
+    );
 
     let lease = Duration::from_secs(60);
     let (one, two) = tokio::join!(
@@ -372,8 +404,7 @@ pub(super) async fn watches(store: &dyn BossStore) {
     assert_eq!(taken, expected, "each due watch taken once");
     assert!(store.take_due_watches(lease, 10).await.unwrap().is_empty());
 
-    let next = exact(Utc::now() - minutes(1));
-    store.polled(due.id, 2, next).await.unwrap();
+    store.polled(due.id, 2, Duration::ZERO).await.unwrap();
     let polled = store.take_due_watches(lease, 10).await.unwrap();
     assert_eq!(polled.len(), 1);
     assert_eq!((polled[0].id, polled[0].failures), (due.id, 2));
@@ -391,10 +422,21 @@ pub(super) async fn watches(store: &dyn BossStore) {
         None,
         "told once"
     );
-    assert_eq!(store.watches(c).await.unwrap(), [later]);
+    assert_eq!(
+        store.watches(c).await.unwrap(),
+        std::slice::from_ref(&later)
+    );
     let recorded = store.pending(c, 40).await.unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!((Some(recorded[0].seq), &recorded[0].notice), (seq, &ended));
+    assert_eq!(store.prune(Utc::now() - minutes(1)).await.unwrap(), 0);
+    assert_eq!(
+        store.prune(Utc::now() + minutes(1)).await.unwrap(),
+        1,
+        "the ended watch, not its pending notice"
+    );
+    assert_eq!(store.pending(c, 40).await.unwrap().len(), 1);
+    assert_eq!(store.watches(c).await.unwrap(), [later]);
 }
 
 pub(super) async fn work(store: &dyn BossStore) {
@@ -431,6 +473,35 @@ pub(super) async fn work(store: &dyn BossStore) {
         .add_item(&WorkItem {
             parent: Some(Uuid::new_v4()),
             ..item(c, "orphan", 0)
+        })
+        .await
+        .is_err());
+    let elsewhere = conversation(store, &unique("sam"), "main").await.id;
+    assert!(
+        store
+            .add_item(&WorkItem {
+                parent: Some(goal.id),
+                ..item(elsewhere, "under another's goal", 0)
+            })
+            .await
+            .is_err(),
+        "a parent is its own conversation's"
+    );
+    assert!(
+        store
+            .add_item(&WorkItem {
+                conversation: elsewhere,
+                ..goal.clone()
+            })
+            .await
+            .is_err(),
+        "another conversation's item is never this one's"
+    );
+    let selfish = item(c, "its own parent", 0);
+    assert!(store
+        .add_item(&WorkItem {
+            parent: Some(selfish.id),
+            ..selfish
         })
         .await
         .is_err());
@@ -520,6 +591,25 @@ pub(super) async fn work(store: &dyn BossStore) {
     let kept = store.item(b.id).await.unwrap().unwrap();
     assert!(kept.due_told_at >= Some(rearmed));
     assert!(!kept.due_by(Utc::now()));
+
+    let finished = exact(Utc::now() - minutes(1));
+    let done = store
+        .save_item(&WorkItem {
+            due_at: Some(finished),
+            state: ItemState::Done,
+            ..tasks[0].clone()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .fire_due(done.id, finished, &notice(c, NoticeKind::Due, "due-c"))
+            .await
+            .unwrap(),
+        None,
+        "a finished item is never due"
+    );
 }
 
 pub(super) async fn transcripts(store: &dyn BossStore) {
@@ -614,6 +704,11 @@ pub(super) async fn people(store: &dyn BossStore) {
         .await
         .unwrap();
     let sams = conversation(store, &sam, "main").await;
+    assert_eq!(store.people().await.unwrap(), {
+        let mut people = vec![(kingsley.clone(), 3), (sam.clone(), 1)];
+        people.sort();
+        people
+    });
     assert_eq!(store.forget_person(&kingsley).await.unwrap(), 3);
     assert!(store.of_person(&kingsley).await.unwrap().is_empty());
     assert!(store.pending(theirs.id, 40).await.unwrap().is_empty());
@@ -627,6 +722,7 @@ pub(super) async fn people(store: &dyn BossStore) {
         None
     );
     assert_eq!(store.of_person(&sam).await.unwrap(), [sams]);
+    assert_eq!(store.people().await.unwrap(), [(sam, 1)]);
 }
 
 #[test]
@@ -638,6 +734,11 @@ fn a_pause_never_replaces_one_that_outranks_it() {
     assert_eq!(Config.over(Some(Budget)), Pausing::Paused);
     assert_eq!(Budget.over(Some(Config)), Pausing::Outranked);
     assert_eq!(GlobalStop.over(Some(Stop)), Pausing::Paused);
+    assert_eq!(
+        Stop.over(Some(GlobalStop)),
+        Pausing::Outranked,
+        "resuming one conversation never undoes the global stop"
+    );
     for limit in [Plan, Limit, Budget, Runaway, Config] {
         assert_eq!(limit.over(Some(Stop)), Pausing::Outranked);
         assert_eq!(limit.over(Some(GlobalStop)), Pausing::Outranked);
@@ -706,46 +807,31 @@ mod postgres {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    use workforce_common::settings::WorkforceConfig;
+    use workforce_postgres::{PostgresConfig, PostgresPool};
+
     use super::super::postgres::{record_in, PostgresBossStore};
     use super::*;
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn postgres_keeps_the_boss_store_contract() {
+    /// Runs `test` on a fresh database, with the install's config naming it.
+    async fn on_database<F, Fut>(test: F)
+    where
+        F: FnOnce(PostgresPool, WorkforceConfig) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let ran = Arc::new(AtomicBool::new(false));
         let reached = Arc::clone(&ran);
+        let seen: Arc<parking_lot::Mutex<Option<PostgresConfig>>> = Arc::default();
+        let keep = Arc::clone(&seen);
         workforce_postgres::test_support::with_test_pool(
-            PostgresBossStore::build_pool,
+            move |config| {
+                *keep.lock() = Some(config.clone());
+                PostgresBossStore::build_pool(config)
+            },
             |pool| async move {
-                let store = PostgresBossStore::with_pool(pool.clone())
-                    .await
-                    .expect("store");
-                PostgresBossStore::with_pool(pool.clone())
-                    .await
-                    .expect("the migration is idempotent");
-                conversations(&store).await;
-                inbox(&store).await;
-                watches(&store).await;
-                work(&store).await;
-                transcripts(&store).await;
-                people(&store).await;
-
-                let c = conversation(&store, "matt", "main").await.id;
-                let mut client = pool.get().await.unwrap();
-                let tx = client.transaction().await.unwrap();
-                record_in(&*tx, &notice(c, NoticeKind::Delivery, "rolled-back"))
-                    .await
-                    .unwrap();
-                drop(tx);
-                assert!(
-                    store.pending(c, 40).await.unwrap().is_empty(),
-                    "a notice goes with its source's transaction"
-                );
-                let tx = client.transaction().await.unwrap();
-                record_in(&*tx, &notice(c, NoticeKind::Delivery, "kept"))
-                    .await
-                    .unwrap();
-                tx.commit().await.unwrap();
-                assert_eq!(store.pending(c, 40).await.unwrap().len(), 1);
+                let mut config = WorkforceConfig::default();
+                config.postgres = seen.lock().clone();
+                test(pool, config).await;
                 reached.store(true, Ordering::SeqCst);
             },
         )
@@ -754,5 +840,279 @@ mod postgres {
             ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
             "the Postgres test body ran"
         );
+    }
+
+    /// Runs `test` on two stores over one fresh database, as two replicas
+    /// hold them.
+    async fn on_postgres<F, Fut>(test: F)
+    where
+        F: FnOnce(
+            Arc<PostgresBossStore>,
+            Arc<PostgresBossStore>,
+            PostgresPool,
+            WorkforceConfig,
+        ) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        on_database(|pool, config| async move {
+            let a = PostgresBossStore::with_pool(pool.clone())
+                .await
+                .expect("store");
+            let b = PostgresBossStore::with_pool(pool.clone())
+                .await
+                .expect("the migration is idempotent");
+            test(Arc::new(a), Arc::new(b), pool, config).await;
+        })
+        .await;
+    }
+
+    macro_rules! contract {
+        ($($name:ident),+) => {$(
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                on_postgres(|store, _, _, _| async move { super::$name(&*store).await }).await;
+            }
+        )+};
+    }
+
+    contract!(conversations, inbox, watches, work, transcripts, people);
+
+    const ROUNDS: usize = 20;
+
+    /// Runs `once` on both replicas at the same time, `ROUNDS` times; what
+    /// each round's two calls returned.
+    async fn raced<T, F, Fut>(
+        a: &Arc<PostgresBossStore>,
+        b: &Arc<PostgresBossStore>,
+        once: F,
+    ) -> Vec<[T; 2]>
+    where
+        T: Send + 'static,
+        F: Fn(Arc<PostgresBossStore>, usize) -> Fut,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+    {
+        let mut rounds = Vec::with_capacity(ROUNDS);
+        for round in 0..ROUNDS {
+            let (x, y) = tokio::join!(
+                tokio::spawn(once(Arc::clone(a), round)),
+                tokio::spawn(once(Arc::clone(b), round))
+            );
+            rounds.push([x.expect("replica a"), y.expect("replica b")]);
+        }
+        rounds
+    }
+
+    fn once_each<T>(rounds: &[[Option<T>; 2]]) -> bool {
+        rounds
+            .iter()
+            .all(|[x, y]| usize::from(x.is_some()) + usize::from(y.is_some()) == 1)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_each_change_a_conversation_once() {
+        on_postgres(|a, b, _, _| async move {
+            let person = unique("kingsley");
+            let ensured = raced(&a, &b, |store, round| {
+                let key = BossKey::main("desk", format!("{person}-{round}"));
+                async move { store.ensure(Uuid::new_v4(), &key).await.unwrap().id }
+            })
+            .await;
+            assert!(
+                ensured.iter().all(|[x, y]| x == y),
+                "one conversation per key"
+            );
+
+            let ids: Vec<Uuid> = ensured.iter().map(|[id, _]| *id).collect();
+            let ids = Arc::new(ids);
+            let imported = raced(&a, &b, {
+                let ids = Arc::clone(&ids);
+                move |store, round| {
+                    let id = ids[round];
+                    async move { store.mark_imported(id).await.unwrap().then_some(()) }
+                }
+            })
+            .await;
+            assert!(once_each(&imported), "imported once");
+
+            for id in ids.iter() {
+                a.pause(*id, PauseWhy::Stop, None).await.unwrap();
+            }
+            let resumed = raced(&a, &b, {
+                let ids = Arc::clone(&ids);
+                move |store, round| {
+                    let id = ids[round];
+                    async move { store.resume(id, &[PauseWhy::Stop]).await.unwrap() }
+                }
+            })
+            .await;
+            assert!(once_each(&resumed), "\"Back\" is said by one replica");
+
+            let failed = raced(&a, &b, {
+                let ids = Arc::clone(&ids);
+                move |store, round| {
+                    let id = ids[round];
+                    async move { store.failed(id, "overloaded").await.unwrap() }
+                }
+            })
+            .await;
+            assert!(failed.iter().all(|[x, y]| {
+                let mut counts = [*x, *y];
+                counts.sort_unstable();
+                counts == [1, 2]
+            }));
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_tell_each_end_and_due_once_and_keep_the_cap() {
+        on_postgres(|a, b, _, _| async move {
+            let c = conversation(&*a, &unique("kingsley"), "main").await.id;
+            let ends: Vec<Watch> = (0..ROUNDS).map(|_| watch(c, Utc::now())).collect();
+            for w in &ends {
+                a.open_watch(w, ROUNDS + 1).await.unwrap();
+            }
+            let ends = Arc::new(ends);
+            let ended = raced(&a, &b, {
+                let ends = Arc::clone(&ends);
+                move |store, round| {
+                    let w = ends[round].id;
+                    let told = notice(c, NoticeKind::WatchEnd, &format!("end-{round}"));
+                    async move { store.end_watch(w, "green", &told).await.unwrap() }
+                }
+            })
+            .await;
+            assert!(once_each(&ended), "a watch's end is told once");
+
+            let due_at = exact(Utc::now() - minutes(1));
+            let items: Vec<WorkItem> = (0..ROUNDS)
+                .map(|round| WorkItem {
+                    due_at: Some(due_at),
+                    ..item(c, &format!("check {round}"), 0)
+                })
+                .collect();
+            for i in &items {
+                a.add_item(i).await.unwrap();
+            }
+            let items = Arc::new(items);
+            let fired = raced(&a, &b, {
+                let items = Arc::clone(&items);
+                move |store, round| {
+                    let id = items[round].id;
+                    let told = notice(c, NoticeKind::Due, &format!("due-{round}"));
+                    async move { store.fire_due(id, due_at, &told).await.unwrap() }
+                }
+            })
+            .await;
+            assert!(once_each(&fired), "an item's due time is told once");
+
+            for round in 0..ROUNDS {
+                let open = |store: &Arc<PostgresBossStore>| {
+                    let store = Arc::clone(store);
+                    tokio::spawn(async move {
+                        match store.open_watch(&watch(c, Utc::now()), 1).await.unwrap() {
+                            Opened::New(opened) => Some(opened),
+                            _ => None,
+                        }
+                    })
+                };
+                let (x, y) = tokio::join!(open(&a), open(&b));
+                let opened = [x.unwrap(), y.unwrap()];
+                assert!(once_each(std::slice::from_ref(&opened)), "round {round}");
+                for w in opened.iter().flatten() {
+                    let told = notice(c, NoticeKind::WatchEnd, &w.id.to_string());
+                    a.end_watch(w.id, "done", &told).await.unwrap();
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_notice_commits_with_its_source_on_any_search_path() {
+        on_postgres(|store, _, pool, _| async move {
+            let c = conversation(&*store, "matt", "main").await.id;
+            let mut client = pool.get().await.unwrap();
+            let tx = client.transaction().await.unwrap();
+            tx.batch_execute("SET LOCAL search_path TO public")
+                .await
+                .unwrap();
+            record_in(&*tx, &notice(c, NoticeKind::Delivery, "rolled-back"))
+                .await
+                .unwrap();
+            drop(tx);
+            assert!(
+                store.pending(c, 40).await.unwrap().is_empty(),
+                "a notice goes with its source's transaction"
+            );
+            let tx = client.transaction().await.unwrap();
+            tx.batch_execute("SET LOCAL search_path TO public")
+                .await
+                .unwrap();
+            record_in(&*tx, &notice(c, NoticeKind::Delivery, "kept"))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(store.pending(c, 40).await.unwrap().len(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_identity_lifecycle_never_makes_the_store() {
+        on_database(|_, config| async move {
+            assert!(super::super::people(&config).await.unwrap().is_empty());
+            assert_eq!(
+                super::super::forget_people(&config, &["kingsley".into()])
+                    .await
+                    .unwrap(),
+                0
+            );
+            let pg = config.postgres.as_ref().expect("postgres");
+            assert!(PostgresBossStore::existing(pg).await.unwrap().is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_identity_lifecycle_reaches_the_kept_store() {
+        on_postgres(|store, _, _, config| async move {
+            let (slack, kingsley) = (unique("slack:U1"), unique("kingsley"));
+            let moved = conversation(&*store, &slack, "main").await;
+            let theirs = conversation(&*store, &kingsley, "main").await;
+            let names = |name: &str| vec![name.to_string()];
+            assert_eq!(super::super::people(&config).await.unwrap(), {
+                let mut people = vec![(kingsley.clone(), 1), (slack.clone(), 1)];
+                people.sort();
+                people
+            });
+            assert_eq!(
+                super::super::reassign_people(&config, &names(&slack), &kingsley, "slack")
+                    .await
+                    .unwrap(),
+                1
+            );
+            let scopes: Vec<(Uuid, String)> = super::super::of_people(&config, &names(&kingsley))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.id, c.key.scope))
+                .collect();
+            assert_eq!(
+                scopes,
+                [
+                    (moved.id, reassigned_channel("main", "slack")),
+                    (theirs.id, "main".into())
+                ]
+            );
+            assert_eq!(
+                super::super::forget_people(&config, &names(&kingsley))
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert!(super::super::people(&config).await.unwrap().is_empty());
+        })
+        .await;
     }
 }
