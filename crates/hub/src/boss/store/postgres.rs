@@ -837,12 +837,7 @@ impl BossStore for PostgresBossStore {
         Ok(removed)
     }
 
-    async fn seen_running(
-        &self,
-        sessions: &[Uuid],
-        holder: &str,
-        holds: Duration,
-    ) -> Result<()> {
+    async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {
         let holds = holds.as_secs_f64();
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;

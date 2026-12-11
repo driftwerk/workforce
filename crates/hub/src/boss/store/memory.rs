@@ -597,12 +597,7 @@ impl BossStore for MemoryBossStore {
         Ok(count(had - rows.inbox.len() - rows.watches.len()))
     }
 
-    async fn seen_running(
-        &self,
-        sessions: &[Uuid],
-        holder: &str,
-        holds: Duration,
-    ) -> Result<()> {
+    async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {
         let now = Utc::now();
         let until = now + chrono::Duration::from_std(holds)?;
         let mut rows = self.rows.lock();

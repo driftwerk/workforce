@@ -314,8 +314,11 @@ impl Runner {
             return Ok(true);
         }
         if let Err(e) = self.shown(c, &batch, &turn).await {
-            self.failed(c, &format!("its notices couldn't be shown in its DM: {e:#}"))
-                .await?;
+            self.failed(
+                c,
+                &format!("its notices couldn't be shown in its DM: {e:#}"),
+            )
+            .await?;
             return Ok(false);
         }
         *gives.lock().await = Gives {

@@ -472,8 +472,7 @@ pub trait BossStore: Send + Sync {
     /// Stamps `sessions` as all `holder` runs, each stamp holding for
     /// `holds` unless renewed: a session it stamped before and leaves out
     /// now is no longer its, and every stamp past its hold goes.
-    async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration)
-        -> Result<()>;
+    async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()>;
     /// The sessions some holder's stamp says run now.
     async fn running(&self) -> Result<HashSet<Uuid>>;
 
