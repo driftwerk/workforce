@@ -689,6 +689,7 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
 
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
+        let raw = pool.clone();
         let (overseer, crew, _d, _llm) = overseeing_conversing(
             dir.path(),
             pool,
@@ -726,13 +727,17 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
             )
         };
         let backs = || async {
-            store
-                .pending(c.id, 100)
+            raw.get()
                 .await
                 .unwrap()
-                .into_iter()
-                .filter(|n| n.notice.dedupe.starts_with("limit-back:"))
-                .count()
+                .query_one(
+                    "SELECT count(*) FROM boss.inbox \
+                     WHERE conversation = $1 AND dedupe LIKE 'limit-back:%'",
+                    &[&c.id],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
         };
         let paused = || async {
             store
