@@ -27,9 +27,9 @@ use workforce_common::settings::WorkforceConfig;
 
 use crate::vault::Vault;
 
-pub(super) const PR: &str = "crew.github_pr";
-pub(super) const BRANCH: &str = "crew.github_branch";
-pub(super) const CI: &str = "crew.github_ci";
+pub(crate) const PR: &str = "crew.github_pr";
+pub(crate) const BRANCH: &str = "crew.github_branch";
+pub(crate) const CI: &str = "crew.github_ci";
 
 /// The GitHub adapter's tools these call: reads alone.
 pub(super) const CALLS: [&str; 6] = [
@@ -213,12 +213,17 @@ pub(crate) async fn read(
     input: &Value,
 ) -> Result<Value, GithubError> {
     let got = fetch(vault, global, config, registry, name, input).await?;
-    Ok(match name {
-        PR => pull(&got),
+    Ok(shaped(name, &got))
+}
+
+/// What [`fetch`] answered for `name`, as the boss reads it.
+pub(crate) fn shaped(name: &str, got: &Value) -> Value {
+    match name {
+        PR => pull(got),
         BRANCH => json!({ "pulls": fenced(&got["pulls"]) }),
-        CI if got.get("jobs").is_some() => run(&got),
+        CI if got.get("jobs").is_some() => run(got),
         _ => json!({ "runs": fenced(&got["runs"]) }),
-    })
+    }
 }
 
 /// What [`read`] reads, as the adapter answers it: nothing fenced, for

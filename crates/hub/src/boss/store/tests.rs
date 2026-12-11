@@ -47,14 +47,16 @@ fn notice(conversation: Uuid, kind: NoticeKind, dedupe: &str) -> NewNotice {
     }
 }
 
+/// A watch on a pull request no other is on.
 fn watch(conversation: Uuid, next_poll_at: DateTime<Utc>) -> Watch {
+    static NUMBER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
     let now = exact(Utc::now());
     Watch {
         id: Uuid::new_v4(),
         conversation,
         kind: WatchKind::Pr,
         repo: Some("driftwerk/workforce".into()),
-        number: Some(618),
+        number: Some(NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
         run_id: None,
         branch: None,
         until_merged: false,
@@ -358,6 +360,21 @@ pub(super) async fn watches(store: &dyn BossStore) {
         store.open_watch(&due, 2).await.unwrap(),
         Opened::Exists(due.clone())
     );
+    assert_eq!(
+        store
+            .open_watch(
+                &Watch {
+                    id: Uuid::new_v4(),
+                    note: "again".into(),
+                    ..due.clone()
+                },
+                2
+            )
+            .await
+            .unwrap(),
+        Opened::Exists(due.clone()),
+        "one wait on the same thing"
+    );
     let later = Watch {
         created_at: due.created_at + chrono::Duration::seconds(1),
         ..watch(c, Utc::now() + minutes(10))
@@ -436,7 +453,24 @@ pub(super) async fn watches(store: &dyn BossStore) {
         "the ended watch, not its pending notice"
     );
     assert_eq!(store.pending(c, 40).await.unwrap().len(), 1);
-    assert_eq!(store.watches(c).await.unwrap(), [later]);
+    assert_eq!(
+        store.watches(c).await.unwrap(),
+        std::slice::from_ref(&later)
+    );
+
+    assert!(
+        !store.cancel_watch(other, later.id, "ended").await.unwrap(),
+        "only its own conversation's"
+    );
+    assert!(!store.cancel_watch(c, due.id, "ended").await.unwrap());
+    assert!(store.cancel_watch(c, later.id, "ended").await.unwrap());
+    assert!(!store.cancel_watch(c, later.id, "ended").await.unwrap());
+    assert!(store.watches(c).await.unwrap().is_empty());
+    assert_eq!(
+        store.pending(c, 40).await.unwrap().len(),
+        1,
+        "the boss isn't told of its own end"
+    );
 }
 
 pub(super) async fn work(store: &dyn BossStore) {
