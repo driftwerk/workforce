@@ -895,7 +895,7 @@ pub fn brief(
                 }
             }
             // Asked of the person (its own card) or taken back: no line.
-            DecisionKind::Escalated | DecisionKind::Undone => {}
+            DecisionKind::Escalated | DecisionKind::Undone | DecisionKind::Refused => {}
         }
     }
     done.sort_by_key(|(d, _)| std::cmp::Reverse(d.at));

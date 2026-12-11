@@ -1,0 +1,366 @@
+//! Which of the crew's calls each of a conversing boss's tools makes
+//! (DW-868 §5.1), and the input it takes: the crew calls' own, under the
+//! word that picks one.
+
+use serde_json::{json, Map, Value};
+
+use super::super::{
+    closing, directives, find, github, inside, items, machines, plan, preferences, tickets, tools,
+    watches,
+};
+
+/// What a tool's call is, as the crew does it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Call {
+    /// It only reads, at every level.
+    Read(&'static str, Value),
+    /// The boss's own bookkeeping, or its words to the person: at every
+    /// level, as it touches nothing of theirs.
+    Own(&'static str, Value),
+    /// It acts, as the boss's level, the person's switches and Desk's
+    /// rules let it.
+    Act(&'static str, Value),
+    /// The sessions in scope, and the person's logins when asked.
+    Sessions { logins: bool },
+    /// Words of the boss's own for the person.
+    Tell(String),
+}
+
+/// A tool, the word in its input that picks the crew call, and the crew
+/// calls it picks between with what each is.
+struct Routes {
+    pick: &'static str,
+    calls: &'static [(&'static str, &'static str, Kind)],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Read,
+    Own,
+    Act,
+}
+
+const CONTROL: Routes = Routes {
+    pick: "action",
+    calls: &[
+        ("stop", "crew.stop", Kind::Act),
+        ("interrupt", "crew.interrupt", Kind::Act),
+        ("resume", "crew.resume", Kind::Act),
+        ("restart", "crew.restart", Kind::Act),
+        ("close", closing::TOOL, Kind::Act),
+        ("set_mode", "crew.set_mode", Kind::Act),
+        ("switch_login", tools::SWITCH_LOGIN, Kind::Act),
+        ("release", "crew.release", Kind::Act),
+    ],
+};
+
+const DECIDE: Routes = Routes {
+    pick: "decision",
+    calls: &[
+        ("allow", "crew.approve", Kind::Act),
+        ("deny", "crew.deny", Kind::Act),
+    ],
+};
+
+const TICKET_EDIT: Routes = Routes {
+    pick: "action",
+    calls: &[
+        ("create", tickets::CREATE, Kind::Act),
+        ("edit", tickets::EDIT, Kind::Act),
+        ("move", "crew.move_ticket", Kind::Act),
+        ("assign", "crew.assign_ticket", Kind::Act),
+        ("comment", tickets::COMMENT, Kind::Act),
+        ("link", tickets::LINK, Kind::Act),
+        ("delete", tickets::DELETE, Kind::Act),
+        ("create_board", plan::BOARD_CREATE, Kind::Act),
+    ],
+};
+
+const GITHUB: Routes = Routes {
+    pick: "kind",
+    calls: &[
+        ("pr", github::PR, Kind::Read),
+        ("run", github::CI, Kind::Read),
+        ("branch", github::BRANCH, Kind::Read),
+    ],
+};
+
+const MACHINES: Routes = Routes {
+    pick: "action",
+    calls: &[
+        ("list", machines::MACHINES, Kind::Read),
+        ("folders", machines::FOLDERS, Kind::Read),
+        ("make_folder", machines::MAKE_FOLDER, Kind::Act),
+        ("run", machines::RUN, Kind::Act),
+    ],
+};
+
+const WATCH: Routes = Routes {
+    pick: "action",
+    calls: &[
+        ("start", watches::WATCH, Kind::Own),
+        ("list", watches::WATCHES, Kind::Own),
+        ("end", watches::WATCHES, Kind::Own),
+    ],
+};
+
+/// The routes of the tools that pick between crew calls by one word.
+fn routes(tool: &str) -> Option<&'static Routes> {
+    Some(match tool {
+        "crew.control" => &CONTROL,
+        "crew.decide" => &DECIDE,
+        "crew.ticket_edit" => &TICKET_EDIT,
+        "crew.github" => &GITHUB,
+        "crew.machines" => &MACHINES,
+        "crew.watch" => &WATCH,
+        _ => return None,
+    })
+}
+
+/// The crew calls `tool` makes: their inputs make up its own.
+fn crew_calls(tool: &str) -> Vec<&'static str> {
+    if let Some(r) = routes(tool) {
+        return r.calls.iter().map(|(_, c, _)| *c).collect();
+    }
+    match tool {
+        "crew.sessions" => vec!["crew.overview"],
+        "crew.read" => vec!["crew.history", inside::NAME],
+        "crew.start" => vec![
+            "crew.start_session",
+            "crew.assign_ticket",
+            "crew.handoff",
+            "crew.take_on",
+        ],
+        "crew.send" => vec!["crew.nudge"],
+        "crew.tickets" => vec![tickets::READ, find::NAME],
+        "crew.ask_person" => vec![items::ASK],
+        "crew.preferences" => vec![
+            preferences::PREFER,
+            preferences::PREFERENCES,
+            directives::NAME,
+            super::super::cadence_tool::NAME,
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// `input` with `key` set to `value`.
+fn with(input: &Value, key: &str, value: Value) -> Value {
+    let mut out = input.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.insert(key.into(), value);
+    }
+    out
+}
+
+/// What the conversing boss's tool `tool` makes of `input`.
+pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
+    if let Some(r) = routes(tool) {
+        let said = text(input, r.pick).unwrap_or_default();
+        let (_, call, kind) = r
+            .calls
+            .iter()
+            .find(|(word, _, _)| *word == said)
+            .ok_or_else(|| {
+                let words: Vec<&str> = r.calls.iter().map(|(w, _, _)| *w).collect();
+                format!("Say {}: one of {}.", r.pick, words.join(", "))
+            })?;
+        let input = match (tool, said) {
+            ("crew.watch", "list") => json!({}),
+            ("crew.watch", "end") => json!({
+                "end": text(input, "watch_id").ok_or("Say which watch: its watch_id from crew.watch list.")?
+            }),
+            _ => input.clone(),
+        };
+        return Ok(match kind {
+            Kind::Read => Call::Read(call, input),
+            Kind::Own => Call::Own(call, input),
+            Kind::Act => Call::Act(call, input),
+        });
+    }
+    Ok(match tool {
+        "crew.sessions" => Call::Sessions {
+            logins: input["logins"].as_bool().unwrap_or(false),
+        },
+        "crew.read" => match text(input, "facet") {
+            Some(_) => Call::Read(inside::NAME, input.clone()),
+            None => Call::Read("crew.history", input.clone()),
+        },
+        "crew.start" => match (
+            text(input, "from"),
+            text(input, "take_on"),
+            text(input, "ticket"),
+        ) {
+            (Some(from), _, _) => Call::Act("crew.handoff", with(input, "session_id", json!(from))),
+            (None, Some(s), _) => Call::Act("crew.take_on", with(input, "session_id", json!(s))),
+            (None, None, Some(_)) => Call::Act(
+                "crew.assign_ticket",
+                with(
+                    input,
+                    "to",
+                    json!({ "newSession": { "folder": input["folder"], "engine": input["engine"] } }),
+                ),
+            ),
+            (None, None, None) => Call::Act("crew.start_session", input.clone()),
+        },
+        "crew.send" => match text(input, "kind") {
+            Some("ask") => Call::Act(
+                "crew.ask_session",
+                with(input, "question", input["message"].clone()),
+            ),
+            None | Some("tell") => Call::Act("crew.nudge", input.clone()),
+            Some(_) => return Err("Say kind: tell or ask.".into()),
+        },
+        "crew.tickets" => match text(input, "ticket") {
+            Some(_) => Call::Read(tickets::READ, input.clone()),
+            None => Call::Read(find::NAME, input.clone()),
+        },
+        "crew.ask_person" => Call::Own(items::ASK, input.clone()),
+        "crew.tell_person" => Call::Tell(
+            text(input, "text")
+                .ok_or("Say what to tell the person, in text.")?
+                .to_string(),
+        ),
+        "crew.preferences" => preference_call(input)?,
+        _ => return Err(format!("{tool} isn't one of your tools.")),
+    })
+}
+
+/// `crew.preferences`: what the person keeps for the boss (`of`), listed
+/// at every level, or changed only by the person.
+fn preference_call(input: &Value) -> Result<Call, String> {
+    let action = text(input, "action").unwrap_or("list");
+    let call = match (text(input, "of").unwrap_or("preferences"), action) {
+        ("preferences", "add") => preferences::PREFER,
+        ("preferences", _) => preferences::PREFERENCES,
+        ("directives", _) => directives::NAME,
+        ("updates", _) => super::super::cadence_tool::NAME,
+        _ => return Err("Say of: preferences, directives or updates.".into()),
+    };
+    let lists = match call {
+        super::super::cadence_tool::NAME => {
+            super::super::cadence_tool::changes(input).is_ok_and(|c| c.is_empty())
+        }
+        _ => action == "list",
+    };
+    Ok(match lists {
+        true => Call::Own(call, input.clone()),
+        false => Call::Act(call, input.clone()),
+    })
+}
+
+/// The input `tool` takes: the word that picks its crew call, and every
+/// field the calls it picks between take.
+pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Value {
+    let calls: Vec<Value> = crew_calls(tool)
+        .into_iter()
+        .map(|call| match call {
+            watches::WATCH | watches::WATCHES => crate::boss::watch::schema(call),
+            _ => tools::schema(call, &engines),
+        })
+        .collect();
+    let mut properties = Map::new();
+    for p in calls.iter().filter_map(|s| s["properties"].as_object()) {
+        for (k, v) in p {
+            properties.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    for (k, v) in own_fields(tool) {
+        properties.insert(k.into(), v);
+    }
+    let required: Vec<Value> = match (routes(tool), calls.as_slice()) {
+        (Some(r), _) => {
+            let acts = r.calls.iter().all(|(_, _, k)| *k == Kind::Act);
+            std::iter::once(r.pick)
+                .chain(acts.then_some("reason"))
+                .map(Value::from)
+                .collect()
+        }
+        (None, [one]) if tool != "crew.sessions" => {
+            one["required"].as_array().cloned().unwrap_or_default()
+        }
+        (None, _) => required_of(tool).iter().map(|f| Value::from(*f)).collect(),
+    };
+    json!({ "type": "object", "properties": properties, "required": required })
+}
+
+fn required_of(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "crew.start" => &["reason"],
+        "crew.tell_person" => &["text"],
+        _ => &[],
+    }
+}
+
+/// The fields `tool` takes of its own, beyond its crew calls'.
+fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
+    let picked = |r: &Routes, about: &str| {
+        let words: Vec<&str> = r.calls.iter().map(|(w, _, _)| *w).collect();
+        (
+            r.pick,
+            json!({ "type": "string", "enum": words, "description": about }),
+        )
+    };
+    match tool {
+        "crew.sessions" => vec![(
+            "logins",
+            json!({ "type": "boolean", "description": "Also the person's logins (engine accounts), each with what runs on it" }),
+        )],
+        "crew.start" => vec![
+            (
+                "ticket",
+                json!({ "type": "string", "description": "A ready ticket to start the session for (its key, like ACM-12): it moves to Doing" }),
+            ),
+            (
+                "from",
+                json!({ "type": "string", "description": "A session whose work to continue in another engine (with engine)" }),
+            ),
+            (
+                "take_on",
+                json!({ "type": "string", "description": "A session the person runs, to run for them from now on" }),
+            ),
+        ],
+        "crew.send" => vec![
+            (
+                "kind",
+                json!({ "type": "string", "enum": ["tell", "ask"], "description": "tell (default) or ask: a question it answers on its line" }),
+            ),
+            (
+                "urgent",
+                json!({ "type": "boolean", "description": "It gets it now, with its next step, not when its turn ends" }),
+            ),
+        ],
+        "crew.decide" => vec![
+            picked(&DECIDE, "allow or deny"),
+            (
+                "always",
+                json!({ "type": "boolean", "description": "allow: what is like it too, for the rest of the session, where its engine offers that" }),
+            ),
+        ],
+        "crew.watch" => vec![
+            picked(&WATCH, "start a wait, list yours, or end one"),
+            (
+                "watch_id",
+                json!({ "type": "string", "description": "end: the watch, by its id from list" }),
+            ),
+        ],
+        "crew.tell_person" => vec![(
+            "text",
+            json!({ "type": "string", "description": "What to tell them, in your own words" }),
+        )],
+        "crew.preferences" => vec![(
+            "of",
+            json!({ "type": "string", "enum": ["preferences", "directives", "updates"], "description": "preferences (default), directives, or how and when you update them" }),
+        )],
+        _ => routes(tool)
+            .map(|r| vec![picked(r, "what to do")])
+            .unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

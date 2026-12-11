@@ -206,6 +206,15 @@ pub(crate) enum Action {
         agent: String,
         change: super::own_settings::Change,
     },
+    /// Keep or change one of the person's preferences or directives for
+    /// the boss `agent`, by `tool` with `input`: only ever a card a boss
+    /// that runs as one conversation makes, which only the person can
+    /// accept.
+    Preference {
+        agent: String,
+        tool: String,
+        input: Value,
+    },
     /// A short check on one of the person's machines, for the boss `boss`
     /// ([`super::machines::RUN`]): judged there unless the person (or an
     /// unbound boss, or at Act fully a preference) says to run it.
@@ -570,6 +579,14 @@ impl Action {
             super::tickets::CREATE => Self::CreateTicket {
                 new: Box::new(super::tickets::new_of(input)?),
             },
+            super::preferences::PREFER
+            | super::preferences::PREFERENCES
+            | super::directives::NAME
+            | super::cadence_tool::NAME => Self::Preference {
+                agent: text(i.agent_id, "whose preferences")?,
+                tool: tool.to_string(),
+                input: input.clone(),
+            },
             super::own_settings::NAME => Self::ChangeOversight {
                 agent: text(i.agent_id, "whose settings")?,
                 change: super::own_settings::Change::parse(input)?,
@@ -685,7 +702,8 @@ impl Action {
             | Self::Handoff { .. }
             | Self::SetMode { .. }
             | Self::SwitchLogin { .. }
-            | Self::ChangeOversight { .. } => "",
+            | Self::ChangeOversight { .. }
+            | Self::Preference { .. } => "",
             Self::MachineRun { command, .. } => command.as_str(),
         })
     }
@@ -810,7 +828,7 @@ impl CrewHub {
         // the boss says (`boss_decides`).
         // Its own limits are the person's at every level, unbound too: only
         // ever a card they approve.
-        if let Action::ChangeOversight { .. } = action {
+        if let Action::ChangeOversight { .. } | Action::Preference { .. } = action {
             return Gate::Suggest(
                 "your own limits are the person's to change, never yours: they approve it with one click".into(),
             );
@@ -916,7 +934,7 @@ impl CrewHub {
         boss: Option<&str>,
         served: bool,
     ) -> Gate {
-        if let Action::ChangeOversight { .. } = action {
+        if let Action::ChangeOversight { .. } | Action::Preference { .. } = action {
             return Gate::Suggest(
                 "your own limits are the person's to change, never yours: they approve it with one click".into(),
             );
@@ -1109,7 +1127,9 @@ impl CrewHub {
             Action::Close { .. } => (o.level == Level::Full, None),
             // Decided above.
             Action::TakeOn { .. } | Action::Release { .. } => (true, None),
-            Action::Handoff { .. } | Action::ChangeOversight { .. } => (false, None),
+            Action::Handoff { .. } | Action::ChangeOversight { .. } | Action::Preference { .. } => {
+                (false, None)
+            }
             // A ticket's words, comments and needs, and a new ticket on
             // Desk's own boards: ordinary work at Act (deleting is above).
             Action::ChangeTicket { .. } | Action::CreateTicket { .. } => (true, None),
@@ -1172,8 +1192,12 @@ impl CrewHub {
         did: &str,
         m: &workforce_desk::line::LineMessage,
         rushed: Option<String>,
+        conversing: bool,
     ) -> Result<(String, workforce_desk::line::Delivery), String> {
         use workforce_desk::line::{Delivery, Wait};
+        if conversing {
+            return Ok((format!("{did} {name}"), m.delivery));
+        }
         let now = match self.desk.store().line_message(m.id).await {
             Ok(Some(now)) => now,
             _ => m.clone(),
@@ -1390,6 +1414,7 @@ impl CrewHub {
             | Action::SetMode { .. }
             // Only ever a card the person approves.
             | Action::ChangeOversight { .. }
+            | Action::Preference { .. }
             // Judged on the machine; what it won't allow is the person's.
             | Action::MachineRun { .. } => true,
             Action::Nudge {
@@ -1541,7 +1566,9 @@ impl CrewHub {
             | Action::CreateTicket { .. }
             | Action::Escalate { .. }
             | Action::MachineRun { .. } => None,
-            Action::ChangeOversight { agent, .. } => self.party_of_agent(agent),
+            Action::ChangeOversight { agent, .. } | Action::Preference { agent, .. } => {
+                self.party_of_agent(agent)
+            }
             Action::Nudge {
                 to: Target::Session(s),
                 ..
@@ -1701,6 +1728,7 @@ impl CrewHub {
                     self.agent_name(agent)
                 )
             }
+            Action::Preference { tool, input, .. } => super::preferences::card_said(tool, input),
             Action::MachineRun {
                 machine,
                 command,
@@ -1802,7 +1830,9 @@ impl CrewHub {
         order: &super::assignments::Order,
     ) -> Result<String, Refused> {
         let to = Self::lane_of(action, &by).map(|s| (by.party.id.clone(), s));
-        let done = Box::pin(self.perform_typed(action, by, order)).await;
+        let done = Box::pin(self.perform_typed(action, by, order))
+            .await
+            .map(|p| p.said);
         // What became of a boss's step for a session whose refused next
         // step its full turn has (`super::idle`).
         if let Some((boss, s)) = to {
@@ -1811,12 +1841,24 @@ impl CrewHub {
         done
     }
 
+    /// [`Self::perform_judged`] for a boss that runs as one conversation
+    /// (`order.conversing`): with the line message it sent, which its tool
+    /// reads the delivery of.
+    pub(crate) async fn perform_conversing(
+        &self,
+        action: &Action,
+        by: By,
+        order: &super::assignments::Order,
+    ) -> Result<Performed, Refused> {
+        Box::pin(self.perform_typed(action, by, order)).await
+    }
+
     async fn perform_typed(
         &self,
         action: &Action,
         by: By,
         order: &super::assignments::Order,
-    ) -> Result<String, Refused> {
+    ) -> Result<Performed, Refused> {
         // A held order going out that isn't sent after all holds nothing.
         let unheld = |why: &str| {
             let why = why.to_string();
@@ -1854,8 +1896,8 @@ impl CrewHub {
         let mut notes: Vec<String> = Vec::new();
         // R5: a boss allows no irreversible request on a job another
         // session holds, as irreversible, whichever path it came by.
-        if let (crew::PartyKind::Manager, Action::Approve { session, approval }) =
-            (by.party.kind, action)
+        if let (crew::PartyKind::Manager, Action::Approve { session, approval }, false) =
+            (by.party.kind, action, order.conversing)
         {
             let pending = self
                 .desk
@@ -1901,11 +1943,11 @@ impl CrewHub {
             Some(s) => Some(self.lane(s).await),
             None => None,
         };
-        if let Some(s) = lane {
+        if let Some(s) = lane.filter(|_| !order.conversing) {
             match self.check_at_send(action, &by.party.id, s, unbound).await {
                 Ok(Some(said)) => {
                     unheld(&said).await;
-                    return Ok(said);
+                    return Ok(Performed::said(said));
                 }
                 Err(why) => {
                     unheld(&why).await;
@@ -1918,7 +1960,7 @@ impl CrewHub {
         // once, no second message on its line, no second decision. Unbound,
         // the boss's word goes as it gives it.
         let told = match self.tell_once(action, &by) {
-            _ if unbound => None,
+            _ if unbound || order.conversing => None,
             Ok(told) => told,
             Err(at) => {
                 unheld("it was said already").await;
@@ -1930,10 +1972,10 @@ impl CrewHub {
                     } => self.session_name(*s),
                     _ => "it".into(),
                 };
-                return Ok(format!(
+                return Ok(Performed::said(format!(
                 "already told {name} that at {}; not sent again. Say something new, or wait for its answer",
                 at.with_timezone(&tz).format("%H:%M")
-            ));
+            )));
             }
         };
         // Who holds which job: reserved before it is sent, or refused.
@@ -1944,7 +1986,7 @@ impl CrewHub {
                 if let Some(t) = told {
                     self.untell(t);
                 }
-                return Ok(said);
+                return Ok(Performed::said(said));
             }
             // Unbound, a job the guard would hold back goes unrecorded:
             // who holds a job is still kept wherever one is declared, and
@@ -2067,7 +2109,10 @@ impl CrewHub {
                 self.post_decision(&d).await;
             }
         }
-        Ok(with_notes(said, &notes))
+        Ok(Performed {
+            said: with_notes(said, &notes),
+            line: done.line.map(|(id, _)| id),
+        })
     }
 
     /// Keeps that a boss (`by`) tells `action`'s session this on its line
@@ -2178,6 +2223,28 @@ impl CrewHub {
                     _ => Err(format!("It didn't run: {line}")),
                 }
             }
+            Action::Preference { agent, tool, input } => {
+                if by.party.kind != crew::PartyKind::You {
+                    return Err("Only the person changes their preferences and directives.".into());
+                }
+                let (service, oversight) = self.overseer_named(agent).ok_or(
+                    "That boss no longer oversees the crew, so its preferences can't change.",
+                )?;
+                let b = super::tools::Bound {
+                    seen: self.desk.seen_by(&oversight.scope),
+                    service,
+                    oversight,
+                };
+                let done = match tool.as_str() {
+                    super::directives::NAME => apart(|| self.directives_tool(&b, input)).await,
+                    super::cadence_tool::NAME => {
+                        let changes = super::cadence_tool::changes(input)?;
+                        apart(|| self.keep_cadence(&b, &changes)).await
+                    }
+                    _ => apart(|| self.preferences_tool(tool, &b, input)).await,
+                }?;
+                Ok(format!("done: {done}"))
+            }
             Action::ChangeOversight { agent, change } => {
                 // The person, saying yes to the card: never the overseer,
                 // whatever path an action takes.
@@ -2220,8 +2287,10 @@ impl CrewHub {
                             .await
                             .map_err(line)?;
                         done.line = Some((answer.id, answer.delivery));
-                        let (said, delivery) =
-                            apart(|| self.nudge_said(&name, "answered", &answer, None)).await?;
+                        let (said, delivery) = apart(|| {
+                            self.nudge_said(&name, "answered", &answer, None, order.conversing)
+                        })
+                        .await?;
                         done.line = Some((answer.id, delivery));
                         Ok(said)
                     }
@@ -2252,8 +2321,10 @@ impl CrewHub {
                             }
                             sent => sent.map_err(line)?,
                         };
-                        let (said, delivery) =
-                            apart(|| self.nudge_said(&name, "answered", &answer, None)).await?;
+                        let (said, delivery) = apart(|| {
+                            self.nudge_said(&name, "answered", &answer, None, order.conversing)
+                        })
+                        .await?;
                         done.line = Some((answer.id, delivery));
                         Ok(said)
                     }
@@ -2277,8 +2348,10 @@ impl CrewHub {
                         .map_err(line)?;
                         done.line = Some((told.id, told.delivery));
                         let rushed = rushed.and_then(workforce_desk::line::Rushed::said);
-                        let (said, delivery) =
-                            apart(|| self.nudge_said(&name, "told", &told, rushed)).await?;
+                        let (said, delivery) = apart(|| {
+                            self.nudge_said(&name, "told", &told, rushed, order.conversing)
+                        })
+                        .await?;
                         done.line = Some((told.id, delivery));
                         Ok(said)
                     }
@@ -2297,20 +2370,33 @@ impl CrewHub {
                 to: Target::Agent(a),
                 message,
                 ..
-            } => apart(|| self.message_agent(a, message, by, Kind::Nudged)).await,
+            } => {
+                apart(|| self.message_agent(a, message, by, Kind::Nudged, !order.conversing)).await
+            }
             Action::Assign { agent, task } => {
-                apart(|| self.message_agent(agent, task, by, Kind::Assigned)).await
+                apart(|| self.message_agent(agent, task, by, Kind::Assigned, !order.conversing))
+                    .await
             }
             Action::Approve { session, approval } => {
+                use workforce_desk::model::Decision;
+                let offered = d
+                    .view(*session)
+                    .ok()
+                    .and_then(|v| v.pending)
+                    .filter(|p| p.id == *approval)
+                    .is_some_and(|p| p.choices.contains(&Decision::AllowForSession));
+                let decision = match (order.always, offered) {
+                    (true, true) => Decision::AllowForSession,
+                    _ => Decision::Allow,
+                };
                 let v = d
-                    .decide(
-                        *session,
-                        *approval,
-                        workforce_desk::model::Decision::Allow,
-                        Some(by),
-                    )
+                    .decide(*session, *approval, decision, Some(by))
                     .map_err(|e| answer_refused(e).unwrap_or_else(plain))?;
-                Ok(format!("allowed {}", v.label()))
+                Ok(match (order.always, offered) {
+                    (true, true) => format!("allowed {} and what is like it for the rest of the session", v.label()),
+                    (true, false) => format!("allowed {} this once: its engine doesn't offer allowing what is like it for the rest of the session", v.label()),
+                    _ => format!("allowed {}", v.label()),
+                })
             }
             Action::Deny { session, approval } => {
                 use workforce_desk::model::Decision;
@@ -3322,6 +3408,7 @@ impl CrewHub {
         text: &str,
         by: By,
         kind: Kind,
+        guarded: bool,
     ) -> Result<String, String> {
         let service = self
             .state
@@ -3343,7 +3430,7 @@ impl CrewHub {
             // person's silence (nor kept, to count against a bound boss's):
             // it is how the boss keeps work moving. MAX_HOPS above still
             // ends a chain handed on too long.
-            if !unbound {
+            if !unbound && guarded {
                 if sent.len() >= super::TURN_BUDGET {
                     return Err(format!(
                         "Loop guard: you have messaged the crew {} times since the person last spoke; tell the person instead.",
@@ -3499,15 +3586,32 @@ impl CrewHub {
         action: &Action,
         by: &By,
     ) -> Result<crew::Suggestion, String> {
+        self.suggest_for(tool, input, action, by, None).await
+    }
+
+    /// [`Self::suggest`], made by a boss in its conversation
+    /// `conversation`, whose answer is told back there.
+    pub(crate) async fn suggest_for(
+        &self,
+        tool: &str,
+        input: &Value,
+        action: &Action,
+        by: &By,
+        conversation: Option<Uuid>,
+    ) -> Result<crew::Suggestion, String> {
         let mut input = input.clone();
         if let Some(o) = input.as_object_mut() {
             o.remove("reason");
+        }
+        let mut kept = json!({ "tool": tool, "input": input });
+        if let Some(c) = conversation {
+            kept[crate::boss::tools::CONVERSATION] = json!(c);
         }
         let suggestion = crew::Suggestion {
             id: crew::new_id(),
             at: crew::now(),
             text: self.describe(action),
-            action: json!({ "tool": tool, "input": input }),
+            action: kept,
             state: crew::SuggestionState::Open,
             subject: self.subject_of(action),
             agent_id: by.party.id.clone(),
@@ -3528,6 +3632,20 @@ impl CrewHub {
             format!("suggested: {}", suggestion.text),
         ));
         Ok(suggestion)
+    }
+}
+
+/// What a boss's action came to: what it is told, and the line message it
+/// sent, if one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Performed {
+    pub said: String,
+    pub line: Option<Uuid>,
+}
+
+impl Performed {
+    fn said(said: String) -> Self {
+        Self { said, line: None }
     }
 }
 

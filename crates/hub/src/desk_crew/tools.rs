@@ -202,6 +202,21 @@ impl CrewTool {
             .collect()
     }
 
+    /// The crew tool `name` of the overseer `agent` of `scope`.
+    pub(crate) fn named(
+        crew: &Arc<CrewHub>,
+        name: &'static str,
+        agent: &str,
+        scope: &Scope,
+    ) -> Self {
+        Self {
+            name,
+            crew: Arc::downgrade(crew),
+            agent: agent.to_string(),
+            scope: scope.clone(),
+        }
+    }
+
     /// The scope it is bound to.
     #[cfg(test)]
     pub fn scope(&self) -> &Scope {
@@ -210,7 +225,7 @@ impl CrewTool {
 }
 
 /// The overseer a tool runs for, and what its scope sees now.
-pub(super) struct Bound {
+pub(crate) struct Bound {
     pub service: Arc<AgentService>,
     pub oversight: Oversight,
     pub seen: Seen,
@@ -698,95 +713,17 @@ impl CrewTool {
     }
 
     async fn act(&self, crew: &Arc<CrewHub>, b: &Bound, input: &Value) -> Result<Value, String> {
-        let reason = input["reason"]
-            .as_str()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .ok_or("Give the reason: the person reads it in Activity.")?;
-        // Only the id Desk writes below is ever trusted: one the model
-        // brings is dropped, so the key it names is the ticket acted on.
-        let mut kept = input.clone();
-        if let Some(o) = kept.as_object_mut() {
-            o.remove("ticket_id");
-            o.remove("board_id");
-            o.remove("needs_id");
-            o.remove("need_ids");
-            o.remove("brief_was");
-            if let Some(r) = o.get_mut("review_of").and_then(Value::as_object_mut) {
-                r.remove("head_sha");
-                r.remove("for_session");
-            }
-            // What it applies is checked below and cited, never read as
-            // part of the action or kept with a suggestion.
-            for f in super::preferences::ACT_FIELDS {
-                o.remove(f);
-            }
-            // Whose settings are its own, never another's it names.
-            if self.name == super::own_settings::NAME {
-                o.insert("agent_id".into(), json!(b.service.agent_id.as_str()));
-            }
-        }
-        // A login is named as the person calls it, or by its id: read here
-        // into its id, case aside, never guessed between two.
-        if let Some(o) = kept.as_object_mut() {
-            let field = match self.name {
-                SWITCH_LOGIN => Some("login"),
-                "crew.handoff" => Some("account"),
-                _ => None,
-            };
-            if let Some(field) = field {
-                let said = o
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != "own")
-                    .map(str::to_string);
-                if let Some(said) = said {
-                    // Of the session's own provider, or the one it continues
-                    // in: another's login is never a match.
-                    // A session outside its scope is refused as any is,
-                    // before a login is looked up for it.
-                    let session = match self.name {
-                        SWITCH_LOGIN => o
-                            .get("session_id")
-                            .and_then(Value::as_str)
-                            .and_then(|s| s.trim().parse::<uuid::Uuid>().ok()),
-                        _ => None,
-                    };
-                    match session {
-                        Some(s) => crew.session_seen(s, &b.seen)?,
-                        // No session it names: said as such below, never
-                        // a login looked up across providers.
-                        None if self.name == SWITCH_LOGIN => {
-                            return Err("Say which session: its id from crew.overview.".into())
-                        }
-                        None => {}
-                    }
-                    let engine = match self.name {
-                        SWITCH_LOGIN => session
-                            .and_then(|s| crew.desk.view(s).ok())
-                            .map(|v| v.engine),
-                        _ => o
-                            .get("engine")
-                            .cloned()
-                            .and_then(|e| serde_json::from_value(e).ok()),
-                    };
-                    let id = crew.desk.login_named(engine, &said).map_err(|e| match e {
-                        workforce_desk::DeskError::Invalid(why)
-                        | workforce_desk::DeskError::Conflict(why) => why,
-                        e => e.to_string(),
-                    })?;
-                    o.insert(field.into(), json!(id.to_string()));
-                }
-            }
-        }
-        let mut action = Action::parse(self.name, &kept)?;
-        // Tried, whatever comes of it (done, suggested, refused, failed):
-        // its turn didn't let the session wait.
-        crew.acted_on(b.service.agent_id.as_str(), CrewHub::session_of(&action));
-        // Nothing outside its scope is looked into, before anything is said
-        // of it or the gate weighs it.
-        crew.in_scope(&action, &b.seen).await?;
+        let agent = b.service.agent_id.as_str();
+        let Prepared {
+            mut action,
+            input: mut kept,
+            reason,
+            applied,
+        } = crew
+            .prepare(self.name, b, input, |a| {
+                crew.acted_on(agent, CrewHub::session_of(a))
+            })
+            .await?;
         // Handing work to another engine is suggested only where the
         // person switched it on; at Act fully it runs, as every crew action
         // does whatever the switches say.
@@ -795,60 +732,6 @@ impl CrewTool {
             && !crew.unbound(&b.oversight)
         {
             return Err("The person hasn't let you suggest continuing sessions in another engine; tell them what you would suggest instead.".into());
-        }
-        // A preference it says it applies is checked before anything is
-        // done, so its decision's citation is true. Only the citation is
-        // weighed, never the action.
-        let applied = crew.applied_preference(b, input).await?;
-        // A ticket is read before the gate looks at what is said of it, and
-        // a suggestion keeps its id and its key, so it is that ticket that
-        // is shown and acted on. One on another scope's board is refused
-        // as one that isn't there.
-        crew.resolve_ticket(
-            &mut action,
-            Some(&b.seen),
-            Some(b.service.agent_id.as_str()),
-        )
-        .await?;
-        if let (Some(id), Some(key), Some(o)) = (
-            action.ticket_id(),
-            action.ticket_key(),
-            kept.as_object_mut(),
-        ) {
-            o.insert("ticket_id".into(), json!(id.to_string()));
-            o.insert("ticket".into(), json!(key));
-        }
-        // What a ticket change names, as resolved: the suggestion acts on
-        // those, and on the brief it saw.
-        match (&action, kept.as_object_mut()) {
-            (Action::CreateTicket { new }, Some(o)) => {
-                if let Some(b) = new.board_id {
-                    o.insert("board_id".into(), json!(b.to_string()));
-                }
-                o.insert(
-                    "need_ids".into(),
-                    json!(new
-                        .need_ids
-                        .iter()
-                        .map(|i| i.to_string())
-                        .collect::<Vec<_>>()),
-                );
-            }
-            (Action::ChangeTicket { change, .. }, Some(o)) => match &**change {
-                super::tickets::TicketChange::Need {
-                    other,
-                    other_id: Some(n),
-                    ..
-                } => {
-                    o.insert("needs_id".into(), json!(n.to_string()));
-                    o.insert("needs".into(), json!(other));
-                }
-                super::tickets::TicketChange::Edit { was: Some(w), .. } => {
-                    o.insert("brief_was".into(), json!(w));
-                }
-                _ => {}
-            },
-            _ => {}
         }
         let oversight = &b.oversight;
         // Working in real sessions, a start goes to the session it
@@ -956,6 +839,186 @@ impl CrewTool {
     }
 }
 
+/// A boss's call read into its action ([`CrewHub::prepare`]): the input
+/// as it is kept with a suggestion, and why, as the boss said it.
+pub(crate) struct Prepared {
+    pub action: Action,
+    pub input: Value,
+    pub reason: String,
+    pub applied: Option<super::preferences::Applied>,
+}
+
+impl CrewHub {
+    /// A boss's call of `tool` with `input`, read into the action it asks
+    /// for, before anything weighs whether it may: in its scope, its login
+    /// and ticket resolved, the preference it cites checked. `parsed` sees
+    /// the action as soon as it is read.
+    pub(crate) async fn prepare(
+        &self,
+        tool: &str,
+        b: &Bound,
+        input: &Value,
+        parsed: impl FnOnce(&Action),
+    ) -> Result<Prepared, String> {
+        let crew = self;
+        let reason = input["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .ok_or("Give the reason: the person reads it in Activity.")?;
+        // Only the id Desk writes below is ever trusted: one the model
+        // brings is dropped, so the key it names is the ticket acted on.
+        let mut kept = input.clone();
+        if let Some(o) = kept.as_object_mut() {
+            o.remove("ticket_id");
+            o.remove("board_id");
+            o.remove("needs_id");
+            o.remove("need_ids");
+            o.remove("brief_was");
+            if let Some(r) = o.get_mut("review_of").and_then(Value::as_object_mut) {
+                r.remove("head_sha");
+                r.remove("for_session");
+            }
+            // What it applies is checked below and cited, never read as
+            // part of the action or kept with a suggestion.
+            for f in super::preferences::ACT_FIELDS {
+                o.remove(f);
+            }
+            // Whose settings are its own, never another's it names.
+            if [
+                super::own_settings::NAME,
+                super::preferences::PREFER,
+                super::preferences::PREFERENCES,
+                super::directives::NAME,
+                super::cadence_tool::NAME,
+            ]
+            .contains(&tool)
+            {
+                o.insert("agent_id".into(), json!(b.service.agent_id.as_str()));
+            }
+        }
+        // A login is named as the person calls it, or by its id: read here
+        // into its id, case aside, never guessed between two.
+        if let Some(o) = kept.as_object_mut() {
+            let field = match tool {
+                SWITCH_LOGIN => Some("login"),
+                "crew.handoff" => Some("account"),
+                _ => None,
+            };
+            if let Some(field) = field {
+                let said = o
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "own")
+                    .map(str::to_string);
+                if let Some(said) = said {
+                    // Of the session's own provider, or the one it continues
+                    // in: another's login is never a match.
+                    // A session outside its scope is refused as any is,
+                    // before a login is looked up for it.
+                    let session = match tool {
+                        SWITCH_LOGIN => o
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.trim().parse::<uuid::Uuid>().ok()),
+                        _ => None,
+                    };
+                    match session {
+                        Some(s) => crew.session_seen(s, &b.seen)?,
+                        // No session it names: said as such below, never
+                        // a login looked up across providers.
+                        None if tool == SWITCH_LOGIN => {
+                            return Err("Say which session: its id from crew.overview.".into())
+                        }
+                        None => {}
+                    }
+                    let engine = match tool {
+                        SWITCH_LOGIN => session
+                            .and_then(|s| crew.desk.view(s).ok())
+                            .map(|v| v.engine),
+                        _ => o
+                            .get("engine")
+                            .cloned()
+                            .and_then(|e| serde_json::from_value(e).ok()),
+                    };
+                    let id = crew.desk.login_named(engine, &said).map_err(|e| match e {
+                        workforce_desk::DeskError::Invalid(why)
+                        | workforce_desk::DeskError::Conflict(why) => why,
+                        e => e.to_string(),
+                    })?;
+                    o.insert(field.into(), json!(id.to_string()));
+                }
+            }
+        }
+        let mut action = Action::parse(tool, &kept)?;
+        parsed(&action);
+        // Nothing outside its scope is looked into, before anything is said
+        // of it or the gate weighs it.
+        crew.in_scope(&action, &b.seen).await?;
+        // A preference it says it applies is checked before anything is
+        // done, so its decision's citation is true. Only the citation is
+        // weighed, never the action.
+        let applied = crew.applied_preference(b, input).await?;
+        // A ticket is read before the gate looks at what is said of it, and
+        // a suggestion keeps its id and its key, so it is that ticket that
+        // is shown and acted on. One on another scope's board is refused
+        // as one that isn't there.
+        crew.resolve_ticket(
+            &mut action,
+            Some(&b.seen),
+            Some(b.service.agent_id.as_str()),
+        )
+        .await?;
+        if let (Some(id), Some(key), Some(o)) = (
+            action.ticket_id(),
+            action.ticket_key(),
+            kept.as_object_mut(),
+        ) {
+            o.insert("ticket_id".into(), json!(id.to_string()));
+            o.insert("ticket".into(), json!(key));
+        }
+        // What a ticket change names, as resolved: the suggestion acts on
+        // those, and on the brief it saw.
+        match (&action, kept.as_object_mut()) {
+            (Action::CreateTicket { new }, Some(o)) => {
+                if let Some(b) = new.board_id {
+                    o.insert("board_id".into(), json!(b.to_string()));
+                }
+                o.insert(
+                    "need_ids".into(),
+                    json!(new
+                        .need_ids
+                        .iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()),
+                );
+            }
+            (Action::ChangeTicket { change, .. }, Some(o)) => match &**change {
+                super::tickets::TicketChange::Need {
+                    other,
+                    other_id: Some(n),
+                    ..
+                } => {
+                    o.insert("needs_id".into(), json!(n.to_string()));
+                    o.insert("needs".into(), json!(other));
+                }
+                super::tickets::TicketChange::Edit { was: Some(w), .. } => {
+                    o.insert("brief_was".into(), json!(w));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(Prepared {
+            action,
+            input: kept,
+            reason: reason.to_string(),
+            applied,
+        })
+    }
+}
+
 /// What a local overseer may ask of its group's or its plans' sessions on
 /// a machine, through the relay: by a session id of the machine's
 /// (`devbox/<id>`).
@@ -1012,7 +1075,7 @@ impl CrewTool {
     /// or why it may not be reached: its group's, holding it by the
     /// sidebar; or one of its own plans' that holds it, else the machine's
     /// Ungrouped grant.
-    fn grant_for(
+    pub(super) fn grant_for(
         &self,
         crew: &CrewHub,
         b: &Bound,
@@ -1628,29 +1691,30 @@ impl Tool for CrewTool {
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
         let started = Instant::now();
-        let ms = || started.elapsed().as_millis() as u64;
-        let Some(crew) = self.crew.upgrade() else {
-            return Ok(ToolResult::failure(
-                "Desk is not running.".to_string(),
-                ms(),
-            ));
-        };
+        let ran = self.run(input).await;
+        let ms = started.elapsed().as_millis() as u64;
+        Ok(match ran {
+            Ok(v) => ToolResult::success(v, ms),
+            Err(e) => ToolResult::failure(e, ms),
+        })
+    }
+}
+
+impl CrewTool {
+    /// What its call with `input` comes to.
+    pub(crate) async fn run(&self, input: Value) -> Result<Value, String> {
+        let crew = self.crew.upgrade().ok_or("Desk is not running.")?;
         // Only while it still oversees this scope.
-        let Some((service, oversight)) = crew
+        let (service, oversight) = crew
             .overseer_named(&self.agent)
             .filter(|(_, o)| o.scope == self.scope)
-        else {
-            return Ok(ToolResult::failure(
-                "You don’t oversee the crew any more.".to_string(),
-                ms(),
-            ));
-        };
+            .ok_or("You don’t oversee the crew any more.")?;
         let bound = Bound {
             service,
             oversight,
             seen: crew.desk.seen_by(&self.scope),
         };
-        let result = if let Some(relayed) = self.relayed(&crew, &bound, &input).await {
+        if let Some(relayed) = self.relayed(&crew, &bound, &input).await {
             relayed
         } else if READ.contains(&self.name) {
             self.read(&crew, &bound, &input).await
@@ -1667,7 +1731,7 @@ impl Tool for CrewTool {
         } else if self.name == super::machines::MAKE_FOLDER {
             crew.machine_tool(self.name, &bound, &input).await
         } else if self.name == super::machines::RUN {
-            crew.machine_run_tool(&bound, &input).await
+            crew.machine_run_tool(&bound, &input, None).await
         } else if self.name == super::assignments::CLOSE {
             crew.assignment_tool(&bound, &input).await
         } else if self.name == super::review::RECORD {
@@ -1684,11 +1748,7 @@ impl Tool for CrewTool {
                 Ok(None) => self.act(&crew, &bound, &input).await,
                 Err(why) => Err(why),
             }
-        };
-        Ok(match result {
-            Ok(v) => ToolResult::success(v, ms()),
-            Err(e) => ToolResult::failure(e, ms()),
-        })
+        }
     }
 }
 

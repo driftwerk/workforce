@@ -903,6 +903,9 @@ pub trait Crew: Send + Sync {
     /// Does what `suggestion` proposed, as you; what went wrong in plain
     /// words.
     async fn accept(&self, suggestion: &Suggestion) -> Result<(), String>;
+    /// The person accepted `suggestion` (and it was done) or dismissed it,
+    /// as kept: its boss is told, where it waits to hear.
+    async fn answered(&self, _suggestion: &Suggestion) {}
     /// Undoes the boss's decision `id`, as you: what was done, or why it
     /// can't be, in plain words. [`UndoRefused::Already`] when it is
     /// already undone.

@@ -230,6 +230,7 @@ async fn answer(
     if let Err(e) = s.desk.store().put_suggestion(&suggestion).await {
         return failed(e);
     }
+    s.crew.answered(&suggestion).await;
     Json(suggestion).into_response()
 }
 

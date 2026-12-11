@@ -59,13 +59,68 @@ pub fn act_properties() -> Value {
     })
 }
 
+/// What a card that keeps or changes a preference or directive (by
+/// `tool`, with `input`) does, as the person reads it.
+pub(crate) fn card_said(tool: &str, input: &Value) -> String {
+    let said = |k: &str| text(input, k).unwrap_or_default();
+    let quoted = |k: &str| format!("“{}”", workforce_desk::crew::clip(&said(k), 200));
+    let id = said("preference_id");
+    match (tool, said("action").as_str()) {
+        (PREFER, _) => format!(
+            "Keep a preference: when {}, {}{}",
+            quoted("when"),
+            quoted("then"),
+            text(input, "scope")
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default()
+        ),
+        (PREFERENCES, "change") => format!(
+            "Change preference {id}: {}",
+            ["when", "then", "scope"]
+                .into_iter()
+                .filter_map(|k| text(input, k).map(|v| format!("{k} “{v}”")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        (PREFERENCES, act) => format!("{} preference {id}", capitalised(act)),
+        (super::cadence_tool::NAME, _) => match super::cadence_tool::changes(input) {
+            Ok(changes) => format!(
+                "Change how you're updated: {}",
+                changes
+                    .iter()
+                    .map(|(k, v)| format!("{k} {}", v.to_string().trim()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Err(why) => format!("Change how you're updated ({why})"),
+        },
+        (_, "add") => format!("Keep a directive: {}", quoted("text")),
+        (_, "answer") => format!("Answer directive {}: {}", said("key"), quoted("answer")),
+        (_, "forget") => format!("Forget directive {id}"),
+        (_, "stop_asking") => format!("Stop asking about directive {}", said("key")),
+        (_, act) => format!(
+            "{} directive {}",
+            capitalised(&act.replace('_', " ")),
+            said("key")
+        ),
+    }
+}
+
+fn capitalised(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 /// The fields of an acting tool's input [`act_properties`] adds, taken out
 /// before the action is read or kept as a suggestion.
 pub const ACT_FIELDS: [&str; 3] = ["preference", "match", "over"];
 
 /// What an action said it applies, checked.
 #[derive(Debug, Clone)]
-pub(super) struct Applied {
+pub(crate) struct Applied {
     pub id: Uuid,
     /// The words the decision cites it with.
     pub cite: String,

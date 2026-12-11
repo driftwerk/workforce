@@ -245,7 +245,14 @@ impl CrewHub {
     /// unbound boss runs it or, at Act fully, a preference of the person's
     /// it cites allows it. What the judge there won't allow becomes a
     /// suggestion. Every run is in Activity, with its reason.
-    pub(super) async fn machine_run_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
+    /// `crew.machine_run` for the boss `b`: gated as its level says, or as
+    /// `decided` already, for a boss that runs as one conversation.
+    pub(super) async fn machine_run_tool(
+        &self,
+        b: &Bound,
+        input: &Value,
+        decided: Option<super::actions::Gate>,
+    ) -> Result<Value, String> {
         use super::actions::{Action, Gate};
         let reason = input
             .get("reason")
@@ -279,7 +286,7 @@ impl CrewHub {
                 "note": format!("Not run: {why}. The person sees it as a suggestion beside your message and can run it or dismiss it; mention it briefly."),
             }))
         };
-        match self.gate(action, o) {
+        match decided.unwrap_or_else(|| self.gate(action, o)) {
             Gate::No(why) => Err(why.into_owned()),
             Gate::Refuse => {
                 Err("You only watch: tell the person what you would check instead.".into())
