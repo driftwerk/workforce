@@ -1633,23 +1633,25 @@ mod tests {
                 subject: None,
                 agent_id: "desk".into(),
             };
-            let own = card(crate::crew::OWN_OVERSIGHT_TOOL);
             let other = card("crew.nudge");
-            for s in [&own, &other] {
+            let holders: Vec<Suggestion> = crate::crew::HOLDERS_TOOLS.map(card).into();
+            for s in holders.iter().chain([&other]) {
                 d.store().put_suggestion(s).await.unwrap();
             }
-            for answer in ["accept", "dismiss"] {
-                let (status, _) = call(
-                    &app,
-                    "POST",
-                    &format!("/api/desk/suggestions/{}/{answer}", own.id),
-                )
-                .await;
-                assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+            for s in &holders {
+                for answer in ["accept", "dismiss"] {
+                    let (status, _) = call(
+                        &app,
+                        "POST",
+                        &format!("/api/desk/suggestions/{}/{answer}", s.id),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{answer} {}", s.action);
+                }
+                let kept = d.store().suggestion(&s.id).await.unwrap().unwrap();
+                assert_eq!(kept.state, SuggestionState::Open);
             }
             assert!(hub.0.lock().is_empty(), "nothing was done");
-            let kept = d.store().suggestion(&own.id).await.unwrap().unwrap();
-            assert_eq!(kept.state, SuggestionState::Open);
             let (status, _) = call(
                 &app,
                 "POST",
@@ -1663,7 +1665,7 @@ mod tests {
             let (status, done) = call(
                 &holder,
                 "POST",
-                &format!("/api/desk/suggestions/{}/accept", own.id),
+                &format!("/api/desk/suggestions/{}/accept", holders[0].id),
             )
             .await;
             assert_eq!((status, done["state"].as_str()), (StatusCode::OK, Some("done")));

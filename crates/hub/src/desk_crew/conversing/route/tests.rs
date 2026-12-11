@@ -158,3 +158,13 @@ fn each_tool_takes_its_crew_calls_fields_and_the_word_that_picks_one() {
     assert!(read["properties"].get("facet").is_some());
     assert!(read["properties"].get("message_id").is_some());
 }
+
+#[test]
+fn a_card_changing_the_persons_settings_is_the_holders_alone() {
+    for tool in crew_calls("crew.preferences") {
+        assert!(
+            workforce_desk::crew::HOLDERS_TOOLS.contains(&tool),
+            "{tool}"
+        );
+    }
+}

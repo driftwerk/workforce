@@ -110,7 +110,12 @@ pub fn allowed(level: Level, act: &Act, style: WorkStyle, acting: &Acting) -> Al
     }
     match level {
         Level::Watch => Allowed::Refuse(Cow::Borrowed(WATCH_ONLY)),
-        Level::Suggest => Allowed::Suggest(Cow::Borrowed(SUGGESTING)),
+        Level::Suggest => match acting {
+            Acting::Start { from: true } if !act.hand_off => {
+                Allowed::Refuse(Cow::Borrowed(HAND_OFF_OFF))
+            }
+            _ => Allowed::Suggest(Cow::Borrowed(SUGGESTING)),
+        },
         Level::Act => at_act(act, acting),
         Level::Full => at_full(acting),
     }

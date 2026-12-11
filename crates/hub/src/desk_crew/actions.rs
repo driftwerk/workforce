@@ -880,6 +880,18 @@ impl CrewHub {
         self.gate_as(action, o, boss.as_deref(), false)
     }
 
+    /// Desk's own rules for a boss's stop, close or release of a session it
+    /// runs, whatever its level lets it: one the person took back is left
+    /// alone, and one it may not close is the person's.
+    pub(crate) fn ending_rules(&self, action: &Action, o: &Oversight) -> Gate {
+        if let Some(why) = self.left_alone(action) {
+            return Gate::No(why.into());
+        }
+        let boss = self.boss_id(o);
+        self.close_not_its(action, o, boss.as_deref())
+            .unwrap_or(Gate::Run)
+    }
+
     /// Closing a session `boss` neither started nor was handed, or the
     /// person took back from it: only the person closes it (Desk refuses
     /// anyone else), so it is theirs to approve, never run.

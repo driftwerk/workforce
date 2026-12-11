@@ -17,8 +17,9 @@ use workforce_agent::runner::CURRENT_SESSION_ID;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 use workforce_core::scope::Scope;
 
-use super::store::BossStore;
+use super::store::{BossStore, Conversation};
 use super::work::WorkTool;
+use super::BossKey;
 use crate::desk_crew::conversing::{route, schema, Call};
 use crate::desk_crew::CrewHub;
 
@@ -82,37 +83,31 @@ pub struct BossTool {
 impl BossTool {
     async fn run(&self, input: &Value) -> Result<Value, String> {
         let crew = self.crew.upgrade().ok_or("Desk is not running.")?;
-        // Read first: the person's words given after this are newer than
-        // what the boss decided on.
-        let since = self.store.now().await.map_err(unread)?;
         let call = route(self.name, input)?;
-        crew.conversing_bound(&self.agent, &self.scope)?;
+        let b = crew.conversing_bound(&self.agent, &self.scope)?;
         match call {
             Call::Read(tool, input) | Call::Own(tool, input) => {
                 crew.crew_call(&self.agent, &self.scope, tool, input).await
             }
             Call::Sessions { logins } => crew.crew_sessions(&self.agent, &self.scope, logins).await,
             Call::Tell(text) => {
-                let b = crew.conversing_bound(&self.agent, &self.scope)?;
-                crew.tell_person(&b, &text).await
+                let c = self.conversation().await?;
+                crew.tell_person(&b, &c.key.person, &text).await
             }
             Call::Act(tool, input) => {
-                let conversation = self.conversation().await?;
-                crew.act_conversing(
-                    self.store.as_ref(),
-                    conversation,
-                    since,
-                    (&self.agent, &self.scope),
-                    tool,
-                    &input,
-                )
-                .await
+                // Read first: the person's words given after this are newer
+                // than what the boss decided on.
+                let since = self.store.now().await.map_err(unread)?;
+                let c = self.conversation().await?;
+                crew.act_conversing(self.store.as_ref(), &c, since, &b, tool, &input)
+                    .await
             }
         }
     }
 
-    /// The conversation whose turn this is, when it is this boss's.
-    async fn conversation(&self) -> Result<Uuid, String> {
+    /// The conversation whose turn this is, when it is this boss's over
+    /// its scope.
+    async fn conversation(&self) -> Result<Conversation, String> {
         let session = CURRENT_SESSION_ID
             .try_with(|s| s.parse::<Uuid>().ok())
             .ok()
@@ -121,9 +116,9 @@ impl BossTool {
             Some(id) => self.store.conversation(id).await.map_err(unread)?,
             None => None,
         };
+        let scope = self.scope.group().unwrap_or(BossKey::MAIN);
         found
-            .filter(|c| c.key.agent == self.agent)
-            .map(|c| c.id)
+            .filter(|c| c.key.agent == self.agent && c.key.scope == scope)
             .ok_or_else(|| "Nothing was done: this turn isn't one of your conversation's.".into())
     }
 }

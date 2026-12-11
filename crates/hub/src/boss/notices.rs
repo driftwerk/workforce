@@ -441,7 +441,7 @@ fn quoted(text: &str, from: &str) -> String {
 
 /// `text`, the person's or the boss's own, fenced as theirs: past
 /// [`REPLY_MAX`] its end, said so.
-fn quoted_own(text: &str, from: &str) -> String {
+pub(crate) fn quoted_own(text: &str, from: &str) -> String {
     clipped_in(text, |kept| own(kept, from))
 }
 

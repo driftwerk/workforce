@@ -26,7 +26,7 @@ use super::refusal::{Refusal, Refused};
 use super::tools::{Bound, CrewTool, Prepared};
 use super::CrewHub;
 use crate::boss::newer_word;
-use crate::boss::store::BossStore;
+use crate::boss::store::{BossStore, Conversation};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 
 pub(crate) use route::{route, schema, Call};
@@ -177,13 +177,19 @@ impl CrewHub {
         prepared.action = self.as_sent(&prepared.action).await?;
         let order = Order {
             conversing: true,
+            always: input["always"].as_bool().unwrap_or(false),
             ..Order::of(input)
         };
         let acting = self
             .acting(&prepared.action, agent, level, order.urgent)
             .await;
         let about = about(&prepared.action);
-        let rules = Some(self.gate(&prepared.action, &b.oversight));
+        let rules = Some(match acting {
+            Acting::Control(Control::End { charge: true }) => {
+                self.ending_rules(&prepared.action, &b.oversight)
+            }
+            _ => self.gate(&prepared.action, &b.oversight),
+        });
         Ok(Weighed {
             acting,
             about,
@@ -240,7 +246,8 @@ impl CrewHub {
                 answer: input["reply_to"].as_str().is_some(),
                 urgent: input["urgent"].as_bool().unwrap_or(false),
             },
-            "crew.stop" | "crew.release" => Acting::Control(Control::End { charge: false }),
+            // Whose it is there is the machine's to judge, under its grant.
+            "crew.stop" | "crew.release" => Acting::Control(Control::End { charge: true }),
             "crew.interrupt" => Acting::Control(Control::Interrupt),
             "crew.resume" | "crew.restart" => Acting::Control(Control::Restart),
             "crew.approve" | "crew.deny" => Acting::Decide {
@@ -304,7 +311,7 @@ impl CrewHub {
                 answer: false,
                 urgent: false,
             },
-            Action::StartSession { .. } => Acting::Start { from: false },
+            Action::StartSession { .. } | Action::TakeOn { .. } => Acting::Start { from: false },
             Action::Handoff { .. } => Acting::Start { from: true },
             Action::Stop { session }
             | Action::Close { session }
@@ -312,10 +319,9 @@ impl CrewHub {
                 charge: self.runs(*session, agent),
             }),
             Action::Interrupt { .. } => Acting::Control(Control::Interrupt),
-            Action::Resume { .. }
-            | Action::Restart { .. }
-            | Action::SwitchLogin { .. }
-            | Action::TakeOn { .. } => Acting::Control(Control::Restart),
+            Action::Resume { .. } | Action::Restart { .. } | Action::SwitchLogin { .. } => {
+                Acting::Control(Control::Restart)
+            }
             Action::SetMode { mode, .. } => Acting::Control(Control::SetMode { asks: mode.asks() }),
             Action::Approve { session, approval } | Action::Deny { session, approval } => {
                 let allow = matches!(action, Action::Approve { .. });
@@ -373,67 +379,72 @@ impl CrewHub {
             .map(|why| workforce_desk::plan::merge_refused(&why))
     }
 
-    /// The acting crew call `tool` with `input`, for the boss `agent` of
-    /// `scope` in its conversation `conversation`, whose call began at
-    /// `since` on `store`'s clock: weighed by its level, the person's
-    /// switches and Desk's rules, held when the person spoke since, and
-    /// done, carded or refused, said in words.
+    /// The acting crew call `tool` with `input`, for the boss `b` in its
+    /// conversation `c`, whose call began at `since` on `store`'s clock:
+    /// weighed by its level, the person's switches and Desk's rules, held
+    /// when the person spoke since, and done, carded or refused, said in
+    /// words. What isn't done is recorded as its decision.
     pub(crate) async fn act_conversing(
         self: &Arc<Self>,
         store: &dyn BossStore,
-        conversation: Uuid,
+        c: &Conversation,
         since: chrono::DateTime<chrono::Utc>,
-        (agent, scope): (&str, &Scope),
+        b: &Bound,
         tool: &'static str,
         input: &Value,
     ) -> Result<Value, String> {
-        let b = self.conversing_bound(agent, scope)?;
-        let level = self.conversing_level(&b);
-        let w = self.weigh(&b, level, tool, input).await?;
-        let o = &b.oversight;
-        match verdict(allowed(level, &o.act, o.work.style, &w.acting), w.rules.as_ref()) {
-            Allowed::Refuse(why) => Err(why.into_owned()),
-            Allowed::Suggest(why) => self
-                .suggest_weighed(&b, &w, &why, conversation)
-                .await
-                .unwrap_or_else(|| {
-                    Err(format!(
-                        "Not done: {why}. It can't wait for the person as a card: tell them what you'd do."
-                    ))
-                }),
-            Allowed::Run => {
-                let held = newer_word::check(store, conversation, since, &w.about)
-                    .await
-                    .map_err(|e| {
-                        tracing::warn!(error = %format!("{e:#}"), "the person's newer words couldn't be read");
-                        "Not done: Desk couldn't read whether the person spoke since; try again in a moment.".to_string()
-                    })?;
-                let done = match held {
-                    Some(words) => Err(Refused::new(
-                        Refusal::PersonSpoke,
-                        newer_word::said(
-                            &self.person_called(&b),
-                            &words.iter().collect::<Vec<_>>(),
-                        ),
-                    )),
-                    None => self.run_weighed(&b, &w).await.and_then(|out| match out {
-                        Outcome::Done(v) => Ok(v),
-                        Outcome::Line {
-                            session,
-                            message,
-                            waits,
-                            urgent,
-                        } => delivered(&session, &message, waits, urgent)
-                            .map(|said| json!({ "delivery": message.delivery.as_str(), "said": said }))
-                            .map_err(Refused::other),
-                    }),
-                };
-                if let Err(refused) = &done {
-                    self.record_refused(&b, &w, refused).await;
-                }
-                done.map_err(String::from)
+        let level = self.conversing_level(b);
+        let w = match self.weigh(b, level, tool, input).await {
+            Ok(w) => w,
+            Err(why) => {
+                let session = input["session_id"].as_str().and_then(|s| s.parse().ok());
+                self.record_not_done(b, tool, session, &Refused::other(why.clone()))
+                    .await;
+                return Err(why);
             }
+        };
+        let o = &b.oversight;
+        let done = match verdict(allowed(level, &o.act, o.work.style, &w.acting), w.rules.as_ref()) {
+            Allowed::Refuse(why) => Err(Refused::other(why.into_owned())),
+            Allowed::Suggest(why) => {
+                return self
+                    .suggest_weighed(b, &w, &why, c.id)
+                    .await
+                    .unwrap_or_else(|| {
+                        Err(format!(
+                            "Not done: {why}. It can't wait for the person as a card: tell them what you'd do."
+                        ))
+                    })
+            }
+            Allowed::Run => match newer_word::check(store, c.id, since, &w.about).await {
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "the person's newer words couldn't be read");
+                    return Err("Not done: Desk couldn't read whether the person spoke since; try again in a moment.".into());
+                }
+                Ok(Some(words)) => Err(Refused::new(
+                    Refusal::PersonSpoke,
+                    newer_word::said(
+                        &self.person_name(&c.key.person),
+                        &words.iter().collect::<Vec<_>>(),
+                    ),
+                )),
+                Ok(None) => self.run_weighed(b, &w).await.and_then(|out| match out {
+                    Outcome::Done(v) => Ok(v),
+                    Outcome::Line {
+                        session,
+                        message,
+                        waits,
+                        urgent,
+                    } => delivered(&session, &message, waits, urgent)
+                        .map(|said| json!({ "delivery": message.delivery.as_str(), "said": said }))
+                        .map_err(Refused::other),
+                }),
+            },
+        };
+        if let Err(refused) = &done {
+            self.record_refused(b, &w, refused).await;
         }
+        done.map_err(String::from)
     }
 
     /// Does `w` for the boss `b`.
@@ -596,9 +607,8 @@ impl CrewHub {
         })
     }
 
-    /// Records that the boss `b` didn't do `w`, and why: its decision, with
-    /// the refusal's kind.
-    pub(crate) async fn record_refused(&self, b: &Bound, w: &Weighed, refused: &Refused) {
+    /// Records that the boss `b` didn't do `w`, and why.
+    async fn record_refused(&self, b: &Bound, w: &Weighed, refused: &Refused) {
         let (what, session) = match &w.doing {
             Doing::Here { prepared, .. } => (
                 self.describe(&prepared.action),
@@ -607,8 +617,20 @@ impl CrewHub {
             Doing::Machine { tool, machine, .. } => (format!("{tool} on {machine}"), None),
             Doing::Tool { tool, .. } => (tool.to_string(), None),
         };
+        self.record_not_done(b, &what, session, refused).await;
+    }
+
+    /// Records that the boss `b` didn't do `what` (to `session`), and why:
+    /// its decision, with the refusal's kind.
+    async fn record_not_done(
+        &self,
+        b: &Bound,
+        what: &str,
+        session: Option<Uuid>,
+        refused: &Refused,
+    ) {
         let boss = b.service.agent_id.as_str();
-        let what = format!("didn't do: {}", workforce_desk::crew::clip(&what, 200));
+        let what = format!("didn't do: {}", workforce_desk::crew::clip(what, 200));
         let mut d = BossDecision::new(boss, Need::Choice, &what, &refused.why, How::Own)
             .briefly("Didn't do it.", None);
         d.kind = DecisionKind::Refused;
@@ -617,17 +639,19 @@ impl CrewHub {
         self.record(&mut d).await;
     }
 
-    /// Posts `text` to the person in the boss `b`'s Desk DM, in its own
-    /// words.
-    pub(crate) async fn tell_person(&self, b: &Bound, text: &str) -> Result<Value, String> {
-        let owner = self
-            .person(Some(&b.service))
-            .ok_or("No one has a Desk conversation with you yet, so there's no one to tell.")?;
+    /// Posts `text` to `owner`, the person of the boss `b`'s conversation,
+    /// in its Desk DM, in its own words.
+    pub(crate) async fn tell_person(
+        &self,
+        b: &Bound,
+        owner: &str,
+        text: &str,
+    ) -> Result<Value, String> {
         let delivery = crate::desk_surface::Delivery::text(
             workforce_common::channels::desk::DeliveryKind::Update,
             text,
         );
-        self.deliver_with_extras(&b.service, &owner, delivery, &Default::default())
+        self.deliver_with_extras(&b.service, owner, delivery, &Default::default())
             .await
             .map_err(|e| {
                 tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
@@ -659,7 +683,10 @@ impl CrewHub {
             conversation,
             about,
             format!("suggestion:{}:{state}", s.id),
-            format!("The person {said}: “{}”.", s.text),
+            format!(
+                "The person {said}: {}",
+                crate::boss::notices::quoted_own(&s.text, "your card")
+            ),
         )
         .await;
     }
@@ -724,13 +751,9 @@ impl CrewHub {
             }
         }
     }
-
-    /// The person's name, as the boss tells of them.
-    pub(crate) fn person_called(&self, b: &Bound) -> String {
-        self.person(Some(&b.service))
-            .map_or_else(|| "The person".into(), |p| self.person_name(&p))
-    }
 }
+
+const DESK_REFUSES: &str = "Not done: Desk's own rules keep that from you, so it isn't even suggested. Tell the person what you'd want instead.";
 
 /// What the level table allows, weighed with Desk's own rules for the
 /// action (`rules`): what they keep the person's is a card, or refused,
@@ -739,6 +762,7 @@ fn verdict(allowed: Allowed, rules: Option<&Gate>) -> Allowed {
     match (allowed, rules) {
         (refused @ Allowed::Refuse(_), _) => refused,
         (_, Some(Gate::No(why))) => Allowed::Refuse(format!("Not done: {why}.").into()),
+        (_, Some(Gate::Refuse)) => Allowed::Refuse(DESK_REFUSES.into()),
         (suggest @ Allowed::Suggest(_), _) => suggest,
         (Allowed::Run, Some(Gate::Suggest(why))) => Allowed::Suggest(why.clone()),
         (Allowed::Run, _) => Allowed::Run,
@@ -794,7 +818,8 @@ pub(crate) fn delivered(
         (_, Some(Wait::Asking)) => queued("is waiting on the person's answer; it gets this once they answer"),
         (_, Some(Wait::Dialog)) => queued("has a dialog waiting on an answer; it gets this once that is answered and its turn ends"),
         (_, Some(Wait::Paused)) => queued("was paused by Desk's breaker; it gets this once the person lets it go on"),
-        (_, Some(Wait::NextCall | Wait::Awaited)) => queued("is mid-turn; it reads this with its next tool call's result"),
+        (_, Some(Wait::NextCall)) => queued("is mid-turn; it reads this with its next tool call's result"),
+        (_, Some(Wait::Awaited)) => queued("has a call waiting on its question; it takes this as the answer"),
         (_, Some(Wait::ModeEnding | Wait::Restarting)) => queued("is being started again in its own mode; it gets this then"),
         (_, Some(Wait::Behind)) => queued("has an earlier message still going in; this goes after it"),
         (_, Some(Wait::Working) | None) => match urgent {
@@ -803,3 +828,6 @@ pub(crate) fn delivered(
         },
     }
 }
+
+#[cfg(test)]
+mod tests;

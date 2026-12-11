@@ -201,7 +201,6 @@ impl Order {
             job: Declared::of(&input["job"]),
             irreversible: input["irreversible"].as_bool().unwrap_or(false),
             urgent: input["urgent"].as_bool().unwrap_or(false),
-            always: input["always"].as_bool().unwrap_or(false),
             replaces: text("replaces"),
             held_elsewhere: input
                 .get(HELD_JOBS)

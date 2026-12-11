@@ -597,10 +597,22 @@ impl SuggestionState {
 /// settings: only the person who holds the hub may accept it.
 pub const OWN_OVERSIGHT_TOOL: &str = "crew.ask_oversight_change";
 
+/// The crew tools whose suggestions change an overseer's own limits, or
+/// the person's preferences, directives and updates it keeps.
+pub const HOLDERS_TOOLS: [&str; 5] = [
+    OWN_OVERSIGHT_TOOL,
+    "crew.prefer",
+    "crew.preferences",
+    "crew.directives",
+    "crew.updates_cadence",
+];
+
 /// Whether accepting `suggestion` is for the hub's holder alone: one that
-/// changes an overseer's own limits.
+/// changes an overseer's own limits or the person's own settings for it.
 pub fn holder_only(suggestion: &Suggestion) -> bool {
-    suggestion.action["tool"].as_str() == Some(OWN_OVERSIGHT_TOOL)
+    suggestion.action["tool"]
+        .as_str()
+        .is_some_and(|t| HOLDERS_TOOLS.contains(&t))
 }
 
 /// What the overseer proposed: `action` is the tool call it would have made

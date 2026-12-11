@@ -1559,7 +1559,7 @@ impl CrewHub {
             &closed.boss,
             closed.session.map(|s| format!("session:{s}")),
             format!("item:{}:answered", closed.id),
-            answer_message(closed, answer),
+            crate::boss::notices::quoted_own(&answer_message(closed, answer), "the person"),
         )
         .await
     }

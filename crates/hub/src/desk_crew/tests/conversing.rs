@@ -210,8 +210,8 @@ async fn at_suggest_a_send_is_a_card_whose_answer_comes_back_as_a_notice() {
             .collect();
         assert_eq!(told.len(), 1, "once: {told:?}");
         assert!(
-            told[0].text.contains("dismissed your card"),
-            "{}",
+            told[0].text.contains("dismissed your card") && told[0].text.contains("OWN_DATA"),
+            "fenced as its own card's words: {}",
             told[0].text
         );
         assert_eq!(told[0].about, Some(format!("session:{}", s.id)));
@@ -282,6 +282,63 @@ async fn no_repeat_or_picture_check_drops_a_send_and_a_refused_one_is_said() {
         assert_eq!(b.told(s.id).await.len(), 2);
         let gone = b.send(Uuid::new_v4(), "Are you there?").await.unwrap_err();
         assert!(!gone.is_empty());
+    })
+    .await;
+}
+
+/// §15.5: a send to a session that has gone is refused in words, and
+/// recorded as the boss's decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_to_a_session_gone_is_refused_in_words_and_recorded() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        b.d.remove(s.id, workforce_desk::Removal::default())
+            .await
+            .unwrap();
+        let refused = b.send(s.id, "Are you there?").await.unwrap_err();
+        assert!(!refused.is_empty());
+        let d = b
+            .decisions()
+            .await
+            .into_iter()
+            .find(|d| d.kind == DecisionKind::Refused)
+            .expect("its decision");
+        assert_eq!(d.session, Some(s.id));
+        assert_eq!(d.why, refused);
+    })
+    .await;
+}
+
+/// §5.3: at Act a session it runs is its own to stop, which the classic
+/// gate leaves to the person below Act fully; one it doesn't run is the
+/// person's card.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_it_stops_a_session_it_runs_and_cards_one_it_doesnt() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let mine = new_session(&b.d, dir.path(), "acme-web").await;
+        let theirs = new_session(&b.d, dir.path(), "acme-api").await;
+        b.d.take_on(
+            mine.id,
+            &workforce_desk::crew::Party::manager("desk", "Desk"),
+            workforce_desk::charge::How::Handed,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        let stop =
+            |s: Uuid| json!({ "action": "stop", "session_id": s, "reason": "Its ticket is done." });
+        let mine_said = format!("{:?}", b.call("crew.control", stop(mine.id)).await);
+        assert!(!mine_said.contains("Suggested"), "{mine_said}");
+        let carded = b.call("crew.control", stop(theirs.id)).await.unwrap();
+        assert!(
+            carded["said"].as_str().unwrap().starts_with("Suggested"),
+            "{carded}"
+        );
     })
     .await;
 }

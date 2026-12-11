@@ -27,8 +27,8 @@ use crate::update_write::{capitalised, EventKind, Said, SessionLink};
 pub fn is_routine(d: &BossDecision) -> bool {
     match d.kind {
         DecisionKind::Acted => d.important.is_none() && !is_close(d),
-        DecisionKind::LeftAlone => true,
-        DecisionKind::Escalated | DecisionKind::Undone | DecisionKind::Refused => false,
+        DecisionKind::LeftAlone | DecisionKind::Refused => true,
+        DecisionKind::Escalated | DecisionKind::Undone => false,
     }
 }
 

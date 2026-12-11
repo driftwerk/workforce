@@ -105,6 +105,22 @@ fn at_suggest_every_acting_call_is_a_card() {
 }
 
 #[test]
+fn handing_a_session_to_another_engine_is_never_suggested_with_its_switch_off() {
+    for level in [Level::Suggest, Level::Act] {
+        let at = |a: &Act| allowed(level, a, WorkStyle::Direct, &Acting::Start { from: true });
+        assert_eq!(
+            at(&Act {
+                hand_off: false,
+                ..act(true)
+            }),
+            Allowed::Refuse(HAND_OFF_OFF.into()),
+            "{level:?}"
+        );
+        assert!(matches!(at(&act(true)), Allowed::Suggest(_)), "{level:?}");
+    }
+}
+
+#[test]
 fn at_act_each_switch_on_runs_its_call_and_off_makes_a_card_naming_it() {
     for (acting, needs) in every() {
         assert_eq!(

@@ -724,15 +724,6 @@ impl CrewTool {
                 crew.acted_on(agent, CrewHub::session_of(a))
             })
             .await?;
-        // Handing work to another engine is suggested only where the
-        // person switched it on; at Act fully it runs, as every crew action
-        // does whatever the switches say.
-        if matches!(action, Action::Handoff { .. })
-            && !b.oversight.act.hand_off
-            && !crew.unbound(&b.oversight)
-        {
-            return Err("The person hasn't let you suggest continuing sessions in another engine; tell them what you would suggest instead.".into());
-        }
         let oversight = &b.oversight;
         // Working in real sessions, a start goes to the session it
         // already runs for it when one fits, as the start would have run:
@@ -956,6 +947,15 @@ impl CrewHub {
         // Nothing outside its scope is looked into, before anything is said
         // of it or the gate weighs it.
         crew.in_scope(&action, &b.seen).await?;
+        // Handing work to another engine is suggested only where the
+        // person switched it on; at Act fully it runs, as every crew action
+        // does whatever the switches say.
+        if matches!(action, Action::Handoff { .. })
+            && !b.oversight.act.hand_off
+            && !crew.unbound(&b.oversight)
+        {
+            return Err("The person hasn't let you suggest continuing sessions in another engine; tell them what you would suggest instead.".into());
+        }
         // A preference it says it applies is checked before anything is
         // done, so its decision's citation is true. Only the citation is
         // weighed, never the action.
