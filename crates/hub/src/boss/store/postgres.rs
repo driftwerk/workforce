@@ -180,13 +180,15 @@ fn engine_of(name: &str) -> Result<CliKind> {
     }
 }
 
-fn pause_of(row: &Row) -> Result<Option<Pause>> {
-    row.try_get::<_, Option<String>>("paused_why")?
+/// The pause in `row`'s columns named from `column`: `paused`, or
+/// `beneath`.
+fn pause_of(row: &Row, column: &str) -> Result<Option<Pause>> {
+    row.try_get::<_, Option<String>>(format!("{column}_why").as_str())?
         .map(|why| {
             Ok(Pause {
                 why: PauseWhy::parse(&why)?,
-                at: row.try_get("paused_at")?,
-                until: row.try_get("paused_until")?,
+                at: row.try_get(format!("{column}_at").as_str())?,
+                until: row.try_get(format!("{column}_until").as_str())?,
             })
         })
         .transpose()
@@ -202,7 +204,8 @@ fn conversation_of(row: &Row) -> Result<Conversation> {
         },
         created_at: row.try_get("created_at")?,
         turns: row.try_get("turns")?,
-        pause: pause_of(row)?,
+        pause: pause_of(row, "paused")?,
+        beneath: pause_of(row, "beneath")?,
         go_on_until: row.try_get("go_on_until")?,
         failures: row.try_get("failures")?,
         last_failure: row.try_get("last_failure")?,
@@ -306,17 +309,52 @@ async fn stops_locked(tx: &Transaction<'_>, person: &str) -> Result<()> {
     Ok(())
 }
 
-/// The conversation's pause, its row locked for the rest of `tx`.
-async fn locked_pause(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Pause>> {
-    pause_of(
-        &tx.query_opt(
-            "SELECT paused_why, paused_at, paused_until FROM conversations WHERE id = $1 \
-             FOR NO KEY UPDATE",
+/// Brings `person`'s conversations in line with their stop of all of them,
+/// held by [`stops_locked`]: while it lasts each other pause is kept
+/// beneath it, and once it lifts each is back. Those it changed.
+async fn stop_kept(tx: &Transaction<'_>, person: &str) -> Result<Vec<Conversation>> {
+    let stop: Option<DateTime<Utc>> = tx
+        .query_opt("SELECT at FROM stops WHERE person = $1", &[&person])
+        .await?
+        .map(|row| row.try_get(0))
+        .transpose()?;
+    let changed = match stop {
+        Some(at) => {
+            tx.query(
+                "UPDATE conversations SET beneath_why = paused_why, beneath_at = paused_at, \
+                     beneath_until = paused_until, paused_why = 'global_stop', paused_at = $2, \
+                     paused_until = NULL \
+                 WHERE person = $1 AND paused_why IS DISTINCT FROM 'global_stop' RETURNING *",
+                &[&person, &at],
+            )
+            .await?
+        }
+        None => {
+            tx.query(
+                "UPDATE conversations SET paused_why = beneath_why, paused_at = beneath_at, \
+                     paused_until = beneath_until, beneath_why = NULL, beneath_at = NULL, \
+                     beneath_until = NULL \
+                 WHERE person = $1 AND paused_why = 'global_stop' RETURNING *",
+                &[&person],
+            )
+            .await?
+        }
+    };
+    changed.iter().map(conversation_of).collect()
+}
+
+/// The conversation's pause and the one beneath it, its row locked for the
+/// rest of `tx`.
+async fn locked_pauses(tx: &Transaction<'_>, id: Uuid) -> Result<(Option<Pause>, Option<Pause>)> {
+    let row = tx
+        .query_opt(
+            "SELECT paused_why, paused_at, paused_until, beneath_why, beneath_at, beneath_until \
+             FROM conversations WHERE id = $1 FOR NO KEY UPDATE",
             &[&id],
         )
         .await?
-        .ok_or_else(|| missing(id))?,
-    )
+        .ok_or_else(|| missing(id))?;
+    Ok((pause_of(&row, "paused")?, pause_of(&row, "beneath")?))
 }
 
 #[async_trait]
@@ -336,13 +374,12 @@ impl BossStore for PostgresBossStore {
         let tx = client.transaction().await?;
         stops_locked(&tx, &key.person).await?;
         tx.execute(
-            "INSERT INTO conversations (id, agent, person, scope, paused_why, paused_at) \
-             SELECT $1, $2, $3, $4, CASE WHEN s.at IS NULL THEN NULL ELSE 'global_stop' END, s.at \
-             FROM (SELECT $3::text AS person) p LEFT JOIN stops s ON s.person = p.person \
+            "INSERT INTO conversations (id, agent, person, scope) VALUES ($1, $2, $3, $4) \
              ON CONFLICT DO NOTHING",
             &[&id, &key.agent, &key.person, &key.scope],
         )
         .await?;
+        stop_kept(&tx, &key.person).await?;
         let made = tx
             .query_opt(BY_KEY, &[&key.agent, &key.person, &key.scope])
             .await?
@@ -398,7 +435,7 @@ impl BossStore for PostgresBossStore {
     ) -> Result<Pausing> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let pausing = why.over(locked_pause(&tx, id).await?.map(|p| p.why));
+        let pausing = why.over(locked_pauses(&tx, id).await?.0.map(|p| p.why));
         match pausing {
             Pausing::Paused => {
                 tx.execute(
@@ -424,16 +461,27 @@ impl BossStore for PostgresBossStore {
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let lifted = locked_pause(&tx, id)
-            .await?
-            .filter(|pause| whys.contains(&pause.why));
-        if lifted.is_some() {
-            tx.execute(
-                "UPDATE conversations SET paused_why = NULL, paused_at = NULL, \
-                 paused_until = NULL WHERE id = $1",
-                &[&id],
-            )
-            .await?;
+        let (pause, beneath) = locked_pauses(&tx, id).await?;
+        let held = |p: &Option<Pause>| p.as_ref().is_some_and(|p| whys.contains(&p.why));
+        let (cleared, lifted) = match pause.as_ref().map(|p| p.why) {
+            Some(PauseWhy::GlobalStop) => (
+                held(&beneath).then_some(
+                    "UPDATE conversations SET beneath_why = NULL, beneath_at = NULL, \
+                     beneath_until = NULL WHERE id = $1",
+                ),
+                None,
+            ),
+            Some(_) if held(&pause) => (
+                Some(
+                    "UPDATE conversations SET paused_why = NULL, paused_at = NULL, \
+                     paused_until = NULL WHERE id = $1",
+                ),
+                pause,
+            ),
+            _ => (None, None),
+        };
+        if let Some(sql) = cleared {
+            tx.execute(sql, &[&id]).await?;
         }
         tx.commit().await?;
         Ok(lifted)
@@ -526,31 +574,16 @@ impl BossStore for PostgresBossStore {
             .try_get(0)?)
     }
 
-    async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Uuid>> {
+    async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Conversation>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         stops_locked(&tx, person).await?;
-        let (stop, pauses) = match stopped {
-            true => (
-                "INSERT INTO stops (person) VALUES ($1) ON CONFLICT DO NOTHING",
-                "UPDATE conversations SET paused_why = 'global_stop', paused_at = now(), \
-                 paused_until = NULL \
-                 WHERE person = $1 AND paused_why IS DISTINCT FROM 'global_stop' \
-                   AND paused_why IS DISTINCT FROM 'config' RETURNING id",
-            ),
-            false => (
-                "DELETE FROM stops WHERE person = $1",
-                "UPDATE conversations SET paused_why = NULL, paused_at = NULL, paused_until = NULL \
-                 WHERE person = $1 AND paused_why = 'global_stop' RETURNING id",
-            ),
+        let stop = match stopped {
+            true => "INSERT INTO stops (person) VALUES ($1) ON CONFLICT DO NOTHING",
+            false => "DELETE FROM stops WHERE person = $1",
         };
         tx.execute(stop, &[&person]).await?;
-        let changed = tx
-            .query(pauses, &[&person])
-            .await?
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<Result<_, _>>()?;
+        let changed = stop_kept(&tx, person).await?;
         tx.commit().await?;
         Ok(changed)
     }
@@ -577,6 +610,7 @@ impl BossStore for PostgresBossStore {
     async fn forget_person(&self, person: &str) -> Result<u64> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        stops_locked(&tx, person).await?;
         tx.execute("DELETE FROM stops WHERE person = $1", &[&person])
             .await?;
         let removed = tx
@@ -592,6 +626,11 @@ impl BossStore for PostgresBossStore {
         }
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        let mut people = [from, to];
+        people.sort_unstable();
+        for person in people {
+            stops_locked(&tx, person).await?;
+        }
         tx.execute(
             "UPDATE conversations a SET scope = a.scope || $3 \
              WHERE a.person = $1 AND EXISTS (SELECT 1 FROM conversations b \
@@ -607,17 +646,7 @@ impl BossStore for PostgresBossStore {
             .await?;
         tx.execute("DELETE FROM stops WHERE person = $1", &[&from])
             .await?;
-        stops_locked(&tx, to).await?;
-        tx.execute(
-            "UPDATE conversations c SET paused_why = CASE WHEN s.at IS NULL THEN NULL \
-                 ELSE 'global_stop' END, paused_at = s.at, paused_until = NULL \
-             FROM (SELECT $1::text AS person) p LEFT JOIN stops s ON s.person = p.person \
-             WHERE c.person = p.person \
-               AND c.paused_why IS DISTINCT FROM 'config' \
-               AND COALESCE(c.paused_why = 'global_stop', false) <> (s.at IS NOT NULL)",
-            &[&to],
-        )
-        .await?;
+        stop_kept(&tx, to).await?;
         tx.commit().await?;
         Ok(moved)
     }

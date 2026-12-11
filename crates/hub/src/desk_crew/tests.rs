@@ -28,6 +28,7 @@ pub(crate) const FAST: Timing = Timing {
     tick: Duration::from_millis(50),
     coalesce: Duration::from_millis(150),
     minute: Duration::from_millis(100),
+    free_within: Duration::from_secs(2),
 };
 
 pub(crate) const PERSON: &str = "person-1";

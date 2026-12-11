@@ -80,8 +80,9 @@ pub(crate) enum Ended {
     Stopped,
     /// Cut off by the hub shutting down: tried again, on any replica.
     Cut,
-    /// Never begun: the DM stayed busy with the person's own turn, or the
-    /// hub began shutting down first. What it was given is as never given.
+    /// Never begun: the DM stayed busy with the person's own turn, the
+    /// conversation was paused, or the hub began shutting down first. What
+    /// it was given is as never given.
     Unrun,
     Failed(String),
 }

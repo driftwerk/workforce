@@ -809,21 +809,27 @@ pub(super) async fn people(store: &dyn BossStore) {
 
 pub(super) async fn stops(store: &dyn BossStore) {
     let (kingsley, sam) = (unique("kingsley"), unique("sam"));
-    let why = async |id: Uuid| {
-        store
-            .conversation(id)
-            .await
-            .unwrap()
-            .unwrap()
-            .pause
-            .map(|p| p.why)
+    let whys = async |id: Uuid| {
+        let c = store.conversation(id).await.unwrap().unwrap();
+        (c.pause.map(|p| p.why), c.beneath.map(|p| p.why))
     };
+    let sorted = |mut ids: Vec<Uuid>| {
+        ids.sort();
+        ids
+    };
+    let ids = |changed: Vec<Conversation>| sorted(changed.into_iter().map(|c| c.id).collect());
     let main = conversation(store, &kingsley, "main").await;
     let stopped = conversation(store, &kingsley, "group-a").await;
     let held = conversation(store, &kingsley, "group-b").await;
+    let limited = conversation(store, &kingsley, "group-c").await;
     let sams = conversation(store, &sam, "main").await;
+    let reset = exact(Utc::now() + minutes(30));
     store.pause(stopped.id, PauseWhy::Stop, None).await.unwrap();
     store.pause(held.id, PauseWhy::Config, None).await.unwrap();
+    store
+        .pause(limited.id, PauseWhy::Limit, Some(reset))
+        .await
+        .unwrap();
     assert_eq!(store.person_stopped(&kingsley).await.unwrap(), None);
     assert!(
         store
@@ -834,15 +840,17 @@ pub(super) async fn stops(store: &dyn BossStore) {
         "nothing to lift"
     );
 
-    let mut changed = store.stop_person(&kingsley, true).await.unwrap();
-    changed.sort();
-    let mut all = vec![main.id, stopped.id];
-    all.sort();
-    assert_eq!(changed, all, "it outranks every other pause");
+    let changed = store.stop_person(&kingsley, true).await.unwrap();
     assert_eq!(
-        why(held.id).await,
-        Some(PauseWhy::Config),
-        "handed back, it stays so"
+        ids(changed),
+        sorted(vec![main.id, stopped.id, held.id, limited.id]),
+        "it outranks every other pause"
+    );
+    assert_eq!(whys(main.id).await, (Some(PauseWhy::GlobalStop), None));
+    assert_eq!(
+        whys(stopped.id).await,
+        (Some(PauseWhy::GlobalStop), Some(PauseWhy::Stop)),
+        "the person's own stop kept beneath it"
     );
     let since = store
         .person_stopped(&kingsley)
@@ -858,31 +866,59 @@ pub(super) async fn stops(store: &dyn BossStore) {
         Some(since),
         "since the first"
     );
-    assert_eq!(why(sams.id).await, None, "theirs alone");
+    assert_eq!(whys(sams.id).await, (None, None), "theirs alone");
+    assert_eq!(
+        store.pause(main.id, PauseWhy::Stop, None).await.unwrap(),
+        Pausing::Outranked,
+        "a turn cut by it is never stopped by the person for it"
+    );
     assert_eq!(
         store
-            .resume(main.id, &[PauseWhy::Stop, PauseWhy::Failing])
+            .lapsed()
+            .await
+            .unwrap()
+            .iter()
+            .find(|c| c.id == limited.id),
+        None,
+        "what is beneath it never lapses"
+    );
+    assert_eq!(
+        store
+            .resume(stopped.id, &[PauseWhy::Stop, PauseWhy::Failing])
             .await
             .unwrap(),
         None,
-        "a conversation's own resume leaves it"
+        "a conversation's own resume never lifts it"
     );
-    let made = conversation(store, &kingsley, "group-c").await;
+    assert_eq!(
+        whys(stopped.id).await,
+        (Some(PauseWhy::GlobalStop), None),
+        "but lifts the person's own stop beneath it"
+    );
+    let made = conversation(store, &kingsley, "group-d").await;
     let pause = made.pause.expect("made while stopped");
     assert_eq!((pause.why, pause.at), (PauseWhy::GlobalStop, since));
-    assert_eq!(conversation(store, &sam, "group-c").await.pause, None);
+    assert_eq!(conversation(store, &sam, "group-d").await.pause, None);
 
-    let mut lifted = store.stop_person(&kingsley, false).await.unwrap();
-    lifted.sort();
-    let mut all = vec![main.id, stopped.id, made.id];
-    all.sort();
-    assert_eq!(lifted, all);
+    let lifted = store.stop_person(&kingsley, false).await.unwrap();
+    assert_eq!(
+        ids(lifted),
+        sorted(vec![main.id, stopped.id, held.id, limited.id, made.id])
+    );
     assert_eq!(store.person_stopped(&kingsley).await.unwrap(), None);
-    for id in all {
-        assert_eq!(why(id).await, None, "one pause each: lifting it lifts all");
+    for id in [main.id, stopped.id, made.id] {
+        assert_eq!(whys(id).await, (None, None), "nothing else held them");
     }
-    assert_eq!(why(held.id).await, Some(PauseWhy::Config));
-    assert_eq!(conversation(store, &kingsley, "group-d").await.pause, None);
+    assert_eq!(whys(held.id).await, (Some(PauseWhy::Config), None));
+    let back = store
+        .conversation(limited.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .pause
+        .expect("its limit back");
+    assert_eq!((back.why, back.until), (PauseWhy::Limit, Some(reset)));
+    assert_eq!(conversation(store, &kingsley, "group-e").await.pause, None);
 
     store.stop_person(&kingsley, true).await.unwrap();
     store.stop_person(&sam, true).await.unwrap();
@@ -894,18 +930,23 @@ pub(super) async fn stops(store: &dyn BossStore) {
         "a stop is the person's own"
     );
     assert_eq!(store.person_stopped(&to).await.unwrap(), None);
-    assert_eq!(why(main.id).await, None, "stopped as the one they are now");
-    assert_eq!(why(held.id).await, Some(PauseWhy::Config));
+    assert_eq!(
+        whys(main.id).await,
+        (None, None),
+        "stopped as the one they are now"
+    );
+    assert_eq!(whys(held.id).await, (Some(PauseWhy::Config), None));
     store.stop_person(&to, true).await.unwrap();
     let other = unique("kingsley-other");
-    conversation(store, &other, "elsewhere").await;
+    let elsewhere = conversation(store, &other, "elsewhere").await;
     store.reassign_person(&other, &to, "y").await.unwrap();
     assert!(store
         .of_person(&to)
         .await
         .unwrap()
         .iter()
-        .all(|c| c.id == held.id || c.pause.as_ref().map(|p| p.why) == Some(PauseWhy::GlobalStop)));
+        .all(|c| c.pause.as_ref().map(|p| p.why) == Some(PauseWhy::GlobalStop)));
+    assert_eq!(whys(elsewhere.id).await, (Some(PauseWhy::GlobalStop), None));
     store.forget_person(&sam).await.unwrap();
     assert_eq!(
         store.person_stopped(&sam).await.unwrap(),

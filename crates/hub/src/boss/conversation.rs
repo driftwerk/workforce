@@ -216,7 +216,7 @@ pub(crate) async fn person_spoke(bosses: &Bosses, key: &BossKey) -> Result<()> {
 
 /// Stops all of `person`'s bosses' conversations, cutting each turn that
 /// runs wherever it runs (over `nats` when the hub has a bus), or lets them
-/// go on again, waking each: those whose pause changed.
+/// go on again, waking each no other pause holds: those it changed.
 pub(crate) async fn stop_all(
     crew: &CrewHub,
     bosses: &Bosses,
@@ -225,17 +225,18 @@ pub(crate) async fn stop_all(
     stopped: bool,
 ) -> Result<Vec<Uuid>> {
     let changed = bosses.store.stop_person(person, stopped).await?;
-    let theirs = bosses.store.of_person(person).await?;
-    for c in theirs.iter().filter(|c| changed.contains(&c.id)) {
-        match (stopped, crew.overseer_named(&c.key.agent)) {
-            (true, Some((service, _))) => {
-                steer(nats, &service, &c.id.to_string(), TurnControl::Cancel).await;
+    for c in &changed {
+        match (stopped, &c.beneath, &c.pause) {
+            (true, None, _) => {
+                if let Some((service, _)) = crew.overseer_named(&c.key.agent) {
+                    steer(nats, &service, &c.id.to_string(), TurnControl::Cancel).await;
+                }
             }
-            (true, None) => {}
-            (false, _) => bosses.bus.kick(c.id).await,
+            (false, _, None) => bosses.bus.kick(c.id).await,
+            _ => {}
         }
     }
-    Ok(changed)
+    Ok(changed.iter().map(|c| c.id).collect())
 }
 
 #[cfg(test)]

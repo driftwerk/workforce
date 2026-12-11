@@ -1,6 +1,7 @@
 //! §15.2: the hub restarts mid-plan. The conversation goes on where it
 //! was, on what came while it was away and what its lost turn was given,
-//! and hears of the session the hub lost with it.
+//! and hears of the session the hub lost with it mid-turn, never of one
+//! lost idle.
 
 use serde_json::json;
 
@@ -45,7 +46,8 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
         .await;
 
         // The hub goes mid-turn, the turn given what the person said last;
-        // ticket A's session ends its turn while it is away.
+        // ticket A's session ends its turn while it is away, and ticket B's
+        // is working when it is gone.
         hub.cancel.cancel();
         let said = hub
             .record(&c, NoticeKind::Person, "Keep ticket B small.")
@@ -53,6 +55,14 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
         let running = format!("{}:{}", c.id, store.begin_turn(c.id).await.unwrap());
         assert_eq!(store.give(c.id, &[said], &running).await.unwrap(), [said]);
         opens_pr(&hub, first.path(), "A", 10).await;
+        let working = new_session(&hub.d, first.path(), "ticket-B").await;
+        let url = hook_url(first.path(), working.id).await;
+        for event in [
+            json!({"hook_event_name": "SessionStart", "session_id": working.id.to_string()}),
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "Do ticket B."}),
+        ] {
+            hook(&url, event).await;
+        }
         eventually("ticket A's turn end, kept for the hub's return", async || {
             let rows = kept.inbox(c.id).await;
             rows.iter()
@@ -108,7 +118,7 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
                 .find(|body| body.contains("was lost when the hub restarted"))
         })
         .await;
-        assert!(lost.contains("ticket-A"), "{lost}");
+        assert!(lost.contains("ticket-B"), "{lost}");
         let watches = store.watches(c.id).await.unwrap();
         assert_eq!(
             watches.iter().map(|w| w.id).collect::<Vec<_>>(),
@@ -120,7 +130,12 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
             rows.iter().all(|r| r.state == "done").then_some(rows)
         })
         .await;
-        assert_eq!(rows.iter().filter(|r| r.kind == "failed").count(), 1, "{rows:?}");
+        let failed = kept.texts(c.id, "failed").await;
+        assert!(
+            matches!(failed.as_slice(), [one] if one.contains("ticket-B") && !one.contains("ticket-A")),
+            "only the session lost mid-turn: {failed:?}"
+        );
+        assert!(rows.iter().all(|r| r.state == "done"), "{rows:?}");
     })
     .await;
 }

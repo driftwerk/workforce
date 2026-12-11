@@ -909,8 +909,8 @@ struct State {
     /// until the turn that looks at it ends: what they are on now, and what
     /// was stopped, which a process ending before it is told again.
     restarted: HashMap<Uuid, (crate::model::Restarted, CutOff)>,
-    /// The sessions this start found lost with the hub before it, until
-    /// their bosses are told ([`Desk::tell_bosses_lost`]).
+    /// The sessions this start found lost with the hub before it while
+    /// they worked, until their bosses are told ([`Desk::tell_bosses_lost`]).
     lost_at_start: Vec<Uuid>,
     /// What Desk last read of each account's plan (`None`: the CLI's own
     /// sign-in).
@@ -2299,7 +2299,7 @@ impl Desk {
         tokio::spawn(desk.clone().line_loop());
         // Lost in this start, not offered by an earlier one.
         let lost_now: HashSet<Uuid> = recovered.iter().map(|r| r.id).collect();
-        desk.0.state.lock().lost_at_start = recovered.iter().map(|r| r.id).collect();
+        desk.0.state.lock().lost_at_start = failed.iter().map(|(id, _)| *id).collect();
         recovered.into_iter().for_each(|r| desk.save(r));
         for (id, at) in failed {
             let _ = desk.0.persist.send(Persist::Attention(id, at));
@@ -3854,9 +3854,10 @@ impl Desk {
     }
 
     /// Tells the bosses that hear of Desk's changes, once they do, of the
-    /// sessions this start found lost with the hub before it: a change made
-    /// before anything listened. Each is told once, whether or not Desk has
-    /// started it again since.
+    /// sessions this start found lost with the hub before it while they
+    /// worked: a change made before anything listened, and a turn's end
+    /// they would wait on for ever. Each is told once, whether or not Desk
+    /// has started it again since; one lost done or idle is not.
     pub async fn tell_bosses_lost(&self) {
         let lost: Vec<SessionChange> = {
             let mut st = self.0.state.lock();

@@ -103,6 +103,9 @@ pub struct Conversation {
     /// Turns begun: the number of the latest.
     pub turns: i64,
     pub pause: Option<Pause>,
+    /// The pause the person's stop of all their conversations took the
+    /// place of, back when it lifts.
+    pub beneath: Option<Pause>,
     /// Until when the person's "go on" lifts the refusal to start work.
     pub go_on_until: Option<DateTime<Utc>>,
     /// Turns failed in a row, and the latest failure.
@@ -360,7 +363,9 @@ pub trait BossStore: Send + Sync {
     async fn begin_turn(&self, id: Uuid) -> Result<i64>;
     async fn pause(&self, id: Uuid, why: PauseWhy, until: Option<DateTime<Utc>>)
         -> Result<Pausing>;
-    /// Lifts the pause when it is for one of `whys`; the pause lifted.
+    /// Lifts the pause when it is for one of `whys`, or the one the
+    /// person's stop of all their conversations holds beneath it: the pause
+    /// lifted, when none is left.
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>>;
     /// Those whose pause has an end that has passed.
     async fn lapsed(&self) -> Result<Vec<Conversation>>;
@@ -378,9 +383,9 @@ pub trait BossStore: Send + Sync {
     /// Ends a run of failures; how many there were.
     async fn succeeded(&self, id: Uuid) -> Result<i32>;
     /// Stops all of `person`'s conversations, and each one made while the
-    /// stop lasts, or lifts that stop: the conversations whose pause it
-    /// changed. One handed back, paused for its boss's config, is left so.
-    async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Uuid>>;
+    /// stop lasts, each pause it takes the place of kept beneath it, or
+    /// lifts that stop, those pauses back: the conversations it changed.
+    async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Conversation>>;
     /// Since when `person` has stopped all their conversations.
     async fn person_stopped(&self, person: &str) -> Result<Option<DateTime<Utc>>>;
     /// Everyone with a conversation, and how many each has.

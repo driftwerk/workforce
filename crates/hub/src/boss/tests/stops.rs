@@ -6,6 +6,8 @@ use serde_json::json;
 
 use super::*;
 use crate::boss::conversation::stop_all;
+use crate::boss::limit::Round;
+use crate::boss::runner::Ended;
 use crate::boss::store::PauseWhy;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -84,6 +86,69 @@ async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waite
             "what the cut turn held, said maybe seen: {given}"
         );
         assert_eq!(store.conversation(c.id).await.unwrap().unwrap().pause, None);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_its_runner_began_before_the_stop_never_goes_live_after_it() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let c = hub.conversation().await;
+        let hands = HubHands::new(&hub.crew, hub.bosses.clone());
+        let Round::Run(work) = hands.before_round(&c).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+
+        stop_all(&hub.crew, &hub.bosses, None, PERSON, true)
+            .await
+            .unwrap();
+        let ended = hands.run(&c, "Deploy the export.", work).await;
+
+        assert_eq!(ended, Ended::Unrun, "what it was given waits");
+        assert!(
+            !hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Deploy the export.")),
+            "the model was never asked"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_stop_of_one_conversation_outlasts_their_stop_of_all() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
+
+        stop_all(&hub.crew, &hub.bosses, None, PERSON, true)
+            .await
+            .unwrap();
+        hub.tell(&c, NoticeKind::TurnEnd, "Ticket 4 finished.")
+            .await;
+        stop_all(&hub.crew, &hub.bosses, None, PERSON, false)
+            .await
+            .unwrap();
+        hub.replica()
+            .swept(std::time::Duration::ZERO)
+            .await
+            .unwrap();
+
+        let paused = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(paused.map(|p| p.why), Some(PauseWhy::Stop));
+        assert!(
+            !hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Ticket 4 finished.")),
+            "still stopped, as the person left it"
+        );
     })
     .await;
 }

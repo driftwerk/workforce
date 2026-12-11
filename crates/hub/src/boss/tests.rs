@@ -108,6 +108,23 @@ impl Kept {
             .collect()
     }
 
+    /// The texts of `conversation`'s notices of `kind`, oldest first.
+    async fn texts(&self, conversation: Uuid, kind: &str) -> Vec<String> {
+        self.rows
+            .get()
+            .await
+            .unwrap()
+            .query(
+                "SELECT text FROM inbox WHERE conversation = $1 AND kind = $2 ORDER BY seq",
+                &[&conversation, &kind],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
     /// Moves everything `conversation` keeps `by` into the past: the hub
     /// was away that long.
     async fn earlier(&self, conversation: Uuid, by: std::time::Duration) {
