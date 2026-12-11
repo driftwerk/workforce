@@ -24,7 +24,7 @@ use super::store::{
     BossStore, Conversation, ItemKind, ItemState, NewNotice, NoticeKind, Pause, PauseWhy, Pausing,
 };
 use crate::cost_governor::{Admission, CostGovernor, OnPlan};
-use crate::desk_crew::plan_limit::at_time;
+use crate::desk_crew::at_time;
 use crate::hub_core::logins::resolve::Login;
 use crate::hub_core::plan_guard::{plan_words, points, Held};
 
@@ -97,8 +97,8 @@ pub trait Hub: Send + Sync {
     async fn say(&self, c: &Conversation, text: String);
     /// Asks `c`'s person, once per `key`, whether it goes on.
     async fn ask_go_on(&self, c: &Conversation, key: String, text: String);
-    /// Closes `c`'s go-on cards: what they asked about is over.
-    async fn close_go_on(&self, c: &Conversation);
+    /// Closes `c`'s go-on cards, `why` what they asked about is over.
+    async fn close_go_on(&self, c: &Conversation, why: &str);
     /// Lets `work` go on after a runaway stop, on every replica.
     fn release(&self, c: &Conversation, work: &Work);
     fn timezone(&self) -> Tz;
@@ -250,29 +250,36 @@ fn back_words(pause: &Pause, r: Option<&Reading>, now: DateTime<Utc>, tz: Tz) ->
         PauseWhy::Plan => "your plan reset".to_string(),
         PauseWhy::Budget => "the budget allows my turns again".to_string(),
         PauseWhy::Runaway => "going on, as you said".to_string(),
-        _ => match r {
-            Some(r) if r.work.allowed.past_limit(now) => format!(
+        _ => match r.map(|r| (r.work.allowed.past_limit_until, r.held.is_some())) {
+            Some((Some(until), _)) if until > now => format!(
                 "going on past your limit until {}, as you said",
-                r.work
-                    .allowed
-                    .past_limit_until
-                    .map_or_else(String::new, |u| at_time(u, now, tz))
+                at_time(until, now, tz)
             ),
-            Some(r) => match &r.held {
-                Some(held) => format!("{} again", plan_now(held)),
-                None => "your plan is under your limit again".to_string(),
-            },
-            None => "your plan is under your limit again".to_string(),
+            Some((_, true)) => "you let me keep coordinating past your limit".to_string(),
+            _ => "your plan is under your limit again".to_string(),
         },
     };
     format!("Back: {why}. I'm picking up what came in while I was paused.")
 }
 
+/// What still holds a conversation `pause`d, which "go on" doesn't lift.
+fn still_words(pause: &Pause, now: DateTime<Utc>, tz: Tz) -> String {
+    let until = pause
+        .until
+        .map_or_else(String::new, |u| format!(" until {}", at_time(u, now, tz)));
+    match pause.why {
+        PauseWhy::Plan => format!("your plan is spent{until}"),
+        PauseWhy::Budget => format!("the budget is spent{until}"),
+        PauseWhy::Stop | PauseWhy::GlobalStop => "you stopped it; Resume lifts it".into(),
+        _ => format!("it can't run just now{until}"),
+    }
+}
+
 /// Why a new session isn't started past the person's limit.
 fn refusal_words(held: &Held, now: DateTime<Utc>, tz: Tz) -> String {
     format!(
-        "{}, past the person's {} limit for starting new work. Ask the person, or wait until {}.",
-        plan_now(held),
+        "Not started: {}, past the person's {} limit for starting new work. Ask them to say go on, or wait until {}.",
+        held.standing.says(),
         points(held.threshold),
         at_time(held.until, now, tz)
     )
@@ -378,17 +385,9 @@ impl Limits {
 
     async fn weigh(&self, c: &Conversation, r: Reading) -> Result<Round> {
         let (now, tz) = (Utc::now(), self.hub.timezone());
-        let crossed = match &r.held {
-            Some(held) => self
-                .store
-                .record(&crossing(c.id, held, now, tz))
-                .await?
-                .is_some(),
-            None => false,
-        };
-        let watches = self.store.watches(c.id).await?.len();
         if let Some(h) = hold(&r) {
             if self.store.pause(c.id, h.why, h.until).await? == Pausing::Paused {
+                let watches = self.store.watches(c.id).await?.len();
                 let text = paused_words(&h, &r, watches, now, tz);
                 if h.card {
                     let what = format!("{}:{}", h.why.as_str(), now.timestamp_micros());
@@ -400,16 +399,22 @@ impl Limits {
             }
             return Ok(Round::Held);
         }
-        if let (true, Some(held)) = (crossed, &r.held) {
-            let items = self.store.items(c.id, true).await?;
-            let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
-            if !r.work.allowed.past_limit(now) {
+        if let Some(held) = r.held.as_ref().filter(|_| !r.work.allowed.past_limit(now)) {
+            if self
+                .store
+                .record(&crossing(c.id, held, now, tz))
+                .await?
+                .is_some()
+            {
+                let watches = self.store.watches(c.id).await?.len();
+                let items = self.store.items(c.id, true).await?;
+                let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
                 let what = held.until.timestamp().to_string();
                 self.hub
                     .ask_go_on(c, card_key(c.id, &what), text.clone())
                     .await;
+                self.hub.say(c, text).await;
             }
-            self.hub.say(c, text).await;
         }
         Ok(Round::Run(r.work))
     }
@@ -432,7 +437,7 @@ impl Limits {
             return Ok(false);
         };
         let (now, tz) = (Utc::now(), self.hub.timezone());
-        self.hub.close_go_on(c).await;
+        self.hub.close_go_on(c, "It's back.").await;
         self.store.record(&back(c.id, &pause, now, tz)).await?;
         let r = self.hub.reading(c).await;
         self.hub
@@ -476,13 +481,23 @@ impl Limits {
         }
         let c = self.store.conversation(id).await?.unwrap_or(c);
         let lifted = self.lift(&c, &[PauseWhy::Limit, PauseWhy::Runaway]).await?;
-        Ok(match (until, lifted) {
-            (Some(until), _) => format!(
-                "Going on: new work starts past your limit until {}.",
-                at_time(until, now, tz)
-            ),
-            (None, true) => "Going on.".into(),
-            (None, false) => "Nothing holds it now.".into(),
+        let going = until.map(|u| {
+            format!(
+                "New work starts past your limit until {}.",
+                at_time(u, now, tz)
+            )
+        });
+        let still = c
+            .pause
+            .as_ref()
+            .filter(|_| !lifted)
+            .map(|p| format!("It stays paused: {}.", still_words(p, now, tz)));
+        Ok(match (going, still) {
+            (Some(going), Some(still)) => format!("{still} {going}"),
+            (Some(going), None) => format!("Going on. {going}"),
+            (None, Some(still)) => still,
+            (None, None) if lifted => "Going on.".into(),
+            (None, None) => "Nothing holds it now.".into(),
         })
     }
 
@@ -500,11 +515,15 @@ impl Limits {
             let swept = match &c.pause {
                 None => {
                     let under = r.held.is_none();
-                    let weighed = self.weigh(&c, r).await.map(|_| ());
-                    if under {
-                        self.hub.close_go_on(&c).await;
+                    match self.weigh(&c, r).await {
+                        Ok(Round::Run(_)) if under => {
+                            self.hub
+                                .close_go_on(&c, "The plan is under the limit again.")
+                                .await;
+                            Ok(())
+                        }
+                        weighed => weighed.map(|_| ()),
                     }
-                    weighed
                 }
                 Some(p) if lifts(p, &r, now) => self.lift(&c, &[p.why]).await.map(|up| {
                     if up {

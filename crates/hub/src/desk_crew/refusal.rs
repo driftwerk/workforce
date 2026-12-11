@@ -38,6 +38,9 @@ pub(crate) enum Refusal {
     /// The person said something the boss hadn't seen when it decided
     /// (DW-868 §5.4): decided again with their words.
     PersonSpoke,
+    /// It starts a session while the plan is past the person's limit for
+    /// new work, and they didn't say go on (DW-868 §10.2).
+    PastLimit,
     /// Anything else: the session gone, its line refusing it, Desk failing.
     Other,
 }
@@ -62,6 +65,7 @@ impl Refusal {
             Self::JobHeld => "it looks like work another session already has, so Desk held it back to keep two sessions from both doing it",
             Self::Unrecorded => "Desk couldn't record who has the work just now",
             Self::PersonSpoke => "you'd said something I hadn't read yet, so I decided again",
+            Self::PastLimit => "your plan is past your limit for starting new work",
             Self::Stale | Self::TakenBack | Self::Other => "Desk wouldn't send it",
         }
     }
@@ -76,6 +80,7 @@ impl Refusal {
             Self::JobHeld => "job_held",
             Self::Unrecorded => "unrecorded",
             Self::PersonSpoke => "person_spoke",
+            Self::PastLimit => "past_limit",
             Self::Other => "other",
         }
     }

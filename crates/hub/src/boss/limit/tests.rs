@@ -104,7 +104,7 @@ impl Hub for Replica {
         }
     }
 
-    async fn close_go_on(&self, _: &Conversation) {
+    async fn close_go_on(&self, _: &Conversation, _: &str) {
         *self.told.closed.lock() += 1;
     }
 
@@ -243,7 +243,7 @@ async fn coordinating_past_the_limit_is_on_by_default_and_said_once_without_a_mo
         .start_refused(&c)
         .await
         .expect("crew.start is refused");
-    assert!(refused.starts_with("Your weekly Claude plan is at 96%, past the person's 90% limit for starting new work. Ask the person, or wait until "), "{refused}");
+    assert!(refused.starts_with("Not started: your weekly Claude plan is at 96%, past the person's 90% limit for starting new work. Ask them to say go on, or wait until "), "{refused}");
 
     let (b, again) = install.replica();
     read(&b, 97.0);
@@ -370,7 +370,7 @@ async fn going_on_lifts_the_start_refusal_and_a_limit_pause() {
 
     let said = limits.go_on(c.id).await.unwrap();
     assert!(
-        said.starts_with("Going on: new work starts past your limit until "),
+        said.starts_with("Going on. New work starts past your limit until "),
         "{said}"
     );
     let c = install.now(c.id).await;
@@ -518,6 +518,98 @@ async fn a_runaway_stops_a_coordinating_boss_until_the_person_says_go_on_on_any_
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_runaway_the_sweep_finds_keeps_its_go_on_card() {
+    let mut install = Install::new(memory(), Some((95.0, None)));
+    install.cfg.plan.runaway_turns_per_hour = 2;
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    read(&a, 50.0);
+    let work = Work::coordination("desk", PERSON, "Desk");
+    for _ in 0..10 {
+        install
+            .usage
+            .record_work_use(&WorkUseRow::turn(
+                &work,
+                Some(PERSON),
+                Some("claude"),
+                Utc::now(),
+            ))
+            .unwrap();
+    }
+    assert!(limits.sweep().await.is_empty());
+    assert_eq!(
+        install.now(c.id).await.pause.map(|p| p.why),
+        Some(PauseWhy::Runaway)
+    );
+    assert_eq!(install.told.cards.lock().len(), 1);
+    assert_eq!(
+        *install.told.closed.lock(),
+        0,
+        "the card it was just asked on stays open, under the limit or not"
+    );
+}
+
+#[tokio::test]
+async fn going_on_says_what_still_holds_a_spent_plan() {
+    let install = Install::new(memory(), Some((95.0, None)));
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    read(&a, 96.0);
+    *a.spent.lock() = Some(Utc::now() + chrono::Duration::hours(2));
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+    let said = limits.go_on(c.id).await.unwrap();
+    assert!(
+        said.starts_with("It stays paused: your plan is spent until "),
+        "{said}"
+    );
+    assert!(
+        said.contains("New work starts past your limit until "),
+        "{said}"
+    );
+    assert_eq!(
+        install.now(c.id).await.pause.map(|p| p.why),
+        Some(PauseWhy::Plan)
+    );
+}
+
+#[tokio::test]
+async fn turning_the_setting_on_while_paused_lets_it_coordinate_and_says_so_once() {
+    let install = Install::new(memory(), Some((95.0, Some(false))));
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    read(&a, 96.0);
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+    assert!(
+        install.limit_notices(c.id).await.is_empty(),
+        "a paused boss isn't told to keep coordinating"
+    );
+
+    let (_, on) = Install {
+        usage: Arc::clone(&install.usage),
+        store: Arc::clone(&install.store),
+        token: install.token.clone(),
+        cfg: install.cfg.clone(),
+        settings: Some((95.0, Some(true))),
+        told: Arc::clone(&install.told),
+    }
+    .replica();
+    assert_eq!(on.sweep().await, vec![c.id]);
+    let said = install.told.said();
+    assert_eq!(
+        said.last().map(String::as_str),
+        Some("Back: you let me keep coordinating past your limit. I'm picking up what came in while I was paused."),
+        "{said:?}"
+    );
+    let c = install.now(c.id).await;
+    assert!(matches!(on.before_round(&c).await.unwrap(), Round::Run(_)));
+    assert!(install
+        .limit_notices(c.id)
+        .await
+        .iter()
+        .any(|t| t.contains("crew.start refuses them")));
 }
 
 #[tokio::test]

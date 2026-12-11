@@ -1338,6 +1338,22 @@ impl SqliteStore {
         Ok(at.and_then(DateTime::from_timestamp_micros))
     }
 
+    /// Delete the plan readings and resumes kept before `before`.
+    pub fn prune_plan_guard(&self, before: DateTime<Utc>) -> Result<usize> {
+        let before = before.timestamp_micros();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        Ok(conn.execute(
+            "DELETE FROM plan_readings WHERE observed_us < ?1",
+            params![before],
+        )? + conn.execute(
+            "DELETE FROM work_resumes WHERE resumed_us < ?1",
+            params![before],
+        )?)
+    }
+
     /// Delete what background work used before `before`.
     pub fn prune_work_use(&self, before: DateTime<Utc>) -> Result<usize> {
         let before = before.to_rfc3339();
@@ -5475,6 +5491,13 @@ mod tests {
             children,
             (1, 1),
             "a pruned task's rounds and tool calls go with it"
+        );
+    }
+
+    #[test]
+    fn plan_readings_and_resumes_keep_the_newest() {
+        crate::telemetry::conformance::plan_readings_and_resumes_keep_the_newest(
+            &SqliteStore::in_memory().unwrap(),
         );
     }
 

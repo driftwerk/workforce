@@ -94,13 +94,9 @@ impl Hub for DeskHub {
     async fn reading(&self, c: &Conversation) -> Option<Reading> {
         let (crew, service) = self.boss(c)?;
         let payer = c.key.person.parse::<uuid::Uuid>().ok();
-        let (login, spent_until) = crate::user_config::billed_to(payer, async {
-            (
-                crate::turn_loop::route_login(&service, None).await,
-                crate::turn_loop::spent_until(&service, None).await,
-            )
-        })
-        .await;
+        let (login, spent_until) =
+            crate::user_config::billed_to(payer, crate::turn_loop::route_plan(&service, None))
+                .await;
         Some(reading_of(
             &service.cost_governor,
             c,
@@ -133,7 +129,7 @@ impl Hub for DeskHub {
                 crew.post_item(
                     &c.key.agent,
                     &i,
-                    crate::desk_crew::items::needs_you(&i),
+                    crate::desk_crew::needs_you(&i),
                     Vec::new(),
                 )
                 .await;
@@ -145,14 +141,14 @@ impl Hub for DeskHub {
         }
     }
 
-    async fn close_go_on(&self, c: &Conversation) {
+    async fn close_go_on(&self, c: &Conversation, why: &str) {
         let Some(crew) = self.crew.upgrade() else {
             return;
         };
         if let Err(e) = crew
             .desk()
             .store()
-            .item_close_of_key_prefix(&cards_of(c.id), ClosedBy::Lapsed, "It's back.")
+            .item_close_of_boss_key_prefix(&c.key.agent, &cards_of(c.id), ClosedBy::Lapsed, why)
             .await
         {
             tracing::info!(conversation = %c.id, error = %format!("{e:#}"), "a boss's go-on cards weren't closed");

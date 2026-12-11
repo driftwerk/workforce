@@ -3255,23 +3255,21 @@ pub(crate) async fn route_login(
     service: &AgentService,
     model: Option<&str>,
 ) -> Option<crate::hub_core::logins::resolve::Login> {
-    let route = route_kinds(service, model)
-        .await
-        .first()
-        .copied()?
-        .subscription_route()?;
-    service.logins.resolve(route.kind()).ok()
+    first_login(service, &route_kinds(service, model).await)
 }
 
-/// When a turn on `model` (as [`route_login`] reads it) could run again,
-/// while every route of its chain is a plan whose every login is at its
-/// usage limit: the soonest any frees up. `None` while any route can serve.
-pub(crate) async fn spent_until(
+/// [`route_login`], and when a turn on `model` could run again while every
+/// route of its chain is a plan whose every login is at its usage limit:
+/// the soonest any frees up (`None` while any route can serve).
+pub(crate) async fn route_plan(
     service: &AgentService,
     model: Option<&str>,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    route_kinds(service, model)
-        .await
+) -> (
+    Option<crate::hub_core::logins::resolve::Login>,
+    Option<chrono::DateTime<chrono::Utc>>,
+) {
+    let kinds = route_kinds(service, model).await;
+    let spent_until = kinds
         .iter()
         .map(|kind| {
             service
@@ -3280,9 +3278,17 @@ pub(crate) async fn spent_until(
                 .err()?
                 .cooling_until()
         })
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
-        .min()
+        .collect::<Option<Vec<_>>>()
+        .and_then(|until| until.into_iter().min());
+    (first_login(service, &kinds), spent_until)
+}
+
+fn first_login(
+    service: &AgentService,
+    kinds: &[workforce_agent::llm::provider::ProviderKind],
+) -> Option<crate::hub_core::logins::resolve::Login> {
+    let route = kinds.first()?.subscription_route()?;
+    service.logins.resolve(route.kind()).ok()
 }
 
 /// The routes of a turn on `model`'s chain (the agent's own when unset: its

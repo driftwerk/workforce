@@ -2847,6 +2847,20 @@ impl TelemetryStore for PostgresTelemetryStore {
         )
     }
 
+    fn prune_plan_guard(&self, before: DateTime<Utc>) -> Result<usize> {
+        Ok(self.prune(
+            "DELETE FROM plan_readings WHERE key IN (
+                 SELECT key FROM plan_readings WHERE observed_at < $1 LIMIT $2)",
+            before,
+            None,
+        )? + self.prune(
+            "DELETE FROM work_resumes WHERE work IN (
+                 SELECT work FROM work_resumes WHERE resumed_at < $1 LIMIT $2)",
+            before,
+            None,
+        )?)
+    }
+
     fn keep_plan_reading(&self, reading: &crate::usage::PlanReading) -> Result<()> {
         let windows = serde_json::to_value(&reading.windows)?;
         self.block_on(async move {
@@ -4137,6 +4151,16 @@ pub(crate) mod tests {
     async fn parity_activity_is_pruned_by_completion() {
         with_embedded_pg(|store| async move {
             crate::telemetry::conformance::activity_is_pruned_by_completion(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parity_plan_readings_and_resumes_keep_the_newest() {
+        with_embedded_pg(|store| async move {
+            crate::telemetry::conformance::plan_readings_and_resumes_keep_the_newest(
+                store.as_ref(),
+            );
         })
         .await;
     }

@@ -58,11 +58,8 @@ const STATS_TTL: Duration = Duration::from_secs(30);
 /// How long what the store keeps is trusted here before it is read again.
 pub const READ_EVERY: Duration = Duration::from_secs(30);
 
-/// How long a reading that moved less than [`MOVED`] goes unwritten.
+/// How long a reading that didn't move a whole point goes unwritten.
 const WRITE_EVERY: Duration = Duration::from_secs(60);
-
-/// How far a window must move, in points, to be written at once.
-const MOVED: f64 = 1.0;
 
 /// How long a runaway that nothing else turns off stays stopped.
 const RUNAWAY_HOLD: chrono::Duration = chrono::Duration::hours(1);
@@ -355,24 +352,25 @@ impl PlanGuard {
                 windows: windows.to_vec(),
                 at,
             };
-            if let Err(e) = store.keep_plan_reading(&reading) {
-                tracing::warn!(error = %e, key = %key, "Failed to keep a plan reading");
+            match store.keep_plan_reading(&reading) {
+                Ok(()) => {
+                    self.written
+                        .lock()
+                        .insert(key.clone(), (reading.windows, Instant::now()));
+                }
+                Err(e) => tracing::warn!(error = %e, key = %key, "Failed to keep a plan reading"),
             }
         }
     }
 
     /// Whether `windows` under `key` say something the store wasn't told:
-    /// a window moved by [`MOVED`] or more, or reset, or nothing was written
-    /// for [`WRITE_EVERY`]. Noted as written when it does.
+    /// a window crossed a whole point, or reset, or nothing was written for
+    /// [`WRITE_EVERY`].
     fn owes_write(&self, key: &str, windows: &[Window]) -> bool {
-        let mut written = self.written.lock();
-        let owed = written
+        self.written
+            .lock()
             .get(key)
-            .is_none_or(|(before, at)| at.elapsed() >= WRITE_EVERY || moved_on(before, windows));
-        if owed {
-            written.insert(key.to_string(), (windows.to_vec(), Instant::now()));
-        }
-        owed
+            .is_none_or(|(before, at)| at.elapsed() >= WRITE_EVERY || moved_on(before, windows))
     }
 
     /// Reads again from the store the readings of `keys` not read for
@@ -712,8 +710,8 @@ fn moved(before: &Book, windows: &[Window]) -> Vec<(u32, f64)> {
         .collect()
 }
 
-/// Whether `now` says something `before` didn't: a window moved by
-/// [`MOVED`] or more, reset, or came or went.
+/// Whether `now` says something `before` didn't: a window crossed a whole
+/// point (so no limit is crossed unwritten), reset, or came or went.
 fn moved_on(before: &[Window], now: &[Window]) -> bool {
     before.len() != now.len()
         || now.iter().any(|w| {
@@ -721,7 +719,7 @@ fn moved_on(before: &[Window], now: &[Window]) -> bool {
                 .iter()
                 .find(|b| b.minutes == w.minutes)
                 .is_none_or(|b| {
-                    b.resets_at != w.resets_at || (w.used_percent - b.used_percent).abs() >= MOVED
+                    b.resets_at != w.resets_at || b.used_percent.floor() != w.used_percent.floor()
                 })
         })
 }
@@ -1535,6 +1533,16 @@ mod tests {
         let fresh = PlanGuard::new();
         fresh.keep_in(Arc::clone(&store));
         assert_eq!(fresh.standing(&l, now).map(|s| s.used_percent), Some(96.0));
+    }
+
+    #[test]
+    fn a_reading_is_written_at_once_when_it_crosses_a_whole_point_or_resets() {
+        let reset = "2099-11-23T09:00:00Z";
+        let before = [week(94.6, reset)];
+        assert!(moved_on(&before, &[week(95.3, reset)]), "a limit crossed");
+        assert!(!moved_on(&before, &[week(94.9, reset)]));
+        assert!(moved_on(&before, &[week(94.6, "2099-11-30T09:00:00Z")]));
+        assert!(moved_on(&before, &[]));
     }
 
     #[test]

@@ -379,6 +379,8 @@ pub trait TelemetryStore: Send + Sync + 'static {
     fn keep_work_resumed(&self, work: &str, at: DateTime<Utc>) -> Result<()>;
     /// When the person last let `work` go on.
     fn work_resumed(&self, work: &str) -> Result<Option<DateTime<Utc>>>;
+    /// Remove the plan readings and resumes kept before `before`.
+    fn prune_plan_guard(&self, before: DateTime<Utc>) -> Result<usize>;
     fn cost_by_model(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<(String, f64)>>;
     fn cost_token_totals(
         &self,
@@ -1345,6 +1347,9 @@ impl TelemetryStore for SqliteStore {
     fn work_resumed(&self, work: &str) -> Result<Option<DateTime<Utc>>> {
         SqliteStore::work_resumed(self, work)
     }
+    fn prune_plan_guard(&self, before: DateTime<Utc>) -> Result<usize> {
+        SqliteStore::prune_plan_guard(self, before)
+    }
 
     // ─── Per-identity stats slices ───
     fn cost_by_identity(
@@ -2130,6 +2135,83 @@ pub(crate) mod conformance {
         let kept = store.get_task_trace("recent").unwrap().expect("kept");
         assert_eq!((kept.rounds.len(), kept.tools.len()), (1, 1));
         assert_eq!(store.prune_activity(now - Duration::days(400)).unwrap(), 0);
+    }
+
+    /// A plan reading is kept whole under its key, a later one replaces
+    /// it and an older one never does; so with a resume; both are pruned
+    /// past the window.
+    pub(crate) fn plan_readings_and_resumes_keep_the_newest(store: &dyn TelemetryStore) {
+        use crate::usage::{PlanKind, PlanReading, Window};
+        let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+        let reading = |key: &str, used_percent: f64, at: DateTime<Utc>| PlanReading {
+            key: key.into(),
+            plan: PlanKind::Claude,
+            windows: vec![Window {
+                used_percent,
+                resets_at: Some(now + Duration::days(2)),
+                minutes: crate::usage::SEVEN_DAY,
+            }],
+            at,
+        };
+        let keys = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert!(store.plan_readings(&keys(&["login:a"])).unwrap().is_empty());
+        store
+            .keep_plan_reading(&reading("login:a", 50.0, now))
+            .unwrap();
+        store
+            .keep_plan_reading(&reading("account:b", 20.0, now))
+            .unwrap();
+        store
+            .keep_plan_reading(&reading("login:a", 10.0, now - Duration::minutes(5)))
+            .unwrap();
+        let mut read = store
+            .plan_readings(&keys(&["login:a", "account:b", "login:none"]))
+            .unwrap();
+        read.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(
+            read,
+            [
+                reading("account:b", 20.0, now),
+                reading("login:a", 50.0, now)
+            ],
+            "read whole, and never replaced by an older reading"
+        );
+        let later = now + Duration::seconds(30);
+        store
+            .keep_plan_reading(&reading("login:a", 96.0, later))
+            .unwrap();
+        assert_eq!(
+            store.plan_readings(&keys(&["login:a"])).unwrap(),
+            [reading("login:a", 96.0, later)]
+        );
+
+        assert_eq!(store.work_resumed("boss:a:p").unwrap(), None);
+        store.keep_work_resumed("boss:a:p", now).unwrap();
+        store
+            .keep_work_resumed("boss:a:p", now - Duration::minutes(1))
+            .unwrap();
+        assert_eq!(store.work_resumed("boss:a:p").unwrap(), Some(now));
+        store.keep_work_resumed("boss:a:p", later).unwrap();
+        assert_eq!(store.work_resumed("boss:a:p").unwrap(), Some(later));
+
+        assert_eq!(store.prune_plan_guard(now - Duration::days(1)).unwrap(), 0);
+        assert_eq!(
+            store.prune_plan_guard(now + Duration::seconds(1)).unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .plan_readings(&keys(&["login:a", "account:b"]))
+                .unwrap(),
+            [reading("login:a", 96.0, later)]
+        );
+        assert_eq!(
+            store
+                .prune_plan_guard(later + Duration::seconds(1))
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.work_resumed("boss:a:p").unwrap(), None);
     }
 
     /// Costs past the window go, except a scheduled job's, whose lifetime

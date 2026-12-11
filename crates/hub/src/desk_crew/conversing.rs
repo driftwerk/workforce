@@ -406,6 +406,11 @@ impl CrewHub {
                 return Err(why);
             }
         };
+        if let Some(why) = self.start_refused(c, tool, input).await {
+            let refused = Refused::new(Refusal::PastLimit, why);
+            self.record_refused(b, &w, &refused).await;
+            return Err(refused.into());
+        }
         let o = &b.oversight;
         let done = match verdict(allowed(level, &o.act, o.work.style, &w.acting), w.rules.as_ref()) {
             Allowed::Refuse(why) => Err(Refused::other(why.into_owned())),
@@ -448,6 +453,16 @@ impl CrewHub {
             self.record_refused(b, &w, refused).await;
         }
         done.map_err(String::from)
+    }
+
+    /// Why `tool` with `input` may not run for `c`'s boss now: it starts a
+    /// session while the plan is past the person's limit
+    /// ([`crate::boss::limit::Limits::start_refused`]).
+    async fn start_refused(&self, c: &Conversation, tool: &str, input: &Value) -> Option<String> {
+        let limits = self
+            .conversation_limits()
+            .filter(|_| starts_session(tool, input))?;
+        limits.start_refused(c).await
     }
 
     /// Does `w` for the boss `b`.
@@ -761,6 +776,16 @@ const DESK_REFUSES: &str = "Not done: Desk's own rules keep that from you, so it
 /// What the level table allows, weighed with Desk's own rules for the
 /// action (`rules`): what they keep the person's is a card, or refused,
 /// whatever the switches say.
+/// Whether the crew call `tool` with `input` starts a new session: taking
+/// on one the person runs starts none.
+fn starts_session(tool: &str, input: &Value) -> bool {
+    match tool {
+        "crew.start_session" | "crew.handoff" => true,
+        "crew.assign_ticket" => input["to"].get("newSession").is_some(),
+        _ => false,
+    }
+}
+
 fn verdict(allowed: Allowed, rules: Option<&Gate>) -> Allowed {
     match (allowed, rules) {
         (refused @ Allowed::Refuse(_), _) => refused,
