@@ -46,10 +46,12 @@ pub(crate) async fn ensure(
     let session = service
         .sessions
         .get_or_create(DESK_CHANNEL, person, agent)?;
-    let id: Uuid = session
-        .id
-        .parse()
-        .map_err(|_| eyre!("the boss's Desk DM {} has no id a conversation can take", session.id))?;
+    let id: Uuid = session.id.parse().map_err(|_| {
+        eyre!(
+            "the boss's Desk DM {} has no id a conversation can take",
+            session.id
+        )
+    })?;
     if !session.is_boss_conversation() {
         let mark = json!({
             "agent": key.agent,
@@ -103,10 +105,16 @@ pub(crate) async fn bring_classic(crew: &CrewHub, bosses: &Bosses, c: &Conversat
 /// Lifts the pause the boss's switch to classic left on `c`, now it runs as
 /// one conversation again; whether there was one.
 pub(crate) async fn switched_on(bosses: &Bosses, c: &Conversation) -> Result<bool> {
-    Ok(match c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config) {
-        true => bosses.store.resume(c.id, &[PauseWhy::Config]).await?.is_some(),
-        false => false,
-    })
+    Ok(
+        match c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config) {
+            true => bosses
+                .store
+                .resume(c.id, &[PauseWhy::Config])
+                .await?
+                .is_some(),
+            false => false,
+        },
+    )
 }
 
 /// The person wrote to the boss of `key`: their Stop is lifted, and its
@@ -115,7 +123,12 @@ pub(crate) async fn person_spoke(bosses: &Bosses, key: &BossKey) -> Result<()> {
     let Some(c) = bosses.store.find(key).await? else {
         return Ok(());
     };
-    if bosses.store.resume(c.id, &[PauseWhy::Stop]).await?.is_some() {
+    if bosses
+        .store
+        .resume(c.id, &[PauseWhy::Stop])
+        .await?
+        .is_some()
+    {
         bosses.bus.kick(c.id).await;
     }
     Ok(())

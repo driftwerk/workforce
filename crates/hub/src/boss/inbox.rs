@@ -60,7 +60,11 @@ fn entry(number: usize, n: &Notice, tz: Tz) -> String {
             "{number}. {at} · the person wrote to you{again}:\n{}",
             n.notice.text
         ),
-        kind => format!("{number}. {at} · {}{again}\n{}", kind.as_str(), n.notice.text),
+        kind => format!(
+            "{number}. {at} · {}{again}\n{}",
+            kind.as_str(),
+            n.notice.text
+        ),
     }
 }
 
@@ -126,8 +130,14 @@ mod tests {
             said.find(HEAD).unwrap(),
         );
         assert!(list < notices, "the list comes before the notices");
-        assert!(said.contains("1. 14:02 · turn_end\nTicket 3 finished."), "{said}");
-        assert!(said.contains(&format!("2. 14:02 · watch_end {AGAIN}")), "{said}");
+        assert!(
+            said.contains("1. 14:02 · turn_end\nTicket 3 finished."),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("2. 14:02 · watch_end {AGAIN}")),
+            "{said}"
+        );
         assert!(
             said.contains("3. 14:02 · the person wrote to you:\nLeave the export alone."),
             "{said}"

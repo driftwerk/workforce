@@ -401,7 +401,10 @@ async fn a_failing_read_is_tried_again_later_and_the_watch_stays_open() {
     let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
     let c = sams(store.as_ref()).await;
     let w = open(store.as_ref(), &c, 5).await;
-    let poller = Poller::new(Bosses::local(Arc::clone(&store)), Fake::new(|_| failed("502")));
+    let poller = Poller::new(
+        Bosses::local(Arc::clone(&store)),
+        Fake::new(|_| failed("502")),
+    );
     poller.pass().await.unwrap();
     let kept = &store.watches(c.id).await.unwrap()[0];
     assert_eq!((kept.id, kept.failures), (w.id, 1));

@@ -13,6 +13,7 @@ use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
 use super::*;
+use crate::boss::bus::LocalBus;
 use crate::boss::store::postgres::PostgresBossStore;
 use crate::boss::BossKey;
 use crate::desk_crew::tests::{eventually, hook, hook_url, new_session, overseeing, PERSON};
@@ -441,13 +442,20 @@ async fn bossed(
     store: &Arc<dyn BossStore>,
     oversight: &str,
 ) -> (Arc<CrewHub>, workforce_desk::Desk, Uuid) {
+    bossed_on(dir, pool, store, oversight, Arc::new(LocalBus::default())).await
+}
+
+/// [`bossed`], its notices' conversations woken on `bus`.
+async fn bossed_on(
+    dir: &std::path::Path,
+    pool: PostgresPool,
+    store: &Arc<dyn BossStore>,
+    oversight: &str,
+    bus: Arc<dyn crate::boss::BossBus>,
+) -> (Arc<CrewHub>, workforce_desk::Desk, Uuid) {
     let (_overseer, crew, d, _llm) = overseeing(dir, pool, "ok", oversight, &[]).await;
     d.store()
-        .notice_bosses_with(Arc::new(DeskNotices::new(
-            &crew,
-            Arc::clone(store),
-            Arc::new(crate::boss::bus::LocalBus::default()),
-        )));
+        .notice_bosses_with(Arc::new(DeskNotices::new(&crew, Arc::clone(store), bus)));
     let c = store
         .ensure(Uuid::new_v4(), &BossKey::main(BOSS, PERSON))
         .await
@@ -466,6 +474,102 @@ async fn notices(store: &Arc<dyn BossStore>, conversation: Uuid) -> Vec<NewNotic
         .into_iter()
         .map(|n| n.notice)
         .collect()
+}
+
+/// A conversing boss's conversation is its Desk DM, made once however
+/// often it is readied, marked imported once and owed its list whole only
+/// when something came across; and the classic crew runs no turn of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversing_boss_s_conversation_is_its_dm_and_the_classic_crew_leaves_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, _llm) = overseeing(dir.path(), pool, "ok", CONVERSING, &[]).await;
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        let o = crew.overseer_named(BOSS).unwrap().1;
+        assert!(
+            crate::boss::conversation::ensure(&crew, &bosses, &overseer, &o)
+                .await
+                .unwrap()
+                .is_none(),
+            "no one has a Desk conversation with it yet"
+        );
+        let dm = overseer
+            .sessions
+            .get_or_create(workforce_common::channels::DESK_CHANNEL, PERSON, BOSS)
+            .unwrap();
+
+        let c = crate::boss::conversation::ensure(&crew, &bosses, &overseer, &o)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.id.to_string(), dm.id, "the conversation is the DM");
+        assert_eq!(c.key, BossKey::main(BOSS, PERSON));
+        assert!(overseer
+            .sessions
+            .get(&dm.id)
+            .unwrap()
+            .unwrap()
+            .is_boss_conversation());
+        let again = crate::boss::conversation::ensure(&crew, &bosses, &overseer, &o)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.id, c.id);
+
+        crate::boss::conversation::bring_classic(&crew, &bosses, &c)
+            .await
+            .unwrap();
+        let brought = store.conversation(c.id).await.unwrap().unwrap();
+        let first = brought.imported_at.expect("marked imported");
+        assert!(!brought.reseed, "nothing came across, so nothing is owed");
+        crate::boss::conversation::bring_classic(&crew, &bosses, &brought)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.conversation(c.id).await.unwrap().unwrap().imported_at,
+            Some(first),
+            "marked once"
+        );
+
+        assert!(!crew.runs_classic(BOSS), "its turns are its runner's");
+    })
+    .await;
+}
+
+/// A notice wakes its conversation once it is committed, so the runner
+/// that reads it on the kick finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_kicks_its_conversation_once_written() {
+    with_stores(|pool, store| async move {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Arc::new(LocalBus::default());
+        let mut kicks = bus.kicks().await.unwrap();
+        let (_crew, d, conversation) =
+            bossed_on(dir.path(), pool, &store, CONVERSING, Arc::clone(&bus) as _).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let url = hook_url(dir.path(), s.id).await;
+        hook(
+            &url,
+            json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+        )
+        .await;
+        hook(
+            &url,
+            json!({"hook_event_name": "Stop", "last_assistant_message": "Done."}),
+        )
+        .await;
+        let kicked = tokio::time::timeout(std::time::Duration::from_secs(20), kicks.next())
+            .await
+            .expect("a kick")
+            .unwrap();
+        assert_eq!(kicked, conversation);
+        assert!(
+            !notices(&store, conversation).await.is_empty(),
+            "what the kick wakes for is there to read"
+        );
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

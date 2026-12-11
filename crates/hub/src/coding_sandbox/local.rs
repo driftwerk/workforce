@@ -137,7 +137,9 @@ struct LocalSandbox {
 }
 
 fn hub_home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }
 
 /// A workspace materialised by someone else (a workflow worktree) as a
@@ -176,7 +178,12 @@ impl LocalSandbox {
     /// write the workdir, so a link there must not carry the hub, which does
     /// these reads and writes, anywhere else.
     fn path(&self, path: &Path) -> Result<PathBuf> {
-        within(&self.workdir, path, std::slice::from_ref(&self.workdir), &self.roots())
+        within(
+            &self.workdir,
+            path,
+            std::slice::from_ref(&self.workdir),
+            &self.roots(),
+        )
     }
 
     /// The real location of `path` under [`Self::kept_roots`].
@@ -471,15 +478,30 @@ mod tests {
         assert_eq!(sandbox.size_of(&path).await.unwrap(), None);
         assert_eq!(sandbox.read_bytes(&path, 10).await.unwrap(), None);
         sandbox.write_bytes(&path, &bytes).await.unwrap();
-        assert_eq!(sandbox.size_of(&path).await.unwrap(), Some(bytes.len() as u64));
+        assert_eq!(
+            sandbox.size_of(&path).await.unwrap(),
+            Some(bytes.len() as u64)
+        );
         assert_eq!(
             sandbox.read_bytes(&path, bytes.len()).await.unwrap(),
             Some(bytes.clone())
         );
-        assert!(sandbox.read_bytes(&path, 10).await.is_err(), "past its most");
-        assert!(sandbox.read_bytes(&home.join(".profile"), 100).await.is_err());
-        assert!(sandbox.write_bytes(&home.join(".profile"), b"x").await.is_err());
-        assert_eq!(std::fs::read_to_string(home.join(".profile")).unwrap(), "secret");
+        assert!(
+            sandbox.read_bytes(&path, 10).await.is_err(),
+            "past its most"
+        );
+        assert!(sandbox
+            .read_bytes(&home.join(".profile"), 100)
+            .await
+            .is_err());
+        assert!(sandbox
+            .write_bytes(&home.join(".profile"), b"x")
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(home.join(".profile")).unwrap(),
+            "secret"
+        );
     }
 
     /// Through the sandbox's own commands, as a remote worker's are run:
@@ -504,8 +526,13 @@ mod tests {
             .map(|i| (i % 253) as u8)
             .collect();
 
-        assert_eq!(super::super::size_by_exec(&sandbox, &path).await.unwrap(), None);
-        super::super::write_by_exec(&sandbox, &path, &bytes).await.unwrap();
+        assert_eq!(
+            super::super::size_by_exec(&sandbox, &path).await.unwrap(),
+            None
+        );
+        super::super::write_by_exec(&sandbox, &path, &bytes)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(
             super::super::read_by_exec(&sandbox, &path, bytes.len())
@@ -513,10 +540,14 @@ mod tests {
                 .unwrap(),
             Some(bytes.clone())
         );
-        assert!(super::super::read_by_exec(&sandbox, &path, 10).await.is_err());
-        assert!(super::super::write_by_exec(&sandbox, Path::new("/etc/x"), b"x")
+        assert!(super::super::read_by_exec(&sandbox, &path, 10)
             .await
             .is_err());
+        assert!(
+            super::super::write_by_exec(&sandbox, Path::new("/etc/x"), b"x")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

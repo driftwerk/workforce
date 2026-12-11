@@ -440,7 +440,11 @@ pub async fn tell_due(
 ) -> Result<Told> {
     let mut told = Told::default();
     let due = store.due_items(limit + skipping.len()).await?;
-    for item in due.into_iter().filter(|i| !skipping.contains(&i.id)).take(limit) {
+    for item in due
+        .into_iter()
+        .filter(|i| !skipping.contains(&i.id))
+        .take(limit)
+    {
         let Some(due_at) = item.due_at else { continue };
         match store
             .fire_due(item.id, due_at, &due_notice(&item, due_at))

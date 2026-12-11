@@ -160,7 +160,10 @@ fn runner(store: &Arc<dyn BossStore>, fake: &Arc<Fake>) -> Arc<Runner> {
 
 async fn conversation(store: &dyn BossStore) -> Conversation {
     store
-        .ensure(Uuid::new_v4(), &BossKey::main("desk", Uuid::new_v4().to_string()))
+        .ensure(
+            Uuid::new_v4(),
+            &BossKey::main("desk", Uuid::new_v4().to_string()),
+        )
         .await
         .unwrap()
 }
@@ -204,10 +207,16 @@ pub(super) async fn notices_are_given_oldest_first_and_done_once_kept(store: Arc
     assert_eq!(inputs.len(), 1, "one turn holds them all");
     let said = &inputs[0];
     assert!(said.starts_with(crate::desk_surface::CHECK_IN), "{said}");
-    assert!(said.contains("[Your work list, whole"), "a first turn is given its list: {said}");
+    assert!(
+        said.contains("[Your work list, whole"),
+        "a first turn is given its list: {said}"
+    );
     let at = |t: &str| said.find(t).unwrap();
     assert!(at("1. ") < at("first") && at("first") < at("second") && at("second") < at("third"));
-    assert!(store.pending(c.id, 10).await.unwrap().is_empty(), "all done");
+    assert!(
+        store.pending(c.id, 10).await.unwrap().is_empty(),
+        "all done"
+    );
     assert!(!said.contains("(again"), "{said}");
 }
 
@@ -227,7 +236,11 @@ pub(super) async fn what_arrives_mid_run_goes_into_the_running_turn(store: Arc<d
     fake.open();
     task.await.unwrap();
 
-    assert_eq!(fake.inputs().len(), 1, "no second turn: it was taken mid-run");
+    assert_eq!(
+        fake.inputs().len(),
+        1,
+        "no second turn: it was taken mid-run"
+    );
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
 }
 
@@ -253,13 +266,15 @@ pub(super) async fn a_codex_boss_is_given_what_came_mid_run_once_its_run_ends(
     let inputs = fake.inputs();
     assert_eq!(inputs.len(), 2, "the next turn has it");
     assert!(inputs[1].contains("PR #618 is green."), "{}", inputs[1]);
-    assert!(!inputs[1].contains("(again"), "never given before: {}", inputs[1]);
+    assert!(
+        !inputs[1].contains("(again"),
+        "never given before: {}",
+        inputs[1]
+    );
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
 }
 
-pub(super) async fn two_replicas_run_one_turn_and_give_no_notice_twice(
-    store: Arc<dyn BossStore>,
-) {
+pub(super) async fn two_replicas_run_one_turn_and_give_no_notice_twice(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let (one, two) = (Fake::new(&fleet, true, []), Fake::new(&fleet, true, []));
     let (a, b) = (runner(&store, &one), runner(&store, &two));
@@ -289,9 +304,7 @@ pub(super) async fn two_replicas_run_one_turn_and_give_no_notice_twice(
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
 }
 
-pub(super) async fn a_turn_lost_with_its_replica_is_given_again_said_so(
-    store: Arc<dyn BossStore>,
-) {
+pub(super) async fn a_turn_lost_with_its_replica_is_given_again_said_so(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let (lost, next) = (Fake::new(&fleet, true, []), Fake::new(&fleet, true, []));
     let c = conversation(store.as_ref()).await;
@@ -308,8 +321,16 @@ pub(super) async fn a_turn_lost_with_its_replica_is_given_again_said_so(
 
     runner(&store, &next).woken(c.id).await.unwrap();
     let inputs = next.inputs();
-    assert_eq!(inputs.len(), 1, "the plan goes on on the replica that took it");
-    assert!(inputs[0].contains("(again: you may have seen this"), "{}", inputs[0]);
+    assert_eq!(
+        inputs.len(),
+        1,
+        "the plan goes on on the replica that took it"
+    );
+    assert!(
+        inputs[0].contains("(again: you may have seen this"),
+        "{}",
+        inputs[0]
+    );
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
 }
 
@@ -326,7 +347,11 @@ pub(super) async fn stop_pauses_and_keeps_the_notices_until_the_person_speaks(
     assert_eq!(paused.map(|p| p.why), Some(PauseWhy::Stop));
     notice(store.as_ref(), &c, "Ticket 2 finished.").await;
     r.woken(c.id).await.unwrap();
-    assert_eq!(fake.inputs().len(), 1, "a stopped conversation runs no turn");
+    assert_eq!(
+        fake.inputs().len(),
+        1,
+        "a stopped conversation runs no turn"
+    );
     assert_eq!(store.pending(c.id, 10).await.unwrap().len(), 2, "they wait");
 
     let bosses = Bosses {
@@ -340,12 +365,22 @@ pub(super) async fn stop_pauses_and_keeps_the_notices_until_the_person_speaks(
     let inputs = fake.inputs();
     assert_eq!(inputs.len(), 2);
     assert!(inputs[1].contains("Ticket 1") && inputs[1].contains("Ticket 2"));
-    assert!(store.conversation(c.id).await.unwrap().unwrap().pause.is_none());
+    assert!(store
+        .conversation(c.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .pause
+        .is_none());
 }
 
 pub(super) async fn the_list_is_given_again_after_a_compaction_only(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
-    let fake = Fake::new(&fleet, true, [Turn::Kept, Turn::Compacted, Turn::Kept, Turn::Kept]);
+    let fake = Fake::new(
+        &fleet,
+        true,
+        [Turn::Kept, Turn::Compacted, Turn::Kept, Turn::Kept],
+    );
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
     for n in 1..=4 {
@@ -377,17 +412,28 @@ pub(super) async fn failing_turns_back_off_say_so_once_and_say_when_back(
         let now = store.conversation(c.id).await.unwrap().unwrap();
         let pause = now.pause.unwrap();
         assert_eq!(pause.why, PauseWhy::Failing);
-        assert!(pause.until.unwrap() > Utc::now(), "a wait before the next try");
+        assert!(
+            pause.until.unwrap() > Utc::now(),
+            "a wait before the next try"
+        );
         assert_eq!(now.failures, n);
         r.woken(c.id).await.unwrap();
-        assert_eq!(fake.inputs().len(), n as usize, "nothing runs while it waits");
+        assert_eq!(
+            fake.inputs().len(),
+            n as usize,
+            "nothing runs while it waits"
+        );
         store.resume(c.id, &[PauseWhy::Failing]).await.unwrap();
     }
     assert_eq!(
         fake.said.lock().clone(),
         ["I'm failing to run: the plan's limit was reached"]
     );
-    assert_eq!(store.pending(c.id, 10).await.unwrap().len(), 1, "still owed");
+    assert_eq!(
+        store.pending(c.id, 10).await.unwrap().len(),
+        1,
+        "still owed"
+    );
 
     r.woken(c.id).await.unwrap();
     assert!(fake.inputs()[3].contains("(again"), "it may have been seen");

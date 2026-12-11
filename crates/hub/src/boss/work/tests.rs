@@ -446,10 +446,7 @@ pub(super) async fn a_due_item_comes_back_once(store: Arc<dyn BossStore>) {
     .await;
     assert!(ok);
     let item = titled(store.as_ref(), &c, "Check the deploy").await;
-    assert!(
-        told_due(&store).await.is_empty(),
-        "not before its time"
-    );
+    assert!(told_due(&store).await.is_empty(), "not before its time");
     tokio::time::sleep(wait).await;
 
     let (one, two) = tokio::join!(told_due(&store), told_due(&store));

@@ -47,16 +47,18 @@ impl BossBus for LocalBus {
     }
 
     async fn kicks(&self) -> Result<BoxStream<'static, Uuid>> {
-        Ok(futures::stream::unfold(self.0.subscribe(), |mut rx| async move {
-            loop {
-                match rx.recv().await {
-                    Ok(id) => return Some((id, rx)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
+        Ok(
+            futures::stream::unfold(self.0.subscribe(), |mut rx| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(id) => return Some((id, rx)),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
                 }
-            }
-        })
-        .boxed())
+            })
+            .boxed(),
+        )
     }
 }
 

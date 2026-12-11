@@ -43,7 +43,11 @@ pub enum Kept {
 
 /// Where `cli` keeps transcript `slot` of a round run in `sandbox`; `None`
 /// for a CLI whose transcripts aren't kept yet (Codex's, with local Codex).
-pub fn transcript_path(cli: CliKind, sandbox: &dyn CodingSandbox, slot: &EngineSlot) -> Option<PathBuf> {
+pub fn transcript_path(
+    cli: CliKind,
+    sandbox: &dyn CodingSandbox,
+    slot: &EngineSlot,
+) -> Option<PathBuf> {
     match cli {
         CliKind::ClaudeCode => Some(
             sandbox

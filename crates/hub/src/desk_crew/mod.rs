@@ -1264,7 +1264,8 @@ impl CrewHub {
                 .into_iter()
                 .find(|(s, _)| s.agent_id == service.agent_id)
                 .is_none_or(|(_, o)| {
-                    self.tooled.lock().get(id) == Some(&(o.scope, o.level.as_str().to_string(), o.runtime))
+                    self.tooled.lock().get(id)
+                        == Some(&(o.scope, o.level.as_str().to_string(), o.runtime))
                 })
         };
         let mut synced = self.synced.subscribe();

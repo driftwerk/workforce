@@ -65,7 +65,9 @@ pub(crate) trait Hands: Send + Sync {
 pub(crate) enum Ended {
     /// Answered: what it was given is done but the follow-ups it never
     /// took, by their external ids.
-    Kept { took: HashSet<String> },
+    Kept {
+        took: HashSet<String>,
+    },
     /// The person stopped it: the conversation pauses, its notices wait.
     Stopped,
     /// Not run to its end through no fault of its own: the DM stayed busy
@@ -290,7 +292,10 @@ impl Runner {
             Ended::Kept { took } => std::iter::once(&turn)
                 .chain(&gives.follow_ups)
                 .partition(|id| *id == &turn || took.contains(&external_id(id))),
-            _ => (Vec::new(), std::iter::once(&turn).chain(&gives.follow_ups).collect()),
+            _ => (
+                Vec::new(),
+                std::iter::once(&turn).chain(&gives.follow_ups).collect(),
+            ),
         };
         for id in settled {
             store.settle(c.id, id).await?;
@@ -304,9 +309,7 @@ impl Runner {
                 self.hands.keep_context(c, &after).await?;
                 store.set_reseed(c.id, after != mark).await?;
                 if store.succeeded(c.id).await? >= SAY_FAILING_AT {
-                    self.hands
-                        .say(c, "Back: I'm running again.".into())
-                        .await;
+                    self.hands.say(c, "Back: I'm running again.".into()).await;
                 }
             }
             Ended::Stopped => {

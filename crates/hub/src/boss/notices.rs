@@ -27,9 +27,9 @@ use workforce_desk::floor::Outcome;
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{PendingApproval, SessionView};
 
+use super::bus::BossBus;
 use super::store::postgres::record_in;
 use super::store::{NewNotice, NoticeKind};
-use super::bus::BossBus;
 use super::BossStore;
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;

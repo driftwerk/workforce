@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use parking_lot::Mutex;
-use uuid::Uuid;
 use serde_json::{json, Value};
+use uuid::Uuid;
 use workforce_agent::runner::InjectedMessage;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
@@ -155,8 +155,10 @@ impl Hands for HubHands {
         let (_, service, _) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
-        Ok(SessionTurnClaim::try_acquire(&service.sessions, &claim_key(c))?
-            .map(|claim| Box::new(claim) as Box<dyn Send + Sync>))
+        Ok(
+            SessionTurnClaim::try_acquire(&service.sessions, &claim_key(c))?
+                .map(|claim| Box::new(claim) as Box<dyn Send + Sync>),
+        )
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {

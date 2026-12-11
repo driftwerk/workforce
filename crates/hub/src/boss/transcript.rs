@@ -230,28 +230,44 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            store.transcript(c.id, CliKind::ClaudeCode).await.unwrap().is_none(),
+            store
+                .transcript(c.id, CliKind::ClaudeCode)
+                .await
+                .unwrap()
+                .is_none(),
             "the CLI left none: nothing is kept, and the turn stands"
         );
         let lines = b"{\"type\":\"assistant\"}\n".repeat(500);
         ran.write_bytes(&path, &lines).await.unwrap();
         assert_eq!(
-            keeper.keep(&session, CliKind::ClaudeCode, &slot, &ran).await.unwrap(),
+            keeper
+                .keep(&session, CliKind::ClaudeCode, &slot, &ran)
+                .await
+                .unwrap(),
             Kept::Kept
         );
 
         let fresh = Home::default();
-        assert!(keeper.restore(&session, CliKind::ClaudeCode, &slot, &fresh).await.unwrap());
+        assert!(keeper
+            .restore(&session, CliKind::ClaudeCode, &slot, &fresh)
+            .await
+            .unwrap());
         assert_eq!(fresh.read_bytes(&path, MOST).await.unwrap(), Some(lines));
 
         let other = EngineSlot::fresh();
         let empty = Home::default();
         assert!(
-            !keeper.restore(&session, CliKind::ClaudeCode, &other, &empty).await.unwrap(),
+            !keeper
+                .restore(&session, CliKind::ClaudeCode, &other, &empty)
+                .await
+                .unwrap(),
             "another transcript's copy is never put back as this one"
         );
         assert!(
-            !keeper.restore(&session, CliKind::Codex, &slot, &empty).await.unwrap(),
+            !keeper
+                .restore(&session, CliKind::Codex, &slot, &empty)
+                .await
+                .unwrap(),
             "Codex's aren't kept yet"
         );
     }
