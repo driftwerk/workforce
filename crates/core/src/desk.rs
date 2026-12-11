@@ -727,6 +727,15 @@ pub struct DeskMark {
     /// the reply stays, and Desk says what it answered is gone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered_deleted: bool,
+    /// The person's message to a boss that runs as one conversation: its
+    /// conversation is given it as a notice, so the model's history of the
+    /// session leaves this copy out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noticed: bool,
+    /// A boss's working note in its conversation, said between what it
+    /// tells the person: shown muted, and never notifies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note: bool,
 }
 
 /// How far a person has read a place: through `at`, the item seen last

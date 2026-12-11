@@ -155,6 +155,7 @@ async fn acme_boss(
             .overseer_for(&workforce_common::oversight::Scope::Group("acme".into()))
     })
     .await;
+    b.crew.tooled(&b.overseer).await;
     (b, o, vel9)
 }
 

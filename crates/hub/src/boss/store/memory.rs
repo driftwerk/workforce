@@ -10,7 +10,7 @@ use workforce_common::session::reassigned_channel;
 
 use super::{
     owned_by, BossStore, Conversation, NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause,
-    PauseWhy, Pausing, Transcript, Watch, WorkItem,
+    PauseWhy, Pausing, Tally, Transcript, Watch, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -475,6 +475,29 @@ impl BossStore for MemoryBossStore {
             .find(|n| n.seq == seq && n.notice.kind == NoticeKind::Asked && n.waited_at.is_none())
             .map(|n| n.waited_at = Some(now))
             .is_some())
+    }
+
+    async fn tally(&self, conversation: Uuid) -> Result<Tally> {
+        let rows = self.rows.lock();
+        let notices = |state: NoticeState| {
+            count(
+                rows.inbox
+                    .values()
+                    .filter(|n| n.notice.conversation == conversation && n.state == state)
+                    .count(),
+            )
+        };
+        Ok(Tally {
+            pending: notices(NoticeState::Pending),
+            given: notices(NoticeState::Given),
+            open_work: count(
+                rows.items
+                    .values()
+                    .filter(|i| i.conversation == conversation && i.state.is_open())
+                    .count(),
+            ),
+            open_watches: count(rows.open_watches(conversation).len()),
+        })
     }
 
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64> {

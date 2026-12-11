@@ -8,7 +8,7 @@ use eyre::{eyre, Result};
 use serde_json::json;
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::Oversight;
+use workforce_common::oversight::{Oversight, Runtime};
 use workforce_common::session::BOSS_KEY;
 
 use super::store::{Conversation, PauseWhy, Pausing};
@@ -23,7 +23,7 @@ const CLASSIC_SETTLES: Duration = Duration::from_secs(60);
 /// What a notice handed back to the classic boss says.
 const HANDED_BACK: &str = "handed back: its boss no longer runs this conversation";
 /// What the scope of a conversation set aside is marked with.
-const SET_ASIDE: &str = "#left-";
+pub(crate) const SET_ASIDE: &str = "#left-";
 
 /// The key of the conversation the boss `service`, overseeing as `o`, has
 /// with the person whose Desk this hub's is: the one resolver every source
@@ -112,7 +112,7 @@ pub(crate) async fn switched_off(bosses: &Bosses, c: &Conversation, left: bool) 
         store.pause(c.id, PauseWhy::Config, None).await?;
         store.owe_import(c.id).await?;
     }
-    if left && !c.key.scope.contains(SET_ASIDE) {
+    if left && !set_aside(c) {
         store
             .rescope(
                 c.id,
@@ -157,20 +157,25 @@ pub(crate) async fn bring_classic(crew: &CrewHub, bosses: &Bosses, c: &Conversat
     Ok(())
 }
 
-/// The person wrote to the boss of `key`: their Stop is lifted, and its
-/// conversation woken for what waited.
-pub(crate) async fn person_spoke(bosses: &Bosses, key: &BossKey) -> Result<()> {
-    let Some(c) = bosses.store.find(key).await? else {
-        return Ok(());
-    };
-    if bosses
-        .store
-        .resume(c.id, &[PauseWhy::Stop])
-        .await?
-        .is_some()
-    {
-        bosses.bus.kick(c.id).await;
-    }
+/// The boss of `c` and how it oversees, while it runs `c` as its one
+/// conversation: as one conversation, over the scope `c` is of.
+pub(crate) fn running(crew: &CrewHub, c: &Conversation) -> Option<(Arc<AgentService>, Oversight)> {
+    crew.overseer_named(&c.key.agent).filter(|(_, o)| {
+        o.runtime == Runtime::Conversation
+            && BossKey::of(&c.key.agent, &c.key.person, &o.scope).scope == c.key.scope
+    })
+}
+
+/// Whether `c` is a conversation set aside, its boss having left its scope.
+pub(crate) fn set_aside(c: &Conversation) -> bool {
+    c.key.scope.contains(SET_ASIDE)
+}
+
+/// The person wrote to the boss of `c`: their Stop is lifted, and `c` is
+/// woken for what waits.
+pub(crate) async fn person_spoke(bosses: &Bosses, c: &Conversation) -> Result<()> {
+    bosses.store.resume(c.id, &[PauseWhy::Stop]).await?;
+    bosses.bus.kick(c.id).await;
     Ok(())
 }
 

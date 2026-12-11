@@ -1925,12 +1925,13 @@ async fn a_plan_the_plan_limit_holds_is_said_paused_once_and_said_going_on() {
 /// The person's answer to a plan-limit ask is Desk's to act on, never the
 /// boss's: Keep leaves the limit and says when the plan goes on by itself;
 /// a raise is kept as their limit and lets the plan go on at once; a raise
-/// to what the limit already is changes nothing.
+/// to what the limit already is, once the plan is held past it again,
+/// changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plan_limit_ask_is_answered_by_desk_keep_or_raise() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, d, _login, id) = limit_held(dir.path(), pool, 93.0).await;
+        let (overseer, crew, d, login, id) = limit_held(dir.path(), pool, 93.0).await;
         let ask = || async {
             d.plan(id)
                 .await
@@ -1993,6 +1994,11 @@ async fn a_plan_limit_ask_is_answered_by_desk_keep_or_raise() {
             "the answer never reached the boss"
         );
 
+        // A plan-limit ask on a plan going on lapses: the stale one is asked
+        // once the limit holds the plan again.
+        read_at(&overseer, &login, 97.0);
+        let held_again = limit_ask(&d, id, Some(raised.id)).await;
+        assert_eq!(held_again.1, ["Raise to 100%", "Keep"]);
         let workforce_desk::open_item_store::Opened::New(stale) =
             d.store().item_open(&raise("stale")).await.unwrap()
         else {

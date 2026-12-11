@@ -299,9 +299,10 @@ fn sanitize_speaker_label(name: &str) -> String {
     }
 }
 
-/// The stored transcript as the model replays it: system rows dropped, tool
-/// rows rendered as user-role text, the last row skipped (it becomes the
-/// `task`), empty rows dropped and same-role neighbours merged.
+/// The stored transcript as the model replays it: system rows dropped, and
+/// the person's words a boss's conversation is given as notices, tool rows
+/// rendered as user-role text, the last row skipped (it becomes the `task`),
+/// empty rows dropped and same-role neighbours merged.
 ///
 /// Given the same rows and viewer, a later turn's output begins with this
 /// turn's bytes; only appending rows extends it, and a tool rendering flips
@@ -327,7 +328,7 @@ pub fn build_prior_messages_reading<'m>(
 ) -> Vec<LlmMessage> {
     let filtered: Vec<&SessionMessage> = messages
         .iter()
-        .filter(|m| m.role != MessageRole::System)
+        .filter(|m| m.role != MessageRole::System && !m.desk.as_ref().is_some_and(|d| d.noticed))
         .collect();
 
     // Skip the last message (the just-added user message — it becomes the `task`)
@@ -4995,6 +4996,25 @@ pub mod tests {
         ];
         let out = build_prior_messages(&history, None);
         assert_eq!(first_text(&out[0]), "legacy row");
+    }
+
+    #[test]
+    fn build_prior_messages_leaves_out_the_persons_words_a_boss_is_given_as_notices() {
+        let noticed = SessionMessage {
+            desk: Some(workforce_common::channels::desk::DeskMark {
+                noticed: true,
+                ..Default::default()
+            }),
+            ..user_msg_with_trust("leave the export alone", None)
+        };
+        let history = vec![
+            user_msg_with_trust("earlier", None),
+            noticed,
+            user_msg_with_trust("[Desk check-in] the person wrote to you", None),
+        ];
+        let out = build_prior_messages(&history, None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(first_text(&out[0]), "earlier");
     }
 
     fn actor_user_msg(content: &str, actor: &str) -> SessionMessage {

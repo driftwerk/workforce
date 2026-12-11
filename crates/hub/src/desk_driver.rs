@@ -1264,6 +1264,11 @@ pub async fn mount(
         Arc::clone(state),
         Arc::clone(&crew),
     )));
+    // The banner over each of the person's boss conversations.
+    let app = app.merge(crate::gateway::hardened(crate::boss::state::routes(
+        Arc::clone(state),
+        Arc::clone(&crew),
+    )));
     let voice = Realtime::new(Arc::new(VaultKeys::new(state.vault.clone())));
     let app = app.merge(crate::gateway::hardened(crate::desk_connections::install(
         state,

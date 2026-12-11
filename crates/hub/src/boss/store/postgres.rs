@@ -13,7 +13,7 @@ use workforce_postgres::{
 
 use super::{
     owned_by, BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
-    NoticeState, Opened, Pause, PauseWhy, Pausing, Transcript, Watch, WatchKind, WorkItem,
+    NoticeState, Opened, Pause, PauseWhy, Pausing, Tally, Transcript, Watch, WatchKind, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -668,6 +668,30 @@ impl BossStore for PostgresBossStore {
             )
             .await?
             == 1)
+    }
+
+    async fn tally(&self, conversation: Uuid) -> Result<Tally> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT \
+                 (SELECT count(*) FROM inbox WHERE conversation = $1 AND state = 'pending'), \
+                 (SELECT count(*) FROM inbox WHERE conversation = $1 AND state = 'given'), \
+                 (SELECT count(*) FROM work_items WHERE conversation = $1 \
+                     AND state NOT IN ('done', 'dropped')), \
+                 (SELECT count(*) FROM watches WHERE conversation = $1 AND ended_at IS NULL)",
+                &[&conversation],
+            )
+            .await?;
+        let n = |i: usize| -> Result<u64> { Ok(u64::try_from(row.try_get::<_, i64>(i)?)?) };
+        Ok(Tally {
+            pending: n(0)?,
+            given: n(1)?,
+            open_work: n(2)?,
+            open_watches: n(3)?,
+        })
     }
 
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64> {
