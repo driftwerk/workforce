@@ -1042,10 +1042,17 @@ impl CrewHub {
         let defaulted = matches!(&decided, Some(Verdict::Allow(w)) if w == ACT_FULLY_ALLOWS);
         let prompt = match decided {
             Some(_) => None,
-            None => Some(
-                self.decision_prompt(boss, view, p, class, &decider.oversight)
-                    .await,
-            ),
+            None => {
+                // Left to the boss: one that runs as one conversation hears
+                // of it in its inbox too, while this call still decides it.
+                if let Some(notices) = self.conversation_notices() {
+                    notices.request_left(view, p, class, boss).await;
+                }
+                Some(
+                    self.decision_prompt(boss, view, p, class, &decider.oversight)
+                        .await,
+                )
+            }
         };
         // Asked at most twice.
         for prompt in std::iter::repeat_n(prompt.as_deref(), 2).flatten() {

@@ -292,7 +292,8 @@ fn question_key(subject: &str, kind: &str, mark: &str) -> String {
     format!("{kind}:{subject}:{}", crew::one_line(mark, 200))
 }
 
-pub(super) fn tracked(o: &Oversight, subject: &Party) -> bool {
+/// Whether `o`'s overseer keeps an eye on `subject`'s kind.
+pub(crate) fn tracked(o: &Oversight, subject: &Party) -> bool {
     match subject.kind {
         PartyKind::Agent => o.track.crew,
         PartyKind::Session => match subject.origin {

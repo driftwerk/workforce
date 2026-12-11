@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{Level, Oversight, Scope};
+use workforce_common::oversight::{Level, Oversight, Runtime, Scope};
 use workforce_common::settings::AgentWorkspaceConfig;
 use workforce_desk::crew::{By, Crew, CrewAgent, LiveTurn, Overseer, Party, Suggestion};
 use workforce_desk::floor::Need;
@@ -104,7 +104,7 @@ mod work;
 pub(crate) mod tests;
 
 pub(crate) use tools::schema as crew_schema;
-pub(crate) use watcher::reported;
+pub(crate) use watcher::{own, reported, tracked};
 
 pub(crate) use extras::mentions_for;
 pub use handover::{handover_channel, HANDOVER};
@@ -213,6 +213,9 @@ pub struct CrewHub {
     relayed: Mutex<relayed_decide::Outbox>,
     /// On a machine: its relayed bosses' homes' takes of their work.
     work_homes: Mutex<relayed_work::Homes>,
+    /// What the bosses that run as one conversation hear, once the hub
+    /// opened their store ([`crate::boss::notices`]).
+    conversation_notices: std::sync::OnceLock<Arc<crate::boss::notices::DeskNotices>>,
     /// On the Mac: its bosses' work on machines.
     work_away: Mutex<relayed_work::Away>,
     /// When the overseer's turns in its DM started, by session.
@@ -876,6 +879,7 @@ impl CrewHub {
             plan_turns_failed: Mutex::default(),
             waits_woken: Mutex::default(),
             keeping: decisions::Kept::default(),
+            conversation_notices: std::sync::OnceLock::new(),
             relayed: Mutex::default(),
             work_homes: Mutex::default(),
             work_away: Mutex::default(),
@@ -1091,6 +1095,28 @@ impl CrewHub {
         let mut list: Vec<(Arc<AgentService>, Oversight)> = by_scope.into_values().collect();
         list.sort_by(|(_, a), (_, b)| a.scope.group().cmp(&b.scope.group()));
         list
+    }
+
+    /// What the bosses that run as one conversation hear, once installed.
+    pub(crate) fn conversation_notices(&self) -> Option<&Arc<crate::boss::notices::DeskNotices>> {
+        self.conversation_notices.get()
+    }
+
+    /// Has the bosses that run as one conversation hear what `notices`
+    /// addresses to them.
+    pub(crate) fn notice_with(&self, notices: Arc<crate::boss::notices::DeskNotices>) {
+        if self.conversation_notices.set(notices).is_err() {
+            tracing::warn!("the bosses' notices were installed twice; the first stays");
+        }
+    }
+
+    /// The overseers that run as one conversation, and their settings, as
+    /// their configs say now ([`Self::overseeing`]).
+    pub(crate) fn conversing(&self) -> Vec<(Arc<AgentService>, Oversight)> {
+        self.overseeing()
+            .into_iter()
+            .filter(|(_, o)| o.runtime == Runtime::Conversation)
+            .collect()
     }
 
     /// The overseers and their settings ([`Self::overseeing`]), Desk told

@@ -2,9 +2,10 @@
 //! every change. A released charge keeps its row.
 
 use eyre::Result;
-use tokio_postgres::Row;
+use tokio_postgres::{GenericClient, Row};
 use uuid::Uuid;
 
+use crate::boss_notice::Noticed;
 use crate::charge::{Charge, How, ReleasedBy, Wheel};
 use crate::store::DeskStore;
 
@@ -41,35 +42,46 @@ pub(crate) fn released_by(text: &str) -> ReleasedBy {
     })
 }
 
+/// Writes `c` whole, new or changed, on `client`.
+async fn put_charge_on(client: &(impl GenericClient + Sync), c: &Charge) -> Result<()> {
+    client
+        .execute(
+            &format!(
+                "INSERT INTO charges ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                 ON CONFLICT (session) DO UPDATE SET group_id = EXCLUDED.group_id, \
+                 boss = EXCLUDED.boss, how = EXCLUDED.how, wheel = EXCLUDED.wheel, \
+                 wheel_since = EXCLUDED.wheel_since, since = EXCLUDED.since, \
+                 released_at = EXCLUDED.released_at, updated_at = EXCLUDED.updated_at, \
+                 released_by = EXCLUDED.released_by"
+            ),
+            &[
+                &c.session,
+                &c.group,
+                &c.boss,
+                &c.how.as_str(),
+                &c.wheel.as_str(),
+                &c.wheel_since,
+                &c.since,
+                &c.released_at,
+                &c.updated_at,
+                &c.released_by.map(ReleasedBy::as_str),
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
 impl DeskStore {
-    /// Writes `c` whole, new or changed.
+    /// Writes `c` whole, new or changed, with the notices it makes for
+    /// the bosses that hear of it.
     pub async fn put_charge(&self, c: &Charge) -> Result<()> {
-        let client = self.pool().get().await?;
-        client
-            .execute(
-                &format!(
-                    "INSERT INTO charges ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-                     ON CONFLICT (session) DO UPDATE SET group_id = EXCLUDED.group_id, \
-                     boss = EXCLUDED.boss, how = EXCLUDED.how, wheel = EXCLUDED.wheel, \
-                     wheel_since = EXCLUDED.wheel_since, since = EXCLUDED.since, \
-                     released_at = EXCLUDED.released_at, updated_at = EXCLUDED.updated_at, \
-                     released_by = EXCLUDED.released_by"
-                ),
-                &[
-                    &c.session,
-                    &c.group,
-                    &c.boss,
-                    &c.how.as_str(),
-                    &c.wheel.as_str(),
-                    &c.wheel_since,
-                    &c.since,
-                    &c.released_at,
-                    &c.updated_at,
-                    &c.released_by.map(ReleasedBy::as_str),
-                ],
-            )
-            .await?;
-        Ok(())
+        match self.addressed(Some(Noticed::Charge(c))).await {
+            None => put_charge_on(&**self.pool().get().await?, c).await,
+            Some(notices) => {
+                self.with_notices(&*notices, async |tx| put_charge_on(tx, c).await)
+                    .await
+            }
+        }
     }
 
     /// Every charge, released ones too.
