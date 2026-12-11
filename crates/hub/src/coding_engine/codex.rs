@@ -667,6 +667,8 @@ struct ConfigFile<'a> {
     history: History,
     #[serde(skip_serializing_if = "Option::is_none")]
     skills: Option<Skills>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents: Option<Agents>,
     shell_environment_policy: ShellEnvironmentPolicy,
     features: BTreeMap<&'static str, bool>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -681,6 +683,13 @@ struct History {
 #[derive(Debug, Serialize)]
 struct Skills {
     include_instructions: bool,
+}
+
+/// Whether a round may spawn agents of its own, whose threads and usage
+/// its rollout doesn't hold.
+#[derive(Debug, Serialize)]
+struct Agents {
+    enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -732,6 +741,7 @@ fn render_config(
         skills: (!coding).then_some(Skills {
             include_instructions: false,
         }),
+        agents: (!coding).then_some(Agents { enabled: false }),
         shell_environment_policy: ShellEnvironmentPolicy {
             inherit: if coding { "all" } else { "none" },
             ignore_default_excludes: coding,
@@ -3567,6 +3577,7 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
             parsed["skills"]["include_instructions"].as_bool(),
             Some(false)
         );
+        assert_eq!(parsed["agents"]["enabled"].as_bool(), Some(false));
         let features = parsed["features"].as_table().unwrap();
         for feature in [
             "shell_tool",
@@ -3591,6 +3602,7 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
             "project_doc_max_bytes",
             "include_permissions_instructions",
             "skills",
+            "agents",
             "model_instructions_file",
         ] {
             assert!(coding.get(kept).is_none(), "{kept}");
