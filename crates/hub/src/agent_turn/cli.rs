@@ -673,20 +673,24 @@ impl AgentTurnRig {
         }
 
         let kept = self.keeper_of(conversation);
-        let restored = match (
+        let (restored, afresh) = match (
             kept,
             conversation.and_then(|c| c.session.engine_slot(turn.cli.slot_key())),
         ) {
-            (Some((session, keeper)), Some(slot)) => {
+            (Some((session, keeper)), Some(slot)) => (
                 match transcript_file(turn.cli, sandbox.as_ref(), &slot, &self.data_dir) {
                     Some(file) => keeper
                         .restore(session, turn.cli, &slot, file.as_ref())
                         .await
                         .wrap_err("the conversation's transcript couldn't be put back")?,
                     None => false,
-                }
-            }
-            _ => false,
+                },
+                keeper
+                    .afresh(session, &task_text(&turn.task))
+                    .await
+                    .wrap_err("what the conversation is owed whole couldn't be read")?,
+            ),
+            _ => (false, None),
         };
         let mut transcript = Transcript::of(
             conversation,
@@ -701,7 +705,12 @@ impl AgentTurnRig {
         tally.injected.extend(follow_ups);
         let opening_of = |transcript: &Transcript, tally: &Tally, stopping: bool| {
             RoundInput::of(
-                opening(&turn.task, transcript, conversation),
+                afresh
+                    .iter()
+                    .filter(|_| !transcript.resume)
+                    .map(|text| ContentBlock::Text { text: text.clone() })
+                    .chain(opening(&turn.task, transcript, conversation))
+                    .collect(),
                 &tally.injected,
                 stopping,
                 turn.max_turns,
@@ -859,6 +868,17 @@ pub(crate) fn client_timeout(timeout: Duration) -> ClientTimeout {
         tool: client.saturating_sub(SELF_SERVE_APPROVAL_TIMEOUT),
         client,
     }
+}
+
+/// The words of `task`.
+fn task_text(task: &[ContentBlock]) -> String {
+    task.iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `wait` as a person reads it: whole minutes once it is a minute or more.

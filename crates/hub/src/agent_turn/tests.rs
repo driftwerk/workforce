@@ -4480,9 +4480,10 @@ async fn a_desk_hubs_codex_boss_runs_here_read_only_and_goes_on_in_its_kept_thre
         .turn_rig
         .get::<AgentTurnRig>()
         .unwrap()
-        .keep_transcripts_with(Arc::new(crate::boss::transcript::KeptTranscripts(
-            Arc::clone(&store),
-        )));
+        .keep_transcripts_with(Arc::new(crate::boss::transcript::KeptTranscripts {
+            store: Arc::clone(&store),
+            tz: chrono_tz::UTC,
+        }));
     let usage = |used: (u64, u64, u64)| {
         json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
             "input_tokens": used.0, "cached_input_tokens": used.1, "output_tokens": used.2

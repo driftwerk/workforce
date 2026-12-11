@@ -1,0 +1,167 @@
+//! §3.3 on a Claude Code turn: the conversation's transcript is put back
+//! from the store in a home that lost it, and resumed; when the kept copy
+//! is damaged, a fresh transcript is given what the conversation is owed
+//! whole in that same turn.
+
+use sha2::{Digest, Sha256};
+use workforce_common::session::{EngineSlot, BOSS_KEY};
+
+use super::*;
+use crate::agent_turn::tests::{claude_first, hub, Hub as Claude, ALICE};
+use crate::agent_turn::AgentTurnRig;
+use crate::boss::store::{Holder, ItemKind, Transcript};
+use crate::boss::transcript::KeptTranscripts;
+use crate::boss::work::WHOLE;
+use crate::hub_core::subscriptions::CliKind;
+
+/// A boss's conversation with Alice on Claude Code, one turn in, kept in
+/// `store`: its transcript `slot`, kept as `body` unless the copy is
+/// `damaged`, and "Ticket B" on its work list.
+async fn conversing_on_claude(
+    store: &Arc<dyn BossStore>,
+    body: &[u8],
+    damaged: bool,
+) -> (Claude, EngineSlot) {
+    let claude = hub(claude_first).await;
+    claude.claude_login(ALICE);
+    claude
+        .service
+        .turn_rig
+        .get::<AgentTurnRig>()
+        .expect("a CLI rig")
+        .keep_transcripts_with(Arc::new(KeptTranscripts {
+            store: Arc::clone(store),
+            tz: chrono_tz::UTC,
+        }));
+    claude.ask(ALICE, "Start on the export.").await.unwrap();
+    let agent = claude.service.agent_id.as_str().to_string();
+    let sessions = &claude.service.sessions;
+    let dm = sessions.get_or_create("web", ALICE, &agent).unwrap();
+    let slot = dm
+        .engine_slot(CliKind::ClaudeCode.slot_key())
+        .expect("its first turn's transcript");
+    sessions
+        .merge_metadata(
+            &dm.id,
+            serde_json::Map::from_iter([(
+                BOSS_KEY.to_string(),
+                json!({ "agent": agent, "person": ALICE, "scope": BossKey::MAIN, "runtime": "conversation" }),
+            )]),
+            &[],
+        )
+        .unwrap();
+    let c = store
+        .ensure(dm.id.parse().unwrap(), &BossKey::main(&agent, ALICE))
+        .await
+        .unwrap();
+    let turn = store.begin_turn(c.id).await.unwrap();
+    let now = Utc::now();
+    store
+        .add_item(&WorkItem {
+            id: Uuid::new_v4(),
+            conversation: c.id,
+            parent: None,
+            position: 0,
+            kind: ItemKind::Task,
+            title: "Ticket B".into(),
+            detail: String::new(),
+            state: ItemState::Doing,
+            holder: Holder::Boss,
+            ticket: None,
+            pr: None,
+            watch: None,
+            waits_on: None,
+            due_at: None,
+            due_told_at: None,
+            evidence: None,
+            source: None,
+            created_at: now,
+            updated_at: now,
+            done_at: None,
+        })
+        .await
+        .unwrap();
+    let sha256 = match damaged {
+        true => Sha256::digest(b"another transcript").to_vec(),
+        false => Sha256::digest(body).to_vec(),
+    };
+    store
+        .keep_transcript(&Transcript {
+            conversation: c.id,
+            engine: CliKind::ClaudeCode,
+            thread: slot.id.to_string(),
+            body: zstd::encode_all(body, 0).unwrap(),
+            sha256,
+            size: i64::try_from(body.len()).unwrap(),
+            turn,
+            kept_at: now,
+        })
+        .await
+        .unwrap();
+    (claude, slot)
+}
+
+/// Alice's next word to the boss, answered.
+async fn turn(claude: &Claude) {
+    claude.ask(ALICE, "What's next?").await.unwrap();
+}
+
+/// Where a local round's Claude Code reads the transcript `name`: in one of
+/// its projects under the hub's own home.
+fn put_back(name: &str) -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    std::fs::read_dir(crate::coding_sandbox::claude_projects(&home))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(name))
+        .find(|path| path.is_file())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_that_lost_the_transcript_is_given_it_back_and_the_turn_resumes_it() {
+    on_postgres(|_, kept| async move {
+        let body = b"{\"type\":\"user\"}\n".repeat(200);
+        let (claude, slot) = conversing_on_claude(&kept.store, &body, false).await;
+
+        turn(&claude).await;
+
+        let call = &claude.claude.calls()[1];
+        assert_eq!(call.flag("--resume"), Some(slot.id.to_string().as_str()));
+        let file =
+            put_back(&format!("{}.jsonl", slot.id)).expect("put back where Claude Code reads it");
+        let restored = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(restored, body);
+        assert!(!call.text().contains(WHOLE), "it holds its list");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_copy_starts_a_fresh_transcript_given_what_it_is_owed_in_that_turn() {
+    on_postgres(|_, kept| async move {
+        let (claude, slot) =
+            conversing_on_claude(&kept.store, b"{\"type\":\"user\"}\n", true).await;
+        claude.claude.script(
+            Some(2),
+            "echo 'No conversation found with session ID: gone' >&2\nexit 1\n",
+        );
+
+        turn(&claude).await;
+
+        let calls = claude.claude.calls();
+        assert_eq!(calls.len(), 3, "tried, then started afresh");
+        assert_eq!(
+            calls[1].flag("--resume"),
+            Some(slot.id.to_string().as_str())
+        );
+        assert!(!calls[1].text().contains(WHOLE));
+        assert!(!calls[2].has("--resume"));
+        let fresh = calls[2].text();
+        assert!(
+            fresh.contains(WHOLE) && fresh.contains("Ticket B"),
+            "{fresh}"
+        );
+    })
+    .await;
+}

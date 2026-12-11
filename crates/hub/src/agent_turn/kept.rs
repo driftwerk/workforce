@@ -34,6 +34,13 @@ pub trait TranscriptKeeper: Send + Sync {
         slot: &EngineSlot,
         file: &dyn TranscriptFile,
     ) -> Result<Kept>;
+
+    /// What a fresh transcript opens with, besides its catch-up, when
+    /// `session`'s conversation lost the one it had: what it is owed whole,
+    /// unless `task` gives it already.
+    async fn afresh(&self, _session: &Session, _task: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

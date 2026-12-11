@@ -26,6 +26,7 @@ fn conversation(pause: Option<(PauseWhy, Option<DateTime<Utc>>)>) -> Conversatio
             at: now(),
             until,
         }),
+        beneath: None,
         go_on_until: None,
         failures: 0,
         last_failure: None,
