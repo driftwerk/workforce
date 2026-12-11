@@ -1429,9 +1429,9 @@ async fn a_question_its_boss_leaves_unanswered_goes_to_the_person_once_across_re
 
 /// What its boss answered before the bound never goes to the person: an
 /// ask on the line, or the question a turn ended on, once the boss's word
-/// went to it. While the person's prompt keeps a session's questions
-/// theirs, nothing is looked past; after, the one the boss left goes, once,
-/// as the person's to answer.
+/// went to it, whoever has its questions. While the person's prompt keeps
+/// a session's questions theirs, the one the boss left waits; after, it
+/// goes, once, as the person's to answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_answered_in_time_is_never_the_persons_and_one_left_is_given_once() {
     with_stores(|pool, store| async move {
@@ -1501,11 +1501,8 @@ async fn a_question_answered_in_time_is_never_the_persons_and_one_left_is_given_
             .collect();
         assert_eq!(
             open,
-            turns
-                .iter()
-                .map(|s| Some(format!("session:{}", s.id)))
-                .collect(),
-            "the answered ask is looked past; the person's prompts keep the turns' for later"
+            [Some(format!("session:{}", turns[1].id))].into(),
+            "what the boss answered is looked past; the person's prompt keeps the one left for later"
         );
 
         tokio::time::sleep(minutes(35)).await;
