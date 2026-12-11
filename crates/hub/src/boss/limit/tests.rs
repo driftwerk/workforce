@@ -1,0 +1,495 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use parking_lot::Mutex;
+use uuid::Uuid;
+use workforce_common::persistence::SqliteStore;
+use workforce_common::settings::BudgetConfig;
+use workforce_common::telemetry::TelemetryStore;
+use workforce_common::usage::{Window, SEVEN_DAY};
+use workforce_common::work_use::{Work, WorkClass, WorkUseRow};
+use workforce_core::budget::{Budget, Standing};
+
+use super::*;
+use crate::boss::store::{MemoryBossStore, NoticeState};
+use crate::boss::BossKey;
+use crate::cost_governor::{Ceilings, Verdict};
+use crate::hub_core::plan_guard::PlanGuard;
+
+const PERSON: &str = "kingsley";
+
+/// The person's settings on Desk: their limit, and whether their bosses
+/// keep coordinating past it, when they said.
+struct Settings {
+    pause_at: f64,
+    coordinate_past: Option<bool>,
+}
+
+impl Ceilings for Settings {
+    fn budgets(&self, _: &str) -> Vec<Budget> {
+        Vec::new()
+    }
+    fn held(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn stand(&self, _: &str, _: Vec<Standing>, _: bool) -> Verdict {
+        Verdict::Proceed
+    }
+    fn plan_pause_at(&self) -> Option<f64> {
+        Some(self.pause_at)
+    }
+    fn plan_coordinate_past(&self) -> Option<bool> {
+        self.coordinate_past
+    }
+}
+
+/// What every replica told the person, together.
+#[derive(Default)]
+struct Told {
+    said: Mutex<Vec<String>>,
+    cards: Mutex<Vec<String>>,
+    closed: Mutex<usize>,
+}
+
+impl Told {
+    fn said(&self) -> Vec<String> {
+        self.said.lock().clone()
+    }
+}
+
+/// One hub replica: its own governor and plan guard, on the install's one
+/// usage store and boss store.
+struct Replica {
+    governor: crate::cost_governor::CostGovernor,
+    login: Login,
+    spent: Mutex<Option<DateTime<Utc>>>,
+    store: Arc<dyn BossStore>,
+    told: Arc<Told>,
+}
+
+impl Replica {
+    fn guard(&self) -> &Arc<PlanGuard> {
+        self.governor.plan_guard()
+    }
+}
+
+#[async_trait]
+impl Hub for Replica {
+    async fn conversations(&self) -> Vec<Conversation> {
+        self.store.of_person(PERSON).await.unwrap()
+    }
+
+    async fn reading(&self, c: &Conversation) -> Option<Reading> {
+        Some(reading_of(
+            &self.governor,
+            c,
+            "Desk",
+            Some(&self.login),
+            *self.spent.lock(),
+            3,
+        ))
+    }
+
+    async fn say(&self, _: &Conversation, text: String) {
+        self.told.said.lock().push(text);
+    }
+
+    async fn ask_go_on(&self, _: &Conversation, key: String, _: String) {
+        let mut cards = self.told.cards.lock();
+        if !cards.contains(&key) {
+            cards.push(key);
+        }
+    }
+
+    async fn close_go_on(&self, _: &Conversation) {
+        *self.told.closed.lock() += 1;
+    }
+
+    fn release(&self, _: &Conversation, work: &Work) {
+        self.guard().release(&work.key);
+    }
+
+    fn timezone(&self) -> Tz {
+        chrono_tz::UTC
+    }
+}
+
+/// An install: one usage store, one boss store and one login, the
+/// person's settings, and what its replicas told them.
+struct Install {
+    usage: Arc<dyn TelemetryStore>,
+    store: Arc<dyn BossStore>,
+    token: String,
+    cfg: BudgetConfig,
+    settings: Option<(f64, Option<bool>)>,
+    told: Arc<Told>,
+}
+
+impl Install {
+    fn new(store: Arc<dyn BossStore>, settings: Option<(f64, Option<bool>)>) -> Self {
+        Self {
+            usage: Arc::new(SqliteStore::in_memory().unwrap()),
+            store,
+            token: format!("limit-{}", Uuid::new_v4().simple()),
+            cfg: BudgetConfig::default(),
+            settings,
+            told: Arc::default(),
+        }
+    }
+
+    fn replica(&self) -> (Arc<Replica>, Arc<Limits>) {
+        let guard = Arc::new(PlanGuard::new());
+        guard.keep_in(Arc::clone(&self.usage));
+        let governor = crate::cost_governor::CostGovernor::new(
+            Arc::clone(&self.usage),
+            self.cfg.clone(),
+            chrono_tz::UTC,
+        )
+        .with_plan_guard(guard);
+        if let Some((pause_at, coordinate_past)) = self.settings {
+            governor.use_ceilings(Arc::new(Settings {
+                pause_at,
+                coordinate_past,
+            }));
+        }
+        let replica = Arc::new(Replica {
+            governor,
+            login: crate::hub_core::logins::test_support::claude_login(&self.token),
+            spent: Mutex::new(None),
+            store: Arc::clone(&self.store),
+            told: Arc::clone(&self.told),
+        });
+        let limits = Limits::new(Arc::clone(&self.store), replica.clone());
+        (replica, limits)
+    }
+
+    async fn conversation(&self) -> Conversation {
+        self.store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap()
+    }
+
+    async fn now(&self, id: Uuid) -> Conversation {
+        self.store.conversation(id).await.unwrap().unwrap()
+    }
+
+    async fn limit_notices(&self, id: Uuid) -> Vec<String> {
+        self.store
+            .pending(id, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.notice.kind == NoticeKind::Limit)
+            .map(|n| n.notice.text)
+            .collect()
+    }
+}
+
+fn weekly(used: f64) -> Window {
+    Window {
+        used_percent: used,
+        resets_at: Some(Utc::now() + chrono::Duration::days(2)),
+        minutes: SEVEN_DAY,
+    }
+}
+
+fn read(replica: &Replica, used: f64) {
+    replica
+        .guard()
+        .observe(&replica.login, &[weekly(used)], Utc::now());
+}
+
+fn memory() -> Arc<dyn BossStore> {
+    Arc::new(MemoryBossStore::default())
+}
+
+#[tokio::test]
+async fn coordinating_past_the_limit_is_on_by_default_and_said_once_without_a_model() {
+    assert!(workforce_common::settings::PlanGuardConfig::default().coordinate_past);
+    let install = Install::new(memory(), None);
+    let (a, limits) = install.replica();
+    assert!(a.governor.coordinates_past(), "on by default");
+    let c = install.conversation().await;
+    read(&a, 96.0);
+
+    let Round::Run(work) = limits.before_round(&c).await.unwrap() else {
+        panic!("the boss's turn runs past the limit");
+    };
+    assert_eq!(work.class, WorkClass::Coordination);
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("Your weekly Claude plan is at 96% (your limit is 90%)."), "{}", said[0]);
+    assert!(said[0].contains("3 sessions, 0 watches"), "{}", said[0]);
+    assert!(said[0].contains("won't start new work"), "{}", said[0]);
+    assert!(said[0].contains("the plan resets"), "{}", said[0]);
+    assert_eq!(install.told.cards.lock().len(), 1, "a go-on card");
+    let notices = install.limit_notices(c.id).await;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("crew.start refuses them"), "{}", notices[0]);
+
+    let refused = limits.start_refused(&c).await.expect("crew.start is refused");
+    assert!(refused.starts_with("Your weekly Claude plan is at 96%, past the person's 90% limit for starting new work. Ask the person, or wait until "), "{refused}");
+
+    let (b, again) = install.replica();
+    read(&b, 97.0);
+    assert!(matches!(again.before_round(&c).await.unwrap(), Round::Run(_)));
+    assert!(again.sweep().await.is_empty());
+    assert!(matches!(limits.before_round(&c).await.unwrap(), Round::Run(_)));
+    assert_eq!(install.told.said().len(), 1, "told once across replicas and rounds");
+    assert_eq!(install.limit_notices(c.id).await.len(), 1);
+
+    let job = Work::job("desk", "j1", "email check");
+    assert!(
+        matches!(
+            workforce_common::work_use::sync_within_opt(Some(job), || a.governor.preflight_on(
+                "desk",
+                Some(PERSON),
+                crate::cost_governor::OnPlan {
+                    login: Some(&a.login)
+                }
+            )),
+            Admission::Waits(_)
+        ),
+        "other background work still waits at the limit"
+    );
+}
+
+#[tokio::test]
+async fn under_the_limit_nothing_is_said_or_refused() {
+    let install = Install::new(memory(), Some((95.0, None)));
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    read(&a, 60.0);
+    assert!(matches!(limits.before_round(&c).await.unwrap(), Round::Run(_)));
+    assert!(limits.start_refused(&c).await.is_none());
+    assert!(install.told.said().is_empty());
+    assert!(install.limit_notices(c.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn with_the_setting_off_it_pauses_as_asked_and_is_back_once_when_under() {
+    let install = Install::new(memory(), Some((95.0, Some(false))));
+    let (a, limits) = install.replica();
+    let (b, other) = install.replica();
+    let c = install.conversation().await;
+    read(&a, 96.0);
+
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+    assert_eq!(other.before_round(&c).await.unwrap(), Round::Held);
+    let pause = install.now(c.id).await.pause.expect("paused");
+    assert_eq!(pause.why, PauseWhy::Limit);
+    assert!(pause.until.is_some_and(|u| u > Utc::now()), "until the window lapses");
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("Your weekly Claude plan is at 96% (your limit), so I've paused, as you asked. 3 sessions keep running with nobody steering them, and 0 watches keep recording what happens; nothing is lost. I'll pick up when usage is under your limit or at the reset, "), "{}", said[0]);
+    assert!(said[0].ends_with(", or say \"go on\"."), "{}", said[0]);
+    assert_eq!(install.told.cards.lock().len(), 1);
+
+    let kept = NewNotice {
+        conversation: c.id,
+        kind: NoticeKind::TurnEnd,
+        source: "desk".into(),
+        about: None,
+        dedupe: "turn-1".into(),
+        text: "Ticket 3 finished".into(),
+        at: Utc::now(),
+    };
+    assert!(install.store.record(&kept).await.unwrap().is_some());
+    assert!(limits.sweep().await.is_empty(), "still over");
+
+    read(&b, 40.0);
+    let (one, two) = tokio::join!(limits.sweep(), other.sweep());
+    assert_eq!(one.len() + two.len(), 1, "lifted by one replica");
+    assert!(install.now(c.id).await.pause.is_none());
+    let said = install.told.said();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(
+        said[1],
+        "Back: your weekly Claude plan is at 40% again. I'm picking up what came in while I was paused."
+    );
+    assert!(*install.told.closed.lock() >= 1, "its card closed");
+    let pending = install.store.pending(c.id, 100).await.unwrap();
+    assert!(pending
+        .iter()
+        .any(|n| n.notice.dedupe == "turn-1" && n.state == NoticeState::Pending));
+    assert!(install
+        .limit_notices(c.id)
+        .await
+        .iter()
+        .any(|t| t.starts_with("You're running again after a pause (limit)")));
+    assert!(matches!(limits.before_round(&c).await.unwrap(), Round::Run(_)));
+}
+
+#[tokio::test]
+async fn going_on_lifts_the_start_refusal_and_a_limit_pause() {
+    let install = Install::new(memory(), Some((95.0, Some(false))));
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    read(&a, 96.0);
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+
+    let card = install.told.cards.lock()[0].clone();
+    let options = vec![GO_ON.to_string()];
+    assert_eq!(go_on_of(&card, &options, " go on "), Some(c.id));
+    assert_eq!(go_on_of(&card, &options, "Keep"), None);
+    assert_eq!(go_on_of("ask:none:x", &options, GO_ON), None);
+
+    let said = limits.go_on(c.id).await.unwrap();
+    assert!(said.starts_with("Going on: new work starts past your limit until "), "{said}");
+    let c = install.now(c.id).await;
+    assert!(c.pause.is_none());
+    assert!(c.go_on_until.is_some_and(|u| u > Utc::now()));
+    assert!(limits.start_refused(&c).await.is_none());
+    let Round::Run(work) = limits.before_round(&c).await.unwrap() else {
+        panic!("it runs once the person said go on");
+    };
+    assert!(work.allowed.past_limit(Utc::now()));
+    let told = install.told.said();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].starts_with("Back: going on past your limit until "), "{}", told[1]);
+    assert!(install
+        .limit_notices(c.id)
+        .await
+        .iter()
+        .any(|t| t.starts_with("The person said go on")));
+}
+
+async fn a_spent_plan_pauses_until_its_reset_and_is_back_once(store: Arc<dyn BossStore>) {
+    let install = Install::new(store, Some((95.0, None)));
+    let (a, limits) = install.replica();
+    let (b, other) = install.replica();
+    let c = install.conversation().await;
+    let reset = Utc::now() + chrono::Duration::milliseconds(300);
+    *a.spent.lock() = Some(reset);
+    *b.spent.lock() = Some(reset);
+
+    let (one, two) = tokio::join!(limits.before_round(&c), other.before_round(&c));
+    assert_eq!((one.unwrap(), two.unwrap()), (Round::Held, Round::Held));
+    let pause = install.now(c.id).await.pause.expect("paused");
+    assert_eq!(pause.why, PauseWhy::Plan);
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("I've hit your plan's limit. Paused until "), "{}", said[0]);
+    assert!(install.told.cards.lock().is_empty(), "going on can't lift a spent plan");
+    assert!(limits.sweep().await.is_empty(), "not reset yet");
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    *a.spent.lock() = None;
+    *b.spent.lock() = None;
+    let (one, two) = tokio::join!(limits.sweep(), other.sweep());
+    assert_eq!(one.into_iter().chain(two).collect::<Vec<_>>(), vec![c.id]);
+    let said = install.told.said();
+    assert_eq!(
+        said.iter().filter(|s| s.starts_with("Back")).count(),
+        1,
+        "{said:?}"
+    );
+    assert_eq!(
+        said[1],
+        "Back: your plan reset. I'm picking up what came in while I was paused."
+    );
+    assert!(install.now(c.id).await.pause.is_none());
+}
+
+#[tokio::test]
+async fn a_spent_plan_pauses_until_its_reset_and_is_back_once_in_memory() {
+    a_spent_plan_pauses_until_its_reset_and_is_back_once(memory()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spent_plan_pauses_until_its_reset_and_is_back_once_on_postgres() {
+    use crate::boss::store::postgres::PostgresBossStore;
+    workforce_postgres::test_support::with_test_pool(PostgresBossStore::build_pool, |pool| async {
+        let store = PostgresBossStore::with_pool(pool).await.unwrap();
+        a_spent_plan_pauses_until_its_reset_and_is_back_once(Arc::new(store)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_runaway_stops_a_coordinating_boss_until_the_person_says_go_on_on_any_replica() {
+    let mut install = Install::new(memory(), Some((95.0, None)));
+    install.cfg.plan.runaway_turns_per_hour = 2;
+    let (a, limits) = install.replica();
+    let (_, other) = install.replica();
+    let c = install.conversation().await;
+    read(&a, 96.0);
+    let work = Work::coordination("desk", PERSON, "Desk");
+    for _ in 0..10 {
+        install
+            .usage
+            .record_work_use(&WorkUseRow::turn(&work, Some(PERSON), Some("claude"), Utc::now()))
+            .unwrap();
+    }
+
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+    assert_eq!(
+        install.now(c.id).await.pause.map(|p| p.why),
+        Some(PauseWhy::Runaway),
+        "never exempt from the runaway check"
+    );
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("I've stopped myself: "), "{}", said[0]);
+    assert!(said[0].ends_with("Say \"go on\" when you want me back."), "{}", said[0]);
+    assert!(other.sweep().await.is_empty(), "only the person lifts a runaway");
+
+    other.go_on(c.id).await.unwrap();
+    let c = install.now(c.id).await;
+    assert!(c.pause.is_none());
+    assert!(
+        matches!(limits.before_round(&c).await.unwrap(), Round::Run(_)),
+        "the replica that stopped it lets it go too"
+    );
+    assert!(matches!(other.before_round(&c).await.unwrap(), Round::Run(_)));
+    assert!(
+        a.guard().stop_of(&work.key, Utc::now()).is_none(),
+        "its stop is let go of where it was made"
+    );
+    assert_eq!(
+        install
+            .told
+            .said()
+            .iter()
+            .filter(|s| s.starts_with("Back: going on, as you said."))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_spent_budget_pauses_and_says_so() {
+    let mut install = Install::new(memory(), None);
+    install.cfg.enabled = true;
+    install.cfg.agent_daily_usd = 0.000_001;
+    let (_, limits) = install.replica();
+    let c = install.conversation().await;
+    install
+        .usage
+        .record_cost(&workforce_common::persistence::CostRecord {
+            agent_id: "desk".into(),
+            cost_usd: 1.0,
+            ..workforce_common::persistence::CostRecord::default()
+        })
+        .unwrap();
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+    assert_eq!(
+        install.now(c.id).await.pause.map(|p| p.why),
+        Some(PauseWhy::Budget)
+    );
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("I've paused: "), "{}", said[0]);
+}
+
+#[test]
+fn a_cards_key_names_its_conversation() {
+    let id = Uuid::new_v4();
+    assert_eq!(card_of(&card_key(id, "limit:123")), Some(id));
+    assert_eq!(card_of("runaway:boss:x:1"), None);
+    assert!(card_key(id, "x").starts_with(&cards_of(id)));
+}

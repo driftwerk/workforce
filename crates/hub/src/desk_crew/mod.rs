@@ -56,7 +56,7 @@ mod held;
 mod hold;
 mod idle;
 mod inside;
-mod items;
+pub(crate) mod items;
 mod left;
 mod line;
 mod logins;
@@ -70,7 +70,7 @@ mod orchestrator;
 mod own_settings;
 mod picture;
 mod plan;
-mod plan_limit;
+pub(crate) mod plan_limit;
 mod plan_watch;
 mod preferences;
 mod read_only;
@@ -216,6 +216,9 @@ pub struct CrewHub {
     /// What the bosses that run as one conversation hear, once the hub
     /// opened their store ([`crate::boss::notices`]).
     conversation_notices: std::sync::OnceLock<Arc<crate::boss::notices::DeskNotices>>,
+    /// The plan limit and budget of the bosses that run as one
+    /// conversation, once the hub opened their store ([`crate::boss::limit`]).
+    conversation_limits: std::sync::OnceLock<Arc<crate::boss::limit::Limits>>,
     /// On the Mac: its bosses' work on machines.
     work_away: Mutex<relayed_work::Away>,
     /// When the overseer's turns in its DM started, by session.
@@ -880,6 +883,7 @@ impl CrewHub {
             waits_woken: Mutex::default(),
             keeping: decisions::Kept::default(),
             conversation_notices: std::sync::OnceLock::new(),
+            conversation_limits: std::sync::OnceLock::new(),
             relayed: Mutex::default(),
             work_homes: Mutex::default(),
             work_away: Mutex::default(),
@@ -1100,6 +1104,18 @@ impl CrewHub {
     /// What the bosses that run as one conversation hear, once installed.
     pub(crate) fn conversation_notices(&self) -> Option<&Arc<crate::boss::notices::DeskNotices>> {
         self.conversation_notices.get()
+    }
+
+    /// The limits of the bosses that run as one conversation, once installed.
+    pub(crate) fn conversation_limits(&self) -> Option<&Arc<crate::boss::limit::Limits>> {
+        self.conversation_limits.get()
+    }
+
+    /// Holds the bosses that run as one conversation to `limits`.
+    pub(crate) fn limit_with(&self, limits: Arc<crate::boss::limit::Limits>) {
+        if self.conversation_limits.set(limits).is_err() {
+            tracing::warn!("the bosses' limits were installed twice; the first stays");
+        }
     }
 
     /// Has the bosses that run as one conversation hear what `notices`

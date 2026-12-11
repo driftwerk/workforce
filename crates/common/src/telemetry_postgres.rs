@@ -2847,6 +2847,77 @@ impl TelemetryStore for PostgresTelemetryStore {
         )
     }
 
+    fn keep_plan_reading(&self, reading: &crate::usage::PlanReading) -> Result<()> {
+        let windows = serde_json::to_value(&reading.windows)?;
+        self.block_on(async move {
+            self.pool
+                .get()
+                .await?
+                .execute(
+                    "INSERT INTO plan_readings (key, plan, windows, observed_at) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (key) DO UPDATE SET plan = EXCLUDED.plan, windows = EXCLUDED.windows,
+                         observed_at = EXCLUDED.observed_at
+                     WHERE EXCLUDED.observed_at > plan_readings.observed_at",
+                    &[&reading.key, &reading.plan.as_str(), &windows, &reading.at],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn plan_readings(&self, keys: &[String]) -> Result<Vec<crate::usage::PlanReading>> {
+        self.block_on(async move {
+            let rows = self
+                .pool
+                .get()
+                .await?
+                .query(
+                    "SELECT key, plan, windows, observed_at FROM plan_readings WHERE key = ANY($1)",
+                    &[&keys],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|r| {
+                    Some(crate::usage::PlanReading {
+                        key: r.get(0),
+                        plan: crate::usage::PlanKind::parse(r.get(1))?,
+                        windows: serde_json::from_value(r.get(2)).ok()?,
+                        at: r.get(3),
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn keep_work_resumed(&self, work: &str, at: DateTime<Utc>) -> Result<()> {
+        self.block_on(async move {
+            self.pool
+                .get()
+                .await?
+                .execute(
+                    "INSERT INTO work_resumes (work, resumed_at) VALUES ($1, $2)
+                     ON CONFLICT (work) DO UPDATE SET resumed_at = EXCLUDED.resumed_at
+                     WHERE EXCLUDED.resumed_at > work_resumes.resumed_at",
+                    &[&work, &at],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn work_resumed(&self, work: &str) -> Result<Option<DateTime<Utc>>> {
+        self.block_on(async move {
+            Ok(self
+                .pool
+                .get()
+                .await?
+                .query_opt("SELECT resumed_at FROM work_resumes WHERE work = $1", &[&work])
+                .await?
+                .map(|r| r.get(0)))
+        })
+    }
+
     fn metered_spend(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<MeteredSpend>> {
         self.block_on(async move {
             let conn = self.pool.get().await?;

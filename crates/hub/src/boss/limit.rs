@@ -1,0 +1,524 @@
+//! The plan limit and the budget as a boss conversation meets them (DW-868
+//! §10): never silent.
+//!
+//! A boss's turns coordinate what already runs, so they run in the
+//! [`WorkClass::Coordination`](workforce_common::work_use::WorkClass) class:
+//! past the person's plan limit they go on while "Keep coordinating past my
+//! background limit" is on, and new sessions are refused. Off, the
+//! conversation pauses there. A spent plan, a spent budget and a runaway
+//! pause it whatever the setting. Each crossing, pause and return is said to
+//! the person by the hub at once, with no model call, and recorded as a
+//! `limit` notice for the boss. What is said once across every replica is
+//! decided by the store: a notice recorded new, a pause made, a pause lifted.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use eyre::{eyre, Result};
+use uuid::Uuid;
+use workforce_common::work_use::{self, Allowed, Work};
+
+use super::store::{
+    BossStore, Conversation, ItemKind, ItemState, NewNotice, NoticeKind, Pause, PauseWhy, Pausing,
+};
+use crate::cost_governor::{Admission, CostGovernor, OnPlan};
+use crate::desk_crew::plan_limit::at_time;
+use crate::hub_core::logins::resolve::Login;
+use crate::hub_core::plan_guard::{plan_words, points, Held};
+
+pub mod desk;
+#[cfg(test)]
+mod tests;
+
+/// The one answer a go-on card offers.
+pub const GO_ON: &str = "Go on";
+
+/// Where these notices come from ([`NewNotice::source`]).
+const SOURCE: &str = "hub";
+
+/// How a go-on card's key begins, before its conversation.
+const CARD_PREFIX: &str = "boss-limit:";
+
+/// Where a conversation's boss stands, as the hub reads it before a round.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    /// What its turns run within: its coordination, with the person's "go
+    /// on" in [`Allowed::past_limit_until`](workforce_common::work_use::Allowed).
+    pub work: Work,
+    /// The cost governor's word on its next turn.
+    pub admitted: Admission,
+    /// Its plan past the person's limit, whatever the setting.
+    pub held: Option<Held>,
+    /// Every route it could run on is spent until then.
+    pub spent_until: Option<DateTime<Utc>>,
+    /// The sessions it runs that are starting or working.
+    pub running: usize,
+}
+
+/// Where `c`'s boss, called `name`, stands on `governor` for its next turn
+/// on `login` (`None`: not on a plan), every route spent until
+/// `spent_until`, with `running` sessions starting or working.
+pub fn reading_of(
+    governor: &CostGovernor,
+    c: &Conversation,
+    name: &str,
+    login: Option<&Login>,
+    spent_until: Option<DateTime<Utc>>,
+    running: usize,
+) -> Reading {
+    let (agent, person) = (c.key.agent.as_str(), c.key.person.as_str());
+    let work = Work::coordination(agent, person, name).allowing(Allowed {
+        past_limit_until: c.go_on_until,
+        ..Allowed::default()
+    });
+    let admitted = work_use::sync_within_opt(Some(work.clone()), || {
+        governor.preflight_on(agent, Some(person), OnPlan { login })
+    });
+    Reading {
+        work,
+        admitted,
+        held: login.and_then(|l| governor.plan_holds(l, Utc::now())),
+        spent_until,
+        running,
+    }
+}
+
+/// The hub's side of a conversation's limits: who its boss is now, where it
+/// stands, and how the person is told.
+#[async_trait]
+pub trait Hub: Send + Sync {
+    /// The conversations whose boss runs as one now.
+    async fn conversations(&self) -> Vec<Conversation>;
+    /// Where `c`'s boss stands now; `None` once it is gone.
+    async fn reading(&self, c: &Conversation) -> Option<Reading>;
+    /// Tells `c`'s person `text`.
+    async fn say(&self, c: &Conversation, text: String);
+    /// Asks `c`'s person, once per `key`, whether it goes on.
+    async fn ask_go_on(&self, c: &Conversation, key: String, text: String);
+    /// Closes `c`'s go-on cards: what they asked about is over.
+    async fn close_go_on(&self, c: &Conversation);
+    /// Lets `work` go on after a runaway stop, on every replica.
+    fn release(&self, c: &Conversation, work: &Work);
+    fn timezone(&self) -> Tz;
+}
+
+/// What the conversation does with its next round.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Round {
+    /// Runs it, within this work.
+    Run(Work),
+    /// Doesn't: it is paused, and that was said.
+    Held,
+}
+
+/// A pause a reading calls for.
+#[derive(Debug, Clone, PartialEq)]
+struct Hold {
+    why: PauseWhy,
+    until: Option<DateTime<Utc>>,
+    /// The person may lift it with a go-on card.
+    card: bool,
+}
+
+/// The pause `r` calls for, if any: a spent plan first, then a runaway, a
+/// spent budget, and the person's limit where the setting holds it there.
+fn hold(r: &Reading) -> Option<Hold> {
+    let pause = |why, until, card| Some(Hold { why, until, card });
+    if let Some(until) = r.spent_until {
+        return pause(PauseWhy::Plan, Some(until), false);
+    }
+    match &r.admitted {
+        Admission::Proceed | Admission::Warn(_) => None,
+        Admission::Stopped { .. } => pause(PauseWhy::Runaway, None, true),
+        Admission::Deny(_) | Admission::Held(_) => pause(PauseWhy::Budget, None, false),
+        Admission::Waits(_) => pause(PauseWhy::Limit, r.held.as_ref().map(|h| h.until), true),
+    }
+}
+
+/// Whether `pause`, a limit's, is over by `r` at `now`: a spent plan once
+/// its reset passed and no route is spent; the person's limit once the
+/// governor lets the turn run; a budget once it is no longer spent. A
+/// runaway lifts only by the person's word.
+fn lifts(pause: &Pause, r: &Reading, now: DateTime<Utc>) -> bool {
+    match pause.why {
+        PauseWhy::Plan => pause.until.is_none_or(|u| u <= now) && r.spent_until.is_none(),
+        PauseWhy::Limit => !matches!(r.admitted, Admission::Waits(_)),
+        PauseWhy::Budget => !matches!(r.admitted, Admission::Deny(_) | Admission::Held(_)),
+        _ => false,
+    }
+}
+
+/// The limits' pauses: those [`Limits::sweep`] lifts, and the person's
+/// word on a runaway.
+pub const PAUSES: [PauseWhy; 4] = [
+    PauseWhy::Plan,
+    PauseWhy::Limit,
+    PauseWhy::Budget,
+    PauseWhy::Runaway,
+];
+
+/// "Your weekly Claude plan is at 96%".
+fn plan_now(held: &Held) -> String {
+    let says = held.standing.says();
+    let mut chars = says.chars();
+    chars
+        .next()
+        .map_or(says.clone(), |c| c.to_uppercase().chain(chars).collect())
+}
+
+/// "3 sessions", "1 watch".
+fn count(n: usize, one: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    }
+}
+
+/// What the boss's own work list has next: the first open goal or task.
+fn next_up(items: &[super::store::WorkItem]) -> Option<&str> {
+    items
+        .iter()
+        .find(|i| matches!(i.kind, ItemKind::Goal | ItemKind::Task) && i.state == ItemState::Open)
+        .map(|i| i.title.as_str())
+}
+
+/// What the person is told as the plan crosses their limit and the boss
+/// keeps coordinating.
+fn crossed_words(
+    held: &Held,
+    running: usize,
+    watches: usize,
+    next: Option<&str>,
+    now: DateTime<Utc>,
+    tz: Tz,
+) -> String {
+    let next = next.map_or_else(String::new, |n| format!(" Next up: {n}."));
+    format!(
+        "{} (your limit is {}). I'm still coordinating what's running ({}, {}) but won't start new work.{next} Raise the limit or say \"go on\" to continue; the plan resets {}.",
+        plan_now(held),
+        points(held.threshold),
+        count(running, "session"),
+        count(watches, "watch"),
+        at_time(held.until, now, tz)
+    )
+}
+
+/// What the person is told as `hold` pauses the conversation.
+fn paused_words(
+    hold: &Hold,
+    r: &Reading,
+    watches: usize,
+    now: DateTime<Utc>,
+    tz: Tz,
+) -> String {
+    let unsteered = format!(
+        "{} keep running with nobody steering them, and {} keep recording what happens; nothing is lost.",
+        count(r.running, "session"),
+        count(watches, "watch")
+    );
+    let why = match &r.admitted {
+        Admission::Stopped { why, .. }
+        | Admission::Deny(why)
+        | Admission::Held(why)
+        | Admission::Waits(why) => why.as_str(),
+        Admission::Proceed | Admission::Warn(_) => "",
+    };
+    match (hold.why, &r.held) {
+        (PauseWhy::Plan, held) => format!(
+            "I've hit {} limit. Paused until {}. {unsteered} I'll act on it when I'm back.",
+            held.as_ref().map_or_else(
+                || "your plan's".to_string(),
+                |h| format!("your {} plan's", plan_words(h.standing.plan))
+            ),
+            hold.until
+                .map_or_else(|| "it resets".into(), |u| at_time(u, now, tz))
+        ),
+        (PauseWhy::Runaway, _) => format!(
+            "I've stopped myself: {why} {unsteered} Say \"go on\" when you want me back."
+        ),
+        (PauseWhy::Budget, _) => format!(
+            "I've paused: {why} {unsteered} I'll pick up once the budget allows my turns again."
+        ),
+        (_, Some(held)) => format!(
+            "{} (your limit), so I've paused, as you asked. {unsteered} I'll pick up when usage is under your limit or at the reset, {}, or say \"go on\".",
+            plan_now(held),
+            at_time(held.until, now, tz)
+        ),
+        (_, None) => format!("I've paused, as you asked: {why} {unsteered}"),
+    }
+}
+
+/// What the person is told as `pause` lifts, by where the boss stands now.
+fn back_words(pause: &Pause, r: Option<&Reading>, now: DateTime<Utc>, tz: Tz) -> String {
+    let why = match pause.why {
+        PauseWhy::Plan => "your plan reset".to_string(),
+        PauseWhy::Budget => "the budget allows my turns again".to_string(),
+        PauseWhy::Runaway => "going on, as you said".to_string(),
+        _ => match r {
+            Some(r) if r.work.allowed.past_limit(now) => format!(
+                "going on past your limit until {}, as you said",
+                r.work
+                    .allowed
+                    .past_limit_until
+                    .map_or_else(String::new, |u| at_time(u, now, tz))
+            ),
+            Some(r) => match &r.held {
+                Some(held) => format!("{} again", plan_now(held)),
+                None => "your plan is under your limit again".to_string(),
+            },
+            None => "your plan is under your limit again".to_string(),
+        },
+    };
+    format!("Back: {why}. I'm picking up what came in while I was paused.")
+}
+
+/// Why a new session isn't started past the person's limit.
+fn refusal_words(held: &Held, now: DateTime<Utc>, tz: Tz) -> String {
+    format!(
+        "{}, past the person's {} limit for starting new work. Ask the person, or wait until {}.",
+        plan_now(held),
+        points(held.threshold),
+        at_time(held.until, now, tz)
+    )
+}
+
+/// The `limit` notice of the plan crossing the person's limit: one per
+/// window that crosses it.
+fn crossing(conversation: Uuid, held: &Held, now: DateTime<Utc>, tz: Tz) -> NewNotice {
+    notice(
+        conversation,
+        format!(
+            "limit:{}:{}:{}",
+            held.standing.plan.as_str(),
+            held.standing.window_minutes,
+            held.until.timestamp()
+        ),
+        format!(
+            "{}, past the person's {} limit. Keep coordinating what runs: answer, watch, merge, close. Don't start new sessions: crew.start refuses them until {}, unless the person says go on. They've been told.",
+            plan_now(held),
+            points(held.threshold),
+            at_time(held.until, now, tz)
+        ),
+        now,
+    )
+}
+
+/// The `limit` notice of `pause` lifting.
+fn back(conversation: Uuid, pause: &Pause, now: DateTime<Utc>, tz: Tz) -> NewNotice {
+    notice(
+        conversation,
+        format!("limit-back:{}", pause.at.timestamp_micros()),
+        format!(
+            "You're running again after a pause ({}) from {}. Sessions ran with nobody steering them meanwhile: look at them with crew.sessions before you act.",
+            pause.why.as_str(),
+            at_time(pause.at, now, tz)
+        ),
+        now,
+    )
+}
+
+fn notice(conversation: Uuid, dedupe: String, text: String, at: DateTime<Utc>) -> NewNotice {
+    NewNotice {
+        conversation,
+        kind: NoticeKind::Limit,
+        source: SOURCE.into(),
+        about: None,
+        dedupe,
+        text,
+        at,
+    }
+}
+
+/// The key of `conversation`'s go-on card about `what`.
+fn card_key(conversation: Uuid, what: &str) -> String {
+    format!("{CARD_PREFIX}{conversation}:{what}")
+}
+
+/// The prefix every go-on card of `conversation` is keyed under.
+fn cards_of(conversation: Uuid) -> String {
+    format!("{CARD_PREFIX}{conversation}:")
+}
+
+/// The conversation a go-on card keyed `key` is about.
+pub fn card_of(key: &str) -> Option<Uuid> {
+    key.strip_prefix(CARD_PREFIX)?.split_once(':')?.0.parse().ok()
+}
+
+/// Whether `answer`, one of `options`, is "go on" to the card keyed `key`:
+/// its conversation, when it is.
+pub fn go_on_of(key: &str, options: &[String], answer: &str) -> Option<Uuid> {
+    let answer = answer.trim();
+    options
+        .iter()
+        .any(|o| o.trim().eq_ignore_ascii_case(answer) && answer.eq_ignore_ascii_case(GO_ON))
+        .then(|| card_of(key))
+        .flatten()
+}
+
+/// A hub's boss conversations' limits.
+pub struct Limits {
+    store: Arc<dyn BossStore>,
+    hub: Arc<dyn Hub>,
+}
+
+impl Limits {
+    pub fn new(store: Arc<dyn BossStore>, hub: Arc<dyn Hub>) -> Arc<Self> {
+        Arc::new(Self { store, hub })
+    }
+
+    /// Before each round of `c`, unpaused: its turn runs within the work
+    /// this returns, else it is paused now and that was said. A crossing of
+    /// the person's limit is told to them and to the boss once.
+    pub async fn before_round(&self, c: &Conversation) -> Result<Round> {
+        match self.hub.reading(c).await {
+            Some(r) => self.weigh(c, r).await,
+            None => Ok(Round::Held),
+        }
+    }
+
+    async fn weigh(&self, c: &Conversation, r: Reading) -> Result<Round> {
+        let (now, tz) = (Utc::now(), self.hub.timezone());
+        let crossed = match &r.held {
+            Some(held) => self
+                .store
+                .record(&crossing(c.id, held, now, tz))
+                .await?
+                .is_some(),
+            None => false,
+        };
+        let watches = self.store.watches(c.id).await?.len();
+        if let Some(h) = hold(&r) {
+            if self.store.pause(c.id, h.why, h.until).await? == Pausing::Paused {
+                let text = paused_words(&h, &r, watches, now, tz);
+                if h.card {
+                    let what = format!("{}:{}", h.why.as_str(), now.timestamp_micros());
+                    self.hub
+                        .ask_go_on(c, card_key(c.id, &what), text.clone())
+                        .await;
+                }
+                self.hub.say(c, text).await;
+            }
+            return Ok(Round::Held);
+        }
+        if let (true, Some(held)) = (crossed, &r.held) {
+            let items = self.store.items(c.id, true).await?;
+            let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
+            if !r.work.allowed.past_limit(now) {
+                let what = held.until.timestamp().to_string();
+                self.hub
+                    .ask_go_on(c, card_key(c.id, &what), text.clone())
+                    .await;
+            }
+            self.hub.say(c, text).await;
+        }
+        Ok(Round::Run(r.work))
+    }
+
+    /// Why `c`'s boss may not start a new session now: its plan is past the
+    /// person's limit and they didn't say go on.
+    pub async fn start_refused(&self, c: &Conversation) -> Option<String> {
+        let r = self.hub.reading(c).await?;
+        let now = Utc::now();
+        r.held
+            .filter(|_| !r.work.allowed.past_limit(now))
+            .map(|held| refusal_words(&held, now, self.hub.timezone()))
+    }
+
+    /// Lifts `c`'s pause when it is for one of `whys`: the person and the
+    /// boss are told it is back, by whichever replica lifted it. Whether it
+    /// did.
+    pub async fn lift(&self, c: &Conversation, whys: &[PauseWhy]) -> Result<bool> {
+        let Some(pause) = self.store.resume(c.id, whys).await? else {
+            return Ok(false);
+        };
+        let (now, tz) = (Utc::now(), self.hub.timezone());
+        self.hub.close_go_on(c).await;
+        self.store.record(&back(c.id, &pause, now, tz)).await?;
+        let r = self.hub.reading(c).await;
+        self.hub.say(c, back_words(&pause, r.as_ref(), now, tz)).await;
+        Ok(true)
+    }
+
+    /// The person said go on to conversation `id`: it starts new sessions
+    /// past their limit until the window holding it lapses, and a pause for
+    /// their limit or a runaway lifts. What they are told.
+    pub async fn go_on(&self, id: Uuid) -> Result<String> {
+        let c = self
+            .store
+            .conversation(id)
+            .await?
+            .ok_or_else(|| eyre!("no boss conversation {id}"))?;
+        let r = self
+            .hub
+            .reading(&c)
+            .await
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        let (now, tz) = (Utc::now(), self.hub.timezone());
+        let until = r.held.as_ref().map(|h| h.until);
+        if let Some(until) = until {
+            self.store.go_on(id, Some(until)).await?;
+            self.store
+                .record(&notice(
+                    id,
+                    format!("limit-go-on:{}", until.timestamp()),
+                    format!(
+                        "The person said go on: start new sessions past their plan limit until {}.",
+                        at_time(until, now, tz)
+                    ),
+                    now,
+                ))
+                .await?;
+        }
+        if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Runaway) {
+            self.hub.release(&c, &r.work);
+        }
+        let c = self.store.conversation(id).await?.unwrap_or(c);
+        let lifted = self
+            .lift(&c, &[PauseWhy::Limit, PauseWhy::Runaway])
+            .await?;
+        Ok(match (until, lifted) {
+            (Some(until), _) => format!(
+                "Going on: new work starts past your limit until {}.",
+                at_time(until, now, tz)
+            ),
+            (None, true) => "Going on.".into(),
+            (None, false) => "Nothing holds it now.".into(),
+        })
+    }
+
+    /// Weighs every conversation not paused, so a crossing is told even
+    /// while it is idle and the go-on cards of a plan back under the limit
+    /// close, and lifts each limit's pause that is over; the conversations
+    /// lifted, to be woken.
+    pub async fn sweep(&self) -> Vec<Uuid> {
+        let now = Utc::now();
+        let mut lifted = Vec::new();
+        for c in self.hub.conversations().await {
+            let Some(r) = self.hub.reading(&c).await else {
+                continue;
+            };
+            let swept = match &c.pause {
+                None => {
+                    let under = r.held.is_none();
+                    let weighed = self.weigh(&c, r).await.map(|_| ());
+                    if under {
+                        self.hub.close_go_on(&c).await;
+                    }
+                    weighed
+                }
+                Some(p) if lifts(p, &r, now) => self.lift(&c, &[p.why]).await.map(|up| {
+                    if up {
+                        lifted.push(c.id);
+                    }
+                }),
+                Some(_) => Ok(()),
+            };
+            if let Err(e) = swept {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss conversation's limits couldn't be weighed");
+            }
+        }
+        lifted
+    }
+}

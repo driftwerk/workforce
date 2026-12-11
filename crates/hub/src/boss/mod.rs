@@ -1,6 +1,8 @@
 //! The boss as one continuous agent conversation per [`BossKey`] (DW-868).
 
 #[cfg(feature = "postgres")]
+pub mod limit;
+#[cfg(feature = "postgres")]
 pub mod notices;
 pub mod store;
 pub mod work;

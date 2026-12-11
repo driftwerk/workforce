@@ -3255,6 +3255,42 @@ pub(crate) async fn route_login(
     service: &AgentService,
     model: Option<&str>,
 ) -> Option<crate::hub_core::logins::resolve::Login> {
+    let route = route_kinds(service, model)
+        .await
+        .first()
+        .copied()?
+        .subscription_route()?;
+    service.logins.resolve(route.kind()).ok()
+}
+
+/// When a turn on `model` (as [`route_login`] reads it) could run again,
+/// while every route of its chain is a plan whose every login is at its
+/// usage limit: the soonest any frees up. `None` while any route can serve.
+pub(crate) async fn spent_until(
+    service: &AgentService,
+    model: Option<&str>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    route_kinds(service, model)
+        .await
+        .iter()
+        .map(|kind| {
+            service
+                .logins
+                .resolve(kind.subscription_route()?.kind())
+                .err()?
+                .cooling_until()
+        })
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min()
+}
+
+/// The routes of a turn on `model`'s chain (the agent's own when unset: its
+/// override, else its default), in order.
+async fn route_kinds(
+    service: &AgentService,
+    model: Option<&str>,
+) -> Vec<workforce_agent::llm::provider::ProviderKind> {
     let spec = model.map_or_else(
         || {
             service
@@ -3266,13 +3302,7 @@ pub(crate) async fn route_login(
         str::to_string,
     );
     // Boxed: the turn's own future holds this one, and the chain is deep.
-    let route = Box::pin(turn_chain(service, &spec))
-        .await
-        .kinds()
-        .first()
-        .copied()?
-        .subscription_route()?;
-    service.logins.resolve(route.kind()).ok()
+    Box::pin(turn_chain(service, &spec)).await.kinds().to_vec()
 }
 
 /// Process an incoming message and return the response.

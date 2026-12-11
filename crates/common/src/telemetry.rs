@@ -371,6 +371,14 @@ pub trait TelemetryStore: Send + Sync + 'static {
     fn work_turn_hours(&self, from: DateTime<Utc>, to: DateTime<Utc>, work: &str) -> Result<u32>;
     /// Remove what background work used before `before`.
     fn prune_work_use(&self, before: DateTime<Utc>) -> Result<usize>;
+    /// Keep `reading` as its key's, unless a later one is kept.
+    fn keep_plan_reading(&self, reading: &crate::usage::PlanReading) -> Result<()>;
+    /// The readings kept under any of `keys`.
+    fn plan_readings(&self, keys: &[String]) -> Result<Vec<crate::usage::PlanReading>>;
+    /// The person let `work` go on at `at`, unless a later resume is kept.
+    fn keep_work_resumed(&self, work: &str, at: DateTime<Utc>) -> Result<()>;
+    /// When the person last let `work` go on.
+    fn work_resumed(&self, work: &str) -> Result<Option<DateTime<Utc>>>;
     fn cost_by_model(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<(String, f64)>>;
     fn cost_token_totals(
         &self,
@@ -1324,6 +1332,18 @@ impl TelemetryStore for SqliteStore {
 
     fn prune_work_use(&self, before: DateTime<Utc>) -> Result<usize> {
         SqliteStore::prune_work_use(self, before)
+    }
+    fn keep_plan_reading(&self, reading: &crate::usage::PlanReading) -> Result<()> {
+        SqliteStore::keep_plan_reading(self, reading)
+    }
+    fn plan_readings(&self, keys: &[String]) -> Result<Vec<crate::usage::PlanReading>> {
+        SqliteStore::plan_readings(self, keys)
+    }
+    fn keep_work_resumed(&self, work: &str, at: DateTime<Utc>) -> Result<()> {
+        SqliteStore::keep_work_resumed(self, work, at)
+    }
+    fn work_resumed(&self, work: &str) -> Result<Option<DateTime<Utc>>> {
+        SqliteStore::work_resumed(self, work)
     }
 
     // ─── Per-identity stats slices ───

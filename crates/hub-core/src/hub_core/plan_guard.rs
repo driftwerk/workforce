@@ -26,10 +26,11 @@
 //!   from any source, so the person's own use between two of a job's calls
 //!   is not the job's. Figures are "about": two calls at once share a move.
 //!
-//! The person's own turns are never held here. Readings are kept in memory
-//! per hub instance: after a restart, or on an instance that has served no
-//! call on a plan yet, there is no reading, and nothing is held until there
-//! is one.
+//! The person's own turns are never held here. Readings, and the person's
+//! word that stopped work goes on, are kept in the install's store, so every
+//! hub instance reads the same plan, restarted or new; each instance reads
+//! them again at most every [`READ_EVERY`]. With no reading at all, nothing
+//! is held until there is one.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -40,7 +41,7 @@ use parking_lot::Mutex;
 use workforce_common::settings::PlanGuardConfig;
 use workforce_common::subscription::SubscriptionKind;
 use workforce_common::telemetry::TelemetryStore;
-use workforce_common::usage::{account_key, PlanKind, Window};
+use workforce_common::usage::{account_key, PlanKind, PlanReading, Window};
 #[cfg(test)]
 use workforce_common::work_use::Allowed;
 use workforce_common::work_use::{self, Work, WorkUseRow};
@@ -53,6 +54,15 @@ use super::logins::resolve::{Credential, Login};
 pub const NEVER_PAUSES: f64 = f64::INFINITY;
 
 const STATS_TTL: Duration = Duration::from_secs(30);
+
+/// How long what the store keeps is trusted here before it is read again.
+pub const READ_EVERY: Duration = Duration::from_secs(30);
+
+/// How long a reading that moved less than [`MOVED`] goes unwritten.
+const WRITE_EVERY: Duration = Duration::from_secs(60);
+
+/// How far a window must move, in points, to be written at once.
+const MOVED: f64 = 1.0;
 
 /// How long a runaway that nothing else turns off stays stopped.
 const RUNAWAY_HOLD: chrono::Duration = chrono::Duration::hours(1);
@@ -188,13 +198,17 @@ pub struct Stop {
     pub why: String,
 }
 
-/// The guard's state: what is known of each plan, what each call moved and
-/// is not yet counted, and the runaways stopped.
+/// The guard's state: what is known of each plan, when each key was last
+/// read from the store and last written to it, what each call moved and is
+/// not yet counted, the runaways stopped, and when the person last let each
+/// unit of work go on (with when that was read).
 pub struct PlanGuard {
     books: Mutex<HashMap<String, Book>>,
+    read: Mutex<HashMap<String, Instant>>,
+    written: Mutex<HashMap<String, (Vec<Window>, Instant)>>,
     unclaimed: Mutex<HashMap<(String, String), Moved>>,
     stops: Mutex<HashMap<String, Stop>>,
-    released: Mutex<HashMap<String, DateTime<Utc>>>,
+    released: Mutex<HashMap<String, (Option<DateTime<Utc>>, Instant)>>,
     rates: Mutex<HashMap<String, CachedRate>>,
     store: parking_lot::RwLock<Option<Arc<dyn TelemetryStore>>>,
 }
@@ -211,6 +225,8 @@ impl PlanGuard {
     pub fn new() -> Self {
         Self {
             books: Mutex::new(HashMap::new()),
+            read: Mutex::new(HashMap::new()),
+            written: Mutex::new(HashMap::new()),
             unclaimed: Mutex::new(HashMap::new()),
             stops: Mutex::new(HashMap::new()),
             released: Mutex::new(HashMap::new()),
@@ -253,8 +269,9 @@ impl PlanGuard {
         keys
     }
 
-    /// The freshest reading under any of `keys`.
+    /// The freshest reading under any of `keys`, the store's included.
     fn freshest(&self, keys: &[String]) -> Option<Book> {
+        self.refresh(keys);
         let books = self.books.lock();
         keys.iter()
             .filter_map(|k| books.get(k))
@@ -309,19 +326,90 @@ impl PlanGuard {
     }
 
     fn keep(&self, keys: &[String], plan: PlanKind, windows: &[Window], at: DateTime<Utc>) {
-        let mut books = self.books.lock();
-        for key in keys {
-            if books.get(key).is_some_and(|b| b.at > at) {
-                continue;
+        let kept: Vec<&String> = {
+            let mut books = self.books.lock();
+            keys.iter()
+                .filter(|key| books.get(*key).is_none_or(|b| b.at <= at))
+                .inspect(|key| {
+                    books.insert(
+                        (*key).clone(),
+                        Book {
+                            plan,
+                            windows: windows.to_vec(),
+                            at,
+                        },
+                    );
+                })
+                .collect()
+        };
+        let Some(store) = self.store() else {
+            return;
+        };
+        for key in kept.into_iter().filter(|key| self.owes_write(key, windows)) {
+            let reading = PlanReading {
+                key: key.clone(),
+                plan,
+                windows: windows.to_vec(),
+                at,
+            };
+            if let Err(e) = store.keep_plan_reading(&reading) {
+                tracing::warn!(error = %e, key = %key, "Failed to keep a plan reading");
             }
-            books.insert(
-                key.clone(),
-                Book {
-                    plan,
-                    windows: windows.to_vec(),
-                    at,
-                },
-            );
+        }
+    }
+
+    /// Whether `windows` under `key` say something the store wasn't told:
+    /// a window moved by [`MOVED`] or more, or reset, or nothing was written
+    /// for [`WRITE_EVERY`]. Noted as written when it does.
+    fn owes_write(&self, key: &str, windows: &[Window]) -> bool {
+        let mut written = self.written.lock();
+        let owed = written.get(key).is_none_or(|(before, at)| {
+            at.elapsed() >= WRITE_EVERY || moved_on(before, windows)
+        });
+        if owed {
+            written.insert(key.to_string(), (windows.to_vec(), Instant::now()));
+        }
+        owed
+    }
+
+    /// Reads again from the store the readings of `keys` not read for
+    /// [`READ_EVERY`]; one newer than this instance's replaces it. A store
+    /// that can't be read leaves what is known here.
+    fn refresh(&self, keys: &[String]) {
+        let Some(store) = self.store() else {
+            return;
+        };
+        let stale: Vec<String> = {
+            let read = self.read.lock();
+            keys.iter()
+                .filter(|k| read.get(*k).is_none_or(|at| at.elapsed() >= READ_EVERY))
+                .cloned()
+                .collect()
+        };
+        if stale.is_empty() {
+            return;
+        }
+        match store.plan_readings(&stale) {
+            Ok(readings) => {
+                let now = Instant::now();
+                self.read
+                    .lock()
+                    .extend(stale.into_iter().map(|key| (key, now)));
+                let mut books = self.books.lock();
+                for r in readings {
+                    if books.get(&r.key).is_none_or(|b| b.at < r.at) {
+                        books.insert(
+                            r.key,
+                            Book {
+                                plan: r.plan,
+                                windows: r.windows,
+                                at: r.at,
+                            },
+                        );
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "Reading the kept plan readings failed"),
         }
     }
 
@@ -401,22 +489,22 @@ impl PlanGuard {
         if !cfg.enabled {
             return Verdict::Proceed;
         }
-        if let Some(stop) = self.stopped(&work.key, allowed.resumed_at, now) {
+        let since = [allowed.resumed_at, self.released_at(&work.key)]
+            .into_iter()
+            .flatten()
+            .max();
+        if let Some(stop) = self.stopped(&work.key, since, now) {
             return Verdict::Stopped {
                 why: stop.why,
                 first: false,
             };
         }
-        if let Some(held) = login.and_then(|l| self.holds(threshold, l, now)) {
+        if let Some(held) = login
+            .filter(|_| !allowed.past_limit(now))
+            .and_then(|l| self.holds(threshold, l, now))
+        {
             return Verdict::Waits(waits_why(&held));
         }
-        let since = [
-            allowed.resumed_at,
-            self.released.lock().get(&work.key).copied(),
-        ]
-        .into_iter()
-        .flatten()
-        .max();
         let rate = self.rate(work, since, now);
         match runaway(cfg, work, &rate, allowed.hourly_limit) {
             Some(why) => Verdict::Stopped {
@@ -494,7 +582,36 @@ impl PlanGuard {
 
     fn resumed(&self, key: &str, at: DateTime<Utc>) {
         self.rates.lock().remove(key);
-        self.released.lock().insert(key.to_string(), at);
+        self.released
+            .lock()
+            .insert(key.to_string(), (Some(at), Instant::now()));
+        if let Some(store) = self.store() {
+            if let Err(e) = store.keep_work_resumed(key, at) {
+                tracing::warn!(error = %e, work = %key, "Failed to keep a background work's resume");
+            }
+        }
+    }
+
+    /// When the person last let `key` go on, here or on any instance: read
+    /// again from the store at most every [`READ_EVERY`].
+    fn released_at(&self, key: &str) -> Option<DateTime<Utc>> {
+        let known = self.released.lock().get(key).copied();
+        let here = known.and_then(|(at, _)| at);
+        match (known, self.store()) {
+            (Some((_, read)), _) if read.elapsed() < READ_EVERY => here,
+            (_, None) => here,
+            (_, Some(store)) => {
+                let kept = store.work_resumed(key).unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, work = %key, "Reading a background work's resume failed");
+                    None
+                });
+                let at = here.max(kept);
+                self.released
+                    .lock()
+                    .insert(key.to_string(), (at, Instant::now()));
+                at
+            }
+        }
     }
 
     /// A turn of `work` began, billed to `payer`, on `plan` when it runs on
@@ -578,6 +695,20 @@ fn moved(before: &Book, windows: &[Window]) -> Vec<(u32, f64)> {
             (delta > 0.0).then_some((w.minutes, delta))
         })
         .collect()
+}
+
+/// Whether `now` says something `before` didn't: a window moved by
+/// [`MOVED`] or more, reset, or came or went.
+fn moved_on(before: &[Window], now: &[Window]) -> bool {
+    before.len() != now.len()
+        || now.iter().any(|w| {
+            before
+                .iter()
+                .find(|b| b.minutes == w.minutes)
+                .is_none_or(|b| {
+                    b.resets_at != w.resets_at || (w.used_percent - b.used_percent).abs() >= MOVED
+                })
+        })
 }
 
 fn waits_why(held: &Held) -> String {
@@ -1309,9 +1440,22 @@ mod tests {
             guard.check(&cfg(), 80.0, &job, None, Utc::now()),
             Verdict::Proceed
         );
-        // A job resumed (kept on the job itself, across restarts) likewise.
+        // Another instance on the same store honours that resume.
         let other = PlanGuard::new();
         other.keep_in(Arc::clone(&store));
+        assert_eq!(
+            other.check(&cfg(), 80.0, &job, None, Utc::now()),
+            Verdict::Proceed
+        );
+        // A job resumed (kept on the job itself, across restarts) likewise,
+        // where nothing else says so.
+        let elsewhere: Arc<dyn TelemetryStore> =
+            Arc::new(workforce_common::persistence::SqliteStore::in_memory().unwrap());
+        let other = PlanGuard::new();
+        other.keep_in(Arc::clone(&elsewhere));
+        for _ in 0..370 {
+            other.began(&job, Some("p"), None);
+        }
         let resumed = job.clone().allowing(Allowed {
             resumed_at: Some(Utc::now()),
             ..Allowed::default()
@@ -1344,6 +1488,66 @@ mod tests {
         assert!(other
             .stopped(&job.key, None, Utc::now() + chrono::Duration::minutes(61))
             .is_none());
+    }
+
+    #[test]
+    fn every_instance_on_one_store_reads_the_same_plan() {
+        let store: Arc<dyn TelemetryStore> =
+            Arc::new(workforce_common::persistence::SqliteStore::in_memory().unwrap());
+        let (a, b) = (PlanGuard::new(), PlanGuard::new());
+        a.keep_in(Arc::clone(&store));
+        b.keep_in(Arc::clone(&store));
+        let l = login("shared-readings");
+        let now = Utc::now();
+        assert_eq!(b.standing(&l, now), None, "nothing read anywhere yet");
+        a.observe(&l, &[week(96.0, "2099-11-23T09:00:00Z")], now);
+        let standing = b.standing(&l, now).expect("read by the other instance");
+        assert_eq!(standing.used_percent, 96.0);
+        assert!(b.holds(95.0, &l, now).is_some());
+        let restarted = PlanGuard::new();
+        restarted.keep_in(Arc::clone(&store));
+        assert_eq!(
+            restarted.standing(&l, now).map(|s| s.used_percent),
+            Some(96.0),
+            "a restart is never blind"
+        );
+        // An older reading never replaces a newer one.
+        restarted.observe(
+            &l,
+            &[week(10.0, "2099-11-23T09:00:00Z")],
+            now - chrono::Duration::minutes(5),
+        );
+        let fresh = PlanGuard::new();
+        fresh.keep_in(Arc::clone(&store));
+        assert_eq!(
+            fresh.standing(&l, now).map(|s| s.used_percent),
+            Some(96.0)
+        );
+    }
+
+    #[test]
+    fn the_person_letting_work_past_the_limit_lifts_only_the_threshold() {
+        let guard = PlanGuard::new();
+        let l = login("past-limit");
+        let now = Utc::now();
+        guard.observe(&l, &[week(96.0, "2099-11-23T09:00:00Z")], now);
+        let boss = Work::coordination("atlas", "p", "Atlas");
+        assert!(matches!(
+            guard.check(&cfg(), 95.0, &boss, Some(&l), now),
+            Verdict::Waits(_)
+        ));
+        let going_on = boss.clone().allowing(Allowed {
+            past_limit_until: Some(now + chrono::Duration::hours(1)),
+            ..Allowed::default()
+        });
+        assert_eq!(
+            guard.check(&cfg(), 95.0, &going_on, Some(&l), now),
+            Verdict::Proceed
+        );
+        assert!(matches!(
+            guard.check(&cfg(), 95.0, &going_on, Some(&l), now + chrono::Duration::hours(2)),
+            Verdict::Waits(_)
+        ), "until it lapses");
     }
 
     /// A week of a boss on Claude, 0.4 points and 6 turns an hour, then
