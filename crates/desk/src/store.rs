@@ -2,14 +2,17 @@
 //! every change is a single-row upsert so the registry is always what the
 //! hub last knew, which is what restore after a restart reads.
 
+use std::sync::{Arc, OnceLock};
+
 use async_trait::async_trait;
 use eyre::{Context, Result};
-use tokio_postgres::Row;
+use tokio_postgres::{GenericClient, Row, Transaction};
 use uuid::Uuid;
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
+use crate::boss_notice::{Addressed, BossNotices, Noticed, SessionChange};
 use crate::model::{Approvals, Engine, Origin, SessionRecord, SessionState, View};
 use crate::reads::ReadPlace;
 
@@ -31,6 +34,9 @@ pub struct DeskStore {
     /// Bumped by every change to the kill switch or grants, so what reads
     /// them per call can keep what it read until they change.
     pub(crate) access_version: std::sync::atomic::AtomicU64,
+    /// What the bosses that run as one conversation hear of what is
+    /// recorded ([`crate::boss_notice`]), once the hub says.
+    notices: OnceLock<Arc<dyn BossNotices>>,
 }
 
 impl DeskStore {
@@ -42,6 +48,7 @@ impl DeskStore {
         Ok(Self {
             pool,
             access_version: Default::default(),
+            notices: OnceLock::new(),
         })
     }
 
@@ -58,6 +65,7 @@ impl DeskStore {
         Ok(Self {
             pool,
             access_version: Default::default(),
+            notices: OnceLock::new(),
         })
     }
 
@@ -70,6 +78,7 @@ impl DeskStore {
         Self {
             pool,
             access_version: Default::default(),
+            notices: OnceLock::new(),
         }
     }
 
@@ -112,55 +121,72 @@ impl DeskStore {
     }
 
     pub async fn put(&self, r: &SessionRecord) -> Result<()> {
-        let client = self.pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO sessions (id, engine, name, goal, cwd, branch, origin, state, \
-                 approvals, cli_session_id, transcript, last_prompt, last_reply, external_pid, \
-                 restore_offer, created_at, updated_at, terminal_id, display_name, asked, \
-                 state_at, view, engine_version, approve_for_me, account, folder_chosen, fast, model) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20, \
-                 $17, $21, $22, $23, $24, $25, $26, $27) \
-                 ON CONFLICT (id) DO UPDATE SET engine = $2, name = $3, goal = $4, cwd = $5, \
-                 branch = $6, origin = $7, state = $8, approvals = $9, cli_session_id = $10, \
-                 transcript = $11, last_prompt = $12, last_reply = $13, external_pid = $14, \
-                 restore_offer = $15, updated_at = $17, terminal_id = $18, display_name = $19, \
-                 asked = $20, view = $21, engine_version = $22, approve_for_me = $23, account = $24, \
-                 folder_chosen = $25, fast = $26, model = $27, \
-                 state_at = CASE WHEN sessions.state = $8 THEN sessions.state_at ELSE $17 END",
-                &[
-                    &r.id,
-                    &r.engine.as_str(),
-                    &r.name,
-                    &r.goal,
-                    &r.cwd,
-                    &r.branch,
-                    &r.origin.as_str(),
-                    &r.state.as_str(),
-                    &r.approvals.as_str(),
-                    &r.cli_session_id,
-                    &r.transcript,
-                    &r.last_prompt,
-                    &r.last_reply,
-                    &r.external_pid,
-                    &r.restore_offer,
-                    &r.created_at,
-                    &r.updated_at,
-                    &r.terminal_id,
-                    &r.display_name,
-                    &r.asked.as_ref().map(serde_json::to_value).transpose()?,
-                    &r.view.as_str(),
-                    &r.engine_version,
-                    &r.approve_for_me,
-                    &r.account,
-                    &r.folder_chosen,
-                    &r.fast,
-                    &r.model,
-                ],
-            )
-            .await
-            .context("saving desk session")?;
-        Ok(())
+        self.put_noticed(r, None).await
+    }
+
+    /// [`Self::put`], with the notices `change` makes for the bosses that
+    /// hear of it in the same transaction.
+    pub async fn put_noticed(
+        &self,
+        r: &SessionRecord,
+        change: Option<&SessionChange>,
+    ) -> Result<()> {
+        match self.addressed(change.map(Noticed::Session)).await {
+            None => put_on(&**self.pool.get().await?, r).await,
+            Some(notices) => {
+                self.with_notices(&*notices, async |tx| put_on(tx, r).await)
+                    .await
+            }
+        }
+    }
+
+    /// Has the bosses that run as one conversation hear of what is
+    /// recorded, as `notices` addresses it.
+    pub fn notice_bosses_with(&self, notices: Arc<dyn BossNotices>) {
+        if self.notices.set(notices).is_err() {
+            tracing::warn!("the bosses' notices were installed twice; the first stays");
+        }
+    }
+
+    /// Whether anything addresses what is recorded to the bosses.
+    pub(crate) fn notices_bosses(&self) -> bool {
+        self.notices.get().is_some()
+    }
+
+    /// Who hears of what is recorded, while any boss does.
+    pub(crate) fn listening(&self) -> Option<&dyn BossNotices> {
+        self.notices.get().map(|n| &**n).filter(|n| n.listening())
+    }
+
+    /// The notices `noticed` makes, when a boss hears of it. One that
+    /// can't be addressed is let go, said, and the change is written all
+    /// the same.
+    pub(crate) async fn addressed(
+        &self,
+        noticed: Option<Noticed<'_>>,
+    ) -> Option<Box<dyn Addressed>> {
+        let (notices, noticed) = self.listening().zip(noticed)?;
+        notices.address(noticed).await.unwrap_or_else(|e| {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "a change's notices for its bosses couldn't be addressed"
+            );
+            None
+        })
+    }
+
+    /// Runs `write`, and records `notices` with it, in one transaction.
+    pub(crate) async fn with_notices<T>(
+        &self,
+        notices: &dyn Addressed,
+        write: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut client = self.pool.get().await?;
+        let mut tx = client.transaction().await?;
+        let written = write(&tx).await?;
+        record_notices(&mut tx, notices).await?;
+        tx.commit().await?;
+        Ok(written)
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<()> {
@@ -332,6 +358,79 @@ pub(crate) fn record(row: &Row) -> Result<SessionRecord> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+/// Records `notices` on `tx`, the transaction of the change they report.
+/// Ones that can't be written are let go, said, and the change is written
+/// all the same: a boss's inbox never keeps Desk from recording.
+pub(crate) async fn record_notices(
+    tx: &mut Transaction<'_>,
+    notices: &dyn Addressed,
+) -> Result<()> {
+    let notice = tx.savepoint("boss_notices").await?;
+    match notices.record(&notice).await {
+        Ok(()) => notice.commit().await?,
+        Err(e) => {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "a change's notices for its bosses couldn't be recorded"
+            );
+            notice.rollback().await?
+        }
+    }
+    Ok(())
+}
+
+/// Writes `r` whole, new or changed, on `client`.
+async fn put_on(client: &(impl GenericClient + Sync), r: &SessionRecord) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO sessions (id, engine, name, goal, cwd, branch, origin, state, \
+             approvals, cli_session_id, transcript, last_prompt, last_reply, external_pid, \
+             restore_offer, created_at, updated_at, terminal_id, display_name, asked, \
+             state_at, view, engine_version, approve_for_me, account, folder_chosen, fast, model) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20, \
+             $17, $21, $22, $23, $24, $25, $26, $27) \
+             ON CONFLICT (id) DO UPDATE SET engine = $2, name = $3, goal = $4, cwd = $5, \
+             branch = $6, origin = $7, state = $8, approvals = $9, cli_session_id = $10, \
+             transcript = $11, last_prompt = $12, last_reply = $13, external_pid = $14, \
+             restore_offer = $15, updated_at = $17, terminal_id = $18, display_name = $19, \
+             asked = $20, view = $21, engine_version = $22, approve_for_me = $23, account = $24, \
+             folder_chosen = $25, fast = $26, model = $27, \
+             state_at = CASE WHEN sessions.state = $8 THEN sessions.state_at ELSE $17 END",
+            &[
+                &r.id,
+                &r.engine.as_str(),
+                &r.name,
+                &r.goal,
+                &r.cwd,
+                &r.branch,
+                &r.origin.as_str(),
+                &r.state.as_str(),
+                &r.approvals.as_str(),
+                &r.cli_session_id,
+                &r.transcript,
+                &r.last_prompt,
+                &r.last_reply,
+                &r.external_pid,
+                &r.restore_offer,
+                &r.created_at,
+                &r.updated_at,
+                &r.terminal_id,
+                &r.display_name,
+                &r.asked.as_ref().map(serde_json::to_value).transpose()?,
+                &r.view.as_str(),
+                &r.engine_version,
+                &r.approve_for_me,
+                &r.account,
+                &r.folder_chosen,
+                &r.fast,
+                &r.model,
+            ],
+        )
+        .await
+        .context("saving desk session")?;
+    Ok(())
 }
 
 struct Embedded;

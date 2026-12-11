@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{Level, Oversight, Scope};
+use workforce_common::oversight::{Level, Oversight, Runtime, Scope};
 use workforce_common::settings::AgentWorkspaceConfig;
 use workforce_desk::crew::{By, Crew, CrewAgent, LiveTurn, Overseer, Party, Suggestion};
 use workforce_desk::floor::Need;
@@ -104,7 +104,7 @@ mod work;
 pub(crate) mod tests;
 
 pub(crate) use tools::schema as crew_schema;
-pub(crate) use watcher::reported;
+pub(crate) use watcher::{own, reported, tracked};
 
 pub(crate) use extras::mentions_for;
 pub use handover::{handover_channel, HANDOVER};
@@ -1091,6 +1091,15 @@ impl CrewHub {
         let mut list: Vec<(Arc<AgentService>, Oversight)> = by_scope.into_values().collect();
         list.sort_by(|(_, a), (_, b)| a.scope.group().cmp(&b.scope.group()));
         list
+    }
+
+    /// The overseers that run as one conversation, and their settings, as
+    /// their configs say now ([`Self::overseeing`]).
+    pub(crate) fn conversing(&self) -> Vec<(Arc<AgentService>, Oversight)> {
+        self.overseeing()
+            .into_iter()
+            .filter(|(_, o)| o.runtime == Runtime::Conversation)
+            .collect()
     }
 
     /// The overseers and their settings ([`Self::overseeing`]), Desk told
