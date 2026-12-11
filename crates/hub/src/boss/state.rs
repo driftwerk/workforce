@@ -224,6 +224,7 @@ async fn asker(
     let bosses = r
         .crew
         .bosses()
+        .cloned()
         .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_conversations"))?;
     let (_, o) = r
         .crew

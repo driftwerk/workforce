@@ -66,7 +66,7 @@ pub(crate) async fn given(
         return None;
     }
     let crew = crate::desk_crew::for_service(service)?;
-    let bosses = crew.bosses()?;
+    let bosses = crew.bosses()?.clone();
     let id = session_id.parse::<Uuid>().ok()?;
     let found = match bosses.store.conversation(id).await {
         Ok(found) => found,
