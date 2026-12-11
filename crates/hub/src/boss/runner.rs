@@ -39,6 +39,10 @@ pub(crate) trait Hands: Send + Sync {
     /// Makes every conversing boss's conversation and brings it what its
     /// classic boss held; hands back those whose boss no longer runs them.
     async fn ready(&self);
+    /// Records what the hub itself sees its conversations owed: sessions
+    /// gone quiet, tickets left with no session, and questions their bosses
+    /// left unanswered, given to the person.
+    async fn look(&self);
     /// Whether `c`'s boss runs it as one conversation now.
     fn conversing(&self, c: &Conversation) -> bool;
     /// The fleet-wide claim on `c`'s turns, held while what it gives lives;
@@ -147,9 +151,10 @@ impl Runner {
         });
     }
 
-    /// Readies every conversing boss's conversation; lifts the pauses whose
-    /// time came; records the due items' notices; and wakes every
-    /// conversation with notices waiting, or held by a turn that was lost.
+    /// Readies every conversing boss's conversation; looks for what the hub
+    /// sees it owed; lifts the pauses whose time came; records the due
+    /// items' notices; and wakes every conversation with notices waiting,
+    /// or held by a turn that was lost.
     pub(crate) async fn sweep(self: &Arc<Self>) -> Result<()> {
         self.swept(WAITING).await
     }
@@ -157,6 +162,7 @@ impl Runner {
     /// [`Self::sweep`], waking those with a notice `waiting` that long.
     async fn swept(self: &Arc<Self>, waiting: Duration) -> Result<()> {
         self.hands.ready().await;
+        self.hands.look().await;
         let store = self.bosses.store.as_ref();
         for c in store.lapsed().await? {
             if let Some(pause) = &c.pause {

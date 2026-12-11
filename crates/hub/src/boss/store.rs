@@ -165,6 +165,9 @@ pub struct Notice {
     pub gives: i32,
     pub done_at: Option<DateTime<Utc>>,
     pub note: Option<String>,
+    /// When the hub looked past it, as a question waiting on the boss
+    /// ([`BossStore::mark_waited`]).
+    pub waited_at: Option<DateTime<Utc>>,
 }
 
 text_enum!(WatchKind {
@@ -406,6 +409,13 @@ pub trait BossStore: Send + Sync {
     /// longer than `age`: one a kick missed, or whose turn was lost with its
     /// replica.
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
+    /// Up to `limit` of its `asked` notices the hub hasn't looked past yet,
+    /// oldest first.
+    async fn open_asks(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>>;
+    /// Marks its `asked` notice `seq` looked past, or with `waited` false
+    /// not again; whether this call changed it, so of every replica marking
+    /// one only one is told it did.
+    async fn mark_waited(&self, conversation: Uuid, seq: i64, waited: bool) -> Result<bool>;
     /// Leaves every notice not done done, with `note`.
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
     /// Deletes the notices done, and the watches ended, before `before`.

@@ -29,7 +29,7 @@
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
-use workforce_common::oversight::Oversight;
+use workforce_common::oversight::{Oversight, Runtime};
 use workforce_desk::crew::{self, PartyKind};
 use workforce_desk::line::{Delivery, LineKind, LineMessage};
 use workforce_desk::model::{SessionState, SessionView};
@@ -136,6 +136,45 @@ pub(super) enum Stall {
     SetAside(DateTime<Utc>),
     /// It couldn't be read or kept.
     Failed,
+}
+
+/// The key of session `s`'s question to its boss, its turn having ended
+/// on it at `at`.
+fn asked_key(s: Uuid, at: DateTime<Utc>) -> String {
+    format!("{KEY}{s}:{}", at.timestamp_micros())
+}
+
+/// The question `view` stopped on: the one it asks, else the one its last
+/// reply ends on.
+fn question_of(view: &SessionView) -> Option<crew::ItemQuestion> {
+    match (&view.asked, view.state) {
+        (Some(a), SessionState::Asking) => Some(crew::ItemQuestion {
+            text: a.ask.clone(),
+            options: a.options.clone(),
+        }),
+        _ => view
+            .last_reply
+            .as_deref()
+            .and_then(crew::question_in)
+            .map(|text| crew::ItemQuestion {
+                text,
+                options: None,
+            }),
+    }
+}
+
+/// What the person's item for a wait says, and where its answer goes.
+struct WaitCard {
+    key: String,
+    headline: String,
+    /// The session's own words, behind the headline.
+    words: String,
+    options: Vec<String>,
+    recommendation: Option<String>,
+    /// The message its answer replies to.
+    line: Option<Uuid>,
+    since: DateTime<Utc>,
+    cant_decide: String,
 }
 
 /// The session a waiting key is about.
@@ -412,7 +451,7 @@ impl CrewHub {
     /// The bound before what waits on boss `boss` is the person's: its
     /// own (`waiting_after_minutes`) where it can't act on it, else at
     /// least a fair chance ([`FAIR_CHANCE_MINUTES`]) to.
-    fn waiting_bound(&self, boss: &str, o: &Oversight) -> chrono::Duration {
+    pub(crate) fn waiting_bound(&self, boss: &str, o: &Oversight) -> chrono::Duration {
         let acts = self.level_now(boss, o).0.acts() && o.act.nudge;
         let minutes = match acts {
             true => o.wake.waiting_after_minutes.max(FAIR_CHANCE_MINUTES),
@@ -447,7 +486,12 @@ impl CrewHub {
             let Some((service, o)) = self.overseer_named(&boss) else {
                 continue;
             };
-            if o.wake.waiting_after_minutes == 0 || !self.stopped_on_boss(&view, &boss) {
+            // A boss that runs as one conversation has its waits passed on
+            // from its notices ([`crate::boss::notices`]).
+            if o.runtime != Runtime::Classic
+                || o.wake.waiting_after_minutes == 0
+                || !self.stopped_on_boss(&view, &boss)
+            {
                 continue;
             }
             let thread = match self.desk.line_thread(view.id, None, Some(LOOK_BACK)).await {
@@ -635,24 +679,51 @@ impl CrewHub {
                 self.boss_name_of(boss)
             ),
         };
-        let mut text = headline.clone();
-        if !words.trim().is_empty() {
+        let card = WaitCard {
+            key,
+            headline,
+            options: options_in(&words),
+            recommendation: recommendation_in(&words),
+            words,
+            line,
+            since: w.since,
+            cant_decide,
+        };
+        if let Err(e) = self.open_wait(boss, view, card, now).await {
+            tracing::warn!(error = %format!("{e:#}"), "keeping a session's wait for the person failed");
+        }
+    }
+
+    /// Gives the person `card`, what session `view` waits on its boss
+    /// `boss` for: answered from its buttons straight to the session, and
+    /// reminded until it is. What it waited on before is this wait now: one
+    /// item a session. Posted only when it is new.
+    async fn open_wait(
+        &self,
+        boss: &str,
+        view: &SessionView,
+        card: WaitCard,
+        now: DateTime<Utc>,
+    ) -> eyre::Result<()> {
+        let store = self.desk.store();
+        let name = view.label();
+        let mut text = card.headline.clone();
+        if !card.words.trim().is_empty() {
             text.push_str("\n\n");
-            text.push_str(&crew::clip(words.trim(), KEPT_CHARS));
+            text.push_str(&crew::clip(card.words.trim(), KEPT_CHARS));
         }
         let mut new = NewItem::ask(boss, OpenKind::Ask, Some(view.id), &text);
-        new.dedupe_key = key.clone();
-        new.line_message = line;
-        new.options = options_in(&words);
-        new.recommendation = recommendation_in(&words);
-        new.layout.question = Some(headline);
+        new.dedupe_key = card.key;
+        new.line_message = card.line;
+        new.options = card.options;
+        new.recommendation = card.recommendation;
+        new.layout.question = Some(card.headline);
         new.layout.recommended = new.recommendation.clone();
         new.holding_up = Some(format!(
             "{name} has waited {} and changes nothing until it is answered",
-            waited(w.since, now)
+            waited(card.since, now)
         ));
-        new.cant_decide = Some(cant_decide);
-        // What it waited on before is this wait now: one item a session.
+        new.cant_decide = Some(card.cant_decide);
         let earlier = format!("{KEY}{}:", view.id);
         if let Err(e) = store
             .item_close_of_key_prefix(&earlier, ClosedBy::Session, "It waits on something newer.")
@@ -660,17 +731,90 @@ impl CrewHub {
         {
             tracing::info!(error = %e, "a session's earlier wait wasn't closed");
         }
-        let opened = match store.item_open(&new).await {
-            Ok(Opened::New(i)) => i,
-            Ok(Opened::Again(_)) => return,
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "keeping a session's wait for the person failed");
-                return;
-            }
+        let Opened::New(opened) = store.item_open(&new).await? else {
+            return Ok(());
         };
         tracing::info!(session = %view.id, item = %opened.id, "a session waited on its boss past the bound: given to the person");
         self.post_item(boss, &opened, super::items::needs_you(&opened), Vec::new())
             .await;
+        Ok(())
+    }
+
+    /// Session `s`'s question to `boss`, its turn having ended on it at
+    /// `at`, while nothing settled it since: not the session going on or
+    /// ending, the person taking part, nor the boss's word to it. The
+    /// session and the question it stands on then.
+    pub(crate) async fn still_asks(
+        &self,
+        boss: &str,
+        s: Uuid,
+        at: DateTime<Utc>,
+    ) -> eyre::Result<Option<(SessionView, crew::ItemQuestion)>> {
+        let view = match self.desk.view(s) {
+            Ok(v) => v,
+            Err(workforce_desk::DeskError::NotFound) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let stopped = matches!(
+            view.state,
+            SessionState::Asking | SessionState::Done | SessionState::Idle
+        );
+        if !stopped
+            || !view.live
+            || self.person_has_questions(&view, boss)
+            || self.person_since(boss, s, at).is_some()
+        {
+            return Ok(None);
+        }
+        let thread = self.desk.line_thread(s, None, Some(LOOK_BACK)).await?;
+        let answered = thread.iter().any(|m| {
+            m.from.kind == PartyKind::Manager
+                && m.from.id == boss
+                && m.to_session() == Some(s)
+                && m.at > at
+                && !matches!(
+                    m.delivery,
+                    Delivery::Refused | Delivery::Withdrawn | Delivery::Unreceived
+                )
+        });
+        if answered {
+            return Ok(None);
+        }
+        Ok(question_of(&view).map(|q| (view, q)))
+    }
+
+    /// Gives the person question `q` of session `view`, asked at `since`,
+    /// which its boss left unanswered, saying so in `cant_decide`.
+    pub(crate) async fn give_question_to_person(
+        &self,
+        boss: &str,
+        view: &SessionView,
+        q: crew::ItemQuestion,
+        since: DateTime<Utc>,
+        cant_decide: String,
+    ) -> eyre::Result<()> {
+        let headline = format!(
+            "{} waits on a decision: {}",
+            view.label(),
+            crew::one_line(&q.text, 300)
+        );
+        let card = WaitCard {
+            key: asked_key(view.id, since),
+            headline,
+            options: q
+                .options
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| crew::clip(&o, workforce_desk::open_item::POINT_CHARS))
+                .take(workforce_desk::open_item::POINTS)
+                .collect(),
+            recommendation: recommendation_in(&q.text),
+            words: q.text,
+            line: None,
+            since,
+            cant_decide,
+        };
+        self.open_wait(boss, view, card, Utc::now()).await
     }
 
     /// Whether session `view`, saying since `since` that `words` are

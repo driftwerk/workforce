@@ -230,6 +230,7 @@ fn notice_of(row: &Row) -> Result<Notice> {
         gives: row.try_get("gives")?,
         done_at: row.try_get("done_at")?,
         note: row.try_get("note")?,
+        waited_at: row.try_get("waited_at")?,
     })
 }
 
@@ -626,6 +627,28 @@ impl BossStore for PostgresBossStore {
             conversation_of,
         )
         .await
+    }
+
+    async fn open_asks(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 AND kind = 'asked' \
+             AND waited_at IS NULL ORDER BY seq LIMIT $2",
+            &[&conversation, &self::limit(limit)],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn mark_waited(&self, conversation: Uuid, seq: i64, waited: bool) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE inbox SET waited_at = CASE WHEN $3 THEN now() END \
+                 WHERE conversation = $1 AND seq = $2 AND kind = 'asked' \
+                 AND (waited_at IS NULL) = $3",
+                &[&conversation, &seq, &waited],
+            )
+            .await?
+            == 1)
     }
 
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64> {

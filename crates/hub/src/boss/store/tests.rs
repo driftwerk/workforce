@@ -255,6 +255,63 @@ pub(super) async fn conversations(store: &dyn BossStore) {
     assert!(store.rescope(Uuid::new_v4(), "main").await.is_err());
 }
 
+pub(super) async fn asks(store: &dyn BossStore) {
+    let person = unique("kingsley");
+    let c = conversation(store, &person, "main").await.id;
+    let other = conversation(store, &person, "group").await.id;
+    let record = async |conversation: Uuid, kind: NoticeKind, dedupe: &str| {
+        store
+            .record(&notice(conversation, kind, dedupe))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let a = record(c, NoticeKind::Asked, "a").await;
+    let ended = record(c, NoticeKind::TurnEnd, "ended").await;
+    let b = record(c, NoticeKind::Asked, "b").await;
+    record(other, NoticeKind::Asked, "a").await;
+    let open = async || {
+        store
+            .open_asks(c, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.seq)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(open().await, [a, b], "its asks alone, oldest first");
+    assert_eq!(store.open_asks(c, 1).await.unwrap()[0].seq, a);
+
+    assert!(store.mark_waited(c, a, true).await.unwrap());
+    assert!(
+        !store.mark_waited(c, a, true).await.unwrap(),
+        "looked past once"
+    );
+    assert!(!store.mark_waited(other, b, true).await.unwrap());
+    assert!(
+        !store.mark_waited(c, ended, true).await.unwrap(),
+        "only a question is waited on"
+    );
+    assert_eq!(open().await, [b]);
+    let marked = store.pending(c, 40).await.unwrap();
+    assert!(marked
+        .iter()
+        .find(|n| n.seq == a)
+        .unwrap()
+        .waited_at
+        .is_some());
+    assert!(marked
+        .iter()
+        .find(|n| n.seq == b)
+        .unwrap()
+        .waited_at
+        .is_none());
+
+    assert!(store.mark_waited(c, a, false).await.unwrap());
+    assert!(!store.mark_waited(c, a, false).await.unwrap());
+    assert_eq!(open().await, [a, b], "looked at again");
+}
+
 pub(super) async fn inbox(store: &dyn BossStore) {
     let person = unique("kingsley");
     let c = conversation(store, &person, "main").await.id;
@@ -881,7 +938,15 @@ mod memory {
         )+};
     }
 
-    contract!(conversations, inbox, watches, work, transcripts, people);
+    contract!(
+        conversations,
+        inbox,
+        asks,
+        watches,
+        work,
+        transcripts,
+        people
+    );
 }
 
 #[cfg(feature = "postgres")]
@@ -957,7 +1022,15 @@ mod postgres {
         )+};
     }
 
-    contract!(conversations, inbox, watches, work, transcripts, people);
+    contract!(
+        conversations,
+        inbox,
+        asks,
+        watches,
+        work,
+        transcripts,
+        people
+    );
 
     const ROUNDS: usize = 20;
 

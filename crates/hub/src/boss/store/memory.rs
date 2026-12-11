@@ -62,6 +62,7 @@ impl Rows {
                 gives: 0,
                 done_at: None,
                 note: None,
+                waited_at: None,
             },
         );
         Ok(Some(self.seq))
@@ -430,6 +431,32 @@ impl BossStore for MemoryBossStore {
                         }
                 })
         }))
+    }
+
+    async fn open_asks(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .filter(|n| n.notice.kind == NoticeKind::Asked && n.waited_at.is_none())
+            .take(limit)
+            .map(|n| n.clone())
+            .collect())
+    }
+
+    async fn mark_waited(&self, conversation: Uuid, seq: i64, waited: bool) -> Result<bool> {
+        let now = Utc::now();
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .find(|n| {
+                n.seq == seq
+                    && n.notice.kind == NoticeKind::Asked
+                    && n.waited_at.is_none() == waited
+            })
+            .map(|n| n.waited_at = waited.then_some(now))
+            .is_some())
     }
 
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64> {

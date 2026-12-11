@@ -479,6 +479,16 @@ where
     F: FnOnce(PostgresPool, Arc<dyn BossStore>) -> Fut,
     Fut: Future<Output = ()>,
 {
+    with_replicas(|pool, [store, _]| test(pool, store)).await;
+}
+
+/// A Desk pool and two boss stores beside it, as two replicas hold them,
+/// on one test database.
+async fn with_replicas<F, Fut>(test: F)
+where
+    F: FnOnce(PostgresPool, [Arc<dyn BossStore>; 2]) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let config = Mutex::new(None);
     let config = &config;
     with_test_pool(
@@ -488,8 +498,9 @@ where
         },
         |pool| async move {
             let c = config.lock().unwrap().take().unwrap();
-            let boss: Arc<dyn BossStore> = Arc::new(PostgresBossStore::new(&c).await.unwrap());
-            test(pool, boss).await
+            let store =
+                async || Arc::new(PostgresBossStore::new(&c).await.unwrap()) as Arc<dyn BossStore>;
+            test(pool, [store().await, store().await]).await
         },
     )
     .await;
@@ -1077,6 +1088,477 @@ async fn a_request_desks_rules_leave_to_the_boss_reaches_it_once_and_one_they_al
             [told],
             "the plain one Desk allowed itself is never told"
         );
+    })
+    .await;
+}
+
+/// `view()` mid-turn, last moving `minutes` ago, on a step.
+fn working(minutes: i64) -> SessionView {
+    let mut v = view();
+    v.state = SessionState::Working;
+    v.updated_at = Utc::now() - chrono::Duration::minutes(minutes);
+    v.current_tool = Some("Bash: cargo test".into());
+    v
+}
+
+#[test]
+fn a_session_quiet_mid_turn_is_told_once_a_silence_with_its_last_step_fenced() {
+    let v = working(31);
+    let now = Utc::now();
+    let d = quiet::quiet_session(&v, Some("cargo test, running 31 min"), now);
+    assert_eq!(d.kind, NoticeKind::Quiet);
+    assert_eq!(d.about, Some(format!("session:{}", v.id)));
+    assert_eq!(
+        d.dedupe,
+        format!("quiet:{}:{}", v.id, v.updated_at.timestamp_micros())
+    );
+    assert!(
+        d.text.starts_with(&format!(
+            "“Ticket 3: retry budget” (session {}) has shown no activity for 31 min mid-turn.",
+            v.id
+        )),
+        "{}",
+        d.text
+    );
+    let label = "session Ticket 3: retry budget";
+    assert!(d.text.contains(&reported("Bash: cargo test", label)));
+    assert!(d
+        .text
+        .contains(&reported("cargo test, running 31 min", label)));
+    assert_eq!(
+        quiet::quiet_session(&v, None, now + chrono::Duration::minutes(5)).dedupe,
+        d.dedupe,
+        "one notice a silence"
+    );
+}
+
+#[test]
+fn only_a_running_session_mid_turn_on_nothing_it_started_goes_quiet() {
+    let (now, quiet) = (Utc::now(), chrono::Duration::minutes(30));
+    assert!(quiet::gone_quiet(&working(31), now, quiet));
+    assert!(!quiet::gone_quiet(&working(29), now, quiet), "not yet");
+    let mut done = working(31);
+    done.state = SessionState::Done;
+    assert!(!quiet::gone_quiet(&done, now, quiet), "its turn is over");
+    let mut gone = working(31);
+    gone.live = false;
+    assert!(!quiet::gone_quiet(&gone, now, quiet), "it doesn't run");
+}
+
+#[test]
+fn an_asked_notices_key_says_what_it_was_asked_on() {
+    use unanswered::Asking;
+    let q = ItemQuestion {
+        text: "Deploy main or release/4.2?".into(),
+        options: None,
+    };
+    let c = change(vec![Happened::Asked(q)], None);
+    let [turn] = drafted(&c, &overseen()).try_into().unwrap();
+    assert_eq!(Asking::of(&turn.dedupe), Some(Asking::Turn(c.session.id)));
+    let ask = LineMessage::new(
+        session_party(),
+        Party::manager(BOSS, "Desk"),
+        LineKind::Ask,
+        "Which branch do I rebase on?".into(),
+        0,
+    );
+    let line = line_draft(&ask, BOSS, &seen()).unwrap();
+    assert_eq!(Asking::of(&line.dedupe), Some(Asking::Line(ask.id)));
+    assert_eq!(Asking::of(&format!("turn_end:{}:1", c.session.id)), None);
+    assert_eq!(Asking::of("asked:nonsense"), None);
+}
+
+/// A conversing boss at Act whose quiet time and waiting bound are short:
+/// a crew minute is 100 ms, so quiet is 1 s and so is its fair chance to
+/// answer.
+const FOLLOWING: &str = "[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n\
+                         act = { nudge = true }\nwake = { quiet_minutes = 10, waiting_after_minutes = 1 }\n";
+
+/// Its quiet time, past.
+const PAST_QUIET: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Its boss's fair chance to answer, past.
+const PAST_THE_BOUND: std::time::Duration = std::time::Duration::from_millis(1_200);
+
+/// How many of the boss's DM messages with the person say `has`.
+fn posted(crew: &CrewHub, has: &str) -> usize {
+    let (overseer, _) = crew.overseer_named(BOSS).unwrap();
+    overseer
+        .sessions
+        .find(workforce_common::channels::DESK_CHANNEL, PERSON)
+        .unwrap()
+        .map_or(0, |dm| {
+            dm.messages
+                .iter()
+                .filter(|m| m.content.contains(has))
+                .count()
+        })
+}
+
+async fn quiet_notices(store: &Arc<dyn BossStore>, conversation: Uuid) -> Vec<NewNotice> {
+    notices(store, conversation)
+        .await
+        .into_iter()
+        .filter(|n| n.kind == NoticeKind::Quiet)
+        .collect()
+}
+
+/// §15.10: a session the boss runs, silent mid-turn past its quiet time, is
+/// told once however often the hub looks; one it doesn't run isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_the_boss_runs_gone_quiet_mid_turn_is_told_once() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
+        let run = new_session(&d, dir.path(), "acme-web").await;
+        let theirs = new_session(&d, dir.path(), "acme-api").await;
+        for s in [&run, &theirs] {
+            let url = hook_url(dir.path(), s.id).await;
+            hook(
+                &url,
+                json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+            )
+            .await;
+            if s.id == run.id {
+                d.take_on(
+                    s.id,
+                    &Party::manager(BOSS, "Desk"),
+                    How::Handed,
+                    &Default::default(),
+                    &By::you(),
+                )
+                .await
+                .unwrap();
+            }
+            hook(
+                &url,
+                json!({"hook_event_name": "UserPromptSubmit", "prompt": "Fix the retry budget"}),
+            )
+            .await;
+        }
+        let swept = crew.conversation_notices().unwrap();
+        swept.sweep().await;
+        assert_eq!(quiet_notices(&store, conversation).await, Vec::new());
+
+        tokio::time::sleep(PAST_QUIET).await;
+        swept.sweep().await;
+        swept.sweep().await;
+        let [told] = quiet_notices(&store, conversation)
+            .await
+            .try_into()
+            .unwrap();
+        assert_eq!(told.about, Some(format!("session:{}", run.id)));
+        assert!(told.text.contains("has shown no activity"), "{}", told.text);
+        assert!(told.text.contains("crew.read"), "{}", told.text);
+    })
+    .await;
+}
+
+/// §15.10: a ticket in Doing whose session has gone is told once, on the
+/// board its boss sees.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_in_doing_whose_session_has_gone_is_told_once() {
+    use workforce_desk::board::TicketState;
+    use workforce_desk::{AssignTo, NewBoard, NewTicket};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        hook(
+            &hook_url(dir.path(), s.id).await,
+            json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+        )
+        .await;
+        let board = d
+            .create_board(NewBoard {
+                name: "Acme".into(),
+                group: None,
+                prefix: Some("ACM".into()),
+            })
+            .await
+            .unwrap()
+            .id;
+        let ticket = d
+            .create_ticket(
+                NewTicket {
+                    board,
+                    title: "Retry budget".into(),
+                    body: String::new(),
+                    state: Some(TicketState::Doing),
+                    needs: vec![],
+                },
+                &By::you(),
+            )
+            .await
+            .unwrap();
+        d.assign_ticket(ticket.ticket.id, Some(AssignTo::Session(s.id)), &By::you())
+            .await
+            .unwrap();
+        let swept = crew.conversation_notices().unwrap();
+        tokio::time::sleep(PAST_QUIET).await;
+        swept.sweep().await;
+        assert_eq!(
+            quiet_notices(&store, conversation).await,
+            Vec::new(),
+            "its session runs"
+        );
+
+        d.end(s.id, Some(By::you())).await.unwrap();
+        tokio::time::sleep(PAST_QUIET).await;
+        swept.sweep().await;
+        swept.sweep().await;
+        let [told] = quiet_notices(&store, conversation)
+            .await
+            .try_into()
+            .unwrap();
+        let key = ticket.key.clone().unwrap();
+        assert_eq!(told.about, Some(format!("ticket:{key}")));
+        assert!(
+            told.dedupe
+                .starts_with(&format!("orphan:{}:{}:", ticket.ticket.id, s.id)),
+            "{}",
+            told.dedupe
+        );
+        assert!(
+            told.text
+                .starts_with(&format!("Ticket {key} is in Doing, but its session")),
+            "{}",
+            told.text
+        );
+        assert!(told
+            .text
+            .contains(&reported("Retry budget", &format!("ticket {key}"))));
+    })
+    .await;
+}
+
+/// A session's question on its line, left unanswered by its boss past the
+/// bound, is the person's: given once, though two replicas look at once,
+/// and never before the boss had its chance.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_its_boss_leaves_unanswered_goes_to_the_person_once_across_replicas() {
+    with_replicas(|pool, [one, two]| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &one, FOLLOWING).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let question = "Which branch do I rebase on?";
+        let asked = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": BOSS, "text": question, "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: Uuid = serde_json::from_value(asked["id"].clone()).unwrap();
+        eventually("the ask told", async || {
+            notices(&one, conversation)
+                .await
+                .into_iter()
+                .find(|n| n.kind == NoticeKind::Asked)
+        })
+        .await;
+        let replicas = [
+            Arc::clone(crew.conversation_notices().unwrap()),
+            Arc::new(DeskNotices {
+                crew: Arc::downgrade(&crew),
+                store: two,
+                bus: Arc::new(LocalBus::default()),
+            }),
+        ];
+        let asked = async || d.store().line_message(ask).await.unwrap().unwrap().asked;
+        replicas[0].sweep().await;
+        assert_eq!(
+            asked().await,
+            Some(Asked::Open),
+            "its boss has its chance first"
+        );
+        assert_eq!(posted(&crew, question), 0);
+
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        tokio::join!(replicas[0].sweep(), replicas[1].sweep());
+        assert_eq!(asked().await, Some(Asked::Escalated));
+        tokio::join!(replicas[0].sweep(), replicas[1].sweep());
+        assert_eq!(posted(&crew, question), 1, "given once");
+        assert_eq!(one.open_asks(conversation, 10).await.unwrap(), Vec::new());
+    })
+    .await;
+}
+
+/// What its boss answered before the bound never goes to the person: an
+/// ask on the line, or the question a turn ended on, once the boss's word
+/// went to it. The one it left goes, once, as the person's to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_answered_in_time_is_never_the_persons_and_one_left_is_given_once() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
+        let line = new_session(&d, dir.path(), "acme-web").await;
+        let mut ask = LineMessage::new(
+            Party::session(&line),
+            Party::manager(BOSS, "Desk"),
+            LineKind::Ask,
+            "Which branch do I rebase on?".into(),
+            0,
+        );
+        d.store().put_line(&ask).await.unwrap();
+        ask.asked = Some(Asked::Answered);
+        d.store().put_line(&ask).await.unwrap();
+
+        let question = "Deploy main or release/4.2?";
+        let mut turns = Vec::new();
+        for name in ["acme-api", "acme-docs"] {
+            let s = new_session(&d, dir.path(), name).await;
+            let url = hook_url(dir.path(), s.id).await;
+            hook(
+                &url,
+                json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+            )
+            .await;
+            hook(
+                &url,
+                json!({"hook_event_name": "UserPromptSubmit", "prompt": "Ship the release"}),
+            )
+            .await;
+            hook(
+                &url,
+                json!({"hook_event_name": "Stop", "last_assistant_message": format!("I built both.\n\n{question}")}),
+            )
+            .await;
+            turns.push(s);
+        }
+        eventually("both turns' questions told", async || {
+            let asked = notices(&store, conversation)
+                .await
+                .into_iter()
+                .filter(|n| n.kind == NoticeKind::Asked)
+                .count();
+            (asked == 3).then_some(())
+        })
+        .await;
+        let told = LineMessage::new(
+            Party::manager(BOSS, "Desk"),
+            Party::session(&turns[0]),
+            LineKind::Tell,
+            "Deploy main.".into(),
+            0,
+        );
+        d.store().put_line(&told).await.unwrap();
+
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        let swept = crew.conversation_notices().unwrap();
+        swept.sweep().await;
+        swept.sweep().await;
+        assert_eq!(
+            d.store().line_message(ask.id).await.unwrap().unwrap().asked,
+            Some(Asked::Answered)
+        );
+        let waits: Vec<_> = d
+            .store()
+            .items_not_closed(Some(BOSS))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.dedupe_key.starts_with("waiting:"))
+            .collect();
+        let [given] = waits.try_into().unwrap();
+        assert_eq!(given.session, Some(turns[1].id), "only the one left");
+        assert!(
+            given.headline().starts_with("acme-docs waits on a decision"),
+            "{}",
+            given.headline()
+        );
+        assert!(
+            given
+                .cant_decide
+                .as_deref()
+                .is_some_and(|c| c.contains("hasn't answered it")),
+            "{given:?}"
+        );
+        assert_eq!(posted(&crew, "acme-docs waits on a decision"), 1);
+        assert_eq!(store.open_asks(conversation, 10).await.unwrap(), Vec::new());
+    })
+    .await;
+}
+
+/// A classic boss hears none of the hub's look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classic_boss_hears_nothing_of_the_hubs_look() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let classic = FOLLOWING.replace("runtime = \"conversation\"\n", "");
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, &classic).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let url = hook_url(dir.path(), s.id).await;
+        hook(
+            &url,
+            json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+        )
+        .await;
+        d.take_on(
+            s.id,
+            &Party::manager(BOSS, "Desk"),
+            How::Handed,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        hook(
+            &url,
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "Fix the retry budget"}),
+        )
+        .await;
+        let ask = LineMessage::new(
+            Party::session(&s),
+            Party::manager(BOSS, "Desk"),
+            LineKind::Ask,
+            "Which branch do I rebase on?".into(),
+            0,
+        );
+        d.store().put_line(&ask).await.unwrap();
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        crew.conversation_notices().unwrap().sweep().await;
+        assert_eq!(notices(&store, conversation).await, Vec::new());
+    })
+    .await;
+}
+
+/// The classic look for what waits on a boss in silence leaves a
+/// conversing boss's sessions to its notices.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_classic_look_for_silent_waits_leaves_a_conversing_boss_alone() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, _, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
+        let s = new_session(&d, dir.path(), "Cufflink Migration").await;
+        let url = hook_url(dir.path(), s.id).await;
+        for hooked in [
+            json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "Get the staging drill green"}),
+            json!({"hook_event_name": "Stop", "last_assistant_message": "Reported to Desk."}),
+        ] {
+            hook(&url, hooked).await;
+        }
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        d.line_call(
+            s.id,
+            "tell",
+            &json!({"to": BOSS, "text": "Both need your decision.\n\nOptions:\n(a) Upgrade staging to 16.16.\n(b) Pin the drill's minor.\nI recommend (a)."}),
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        crew.look_for_silent_waits().await;
+        assert!(d
+            .store()
+            .items_not_closed(Some(BOSS))
+            .await
+            .unwrap()
+            .iter()
+            .all(|i| !i.dedupe_key.starts_with("waiting:")));
     })
     .await;
 }
