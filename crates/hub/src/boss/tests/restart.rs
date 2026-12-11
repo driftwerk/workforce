@@ -101,10 +101,9 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
             at("Keep ticket B small.") < at("Opened PR #10"),
             "oldest first: {resumed}"
         );
-        assert_eq!(
-            resumed.matches(AGAIN).count(),
-            1,
-            "only what the lost turn was given may have been seen: {resumed}"
+        assert!(
+            resumed.contains(&format!("the person wrote to you {AGAIN}:\\nKeep ticket B small.")),
+            "what the lost turn was given, said maybe seen: {resumed}"
         );
         assert_eq!(
             hub.bosses.store.find(&c.key).await.unwrap().map(|c| c.id),
@@ -130,6 +129,11 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
             rows.iter().all(|r| r.state == "done").then_some(rows)
         })
         .await;
+        assert_eq!(
+            resumed.matches(AGAIN).count(),
+            rows.iter().filter(|r| r.gives > 1).count(),
+            "only what a lost turn was given may have been seen: {resumed}"
+        );
         let failed = kept.texts(c.id, "failed").await;
         assert!(
             matches!(failed.as_slice(), [one] if one.contains("ticket-B") && !one.contains("ticket-A")),
