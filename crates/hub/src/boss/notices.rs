@@ -69,27 +69,27 @@ pub fn install(crew: &Arc<CrewHub>, bosses: &Bosses) {
     crew.notice_with(notices);
 }
 
-impl DeskNotices {
-    /// The conversation `service`, overseeing with `o`, has with the
-    /// person whose Desk this is, once it has one.
-    async fn conversation(
-        &self,
-        crew: &CrewHub,
-        service: &AgentService,
-        o: &Oversight,
-    ) -> Result<Option<Uuid>> {
-        let Some(key) = super::conversation::key_of(crew, service, o) else {
-            return Ok(None);
-        };
-        Ok(self.store.find(&key).await?.map(|c| c.id))
-    }
+/// The conversation `service`, overseeing with `o`, has in `store` with
+/// the person whose Desk this is, once it has one.
+pub(crate) async fn conversation_of(
+    store: &dyn BossStore,
+    crew: &CrewHub,
+    service: &AgentService,
+    o: &Oversight,
+) -> Result<Option<Uuid>> {
+    let Some(key) = super::conversation::key_of(crew, service, o) else {
+        return Ok(None);
+    };
+    Ok(store.find(&key).await?.map(|c| c.id))
+}
 
+impl DeskNotices {
     /// The conversation bosses with a conversation now: one whose
     /// conversation can't be read is left out, and said.
     async fn listeners(&self, crew: &CrewHub) -> Vec<Listener> {
         let mut listeners = Vec::new();
         for (service, o) in crew.conversing() {
-            match self.conversation(crew, &service, &o).await {
+            match conversation_of(self.store.as_ref(), crew, &service, &o).await {
                 Ok(Some(conversation)) => listeners.push(Listener {
                     agent: service.agent_id.as_str().to_string(),
                     oversight: o,

@@ -270,8 +270,8 @@ pub(crate) struct Outbox {
     /// ones: each count said as a notice of its own until a take says it
     /// was taken, and one handed already never grows.
     crowded: HashMap<String, Vec<(Note, bool)>>,
-    /// Who waits for each answer, and whose it is.
-    waiting: HashMap<Uuid, (Key, oneshot::Sender<Result<String, Failed>>)>,
+    /// Who waits for each answer.
+    waiting: HashMap<Uuid, Waiting>,
     /// What a take handed out: only these are answered.
     taken: HashSet<Uuid>,
     /// When the Mac sent the latest take heard for each (its `sentAt`).
@@ -282,6 +282,14 @@ pub(crate) struct Outbox {
     /// sends for the boss and group replaces it, whichever request it was
     /// for: each is the home's newest reading of the same record.
     held: HashMap<Key, Option<Vec<workforce_desk::assignment::Assignment>>>,
+}
+
+/// A decision call waiting for its home's answer: whose it is, and the
+/// request it is for, when it is one.
+struct Waiting {
+    key: Key,
+    approval: Option<Uuid>,
+    tx: oneshot::Sender<Result<String, Failed>>,
 }
 
 /// A notice kept for a take, as it is handed out.
@@ -362,15 +370,28 @@ impl Outbox {
         let ids: Vec<Uuid> = self
             .waiting
             .iter()
-            .filter(|(_, (k, _))| k == key)
+            .filter(|(_, w)| w.key == *key)
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
             self.taken.remove(&id);
-            if let Some((_, tx)) = self.waiting.remove(&id) {
-                let _ = tx.send(Err(not_in_force()));
+            if let Some(w) = self.waiting.remove(&id) {
+                let _ = w.tx.send(Err(not_in_force()));
             }
         }
+    }
+
+    /// Takes the call `key` waits on for request `approval`, handed out
+    /// or not: none when none does.
+    fn waiting_on(&mut self, key: &Key, approval: Uuid) -> Option<Waiting> {
+        let id = self
+            .waiting
+            .iter()
+            .find(|(_, w)| w.key == *key && w.approval == Some(approval))
+            .map(|(id, _)| *id)?;
+        let w = self.waiting.remove(&id);
+        self.forget(id);
+        w
     }
 }
 
@@ -542,7 +563,14 @@ impl CrewHub {
                 });
             }
             q.push_back((id, prompt, call, asking.cloned()));
-            out.waiting.insert(id, (key, tx));
+            out.waiting.insert(
+                id,
+                Waiting {
+                    key,
+                    approval: asking.map(|a| a.approval),
+                    tx,
+                },
+            );
         }
         let _forget = Forget { crew: self, id };
         rx.await.unwrap_or_else(|_| {
@@ -734,7 +762,7 @@ impl CrewHub {
             let mut out = self.relayed.lock();
             out.held.insert(key.clone(), held);
             let ours =
-                out.waiting.get(&id).is_some_and(|(k, _)| *k == key) && out.taken.contains(&id);
+                out.waiting.get(&id).is_some_and(|w| w.key == key) && out.taken.contains(&id);
             if !ours {
                 return None;
             }
@@ -742,7 +770,7 @@ impl CrewHub {
             // taken as said now.
             let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH);
             out.taken.remove(&id);
-            out.waiting.remove(&id).map(|(_, tx)| (tx, fresh))
+            out.waiting.remove(&id).map(|w| (w.tx, fresh))
         });
         let outcome = match taken {
             Some((tx, fresh)) => {
@@ -777,6 +805,45 @@ impl CrewHub {
             "ok" => (ServedStatus::Ok, json!({"taken": true})),
             _ => refused("no decision waits for that answer"),
         }
+    }
+
+    /// `boss`'s own call on request `approval` of a session of `group`,
+    /// relayed from one of its turns at home (`crew.decide`): taken by the
+    /// decision call waiting on it here as its home's answer, so it is
+    /// judged and done as that answer is. None when no call waits on it.
+    pub(crate) fn relayed_decided_in_turn(
+        &self,
+        boss: &BossRef,
+        group: &str,
+        approval: Uuid,
+        allow: bool,
+        reason: &str,
+    ) -> Option<(ServedStatus, Value)> {
+        let key = key_of(boss, group)?;
+        let (waiting, fresh) = {
+            let mut out = self.relayed.lock();
+            let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH);
+            (out.waiting_on(&key, approval)?, fresh)
+        };
+        let word = if allow { "ALLOW" } else { "DENY" };
+        let verdict = format!(
+            "{word}: {}",
+            workforce_desk::crew::one_line(reason, MAX_ANSWER)
+        );
+        let _ = waiting.tx.send(if fresh {
+            Ok(verdict)
+        } else {
+            Err(not_in_force())
+        });
+        Some(match fresh {
+            true => (
+                ServedStatus::Ok,
+                json!({"said": "Taken as your decision: Desk here checks it and does it as it does your decision call's, and the person hears if it holds it."}),
+            ),
+            false => refused(
+                "Act fully isn't in force for you here just now, so the request is the person's.",
+            ),
+        })
     }
 }
 
@@ -1227,7 +1294,13 @@ async fn take(
             .filter_map(|d| serde_json::from_value::<Asking>(d["asking"].clone()).ok())
             .map(|a| crate::boss::notices::machine::asking(machine, &a))
             .collect();
-        crate::boss::notices::machine::record(&crew, &service, &o, &asked).await;
+        if let Err(e) = crate::boss::notices::machine::record(&crew, &service, &o, &asked).await {
+            tracing::warn!(
+                %machine,
+                error = %format!("{e:#}"),
+                "a machine's request wasn't kept for its boss; its decision call still decides it"
+            );
+        }
     }
     for d in decisions {
         let (Some(id), Some(prompt)) = (d["decideId"].as_str(), d["prompt"].as_str()) else {

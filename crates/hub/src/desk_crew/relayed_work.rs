@@ -93,6 +93,10 @@ pub(crate) struct Run {
     /// check-in watches, as for a session here.
     #[serde(default)]
     pub item: Option<crew::Item>,
+    /// Whether the person has been in it lately, so its questions are
+    /// theirs for now: said only to a home that takes for notices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persons: bool,
 }
 
 impl Run {
@@ -173,14 +177,14 @@ pub(crate) struct Undelivered {
     pub said: Said,
 }
 
-impl From<&LineMessage> for Undelivered {
-    fn from(m: &LineMessage) -> Self {
-        Self {
-            session: m.to_session().unwrap_or_default(),
+impl Undelivered {
+    fn of(m: &LineMessage) -> Option<Self> {
+        Some(Self {
+            session: m.to_session()?,
             delivery: m.delivery,
             at: m.updated_at,
             said: Said::from(m),
-        }
+        })
     }
 }
 
@@ -670,6 +674,7 @@ impl CrewHub {
                     reply_page: ends.then(|| reply(crew::REPLY_PAGE)).flatten(),
                     answered: answered.contains(&c.session),
                     item,
+                    persons: notices && self.person_has_questions(v, party),
                 };
                 Some((run, request))
             })
@@ -685,7 +690,7 @@ impl CrewHub {
                 )
                 .await?
                 .iter()
-                .map(Undelivered::from)
+                .filter_map(Undelivered::of)
                 .collect(),
             false => Vec::new(),
         };
@@ -770,12 +775,12 @@ pub(super) struct Pump {
     next: Instant,
     busy: bool,
     /// Where the next take reads from: past the latest event read.
-    cursor: Option<ReadTo>,
+    pub(super) cursor: Option<ReadTo>,
     /// The events heard last ([`HEARD_KEPT`]): one a machine hands again,
     /// as it restarted, is not heard twice.
     seen: VecDeque<String>,
     /// The reports a turn took, for the next take to acknowledge.
-    acked: Vec<Uuid>,
+    pub(super) acked: Vec<Uuid>,
     /// What was given to a turn, while it is still open: none to be given
     /// again, or when to give it again (a turn that didn't run).
     offered: HashMap<String, Option<Instant>>,
@@ -804,6 +809,13 @@ impl Default for Pump {
 }
 
 impl Pump {
+    /// The next take reads on past what `t` handed.
+    fn read_to(&mut self, t: &Taken) {
+        if let Some(r) = &t.after {
+            self.cursor = Some(r.clone());
+        }
+    }
+
     /// Takes in what `t` handed back: each new event, question, report and
     /// request, gathered by session for its turn.
     fn heard(&mut self, t: &Taken) {
@@ -1140,13 +1152,11 @@ async fn take(
         p.next = started + next_take(crew.timing.tick, runs, older);
         match &taken {
             Some(t) => {
-                if let Some(r) = &t.after {
-                    p.cursor = Some(r.clone());
-                }
                 p.acked.retain(|id| !sent.contains(id));
                 match conversing {
                     true => Vec::new(),
                     false => {
+                        p.read_to(t);
                         p.heard(t);
                         p.due()
                     }
@@ -1220,8 +1230,8 @@ async fn work_turn(
 impl CrewHub {
     /// Tells the boss `service`, running as one conversation with `o`, what
     /// `t`, a take from `k`'s machine, handed: each notice once while takes
-    /// hand it, and each report it was told of acknowledged on the next
-    /// take, never before it was kept.
+    /// hand it, each report it was told of acknowledged on the next take,
+    /// and the next take reading on past it, never before it was kept.
     pub(super) async fn machine_noticed(
         &self,
         service: &AgentService,
@@ -1240,12 +1250,21 @@ impl CrewHub {
                 .cloned()
                 .collect()
         };
-        let kept: HashSet<String> = crate::boss::notices::machine::record(self, service, o, &fresh)
+        let kept = crate::boss::notices::machine::record(self, service, o, &fresh)
             .await
-            .into_iter()
-            .collect();
+            .inspect_err(|e| {
+                tracing::warn!(
+                    machine = %k.0,
+                    error = %format!("{e:#}"),
+                    "a machine's notices for its boss weren't all kept; the next take hands them again"
+                );
+            });
         let mut p = pumps.lock();
         let p = p.entry(k.clone()).or_default();
+        if kept.is_ok() {
+            p.read_to(t);
+        }
+        let kept: HashSet<String> = kept.unwrap_or_default().into_iter().collect();
         p.noticed = heard
             .iter()
             .map(|h| h.dedupe().to_string())
@@ -1477,6 +1496,7 @@ mod tests {
             reply_page: None,
             answered: false,
             item: None,
+            persons: false,
         }
     }
 

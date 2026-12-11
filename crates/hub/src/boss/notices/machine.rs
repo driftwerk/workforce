@@ -8,12 +8,13 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_common::oversight::Oversight;
-use workforce_desk::crew::{ItemState, Kind};
+use workforce_desk::computer::boss::Class;
+use workforce_desk::crew::{clip, ItemState, Kind};
 use workforce_desk::line::LineKind;
 
 use super::{
     delivery, from_session, line_asked, named_as, quoted, request_text, undelivered, Asker, Draft,
-    OnLine,
+    OnLine, PERSONS,
 };
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::desk_crew::relayed_decide::Asking;
@@ -24,6 +25,15 @@ use crate::serve::AgentService;
 /// Where a machine's notices come from ([`NewNotice::source`]).
 fn source(machine: &str) -> String {
     format!("machine:{machine}")
+}
+
+/// The most of a name a machine gives that a notice repeats.
+const NAME_MAX: usize = 200;
+
+/// `text`, a name a machine gives (a session's, its folder, a tool), as a
+/// notice repeats it: one line, capped.
+fn word(text: &str) -> String {
+    clip(&text.lines().collect::<Vec<_>>().join(" "), NAME_MAX)
 }
 
 /// A machine's session as the boss's tools take it: `<machine>/<id>`.
@@ -80,7 +90,8 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
     let said = t.asks.iter().chain(&t.reports).filter_map(|l| {
         let r = run(l.session)?;
         let asks = l.said.kind == LineKind::Ask;
-        let who = asker(machine, r.id, &r.name);
+        let name = word(&r.name);
+        let who = asker(machine, r.id, &name);
         let line = OnLine {
             id: l.said.id,
             text: &l.said.text,
@@ -91,7 +102,7 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
             true => (
                 NoticeKind::Asked,
                 format!("asked:{}", l.said.id),
-                line_asked(&who, &line, false),
+                line_asked(&who, &line, r.persons),
             ),
             false => (
                 NoticeKind::TurnEnd,
@@ -100,7 +111,7 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
                     "{} tells you on its line (message {}):\n{}",
                     who.named,
                     l.said.id,
-                    quoted(&l.said.text, &from_session(&r.name))
+                    quoted(&l.said.text, &from_session(&name))
                 ),
             ),
         };
@@ -127,7 +138,7 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
                 about: None,
                 dedupe: format!("delivery:{}:{}", u.said.id, u.delivery.as_str()),
                 text: delivery(
-                    &format!("{} on {machine}", r.name),
+                    &format!("{} on {machine}", word(&r.name)),
                     u.said.id,
                     &u.said.text,
                     why,
@@ -139,16 +150,12 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
     let quiet = t.sessions.iter().filter_map(|r| {
         let item = r.item.as_ref().filter(|i| i.state == ItemState::Quiet)?;
         let since = item.since.or(item.last_activity)?;
+        let name = word(&r.name);
         let doing = item
             .detail
             .as_deref()
             .or(item.task.as_deref())
-            .map(|d| {
-                format!(
-                    "\nIts last activity:\n{}",
-                    quoted(d, &from_session(&r.name))
-                )
-            })
+            .map(|d| format!("\nIts last activity:\n{}", quoted(d, &from_session(&name))))
             .unwrap_or_default();
         Some(Heard::new(
             machine,
@@ -159,7 +166,7 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
                 dedupe: format!("quiet:{}:{}", on(machine, r.id), since.timestamp_micros()),
                 text: format!(
                     "{} has shown no activity mid-turn since {} UTC.{doing}",
-                    named_as(&r.name, on(machine, r.id)),
+                    named_as(&name, on(machine, r.id)),
                     since.format("%H:%M"),
                 ),
                 at: since,
@@ -171,7 +178,8 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
 
 /// What event `e` of `r`, a session on `machine`, tells its boss.
 fn event(machine: &str, e: &Frame, r: &Run, now: DateTime<Utc>) -> Draft {
-    let named = named_as(&r.name, on(machine, r.id));
+    let name = word(&r.name);
+    let named = named_as(&name, on(machine, r.id));
     let kind = e.kind.as_deref().and_then(Kind::parse);
     let (notice, tag, did) = match kind {
         Some(Kind::Finished) => (NoticeKind::TurnEnd, "turn_end", "finished its turn"),
@@ -185,9 +193,9 @@ fn event(machine: &str, e: &Frame, r: &Run, now: DateTime<Utc>) -> Draft {
         Some(Kind::HandedBack) => (NoticeKind::PersonElsewhere, "person", "is yours again"),
         _ => (NoticeKind::TurnEnd, "event", "did something"),
     };
-    let from = from_session(&r.name);
+    let from = from_session(&name);
     let mut lines = vec![
-        format!("{named} {did}, in folder {} on {machine}.", r.folder),
+        format!("{named} {did}, in folder {} on {machine}.", word(&r.folder)),
         format!("{machine} says:\n{}", quoted(&e.line, &from)),
     ];
     if matches!(notice, NoticeKind::TurnEnd | NoticeKind::Asked) {
@@ -198,6 +206,9 @@ fn event(machine: &str, e: &Frame, r: &Run, now: DateTime<Utc>) -> Draft {
             ),
             None => format!("{machine} handed none of its reply: crew.read reads the session."),
         });
+    }
+    if notice == NoticeKind::Asked && r.persons {
+        lines.push(PERSONS.into());
     }
     Draft {
         kind: notice,
@@ -211,6 +222,7 @@ fn event(machine: &str, e: &Frame, r: &Run, now: DateTime<Utc>) -> Draft {
 /// The notice of request `a` of a session on `machine`, left to its boss
 /// there: decided with `crew.decide` on `<machine>/<id>`.
 pub(crate) fn asking(machine: &str, a: &Asking) -> Heard {
+    let name = word(&a.name);
     Heard::new(
         machine,
         a.session,
@@ -219,11 +231,11 @@ pub(crate) fn asking(machine: &str, a: &Asking) -> Heard {
             about: None,
             dedupe: format!("request:{}", a.approval),
             text: request_text(
-                &asker(machine, a.session, &a.name),
-                &a.tool,
+                &asker(machine, a.session, &name),
+                &word(&a.tool),
                 &a.detail,
                 a.why.as_deref(),
-                &a.class,
+                Class::parse(&a.class).unwrap_or(Class::Other).as_str(),
                 a.approval,
             ),
             at: a.since,
@@ -233,29 +245,25 @@ pub(crate) fn asking(machine: &str, a: &Asking) -> Heard {
 
 /// Records `heard` in the conversation the boss `service`, overseeing as
 /// `o`, has with the person whose Desk this is, and wakes it: the dedupe
-/// keys of those kept, now or before. None while it has no conversation,
-/// or its store can't be written: each is heard again on a later take.
+/// keys of those kept, now or before, none while it has no conversation.
+/// An error when one of them couldn't be: it is heard again from a later
+/// take.
 pub(crate) async fn record(
     crew: &CrewHub,
     service: &AgentService,
     o: &Oversight,
     heard: &[Heard],
-) -> Vec<String> {
+) -> eyre::Result<Vec<String>> {
     let Some(bosses) = crew.bosses().filter(|_| !heard.is_empty()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Some(key) = crate::boss::conversation::key_of(crew, service, o) else {
-        return Vec::new();
-    };
-    let conversation = match bosses.store.find(&key).await {
-        Ok(Some(c)) => c.id,
-        Ok(None) => return Vec::new(),
-        Err(e) => {
-            tracing::warn!(agent = %key.agent, error = %format!("{e:#}"), "a boss's conversation wasn't read: a machine's notices wait for the next take");
-            return Vec::new();
-        }
+    let Some(conversation) =
+        super::conversation_of(bosses.store.as_ref(), crew, service, o).await?
+    else {
+        return Ok(Vec::new());
     };
     let mut kept = Vec::new();
+    let mut failed = None;
     let mut woken = false;
     for h in heard {
         match bosses.store.record(&h.to(conversation)).await {
@@ -263,17 +271,13 @@ pub(crate) async fn record(
                 woken |= recorded.is_some();
                 kept.push(h.dedupe().to_string());
             }
-            Err(e) => tracing::warn!(
-                machine = %h.machine,
-                error = %format!("{e:#}"),
-                "a machine's notice for its boss couldn't be recorded; the next take hands it again"
-            ),
+            Err(e) => failed = Some(e),
         }
     }
     if woken {
         bosses.bus.kick(conversation).await;
     }
-    kept
+    failed.map_or(Ok(kept), Err)
 }
 
 #[cfg(test)]

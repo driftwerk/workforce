@@ -31,7 +31,9 @@ impl<'a> Carded<'a> {
             tool: action["tool"].as_str()?,
             machine: action[MACHINE].as_str()?,
             grant: action["grant"].as_str()?,
-            input: &action["input"],
+            input: action
+                .get("input")
+                .filter(|i| i["session_id"].is_string())?,
         })
     }
 
@@ -100,10 +102,6 @@ impl CrewHub {
         conversation: Uuid,
     ) -> Result<Value, String> {
         let mut kept = input.clone();
-        if let Some(o) = kept.as_object_mut() {
-            o.remove("reason");
-        }
-        // Named as the boss names it, so nothing reads it as a session here.
         kept["session_id"] = json!(format!(
             "{machine}/{}",
             input["session_id"].as_str().unwrap_or_default()
@@ -115,9 +113,7 @@ impl CrewHub {
             "grant": grant,
             crate::boss::tools::CONVERSATION: conversation,
         });
-        let text = Carded::of(&action)
-            .map(|c| c.said())
-            .unwrap_or_else(|| format!("{tool} on {machine}"));
+        let text = Carded::of(&action).map_or_else(|| format!("{tool} on {machine}"), |c| c.said());
         let card = Suggestion {
             id: crew::new_id(),
             at: crew::now(),
@@ -158,6 +154,12 @@ impl CrewHub {
         if let Some((_, id)) = super::super::relay::machine_session(c.session()) {
             input["session_id"] = json!(id.to_string());
         }
+        input["reason"] = json!(format!(
+            "{} (the person accepted it in Desk)",
+            c.input["reason"]
+                .as_str()
+                .unwrap_or("Its boss suggested it")
+        ));
         let answer = self
             .relay(
                 c.machine,

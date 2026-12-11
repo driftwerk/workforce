@@ -26,6 +26,9 @@ fn acme(level: &str, act: &str) -> String {
     )
 }
 
+/// What devbox's grant says of an interrupt.
+const REFUSED: &str = "Acme's grant doesn't let you interrupt its sessions.";
+
 /// devbox, as Desk's native side carries its calls: VEL-9 runs there for
 /// the boss, asks it whether to ship and reports CI green; at Act fully it
 /// leaves its request to the boss once. Every call it was sent is kept.
@@ -87,15 +90,14 @@ impl Devbox {
                                 json!({"full": in_force, "decisions": decisions,
                                        "countFrom": c.input["countFrom"], "spentUsd": 0.0})
                             }
+                            "crew.interrupt" => json!({"error": REFUSED}),
                             _ => json!({"done": "done"}),
                         };
-                        crew.relay_answer(
-                            c.id,
-                            RelayAnswer {
-                                status: ServedStatus::Ok,
-                                body,
-                            },
-                        );
+                        let status = match body.get("error") {
+                            Some(_) => ServedStatus::Refused,
+                            None => ServedStatus::Ok,
+                        };
+                        crew.relay_answer(c.id, RelayAnswer { status, body });
                     }
                 }
             })
@@ -364,6 +366,10 @@ async fn at_suggest_a_machine_call_is_a_card_here_and_accepting_it_relays_it_as_
         b.crew.accept(&card).await.unwrap();
         let [nudge] = devbox.sent("crew.nudge").try_into().unwrap();
         assert_eq!(nudge.input["session_id"], json!(devbox.vel9.to_string()));
+        assert_eq!(
+            nudge.input["reason"], "Behind main. (the person accepted it in Desk)",
+            "devbox serves no call without its reason"
+        );
         assert_eq!(nudge.level, workforce_common::oversight::Level::Act);
         assert_eq!(nudge.act["nudge"], true);
         let mut done = card;
@@ -413,6 +419,83 @@ async fn the_same_take_heard_on_two_replicas_is_each_notice_once() {
         ];
         want.sort();
         assert_eq!(kinds, want, "one row each, whichever replica heard it");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_devbox_refuses_is_said_in_words_and_recorded_as_refused() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "act", "interrupt = true").await;
+        let refused = b
+            .call(
+                "crew.control",
+                json!({"action": "interrupt", "session_id": devbox.named(),
+                       "reason": "It went the wrong way."}),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.starts_with("Not sent: "), "{refused}");
+        assert!(refused.contains(REFUSED), "{refused}");
+        assert_eq!(devbox.sent("crew.interrupt").len(), 1);
+        assert!(
+            b.decisions()
+                .await
+                .iter()
+                .any(|d| d.kind == DecisionKind::Refused && d.why == refused),
+            "recorded as refused"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_whose_notices_werent_kept_is_read_again_and_its_reports_left_unacknowledged() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = pool.clone();
+        let (b, o, vel9) = acme_boss(dir.path(), pool, store, "act", "nudge = true").await;
+        let report = Uuid::new_v4();
+        let t: crate::desk_crew::relayed_work::Taken = serde_json::from_value(json!({
+            "now": 0, "requests": [], "asks": [],
+            "after": {"at": chrono::Utc::now(), "id": "e-1"},
+            "sessions": [{"id": vel9, "name": "VEL-9", "engine": "Claude Code", "state": "working",
+                          "wheel": "boss", "goal": "Ship VEL-9", "folder": "/work/vel"}],
+            "events": [{"id": "e-1", "subject": vel9, "line": "VEL-9 finished", "kind": "finished"}],
+            "reports": [{"session": vel9, "hop": 0, "id": report, "kind": "tell",
+                         "inReplyTo": null, "text": "CI is green."}],
+        }))
+        .unwrap();
+        let k = ("devbox".to_string(), "acme".to_string());
+        let pumps = crate::desk_crew::relayed_work::Pumps::default();
+        let run = |statement: &'static str| {
+            let sql = sql.clone();
+            async move {
+                sql.get()
+                    .await
+                    .unwrap()
+                    .batch_execute(statement)
+                    .await
+                    .unwrap()
+            }
+        };
+        let read = |pumps: &crate::desk_crew::relayed_work::Pumps| {
+            pumps
+                .lock()
+                .get(&k)
+                .map(|p| (p.cursor.clone(), p.acked.clone()))
+        };
+
+        run("ALTER TABLE boss.inbox ADD CONSTRAINT held CHECK (false) NOT VALID").await;
+        b.crew.machine_noticed(&b.overseer, &o, &k, &t, &pumps).await;
+        assert_eq!(read(&pumps), Some((None, Vec::new())), "read again, nothing acknowledged");
+        assert!(b.notices().await.is_empty());
+
+        run("ALTER TABLE boss.inbox DROP CONSTRAINT held").await;
+        b.crew.machine_noticed(&b.overseer, &o, &k, &t, &pumps).await;
+        assert_eq!(read(&pumps), Some((t.after.clone(), vec![report])));
+        assert_eq!(b.notices().await.len(), 2);
     })
     .await;
 }
