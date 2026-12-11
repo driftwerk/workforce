@@ -1054,9 +1054,12 @@ impl CrewHub {
                 )
             }
         };
+        let asking = super::relayed_decide::Asking::of(view, p, class);
         // Asked at most twice.
         for prompt in std::iter::repeat_n(prompt.as_deref(), 2).flatten() {
-            match tokio::time::timeout(WITHIN, self.decide_by(&decider, prompt)).await {
+            match tokio::time::timeout(WITHIN, self.decide_by(&decider, prompt, Some(&asking)))
+                .await
+            {
                 Ok(Ok(text)) => match verdict(&text) {
                     Some(v) => {
                         decided = Some(v);

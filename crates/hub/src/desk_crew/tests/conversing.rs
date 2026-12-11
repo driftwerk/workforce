@@ -19,7 +19,7 @@ use crate::boss::store::{NewNotice, NoticeKind};
 use crate::boss::{BossKey, BossStore};
 
 /// A Desk pool and a boss store beside it, on one test database.
-async fn with_stores<F, Fut>(test: F)
+pub(super) async fn with_stores<F, Fut>(test: F)
 where
     F: FnOnce(PostgresPool, Arc<dyn BossStore>) -> Fut,
     Fut: Future<Output = ()>,
@@ -40,19 +40,19 @@ where
     .await;
 }
 
-fn conversing(level: &str, act: &str) -> String {
+pub(super) fn conversing(level: &str, act: &str) -> String {
     format!(
         "[oversight]\nenabled = true\nlevel = \"{level}\"\nruntime = \"conversation\"\nact = {{ {act} }}\n"
     )
 }
 
 /// The boss's conversation, and a turn of it running.
-struct Boss {
-    overseer: Arc<AgentService>,
-    crew: Arc<CrewHub>,
-    d: Desk,
-    store: Arc<dyn BossStore>,
-    conversation: Uuid,
+pub(super) struct Boss {
+    pub(super) overseer: Arc<AgentService>,
+    pub(super) crew: Arc<CrewHub>,
+    pub(super) d: Desk,
+    pub(super) store: Arc<dyn BossStore>,
+    pub(super) conversation: Uuid,
 }
 
 impl Boss {
@@ -62,12 +62,24 @@ impl Boss {
         store: Arc<dyn BossStore>,
         oversight: &str,
     ) -> Self {
+        Self::in_scope(dir, pool, store, oversight, BossKey::MAIN).await
+    }
+
+    /// [`Boss::new`], its conversation the one over `scope`.
+    pub(super) async fn in_scope(
+        dir: &Path,
+        pool: PostgresPool,
+        store: Arc<dyn BossStore>,
+        oversight: &str,
+        scope: &str,
+    ) -> Self {
         let (overseer, crew, d, _llm) =
             overseeing_conversing(dir, pool, oversight, Arc::clone(&store)).await;
-        let c = store
-            .ensure(Uuid::new_v4(), &BossKey::main("desk", PERSON))
-            .await
-            .unwrap();
+        let key = BossKey {
+            scope: scope.into(),
+            ..BossKey::main("desk", PERSON)
+        };
+        let c = store.ensure(Uuid::new_v4(), &key).await.unwrap();
         store.begin_turn(c.id).await.unwrap();
         Self {
             overseer,
@@ -79,7 +91,7 @@ impl Boss {
     }
 
     /// `tool` called with `input` in the conversation's running turn.
-    async fn call(&self, tool: &str, input: Value) -> Result<Value, String> {
+    pub(super) async fn call(&self, tool: &str, input: Value) -> Result<Value, String> {
         let t = self
             .overseer
             .tools
@@ -115,7 +127,7 @@ impl Boss {
             .collect()
     }
 
-    async fn notices(&self) -> Vec<NewNotice> {
+    pub(super) async fn notices(&self) -> Vec<NewNotice> {
         self.store
             .pending(self.conversation, 100)
             .await
@@ -125,7 +137,7 @@ impl Boss {
             .collect()
     }
 
-    async fn decisions(&self) -> Vec<workforce_desk::decision::BossDecision> {
+    pub(super) async fn decisions(&self) -> Vec<workforce_desk::decision::BossDecision> {
         self.d
             .store()
             .decisions_since("desk", Utc::now() - chrono::Duration::hours(1), 50)

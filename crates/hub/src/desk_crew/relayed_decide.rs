@@ -189,6 +189,45 @@ impl Call {
     }
 }
 
+/// The session's request a relayed decision is for, as its take hands it:
+/// what a home's boss that runs as one conversation is told of it, to
+/// decide with `crew.decide` while its call decides it too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Asking {
+    pub session: Uuid,
+    pub name: String,
+    pub approval: Uuid,
+    pub tool: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Desk's class of it ([`workforce_desk::computer::boss::Class`]).
+    pub class: String,
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
+impl Asking {
+    /// `view`'s request `p`, a `class` step, its secrets hidden.
+    pub(crate) fn of(
+        view: &workforce_desk::model::SessionView,
+        p: &workforce_desk::model::PendingApproval,
+        class: workforce_desk::computer::boss::Class,
+    ) -> Self {
+        let hidden = |t: &str| crate::redact::hide_secrets(t);
+        Self {
+            session: view.id,
+            name: view.label().to_string(),
+            approval: p.id,
+            tool: p.tool.clone(),
+            detail: hidden(&p.detail),
+            why: p.why.as_deref().map(hidden),
+            class: class.as_str().to_string(),
+            since: p.since,
+        }
+    }
+}
+
 /// The most notices for the person a machine keeps for one boss until its
 /// home takes them.
 const MOST_NOTES: usize = 16;
@@ -221,8 +260,8 @@ pub(crate) struct Outbox {
     /// When the home last said Act fully is in force for each, and what
     /// was spent.
     homes: HashMap<Key, Home>,
-    /// What waits to be taken, oldest first.
-    queued: HashMap<Key, VecDeque<(Uuid, String, Call)>>,
+    /// What waits to be taken, oldest first, with the request each is for.
+    queued: HashMap<Key, VecDeque<(Uuid, String, Call, Option<Asking>)>>,
     /// What each boss (`home/<agent>`) leaves to the person, oldest first,
     /// and whether a take handed it yet: each of its home's takes hands it
     /// until one says it was taken.
@@ -231,8 +270,8 @@ pub(crate) struct Outbox {
     /// ones: each count said as a notice of its own until a take says it
     /// was taken, and one handed already never grows.
     crowded: HashMap<String, Vec<(Note, bool)>>,
-    /// Who waits for each answer, and whose it is.
-    waiting: HashMap<Uuid, (Key, oneshot::Sender<Result<String, Failed>>)>,
+    /// Who waits for each answer.
+    waiting: HashMap<Uuid, Waiting>,
     /// What a take handed out: only these are answered.
     taken: HashSet<Uuid>,
     /// When the Mac sent the latest take heard for each (its `sentAt`).
@@ -243,6 +282,14 @@ pub(crate) struct Outbox {
     /// sends for the boss and group replaces it, whichever request it was
     /// for: each is the home's newest reading of the same record.
     held: HashMap<Key, Option<Vec<workforce_desk::assignment::Assignment>>>,
+}
+
+/// A decision call waiting for its home's answer: whose it is, and the
+/// request it is for, when it is one.
+struct Waiting {
+    key: Key,
+    approval: Option<Uuid>,
+    tx: oneshot::Sender<Result<String, Failed>>,
 }
 
 /// A notice kept for a take, as it is handed out.
@@ -323,15 +370,28 @@ impl Outbox {
         let ids: Vec<Uuid> = self
             .waiting
             .iter()
-            .filter(|(_, (k, _))| k == key)
+            .filter(|(_, w)| w.key == *key)
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
             self.taken.remove(&id);
-            if let Some((_, tx)) = self.waiting.remove(&id) {
-                let _ = tx.send(Err(not_in_force()));
+            if let Some(w) = self.waiting.remove(&id) {
+                let _ = w.tx.send(Err(not_in_force()));
             }
         }
+    }
+
+    /// Takes the call `key` waits on for request `approval`, handed out
+    /// or not: none when none does.
+    fn waiting_on(&mut self, key: &Key, approval: Uuid) -> Option<Waiting> {
+        let id = self
+            .waiting
+            .iter()
+            .find(|(_, w)| w.key == *key && w.approval == Some(approval))
+            .map(|(id, _)| *id)?;
+        let w = self.waiting.remove(&id);
+        self.forget(id);
+        w
     }
 }
 
@@ -468,15 +528,17 @@ impl CrewHub {
     }
 
     /// One decision call by `boss` (`home/<agent>`), relayed from the home,
-    /// for a session of `group`, on `prompt`, for `call`: the text its model
-    /// answered at home, or why there is none. Its secrets are hidden
-    /// before it leaves. The caller bounds how long it waits.
+    /// for a session of `group`, on `prompt`, for `call` (`asking`, when
+    /// it is a request): the text its model answered at home, or why there
+    /// is none. Its secrets are hidden before it leaves. The caller bounds
+    /// how long it waits.
     pub(crate) async fn relayed_decision_call(
         &self,
         boss: &str,
         group: &str,
         prompt: &str,
         call: Call,
+        asking: Option<&Asking>,
     ) -> Result<String, Failed> {
         let prompt = crate::redact::hide_secrets(prompt);
         if prompt.chars().count() > MAX_PROMPT {
@@ -500,8 +562,15 @@ impl CrewHub {
                     code: Some(Code::Paced),
                 });
             }
-            q.push_back((id, prompt, call));
-            out.waiting.insert(id, (key, tx));
+            q.push_back((id, prompt, call, asking.cloned()));
+            out.waiting.insert(
+                id,
+                Waiting {
+                    key,
+                    approval: asking.map(|a| a.approval),
+                    tx,
+                },
+            );
         }
         let _forget = Forget { crew: self, id };
         rx.await.unwrap_or_else(|_| {
@@ -617,7 +686,7 @@ impl CrewHub {
                 }
                 let mut handed = Vec::new();
                 while handed.len() < most {
-                    let Some((id, prompt, call)) =
+                    let Some((id, prompt, call, asking)) =
                         out.queued.get_mut(&key).and_then(VecDeque::pop_front)
                     else {
                         break;
@@ -627,6 +696,9 @@ impl CrewHub {
                         let mut d = json!({"decideId": id, "prompt": prompt});
                         if let Some(kind) = call.said() {
                             d["kind"] = json!(kind);
+                        }
+                        if let Some(a) = asking {
+                            d["asking"] = json!(a);
                         }
                         handed.push(d);
                     }
@@ -690,7 +762,7 @@ impl CrewHub {
             let mut out = self.relayed.lock();
             out.held.insert(key.clone(), held);
             let ours =
-                out.waiting.get(&id).is_some_and(|(k, _)| *k == key) && out.taken.contains(&id);
+                out.waiting.get(&id).is_some_and(|w| w.key == key) && out.taken.contains(&id);
             if !ours {
                 return None;
             }
@@ -698,7 +770,7 @@ impl CrewHub {
             // taken as said now.
             let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH);
             out.taken.remove(&id);
-            out.waiting.remove(&id).map(|(_, tx)| (tx, fresh))
+            out.waiting.remove(&id).map(|w| (w.tx, fresh))
         });
         let outcome = match taken {
             Some((tx, fresh)) => {
@@ -733,6 +805,45 @@ impl CrewHub {
             "ok" => (ServedStatus::Ok, json!({"taken": true})),
             _ => refused("no decision waits for that answer"),
         }
+    }
+
+    /// `boss`'s own call on request `approval` of a session of `group`,
+    /// relayed from one of its turns at home (`crew.decide`): taken by the
+    /// decision call waiting on it here as its home's answer, so it is
+    /// judged and done as that answer is. None when no call waits on it.
+    pub(crate) fn relayed_decided_in_turn(
+        &self,
+        boss: &BossRef,
+        group: &str,
+        approval: Uuid,
+        allow: bool,
+        reason: &str,
+    ) -> Option<(ServedStatus, Value)> {
+        let key = key_of(boss, group)?;
+        let (waiting, fresh) = {
+            let mut out = self.relayed.lock();
+            let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH);
+            (out.waiting_on(&key, approval)?, fresh)
+        };
+        let word = if allow { "ALLOW" } else { "DENY" };
+        let verdict = format!(
+            "{word}: {}",
+            workforce_desk::crew::one_line(reason, MAX_ANSWER)
+        );
+        let _ = waiting.tx.send(if fresh {
+            Ok(verdict)
+        } else {
+            Err(not_in_force())
+        });
+        Some(match fresh {
+            true => (
+                ServedStatus::Ok,
+                json!({"said": "Taken as your decision: Desk here checks it and does it as it does your decision call's, and the person hears if it holds it."}),
+            ),
+            false => refused(
+                "Act fully isn't in force for you here just now, so the request is the person's.",
+            ),
+        })
     }
 }
 
@@ -1173,6 +1284,22 @@ async fn take(
                 .or_default()
                 .notes_taken
                 .push(note.id);
+        }
+    }
+    // Left to a boss that runs as one conversation: told it as a notice,
+    // to decide with `crew.decide`, while its call decides it too.
+    if o.runtime == workforce_common::oversight::Runtime::Conversation {
+        let asked: Vec<_> = decisions
+            .iter()
+            .filter_map(|d| serde_json::from_value::<Asking>(d["asking"].clone()).ok())
+            .map(|a| crate::boss::notices::machine::asking(machine, &a))
+            .collect();
+        if let Err(e) = crate::boss::notices::machine::record(&crew, &service, &o, &asked).await {
+            tracing::warn!(
+                %machine,
+                error = %format!("{e:#}"),
+                "a machine's request wasn't kept for its boss; its decision call still decides it"
+            );
         }
     }
     for d in decisions {
