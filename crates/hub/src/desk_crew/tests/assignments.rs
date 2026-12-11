@@ -430,8 +430,13 @@ async fn a_moved_release_waits_for_its_holder_to_stand_down_then_goes_checked() 
             "{}",
             sent.text
         );
-        let now = held_by(&d, new.id).await;
-        assert_eq!(now.state, AssignmentState::Open);
+        // The order is in the thread before its assignment says so: the
+        // send marks it open once the message is in.
+        let now = eventually("the sent order's assignment open", async || {
+            let a = held_by(&d, new.id).await;
+            (a.state == AssignmentState::Open).then_some(a)
+        })
+        .await;
         assert_eq!(now.line_message, Some(sent.id));
         assert!(now.answer.is_some());
         let gone = d.store().assignment(was.id).await.unwrap().unwrap();
