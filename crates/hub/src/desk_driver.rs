@@ -1240,8 +1240,8 @@ pub async fn mount(
         },
     }));
     if let Some(boss) = &state.boss {
-        crate::boss::notices::install(&crew, Arc::clone(boss));
-        crate::boss::limit::desk::install(&crew, Arc::clone(boss));
+        crate::boss::notices::install(&crew, boss);
+        crate::boss::limit::desk::install(&crew, Arc::clone(&boss.store));
     }
     // The boss links this engine holds, its key, and its uplinks to their
     // boss hubs.

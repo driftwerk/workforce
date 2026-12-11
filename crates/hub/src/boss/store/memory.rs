@@ -241,6 +241,24 @@ impl BossStore for MemoryBossStore {
         Ok(first)
     }
 
+    async fn owe_import(&self, id: Uuid) -> Result<()> {
+        self.rows.lock().conversation(id)?.imported_at = None;
+        Ok(())
+    }
+
+    async fn rescope(&self, id: Uuid, scope: &str) -> Result<()> {
+        let mut rows = self.rows.lock();
+        let key = BossKey {
+            scope: scope.into(),
+            ..rows.conversation(id)?.key.clone()
+        };
+        if rows.of(&key).is_some_and(|c| c.id != id) {
+            return Err(eyre!("another boss conversation has the scope {scope}"));
+        }
+        rows.conversation(id)?.key = key;
+        Ok(())
+    }
+
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32> {
         let mut rows = self.rows.lock();
         let conversation = rows.conversation(id)?;
@@ -364,6 +382,22 @@ impl BossStore for MemoryBossStore {
         ))
     }
 
+    async fn withdraw(&self, conversation: Uuid, turn: &str) -> Result<u64> {
+        Ok(count(
+            self.rows
+                .lock()
+                .notices(conversation)
+                .filter(|n| n.state == NoticeState::Given && n.given_turn.as_deref() == Some(turn))
+                .map(|n| {
+                    n.state = NoticeState::Pending;
+                    n.given_turn = None;
+                    n.given_at = None;
+                    n.gives = (n.gives - 1).max(0);
+                })
+                .count(),
+        ))
+    }
+
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>> {
         Ok(self
             .rows
@@ -389,8 +423,11 @@ impl BossStore for MemoryBossStore {
             c.pause.is_none()
                 && rows.inbox.values().any(|n| {
                     n.notice.conversation == c.id
-                        && n.state == NoticeState::Pending
-                        && n.recorded_at < before
+                        && match n.state {
+                            NoticeState::Pending => n.recorded_at < before,
+                            NoticeState::Given => n.given_at.is_some_and(|at| at < before),
+                            NoticeState::Done => false,
+                        }
                 })
         }))
     }

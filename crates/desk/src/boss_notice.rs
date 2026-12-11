@@ -52,6 +52,8 @@ pub enum Happened {
 pub trait Addressed: Send + Sync {
     /// Writes them on `tx`, the transaction the change is written in.
     async fn record(&self, tx: &Transaction<'_>) -> Result<()>;
+    /// Once that transaction has committed: what they wake may read them.
+    async fn committed(&self) {}
 }
 
 /// The hub's side: who hears of what Desk records, and in what words.

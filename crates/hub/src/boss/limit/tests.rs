@@ -19,8 +19,6 @@ use crate::boss::BossKey;
 use crate::cost_governor::{Ceilings, Verdict};
 use crate::hub_core::plan_guard::PlanGuard;
 
-const PERSON: &str = "kingsley";
-
 /// The person's settings on Desk: their limit, and whether their bosses
 /// keep coordinating past it, when they said.
 struct Settings {
@@ -48,24 +46,25 @@ impl Ceilings for Settings {
 
 /// What every replica told the person, together.
 #[derive(Default)]
-struct Told {
+pub(crate) struct Told {
     said: Mutex<Vec<String>>,
     cards: Mutex<Vec<String>>,
     closed: Mutex<usize>,
 }
 
 impl Told {
-    fn said(&self) -> Vec<String> {
+    pub(crate) fn said(&self) -> Vec<String> {
         self.said.lock().clone()
     }
 }
 
 /// One hub replica: its own governor and plan guard, on the install's one
 /// usage store and boss store.
-struct Replica {
+pub(crate) struct Replica {
     governor: crate::cost_governor::CostGovernor,
     login: Login,
-    spent: Mutex<Option<DateTime<Utc>>>,
+    person: String,
+    pub(crate) spent: Mutex<Option<DateTime<Utc>>>,
     store: Arc<dyn BossStore>,
     told: Arc<Told>,
 }
@@ -79,7 +78,7 @@ impl Replica {
 #[async_trait]
 impl Hub for Replica {
     async fn conversations(&self) -> Vec<Conversation> {
-        self.store.of_person(PERSON).await.unwrap()
+        self.store.of_person(&self.person).await.unwrap()
     }
 
     async fn reading(&self, c: &Conversation) -> Option<Reading> {
@@ -119,20 +118,23 @@ impl Hub for Replica {
 
 /// An install: one usage store, one boss store and one login, the
 /// person's settings, and what its replicas told them.
-struct Install {
+pub(crate) struct Install {
     usage: Arc<dyn TelemetryStore>,
     store: Arc<dyn BossStore>,
+    /// Whom its conversations are with: one of their own on a shared store.
+    person: String,
     token: String,
     cfg: BudgetConfig,
     settings: Option<(f64, Option<bool>)>,
-    told: Arc<Told>,
+    pub(crate) told: Arc<Told>,
 }
 
 impl Install {
-    fn new(store: Arc<dyn BossStore>, settings: Option<(f64, Option<bool>)>) -> Self {
+    pub(crate) fn new(store: Arc<dyn BossStore>, settings: Option<(f64, Option<bool>)>) -> Self {
         Self {
             usage: Arc::new(SqliteStore::in_memory().unwrap()),
             store,
+            person: format!("person-{}", Uuid::new_v4().simple()),
             token: format!("limit-{}", Uuid::new_v4().simple()),
             cfg: BudgetConfig::default(),
             settings,
@@ -140,7 +142,7 @@ impl Install {
         }
     }
 
-    fn replica(&self) -> (Arc<Replica>, Arc<Limits>) {
+    pub(crate) fn replica(&self) -> (Arc<Replica>, Arc<Limits>) {
         let guard = Arc::new(PlanGuard::new());
         guard.keep_in(Arc::clone(&self.usage));
         let governor = crate::cost_governor::CostGovernor::new(
@@ -158,6 +160,7 @@ impl Install {
         let replica = Arc::new(Replica {
             governor,
             login: crate::hub_core::logins::test_support::claude_login(&self.token),
+            person: self.person.clone(),
             spent: Mutex::new(None),
             store: Arc::clone(&self.store),
             told: Arc::clone(&self.told),
@@ -166,9 +169,9 @@ impl Install {
         (replica, limits)
     }
 
-    async fn conversation(&self) -> Conversation {
+    pub(crate) async fn conversation(&self) -> Conversation {
         self.store
-            .ensure(Uuid::new_v4(), &BossKey::main("desk", PERSON))
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", &self.person))
             .await
             .unwrap()
     }
@@ -197,13 +200,13 @@ fn weekly(used: f64) -> Window {
     }
 }
 
-fn read(replica: &Replica, used: f64) {
+pub(crate) fn read(replica: &Replica, used: f64) {
     replica
         .guard()
         .observe(&replica.login, &[weekly(used)], Utc::now());
 }
 
-fn memory() -> Arc<dyn BossStore> {
+pub(crate) fn memory() -> Arc<dyn BossStore> {
     Arc::new(MemoryBossStore::default())
 }
 
@@ -268,7 +271,7 @@ async fn coordinating_past_the_limit_is_on_by_default_and_said_once_without_a_mo
         matches!(
             workforce_common::work_use::sync_within_opt(Some(job), || a.governor.preflight_on(
                 "desk",
-                Some(PERSON),
+                Some(install.person.as_str()),
                 crate::cost_governor::OnPlan {
                     login: Some(&a.login)
                 }
@@ -462,13 +465,13 @@ async fn a_runaway_stops_a_coordinating_boss_until_the_person_says_go_on_on_any_
     let (_, other) = install.replica();
     let c = install.conversation().await;
     read(&a, 96.0);
-    let work = Work::coordination("desk", PERSON, "Desk");
+    let work = Work::coordination("desk", &install.person, "Desk");
     for _ in 0..10 {
         install
             .usage
             .record_work_use(&WorkUseRow::turn(
                 &work,
-                Some(PERSON),
+                Some(install.person.as_str()),
                 Some("claude"),
                 Utc::now(),
             ))
@@ -527,13 +530,13 @@ async fn a_runaway_the_sweep_finds_keeps_its_go_on_card() {
     let (a, limits) = install.replica();
     let c = install.conversation().await;
     read(&a, 50.0);
-    let work = Work::coordination("desk", PERSON, "Desk");
+    let work = Work::coordination("desk", &install.person, "Desk");
     for _ in 0..10 {
         install
             .usage
             .record_work_use(&WorkUseRow::turn(
                 &work,
-                Some(PERSON),
+                Some(install.person.as_str()),
                 Some("claude"),
                 Utc::now(),
             ))
@@ -590,6 +593,7 @@ async fn turning_the_setting_on_while_paused_lets_it_coordinate_and_says_so_once
     let (_, on) = Install {
         usage: Arc::clone(&install.usage),
         store: Arc::clone(&install.store),
+        person: install.person.clone(),
         token: install.token.clone(),
         cfg: install.cfg.clone(),
         settings: Some((95.0, Some(true))),

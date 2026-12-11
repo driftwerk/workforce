@@ -1,0 +1,232 @@
+//! A boss's one conversation with the person it works for: found or made
+//! on the boss's Desk DM, and given what the classic boss held.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use eyre::{eyre, Result};
+use serde_json::json;
+use uuid::Uuid;
+use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::oversight::Oversight;
+use workforce_common::session::BOSS_KEY;
+
+use super::store::{Conversation, PauseWhy, Pausing};
+use super::work::import::{self, Classic};
+use super::{BossKey, Bosses};
+use crate::desk_crew::CrewHub;
+use crate::serve::AgentService;
+
+/// How long after a conversation was first brought its classic boss's work
+/// it is brought what more a classic turn running at the switch left.
+const CLASSIC_SETTLES: Duration = Duration::from_secs(60);
+/// What a notice handed back to the classic boss says.
+const HANDED_BACK: &str = "handed back: its boss no longer runs this conversation";
+/// What the scope of a conversation set aside is marked with.
+const SET_ASIDE: &str = "#left-";
+
+/// The key of the conversation the boss `service`, overseeing as `o`, has
+/// with the person whose Desk this hub's is: the one resolver every source
+/// of its notices and its runner share. `None` while no one has a Desk
+/// conversation with it.
+pub(crate) fn key_of(crew: &CrewHub, service: &AgentService, o: &Oversight) -> Option<BossKey> {
+    crew.person(Some(service))
+        .map(|person| BossKey::of(service.agent_id.as_str(), person, &o.scope))
+}
+
+/// The conversation of the boss `service` overseeing as `o` for the person
+/// it works for, made on its Desk DM when there is none: `None` while no
+/// one has a Desk conversation with it. Run again, or on another replica
+/// at once, it finds the same one. One whose DM went with a scope its boss
+/// left is set aside, and a new one made.
+pub(crate) async fn ensure(
+    crew: &CrewHub,
+    bosses: &Bosses,
+    service: &Arc<AgentService>,
+    o: &Oversight,
+) -> Result<Option<Conversation>> {
+    let Some(key) = key_of(crew, service, o) else {
+        return Ok(None);
+    };
+    let agent = service.agent_id.as_str();
+    let person = key.person.as_str();
+    if let Some(c) = bosses.store.find(&key).await? {
+        match service.sessions.get(&c.id.to_string())? {
+            Some(dm) if !dm.is_sealed() => return Ok(Some(c)),
+            _ => switched_off(bosses, &c, true).await?,
+        }
+    }
+    let session = service
+        .sessions
+        .get_or_create(DESK_CHANNEL, person, agent)?;
+    let id: Uuid = session.id.parse().map_err(|_| {
+        eyre!(
+            "the boss's Desk DM {} has no id a conversation can take",
+            session.id
+        )
+    })?;
+    if !session.is_boss_conversation() {
+        let mark = json!({
+            "agent": key.agent,
+            "person": key.person,
+            "scope": key.scope,
+            "runtime": "conversation",
+        });
+        service.sessions.merge_metadata(
+            &session.id,
+            serde_json::Map::from_iter([(BOSS_KEY.to_string(), mark)]),
+            &[],
+        )?;
+    }
+    Ok(Some(bosses.store.ensure(id, &key).await?))
+}
+
+/// Readies `c`, which its boss runs as one conversation now: the pause a
+/// switch to classic left is lifted, and what its classic boss held is
+/// brought to it until [`CLASSIC_SETTLES`] after it first was, for what a
+/// classic turn still running at the switch leaves.
+pub(crate) async fn readied(crew: &CrewHub, bosses: &Bosses, c: &Conversation) -> Result<()> {
+    let store = bosses.store.as_ref();
+    if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config) {
+        store.resume(c.id, &[PauseWhy::Config]).await?;
+    }
+    let settling = match c.imported_at {
+        None => true,
+        Some(at) => (store.now().await? - at).to_std().unwrap_or_default() < CLASSIC_SETTLES,
+    };
+    match settling {
+        true => bring_classic(crew, bosses, c).await,
+        false => Ok(()),
+    }
+}
+
+/// Hands `c` back, its boss no longer running it as one conversation: what
+/// waits for it is left done, it pauses, and what its classic boss holds is
+/// owed to it again should it run so once more. One of a scope its boss
+/// left is set aside, out of its key's way for the scope's next one.
+pub(crate) async fn switched_off(bosses: &Bosses, c: &Conversation, left: bool) -> Result<()> {
+    let store = bosses.store.as_ref();
+    store.hand_back(c.id, HANDED_BACK).await?;
+    let paused = PauseWhy::Config.over(c.pause.as_ref().map(|p| p.why)) != Pausing::Paused;
+    if !paused || c.imported_at.is_some() {
+        store.pause(c.id, PauseWhy::Config, None).await?;
+        store.owe_import(c.id).await?;
+    }
+    if left && !c.key.scope.contains(SET_ASIDE) {
+        store
+            .rescope(
+                c.id,
+                &format!("{}{SET_ASIDE}{}", c.key.scope, c.id.simple()),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Brings what the classic boss still holds into `c`: its open watches and
+/// what it owes, for the main conversation of a boss on the person's own
+/// Desk (a group's conversation, or one for a Desk elsewhere, has nothing
+/// of its own to bring). Run again, as a classic turn still going when the
+/// boss was switched can leave more, it never brings anything twice. Marks
+/// `c` imported the first time, and owes its next round the whole list
+/// when anything came across.
+pub(crate) async fn bring_classic(crew: &CrewHub, bosses: &Bosses, c: &Conversation) -> Result<()> {
+    let store = bosses.store.as_ref();
+    let (moved, imported) = match c.key.scope == BossKey::MAIN {
+        true => {
+            let desk = crew.desk();
+            let moved = super::watch::adopt(store, desk.store(), c).await?;
+            let classic = Classic::read(desk, &c.key.agent).await?;
+            let again = Conversation {
+                imported_at: None,
+                ..c.clone()
+            };
+            (moved, import::import(store, &again, &classic).await?)
+        }
+        false => (0, 0),
+    };
+    if c.imported_at.is_none() {
+        store.mark_imported(c.id).await?;
+    }
+    if moved > 0 {
+        store.set_reseed(c.id, true).await?;
+    }
+    if moved + imported > 0 {
+        tracing::info!(conversation = %c.id, watches = moved, items = imported, "the classic boss's work was brought into its conversation");
+    }
+    Ok(())
+}
+
+/// The person wrote to the boss of `key`: their Stop is lifted, and its
+/// conversation woken for what waited.
+pub(crate) async fn person_spoke(bosses: &Bosses, key: &BossKey) -> Result<()> {
+    let Some(c) = bosses.store.find(key).await? else {
+        return Ok(());
+    };
+    if bosses
+        .store
+        .resume(c.id, &[PauseWhy::Stop])
+        .await?
+        .is_some()
+    {
+        bosses.bus.kick(c.id).await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boss::store::{MemoryBossStore, NewNotice, NoticeKind};
+
+    #[tokio::test]
+    async fn a_conversation_handed_back_waits_owed_its_classic_work_and_once_left_is_set_aside() {
+        let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+        let store = bosses.store.as_ref();
+        let key = BossKey::main("desk", "kingsley");
+        let made = store.ensure(Uuid::new_v4(), &key).await.unwrap();
+        store.mark_imported(made.id).await.unwrap();
+        store
+            .record(&NewNotice {
+                conversation: made.id,
+                kind: NoticeKind::TurnEnd,
+                source: "desk".into(),
+                about: None,
+                dedupe: "a".into(),
+                text: "Ticket 1 finished.".into(),
+                at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        let on = store.conversation(made.id).await.unwrap().unwrap();
+
+        switched_off(&bosses, &on, false).await.unwrap();
+        let off = store.conversation(made.id).await.unwrap().unwrap();
+        assert_eq!(off.pause.as_ref().map(|p| p.why), Some(PauseWhy::Config));
+        assert!(off.imported_at.is_none(), "owed its classic work again");
+        assert!(
+            store.pending(made.id, 10).await.unwrap().is_empty(),
+            "what waited is handed back"
+        );
+        assert_eq!(off.key, key, "kept for its boss's switch back");
+
+        switched_off(&bosses, &off, true).await.unwrap();
+        let aside = store.conversation(made.id).await.unwrap().unwrap();
+        assert!(
+            aside.key.scope.starts_with("main#left-"),
+            "{}",
+            aside.key.scope
+        );
+        assert_eq!(
+            store.find(&key).await.unwrap(),
+            None,
+            "out of the next one's way"
+        );
+        switched_off(&bosses, &aside, true).await.unwrap();
+        assert_eq!(
+            store.conversation(made.id).await.unwrap().unwrap().key,
+            aside.key,
+            "set aside once"
+        );
+    }
+}

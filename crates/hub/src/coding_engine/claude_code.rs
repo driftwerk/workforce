@@ -243,6 +243,10 @@ pub(super) mod tests {
         async fn list(&self, _: &Path) -> Result<Vec<DirEntry>> {
             unreachable!()
         }
+        fn home(&self) -> PathBuf {
+            PathBuf::from("/home/agent")
+        }
+
         fn placement(&self) -> Option<crate::claude_code::RemotePlacement> {
             None
         }

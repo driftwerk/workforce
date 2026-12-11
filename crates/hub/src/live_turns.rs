@@ -108,6 +108,26 @@ where
     }
 }
 
+/// Why [`when_free`] gave up before its attempt ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unfreed {
+    /// Another turn held the session past the wait.
+    Busy,
+    /// Told to stop waiting: the hub is shutting down.
+    Stopped,
+}
+
+impl std::fmt::Display for Unfreed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "the conversation stayed busy",
+            Self::Stopped => "the hub is shutting down",
+        })
+    }
+}
+
+impl std::error::Error for Unfreed {}
+
 /// How often a session another instance holds is looked at again.
 const RECHECK: Duration = Duration::from_millis(500);
 
@@ -147,8 +167,8 @@ where
             }
         };
         tokio::select! {
-            () = &mut stop => eyre::bail!("the hub is shutting down"),
-            () = tokio::time::sleep_until(deadline) => eyre::bail!("the conversation stayed busy"),
+            () = &mut stop => return Err(Unfreed::Stopped.into()),
+            () = tokio::time::sleep_until(deadline) => return Err(Unfreed::Busy.into()),
             () = let_go(&service.live_turns, session.as_deref(), claimed) => {}
         }
     }
@@ -267,7 +287,7 @@ mod tests {
             busy,
         )
         .await;
-        assert!(waited.unwrap_err().to_string().contains("stayed busy"));
+        assert_eq!(waited.unwrap_err().downcast_ref(), Some(&Unfreed::Busy));
         let stop = tokio_util::sync::CancellationToken::new();
         stop.cancel();
         let stopped = when_free(
@@ -278,7 +298,7 @@ mod tests {
             busy,
         )
         .await;
-        assert!(stopped.unwrap_err().to_string().contains("shutting down"));
+        assert_eq!(stopped.unwrap_err().downcast_ref(), Some(&Unfreed::Stopped));
         let tries = &AtomicUsize::new(0);
         let failed = when_free(
             &service,

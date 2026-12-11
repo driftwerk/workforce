@@ -725,12 +725,12 @@ impl CrewHub {
         else {
             return false;
         };
-        let (Some(store), Some(person)) = (self.state.boss.as_ref(), self.person(Some(&service)))
+        let (Some(bosses), Some(person)) = (self.state.boss.as_ref(), self.person(Some(&service)))
         else {
             return false;
         };
         let key = crate::boss::BossKey::of(agent, person, &o.scope);
-        match store.find(&key).await {
+        match bosses.store.find(&key).await {
             Ok(Some(c)) => self.notice(c.id, about, dedupe, text).await,
             Ok(None) => false,
             Err(e) => {
@@ -749,7 +749,7 @@ impl CrewHub {
         dedupe: String,
         text: String,
     ) -> bool {
-        let Some(store) = self.state.boss.as_ref() else {
+        let Some(bosses) = self.state.boss.as_ref() else {
             return false;
         };
         let notice = crate::boss::store::NewNotice {
@@ -761,8 +761,13 @@ impl CrewHub {
             text,
             at: chrono::Utc::now(),
         };
-        match store.record(&notice).await {
-            Ok(_) => true,
+        match bosses.store.record(&notice).await {
+            Ok(recorded) => {
+                if recorded.is_some() {
+                    bosses.bus.kick(conversation).await;
+                }
+                true
+            }
             Err(e) => {
                 tracing::warn!(%conversation, error = %format!("{e:#}"), "the person's answer wasn't kept for their boss");
                 false

@@ -15,8 +15,8 @@ use workforce_agent::tools::exec_runner::{
 use workforce_agent::tools::paths::CanonicalRoots;
 
 use super::{
-    head_utf8, sandbox_path, CodingSandbox, DirEntry, EntryKind, McpSurface, SandboxCommand,
-    SandboxLauncher, WorkspaceSpec,
+    claude_projects, head_utf8, sandbox_path, CodingSandbox, DirEntry, EntryKind, McpSurface,
+    SandboxCommand, SandboxLauncher, WorkspaceSpec,
 };
 use crate::claude_code::{self, RemotePlacement};
 use crate::projects::layout::WorkRoots;
@@ -97,6 +97,7 @@ impl SandboxLauncher for LocalLauncher {
             hub_tools: self.mcp.hub_tools(),
             runner: self.setup.runner.clone(),
             env: self.setup.env.clone(),
+            home: hub_home(),
         }))
     }
 
@@ -130,6 +131,15 @@ struct LocalSandbox {
     /// the environment setup and rounds share.
     runner: Option<RunnerEndpoint>,
     env: Vec<(String, String)>,
+    /// The hub's own home, which its CLI runs with
+    /// ([`claude_code::inherited_toolchain_env`]).
+    home: PathBuf,
+}
+
+fn hub_home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }
 
 /// A workspace materialised by someone else (a workflow worktree) as a
@@ -146,6 +156,7 @@ pub fn adopt_workdir(
         hub_tools,
         runner,
         env: claude_code::inherited_toolchain_env(),
+        home: hub_home(),
     })
 }
 
@@ -154,15 +165,59 @@ impl LocalSandbox {
         CanonicalRoots::new(std::slice::from_ref(&self.workdir))
     }
 
+    /// The workdir, and where Claude Code keeps its transcripts in the
+    /// home: all of the home the hub reads or writes for a round, as its
+    /// own state.
+    fn kept_roots(&self) -> (Vec<PathBuf>, CanonicalRoots) {
+        let roots = vec![self.workdir.clone(), claude_projects(&self.home())];
+        let canonical = CanonicalRoots::for_hub_state(&roots);
+        (roots, canonical)
+    }
+
     /// The real location of `path` in the workdir. The round's own commands
     /// write the workdir, so a link there must not carry the hub, which does
     /// these reads and writes, anywhere else.
     fn path(&self, path: &Path) -> Result<PathBuf> {
-        let lexical = sandbox_path(&self.workdir, path, &[&self.workdir])?;
-        self.roots()
-            .resolve(&lexical)
-            .ok_or_else(|| eyre::eyre!("path {} leads outside the sandbox", path.display()))
+        within(
+            &self.workdir,
+            path,
+            std::slice::from_ref(&self.workdir),
+            &self.roots(),
+        )
     }
+
+    /// The real location of `path` under [`Self::kept_roots`].
+    fn kept(&self, path: &Path) -> Result<(PathBuf, CanonicalRoots)> {
+        let (roots, canonical) = self.kept_roots();
+        let real = within(&self.workdir, path, &roots, &canonical)?;
+        Ok((real, canonical))
+    }
+}
+
+/// The real location of `path`, taken from `workdir`, under one of `roots`
+/// as `canonical` resolves them.
+fn within(
+    workdir: &Path,
+    path: &Path,
+    roots: &[PathBuf],
+    canonical: &CanonicalRoots,
+) -> Result<PathBuf> {
+    let under: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    let lexical = sandbox_path(workdir, path, &under)?;
+    canonical
+        .resolve(&lexical)
+        .ok_or_else(|| eyre::eyre!("path {} leads outside the sandbox", path.display()))
+}
+
+/// The file at `real`, opened only where `roots` hold it.
+async fn read_held(roots: CanonicalRoots, real: PathBuf) -> std::io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut roots.open_held(&real)?, &mut bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 #[async_trait]
@@ -258,6 +313,67 @@ impl CodingSandbox for LocalSandbox {
     fn placement(&self) -> Option<RemotePlacement> {
         None
     }
+
+    fn home(&self) -> PathBuf {
+        self.home.clone()
+    }
+
+    async fn size_of(&self, path: &Path) -> Result<Option<u64>> {
+        let (real, _) = self.kept(path)?;
+        match tokio::fs::metadata(&real).await {
+            Ok(meta) => Ok(meta.is_file().then_some(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                super::size_by_exec(self, &real).await
+            }
+            Err(e) => Err(e).wrap_err_with(|| format!("reading {}", real.display())),
+        }
+    }
+
+    /// Read here, or through the runner when the runner's user wrote it
+    /// for itself alone.
+    async fn read_bytes(&self, path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        let (real, roots) = self.kept(path)?;
+        match self.size_of(&real).await? {
+            None => Ok(None),
+            Some(size) if size > max_bytes as u64 => {
+                eyre::bail!("{} is longer than {max_bytes} bytes", real.display())
+            }
+            Some(_) => match read_held(roots, real.clone()).await {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    super::read_by_exec(self, &real, max_bytes).await
+                }
+                Err(e) => Err(e).wrap_err_with(|| format!("reading {}", real.display())),
+            },
+        }
+    }
+
+    /// Written here, or through the runner when the CLI runs as the
+    /// runner's user, so the file is that user's to go on writing.
+    async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let projects = claude_projects(&self.home);
+        let lexical = sandbox_path(&self.workdir, path, &[&self.workdir, &projects])?;
+        if lexical.starts_with(&projects) {
+            tokio::fs::create_dir_all(&projects)
+                .await
+                .wrap_err_with(|| format!("making {}", projects.display()))?;
+        }
+        let (real, roots) = self.kept(&lexical)?;
+        if self.runner.is_some() {
+            return super::write_by_exec(self, &real, bytes).await;
+        }
+        let bytes = bytes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = real.parent() {
+                config_guard::create_dirs(&roots, parent)
+                    .map_err(|e| eyre::eyre!("making {}: {e}", parent.display()))?;
+            }
+            config_guard::write(&roots, &real, &bytes)
+                .map_err(|e| eyre::eyre!("writing {}: {e}", real.display()))
+        })
+        .await?
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +449,107 @@ mod tests {
             std::fs::read_to_string(workdir.join("src/main.rs")).unwrap(),
             "fn main() {}"
         );
+    }
+
+    /// A boss conversation's transcript goes in and out of Claude Code's
+    /// folder in the home whole, and nothing else of the home is reached.
+    #[tokio::test]
+    async fn a_transcript_is_read_and_written_whole_in_the_home_and_only_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workdir, home) = (root.join("work/at-1"), root.join("home"));
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".profile"), "secret").unwrap();
+        let sandbox = LocalSandbox {
+            workdir,
+            setup: Vec::new(),
+            fresh: true,
+            hub_tools: Vec::new(),
+            runner: None,
+            env: Vec::new(),
+            home: home.clone(),
+        };
+        let path = home.join(".claude/projects/-work-at-1/abc.jsonl");
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+
+        assert_eq!(sandbox.size_of(&path).await.unwrap(), None);
+        assert_eq!(sandbox.read_bytes(&path, 10).await.unwrap(), None);
+        sandbox.write_bytes(&path, &bytes).await.unwrap();
+        assert_eq!(
+            sandbox.size_of(&path).await.unwrap(),
+            Some(bytes.len() as u64)
+        );
+        assert_eq!(
+            sandbox.read_bytes(&path, bytes.len()).await.unwrap(),
+            Some(bytes.clone())
+        );
+        assert!(
+            sandbox.read_bytes(&path, 10).await.is_err(),
+            "past its most"
+        );
+        assert!(sandbox
+            .read_bytes(&home.join(".profile"), 100)
+            .await
+            .is_err());
+        assert!(sandbox
+            .write_bytes(&home.join(".profile"), b"x")
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(home.join(".profile")).unwrap(),
+            "secret"
+        );
+    }
+
+    /// Through the sandbox's own commands, as a remote worker's are run:
+    /// in chunks, whole, and moved into place only once all of it is there.
+    #[tokio::test]
+    async fn a_transcript_goes_through_the_sandbox_s_commands_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workdir, home) = (root.join("work/at-1"), root.join("home"));
+        std::fs::create_dir_all(&workdir).unwrap();
+        let sandbox = LocalSandbox {
+            workdir,
+            setup: Vec::new(),
+            fresh: true,
+            hub_tools: Vec::new(),
+            runner: None,
+            env: Vec::new(),
+            home: home.clone(),
+        };
+        let path = home.join(".claude/projects/-work-at-1/abc.jsonl");
+        let bytes: Vec<u8> = (0..(super::super::WRITE_CHUNK as u32 + 777))
+            .map(|i| (i % 253) as u8)
+            .collect();
+
+        assert_eq!(
+            super::super::size_by_exec(&sandbox, &path).await.unwrap(),
+            None
+        );
+        super::super::write_by_exec(&sandbox, &path, &bytes)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            super::super::read_by_exec(&sandbox, &path, bytes.len())
+                .await
+                .unwrap(),
+            Some(bytes.clone())
+        );
+        assert!(super::super::read_by_exec(&sandbox, &path, 10)
+            .await
+            .is_err());
+        for outside in [Path::new("/etc/x"), &home.join(".profile")] {
+            assert!(
+                super::super::write_by_exec(&sandbox, outside, b"x")
+                    .await
+                    .is_err(),
+                "{} is no transcript's",
+                outside.display()
+            );
+        }
     }
 
     #[tokio::test]

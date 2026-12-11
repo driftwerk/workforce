@@ -100,6 +100,7 @@ mime_guess = "2"
 csv = { workspace = true }
 calamine = { workspace = true }
 flate2 = "1"
+zstd = "0.13"
 zip = { workspace = true }
 quick-xml = { workspace = true }
 pulldown-cmark = { workspace = true }

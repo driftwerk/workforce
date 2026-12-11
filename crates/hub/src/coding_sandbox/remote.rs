@@ -448,6 +448,10 @@ impl CodingSandbox for RemoteSandbox {
         self.hub_tools.clone()
     }
 
+    fn home(&self) -> PathBuf {
+        PathBuf::from(SCOPE_HOME)
+    }
+
     fn placement(&self) -> Option<RemotePlacement> {
         Some(RemotePlacement {
             endpoint: self.endpoint.clone(),

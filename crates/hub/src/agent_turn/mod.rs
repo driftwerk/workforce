@@ -11,6 +11,7 @@
 mod cli;
 pub mod connect;
 mod conversation;
+pub mod kept;
 mod relay;
 mod round;
 #[cfg(test)]

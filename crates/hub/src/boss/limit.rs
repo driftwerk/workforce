@@ -23,6 +23,7 @@ use workforce_common::work_use::{self, Allowed, Work};
 use super::store::{
     BossStore, Conversation, ItemKind, ItemState, NewNotice, NoticeKind, Pause, PauseWhy, Pausing,
 };
+use super::BossKey;
 use crate::cost_governor::{Admission, CostGovernor, OnPlan};
 use crate::desk_crew::at_time;
 use crate::hub_core::logins::resolve::Login;
@@ -30,7 +31,7 @@ use crate::hub_core::plan_guard::{plan_words, points, Held};
 
 pub mod desk;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The one answer a go-on card offers.
 pub const GO_ON: &str = "Go on";
@@ -362,6 +363,14 @@ pub fn go_on_of(key: &str, options: &[String], answer: &str) -> Option<Uuid> {
         .flatten()
 }
 
+/// Whether the person's `words` to their boss are "go on".
+pub fn says_go_on(words: &str) -> bool {
+    words
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .eq_ignore_ascii_case(GO_ON)
+}
+
 /// A hub's boss conversations' limits.
 pub struct Limits {
     store: Arc<dyn BossStore>,
@@ -499,6 +508,27 @@ impl Limits {
             (None, None) if lifted => "Going on.".into(),
             (None, None) => "Nothing holds it now.".into(),
         })
+    }
+
+    /// The person wrote `words` to the boss of the conversation keyed
+    /// `key`: "go on" while their limit or a runaway pauses it lets it go
+    /// on, as its card would. The conversation, when it did.
+    pub async fn person_wrote(&self, key: &BossKey, words: &str) -> Result<Option<Uuid>> {
+        if !says_go_on(words) {
+            return Ok(None);
+        }
+        let Some(c) = self.store.find(key).await? else {
+            return Ok(None);
+        };
+        let held = c
+            .pause
+            .as_ref()
+            .is_some_and(|p| matches!(p.why, PauseWhy::Limit | PauseWhy::Runaway));
+        if !held {
+            return Ok(None);
+        }
+        self.go_on(c.id).await?;
+        Ok(Some(c.id))
     }
 
     /// Weighs every conversation not paused, so a crossing is told even

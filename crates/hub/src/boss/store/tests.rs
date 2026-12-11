@@ -214,6 +214,11 @@ pub(super) async fn conversations(store: &dyn BossStore) {
         !store.mark_imported(made.id).await.unwrap(),
         "imported once"
     );
+    store.owe_import(made.id).await.unwrap();
+    assert!(
+        store.mark_imported(made.id).await.unwrap(),
+        "owed again once handed back"
+    );
     assert_eq!(store.failed(made.id, "429").await.unwrap(), 1);
     assert_eq!(store.failed(made.id, "overloaded").await.unwrap(), 2);
     let kept = store.conversation(made.id).await.unwrap().unwrap();
@@ -230,6 +235,24 @@ pub(super) async fn conversations(store: &dyn BossStore) {
     let kept = store.conversation(made.id).await.unwrap().unwrap();
     assert_eq!((kept.failures, kept.last_failure), (0, None));
     assert!(store.go_on(Uuid::new_v4(), None).await.is_err());
+
+    let group = conversation(store, &person, "group").await;
+    assert!(
+        store.rescope(made.id, "group").await.is_err(),
+        "a key is one conversation's"
+    );
+    store.rescope(group.id, "group#left").await.unwrap();
+    assert_eq!(
+        store.find(&group.key).await.unwrap(),
+        None,
+        "out of its key's way"
+    );
+    store.rescope(made.id, "group").await.unwrap();
+    assert_eq!(
+        store.find(&group.key).await.unwrap().map(|c| c.id),
+        Some(made.id)
+    );
+    assert!(store.rescope(Uuid::new_v4(), "main").await.is_err());
 }
 
 pub(super) async fn inbox(store: &dyn BossStore) {
@@ -346,6 +369,31 @@ pub(super) async fn inbox(store: &dyn BossStore) {
         "the settled one and the one handed back"
     );
     assert_eq!(store.pending(c, 40).await.unwrap().len(), 2);
+
+    let lost = conversation(store, &person, "lost").await.id;
+    let held = store
+        .record(&notice(lost, NoticeKind::TurnEnd, "held"))
+        .await
+        .unwrap()
+        .unwrap();
+    store.give(lost, &[held], "l1").await.unwrap();
+    assert!(
+        waiting(Duration::ZERO).await.contains(&lost),
+        "what a turn lost with its replica was given waits for another"
+    );
+    assert!(!waiting(Duration::from_secs(60)).await.contains(&lost));
+    assert_eq!(
+        store.withdraw(lost, "l0").await.unwrap(),
+        0,
+        "only its turn's"
+    );
+    assert_eq!(store.withdraw(lost, "l1").await.unwrap(), 1);
+    let back = store.pending(lost, 40).await.unwrap();
+    assert_eq!(
+        (back[0].gives, back[0].given_turn.as_deref()),
+        (0, None),
+        "never reached the boss, so never seen"
+    );
 }
 
 pub(super) async fn watches(store: &dyn BossStore) {

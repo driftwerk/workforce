@@ -62,7 +62,7 @@ impl Boss {
         store: Arc<dyn BossStore>,
         oversight: &str,
     ) -> Self {
-        let (overseer, crew, d) =
+        let (overseer, crew, d, _llm) =
             overseeing_conversing(dir, pool, oversight, Arc::clone(&store)).await;
         let c = store
             .ensure(Uuid::new_v4(), &BossKey::main("desk", PERSON))
@@ -494,6 +494,67 @@ async fn past_the_plan_limit_a_new_session_is_refused_in_words_and_recorded() {
                 .is_none_or(|e| !e.starts_with("Not started:")),
             "{taken:?}"
         );
+    })
+    .await;
+}
+
+/// A turn its runner runs is its conversation's: the boss's acting call in
+/// it passes the turn check and is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_its_runner_runs_acts_as_its_conversation() {
+    use crate::boss::runner::{Ended, Hands as _};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "nudge = true"),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let hands = crate::boss::hands::HubHands::new(
+            &crew,
+            crate::boss::Bosses::local(Arc::clone(&store)),
+        );
+        hands.ready().await;
+        let c = store
+            .find(&BossKey::main("desk", PERSON))
+            .await
+            .unwrap()
+            .expect("made when readied");
+        calls_tool_once(
+            &llm,
+            "Tell them it's done.",
+            "crew_tell_person",
+            json!({ "text": "The build is green." }),
+        )
+        .await;
+
+        let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+        let ended = hands.run(&c, "Tell them it's done.", work).await;
+
+        assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
+        let sent: Vec<String> = llm
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert!(
+            sent.iter().any(|b| b.contains("Told the person.")),
+            "its call was done"
+        );
+        assert!(!sent
+            .iter()
+            .any(|b| b.contains("isn't one of your conversation's")));
     })
     .await;
 }

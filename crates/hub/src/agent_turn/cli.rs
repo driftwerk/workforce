@@ -3,10 +3,10 @@
 //! plan.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use eyre::{ensure, eyre, Result};
+use eyre::{ensure, eyre, Result, WrapErr};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -19,10 +19,11 @@ use workforce_agent::runner::{
 };
 use workforce_agent::tools::approval::TurnApprovals;
 use workforce_agent::turn_journal::TurnJournal;
-use workforce_common::session::EngineSlot;
+use workforce_common::session::{EngineSlot, Session};
 use workforce_common::subscription::Served;
 
 use super::conversation::{answered, opening, Conversation, Transcript};
+use super::kept::{Kept, TranscriptKeeper};
 use super::round::{continued, drain, Round, RoundEnd, RoundInput};
 use super::{model_id, spec, tools_model, CliKind, Oversight, RouteMiss, ANSWER_RESERVE};
 use crate::claude_code::{ClaudeCodeResult, Completion};
@@ -64,6 +65,9 @@ pub struct AgentTurnRig {
     seat_wait: SeatWait,
     /// How long a turn's scope stays up on a worker once the turn is over.
     idle_release: Duration,
+    /// Where a boss's one conversation's transcripts are kept, once the
+    /// hub's boss runtime says.
+    keeper: OnceLock<Arc<dyn TranscriptKeeper>>,
     #[cfg(test)]
     programs: std::collections::HashMap<CliKind, PathBuf>,
 }
@@ -113,9 +117,28 @@ impl AgentTurnRig {
             home_ttl,
             seat_wait: SeatWait::default(),
             idle_release,
+            keeper: OnceLock::new(),
             #[cfg(test)]
             programs: std::collections::HashMap::new(),
         }
+    }
+
+    /// Keeps a boss's one conversation's transcripts with `keeper` from now
+    /// on; the first keeper set stays.
+    pub fn keep_transcripts_with(&self, keeper: Arc<dyn TranscriptKeeper>) {
+        let _ = self.keeper.set(keeper);
+    }
+
+    /// The keeper of `conversation`'s transcripts, when it is a boss's one
+    /// conversation and they are kept.
+    fn keeper_of<'c>(
+        &self,
+        conversation: Option<&'c Conversation<'c>>,
+    ) -> Option<(&'c Session, &Arc<dyn TranscriptKeeper>)> {
+        conversation
+            .map(|c| c.session)
+            .filter(|s| s.is_boss_conversation())
+            .zip(self.keeper.get())
     }
 
     /// How long this rig's turns wait for a workspace on a full worker.
@@ -640,12 +663,23 @@ impl AgentTurnRig {
             );
         }
 
+        let kept = self.keeper_of(conversation);
+        let restored = match (
+            kept,
+            conversation.and_then(|c| c.session.engine_slot(turn.cli.slot_key())),
+        ) {
+            (Some((session, keeper)), Some(slot)) => keeper
+                .restore(session, turn.cli, &slot, sandbox.as_ref())
+                .await
+                .wrap_err("the conversation's transcript couldn't be put back")?,
+            _ => false,
+        };
         let mut transcript = Transcript::of(
             conversation,
             turn.cli,
             &model,
             &self.rotation,
-            sandbox.fresh(),
+            sandbox.fresh() && !restored,
         );
         let mut tally = Tally::default();
         let mut pending = Vec::new();
@@ -744,7 +778,7 @@ impl AgentTurnRig {
         };
 
         let served = login.served(turn.cli.route(), service.agent_id.as_str());
-        let slot = transcript.slot.map(|slot| {
+        let mut slot = transcript.slot.map(|slot| {
             answered(
                 slot,
                 conversation.map(|c| c.session.channel.as_str()),
@@ -753,6 +787,17 @@ impl AgentTurnRig {
                 tally.compacted,
             )
         });
+        if let (Some((session, keeper)), Some(answered)) = (kept, &slot) {
+            let outgrown = keeper
+                .keep(session, turn.cli, answered, sandbox.as_ref())
+                .await
+                .wrap_err("the conversation's transcript couldn't be kept")?
+                == Kept::Outgrown;
+            if outgrown {
+                tracing::warn!(agent = %service.agent_id, route = %route, "the conversation's transcript is too long to keep; its next turn starts a fresh one");
+                slot = Some(EngineSlot::fresh());
+            }
+        }
         let served_turn = CliServed {
             text: answer.text.clone(),
             usage: tally.usage,

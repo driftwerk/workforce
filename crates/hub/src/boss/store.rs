@@ -35,10 +35,11 @@ text_enum!(PauseWhy {
     Limit => "limit",
     Budget => "budget",
     Runaway => "runaway",
+    Failing => "failing",
 });
 
 impl PauseWhy {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Stop,
         Self::GlobalStop,
         Self::Config,
@@ -46,6 +47,7 @@ impl PauseWhy {
         Self::Limit,
         Self::Budget,
         Self::Runaway,
+        Self::Failing,
     ];
 
     /// The person's global stop outranks their stop of one conversation,
@@ -58,7 +60,7 @@ impl PauseWhy {
             Self::GlobalStop => 3,
             Self::Stop => 2,
             Self::Config => 1,
-            Self::Plan | Self::Limit | Self::Budget | Self::Runaway => 0,
+            Self::Plan | Self::Limit | Self::Budget | Self::Runaway | Self::Failing => 0,
         }
     }
 
@@ -365,6 +367,11 @@ pub trait BossStore: Send + Sync {
     async fn set_reseed(&self, id: Uuid, owed: bool) -> Result<()>;
     /// Marks classic state imported; true only the first time.
     async fn mark_imported(&self, id: Uuid) -> Result<bool>;
+    /// Owes the conversation its classic state again: it was handed back.
+    async fn owe_import(&self, id: Uuid) -> Result<()>;
+    /// Moves the conversation to `scope` of its agent and person, out of its
+    /// key's way; an error when another has that key.
+    async fn rescope(&self, id: Uuid, scope: &str) -> Result<()>;
     /// Counts a failed turn; the failures in a row now.
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32>;
     /// Ends a run of failures; how many there were.
@@ -389,10 +396,15 @@ pub trait BossStore: Send + Sync {
     /// unkept; with no `turn`, what every turn was given, its claim having
     /// been found stale.
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64>;
+    /// Returns what `turn` was given to pending as never given, as it never
+    /// reached the boss.
+    async fn withdraw(&self, conversation: Uuid, turn: &str) -> Result<u64>;
     /// The person's words the model may not have seen: still pending, or
     /// given after `since`, a time read from [`BossStore::now`].
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>>;
-    /// Unpaused conversations with a notice pending for longer than `age`.
+    /// Unpaused conversations with a notice pending, or given to a turn, for
+    /// longer than `age`: one a kick missed, or whose turn was lost with its
+    /// replica.
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
     /// Leaves every notice not done done, with `note`.
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;

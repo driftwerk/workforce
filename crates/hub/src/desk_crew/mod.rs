@@ -1026,12 +1026,23 @@ impl CrewHub {
             Arc::clone(&crew),
             cancel.clone(),
         ));
+        if let Some(bosses) = crew.state.boss.clone() {
+            let hands = crate::boss::hands::HubHands::new(&crew, bosses.clone());
+            crate::boss::runner::Runner::new(Arc::new(hands), bosses).spawn(cancel.clone());
+        }
         tokio::spawn(line::line_loop(Arc::clone(&crew), cancel));
         crew
     }
 
     pub fn desk(&self) -> &Desk {
         &self.desk
+    }
+
+    /// Where the hub tells its clients what happens.
+    pub(crate) fn broadcast_tx(
+        &self,
+    ) -> tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage> {
+        self.state.broadcast_tx.clone()
     }
 
     fn me(&self) -> Arc<CrewHub> {
@@ -1127,6 +1138,17 @@ impl CrewHub {
         if self.conversation_notices.set(notices).is_err() {
             tracing::warn!("the bosses' notices were installed twice; the first stays");
         }
+    }
+
+    /// Whether the classic crew runs `agent`'s turns: not for a boss that
+    /// runs as one conversation, whose runner (`crate::boss::runner`) does.
+    /// Read from the configs alone ([`Self::conversing`]), never telling
+    /// Desk of its bosses as [`Self::overseers`] does.
+    pub(crate) fn runs_classic(&self, agent: &str) -> bool {
+        !self
+            .conversing()
+            .iter()
+            .any(|(s, _)| s.agent_id.as_str() == agent)
     }
 
     /// The overseers that run as one conversation, and their settings, as

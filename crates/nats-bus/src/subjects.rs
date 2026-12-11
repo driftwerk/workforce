@@ -139,6 +139,20 @@ pub fn node_reply(request_id: &str) -> String {
     format!("workforce.hub.node.reply.{request_id}")
 }
 
+// ── Boss subjects ───────────────────────────────────────────────────
+
+/// Subject a boss conversation is kicked on when a notice is recorded for
+/// it: every instance hears it, and the one that runs it, or claims it,
+/// acts. Outside every stream, as [`turn_control`] is.
+pub fn boss_kick(conversation: &str) -> String {
+    format!("workforce.hub.boss.kick.{conversation}")
+}
+
+/// Wildcard for every boss conversation's kicks.
+pub fn boss_kicks() -> String {
+    "workforce.hub.boss.kick.>".to_string()
+}
+
 // ── Voice subjects ──────────────────────────────────────────────────
 
 /// Subject for voice announcements (request/reply pattern). Every hub
@@ -195,6 +209,14 @@ mod tests {
                     "{subject} is captured by {root}>"
                 )
             });
+    }
+
+    #[test]
+    fn a_boss_kick_is_outside_every_stream_and_under_its_wildcard() {
+        let subject = boss_kick("7f3a");
+        assert_eq!(subject, "workforce.hub.boss.kick.7f3a");
+        assert_outside_every_stream(&subject);
+        assert!(subject.starts_with(boss_kicks().trim_end_matches('>')));
     }
 
     #[test]

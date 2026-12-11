@@ -75,6 +75,42 @@ impl CrewHub {
         self.update_poke.notify_one();
     }
 
+    /// The person wrote `words` to the boss `service` in its DM: the Stop
+    /// they put on its conversation is lifted, and so is a pause for their
+    /// limit or a runaway when they said go on; what waited for it runs.
+    fn person_wrote(&self, service: &AgentService, words: &str) {
+        let Some(bosses) = self.state.boss.clone() else {
+            return;
+        };
+        let Some((_, o)) = self
+            .conversing()
+            .into_iter()
+            .find(|(s, _)| s.agent_id == service.agent_id)
+        else {
+            return;
+        };
+        let Some(key) = crate::boss::conversation::key_of(self, service, &o) else {
+            return;
+        };
+        let limits = self.conversation_limits().cloned();
+        let words = words.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = crate::boss::conversation::person_spoke(&bosses, &key).await {
+                tracing::warn!(error = %format!("{e:#}"), "the boss's Stop couldn't be lifted");
+            }
+            let Some(limits) = limits else {
+                return;
+            };
+            match limits.person_wrote(&key, &words).await {
+                Ok(Some(id)) => bosses.bus.kick(id).await,
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "the person's go on to their boss wasn't kept")
+                }
+            }
+        });
+    }
+
     /// Starts recording a turn of `service`'s, unless it is one the crew
     /// leaves out.
     pub(super) fn track(
@@ -122,6 +158,7 @@ impl CrewHub {
                 !message.starts_with(CHECK_IN) && !self.relayed_turns.lock().contains(&sid);
             let person = theirs.then(|| self.person_turn_began(&agent_id));
             if theirs {
+                self.person_wrote(service, message);
                 // Sent: no longer typing it, and here.
                 self.dm_sent(&agent_id);
                 // Messages queued into one turn are all its asks.

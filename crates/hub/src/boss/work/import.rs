@@ -372,6 +372,15 @@ pub async fn import(
     for item in &new {
         store.add_item(item).await?;
     }
+    let open = new.iter().filter(|i| i.state.is_open()).count();
+    if open > super::OPEN_MAX {
+        tracing::warn!(
+            conversation = %conversation.id,
+            open,
+            most = super::OPEN_MAX,
+            "more open items were brought from classic than a work list takes; the boss can add no more until some close"
+        );
+    }
     if !new.is_empty() {
         store.set_reseed(conversation.id, true).await?;
     }
