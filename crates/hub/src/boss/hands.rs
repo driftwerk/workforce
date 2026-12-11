@@ -33,7 +33,11 @@ use crate::serve::AgentService;
 use crate::session_turn_claim::{held, SessionTurnClaim};
 
 /// How long a turn waits for the person's own turn in the DM to end.
-const FREE_WITHIN: Duration = Duration::from_secs(10 * 60);
+const FREE_WITHIN: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(10 * 60)
+};
 /// The session metadata key of where the conversation's context stood when
 /// its last kept turn ended.
 const CONTEXT_KEY: &str = "boss_context";
@@ -64,7 +68,10 @@ impl HubHands {
         o: &Oversight,
     ) -> Result<Option<Conversation>> {
         if let Some(rig) = service.turn_rig.get::<AgentTurnRig>() {
-            rig.keep_transcripts_with(Arc::new(KeptTranscripts(Arc::clone(&self.bosses.store))));
+            rig.keep_transcripts_with(Arc::new(KeptTranscripts {
+                store: Arc::clone(&self.bosses.store),
+                tz: crew.desk().timezone(),
+            }));
         }
         let Some(c) = conversation::ensure(crew, &self.bosses, service, o).await? else {
             return Ok(None);
@@ -105,12 +112,6 @@ impl HubHands {
             .ok_or_else(|| eyre!("the boss conversation's session {} is gone", c.id))?;
         Ok((service, session))
     }
-}
-
-/// The claim a conversation's turns hold, apart from its session's own,
-/// which the person's own turns in the DM take too.
-fn claim_key(c: &Conversation) -> String {
-    format!("boss:{}", c.id)
 }
 
 /// Where `session`'s context stands: each CLI transcript it has and how
@@ -164,7 +165,7 @@ impl Hands for HubHands {
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         Ok(
-            SessionTurnClaim::try_acquire(&service.sessions, &claim_key(c))?
+            SessionTurnClaim::try_acquire(&service.sessions, &conversation::claim_key(c.id))?
                 .map(|claim| Box::new(claim) as Box<dyn Send + Sync>),
         )
     }

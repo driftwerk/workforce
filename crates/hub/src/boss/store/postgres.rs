@@ -295,6 +295,17 @@ fn transcript_of(row: &Row) -> Result<Transcript> {
     })
 }
 
+/// `person`'s stop of all their conversations, locked for the rest of `tx`,
+/// there or not: a conversation made while it is set is made paused.
+async fn stops_locked(tx: &Transaction<'_>, person: &str) -> Result<()> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('boss.stops:' || $1, 0))",
+        &[&person],
+    )
+    .await?;
+    Ok(())
+}
+
 /// The conversation's pause, its row locked for the rest of `tx`.
 async fn locked_pause(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Pause>> {
     pause_of(
@@ -321,19 +332,24 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation> {
-        let client = self.pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO conversations (id, agent, person, scope) VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT DO NOTHING",
-                &[&id, &key.agent, &key.person, &key.scope],
-            )
-            .await?;
-        client
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        stops_locked(&tx, &key.person).await?;
+        tx.execute(
+            "INSERT INTO conversations (id, agent, person, scope, paused_why, paused_at) \
+             SELECT $1, $2, $3, $4, CASE WHEN s.at IS NULL THEN NULL ELSE 'global_stop' END, s.at \
+             FROM (SELECT $3::text AS person) p LEFT JOIN stops s ON s.person = p.person \
+             ON CONFLICT DO NOTHING",
+            &[&id, &key.agent, &key.person, &key.scope],
+        )
+        .await?;
+        let made = tx
             .query_opt(BY_KEY, &[&key.agent, &key.person, &key.scope])
             .await?
             .ok_or_else(|| eyre!("boss conversation {id} is another key's"))
-            .and_then(|row| conversation_of(&row))
+            .and_then(|row| conversation_of(&row))?;
+        tx.commit().await?;
+        Ok(made)
     }
 
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
@@ -510,6 +526,43 @@ impl BossStore for PostgresBossStore {
             .try_get(0)?)
     }
 
+    async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Uuid>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        stops_locked(&tx, person).await?;
+        let (stop, pauses) = match stopped {
+            true => (
+                "INSERT INTO stops (person) VALUES ($1) ON CONFLICT DO NOTHING",
+                "UPDATE conversations SET paused_why = 'global_stop', paused_at = now(), \
+                 paused_until = NULL \
+                 WHERE person = $1 AND paused_why IS DISTINCT FROM 'global_stop' RETURNING id",
+            ),
+            false => (
+                "DELETE FROM stops WHERE person = $1",
+                "UPDATE conversations SET paused_why = NULL, paused_at = NULL, paused_until = NULL \
+                 WHERE person = $1 AND paused_why = 'global_stop' RETURNING id",
+            ),
+        };
+        tx.execute(stop, &[&person]).await?;
+        let changed = tx
+            .query(pauses, &[&person])
+            .await?
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<Result<_, _>>()?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    async fn person_stopped(&self, person: &str) -> Result<Option<DateTime<Utc>>> {
+        self.first(
+            "SELECT at FROM stops WHERE person = $1",
+            &[&person],
+            |row| Ok(row.try_get(0)?),
+        )
+        .await
+    }
+
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         self.many(
             "SELECT person, COUNT(*) FROM conversations \
@@ -521,8 +574,15 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn forget_person(&self, person: &str) -> Result<u64> {
-        self.changed("DELETE FROM conversations WHERE person = $1", &[&person])
-            .await
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.execute("DELETE FROM stops WHERE person = $1", &[&person])
+            .await?;
+        let removed = tx
+            .execute("DELETE FROM conversations WHERE person = $1", &[&person])
+            .await?;
+        tx.commit().await?;
+        Ok(removed)
     }
 
     async fn reassign_person(&self, from: &str, to: &str, tag: &str) -> Result<u64> {
@@ -543,6 +603,8 @@ impl BossStore for PostgresBossStore {
                 "UPDATE conversations SET person = $2 WHERE person = $1",
                 &[&from, &to],
             )
+            .await?;
+        tx.execute("DELETE FROM stops WHERE person = $1", &[&from])
             .await?;
         tx.commit().await?;
         Ok(moved)

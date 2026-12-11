@@ -350,7 +350,8 @@ pub trait BossStore: Send + Sync {
     /// `since`, is taken from here, never from a replica's own clock.
     async fn now(&self) -> Result<DateTime<Utc>>;
 
-    /// The conversation for `key`, made with `id` when there is none.
+    /// The conversation for `key`, made with `id` when there is none: one
+    /// made while its person has stopped all theirs is paused for it.
     async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation>;
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>>;
     async fn find(&self, key: &BossKey) -> Result<Option<Conversation>>;
@@ -376,6 +377,12 @@ pub trait BossStore: Send + Sync {
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32>;
     /// Ends a run of failures; how many there were.
     async fn succeeded(&self, id: Uuid) -> Result<i32>;
+    /// Stops all of `person`'s conversations, and each one made while the
+    /// stop lasts, or lifts that stop: the conversations whose pause it
+    /// changed.
+    async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Uuid>>;
+    /// Since when `person` has stopped all their conversations.
+    async fn person_stopped(&self, person: &str) -> Result<Option<DateTime<Utc>>>;
     /// Everyone with a conversation, and how many each has.
     async fn people(&self) -> Result<Vec<(String, u64)>>;
     /// Removes the person's conversations and all they hold.

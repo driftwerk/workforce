@@ -909,6 +909,9 @@ struct State {
     /// until the turn that looks at it ends: what they are on now, and what
     /// was stopped, which a process ending before it is told again.
     restarted: HashMap<Uuid, (crate::model::Restarted, CutOff)>,
+    /// The sessions this start found lost with the hub before it, until
+    /// their bosses are told ([`Desk::tell_bosses_lost`]).
+    lost_at_start: Vec<Uuid>,
     /// What Desk last read of each account's plan (`None`: the CLI's own
     /// sign-in).
     standing: HashMap<Option<Uuid>, crate::engine_accounts::Standing>,
@@ -1051,6 +1054,15 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(15);
 
 /// A session lost from under Desk, in Activity's words and its bosses'.
 const LOST: &str = "stopped unexpectedly";
+
+/// A session lost with the hub before this one, in its bosses' words: `back`
+/// once Desk started it again.
+fn lost_with_hub(back: bool) -> &'static str {
+    match back {
+        true => "was lost when the hub restarted, and Desk started it again",
+        false => "was lost when the hub restarted",
+    }
+}
 
 /// A session that stopped by itself, in Activity's words and its bosses':
 /// `closed` in its terminal, or otherwise.
@@ -2287,6 +2299,7 @@ impl Desk {
         tokio::spawn(desk.clone().line_loop());
         // Lost in this start, not offered by an earlier one.
         let lost_now: HashSet<Uuid> = recovered.iter().map(|r| r.id).collect();
+        desk.0.state.lock().lost_at_start = recovered.iter().map(|r| r.id).collect();
         recovered.into_iter().for_each(|r| desk.save(r));
         for (id, at) in failed {
             let _ = desk.0.persist.send(Persist::Attention(id, at));
@@ -3838,6 +3851,46 @@ impl Desk {
             .collect();
         all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         all
+    }
+
+    /// Tells the bosses that hear of Desk's changes, once they do, of the
+    /// sessions this start found lost with the hub before it: a change made
+    /// before anything listened. Each is told once, whether or not Desk has
+    /// started it again since.
+    pub async fn tell_bosses_lost(&self) {
+        let lost: Vec<SessionChange> = {
+            let mut st = self.0.state.lock();
+            std::mem::take(&mut st.lost_at_start)
+                .into_iter()
+                .filter_map(|id| {
+                    let view = Self::view_of(&st, st.records.get(&id)?);
+                    let back = st.live.contains_key(&id);
+                    Some(SessionChange {
+                        session: view,
+                        happened: vec![Happened::Stopped(lost_with_hub(back).into())],
+                        reply: None,
+                    })
+                })
+                .collect()
+        };
+        for change in lost {
+            let Some(notices) = self
+                .0
+                .store
+                .addressed(Some(crate::boss_notice::Noticed::Session(&change)))
+                .await
+            else {
+                continue;
+            };
+            if let Err(e) = self
+                .0
+                .store
+                .with_notices(&*notices, async |_| Ok(()))
+                .await
+            {
+                tracing::warn!(session = %change.session.id, error = %format!("{e:#}"), "the bosses weren't told of a session lost with the hub");
+            }
+        }
     }
 
     pub fn restore_offer(&self) -> Vec<SessionView> {

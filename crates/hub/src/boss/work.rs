@@ -31,6 +31,8 @@ mod tests;
 pub use import::{import, work_of, Classic};
 
 pub const NAME: &str = "crew.work";
+/// What heads the list given whole.
+pub const WHOLE: &str = "[Your work list, whole, as you keep it with crew.work]";
 
 /// The most items a conversation keeps open: a runaway stop, as the list
 /// is given whole after every compaction.
@@ -391,10 +393,7 @@ pub fn regiven(items: &[WorkItem]) -> String {
         true => "Nothing is on it.".to_string(),
         false => render(&shown),
     };
-    format!(
-        "[Your work list, whole, as you keep it with {NAME}]\n{}",
-        fenced(&body)
-    )
+    format!("{WHOLE}\n{}", fenced(&body))
 }
 
 /// The list owed to `conversation`'s next round, when one is.

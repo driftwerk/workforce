@@ -14,6 +14,8 @@ pub mod prompt;
 #[cfg(feature = "postgres")]
 pub(crate) mod runner;
 pub mod store;
+#[cfg(all(test, feature = "postgres"))]
+mod tests;
 #[cfg(feature = "postgres")]
 pub mod tools;
 pub mod transcript;

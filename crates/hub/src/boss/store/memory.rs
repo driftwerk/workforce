@@ -29,6 +29,8 @@ struct Rows {
     watches: BTreeMap<Uuid, Watch>,
     items: BTreeMap<Uuid, WorkItem>,
     transcripts: HashMap<(Uuid, CliKind), Transcript>,
+    /// Who stopped all their conversations, and when.
+    stops: HashMap<String, DateTime<Utc>>,
 }
 
 impl Rows {
@@ -144,7 +146,11 @@ impl BossStore for MemoryBossStore {
             key: key.clone(),
             created_at: Utc::now(),
             turns: 0,
-            pause: None,
+            pause: rows.stops.get(&key.person).map(|&at| Pause {
+                why: PauseWhy::GlobalStop,
+                at,
+                until: None,
+            }),
             go_on_until: None,
             failures: 0,
             last_failure: None,
@@ -274,6 +280,43 @@ impl BossStore for MemoryBossStore {
         Ok(std::mem::take(&mut conversation.failures))
     }
 
+    async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Uuid>> {
+        let mut rows = self.rows.lock();
+        let now = Utc::now();
+        match stopped {
+            true => {
+                rows.stops.entry(person.into()).or_insert(now);
+            }
+            false => {
+                rows.stops.remove(person);
+            }
+        }
+        let held = |c: &Conversation| c.pause.as_ref().map(|p| p.why);
+        Ok(rows
+            .conversations
+            .values_mut()
+            .filter(|c| c.key.person == person)
+            .filter_map(|c| {
+                let changed = match stopped {
+                    true => PauseWhy::GlobalStop.over(held(c)) == Pausing::Paused,
+                    false => held(c) == Some(PauseWhy::GlobalStop),
+                };
+                changed.then(|| {
+                    c.pause = stopped.then_some(Pause {
+                        why: PauseWhy::GlobalStop,
+                        at: now,
+                        until: None,
+                    });
+                    c.id
+                })
+            })
+            .collect())
+    }
+
+    async fn person_stopped(&self, person: &str) -> Result<Option<DateTime<Utc>>> {
+        Ok(self.rows.lock().stops.get(person).copied())
+    }
+
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         let mut people = BTreeMap::<String, u64>::new();
         for c in self.rows.lock().conversations.values() {
@@ -291,6 +334,7 @@ impl BossStore for MemoryBossStore {
             .map(|c| c.id)
             .collect();
         theirs.iter().for_each(|id| rows.drop_conversation(*id));
+        rows.stops.remove(person);
         Ok(count(theirs.len()))
     }
 
@@ -313,6 +357,7 @@ impl BossStore for MemoryBossStore {
             }
             rows.conversation(*id)?.key = key;
         }
+        rows.stops.remove(from);
         Ok(count(theirs.len()))
     }
 
