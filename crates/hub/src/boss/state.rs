@@ -8,7 +8,13 @@
 //! - `GET /api/desk/boss/{agent}/work`: what the Floor shows of each of
 //!   them: its work list as a tree, and its open watches.
 //! - `POST /api/desk/boss/{agent}/resume`: lifts the person's Stop, and a
-//!   pause for failing turns, from each of them, and wakes them.
+//!   pause for failing turns, from each of them, and wakes them. While the
+//!   person has stopped all their conversations, only what is beneath that.
+//! - `GET /api/desk/boss/stop`: whether the person has stopped all their
+//!   bosses' conversations (DW-868 §8), and since when.
+//! - `PUT /api/desk/boss/stop` `{ "stopped": bool }`: stops them all, each
+//!   turn running cut wherever it runs and each made while it lasts paused,
+//!   or lets them go on, waking each nothing else holds.
 
 use std::sync::Arc;
 
@@ -197,6 +203,7 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Arc<CrewHub>) -> Router {
         .route("/api/desk/boss/{agent}/state", get(state_of))
         .route("/api/desk/boss/{agent}/work", get(work_shown))
         .route("/api/desk/boss/{agent}/resume", post(resume))
+        .route("/api/desk/boss/stop", get(stop_of).put(stop))
         .with_state(Arc::new(Routes { state, crew }))
 }
 
@@ -205,7 +212,7 @@ fn refusal(status: StatusCode, error: &str) -> Response {
 }
 
 fn failed(e: eyre::Report) -> Response {
-    tracing::warn!(error = %format!("{e:#}"), "a boss's conversations couldn't be read");
+    tracing::warn!(error = %format!("{e:#}"), "a boss's conversations couldn't be read or changed");
     refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
 }
 
@@ -223,15 +230,13 @@ fn person_of(caller: CallerContext) -> Result<String, StatusCode> {
     }
 }
 
-/// Who asks about the boss `agent`, where their conversations are kept,
-/// and how it runs: refused unless the caller is a person and `agent` a
-/// boss here.
-async fn asker(
+/// Who asks, and where their conversations are kept: refused unless the
+/// caller is a person.
+async fn person_asking(
     r: &Routes,
     headers: &HeaderMap,
     token: Option<&str>,
-    agent: &str,
-) -> Result<(String, Bosses, Runtime), Response> {
+) -> Result<(String, Bosses), Response> {
     let person =
         person_of(resolve_caller_context(&r.state, headers, token).await).map_err(|status| {
             match status {
@@ -244,6 +249,19 @@ async fn asker(
         .bosses()
         .cloned()
         .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_conversations"))?;
+    Ok((person, bosses))
+}
+
+/// Who asks about the boss `agent`, where their conversations are kept,
+/// and how it runs: refused unless the caller is a person and `agent` a
+/// boss here.
+async fn asker(
+    r: &Routes,
+    headers: &HeaderMap,
+    token: Option<&str>,
+    agent: &str,
+) -> Result<(String, Bosses, Runtime), Response> {
+    let (person, bosses) = person_asking(r, headers, token).await?;
     let (_, o) = r
         .crew
         .overseer_named(agent)
@@ -349,6 +367,43 @@ async fn resume(
     };
     match lifted.await {
         Ok(lifted) => Json(json!({ "resumed": lifted })).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct Stopping {
+    stopped: bool,
+}
+
+/// The person's stop of all their conversations as Desk shows it.
+async fn stopped(bosses: &Bosses, person: &str) -> Response {
+    match bosses.store.person_stopped(person).await {
+        Ok(since) => Json(json!({ "stopped": since.is_some(), "since": since })).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+async fn stop_of(State(r): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
+    match person_asking(&r, &h, q.token.as_deref()).await {
+        Ok((person, bosses)) => stopped(&bosses, &person).await,
+        Err(refused) => refused,
+    }
+}
+
+async fn stop(
+    State(r): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<Stopping>,
+) -> Response {
+    let (person, bosses) = match person_asking(&r, &h, q.token.as_deref()).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    let nats = r.state.nats.as_ref();
+    match conversation::stop_all(&r.crew, &bosses, nats, &person, body.stopped).await {
+        Ok(_) => stopped(&bosses, &person).await,
         Err(e) => failed(e),
     }
 }

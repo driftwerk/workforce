@@ -20,7 +20,7 @@ use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::limit::{Round, PAUSES};
-use super::store::{Conversation, Notice, PauseWhy};
+use super::store::{BossStore, Conversation, Notice, PauseWhy};
 use super::{work, Bosses};
 
 /// How often every replica looks for conversations a kick missed, and how
@@ -84,8 +84,9 @@ pub(crate) enum Ended {
     Stopped,
     /// Cut off by the hub shutting down: tried again, on any replica.
     Cut,
-    /// Never begun: the DM stayed busy with the person's own turn, or the
-    /// hub began shutting down first. What it was given is as never given.
+    /// Never begun: the DM stayed busy with the person's own turn, the
+    /// conversation was paused, or the hub began shutting down first. What
+    /// it was given is as never given.
     Unrun,
     Failed(String),
 }
@@ -169,7 +170,7 @@ impl Runner {
     }
 
     /// [`Self::sweep`], waking those with a notice `waiting` that long.
-    async fn swept(self: &Arc<Self>, waiting: Duration) -> Result<()> {
+    pub(crate) async fn swept(self: &Arc<Self>, waiting: Duration) -> Result<()> {
         self.hands.ready().await;
         self.hands.look().await;
         let store = self.bosses.store.as_ref();
@@ -302,7 +303,7 @@ impl Runner {
         let mark = self.hands.context(c).await?;
         let owed = c.reseed || self.hands.kept_context(c).await?.as_ref() != Some(&mark);
         let regiven = match owed {
-            true => Some(self.regiven(c).await?),
+            true => Some(owed_whole(store, c.id, self.hands.timezone()).await?),
             false => None,
         };
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
@@ -386,35 +387,6 @@ impl Runner {
             .collect())
     }
 
-    /// What is owed whole to a round when the context started over: the
-    /// work list and the open watches.
-    async fn regiven(&self, c: &Conversation) -> Result<String> {
-        let store = self.bosses.store.as_ref();
-        let items = store.items(c.id, false).await?;
-        let watches = store.watches(c.id).await?;
-        let tz = self.hands.timezone();
-        let open = match watches.is_empty() {
-            true => "No watch is open.".to_string(),
-            false => watches
-                .iter()
-                .map(|w| {
-                    format!(
-                        "- {} (watch_id {}, until {}): {}",
-                        super::watch::what(w),
-                        w.id,
-                        w.expires_at.with_timezone(&tz).format("%Y-%m-%d %H:%M"),
-                        w.note
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
-        Ok(format!(
-            "{}\n\n[Your open watches, as crew.watches gives them]\n{open}",
-            work::regiven(&items)
-        ))
-    }
-
     /// Gives what is pending for `id` to its turn running here, as a
     /// follow-up it takes at its next step (Claude Code) or its next round
     /// (Codex, once its run ends).
@@ -442,6 +414,38 @@ impl Runner {
         }
         Ok(())
     }
+}
+
+/// What is owed whole to a round of `conversation` when its context
+/// started over: the work list and the open watches, their times read in
+/// `tz`.
+pub(crate) async fn owed_whole(
+    store: &dyn BossStore,
+    conversation: Uuid,
+    tz: Tz,
+) -> Result<String> {
+    let items = store.items(conversation, false).await?;
+    let watches = store.watches(conversation).await?;
+    let open = match watches.is_empty() {
+        true => "No watch is open.".to_string(),
+        false => watches
+            .iter()
+            .map(|w| {
+                format!(
+                    "- {} (watch_id {}, until {}): {}",
+                    super::watch::what(w),
+                    w.id,
+                    w.expires_at.with_timezone(&tz).format("%Y-%m-%d %H:%M"),
+                    w.note
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    Ok(format!(
+        "{}\n\n[Your open watches, as crew.watches gives them]\n{open}",
+        work::regiven(&items)
+    ))
 }
 
 /// How long the conversation waits after `failures` turns failed in a row.

@@ -1033,17 +1033,11 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
             "never another's"
         );
 
-        store
-            .pause(anns.id, PauseWhy::GlobalStop, None)
-            .await
-            .unwrap();
+        store.stop_person(&anns.key.person, true).await.unwrap();
         let (_, resumed) = ask("POST", resume_path(), Some(ann_jwt.clone())).await;
         assert_eq!(resumed, json!({ "resumed": [] }));
         assert_eq!(pause(anns.id).await, Some(PauseWhy::GlobalStop));
-        store
-            .resume(anns.id, &[PauseWhy::GlobalStop])
-            .await
-            .unwrap();
+        store.stop_person(&anns.key.person, false).await.unwrap();
         store
             .pause(
                 anns.id,
