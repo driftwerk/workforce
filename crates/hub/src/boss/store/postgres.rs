@@ -842,7 +842,8 @@ impl BossStore for PostgresBossStore {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         tx.execute(
-            "DELETE FROM sessions_seen WHERE holder = $2 AND session <> ALL($1::uuid[])",
+            "DELETE FROM sessions_seen \
+             WHERE holds_until < now() OR (holder = $2 AND session <> ALL($1::uuid[]))",
             &[&sessions, &holder],
         )
         .await?;
@@ -853,10 +854,7 @@ impl BossStore for PostgresBossStore {
             &[&sessions, &holder, &holds],
         )
         .await?;
-        tx.commit().await?;
-        self.changed("DELETE FROM sessions_seen WHERE holds_until < now()", &[])
-            .await
-            .map(drop)
+        Ok(tx.commit().await?)
     }
 
     async fn running(&self) -> Result<HashSet<Uuid>> {
