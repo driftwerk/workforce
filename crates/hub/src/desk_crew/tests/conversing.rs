@@ -570,3 +570,362 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
     })
     .await;
 }
+
+/// The item id in what `crew.ask_person` said.
+fn item_of(said: &Value) -> Uuid {
+    let said = said.as_str().unwrap();
+    let id = said
+        .split("item ")
+        .nth(1)
+        .and_then(|rest| rest.get(..36))
+        .unwrap_or_else(|| panic!("no item in {said}"));
+    id.parse().unwrap()
+}
+
+/// What the boss asks the person at Act fully is asked, with no reason it
+/// can't decide; their answer, a drop or a Done comes back to it as a
+/// notice, never a turn of its own in the DM.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_answer_drop_and_done_come_back_to_the_conversation_as_notices() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        b.overseer.sessions.save(&dm).unwrap();
+        let ask = |text: &'static str, kind: &'static str| {
+            b.call("crew.ask_person", json!({ "text": text, "kind": kind }))
+        };
+        let asked = item_of(&ask("Ship the billing fix today?", "ask").await.unwrap());
+        let dropped = item_of(&ask("Rename the staging bucket?", "ask").await.unwrap());
+        let todo = item_of(&ask("Plug in the YubiKey.", "todo").await.unwrap());
+
+        assert_eq!(
+            b.crew.answer_item(asked, "Yes, ship it").await.unwrap(),
+            "Answered."
+        );
+        b.crew.drop_item(dropped).await.unwrap();
+        b.crew.done_item(todo).await.unwrap();
+
+        let notices = b.notices().await;
+        let of = |id: Uuid, how: &str| {
+            notices
+                .iter()
+                .find(|n| n.dedupe.starts_with(&format!("item:{id}:{how}")))
+                .unwrap_or_else(|| panic!("no {how} notice in {notices:?}"))
+        };
+        assert!(of(asked, "answered").text.contains("Yes, ship it"));
+        assert!(of(dropped, "dropped")
+            .text
+            .contains("Rename the staging bucket?"));
+        assert!(of(todo, "done").text.contains("Plug in the YubiKey."));
+        assert!(notices
+            .iter()
+            .all(|n| n.kind == NoticeKind::PersonElsewhere));
+        for id in [asked, dropped, todo] {
+            assert!(
+                b.d.store()
+                    .open_item(id)
+                    .await
+                    .unwrap()
+                    .is_none_or(|i| i.closed_at.is_some()),
+                "item {id} is closed"
+            );
+        }
+        let dm = b.overseer.sessions.get(&dm.id).unwrap().unwrap();
+        assert!(
+            dm.messages
+                .iter()
+                .all(|m| m.desk.as_ref().is_some_and(|d| d.delivery.is_some())),
+            "only Desk's cards are in the DM, and no turn ran there: {:?}",
+            dm.messages
+        );
+    })
+    .await;
+}
+
+/// With two people's conversations with the boss on this hub, Desk can't
+/// tell whose an answer on its buttons is: it is told to neither, and the
+/// item stays open to say it in the DM.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_to_no_conversation_when_two_people_have_one_with_the_boss() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": "Ship the billing fix today?", "kind": "ask" }),
+            )
+            .await
+            .unwrap(),
+        );
+        b.store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "sam"))
+            .await
+            .unwrap();
+
+        let refused = b.crew.answer_item(asked, "Yes, ship it").await.unwrap_err();
+        assert!(
+            matches!(&refused, workforce_desk::crew::ItemRefused::Cant(why) if why.contains("more than one person")),
+            "{refused:?}"
+        );
+        assert!(b.notices().await.is_empty(), "told to no one");
+        let item = b.d.store().open_item(asked).await.unwrap().unwrap();
+        assert!(item.closed_at.is_none(), "still open: {item:?}");
+    })
+    .await;
+}
+
+/// The person's "go on" in their DM lifts the pause their limit put on the
+/// boss's conversation, once: the same message sent again lifts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
+    use crate::boss::person::{given, Words};
+    use crate::boss::store::PauseWhy;
+
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = pool.clone();
+        let (overseer, crew, _d, _llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "nudge = true"),
+            Arc::clone(&store),
+        )
+        .await;
+        crate::boss::limit::desk::install(&crew, Arc::clone(&store));
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let c = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        assert_eq!(c.id.to_string(), dm.id, "the DM is the conversation");
+        let message = Uuid::new_v4();
+        let turn = crate::turn_loop::tests::dm_turn(message);
+        let go_on = || {
+            given(
+                &overseer,
+                &dm.id,
+                PERSON,
+                &turn,
+                Words {
+                    id: message.to_string(),
+                    text: "Go on.",
+                    shown: "Go on.",
+                    mark: turn.turn.mark(),
+                    trust: None,
+                },
+                false,
+            )
+        };
+        let backs = || async {
+            raw.get()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT count(*) FROM boss.inbox \
+                     WHERE conversation = $1 AND dedupe LIKE 'limit-back:%'",
+                    &[&c.id],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        };
+        let paused = || async {
+            store
+                .conversation(c.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pause
+                .map(|p| p.why)
+        };
+
+        store.pause(c.id, PauseWhy::Limit, None).await.unwrap();
+        assert_eq!(go_on().await, Some(Ok(())));
+        assert_eq!(paused().await, None, "lifted");
+        assert_eq!(backs().await, 1, "told it's back");
+
+        store.pause(c.id, PauseWhy::Limit, None).await.unwrap();
+        assert_eq!(go_on().await, Some(Ok(())));
+        assert_eq!(
+            paused().await,
+            Some(PauseWhy::Limit),
+            "sent again, it lifts nothing"
+        );
+        assert_eq!(backs().await, 1, "back once");
+    })
+    .await;
+}
+
+/// Desk's banner over the boss's conversations, asked with real tokens:
+/// a person reads and resumes their own alone, by their sign-in or a
+/// device paired to them; the hub's own token is no one, and no id is
+/// said.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_banner_reads_and_resumes_only_the_callers_own_conversations() {
+    use crate::boss::store::PauseWhy;
+    use crate::remote_mcp::testing::{fixture_with_devices, pair_device};
+    use workforce_identity::store::IdentityStore;
+    use workforce_identity::types::{Identity, IdentityRole};
+
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, crew, _, _llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "nudge = true"),
+            Arc::clone(&store),
+        )
+        .await;
+        let (fx, devices) = fixture_with_devices(false);
+        let mut ann = Identity::new("Ann", IdentityRole::Member);
+        let bob = Identity::new("Bob", IdentityRole::Member);
+        fx.identities.create(&ann).unwrap();
+        fx.identities.create(&bob).unwrap();
+        let (_, ann_desk) = pair_device(&fx, &devices, &mut ann, "Ann's Mac");
+        let jwt = crate::jwt::JwtConfig::new("a-test-secret-of-at-least-32-bytes!!".into(), 3600)
+            .unwrap();
+        let state = Arc::new(GatewayState {
+            jwt_config: Some(jwt.clone()),
+            ..Arc::try_unwrap(fx.state)
+                .ok()
+                .expect("the fixture's only handle")
+        });
+        let sign_in = |who: &Identity| {
+            crate::jwt::generate_token_with_identity(
+                &jwt,
+                &who.display_name,
+                who.role,
+                Some(who.id.to_string()),
+            )
+            .unwrap()
+        };
+        let (ann_jwt, bob_jwt) = (sign_in(&ann), sign_in(&bob));
+        let hub_token = state.auth_token.clone();
+        let app = crate::boss::state::routes(Arc::clone(&state), Arc::clone(&crew));
+        let ask = |method: &'static str, path: String, bearer: Option<String>| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder().method(method).uri(path);
+                if let Some(b) = bearer {
+                    req = req.header("authorization", format!("Bearer {b}"));
+                }
+                let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                )
+            }
+        };
+        let state_path = || "/api/desk/boss/desk/state".to_string();
+        let resume_path = || "/api/desk/boss/desk/resume".to_string();
+
+        let anns = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", ann.id.to_string()))
+            .await
+            .unwrap();
+        let bobs = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", bob.id.to_string()))
+            .await
+            .unwrap();
+        store.pause(anns.id, PauseWhy::Stop, None).await.unwrap();
+        store.pause(bobs.id, PauseWhy::Stop, None).await.unwrap();
+
+        for bearer in [Some(hub_token), Some("wfp_not-a-device".to_string()), None] {
+            let (status, _) = ask("GET", state_path(), bearer.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{bearer:?} reads");
+            let (status, _) = ask("POST", resume_path(), bearer.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{bearer:?} resumes");
+        }
+        let (status, _) = ask(
+            "GET",
+            "/api/desk/boss/nobody/state".into(),
+            Some(ann_jwt.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "no such boss");
+
+        for bearer in [ann_jwt.clone(), ann_desk.clone()] {
+            let (status, read) = ask("GET", state_path(), Some(bearer)).await;
+            assert_eq!(status, StatusCode::OK, "{read}");
+            assert_eq!(read["runtime"], "conversation");
+            let conversations = read["conversations"].as_array().unwrap();
+            assert_eq!(conversations.len(), 1, "Ann's alone: {read}");
+            assert_eq!(conversations[0]["paused"]["why"], "stop");
+            let said = read.to_string();
+            for id in [anns.id, bobs.id] {
+                assert!(!said.contains(&id.to_string()), "no id in {said}");
+                assert!(!said.contains(&id.simple().to_string()), "no id in {said}");
+            }
+        }
+
+        let (status, resumed) = ask("POST", resume_path(), Some(ann_desk.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            resumed,
+            json!({ "resumed": [{ "scope": "main", "why": "stop" }] })
+        );
+        let pause = |id: Uuid| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .conversation(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pause
+                    .map(|p| p.why)
+            }
+        };
+        assert_eq!(pause(anns.id).await, None);
+        assert_eq!(
+            pause(bobs.id).await,
+            Some(PauseWhy::Stop),
+            "never another's"
+        );
+
+        store
+            .pause(anns.id, PauseWhy::GlobalStop, None)
+            .await
+            .unwrap();
+        let (_, resumed) = ask("POST", resume_path(), Some(ann_jwt.clone())).await;
+        assert_eq!(resumed, json!({ "resumed": [] }));
+        assert_eq!(pause(anns.id).await, Some(PauseWhy::GlobalStop));
+        store
+            .resume(anns.id, &[PauseWhy::GlobalStop])
+            .await
+            .unwrap();
+        store
+            .pause(
+                anns.id,
+                PauseWhy::Failing,
+                Some(Utc::now() + chrono::Duration::hours(1)),
+            )
+            .await
+            .unwrap();
+        let (_, resumed) = ask("POST", resume_path(), Some(ann_desk)).await;
+        assert_eq!(
+            resumed,
+            json!({ "resumed": [{ "scope": "main", "why": "failing" }] })
+        );
+
+        let (status, read) = ask("GET", state_path(), Some(bob_jwt)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["conversations"].as_array().unwrap().len(), 1);
+        assert_eq!(read["conversations"][0]["paused"]["why"], "stop");
+    })
+    .await;
+}

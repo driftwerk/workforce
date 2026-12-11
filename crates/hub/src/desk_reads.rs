@@ -36,10 +36,11 @@ pub(crate) fn unread_of(
         .rev()
         .take(UNREAD_CAP as usize)
         .collect();
+    // A notice, and a boss's working note, are counted but never for them.
     let notice = |m: &&&workforce_desk::Said| {
         m.mark
             .as_ref()
-            .is_some_and(|mark| mark.delivery == Some(DeliveryKind::Notice))
+            .is_some_and(|mark| mark.note || mark.delivery == Some(DeliveryKind::Notice))
     };
     let reached_start = page
         .messages
@@ -185,6 +186,24 @@ mod tests {
             message: None,
         };
         assert_eq!(unread_of(&page, Some(&read), at(0)).count, 0);
+    }
+
+    #[test]
+    fn a_boss_conversations_working_note_is_never_for_the_person() {
+        let note = Said {
+            mark: Some(DeskMark {
+                note: true,
+                ..DeskMark::default()
+            }),
+            ..said("a2", Author::Agent, 2, None)
+        };
+        let page = Page {
+            messages: vec![said("a1", Author::Agent, 1, None), note],
+            more: false,
+            ..Page::default()
+        };
+        let unread = unread_of(&page, None, at(0));
+        assert_eq!((unread.count, unread.for_you), (2, 1));
     }
 
     #[test]

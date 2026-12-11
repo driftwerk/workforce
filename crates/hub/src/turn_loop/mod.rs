@@ -31,7 +31,7 @@ pub(crate) mod recall;
 pub(crate) mod records;
 pub(crate) mod surface;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub(crate) mod tools;
 pub(crate) mod worker;
 

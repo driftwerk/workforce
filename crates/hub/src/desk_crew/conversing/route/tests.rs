@@ -157,6 +157,13 @@ fn each_tool_takes_its_crew_calls_fields_and_the_word_that_picks_one() {
     let read = schema("crew.read", engines);
     assert!(read["properties"].get("facet").is_some());
     assert!(read["properties"].get("message_id").is_some());
+    let ask = schema("crew.ask_person", engines);
+    for f in ["text", "options", "question", "session_id"] {
+        assert!(ask["properties"].get(f).is_some(), "ask_person: {f}");
+    }
+    for f in ["cant_decide", "plan_id", "proposal"] {
+        assert!(ask["properties"].get(f).is_none(), "ask_person: {f}");
+    }
 }
 
 #[test]
