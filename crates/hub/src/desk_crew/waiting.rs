@@ -171,6 +171,8 @@ pub(crate) enum Unanswered<T> {
     /// Not the boss's for now (the person is in its session, or the session
     /// is out of reach): looked at again later.
     NotYet(T),
+    /// Its session isn't on this hub's Desk: left for one that has it.
+    Unseen,
     /// Waiting on the boss's answer.
     Waiting(T),
 }
@@ -180,6 +182,7 @@ impl<T> Unanswered<T> {
         match self {
             Self::Settled => Unanswered::Settled,
             Self::NotYet(t) => Unanswered::NotYet(f(t)),
+            Self::Unseen => Unanswered::Unseen,
             Self::Waiting(t) => Unanswered::Waiting(f(t)),
         }
     }
@@ -776,7 +779,7 @@ impl CrewHub {
     ) -> eyre::Result<Unanswered<(Box<SessionView>, crew::ItemQuestion)>> {
         let view = match self.desk.view(s) {
             Ok(v) => v,
-            Err(workforce_desk::DeskError::NotFound) => return Ok(Unanswered::Settled),
+            Err(workforce_desk::DeskError::NotFound) => return Ok(Unanswered::Unseen),
             Err(e) => return Err(e.into()),
         };
         let stopped = matches!(

@@ -1146,8 +1146,8 @@ fn only_a_running_session_mid_turn_on_nothing_it_started_goes_quiet() {
 }
 
 /// A question not yet the boss's waits only so long: past its patience
-/// it is the person's all the same, and what is settled or waiting is as
-/// it was.
+/// it is the person's all the same; one no Desk here shows is looked past
+/// then; and what is settled or waiting is as it was.
 #[test]
 fn a_question_not_yet_the_bosss_waits_only_its_patience() {
     use crate::desk_crew::Unanswered;
@@ -1168,6 +1168,14 @@ fn a_question_not_yet_the_bosss_waits_only_its_patience() {
     );
     assert_eq!(
         outwaited(Unanswered::<()>::Settled, patience, patience),
+        Unanswered::Settled
+    );
+    assert_eq!(
+        outwaited(Unanswered::<()>::Unseen, within, patience),
+        Unanswered::Unseen
+    );
+    assert_eq!(
+        outwaited(Unanswered::<()>::Unseen, patience, patience),
         Unanswered::Settled
     );
 }

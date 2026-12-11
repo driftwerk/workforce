@@ -107,7 +107,8 @@ fn superseded(asks: &[Notice]) -> HashSet<i64> {
 /// Looks past question `n` once it is settled or no longer `open`, or
 /// gives it to the person once it has waited `bound` by `now` with no turn
 /// of its boss's holding it: [`NOT_YET_MINUTES`] longer while it is not yet
-/// the boss's. Given by the replica that claims it, and marked once given.
+/// the boss's or its session is on another hub's Desk. Given by the replica
+/// that claims it, and marked once given.
 async fn look_at(
     crew: &CrewHub,
     store: &dyn BossStore,
@@ -124,7 +125,7 @@ async fn look_at(
     let waited = now - n.recorded_at;
     let question = match outwaited(standing, waited, bound + crew.minutes(NOT_YET_MINUTES)) {
         Unanswered::Waiting(question) => question,
-        Unanswered::NotYet(_) => return Ok(()),
+        Unanswered::NotYet(_) | Unanswered::Unseen => return Ok(()),
         Unanswered::Settled => {
             store.mark_waited(l.conversation, n.seq).await?;
             return Ok(());
@@ -176,8 +177,9 @@ async fn waiting(crew: &CrewHub, agent: &str, n: &Notice) -> Result<Unanswered<Q
     })
 }
 
-/// `standing`, a question not yet the boss's taken as waiting on it once
-/// it has waited `patience`: never dropped unanswered.
+/// `standing` once it has waited `patience`: a question not yet the boss's
+/// is taken as waiting on it, never dropped unanswered; one no replica's
+/// Desk shows in that time is looked past.
 pub(super) fn outwaited<T>(
     standing: Unanswered<T>,
     waited: chrono::Duration,
@@ -185,6 +187,7 @@ pub(super) fn outwaited<T>(
 ) -> Unanswered<T> {
     match standing {
         Unanswered::NotYet(q) if waited >= patience => Unanswered::Waiting(q),
+        Unanswered::Unseen if waited >= patience => Unanswered::Settled,
         standing => standing,
     }
 }
