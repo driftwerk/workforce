@@ -64,6 +64,13 @@ impl PauseWhy {
         }
     }
 
+    /// Whether pausing for `self` a conversation paused for `current` goes
+    /// beneath the person's stop of all their conversations, to hold once
+    /// it lifts: any pause but a stop, which the stop of all is already.
+    pub fn goes_beneath(self, current: Option<Self>) -> bool {
+        current == Some(Self::GlobalStop) && !matches!(self, Self::Stop | Self::GlobalStop)
+    }
+
     /// What pausing for `self` does to a conversation paused for `current`.
     pub fn over(self, current: Option<Self>) -> Pausing {
         match current {
@@ -378,6 +385,9 @@ pub trait BossStore: Send + Sync {
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>>;
     /// Counts a turn begun; its number.
     async fn begin_turn(&self, id: Uuid) -> Result<i64>;
+    /// Pauses the conversation for `why`; under the person's stop of all
+    /// their conversations, beneath it ([`PauseWhy::goes_beneath`]), said
+    /// as outranked.
     async fn pause(&self, id: Uuid, why: PauseWhy, until: Option<DateTime<Utc>>)
         -> Result<Pausing>;
     /// Lifts the pause when it is for one of `whys`, or the one the

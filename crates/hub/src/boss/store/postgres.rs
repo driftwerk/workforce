@@ -437,19 +437,27 @@ impl BossStore for PostgresBossStore {
     ) -> Result<Pausing> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let pausing = why.over(locked_pauses(&tx, id).await?.0.map(|p| p.why));
+        let (pause, beneath) = locked_pauses(&tx, id).await?;
+        let under = why.goes_beneath(pause.as_ref().map(|p| p.why));
+        let (held, column) = match under {
+            true => (beneath, "beneath"),
+            false => (pause, "paused"),
+        };
+        let pausing = why.over(held.map(|p| p.why));
         match pausing {
             Pausing::Paused => {
                 tx.execute(
-                    "UPDATE conversations SET paused_why = $2, paused_at = now(), \
-                     paused_until = $3 WHERE id = $1",
+                    &format!(
+                        "UPDATE conversations SET {column}_why = $2, {column}_at = now(), \
+                         {column}_until = $3 WHERE id = $1"
+                    ),
                     &[&id, &why.as_str(), &until],
                 )
                 .await?;
             }
             Pausing::Renewed => {
                 tx.execute(
-                    "UPDATE conversations SET paused_until = $2 WHERE id = $1",
+                    &format!("UPDATE conversations SET {column}_until = $2 WHERE id = $1"),
                     &[&id, &until],
                 )
                 .await?;
@@ -457,7 +465,10 @@ impl BossStore for PostgresBossStore {
             Pausing::Outranked => {}
         }
         tx.commit().await?;
-        Ok(pausing)
+        Ok(match under {
+            true => Pausing::Outranked,
+            false => pausing,
+        })
     }
 
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {

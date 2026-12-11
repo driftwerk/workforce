@@ -217,24 +217,32 @@ impl BossStore for MemoryBossStore {
         until: Option<DateTime<Utc>>,
     ) -> Result<Pausing> {
         let mut rows = self.rows.lock();
-        let conversation = rows.conversation(id)?;
-        let pausing = why.over(conversation.pause.as_ref().map(|p| p.why));
+        let c = rows.conversation(id)?;
+        let under = why.goes_beneath(c.pause.as_ref().map(|p| p.why));
+        let held = match under {
+            true => &mut c.beneath,
+            false => &mut c.pause,
+        };
+        let pausing = why.over(held.as_ref().map(|p| p.why));
         match pausing {
             Pausing::Paused => {
-                conversation.pause = Some(Pause {
+                *held = Some(Pause {
                     why,
                     at: Utc::now(),
                     until,
                 })
             }
             Pausing::Renewed => {
-                if let Some(pause) = conversation.pause.as_mut() {
+                if let Some(pause) = held.as_mut() {
                     pause.until = until;
                 }
             }
             Pausing::Outranked => {}
         }
-        Ok(pausing)
+        Ok(match under {
+            true => Pausing::Outranked,
+            false => pausing,
+        })
     }
 
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {

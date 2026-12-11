@@ -936,6 +936,20 @@ pub(super) async fn stops(store: &dyn BossStore) {
         Pausing::Outranked,
         "a turn cut by it is never stopped by the person for it"
     );
+    assert_eq!(whys(main.id).await, (Some(PauseWhy::GlobalStop), None));
+    let handed = conversation(store, &kingsley, "group-f").await;
+    assert_eq!(
+        store
+            .pause(handed.id, PauseWhy::Config, None)
+            .await
+            .unwrap(),
+        Pausing::Outranked
+    );
+    assert_eq!(
+        whys(handed.id).await,
+        (Some(PauseWhy::GlobalStop), Some(PauseWhy::Config)),
+        "handed back while it lasts, held so beneath it"
+    );
     assert_eq!(
         store
             .lapsed()
@@ -967,13 +981,16 @@ pub(super) async fn stops(store: &dyn BossStore) {
     let lifted = store.stop_person(&kingsley, false).await.unwrap();
     assert_eq!(
         ids(lifted),
-        sorted(vec![main.id, stopped.id, held.id, limited.id, made.id])
+        sorted(vec![
+            main.id, stopped.id, held.id, limited.id, made.id, handed.id
+        ])
     );
     assert_eq!(store.person_stopped(&kingsley).await.unwrap(), None);
     for id in [main.id, stopped.id, made.id] {
         assert_eq!(whys(id).await, (None, None), "nothing else held them");
     }
     assert_eq!(whys(held.id).await, (Some(PauseWhy::Config), None));
+    assert_eq!(whys(handed.id).await, (Some(PauseWhy::Config), None));
     let back = store
         .conversation(limited.id)
         .await
@@ -1034,6 +1051,12 @@ fn a_pause_never_replaces_one_that_outranks_it() {
         Pausing::Outranked,
         "resuming one conversation never undoes the global stop"
     );
+    assert!(Config.goes_beneath(Some(GlobalStop)));
+    assert!(
+        !Stop.goes_beneath(Some(GlobalStop)),
+        "the stop of all is one"
+    );
+    assert!(!Config.goes_beneath(Some(Stop)));
     for limit in [Plan, Limit, Budget, Runaway, Config] {
         assert_eq!(limit.over(Some(Stop)), Pausing::Outranked);
         assert_eq!(limit.over(Some(GlobalStop)), Pausing::Outranked);

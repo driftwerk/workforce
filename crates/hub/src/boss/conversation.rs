@@ -233,11 +233,9 @@ pub(crate) async fn stop_all(
 ) -> Result<Vec<Uuid>> {
     let changed = bosses.store.stop_person(person, stopped).await?;
     for c in &changed {
-        match (stopped, &c.beneath, &c.pause) {
-            (true, None, _) => {
-                if let Some((service, _)) = crew.overseer_named(&c.key.agent) {
-                    steer(nats, &service, &c.id.to_string(), TurnControl::Cancel).await;
-                }
+        match (stopped, running(crew, c), &c.pause) {
+            (true, Some((service, _)), _) => {
+                steer(nats, &service, &c.id.to_string(), TurnControl::Cancel).await;
             }
             (false, _, None) => bosses.bus.kick(c.id).await,
             _ => {}

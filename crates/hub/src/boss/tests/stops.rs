@@ -189,3 +189,44 @@ async fn the_hubs_own_token_stops_no_one() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_running_while_its_conversation_is_held_for_the_plan_is_cut_too() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        hub.stalls("Deploy the export.").await;
+        hub.tell(&c, NoticeKind::Person, "Deploy the export.").await;
+        eventually("a turn running on it", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Deploy the export."))
+                .then_some(())
+        })
+        .await;
+        let reset = Utc::now() + Duration::hours(2);
+        store
+            .pause(c.id, PauseWhy::Plan, Some(reset))
+            .await
+            .unwrap();
+
+        stop_all(&hub.crew, &hub.bosses, None, PERSON, true)
+            .await
+            .unwrap();
+
+        eventually("cut, what it held waiting", async || {
+            let rows = kept.inbox(c.id).await;
+            (rows[0].state == "pending" && rows[0].gives == 1).then_some(())
+        })
+        .await;
+        let now = store.conversation(c.id).await.unwrap().unwrap();
+        assert_eq!(
+            (now.pause.map(|p| p.why), now.beneath.map(|p| p.why)),
+            (Some(PauseWhy::GlobalStop), Some(PauseWhy::Plan))
+        );
+    })
+    .await;
+}
