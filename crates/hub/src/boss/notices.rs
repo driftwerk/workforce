@@ -366,7 +366,7 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
                     format!(
                         "The person wrote into {}, which you run:\n{}",
                         named(view),
-                        own(&clipped(words).1, "the person")
+                        quoted_own(words, "the person")
                     ),
                 ),
                 Happened::PersonSaid(_) => return None,
@@ -433,10 +433,23 @@ fn clipped(text: &str) -> (Option<usize>, String) {
     }
 }
 
-/// `text` from `from` fenced as data, past [`REPLY_MAX`] its end, said so.
+/// `text` from `from` fenced as outside data, past [`REPLY_MAX`] its end,
+/// said so.
 fn quoted(text: &str, from: &str) -> String {
+    clipped_in(text, |kept| reported(kept, from))
+}
+
+/// `text`, the person's or the boss's own, fenced as theirs: past
+/// [`REPLY_MAX`] its end, said so.
+fn quoted_own(text: &str, from: &str) -> String {
+    clipped_in(text, |kept| own(kept, from))
+}
+
+/// `text` past [`REPLY_MAX`] cut to its end, fenced by `fence`, with how
+/// much of it there was when cut.
+fn clipped_in(text: &str, fence: impl Fn(&str) -> String) -> String {
     let (cut, kept) = clipped(text);
-    let fenced = reported(&kept, from);
+    let fenced = fence(&kept);
     match cut {
         None => fenced,
         Some(length) => format!("(its last {REPLY_MAX} of {length} characters)\n{fenced}"),
@@ -589,7 +602,7 @@ fn delivery(m: &LineMessage, why: &str) -> String {
         "Your message to “{}” (message {}) was not delivered: {why}. It said:\n{}",
         m.to.name,
         m.id,
-        own(&clipped(&m.text).1, "you")
+        quoted_own(&m.text, "you")
     )
 }
 
@@ -601,7 +614,7 @@ fn person_on_line(m: &LineMessage) -> String {
     format!(
         "The person {did} “{}”, which you run, from Desk:\n{}",
         m.to.name,
-        own(&clipped(&m.text).1, "the person")
+        quoted_own(&m.text, "the person")
     )
 }
 
