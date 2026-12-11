@@ -204,22 +204,24 @@ fn seats(rig: &AgentTurnRig, cli: CliKind, here: impl FnOnce() -> bool) -> bool 
 }
 
 /// Whether a Codex turn of `service` in `session` may be seated on this
-/// host, in Codex's read-only sandbox with every write refused: a boss's one
-/// conversation on a Desk hub, which acts through the hub's tools alone.
+/// host, in Codex's read-only sandbox with every write refused: `service`'s
+/// own one conversation as a boss on a Desk hub, which acts through the
+/// hub's tools alone.
 pub(crate) fn codex_here(service: &AgentService, session: &Session) -> bool {
-    session.is_boss_conversation() && converses_here(service)
+    session
+        .metadata
+        .get(workforce_common::session::BOSS_KEY)
+        .and_then(|boss| boss["agent"].as_str())
+        == Some(service.agent_id.as_str())
+        && converses_here(service)
 }
 
 /// Whether `service` is a boss running as one conversation on this Desk hub.
 pub(crate) fn converses_here(service: &AgentService) -> bool {
-    service.config.desk.enabled
-        && workforce_common::settings::AgentWorkspaceConfig::load(&service.workspace)
-            .ok()
-            .flatten()
-            .and_then(|c| c.oversight().ok())
-            .is_some_and(|o| {
-                o.enabled && o.runtime == workforce_common::oversight::Runtime::Conversation
-            })
+    service.config.desk.enabled && {
+        let o = crate::sessions_only::oversight_of(&service.workspace);
+        o.enabled && o.runtime == workforce_common::oversight::Runtime::Conversation
+    }
 }
 
 /// Why a person's own route on `cli` can't take `service`'s turns, in the

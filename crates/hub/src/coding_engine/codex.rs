@@ -39,7 +39,7 @@ use crate::mcp_turn::{ClientTimeout, LocalMcp, RoundTools};
 use crate::subscription::limits::{codex_limit_reached, codex_limit_text};
 use crate::subscription::{write_back, AuthJson, Login, RefreshError, TokenRefresher, VaultSlot};
 use crate::vault::Vault;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub const LABEL: &str = "codex";
 pub const API_LABEL: &str = "codex_api";
@@ -264,12 +264,12 @@ impl RoundHome {
         self.path().join(name)
     }
 
-    /// Whether the workspace a thread recorded here worked in may be gone: a
-    /// home on this host outlives its workspace, while a scope's home is new
-    /// exactly when its scope is. A contained round's workspace is empty, so
-    /// its thread never depended on it.
-    fn outlived(&self, sandbox: &dyn CodingSandbox) -> bool {
-        matches!(self, Self::Local { .. }) && sandbox.fresh()
+    /// Whether the workspace a thread of `policy` recorded here worked in may
+    /// be gone: a home on this host outlives its workspace, while a scope's
+    /// home is new exactly when its scope is. A contained round's workspace
+    /// is empty, so its thread never depended on it.
+    fn outlived(&self, sandbox: &dyn CodingSandbox, policy: CodexPolicy) -> bool {
+        policy == CodexPolicy::Coding && matches!(self, Self::Local { .. }) && sandbox.fresh()
     }
 
     async fn write(&self, sandbox: &dyn CodingSandbox, name: &str, content: &str) -> Result<()> {
@@ -362,6 +362,8 @@ async fn sweep(sandbox: &dyn CodingSandbox, dir: &Path, first: Option<&std::io::
 
 /// Where Codex keeps a home's threads, each in a rollout file of its own.
 const SESSIONS_DIR: &str = "sessions";
+/// The longest opening `session_meta` record of a rollout read.
+const SESSION_META_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 impl RoundHome {
     /// The thread its rounds go on in, where the hub reads it itself: in a
@@ -396,16 +398,30 @@ impl Rollout {
     }
 
     /// The thread the home's rounds left, and its rollout when Codex wrote
-    /// one.
+    /// one that opens on it, so a fresh home can go on in it.
     async fn found(&self) -> Result<Option<(String, PathBuf)>> {
         let thread = match tokio::fs::read_to_string(self.home.join(THREAD_FILE)).await {
             Ok(thread) => thread.trim().to_string(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).wrap_err("reading the codex thread id"),
         };
-        match thread.is_empty() {
-            true => Ok(None),
-            false => Ok(self.located(&thread).await?.map(|path| (thread, path))),
+        if !plain_thread(&thread) {
+            return Ok(None);
+        }
+        let Some(path) = self.located(&thread).await? else {
+            return Ok(None);
+        };
+        let mut opening = Vec::new();
+        tokio::io::BufReader::new(tokio::fs::File::open(&path).await?)
+            .take(SESSION_META_MAX_BYTES)
+            .read_until(b'\n', &mut opening)
+            .await?;
+        match thread_of(&opening).as_deref() == Some(thread.as_str()) {
+            true => Ok(Some((thread, path))),
+            false => {
+                warn!(target: "codex", path = %path.display(), "the codex rollout doesn't open on its thread; it isn't kept");
+                Ok(None)
+            }
         }
     }
 
@@ -419,10 +435,11 @@ impl Rollout {
 
     /// The thread the home's rounds left and how long its rollout is now,
     /// when it has one.
-    async fn sized(&self) -> Option<(String, u64)> {
-        let (thread, path) = self.found().await.ok().flatten()?;
-        let size = tokio::fs::metadata(&path).await.ok()?.len();
-        Some((thread, size))
+    async fn measured(&self) -> Result<Option<(String, u64)>> {
+        match self.found().await? {
+            Some((thread, path)) => Ok(Some((thread, tokio::fs::metadata(&path).await?.len()))),
+            None => Ok(None),
+        }
     }
 
     /// Whether the thread compacted itself since `before`: the rollout's
@@ -451,17 +468,18 @@ impl Rollout {
 #[async_trait]
 impl crate::agent_turn::kept::TranscriptFile for Rollout {
     async fn size(&self) -> Result<Option<u64>> {
-        match self.found().await? {
-            Some((_, path)) => Ok(Some(tokio::fs::metadata(&path).await?.len())),
-            None => Ok(None),
-        }
+        Ok(self.measured().await?.map(|(_, size)| size))
     }
 
     async fn read(&self, max_bytes: usize) -> Result<Option<Vec<u8>>> {
         let Some((_, path)) = self.found().await? else {
             return Ok(None);
         };
-        let bytes = tokio::fs::read(&path)
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(&path)
+            .await?
+            .take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
             .await
             .wrap_err_with(|| format!("reading {}", path.display()))?;
         match bytes.len() > max_bytes {
@@ -524,21 +542,28 @@ fn records(rollout: &[u8]) -> impl DoubleEndedIterator<Item = serde_json::Value>
         .filter_map(|line| serde_json::from_slice(line).ok())
 }
 
-/// The thread a rollout records: its opening `session_meta`'s id, which
-/// names a file, so one that would name anything else is none.
+/// The thread a rollout records: its opening `session_meta`'s id, when it
+/// is plain ([`plain_thread`]).
 fn thread_of(rollout: &[u8]) -> Option<String> {
     records(rollout)
         .next()
         .filter(|record| record["type"] == "session_meta")?
         .pointer("/payload/id")?
         .as_str()
-        .filter(|id| {
-            !id.is_empty()
-                && id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        })
+        .filter(|id| plain_thread(id))
         .map(str::to_string)
+}
+
+/// Whether `thread` can name a rollout file and follow `resume` as itself:
+/// letters, digits, `-` and `_`, opening on a letter or digit.
+fn plain_thread(thread: &str) -> bool {
+    thread
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && thread
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// What a rollout's thread has used in all: its last token count's total,
@@ -664,9 +689,13 @@ struct ShellEnvironmentPolicy {
     ignore_default_excludes: bool,
 }
 
-/// The tools a contained round turns off besides [`UNUSED_FEATURES`].
+/// What a contained round turns off besides [`UNUSED_FEATURES`]: the tools
+/// that reach past the hub's, and the rollout's compression and migration,
+/// so its thread stays the plain file the hub keeps.
 const CONTAINED_OFF: &[&str] = &[
+    "background_paginated_rollout_migration",
     "goals",
+    "local_thread_store_compression",
     "shell_tool",
     "sleep_tool",
     "tool_suggest",
@@ -1236,7 +1265,7 @@ impl CodexEngine {
         let remote = placement.is_some();
         let keeps_home = matches!(round.continuity, Continuity::Session { .. });
         let asks_resume = matches!(round.continuity, Continuity::Session { resume: true, .. })
-            && (self.policy == CodexPolicy::Contained || !home.outlived(sandbox));
+            && !home.outlived(sandbox, self.policy);
         let resume_thread = match asks_resume {
             true => home
                 .read(sandbox, THREAD_FILE)
@@ -1584,9 +1613,14 @@ impl CodexEngine {
             });
         }
         let rollout = rollout.filter(|_| keeps_home);
-        let before = match (&rollout, resumed) {
-            (Some(rollout), true) => rollout.sized().await,
-            _ => None,
+        let before = match &rollout {
+            Some(rollout) if resumed => rollout
+                .measured()
+                .await
+                .inspect_err(|e| warn!(target: "codex", error = %format!("{e:#}"), "the codex thread's rollout couldn't be read before its round; a compaction in it isn't looked for"))
+                .ok(),
+            Some(_) => Some(None),
+            None => None,
         };
         let start = Instant::now();
         let grammar = ThreadCapture::shaped(self.policy.shape(), used_before);
@@ -1623,9 +1657,9 @@ impl CodexEngine {
                 record_thread(&home, sandbox, thread, run.capture.used).await?;
             }
             let last_message = home.read(sandbox, LAST_MESSAGE_FILE).await?;
-            let compacted = match &rollout {
-                Some(rollout) => rollout.compacted_since(before.as_ref()).await,
-                None => false,
+            let compacted = match (&rollout, &before) {
+                (Some(rollout), Some(before)) => rollout.compacted_since(before.as_ref()).await,
+                _ => false,
             };
             Ok::<_, eyre::Report>(CliRoundResult {
                 compacted,
@@ -2273,7 +2307,7 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
         assert!(!compacted_in(rollout.as_bytes()));
         assert!(compacted_in(format!("{rollout}\n{compacted}\n").as_bytes()));
         assert_eq!(used_in(meta("t").as_bytes()), Usage::default());
-        for named in ["../escape", "a/b", ""] {
+        for named in ["../escape", "a/b", "", "-c", "_x"] {
             assert_eq!(thread_of(meta(named).as_bytes()), None, "{named:?}");
         }
         assert_eq!(
@@ -3543,6 +3577,8 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
             "tool_suggest",
             "sleep_tool",
             "goals",
+            "local_thread_store_compression",
+            "background_paginated_rollout_migration",
         ] {
             assert_eq!(features[feature].as_bool(), Some(false), "{feature}");
         }

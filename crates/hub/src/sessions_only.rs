@@ -116,7 +116,9 @@ fn then(o: &Oversight) -> &'static str {
     }
 }
 
-fn oversight_of(workspace: &Path) -> Oversight {
+/// The `[oversight]` of the agent whose workspace is `workspace`, as its
+/// config.toml says now; off when there is none or it can't be read.
+pub(crate) fn oversight_of(workspace: &Path) -> Oversight {
     workforce_common::settings::AgentWorkspaceConfig::load(workspace)
         .ok()
         .flatten()

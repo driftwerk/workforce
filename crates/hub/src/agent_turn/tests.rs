@@ -4450,17 +4450,28 @@ async fn a_desk_hubs_codex_boss_runs_here_read_only_and_goes_on_in_its_kept_thre
             &dm.id,
             serde_json::Map::from_iter([(
                 workforce_common::session::BOSS_KEY.to_string(),
-                json!({ "agent": "desk", "person": ALICE, "scope": "main", "runtime": "conversation" }),
+                json!({ "agent": hub.service.agent_id.as_str(), "person": ALICE, "scope": "main", "runtime": "conversation" }),
             )]),
             &[],
         )
         .unwrap();
+    let (_, elsewhere) = hub
+        .stream_at(("api", None, None), ALICE, "hello", None, None)
+        .await;
+    assert!(
+        format!("{:#}", elsewhere.unwrap_err()).contains(crate::personal_route::CODEX_NEEDS_WORKER)
+    );
+    assert_eq!(
+        hub.codex.runs(),
+        0,
+        "the boss's turns elsewhere than its one conversation still need the worker"
+    );
     let store: Arc<dyn crate::boss::BossStore> =
         Arc::new(crate::boss::store::MemoryBossStore::default());
     let conversation = store
         .ensure(
             dm.id.parse().unwrap(),
-            &crate::boss::BossKey::main("desk", ALICE),
+            &crate::boss::BossKey::main(hub.service.agent_id.as_str(), ALICE),
         )
         .await
         .unwrap();
@@ -4582,6 +4593,38 @@ async fn a_desk_hubs_codex_boss_runs_here_read_only_and_goes_on_in_its_kept_thre
         "the thread compacting itself is counted, so its work list is given again"
     );
     assert_eq!(hub.codex.runs(), 3);
+
+    const FRESH: &str = "019a0000-0000-7000-8000-0000000000c2";
+    hub.codex.script(
+        Some(4),
+        &codex_rollout_run(FRESH, &usage((40, 0, 2)), "Starting over.", (40, 0, 2)),
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+    let kept = store
+        .transcript(conversation.id, CliKind::Codex)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .keep_transcript(&crate::boss::store::Transcript {
+            thread: uuid::Uuid::new_v4().to_string(),
+            ..kept
+        })
+        .await
+        .unwrap();
+
+    let (_, fourth) = hub.stream(ALICE, "And ticket D.", None, None).await;
+
+    assert_eq!(
+        fourth.unwrap().response,
+        "Starting over.",
+        "a thread lost with no copy kept goes on in a fresh one"
+    );
+    assert!(!hub.codex.recorded(4, "args").contains("resume"));
+    assert_ne!(
+        hub.session(ALICE).engine_slot(CODEX_SLOT).unwrap().id,
+        slot.id
+    );
 }
 
 #[tokio::test]

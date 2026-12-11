@@ -428,4 +428,120 @@ mod tests {
             "found where it was put"
         );
     }
+
+    /// A rollout of `thread` whose usage so far is `input` tokens in.
+    fn rollout_of(thread: &str, input: u64) -> String {
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "session_meta", "payload": {"id": thread}}),
+            serde_json::json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": input, "cached_input_tokens": 0, "output_tokens": 1}
+            }}}),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_codex_home_a_turn_elsewhere_left_behind_goes_on_in_the_kept_thread_where_it_is() {
+        let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+        let session = conversation(&store).await;
+        let keeper = KeptTranscripts(Arc::clone(&store));
+        let slot = EngineSlot::fresh();
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let sandbox = Home::default();
+        let thread = "019a0000-0000-7000-8000-00000000000c";
+        let home_in = |data: &Path| data.join(format!("codex-homes/.codex-{}", slot.id));
+        let dated = format!("sessions/2026/12/11/rollout-2026-12-11T10-00-00-{thread}.jsonl");
+        for data in [here.path(), there.path()] {
+            let home = home_in(data);
+            std::fs::create_dir_all(home.join(&dated).parent().unwrap()).unwrap();
+            std::fs::write(home.join(&dated), rollout_of(thread, 100)).unwrap();
+            std::fs::write(home.join("thread-id"), thread).unwrap();
+        }
+        let later = [rollout_of(thread, 100), rollout_of(thread, 250)].concat();
+        std::fs::write(home_in(there.path()).join(&dated), &later).unwrap();
+        keeper
+            .keep(
+                &session,
+                CliKind::Codex,
+                &slot,
+                transcript_file(CliKind::Codex, &sandbox, &slot, there.path())
+                    .unwrap()
+                    .as_ref(),
+            )
+            .await
+            .unwrap();
+
+        assert!(keeper
+            .restore(
+                &session,
+                CliKind::Codex,
+                &slot,
+                transcript_file(CliKind::Codex, &sandbox, &slot, here.path())
+                    .unwrap()
+                    .as_ref(),
+            )
+            .await
+            .unwrap());
+
+        let home = home_in(here.path());
+        assert_eq!(
+            std::fs::read_to_string(home.join(&dated)).unwrap(),
+            later,
+            "the thread Codex has filed here is the one brought up to date"
+        );
+        assert!(!home
+            .join(format!("sessions/rollout-{thread}.jsonl"))
+            .exists());
+        let used: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("thread-usage")).unwrap())
+                .unwrap();
+        assert_eq!(
+            used["used"]["input"].as_u64(),
+            Some(250),
+            "what the thread used by the turn elsewhere"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_codex_rollout_that_doesnt_open_on_its_thread_is_never_kept() {
+        let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+        let session = conversation(&store).await;
+        let c: Uuid = session.id.parse().unwrap();
+        let keeper = KeptTranscripts(Arc::clone(&store));
+        let slot = EngineSlot::fresh();
+        let data = tempfile::tempdir().unwrap();
+        let sandbox = Home::default();
+        let home = data.path().join(format!("codex-homes/.codex-{}", slot.id));
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        for (thread, rollout) in [
+            ("019a-d1", rollout_of("019a-other", 1)),
+            ("-019a-d2", rollout_of("-019a-d2", 1)),
+        ] {
+            std::fs::write(
+                home.join(format!("sessions/rollout-{thread}.jsonl")),
+                rollout,
+            )
+            .unwrap();
+            std::fs::write(home.join("thread-id"), thread).unwrap();
+
+            assert_eq!(
+                keeper
+                    .keep(
+                        &session,
+                        CliKind::Codex,
+                        &slot,
+                        transcript_file(CliKind::Codex, &sandbox, &slot, data.path())
+                            .unwrap()
+                            .as_ref(),
+                    )
+                    .await
+                    .unwrap(),
+                Kept::Kept
+            );
+            assert!(
+                store.transcript(c, CliKind::Codex).await.unwrap().is_none(),
+                "{thread}: no later turn elsewhere is ever handed it"
+            );
+        }
+    }
 }
