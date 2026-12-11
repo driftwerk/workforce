@@ -44,7 +44,7 @@ mod directives;
 mod down;
 mod extras;
 mod find;
-mod github;
+pub(crate) mod github;
 mod github_seen;
 mod goal;
 mod goal_check;
