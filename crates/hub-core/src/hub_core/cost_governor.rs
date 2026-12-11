@@ -460,13 +460,12 @@ impl CostGovernor {
             // while the person lets it (a runaway is still judged).
             let coordinating = work.class == workforce_common::work_use::WorkClass::Coordination
                 && self.coordinates_past();
-            let threshold = if coordinating
-                || (!preflight && workforce_common::work_use::underway())
-            {
-                crate::hub_core::plan_guard::NEVER_PAUSES
-            } else {
-                self.plan_pause_at()
-            };
+            let threshold =
+                if coordinating || (!preflight && workforce_common::work_use::underway()) {
+                    crate::hub_core::plan_guard::NEVER_PAUSES
+                } else {
+                    self.plan_pause_at()
+                };
             match self
                 .plan_guard
                 .check(&self.cfg.plan, threshold, &work, on.login, Utc::now())
@@ -1138,7 +1137,10 @@ mod tests {
         assert!(matches!(admitted(own_turns.clone()), Admission::Waits(_)));
         g.use_ceilings(Arc::new(Coordinates(false)));
         assert!(!g.coordinates_past());
-        assert!(matches!(admitted(coordinating.clone()), Admission::Waits(_)));
+        assert!(matches!(
+            admitted(coordinating.clone()),
+            Admission::Waits(_)
+        ));
         g.use_ceilings(Arc::new(Coordinates(true)));
         assert_eq!(admitted(coordinating), Admission::Proceed);
         assert!(matches!(admitted(own_turns), Admission::Waits(_)));

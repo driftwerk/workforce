@@ -169,10 +169,10 @@ fn plan_now(held: &Held) -> String {
 }
 
 /// "3 sessions", "1 watch".
-fn count(n: usize, one: &str) -> String {
+fn count(n: usize, one: &str, many: &str) -> String {
     match n {
         1 => format!("1 {one}"),
-        n => format!("{n} {one}s"),
+        n => format!("{n} {many}"),
     }
 }
 
@@ -199,24 +199,18 @@ fn crossed_words(
         "{} (your limit is {}). I'm still coordinating what's running ({}, {}) but won't start new work.{next} Raise the limit or say \"go on\" to continue; the plan resets {}.",
         plan_now(held),
         points(held.threshold),
-        count(running, "session"),
-        count(watches, "watch"),
+        count(running, "session", "sessions"),
+        count(watches, "watch", "watches"),
         at_time(held.until, now, tz)
     )
 }
 
 /// What the person is told as `hold` pauses the conversation.
-fn paused_words(
-    hold: &Hold,
-    r: &Reading,
-    watches: usize,
-    now: DateTime<Utc>,
-    tz: Tz,
-) -> String {
+fn paused_words(hold: &Hold, r: &Reading, watches: usize, now: DateTime<Utc>, tz: Tz) -> String {
     let unsteered = format!(
         "{} keep running with nobody steering them, and {} keep recording what happens; nothing is lost.",
-        count(r.running, "session"),
-        count(watches, "watch")
+        count(r.running, "session", "sessions"),
+        count(watches, "watch", "watches")
     );
     let why = match &r.admitted {
         Admission::Stopped { why, .. }
@@ -343,7 +337,11 @@ fn cards_of(conversation: Uuid) -> String {
 
 /// The conversation a go-on card keyed `key` is about.
 pub fn card_of(key: &str) -> Option<Uuid> {
-    key.strip_prefix(CARD_PREFIX)?.split_once(':')?.0.parse().ok()
+    key.strip_prefix(CARD_PREFIX)?
+        .split_once(':')?
+        .0
+        .parse()
+        .ok()
 }
 
 /// Whether `answer`, one of `options`, is "go on" to the card keyed `key`:
@@ -437,7 +435,9 @@ impl Limits {
         self.hub.close_go_on(c).await;
         self.store.record(&back(c.id, &pause, now, tz)).await?;
         let r = self.hub.reading(c).await;
-        self.hub.say(c, back_words(&pause, r.as_ref(), now, tz)).await;
+        self.hub
+            .say(c, back_words(&pause, r.as_ref(), now, tz))
+            .await;
         Ok(true)
     }
 
@@ -475,9 +475,7 @@ impl Limits {
             self.hub.release(&c, &r.work);
         }
         let c = self.store.conversation(id).await?.unwrap_or(c);
-        let lifted = self
-            .lift(&c, &[PauseWhy::Limit, PauseWhy::Runaway])
-            .await?;
+        let lifted = self.lift(&c, &[PauseWhy::Limit, PauseWhy::Runaway]).await?;
         Ok(match (until, lifted) {
             (Some(until), _) => format!(
                 "Going on: new work starts past your limit until {}.",

@@ -1288,8 +1288,8 @@ impl SqliteStore {
             .conn
             .lock()
             .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
-        let mut stmt =
-            conn.prepare("SELECT key, plan, windows, observed_us FROM plan_readings WHERE key = ?1")?;
+        let mut stmt = conn
+            .prepare("SELECT key, plan, windows, observed_us FROM plan_readings WHERE key = ?1")?;
         let mut readings = Vec::new();
         for key in keys {
             let rows = stmt.query_map(params![key], |row| {
@@ -6884,4 +6884,3 @@ mod tests {
         );
     }
 }
-

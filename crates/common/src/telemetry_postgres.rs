@@ -2912,7 +2912,10 @@ impl TelemetryStore for PostgresTelemetryStore {
                 .pool
                 .get()
                 .await?
-                .query_opt("SELECT resumed_at FROM work_resumes WHERE work = $1", &[&work])
+                .query_opt(
+                    "SELECT resumed_at FROM work_resumes WHERE work = $1",
+                    &[&work],
+                )
                 .await?
                 .map(|r| r.get(0)))
         })

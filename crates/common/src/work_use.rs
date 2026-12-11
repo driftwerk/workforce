@@ -71,6 +71,19 @@ pub enum WorkKind {
     Other,
 }
 
+impl WorkKind {
+    /// The kind of the work keyed `key`.
+    pub fn of(key: &str) -> Self {
+        match key.split_once(':').map(|(k, _)| k) {
+            Some("job") => Self::Job,
+            Some("monitor") => Self::Monitor,
+            Some("boss") => Self::Boss,
+            Some("heartbeat") => Self::Heartbeat,
+            _ => Self::Other,
+        }
+    }
+}
+
 impl Work {
     pub fn job(agent_id: &str, id: &str, name: &str) -> Self {
         Self::new(format!("job:{id}"), name, agent_id)
@@ -124,13 +137,7 @@ impl Work {
     }
 
     pub fn kind(&self) -> WorkKind {
-        match self.key.split_once(':').map(|(k, _)| k) {
-            Some("job") => WorkKind::Job,
-            Some("monitor") => WorkKind::Monitor,
-            Some("boss") => WorkKind::Boss,
-            Some("heartbeat") => WorkKind::Heartbeat,
-            _ => WorkKind::Other,
-        }
+        WorkKind::of(&self.key)
     }
 
     /// The job's id, for a job's work.

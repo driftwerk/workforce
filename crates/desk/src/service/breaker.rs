@@ -368,7 +368,10 @@ impl Desk {
         let coordinate_past = match store.state(COORDINATE_PAST_KEY).await {
             Ok(e) => e.and_then(|e| e.value.as_bool()),
             Err(e) => {
-                tracing::warn!(error = format!("{e:#}"), "couldn't read whether bosses coordinate past the plan limit");
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    "couldn't read whether bosses coordinate past the plan limit"
+                );
                 None
             }
         };

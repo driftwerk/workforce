@@ -222,24 +222,45 @@ async fn coordinating_past_the_limit_is_on_by_default_and_said_once_without_a_mo
     assert_eq!(work.class, WorkClass::Coordination);
     let said = install.told.said();
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].starts_with("Your weekly Claude plan is at 96% (your limit is 90%)."), "{}", said[0]);
+    assert!(
+        said[0].starts_with("Your weekly Claude plan is at 96% (your limit is 90%)."),
+        "{}",
+        said[0]
+    );
     assert!(said[0].contains("3 sessions, 0 watches"), "{}", said[0]);
     assert!(said[0].contains("won't start new work"), "{}", said[0]);
     assert!(said[0].contains("the plan resets"), "{}", said[0]);
     assert_eq!(install.told.cards.lock().len(), 1, "a go-on card");
     let notices = install.limit_notices(c.id).await;
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].contains("crew.start refuses them"), "{}", notices[0]);
+    assert!(
+        notices[0].contains("crew.start refuses them"),
+        "{}",
+        notices[0]
+    );
 
-    let refused = limits.start_refused(&c).await.expect("crew.start is refused");
+    let refused = limits
+        .start_refused(&c)
+        .await
+        .expect("crew.start is refused");
     assert!(refused.starts_with("Your weekly Claude plan is at 96%, past the person's 90% limit for starting new work. Ask the person, or wait until "), "{refused}");
 
     let (b, again) = install.replica();
     read(&b, 97.0);
-    assert!(matches!(again.before_round(&c).await.unwrap(), Round::Run(_)));
+    assert!(matches!(
+        again.before_round(&c).await.unwrap(),
+        Round::Run(_)
+    ));
     assert!(again.sweep().await.is_empty());
-    assert!(matches!(limits.before_round(&c).await.unwrap(), Round::Run(_)));
-    assert_eq!(install.told.said().len(), 1, "told once across replicas and rounds");
+    assert!(matches!(
+        limits.before_round(&c).await.unwrap(),
+        Round::Run(_)
+    ));
+    assert_eq!(
+        install.told.said().len(),
+        1,
+        "told once across replicas and rounds"
+    );
     assert_eq!(install.limit_notices(c.id).await.len(), 1);
 
     let job = Work::job("desk", "j1", "email check");
@@ -264,7 +285,10 @@ async fn under_the_limit_nothing_is_said_or_refused() {
     let (a, limits) = install.replica();
     let c = install.conversation().await;
     read(&a, 60.0);
-    assert!(matches!(limits.before_round(&c).await.unwrap(), Round::Run(_)));
+    assert!(matches!(
+        limits.before_round(&c).await.unwrap(),
+        Round::Run(_)
+    ));
     assert!(limits.start_refused(&c).await.is_none());
     assert!(install.told.said().is_empty());
     assert!(install.limit_notices(c.id).await.is_empty());
@@ -282,7 +306,10 @@ async fn with_the_setting_off_it_pauses_as_asked_and_is_back_once_when_under() {
     assert_eq!(other.before_round(&c).await.unwrap(), Round::Held);
     let pause = install.now(c.id).await.pause.expect("paused");
     assert_eq!(pause.why, PauseWhy::Limit);
-    assert!(pause.until.is_some_and(|u| u > Utc::now()), "until the window lapses");
+    assert!(
+        pause.until.is_some_and(|u| u > Utc::now()),
+        "until the window lapses"
+    );
     let said = install.told.said();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("Your weekly Claude plan is at 96% (your limit), so I've paused, as you asked. 3 sessions keep running with nobody steering them, and 0 watches keep recording what happens; nothing is lost. I'll pick up when usage is under your limit or at the reset, "), "{}", said[0]);
@@ -309,7 +336,7 @@ async fn with_the_setting_off_it_pauses_as_asked_and_is_back_once_when_under() {
     assert_eq!(said.len(), 2, "{said:?}");
     assert_eq!(
         said[1],
-        "Back: your weekly Claude plan is at 40% again. I'm picking up what came in while I was paused."
+        "Back: your plan is under your limit again. I'm picking up what came in while I was paused."
     );
     assert!(*install.told.closed.lock() >= 1, "its card closed");
     let pending = install.store.pending(c.id, 100).await.unwrap();
@@ -321,7 +348,10 @@ async fn with_the_setting_off_it_pauses_as_asked_and_is_back_once_when_under() {
         .await
         .iter()
         .any(|t| t.starts_with("You're running again after a pause (limit)")));
-    assert!(matches!(limits.before_round(&c).await.unwrap(), Round::Run(_)));
+    assert!(matches!(
+        limits.before_round(&c).await.unwrap(),
+        Round::Run(_)
+    ));
 }
 
 #[tokio::test]
@@ -339,7 +369,10 @@ async fn going_on_lifts_the_start_refusal_and_a_limit_pause() {
     assert_eq!(go_on_of("ask:none:x", &options, GO_ON), None);
 
     let said = limits.go_on(c.id).await.unwrap();
-    assert!(said.starts_with("Going on: new work starts past your limit until "), "{said}");
+    assert!(
+        said.starts_with("Going on: new work starts past your limit until "),
+        "{said}"
+    );
     let c = install.now(c.id).await;
     assert!(c.pause.is_none());
     assert!(c.go_on_until.is_some_and(|u| u > Utc::now()));
@@ -350,7 +383,11 @@ async fn going_on_lifts_the_start_refusal_and_a_limit_pause() {
     assert!(work.allowed.past_limit(Utc::now()));
     let told = install.told.said();
     assert_eq!(told.len(), 2, "{told:?}");
-    assert!(told[1].starts_with("Back: going on past your limit until "), "{}", told[1]);
+    assert!(
+        told[1].starts_with("Back: going on past your limit until "),
+        "{}",
+        told[1]
+    );
     assert!(install
         .limit_notices(c.id)
         .await
@@ -373,8 +410,15 @@ async fn a_spent_plan_pauses_until_its_reset_and_is_back_once(store: Arc<dyn Bos
     assert_eq!(pause.why, PauseWhy::Plan);
     let said = install.told.said();
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].starts_with("I've hit your plan's limit. Paused until "), "{}", said[0]);
-    assert!(install.told.cards.lock().is_empty(), "going on can't lift a spent plan");
+    assert!(
+        said[0].starts_with("I've hit your plan's limit. Paused until "),
+        "{}",
+        said[0]
+    );
+    assert!(
+        install.told.cards.lock().is_empty(),
+        "going on can't lift a spent plan"
+    );
     assert!(limits.sweep().await.is_empty(), "not reset yet");
 
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -422,7 +466,12 @@ async fn a_runaway_stops_a_coordinating_boss_until_the_person_says_go_on_on_any_
     for _ in 0..10 {
         install
             .usage
-            .record_work_use(&WorkUseRow::turn(&work, Some(PERSON), Some("claude"), Utc::now()))
+            .record_work_use(&WorkUseRow::turn(
+                &work,
+                Some(PERSON),
+                Some("claude"),
+                Utc::now(),
+            ))
             .unwrap();
     }
 
@@ -435,8 +484,15 @@ async fn a_runaway_stops_a_coordinating_boss_until_the_person_says_go_on_on_any_
     let said = install.told.said();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("I've stopped myself: "), "{}", said[0]);
-    assert!(said[0].ends_with("Say \"go on\" when you want me back."), "{}", said[0]);
-    assert!(other.sweep().await.is_empty(), "only the person lifts a runaway");
+    assert!(
+        said[0].ends_with("Say \"go on\" when you want me back."),
+        "{}",
+        said[0]
+    );
+    assert!(
+        other.sweep().await.is_empty(),
+        "only the person lifts a runaway"
+    );
 
     other.go_on(c.id).await.unwrap();
     let c = install.now(c.id).await;
@@ -445,7 +501,10 @@ async fn a_runaway_stops_a_coordinating_boss_until_the_person_says_go_on_on_any_
         matches!(limits.before_round(&c).await.unwrap(), Round::Run(_)),
         "the replica that stopped it lets it go too"
     );
-    assert!(matches!(other.before_round(&c).await.unwrap(), Round::Run(_)));
+    assert!(matches!(
+        other.before_round(&c).await.unwrap(),
+        Round::Run(_)
+    ));
     assert!(
         a.guard().stop_of(&work.key, Utc::now()).is_none(),
         "its stop is let go of where it was made"

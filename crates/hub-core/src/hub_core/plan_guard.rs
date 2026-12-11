@@ -329,16 +329,19 @@ impl PlanGuard {
         let kept: Vec<&String> = {
             let mut books = self.books.lock();
             keys.iter()
-                .filter(|key| books.get(*key).is_none_or(|b| b.at <= at))
-                .inspect(|key| {
-                    books.insert(
-                        (*key).clone(),
-                        Book {
-                            plan,
-                            windows: windows.to_vec(),
-                            at,
-                        },
-                    );
+                .filter(|key| {
+                    let newer = books.get(*key).is_none_or(|b| b.at <= at);
+                    if newer {
+                        books.insert(
+                            (*key).clone(),
+                            Book {
+                                plan,
+                                windows: windows.to_vec(),
+                                at,
+                            },
+                        );
+                    }
+                    newer
                 })
                 .collect()
         };
@@ -363,9 +366,9 @@ impl PlanGuard {
     /// for [`WRITE_EVERY`]. Noted as written when it does.
     fn owes_write(&self, key: &str, windows: &[Window]) -> bool {
         let mut written = self.written.lock();
-        let owed = written.get(key).is_none_or(|(before, at)| {
-            at.elapsed() >= WRITE_EVERY || moved_on(before, windows)
-        });
+        let owed = written
+            .get(key)
+            .is_none_or(|(before, at)| at.elapsed() >= WRITE_EVERY || moved_on(before, windows));
         if owed {
             written.insert(key.to_string(), (windows.to_vec(), Instant::now()));
         }
@@ -376,9 +379,6 @@ impl PlanGuard {
     /// [`READ_EVERY`]; one newer than this instance's replaces it. A store
     /// that can't be read leaves what is known here.
     fn refresh(&self, keys: &[String]) {
-        let Some(store) = self.store() else {
-            return;
-        };
         let stale: Vec<String> = {
             let read = self.read.lock();
             keys.iter()
@@ -386,9 +386,14 @@ impl PlanGuard {
                 .cloned()
                 .collect()
         };
-        if stale.is_empty() {
+        self.reread(stale);
+    }
+
+    /// Reads `keys`' readings again from the store, now.
+    fn reread(&self, stale: Vec<String>) {
+        let Some(store) = self.store().filter(|_| !stale.is_empty()) else {
             return;
-        }
+        };
         match store.plan_readings(&stale) {
             Ok(readings) => {
                 let now = Instant::now();
@@ -463,15 +468,23 @@ impl PlanGuard {
         self.fullest(login, now).map(|(standing, _)| standing)
     }
 
-    /// Whether `threshold` holds background work on `login` at `now`.
+    /// Whether `threshold` holds background work on `login` at `now`. A
+    /// hold is never judged on a reading kept here alone: it is read again,
+    /// so a drop seen by another instance lifts it here at once.
     pub fn holds(&self, threshold: f64, login: &Login, now: DateTime<Utc>) -> Option<Held> {
-        self.fullest(login, now)
-            .filter(|(standing, _)| standing.used_percent >= threshold)
-            .map(|(standing, until)| Held {
-                standing,
-                threshold,
-                until,
-            })
+        let held = || {
+            self.fullest(login, now)
+                .filter(|(standing, _)| standing.used_percent >= threshold)
+                .map(|(standing, until)| Held {
+                    standing,
+                    threshold,
+                    until,
+                })
+        };
+        held().and_then(|_| {
+            self.reread(Self::keys_of(login));
+            held()
+        })
     }
 
     /// Whether background `work` runs its next turn, which would run on
@@ -593,12 +606,14 @@ impl PlanGuard {
     }
 
     /// When the person last let `key` go on, here or on any instance: read
-    /// again from the store at most every [`READ_EVERY`].
+    /// again from the store at most every [`READ_EVERY`], and on every check
+    /// while it stands stopped here, so a release elsewhere lifts it at once.
     fn released_at(&self, key: &str) -> Option<DateTime<Utc>> {
         let known = self.released.lock().get(key).copied();
         let here = known.and_then(|(at, _)| at);
+        let stopped = self.stops.lock().contains_key(key);
         match (known, self.store()) {
-            (Some((_, read)), _) if read.elapsed() < READ_EVERY => here,
+            (Some((_, read)), _) if !stopped && read.elapsed() < READ_EVERY => here,
             (_, None) => here,
             (_, Some(store)) => {
                 let kept = store.work_resumed(key).unwrap_or_else(|e| {
@@ -1499,7 +1514,7 @@ mod tests {
         b.keep_in(Arc::clone(&store));
         let l = login("shared-readings");
         let now = Utc::now();
-        assert_eq!(b.standing(&l, now), None, "nothing read anywhere yet");
+        assert_eq!(a.standing(&l, now), None, "nothing read anywhere yet");
         a.observe(&l, &[week(96.0, "2099-11-23T09:00:00Z")], now);
         let standing = b.standing(&l, now).expect("read by the other instance");
         assert_eq!(standing.used_percent, 96.0);
@@ -1519,10 +1534,7 @@ mod tests {
         );
         let fresh = PlanGuard::new();
         fresh.keep_in(Arc::clone(&store));
-        assert_eq!(
-            fresh.standing(&l, now).map(|s| s.used_percent),
-            Some(96.0)
-        );
+        assert_eq!(fresh.standing(&l, now).map(|s| s.used_percent), Some(96.0));
     }
 
     #[test]
@@ -1544,10 +1556,19 @@ mod tests {
             guard.check(&cfg(), 95.0, &going_on, Some(&l), now),
             Verdict::Proceed
         );
-        assert!(matches!(
-            guard.check(&cfg(), 95.0, &going_on, Some(&l), now + chrono::Duration::hours(2)),
-            Verdict::Waits(_)
-        ), "until it lapses");
+        assert!(
+            matches!(
+                guard.check(
+                    &cfg(),
+                    95.0,
+                    &going_on,
+                    Some(&l),
+                    now + chrono::Duration::hours(2)
+                ),
+                Verdict::Waits(_)
+            ),
+            "until it lapses"
+        );
     }
 
     /// A week of a boss on Claude, 0.4 points and 6 turns an hour, then

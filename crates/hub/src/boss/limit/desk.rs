@@ -83,7 +83,9 @@ impl Hub for DeskHub {
             let key = BossKey::of(service.agent_id.as_str(), person, &o.scope);
             match self.store.find(&key).await {
                 Ok(c) => found.extend(c),
-                Err(e) => tracing::warn!(agent = %service.agent_id, error = %format!("{e:#}"), "a boss's conversation wasn't read for its limits"),
+                Err(e) => {
+                    tracing::warn!(agent = %service.agent_id, error = %format!("{e:#}"), "a boss's conversation wasn't read for its limits")
+                }
             }
         }
         found

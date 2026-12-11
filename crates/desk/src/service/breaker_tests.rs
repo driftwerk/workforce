@@ -636,7 +636,11 @@ async fn keeping_coordinating_past_the_plan_limit_is_the_hubs_default_until_set_
         );
         assert_eq!(d.plan_pause_at(), None, "the limit is its own setting");
         let again = desk(pool, dir.path()).await;
-        assert_eq!(again.plan_coordinate_past(), Some(false), "read again as kept");
+        assert_eq!(
+            again.plan_coordinate_past(),
+            Some(false),
+            "read again as kept"
+        );
     })
     .await;
 }
