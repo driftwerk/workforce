@@ -11616,6 +11616,11 @@ fn resume_verdict(
     if crate::serve::is_workflow_step_session(session) {
         return ResumeVerdict::Clear("owned by the workflow runtime");
     }
+    // A boss's conversation gives the notices of a round cut off again
+    // itself: a turn of its own here would answer them twice, beside it.
+    if crate::turn_loop::records::answers_boss_round(session) {
+        return ResumeVerdict::Clear("owned by its boss conversation's runner");
+    }
     // A stop handover at the tail of the transcript outranks everything else:
     // the turn was deliberately abandoned, and a stopped turn is genuinely
     // unanswered, so answer-awareness alone would resurrect it. Only the stop
@@ -12763,6 +12768,24 @@ mod resume_tests {
         assert_eq!(
             resume_verdict(&cc, &turn_for(&cc, 0)),
             ResumeVerdict::ClaudeChat
+        );
+    }
+
+    #[test]
+    fn a_boss_conversations_cut_round_is_left_to_its_runner() {
+        let mut boss = session_with(&["user"]);
+        boss.channel = "desk".into();
+        boss.metadata = serde_json::json!({
+            (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+        });
+        assert!(matches!(
+            resume_verdict(&boss, &turn_for(&boss, 0)),
+            ResumeVerdict::Run(_)
+        ));
+        boss.messages[0].content = format!("{} [Notices]", crate::desk_surface::CHECK_IN);
+        assert_eq!(
+            resume_verdict(&boss, &turn_for(&boss, 0)),
+            ResumeVerdict::Clear("owned by its boss conversation's runner")
         );
     }
 }

@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use uuid::Uuid;
+use workforce_common::oversight::Runtime;
 
 use super::store::{Conversation, PauseWhy, Tally};
 use super::{conversation, Bosses};
@@ -47,18 +47,16 @@ pub struct Paused {
     pub until: Option<DateTime<Utc>>,
 }
 
-/// One conversation as its banner shows it.
+/// One conversation as its banner shows it, known by its scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Standing {
-    pub id: Uuid,
     /// `main`, or the bossed group's key.
     pub scope: String,
     pub doing: Doing,
     pub paused: Option<Paused>,
-    /// Turns failed in a row, and the latest failure.
+    /// Turns failed in a row; the latest failure is in [`Standing::said`].
     pub failures: i32,
-    pub last_failure: Option<String>,
     pub pending: u64,
     pub open_work: u64,
     pub open_watches: u64,
@@ -79,65 +77,55 @@ pub fn standing(c: &Conversation, t: Tally, now: DateTime<Utc>, tz: Tz) -> Stand
         (None, _) => Doing::Running,
     };
     Standing {
-        id: c.id,
         scope: c.key.scope.clone(),
         doing,
-        said: said(doing, paused.as_ref(), c, t, |at| {
+        said: said(c, t, |at| {
             crate::desk_crew::plan_limit::at_time(at, now, tz)
         }),
         paused,
         failures: c.failures,
-        last_failure: c.last_failure.clone(),
         pending: t.pending,
         open_work: t.open_work,
         open_watches: t.open_watches,
     }
 }
 
-/// The banner's words for `c`, doing `doing`.
-fn said(
-    doing: Doing,
-    paused: Option<&Paused>,
-    c: &Conversation,
-    t: Tally,
-    at: impl Fn(DateTime<Utc>) -> String,
-) -> String {
-    let back = |lead: &str| match paused.and_then(|p| p.until) {
+/// The banner's words for `c`, holding `t`, its times said by `at`.
+fn said(c: &Conversation, t: Tally, at: impl Fn(DateTime<Utc>) -> String) -> String {
+    let Some(pause) = &c.pause else {
+        return match t.given {
+            0 => waiting(t),
+            _ => "Working.".into(),
+        };
+    };
+    let back = |lead: &str| match pause.until {
         Some(until) => format!("{lead} at {}", at(until)),
         None => lead.to_string(),
     };
-    match (doing, c.pause.as_ref().map(|p| p.why)) {
-        (Doing::Running, _) => "Working.".into(),
-        (Doing::Waiting, _) => waiting(t),
-        (_, Some(PauseWhy::Stop)) => "Paused: you stopped me. Write to me, or resume, to go on.".into(),
-        (_, Some(PauseWhy::GlobalStop)) => {
+    match pause.why {
+        PauseWhy::Stop => "Paused: you stopped me. Write to me, or resume, to go on.".into(),
+        PauseWhy::GlobalStop => {
             "Paused: you stopped all of Desk's work. Let it go on again to bring me back.".into()
         }
-        (_, Some(PauseWhy::Config)) => {
-            "Paused: this boss doesn't run as one conversation now.".into()
-        }
-        (_, Some(PauseWhy::Plan)) => format!(
+        PauseWhy::Config => "Paused: this boss doesn't run as one conversation now.".into(),
+        PauseWhy::Plan => format!(
             "Paused: your plan's limit is reached; nobody is steering your sessions. {}.",
             back("Back")
         ),
-        (_, Some(PauseWhy::Limit)) => format!(
+        PauseWhy::Limit => format!(
             "Paused at your plan limit, as you asked. {} or when usage is under it, or say \"go on\".",
             back("Back")
         ),
-        (_, Some(PauseWhy::Budget)) => format!(
-            "Paused: my budget is spent. {}, or raise it.",
-            back("Back")
-        ),
-        (_, Some(PauseWhy::Runaway)) => {
+        PauseWhy::Budget => format!("Paused: my budget is spent. {}, or raise it.", back("Back")),
+        PauseWhy::Runaway => {
             "Paused: I ran far more turns than usual. Say \"go on\" to let me continue.".into()
         }
-        (_, Some(PauseWhy::Failing)) => format!(
+        PauseWhy::Failing => format!(
             "I'm failing to run ({} in a row: {}). {}.",
             c.failures,
             c.last_failure.as_deref().unwrap_or("no reason given"),
             back("Trying again")
         ),
-        (Doing::Paused, None) => waiting(t),
     }
 }
 
@@ -217,12 +205,15 @@ fn person_of(caller: CallerContext) -> Result<String, StatusCode> {
     }
 }
 
-/// Who asks, and where their conversations are kept.
+/// Who asks about the boss `agent`, where their conversations are kept,
+/// and how it runs: refused unless the caller is a person and `agent` a
+/// boss here.
 async fn asker(
     r: &Routes,
     headers: &HeaderMap,
     token: Option<&str>,
-) -> Result<(String, Bosses), Response> {
+    agent: &str,
+) -> Result<(String, Bosses, Runtime), Response> {
     let person =
         person_of(resolve_caller_context(&r.state, headers, token).await).map_err(|status| {
             match status {
@@ -234,7 +225,11 @@ async fn asker(
         .crew
         .bosses()
         .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_conversations"))?;
-    Ok((person, bosses))
+    let (_, o) = r
+        .crew
+        .overseer_named(agent)
+        .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_boss"))?;
+    Ok((person, bosses, o.runtime))
 }
 
 async fn state_of(
@@ -243,18 +238,11 @@ async fn state_of(
     Path(agent): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    let (person, bosses) = match asker(&r, &h, q.token.as_deref()).await {
+    let (person, bosses, runtime) = match asker(&r, &h, q.token.as_deref(), &agent).await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let runtime = match r.crew.runs_classic(&agent) {
-        true => "classic",
-        false => "conversation",
-    };
-    let tz = r
-        .crew
-        .overseer_named(&agent)
-        .map_or(chrono_tz::UTC, |(s, _)| s.config.user_timezone());
+    let tz = r.crew.desk().timezone();
     let read = async {
         let mut conversations = Vec::new();
         for c in theirs(&bosses, &person, &agent).await? {
@@ -266,7 +254,7 @@ async fn state_of(
     match read.await {
         Ok(conversations) => Json(json!({
             "agent": agent,
-            "runtime": runtime,
+            "runtime": runtime.as_str(),
             "conversations": conversations,
         }))
         .into_response(),
@@ -280,7 +268,7 @@ async fn resume(
     Path(agent): Path<String>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    let (person, bosses) = match asker(&r, &h, q.token.as_deref()).await {
+    let (person, bosses, _) = match asker(&r, &h, q.token.as_deref(), &agent).await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
@@ -293,7 +281,7 @@ async fn resume(
                 .await?
             {
                 bosses.bus.kick(c.id).await;
-                lifted.push(json!({ "id": c.id, "why": p.why.as_str() }));
+                lifted.push(json!({ "scope": c.key.scope, "why": p.why.as_str() }));
             }
         }
         eyre::Ok(lifted)

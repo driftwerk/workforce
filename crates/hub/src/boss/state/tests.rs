@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use chrono::TimeZone;
 
+use uuid::Uuid;
+
 use super::*;
 use crate::boss::store::{MemoryBossStore, Pause};
 use crate::boss::store::{NewNotice, NoticeKind};
@@ -126,7 +128,8 @@ fn a_pause_says_why_and_when_it_lifts_in_the_persons_time() {
     );
     let json = serde_json::to_value(&failing).unwrap();
     assert_eq!(json["paused"]["why"], "failing");
-    assert_eq!(json["lastFailure"], "the engine exited");
+    assert_eq!(json["scope"], "main");
+    assert!(json.get("id").is_none(), "no id is said: {json}");
 }
 
 #[test]

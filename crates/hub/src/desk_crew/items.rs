@@ -43,6 +43,7 @@ use workforce_desk::open_item::{
 };
 
 use super::actions::{Action, Handout, Target, STATUS_QUESTION};
+use super::conversing::Untold;
 use super::decisions::Done;
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::Speaker;
@@ -1509,15 +1510,6 @@ impl CrewHub {
                 })?;
             return Ok("Sent.".into());
         }
-        // One conversation's boss is told before the item closes, so an
-        // answer it never heard leaves the item open to answer again.
-        let conversing = !self.runs_classic(&item.boss);
-        if conversing && goes_to_boss(&item, answer) {
-            let said =
-                crate::boss::notices::quoted_own(&answer_message(&item, answer), "the person");
-            self.item_noticed(&item, &format!("answered:{answer}"), said)
-                .await?;
-        }
         let closed = store
             .item_close(
                 id,
@@ -1527,6 +1519,13 @@ impl CrewHub {
             .await
             .map_err(|e| ItemRefused::Cant(Self::item_err(e)))?
             .ok_or(ItemRefused::Closed)?;
+        let conversing = !self.runs_classic(&closed.boss);
+        if conversing && goes_to_boss(&closed, answer) {
+            let said =
+                crate::boss::notices::quoted_own(&answer_message(&closed, answer), "the person");
+            self.closed_noticed(&closed, &format!("answered:{answer}"), said)
+                .await?;
+        }
         if let Some(said) = self.plan_limit_answer(&closed, answer).await {
             return said.map_err(ItemRefused::Cant);
         }
@@ -1564,31 +1563,47 @@ impl CrewHub {
         Ok("Answered.".into())
     }
 
-    /// Tells the conversation of `item`'s boss `text`, what the person did
-    /// with it (`how`, once for each different thing they do): refused
-    /// when it didn't reach it, so the item stays as it was.
-    async fn item_noticed(
+    /// Tells the conversation of `closed`'s boss `text`, what the person did
+    /// with it (`how`, once for each different thing they do). Closed first,
+    /// so of two at once only one is told; when it doesn't reach the boss,
+    /// `closed` opens again and the person is told why.
+    async fn closed_noticed(
         &self,
-        item: &OpenItem,
+        closed: &OpenItem,
         how: &str,
         text: String,
     ) -> Result<(), ItemRefused> {
-        let told = self
+        let Err(untold) = self
             .notice_conversing(
-                &item.boss,
-                item.session.map(|s| format!("session:{s}")),
-                format!("item:{}:{how}", item.id),
+                &closed.boss,
+                closed.session.map(|s| format!("session:{s}")),
+                format!("item:{}:{how}", closed.id),
                 text,
             )
-            .await;
-        match told {
-            true => Ok(()),
-            false => Err(ItemRefused::Cant(format!(
-                "That didn't reach {} just now, so nothing changed: try again.",
-                self.overseer_named(&item.boss)
-                    .map_or_else(|| "your boss".to_string(), |(s, _)| super::name_of(&s))
-            ))),
+            .await
+        else {
+            return Ok(());
+        };
+        match self.desk.store().item_reopen(closed.id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(item = %closed.id, "an item its boss wasn't told of didn't open again")
+            }
+            Err(e) => {
+                tracing::warn!(item = %closed.id, error = %e, "an item its boss wasn't told of didn't open again")
+            }
         }
+        let name = self
+            .overseer_named(&closed.boss)
+            .map_or_else(|| "your boss".to_string(), |(s, _)| super::name_of(&s));
+        Err(ItemRefused::Cant(match untold {
+            Untold::Unreached => {
+                format!("That didn't reach {name} just now, so nothing changed: try again.")
+            }
+            Untold::Whose => format!(
+                "That can't go to {name}: more than one person talks with it on this hub, so Desk can't tell whose it is. Nothing changed: tell {name} in your DM instead."
+            ),
+        }))
     }
 
     /// The person's `answer` to `closed` goes to its boss as their message:
@@ -1784,23 +1799,24 @@ impl CrewHub {
         if item.state == OpenState::Closed {
             return Err(ItemRefused::Closed);
         }
-        if !self.runs_classic(&item.boss) && item.line_message.is_none() {
-            let said = format!(
-                "The person dropped what you asked them, unanswered: {}",
-                crate::boss::notices::quoted_own(&item.text, "your question")
-            );
-            self.item_noticed(&item, "dropped", said).await?;
-        }
         if let Some(ask) = item.line_message {
             // Set aside, or already settled: either way the item closes.
             if let Err(e) = self.desk.line_dismiss(ask).await {
                 tracing::info!(error = ?e, "a dropped item's question wasn't set aside");
             }
         }
-        store
+        let closed = store
             .item_close(id, ClosedBy::Person, "You dropped it.")
             .await
             .map_err(|e| ItemRefused::Cant(Self::item_err(e)))?;
+        if !self.runs_classic(&item.boss) && item.line_message.is_none() {
+            let closed = closed.ok_or(ItemRefused::Closed)?;
+            let said = format!(
+                "The person dropped what you asked them, unanswered: {}",
+                crate::boss::notices::quoted_own(&closed.text, "your question")
+            );
+            self.closed_noticed(&closed, "dropped", said).await?;
+        }
         Ok("Dropped.".into())
     }
 
@@ -1821,22 +1837,20 @@ impl CrewHub {
                 "That asks for an answer, not Done.".into(),
             ));
         }
-        if !self.runs_classic(&item.boss) {
-            let said = format!(
-                "The person did what you left to them: {}",
-                crate::boss::notices::quoted_own(&item.text, "your note")
-            );
-            self.item_noticed(&item, "done", said).await?;
-        }
-        match store
+        // Closed meanwhile, another way: not Done.
+        let closed = store
             .item_close(id, ClosedBy::Person, DONE_WHY)
             .await
             .map_err(|e| ItemRefused::Cant(Self::item_err(e)))?
-        {
-            Some(_) => Ok("Done.".into()),
-            // Closed meanwhile, another way.
-            None => Err(ItemRefused::Closed),
+            .ok_or(ItemRefused::Closed)?;
+        if !self.runs_classic(&closed.boss) {
+            let said = format!(
+                "The person did what you left to them: {}",
+                crate::boss::notices::quoted_own(&closed.text, "your note")
+            );
+            self.closed_noticed(&closed, "done", said).await?;
         }
+        Ok("Done.".into())
     }
 
     /// What `boss` owes the person, as its turns are given it.

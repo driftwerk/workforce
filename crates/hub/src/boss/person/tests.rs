@@ -1,7 +1,7 @@
 use futures::StreamExt;
 use workforce_common::channels::desk::DeskSpeaker;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::InMemorySessionStore;
+use workforce_common::session::{InMemorySessionStore, MessageRole};
 
 use super::*;
 use crate::boss::store::{MemoryBossStore, NoticeState, PauseWhy};
@@ -9,10 +9,9 @@ use crate::boss::BossKey;
 
 const PERSON: &str = "kingsley";
 
-/// A boss's conversation on its Desk DM, both kept in memory.
-async fn dm() -> (Bosses, InMemorySessionStore, Conversation) {
+/// A boss's conversation on its Desk DM in `sessions`, kept in memory.
+async fn dm(sessions: &dyn SessionStore) -> (Bosses, Conversation) {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
-    let sessions = InMemorySessionStore::new();
     let session = sessions
         .get_or_create(DESK_CHANNEL, PERSON, "desk")
         .unwrap();
@@ -21,7 +20,7 @@ async fn dm() -> (Bosses, InMemorySessionStore, Conversation) {
         .ensure(session.id.parse().unwrap(), &BossKey::main("desk", PERSON))
         .await
         .unwrap();
-    (bosses, sessions, c)
+    (bosses, c)
 }
 
 fn words<'a>(id: &str, text: &'a str) -> Words<'a> {
@@ -34,13 +33,25 @@ fn words<'a>(id: &str, text: &'a str) -> Words<'a> {
             ..DeskMark::default()
         },
         trust: None,
-        edit: false,
     }
 }
 
+/// The person's rows Desk knows as `id` in `c`'s DM.
+fn rows(sessions: &dyn SessionStore, c: &Conversation, id: &str) -> Vec<SessionMessage> {
+    sessions
+        .get(&c.id.to_string())
+        .unwrap()
+        .unwrap()
+        .messages
+        .into_iter()
+        .filter(|m| m.role == MessageRole::User && m.external_id.as_deref() == Some(id))
+        .collect()
+}
+
 #[tokio::test]
-async fn the_persons_message_is_one_notice_and_one_row_however_often_desk_sends_it() {
-    let (bosses, sessions, c) = dm().await;
+async fn the_persons_message_is_one_fenced_notice_and_one_row_however_often_desk_sends_it() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
     let mut kicks = bosses.bus.kicks().await.unwrap();
     let message = words("m-1", "Matt owns that fix, don't build your own.");
 
@@ -52,10 +63,13 @@ async fn the_persons_message_is_one_notice_and_one_row_however_often_desk_sends_
     let n = &pending[0];
     assert_eq!(n.notice.kind, NoticeKind::Person);
     assert_eq!(n.state, NoticeState::Pending);
-    assert_eq!(n.notice.text, "Matt owns that fix, don't build your own.");
+    assert_eq!(
+        n.notice.text,
+        notices::quoted_own("Matt owns that fix, don't build your own.", "the person")
+    );
+    assert_ne!(n.notice.text, "Matt owns that fix, don't build your own.");
 
-    let session = sessions.get(&c.id.to_string()).unwrap().unwrap();
-    let rows: Vec<&SessionMessage> = session.messages.iter().filter(|m| said(m, "m-1")).collect();
+    let rows = rows(&sessions, &c, "m-1");
     assert_eq!(rows.len(), 1, "shown once");
     let mark = rows[0].desk.as_ref().unwrap();
     assert!(mark.noticed, "left out of the model's history");
@@ -64,22 +78,34 @@ async fn the_persons_message_is_one_notice_and_one_row_however_often_desk_sends_
 }
 
 #[tokio::test]
-async fn the_persons_message_lifts_their_stop_and_no_other_pause() {
-    let (bosses, sessions, c) = dm().await;
+async fn the_persons_message_lifts_their_stop_once_and_no_other_pause() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
     let store = bosses.store.as_ref();
+    let paused = || async { store.conversation(c.id).await.unwrap().unwrap().pause };
 
     store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
     take(&bosses, &sessions, &c, words("m-1", "go on"))
         .await
         .unwrap();
-    assert_eq!(store.conversation(c.id).await.unwrap().unwrap().pause, None);
+    assert_eq!(paused().await, None);
 
+    store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
+    take(&bosses, &sessions, &c, words("m-1", "go on"))
+        .await
+        .unwrap();
+    assert_eq!(
+        paused().await.map(|p| p.why),
+        Some(PauseWhy::Stop),
+        "Desk sending it again lifts no Stop put on since"
+    );
+
+    store.resume(c.id, &[PauseWhy::Stop]).await.unwrap();
     store.pause(c.id, PauseWhy::GlobalStop, None).await.unwrap();
     take(&bosses, &sessions, &c, words("m-2", "and this"))
         .await
         .unwrap();
-    let paused = store.conversation(c.id).await.unwrap().unwrap().pause;
-    assert_eq!(paused.map(|p| p.why), Some(PauseWhy::GlobalStop));
+    assert_eq!(paused().await.map(|p| p.why), Some(PauseWhy::GlobalStop));
     assert_eq!(
         store.pending(c.id, 10).await.unwrap().len(),
         2,
@@ -87,15 +113,55 @@ async fn the_persons_message_lifts_their_stop_and_no_other_pause() {
     );
 }
 
-#[tokio::test]
-async fn an_edit_is_said_to_be_one() {
-    let (bosses, sessions, c) = dm().await;
-    let edited = Words {
-        edit: true,
-        ..words("m-2", "Ship B before A.")
-    };
-    take(&bosses, &sessions, &c, edited).await.unwrap();
-    let text = &bosses.store.pending(c.id, 1).await.unwrap()[0].notice.text;
-    assert!(text.starts_with("(They changed what they wrote"), "{text}");
-    assert!(text.ends_with("Ship B before A."), "{text}");
+/// The person writes while a turn of the boss runs: the turn saves the
+/// session it read before their message, and the message stays, once,
+/// with the turn's reply after it, however often Desk sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_mid_turn_is_kept_once_beside_the_turns_reply() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store = PostgresSessionStore::with_pool(pool, "desk")
+                .await
+                .expect("store");
+            let sessions: &dyn SessionStore = store.as_ref();
+            let (bosses, c) = dm(sessions).await;
+            let turn_read = sessions.get(&c.id.to_string()).unwrap().unwrap();
+
+            take(&bosses, sessions, &c, words("m-1", "Hold the deploy."))
+                .await
+                .unwrap();
+            let mut turn = turn_read;
+            turn.add_user_message(
+                &format!("{} [Notices]", crate::desk_surface::CHECK_IN),
+                None,
+            );
+            turn.add_assistant_message("Ticket 3 is merged.", 4);
+            sessions.save(&turn).unwrap();
+            take(&bosses, sessions, &c, words("m-1", "Hold the deploy."))
+                .await
+                .unwrap();
+
+            assert_eq!(rows(sessions, &c, "m-1").len(), 1, "kept once");
+            let kept = sessions.get(&c.id.to_string()).unwrap().unwrap();
+            assert!(
+                kept.messages
+                    .iter()
+                    .any(|m| m.role == MessageRole::Assistant && m.content == "Ticket 3 is merged."),
+                "the turn's reply stays: {:?}",
+                kept.messages
+            );
+            let archived = sessions
+                .read_archive_page(&c.id.to_string(), None, 50)
+                .unwrap()
+                .messages
+                .into_iter()
+                .filter(|m| m.external_id.as_deref() == Some("m-1"))
+                .count();
+            assert_eq!(archived, 1, "archived once");
+            assert_eq!(bosses.store.pending(c.id, 10).await.unwrap().len(), 1);
+        },
+    )
+    .await;
 }

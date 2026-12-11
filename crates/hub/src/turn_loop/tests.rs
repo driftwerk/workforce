@@ -780,6 +780,35 @@ fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_no
     assert!(note(true, &round));
     assert!(!note(true, "how is ticket 3 going?"));
     assert!(!note(false, &round));
+
+    let mut mid_turn = workforce_common::session::Session::new("desk", "u", "agent");
+    mid_turn.metadata = serde_json::json!({
+        (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+    });
+    mid_turn.add_user_message(&round, None);
+    mid_turn.push_message(workforce_common::session::SessionMessage {
+        desk: Some(workforce_common::channels::desk::DeskMark {
+            noticed: true,
+            ..Default::default()
+        }),
+        ..workforce_common::session::SessionMessage::user(
+            "hold the deploy",
+            Some("m-1"),
+            None,
+            None,
+        )
+    });
+    add_redacted_assistant_message(&mut mid_turn, "Ticket 3 is merged.", None);
+    assert!(
+        mid_turn
+            .messages
+            .last()
+            .unwrap()
+            .desk
+            .as_ref()
+            .is_some_and(|d| d.note),
+        "the person writing mid-turn leaves the reply a note"
+    );
 }
 
 // ── should_inject_session_intro visibility gating ──────────────────
