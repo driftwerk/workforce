@@ -19,6 +19,25 @@ fn act(on: bool) -> Act {
     }
 }
 
+/// Every switch on but the one Desk shows as `label`.
+fn without(label: &str) -> Act {
+    let mut a = act(true);
+    let switch = match label {
+        switch::NUDGE => &mut a.nudge,
+        switch::RESUME_RESTART => &mut a.resume_restart,
+        switch::READ_ONLY_APPROVALS => &mut a.read_only_approvals,
+        switch::HAND_OUT_WORK => &mut a.hand_out_work,
+        switch::INTERRUPT => &mut a.interrupt,
+        switch::MESSAGE_AGENTS => &mut a.message_agents,
+        switch::MESSAGE_TERMINAL_SESSIONS => &mut a.message_terminal_sessions,
+        switch::ANSWER_SESSIONS => &mut a.answer_sessions,
+        switch::SET_MODE => &mut a.set_mode,
+        _ => &mut a.hand_off,
+    };
+    *switch = false;
+    a
+}
+
 /// Every acting call the table weighs, with the switch it needs at Act
 /// (none: it runs at Act whatever the switches say).
 fn every() -> Vec<(Acting, Option<&'static str>)> {
@@ -93,7 +112,12 @@ fn at_act_each_switch_on_runs_its_call_and_off_makes_a_card_naming_it() {
             Allowed::Run,
             "{acting:?} with every switch on"
         );
-        let off = allowed(Level::Act, &act(false), WorkStyle::Direct, &acting);
+        let off = allowed(
+            Level::Act,
+            &needs.map_or(act(false), without),
+            WorkStyle::Direct,
+            &acting,
+        );
         match needs {
             Some(label) => assert_eq!(
                 off,
