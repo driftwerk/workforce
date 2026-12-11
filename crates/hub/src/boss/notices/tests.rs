@@ -141,8 +141,12 @@ fn a_reply_past_the_cap_keeps_its_end_and_says_where_the_rest_is() {
         "{}",
         d.text
     );
-    assert!(d.text.contains(&"b".repeat(REPLY_MAX)));
-    assert!(!d.text.contains('a'.to_string().repeat(2).as_str()));
+    // What it keeps is the fenced reply's own line: exactly its last
+    // REPLY_MAX characters. (The text around it names the session by a
+    // random id, and the fence says "untrusted", so neither can be
+    // searched for the cut "a"s.)
+    let kept: Vec<&str> = d.text.lines().filter(|l| l.starts_with('b')).collect();
+    assert_eq!(kept, ["b".repeat(REPLY_MAX)], "{}", d.text);
 
     let exact = "c".repeat(REPLY_MAX);
     let c = change(vec![Happened::Finished], Some(&exact));
