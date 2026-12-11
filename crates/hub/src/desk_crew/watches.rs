@@ -145,7 +145,8 @@ impl CrewHub {
             let store = self
                 .state
                 .boss
-                .as_deref()
+                .as_ref()
+                .map(|b| &*b.store)
                 .ok_or("Your watches can't be kept on this hub just now.")?;
             let session = match name == WATCH {
                 true => self.watched_session(b, input)?,
@@ -282,7 +283,7 @@ impl CrewHub {
     /// conversation into its conversation ([`crate::boss::watch::adopt`]):
     /// its person's newest, as classic watches have no scope.
     async fn adopt_watches(&self) {
-        let Some(store) = self.state.boss.as_deref() else {
+        let Some(store) = self.state.boss.as_ref().map(|b| &*b.store) else {
             return;
         };
         let conversing: Vec<String> = self

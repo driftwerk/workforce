@@ -1243,7 +1243,8 @@ pub async fn mount(
         desk.store()
             .notice_bosses_with(Arc::new(crate::boss::notices::DeskNotices::new(
                 &crew,
-                Arc::clone(boss),
+                Arc::clone(&boss.store),
+                Arc::clone(&boss.bus),
             )));
     }
     // The boss links this engine holds, its key, and its uplinks to their

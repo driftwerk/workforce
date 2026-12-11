@@ -35,10 +35,11 @@ text_enum!(PauseWhy {
     Limit => "limit",
     Budget => "budget",
     Runaway => "runaway",
+    Failing => "failing",
 });
 
 impl PauseWhy {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Stop,
         Self::GlobalStop,
         Self::Config,
@@ -46,6 +47,7 @@ impl PauseWhy {
         Self::Limit,
         Self::Budget,
         Self::Runaway,
+        Self::Failing,
     ];
 
     /// The person's global stop outranks their stop of one conversation,
@@ -58,7 +60,7 @@ impl PauseWhy {
             Self::GlobalStop => 3,
             Self::Stop => 2,
             Self::Config => 1,
-            Self::Plan | Self::Limit | Self::Budget | Self::Runaway => 0,
+            Self::Plan | Self::Limit | Self::Budget | Self::Runaway | Self::Failing => 0,
         }
     }
 

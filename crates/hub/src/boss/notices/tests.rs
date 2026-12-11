@@ -442,7 +442,11 @@ async fn bossed(
 ) -> (Arc<CrewHub>, workforce_desk::Desk, Uuid) {
     let (_overseer, crew, d, _llm) = overseeing(dir, pool, "ok", oversight, &[]).await;
     d.store()
-        .notice_bosses_with(Arc::new(DeskNotices::new(&crew, Arc::clone(store))));
+        .notice_bosses_with(Arc::new(DeskNotices::new(
+            &crew,
+            Arc::clone(store),
+            Arc::new(crate::boss::bus::LocalBus::default()),
+        )));
     let c = store
         .ensure(Uuid::new_v4(), &BossKey::main(BOSS, PERSON))
         .await

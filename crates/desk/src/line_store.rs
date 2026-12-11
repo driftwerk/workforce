@@ -9,7 +9,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{GenericClient, Row, Transaction};
 use uuid::Uuid;
 
-use crate::boss_notice::Noticed;
+use crate::boss_notice::{Addressed, Noticed};
 use crate::crew::Party;
 use crate::line::{Asked, Delivery, LineKind, LineMessage, Urgency};
 use crate::store::{record_notices, DeskStore};
@@ -119,6 +119,13 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
     Ok(())
 }
 
+/// Says `notices` were committed, once their transaction has.
+async fn committed(notices: &[Box<dyn Addressed>]) {
+    for n in notices {
+        n.committed().await;
+    }
+}
+
 impl DeskStore {
     /// Writes `m` whole, new or changed, with the notices it makes for
     /// the bosses that hear of it.
@@ -155,20 +162,28 @@ impl DeskStore {
             .iter()
             .map(message)
             .collect::<Result<Vec<_>>>()?;
-        self.notice_lines(&mut tx, &rows).await?;
+        let notices = self.notice_lines(&mut tx, &rows).await?;
         tx.commit().await?;
+        committed(&notices).await;
         Ok(rows)
     }
 
     /// Records on `tx` the notices each of `rows`, as written there, makes
-    /// for the bosses that hear of it.
-    async fn notice_lines(&self, tx: &mut Transaction<'_>, rows: &[LineMessage]) -> Result<()> {
+    /// for the bosses that hear of it; what it recorded, to say once `tx`
+    /// commits.
+    async fn notice_lines(
+        &self,
+        tx: &mut Transaction<'_>,
+        rows: &[LineMessage],
+    ) -> Result<Vec<Box<dyn Addressed>>> {
+        let mut recorded = Vec::new();
         for row in rows {
             if let Some(notices) = self.addressed(Some(Noticed::Line(row))).await {
                 record_notices(tx, &*notices).await?;
+                recorded.push(notices);
             }
         }
-        Ok(())
+        Ok(recorded)
     }
 
     pub async fn line_message(&self, id: Uuid) -> Result<Option<LineMessage>> {
@@ -312,7 +327,8 @@ impl DeskStore {
             return Ok(None);
         };
         let withdrawn = message(&row)?;
-        self.notice_lines(&mut tx, std::slice::from_ref(&withdrawn))
+        let notices = self
+            .notice_lines(&mut tx, std::slice::from_ref(&withdrawn))
             .await?;
         let mut reopened = None;
         if let (LineKind::Answer, Some(ask)) = (withdrawn.kind, withdrawn.in_reply_to) {
@@ -330,6 +346,7 @@ impl DeskStore {
                 .transpose()?;
         }
         tx.commit().await?;
+        committed(&notices).await;
         Ok(Some((withdrawn, reopened)))
     }
 

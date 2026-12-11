@@ -18,7 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use workforce_agent::tools::Tool as _;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{Level, Oversight, Scope, WorkStyle};
+use workforce_common::oversight::{Level, Oversight, Runtime, Scope, WorkStyle};
 use workforce_desk::crew::Crew as _;
 use workforce_desk::crew::{
     self, Event, ItemKind, ItemState, Kind, MentionedApproval, Party, PartyKind,
@@ -451,6 +451,18 @@ pub(super) const DO_IT_YOURSELF: &str = "Your “How it works” setting is Do i
 pub(super) const OWN_WORK_SESSIONS_ONLY: &str = "Your “How it works” setting is Only in sessions: commands, builds and code changes go to a session (crew.start_session, which may only suggest one), never here; you read, search and keep notes yourself.";
 pub(super) const OWN_WORK_PREFER: &str = "Your “How it works” setting is Prefer sessions: code changes, builds and long tasks go to a session (crew.start_session, which may only suggest one); checks, lookups and ops (ssh to one of their machines, gh, reading files and logs, a quick command) you run yourself.";
 
+/// The crew tools a boss that runs as one conversation goes without: it
+/// keeps its work in `crew.work`, and nothing runs classic plans or items
+/// for it.
+const CLASSIC_ONLY: [&str; 6] = [
+    super::items::CLOSE,
+    super::items::OPEN,
+    super::items::PROMISE,
+    super::items::ORDER,
+    super::plan::NAME,
+    super::plan::UPDATE,
+];
+
 /// What every DM turn of a boss is told before it speaks of a session.
 pub(super) const CHECK_FIRST: &str = "Before you say anything about a session, look at it yourself: crew.inside shows what it is doing from evidence, crew.account its account; never guess. Answer as Done / Now / Next / Waiting on, from the account, and say how fresh it is if it's over a few minutes old.";
 
@@ -482,12 +494,12 @@ impl CrewHub {
         // and Desk told again what each may ship in.
         self.read_spent_today(&current).await;
         let current = self.overseers();
-        let want: HashMap<String, (Scope, String)> = current
+        let want: HashMap<String, (Scope, String, Runtime)> = current
             .iter()
             .map(|(s, o)| {
                 (
                     s.agent_id.as_str().to_string(),
-                    (o.scope.clone(), o.level.as_str().to_string()),
+                    (o.scope.clone(), o.level.as_str().to_string(), o.runtime),
                 )
             })
             .collect();
@@ -499,7 +511,10 @@ impl CrewHub {
                 .iter()
                 .map(|(s, o)| {
                     let id = s.agent_id.as_str();
-                    let at = CrewTool::for_level(&self.me(), id, &o.scope, o.level == Level::Watch);
+                    let at = CrewTool::for_level(&self.me(), id, &o.scope, o.level == Level::Watch)
+                        .into_iter()
+                        .filter(|t| o.runtime == Runtime::Classic || !CLASSIC_ONLY.contains(&t.name()))
+                        .collect();
                     (id.to_string(), at)
                 })
                 .collect();
@@ -509,6 +524,7 @@ impl CrewHub {
                 for name in READ.iter().chain(ACT.iter()).filter(|n| !keeps(n)) {
                     s.tools.unregister(name);
                 }
+                s.tools.unregister(crate::boss::work::NAME);
                 // `desk.*` only on agents that oversee nothing.
                 match kept.is_some() {
                     true => crate::connector_pins::pin(&s),
@@ -522,6 +538,12 @@ impl CrewHub {
                 let id = s.agent_id.as_str();
                 for tool in tools.remove(id).unwrap_or_default() {
                     s.tools.register(Arc::new(tool));
+                }
+                if let (Runtime::Conversation, Some(boss)) = (o.runtime, &self.state.boss) {
+                    s.tools.register(Arc::new(crate::boss::work::WorkTool::new(
+                        Arc::clone(&boss.store),
+                        id,
+                    )));
                 }
                 // An overseer has Desk's browser.
                 crate::desk_browser::equip(s);

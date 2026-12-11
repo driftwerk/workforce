@@ -30,6 +30,9 @@ pub struct EngineSlot {
     /// The passages of its last turn's input it holds, by their hash.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub holds: BTreeSet<u64>,
+    /// How many times the CLI has compacted it.
+    #[serde(default)]
+    pub compactions: u64,
 }
 
 impl EngineSlot {
@@ -43,6 +46,7 @@ impl EngineSlot {
             synced_at: None,
             context_tokens: 0,
             holds: BTreeSet::new(),
+            compactions: 0,
         }
     }
 }
@@ -574,6 +578,12 @@ pub const LEFT_SCOPE_KEY: &str = "desk_scope_left";
 /// hub: the group, person and agent its link made it for. Only the link
 /// code writes it, and it follows the conversation's rollovers.
 pub const DESK_BOSS_KEY: &str = "desk_boss";
+
+/// The session metadata key of a boss's one continuous conversation
+/// (DW-868): the agent, person and scope it is kept for. Only the boss's
+/// own `ensure` writes it. Such a session is never rotated, rolled over or
+/// started afresh.
+pub const BOSS_KEY: &str = "boss";
 
 /// The metadata key a turn's guard is kept under while the turn is
 /// unfinished ([`Session::turn_content_scope`]).
@@ -1115,6 +1125,12 @@ impl Session {
     pub fn claims_desk_boss(&self) -> bool {
         workforce_core::desk::is_desk_boss_channel(&self.channel)
             || self.metadata.get(DESK_BOSS_KEY).is_some()
+    }
+
+    /// Whether this session is a boss's one continuous conversation
+    /// ([`BOSS_KEY`]).
+    pub fn is_boss_conversation(&self) -> bool {
+        self.metadata.get(BOSS_KEY).is_some()
     }
 
     /// Whether this session has been sealed by a thread rollover. A sealed
@@ -3120,6 +3136,9 @@ pub trait SessionStore: Send + Sync {
         let Some(mut current) = self.find(channel, owner)? else {
             return self.get_or_create(channel, owner, agent_id);
         };
+        if current.is_boss_conversation() {
+            return Ok(current);
+        }
         let successor = current.successor();
         current.seal();
         match self.seal_and_insert_successor(&current, &successor) {

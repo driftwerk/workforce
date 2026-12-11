@@ -39,8 +39,9 @@ pub(crate) struct Transcript {
 impl Transcript {
     /// The transcript `conversation` continues on `cli` with `model`: none
     /// for a one-shot turn; else the kept one unless it is due for rotation
-    /// (a boss's own conversation also on its size) or the workspace it
-    /// describes is gone, when a fresh one starts.
+    /// (a boss's own conversation also on its size; a boss's one
+    /// conversation never) or the workspace it describes is gone, when a
+    /// fresh one starts.
     pub(super) fn of(
         conversation: Option<&Conversation<'_>>,
         cli: CliKind,
@@ -55,7 +56,9 @@ impl Transcript {
                 resume: false,
             };
         };
+        let boss = conversation.session.is_boss_conversation();
         let due = |kept: &EngineSlot| match is_crew_channel(&conversation.session.channel) {
+            _ if boss => None,
             true => rotation.crew_rotation(
                 kept.turns,
                 kept.last_reply_at,
@@ -120,7 +123,8 @@ pub(super) fn opening(
 
 /// `slot` once a turn of `task` was answered in it on `channel`, its last
 /// call reading `context_tokens`, the CLI having `compacted` the transcript
-/// itself during it or not. A boss's own conversation keeps the passages it
+/// itself during it or not, counted with a fall in its size. A boss's own
+/// conversation keeps the passages it
 /// was given, to be left out of the next turn's; none once the CLI
 /// compacted, or when the size is unknown or fell (a compaction it didn't
 /// say).
@@ -131,12 +135,11 @@ pub(super) fn answered(
     context_tokens: u64,
     compacted: bool,
 ) -> EngineSlot {
-    let kept = channel.is_some_and(is_crew_channel)
-        && !compacted
-        && context_tokens > 0
-        && context_tokens >= slot.context_tokens;
+    let fell = context_tokens > 0 && context_tokens < slot.context_tokens;
+    let kept = channel.is_some_and(is_crew_channel) && !compacted && context_tokens > 0 && !fell;
     EngineSlot {
         turns: slot.turns + 1,
+        compactions: slot.compactions + u64::from(compacted || fell),
         last_reply_at: Some(Utc::now()),
         context_tokens,
         holds: match kept {
@@ -376,12 +379,18 @@ mod tests {
             "its size fell: the CLI compacted it unsaid"
         );
         assert_eq!(fell.context_tokens, 12_000);
+        assert_eq!(
+            (grown.compactions, fell.compactions),
+            (0, 1),
+            "a fall in its size is counted as the compaction it was"
+        );
 
         let regrown = answered(grown.clone(), Some(CREW), &first, 155_000, true);
         assert!(
             regrown.holds.is_empty(),
             "compacted during the turn and grown past where it was: still dropped"
         );
+        assert_eq!(regrown.compactions, 1, "and counted");
         assert!(
             !answered(grown.clone(), Some(CREW), &first, 155_000, false)
                 .holds

@@ -154,15 +154,59 @@ impl LocalSandbox {
         CanonicalRoots::new(std::slice::from_ref(&self.workdir))
     }
 
+    /// The workdir, and where Claude Code keeps its transcripts in the
+    /// home: all of the home the hub reads or writes for a round, as its
+    /// own state.
+    fn kept_roots(&self) -> (Vec<PathBuf>, CanonicalRoots) {
+        let roots = vec![self.workdir.clone(), claude_projects(&self.home())];
+        let canonical = CanonicalRoots::for_hub_state(&roots);
+        (roots, canonical)
+    }
+
     /// The real location of `path` in the workdir. The round's own commands
     /// write the workdir, so a link there must not carry the hub, which does
     /// these reads and writes, anywhere else.
     fn path(&self, path: &Path) -> Result<PathBuf> {
-        let lexical = sandbox_path(&self.workdir, path, &[&self.workdir])?;
-        self.roots()
-            .resolve(&lexical)
-            .ok_or_else(|| eyre::eyre!("path {} leads outside the sandbox", path.display()))
+        within(&self.workdir, path, std::slice::from_ref(&self.workdir), &self.roots())
     }
+
+    /// The real location of `path` under [`Self::kept_roots`].
+    fn kept(&self, path: &Path) -> Result<(PathBuf, CanonicalRoots)> {
+        let (roots, canonical) = self.kept_roots();
+        let real = within(&self.workdir, path, &roots, &canonical)?;
+        Ok((real, canonical))
+    }
+}
+
+/// The real location of `path`, taken from `workdir`, under one of `roots`
+/// as `canonical` resolves them.
+fn within(
+    workdir: &Path,
+    path: &Path,
+    roots: &[PathBuf],
+    canonical: &CanonicalRoots,
+) -> Result<PathBuf> {
+    let under: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    let lexical = sandbox_path(workdir, path, &under)?;
+    canonical
+        .resolve(&lexical)
+        .ok_or_else(|| eyre::eyre!("path {} leads outside the sandbox", path.display()))
+}
+
+/// The file at `real`, opened only where `roots` hold it.
+async fn read_held(roots: CanonicalRoots, real: PathBuf) -> std::io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut roots.open_held(&real)?, &mut bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Where Claude Code keeps its transcripts under `home`.
+fn claude_projects(home: &Path) -> PathBuf {
+    home.join(".claude").join("projects")
 }
 
 #[async_trait]
@@ -257,6 +301,66 @@ impl CodingSandbox for LocalSandbox {
 
     fn placement(&self) -> Option<RemotePlacement> {
         None
+    }
+
+    /// The hub's own: its CLI runs with the hub's home
+    /// ([`claude_code::inherited_toolchain_env`]).
+    fn home(&self) -> PathBuf {
+        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    }
+
+    async fn size_of(&self, path: &Path) -> Result<Option<u64>> {
+        let (real, _) = self.kept(path)?;
+        match tokio::fs::metadata(&real).await {
+            Ok(meta) => Ok(meta.is_file().then_some(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                super::size_by_exec(self, &real).await
+            }
+            Err(e) => Err(e).wrap_err_with(|| format!("reading {}", real.display())),
+        }
+    }
+
+    /// Read here, or through the runner when the runner's user wrote it
+    /// for itself alone.
+    async fn read_bytes(&self, path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        let (real, roots) = self.kept(path)?;
+        match self.size_of(&real).await? {
+            None => Ok(None),
+            Some(size) if size > max_bytes as u64 => {
+                eyre::bail!("{} is longer than {max_bytes} bytes", real.display())
+            }
+            Some(_) => match read_held(roots, real.clone()).await {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    super::read_by_exec(self, &real, max_bytes).await
+                }
+                Err(e) => Err(e).wrap_err_with(|| format!("reading {}", real.display())),
+            },
+        }
+    }
+
+    /// Written here, or through the runner when the CLI runs as the
+    /// runner's user, so the file is that user's to go on writing.
+    async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let projects = claude_projects(&self.home());
+        tokio::fs::create_dir_all(&projects)
+            .await
+            .wrap_err_with(|| format!("making {}", projects.display()))?;
+        let (real, roots) = self.kept(path)?;
+        if self.runner.is_some() {
+            return super::write_by_exec(self, &real, bytes).await;
+        }
+        let bytes = bytes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = real.parent() {
+                config_guard::create_dirs(&roots, parent)
+                    .map_err(|e| eyre::eyre!("making {}: {e}", parent.display()))?;
+            }
+            config_guard::write(&roots, &real, &bytes)
+                .map_err(|e| eyre::eyre!("writing {}: {e}", real.display()))
+        })
+        .await?
     }
 }
 

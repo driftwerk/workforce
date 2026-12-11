@@ -186,6 +186,7 @@ impl DeskStore {
         let written = write(&tx).await?;
         record_notices(&mut tx, notices).await?;
         tx.commit().await?;
+        notices.committed().await;
         Ok(written)
     }
 

@@ -242,7 +242,7 @@ pub struct CrewHub {
     machine_spent: Mutex<shared_budget::Machines>,
     /// The overseers the tools were last set up for, by agent: each one's
     /// scope and level.
-    tooled: Mutex<HashMap<String, (Scope, String)>>,
+    tooled: Mutex<HashMap<String, (Scope, String, Runtime)>>,
     /// Ask the sync loop to look again now (a config was saved).
     poke: tokio::sync::Notify,
     /// How many syncs have run ([`Self::tooled`]).

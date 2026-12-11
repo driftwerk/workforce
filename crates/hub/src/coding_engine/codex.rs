@@ -2656,6 +2656,10 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
         async fn list(&self, _: &Path) -> Result<Vec<DirEntry>> {
             unreachable!()
         }
+        fn home(&self) -> PathBuf {
+            PathBuf::from("/home/agent")
+        }
+
         fn placement(&self) -> Option<crate::claude_code::RemotePlacement> {
             self.remote.then(|| crate::claude_code::RemotePlacement {
                 endpoint: workforce_agent::tools::exec_runner::RunnerEndpoint::Unix(PathBuf::from(

@@ -355,6 +355,158 @@ pub(crate) fn sandbox_path(workdir: &Path, path: &Path, roots: &[&Path]) -> Resu
     }
 }
 
+/// The most a sandbox's command passes back of a file at a time, and takes
+/// of one at a time: well within one frame each way, base64 and all.
+const READ_CHUNK: usize = 512 * 1024;
+const WRITE_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Exit code the byte helpers use to say "no such file".
+const BYTES_MISSING: i32 = 66;
+
+/// `script` run in `sandbox` with `$1..` bound to `args`, fed `stdin`.
+async fn sh<S: CodingSandbox + ?Sized>(
+    sandbox: &S,
+    script: &str,
+    args: &[String],
+    stdin: Option<String>,
+) -> Result<ExecOutcome> {
+    let command = SandboxCommand::new(
+        "sh",
+        ["-c".to_string(), script.to_string(), "sh".to_string()]
+            .into_iter()
+            .chain(args.iter().cloned()),
+    );
+    sandbox
+        .exec(match stdin {
+            Some(stdin) => command.stdin(stdin),
+            None => command,
+        })
+        .await
+}
+
+fn failed(what: &str, path: &Path, out: &ExecOutcome) -> eyre::Report {
+    eyre::eyre!(
+        "{what} {} failed ({}): {}",
+        path.display(),
+        out.exit_code(),
+        out.stderr.trim()
+    )
+}
+
+/// `path` as the byte helpers may reach it: under the workdir or the home.
+fn kept_path<S: CodingSandbox + ?Sized>(sandbox: &S, path: &Path) -> Result<PathBuf> {
+    sandbox_path(
+        sandbox.workdir(),
+        path,
+        &[sandbox.workdir(), &sandbox.home()],
+    )
+}
+
+/// [`CodingSandbox::size_of`] through the sandbox's own commands.
+pub(crate) async fn size_by_exec<S: CodingSandbox + ?Sized>(
+    sandbox: &S,
+    path: &Path,
+) -> Result<Option<u64>> {
+    let path = kept_path(sandbox, path)?;
+    let sized = sh(
+        sandbox,
+        &format!("test -f \"$1\" || exit {BYTES_MISSING}; wc -c < \"$1\""),
+        &[path.display().to_string()],
+        None,
+    )
+    .await?;
+    match sized.exit_code() {
+        0 => Ok(Some(sized.stdout.trim().parse()?)),
+        BYTES_MISSING => Ok(None),
+        _ => Err(failed("reading", &path, &sized)),
+    }
+}
+
+/// [`CodingSandbox::read_bytes`] through the sandbox's own commands, a
+/// chunk at a time, as the user its CLI runs as.
+pub(crate) async fn read_by_exec<S: CodingSandbox + ?Sized>(
+    sandbox: &S,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    use base64::Engine;
+    let path = kept_path(sandbox, path)?;
+    let shown = path.display().to_string();
+    let Some(size) = size_by_exec(sandbox, &path).await? else {
+        return Ok(None);
+    };
+    let size = usize::try_from(size)?;
+    if size > max_bytes {
+        bail!("{shown} is longer than {max_bytes} bytes");
+    }
+    let mut bytes = Vec::with_capacity(size);
+    while bytes.len() < size {
+        let chunk = sh(
+            sandbox,
+            "tail -c +\"$2\" -- \"$1\" | head -c \"$3\" | base64",
+            &[
+                shown.clone(),
+                (bytes.len() + 1).to_string(),
+                READ_CHUNK.to_string(),
+            ],
+            None,
+        )
+        .await?;
+        if !chunk.success() {
+            return Err(failed("reading", &path, &chunk));
+        }
+        let text: String = chunk.stdout.split_whitespace().collect();
+        let decoded = base64::engine::general_purpose::STANDARD.decode(text)?;
+        if decoded.is_empty() {
+            bail!("{shown} shrank while it was read");
+        }
+        bytes.extend(decoded);
+    }
+    bytes.truncate(size);
+    Ok(Some(bytes))
+}
+
+/// [`CodingSandbox::write_bytes`] through the sandbox's own commands, a
+/// chunk at a time into a file beside it, moved into place once whole.
+pub(crate) async fn write_by_exec<S: CodingSandbox + ?Sized>(
+    sandbox: &S,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    use base64::Engine;
+    let path = kept_path(sandbox, path)?;
+    let shown = path.display().to_string();
+    let part = format!("{shown}.part-{}", uuid::Uuid::new_v4().simple());
+    let made = sh(
+        sandbox,
+        "umask 077 && mkdir -p \"$(dirname \"$1\")\" && : > \"$2\"",
+        &[shown.clone(), part.clone()],
+        None,
+    )
+    .await?;
+    if !made.success() {
+        return Err(failed("writing", &path, &made));
+    }
+    for chunk in bytes.chunks(WRITE_CHUNK) {
+        let written = sh(
+            sandbox,
+            "base64 -d >> \"$1\"",
+            std::slice::from_ref(&part),
+            Some(base64::engine::general_purpose::STANDARD.encode(chunk)),
+        )
+        .await?;
+        if !written.success() {
+            let _ = sh(sandbox, "rm -f \"$1\"", std::slice::from_ref(&part), None).await;
+            return Err(failed("writing", &path, &written));
+        }
+    }
+    let moved = sh(sandbox, "mv -f \"$2\" \"$1\"", &[shown, part], None).await?;
+    match moved.success() {
+        true => Ok(()),
+        false => Err(failed("writing", &path, &moved)),
+    }
+}
+
 /// The first `max_bytes` of `bytes` as text, cut at a character boundary.
 pub(crate) fn head_utf8(bytes: &[u8], max_bytes: usize) -> String {
     let text = String::from_utf8_lossy(bytes);
@@ -394,6 +546,28 @@ pub trait CodingSandbox: Send + Sync {
 
     /// The entries of a directory, sorted by name.
     async fn list(&self, path: &Path) -> Result<Vec<DirEntry>>;
+
+    /// The home its CLI runs with, where the CLI keeps its transcripts.
+    fn home(&self) -> PathBuf;
+
+    /// How long a file under the workdir or [`Self::home`] is, or `None`
+    /// when there is none.
+    async fn size_of(&self, path: &Path) -> Result<Option<u64>> {
+        size_by_exec(self, path).await
+    }
+
+    /// A file under the workdir or [`Self::home`], whole, or `None` when
+    /// there is none; one longer than `max_bytes` is an error.
+    async fn read_bytes(&self, path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        read_by_exec(self, path, max_bytes).await
+    }
+
+    /// Writes `bytes` whole to a file under the workdir or [`Self::home`],
+    /// making its directories; what was there is replaced only once all of
+    /// it is written.
+    async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        write_by_exec(self, path, bytes).await
+    }
 
     /// The remote scope a round runs in, or `None` on this host: what an
     /// engine hands the CLI transport so its process lands here.

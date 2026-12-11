@@ -29,6 +29,7 @@ use workforce_desk::model::{PendingApproval, SessionView};
 
 use super::store::postgres::record_in;
 use super::store::{NewNotice, NoticeKind};
+use super::bus::BossBus;
 use super::{BossKey, BossStore};
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
@@ -48,13 +49,15 @@ const PERSONS: &str =
 pub struct DeskNotices {
     crew: Weak<CrewHub>,
     store: Arc<dyn BossStore>,
+    bus: Arc<dyn BossBus>,
 }
 
 impl DeskNotices {
-    pub fn new(crew: &Arc<CrewHub>, store: Arc<dyn BossStore>) -> Self {
+    pub fn new(crew: &Arc<CrewHub>, store: Arc<dyn BossStore>, bus: Arc<dyn BossBus>) -> Self {
         Self {
             crew: Arc::downgrade(crew),
             store,
+            bus,
         }
     }
 
@@ -96,20 +99,37 @@ impl BossNotices for DeskNotices {
                 inbox.extend(drafts.into_iter().map(|d| d.to(conversation)));
             }
         }
-        Ok((!inbox.is_empty()).then(|| Box::new(Inbox(inbox)) as Box<dyn Addressed>))
+        Ok((!inbox.is_empty()).then(|| {
+            Box::new(Inbox {
+                notices: inbox,
+                bus: Arc::clone(&self.bus),
+            }) as Box<dyn Addressed>
+        }))
     }
 }
 
-/// Notices addressed, written together.
-struct Inbox(Vec<NewNotice>);
+/// Notices addressed, written together, and their conversations woken once
+/// they are.
+struct Inbox {
+    notices: Vec<NewNotice>,
+    bus: Arc<dyn BossBus>,
+}
 
 #[async_trait]
 impl Addressed for Inbox {
     async fn record(&self, tx: &Transaction<'_>) -> Result<()> {
-        for notice in &self.0 {
+        for notice in &self.notices {
             record_in(tx, notice).await?;
         }
         Ok(())
+    }
+
+    async fn committed(&self) {
+        let woken: std::collections::BTreeSet<Uuid> =
+            self.notices.iter().map(|n| n.conversation).collect();
+        for conversation in woken {
+            self.bus.kick(conversation).await;
+        }
     }
 }
 

@@ -2937,6 +2937,9 @@ impl crate::coding_sandbox::CodingSandbox for DurableScope {
     ) -> eyre::Result<Vec<crate::coding_sandbox::DirEntry>> {
         unreachable!()
     }
+    fn home(&self) -> PathBuf {
+        PathBuf::from("/home/agent")
+    }
     fn placement(&self) -> Option<crate::claude_code::RemotePlacement> {
         Some(crate::claude_code::RemotePlacement {
             endpoint: workforce_agent::tools::exec_runner::RunnerEndpoint::Unix(

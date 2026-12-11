@@ -373,7 +373,7 @@ async fn a_poll_ends_a_green_pull_request_once_and_tells_its_conversation() {
         Some(5) => Ok(green()),
         _ => Ok(pending()),
     });
-    let poller = Poller::new(Arc::clone(&store), fake.clone());
+    let poller = Poller::new(Bosses::local(Arc::clone(&store)), fake.clone());
     assert_eq!(poller.pass().await.unwrap(), 2);
     assert_eq!(poller.pass().await.unwrap(), 0, "read once a minute");
     assert_eq!(fake.reads(), [1, 1]);
@@ -401,7 +401,7 @@ async fn a_failing_read_is_tried_again_later_and_the_watch_stays_open() {
     let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
     let c = sams(store.as_ref()).await;
     let w = open(store.as_ref(), &c, 5).await;
-    let poller = Poller::new(Arc::clone(&store), Fake::new(|_| failed("502")));
+    let poller = Poller::new(Bosses::local(Arc::clone(&store)), Fake::new(|_| failed("502")));
     poller.pass().await.unwrap();
     let kept = &store.watches(c.id).await.unwrap()[0];
     assert_eq!((kept.id, kept.failures), (w.id, 1));
@@ -683,8 +683,8 @@ async fn two_replicas_never_poll_one_watch_and_tell_each_end_once() {
                 reads: Mutex::default(),
                 takes: Duration::from_millis(50),
             });
-            let a = Poller::new(one, fake.clone());
-            let b = Poller::new(Arc::clone(&two), fake.clone());
+            let a = Poller::new(Bosses::local(one), fake.clone());
+            let b = Poller::new(Bosses::local(Arc::clone(&two)), fake.clone());
             let (x, y) = tokio::join!(a.pass(), b.pass());
             assert_eq!(x.unwrap() + y.unwrap(), 20, "every watch due taken once");
             let (x, y) = tokio::join!(a.pass(), b.pass());

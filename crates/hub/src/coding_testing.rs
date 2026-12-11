@@ -53,6 +53,10 @@ impl CodingSandbox for Seat {
     async fn list(&self, path: &Path) -> Result<Vec<DirEntry>> {
         self.inner.list(path).await
     }
+    fn home(&self) -> PathBuf {
+        PathBuf::from("/home/agent")
+    }
+
     fn placement(&self) -> Option<RemotePlacement> {
         Some(RemotePlacement {
             endpoint: RunnerEndpoint::Unix(PathBuf::from("/run/worker.sock")),
