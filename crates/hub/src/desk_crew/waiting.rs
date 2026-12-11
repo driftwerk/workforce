@@ -800,11 +800,49 @@ impl CrewHub {
         }
         let sent = self.send_wait_answer(i, answer).await;
         if sent.is_err() {
-            if let Err(e) = store.item_reopen(i.id).await {
-                tracing::warn!(item = %i.id, error = %e, "reopening a waiting item whose answer didn't go failed");
-            }
+            self.reopen_unanswered(i).await;
         }
         sent
+    }
+
+    /// Opens waiting item `i` again, closed as answered when the answer
+    /// never reached its session.
+    async fn reopen_unanswered(&self, i: &OpenItem) {
+        match self.desk.store().item_reopen(i.id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(item = %i.id, "a waiting item whose answer didn't go couldn't be opened again")
+            }
+            Err(e) => {
+                tracing::warn!(item = %i.id, error = %e, "reopening a waiting item whose answer didn't go failed")
+            }
+        }
+    }
+
+    /// Of the waiting items closed as answered, those whose answer never
+    /// went (the hub stopped between closing and sending): open again, for
+    /// the person to answer.
+    pub(super) async fn reopen_unsent_answers(&self, answered: &[OpenItem]) {
+        for i in answered.iter().filter(|i| is_waiting(&i.dedupe_key)) {
+            let Some(s) = i.session.or_else(|| session_of(&i.dedupe_key)) else {
+                continue;
+            };
+            let sent = self
+                .desk
+                .line_thread(s, None, Some(LOOK_BACK))
+                .await
+                .map_or(true, |thread| {
+                    thread.iter().any(|m| {
+                        m.from.kind == PartyKind::You
+                            && m.to_session() == Some(s)
+                            && m.at > i.opened_at
+                    })
+                });
+            if !sent {
+                tracing::info!(item = %i.id, "an answer the hub stopped before sending: its item is open again");
+                self.reopen_unanswered(i).await;
+            }
+        }
     }
 
     /// `answer` to the session waiting item `i` waits on.
