@@ -286,7 +286,8 @@ impl CrewHub {
         *self.update_writer.lock() = Some(writer);
     }
 
-    fn minutes(&self, n: u32) -> Duration {
+    /// `n` of the crew's minutes: whole minutes but in tests.
+    pub(crate) fn minutes(&self, n: u32) -> Duration {
         Duration::from_std(self.timing.minute).unwrap_or_default() * n as i32
     }
 
