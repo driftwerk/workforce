@@ -680,6 +680,87 @@ async fn an_answer_goes_to_no_conversation_when_two_people_have_one_with_the_bos
     .await;
 }
 
+/// The person's "go on" in their DM lifts the pause their limit put on the
+/// boss's conversation, once: the same message sent again lifts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
+    use crate::boss::person::{given, Words};
+    use crate::boss::store::PauseWhy;
+
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, _llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "nudge = true"),
+            Arc::clone(&store),
+        )
+        .await;
+        crate::boss::limit::desk::install(&crew, Arc::clone(&store));
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let c = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        assert_eq!(c.id.to_string(), dm.id, "the DM is the conversation");
+        let message = Uuid::new_v4();
+        let turn = crate::turn_loop::tests::dm_turn(message);
+        let go_on = || {
+            given(
+                &overseer,
+                &dm.id,
+                PERSON,
+                &turn,
+                Words {
+                    id: message.to_string(),
+                    text: "Go on.",
+                    shown: "Go on.",
+                    mark: turn.turn.mark(),
+                    trust: None,
+                },
+                false,
+            )
+        };
+        let backs = || async {
+            store
+                .pending(c.id, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.notice.dedupe.starts_with("limit-back:"))
+                .count()
+        };
+        let paused = || async {
+            store
+                .conversation(c.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pause
+                .map(|p| p.why)
+        };
+
+        store.pause(c.id, PauseWhy::Limit, None).await.unwrap();
+        assert_eq!(go_on().await, Some(Ok(())));
+        assert_eq!(paused().await, None, "lifted");
+        assert_eq!(backs().await, 1, "told it's back");
+
+        store.pause(c.id, PauseWhy::Limit, None).await.unwrap();
+        assert_eq!(go_on().await, Some(Ok(())));
+        assert_eq!(
+            paused().await,
+            Some(PauseWhy::Limit),
+            "sent again, it lifts nothing"
+        );
+        assert_eq!(backs().await, 1, "back once");
+    })
+    .await;
+}
+
 /// Desk's banner over the boss's conversations, asked with real tokens:
 /// a person reads and resumes their own alone, by their sign-in or a
 /// device paired to them; the hub's own token is no one, and no id is

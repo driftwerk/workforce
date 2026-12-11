@@ -1343,7 +1343,7 @@ async fn a_desk_answer_names_the_message_its_turn_answers_and_a_resumed_one_none
 }
 
 /// A Desk turn in the person's DM, asked with message `asked`.
-fn dm_turn(asked: uuid::Uuid) -> workforce_common::channels::desk::DeskTurnContext {
+pub(crate) fn dm_turn(asked: uuid::Uuid) -> workforce_common::channels::desk::DeskTurnContext {
     use workforce_common::channels::desk::{
         DeskPlace, DeskSpeaker, DeskTurn, DeskTurnContext, DESK_CHANNEL,
     };
