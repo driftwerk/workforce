@@ -7,6 +7,7 @@
 //! enabled = true
 //! group = "g-acme" # absent: everything ungrouped
 //! level = "watch" # watch | suggest | act | full
+//! runtime = "classic" # classic | conversation
 //! track = { crew = true, desk_sessions = true, external_sessions = true, workspaces = false }
 //! wake = { waiting_minutes = 5, quiet_minutes = 30, remind_minutes = 120, on_finish = true, on_failure = true, on_message = true, hold_minutes = 2, answer_after_minutes = 10 }
 //! summaries = { morning = "09:00", evening = "" }
@@ -123,6 +124,10 @@
 //! one. Something waiting on the person, or a question a session asked,
 //! wakes it once, and again only after `remind_minutes`.
 //!
+//! `runtime` is how the boss runs: `classic`, its check-ins and focused
+//! turns, or `conversation`, one continuous agent conversation per person
+//! and scope that its notices go into (DW-868). Classic unless said.
+//!
 //! The table is read leniently by serde (it is kept as a raw value) and
 //! checked here, so what is wrong with it is said in plain words, without
 //! key names: Desk shows the refusal to the person as it is.
@@ -181,6 +186,11 @@ impl Level {
         matches!(self, Self::Act | Self::Full)
     }
 }
+
+workforce_core::text_enum!(Runtime {
+    Classic => "classic",
+    Conversation => "conversation",
+});
 
 /// What the overseer keeps an eye on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -723,6 +733,7 @@ pub struct Oversight {
     /// What it oversees: everything ungrouped, or one sidebar group.
     pub scope: Scope,
     pub level: Level,
+    pub runtime: Runtime,
     pub track: Track,
     pub wake: Wake,
     pub summaries: Summaries,
@@ -768,6 +779,7 @@ impl Default for Oversight {
             enabled: false,
             scope: Scope::Ungrouped,
             level: Level::Watch,
+            runtime: Runtime::Classic,
             track: Track {
                 crew: true,
                 desk_sessions: true,
@@ -1161,6 +1173,13 @@ impl Oversight {
                 "How much the overseer does on its own must be watch, suggest, act or full.",
             )?,
         };
+        let runtime = match root.and_then(|t| t.get("runtime")) {
+            None => d.runtime,
+            Some(v) => v
+                .as_str()
+                .and_then(|r| Runtime::parse(r.trim()).ok())
+                .ok_or("How the overseer runs must be classic or conversation.")?,
+        };
         let scope = match root.and_then(|t| t.get("group")) {
             None => Scope::Ungrouped,
             Some(Value::String(g)) if g.trim() == "ungrouped" => Scope::Ungrouped,
@@ -1279,6 +1298,7 @@ impl Oversight {
             enabled: switch(root, "enabled", d.enabled, "overseeing the crew")?,
             scope,
             level,
+            runtime,
             track: Track {
                 crew: switch(track, "crew", d.track.crew, "watching your agents")?,
                 desk_sessions: switch(
@@ -1593,6 +1613,24 @@ mod tests {
         assert_eq!(
             parse("[oversight]\nwake = { on_message = 1 }\n").unwrap_err(),
             "Whether answering when a session asks it something is on or off must be true or false."
+        );
+    }
+
+    #[test]
+    fn the_boss_runs_classic_unless_said_and_a_wrong_runtime_is_said_plainly() {
+        assert_eq!(
+            parse("[oversight]\nenabled = true\n").unwrap().runtime,
+            Runtime::Classic
+        );
+        assert_eq!(
+            parse("[oversight]\nruntime = \" conversation \"\n")
+                .unwrap()
+                .runtime,
+            Runtime::Conversation
+        );
+        assert_eq!(
+            parse("[oversight]\nruntime = \"pty\"\n").unwrap_err(),
+            "How the overseer runs must be classic or conversation."
         );
     }
 
