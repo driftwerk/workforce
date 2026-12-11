@@ -62,6 +62,8 @@ impl Rows {
                 gives: 0,
                 done_at: None,
                 note: None,
+                waited_at: None,
+                wait_claimed_at: None,
             },
         );
         Ok(Some(self.seq))
@@ -430,6 +432,49 @@ impl BossStore for MemoryBossStore {
                         }
                 })
         }))
+    }
+
+    async fn open_asks(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .filter(|n| n.notice.kind == NoticeKind::Asked && n.waited_at.is_none())
+            .take(limit)
+            .map(|n| n.clone())
+            .collect())
+    }
+
+    async fn claim_ask(
+        &self,
+        conversation: Uuid,
+        seq: i64,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<bool> {
+        let now = Utc::now();
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .find(|n| {
+                n.seq == seq
+                    && n.notice.kind == NoticeKind::Asked
+                    && n.waited_at.is_none()
+                    && n.wait_claimed_at.is_none_or(|at| at < lapsed_before)
+            })
+            .map(|n| n.wait_claimed_at = Some(now))
+            .is_some())
+    }
+
+    async fn mark_waited(&self, conversation: Uuid, seq: i64) -> Result<bool> {
+        let now = Utc::now();
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .find(|n| n.seq == seq && n.notice.kind == NoticeKind::Asked && n.waited_at.is_none())
+            .map(|n| n.waited_at = Some(now))
+            .is_some())
     }
 
     async fn tally(&self, conversation: Uuid) -> Result<Tally> {

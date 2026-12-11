@@ -33,7 +33,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
-use workforce_common::oversight::Oversight;
+use workforce_common::oversight::{Oversight, Runtime};
 use workforce_desk::decision::DecisionKind;
 use workforce_desk::model::SessionState;
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind, OpenState};
@@ -143,6 +143,11 @@ impl CrewHub {
         said: &mut [Said],
         now: DateTime<Utc>,
     ) {
+        // A boss that runs as one conversation has its sessions' waits
+        // passed on from its notices ([`crate::boss::notices`]).
+        if o.runtime != Runtime::Classic {
+            return;
+        }
         let tz = self.desk.timezone();
         let acts = self.level_now(boss, o).0.acts();
         for s in said.iter_mut() {

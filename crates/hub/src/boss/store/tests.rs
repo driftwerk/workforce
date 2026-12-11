@@ -255,6 +255,70 @@ pub(super) async fn conversations(store: &dyn BossStore) {
     assert!(store.rescope(Uuid::new_v4(), "main").await.is_err());
 }
 
+pub(super) async fn asks(store: &dyn BossStore) {
+    let person = unique("kingsley");
+    let c = conversation(store, &person, "main").await.id;
+    let other = conversation(store, &person, "group").await.id;
+    let record = async |conversation: Uuid, kind: NoticeKind, dedupe: &str| {
+        store
+            .record(&notice(conversation, kind, dedupe))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let a = record(c, NoticeKind::Asked, "a").await;
+    let ended = record(c, NoticeKind::TurnEnd, "ended").await;
+    let b = record(c, NoticeKind::Asked, "b").await;
+    record(other, NoticeKind::Asked, "a").await;
+    let open = async || {
+        store
+            .open_asks(c, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.seq)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(open().await, [a, b], "its asks alone, oldest first");
+    assert_eq!(store.open_asks(c, 1).await.unwrap()[0].seq, a);
+
+    let now = Utc::now();
+    assert!(store.claim_ask(c, a, now).await.unwrap());
+    assert!(
+        !store.claim_ask(c, a, now - minutes(1)).await.unwrap(),
+        "claimed by one replica"
+    );
+    assert!(!store.claim_ask(other, b, now).await.unwrap());
+    assert!(
+        !store.claim_ask(c, ended, now).await.unwrap(),
+        "only a question is claimed"
+    );
+    assert_eq!(open().await, [a, b], "claimed, not yet looked past");
+    assert!(
+        store
+            .claim_ask(c, a, Utc::now() + minutes(1))
+            .await
+            .unwrap(),
+        "a claim lapses"
+    );
+
+    assert!(store.mark_waited(c, a).await.unwrap());
+    assert!(!store.mark_waited(c, a).await.unwrap(), "looked past once");
+    assert!(!store.mark_waited(c, ended).await.unwrap());
+    assert!(
+        !store
+            .claim_ask(c, a, Utc::now() + minutes(1))
+            .await
+            .unwrap(),
+        "looked past, never claimed again"
+    );
+    assert_eq!(open().await, [b]);
+    let marked = store.pending(c, 40).await.unwrap();
+    let of = |seq: i64| marked.iter().find(|n| n.seq == seq).unwrap();
+    assert!(of(a).waited_at.is_some() && of(a).wait_claimed_at.is_some());
+    assert!(of(b).waited_at.is_none() && of(b).wait_claimed_at.is_none());
+}
+
 pub(super) async fn inbox(store: &dyn BossStore) {
     let person = unique("kingsley");
     let c = conversation(store, &person, "main").await.id;
@@ -937,6 +1001,7 @@ mod memory {
     contract!(
         conversations,
         inbox,
+        asks,
         watches,
         work,
         transcripts,
@@ -1021,6 +1086,7 @@ mod postgres {
     contract!(
         conversations,
         inbox,
+        asks,
         watches,
         work,
         transcripts,

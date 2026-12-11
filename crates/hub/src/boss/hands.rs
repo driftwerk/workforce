@@ -152,6 +152,16 @@ impl Hands for HubHands {
         }
     }
 
+    async fn look(&self) {
+        if let Some(notices) = self
+            .crew
+            .upgrade()
+            .and_then(|crew| crew.conversation_notices().cloned())
+        {
+            notices.sweep().await;
+        }
+    }
+
     /// A conversation of a scope its boss has left is done with, as is one
     /// of a boss switched back to classic.
     fn conversing(&self, c: &Conversation) -> bool {
