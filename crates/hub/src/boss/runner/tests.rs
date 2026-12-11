@@ -460,7 +460,7 @@ pub(super) async fn stop_pauses_and_keeps_the_notices_until_the_person_speaks(
         store: Arc::clone(&store),
         bus: Arc::new(LocalBus::default()),
     };
-    super::super::conversation::person_spoke(&bosses, &c.key)
+    super::super::conversation::person_spoke(&bosses, &c)
         .await
         .unwrap();
     r.woken(c.id).await.unwrap();

@@ -1264,8 +1264,8 @@ pub async fn mount(
         Arc::clone(state),
         Arc::clone(&crew),
     )));
-    // The person's stop of all their bosses' conversations.
-    let app = app.merge(crate::gateway::hardened(crate::boss::stop::routes(
+    // The banner over each of the person's boss conversations.
+    let app = app.merge(crate::gateway::hardened(crate::boss::state::routes(
         Arc::clone(state),
         Arc::clone(&crew),
     )));

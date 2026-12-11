@@ -754,6 +754,63 @@ fn assistant_message_is_masked_at_rest() {
     );
 }
 
+#[test]
+fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_not() {
+    let note = |boss: bool, asked: &str| {
+        let mut session = workforce_common::session::Session::new("desk", "u", "agent");
+        if boss {
+            session.metadata = serde_json::json!({
+                (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+            });
+        }
+        session.add_user_message(asked, None);
+        add_redacted_assistant_message(&mut session, "Ticket 3 is merged.", None);
+        session
+            .messages
+            .last()
+            .unwrap()
+            .desk
+            .clone()
+            .is_some_and(|d| d.note)
+    };
+    let round = format!(
+        "{} [Notices since your last look]",
+        crate::desk_surface::CHECK_IN
+    );
+    assert!(note(true, &round));
+    assert!(!note(true, "how is ticket 3 going?"));
+    assert!(!note(false, &round));
+
+    let mut mid_turn = workforce_common::session::Session::new("desk", "u", "agent");
+    mid_turn.metadata = serde_json::json!({
+        (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+    });
+    mid_turn.add_user_message(&round, None);
+    mid_turn.push_message(workforce_common::session::SessionMessage {
+        desk: Some(workforce_common::channels::desk::DeskMark {
+            noticed: true,
+            ..Default::default()
+        }),
+        ..workforce_common::session::SessionMessage::user(
+            "hold the deploy",
+            Some("m-1"),
+            None,
+            None,
+        )
+    });
+    add_redacted_assistant_message(&mut mid_turn, "Ticket 3 is merged.", None);
+    assert!(
+        mid_turn
+            .messages
+            .last()
+            .unwrap()
+            .desk
+            .as_ref()
+            .is_some_and(|d| d.note),
+        "the person writing mid-turn leaves the reply a note"
+    );
+}
+
 // ── should_inject_session_intro visibility gating ──────────────────
 
 #[test]
@@ -1286,7 +1343,7 @@ async fn a_desk_answer_names_the_message_its_turn_answers_and_a_resumed_one_none
 }
 
 /// A Desk turn in the person's DM, asked with message `asked`.
-fn dm_turn(asked: uuid::Uuid) -> workforce_common::channels::desk::DeskTurnContext {
+pub(crate) fn dm_turn(asked: uuid::Uuid) -> workforce_common::channels::desk::DeskTurnContext {
     use workforce_common::channels::desk::{
         DeskPlace, DeskSpeaker, DeskTurn, DeskTurnContext, DESK_CHANNEL,
     };

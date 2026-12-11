@@ -12,11 +12,13 @@ pub mod newer_word;
 #[cfg(feature = "postgres")]
 pub mod notices;
 #[cfg(feature = "postgres")]
+pub(crate) mod person;
+#[cfg(feature = "postgres")]
 pub mod prompt;
 #[cfg(feature = "postgres")]
 pub(crate) mod runner;
 #[cfg(feature = "postgres")]
-pub(crate) mod stop;
+pub(crate) mod state;
 pub mod store;
 #[cfg(all(test, feature = "postgres"))]
 mod tests;

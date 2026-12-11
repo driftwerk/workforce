@@ -724,34 +724,52 @@ impl CrewHub {
     }
 
     /// Tells the conversation of the boss `agent`, when it runs as one, of
-    /// the person's doing elsewhere: whether it was told.
+    /// the person's doing elsewhere. Only when one person has a running
+    /// conversation with it here: what they do on Desk's buttons doesn't say
+    /// whose it is, so with two it is told to neither.
     pub(crate) async fn notice_conversing(
         &self,
         agent: &str,
         about: Option<String>,
         dedupe: String,
         text: String,
-    ) -> bool {
-        let Some((service, o)) = self
-            .conversing()
-            .into_iter()
-            .find(|(s, _)| s.agent_id.as_str() == agent)
-        else {
-            return false;
-        };
-        let (Some(bosses), Some(person)) = (self.state.boss.as_ref(), self.person(Some(&service)))
-        else {
-            return false;
-        };
-        let key = crate::boss::BossKey::of(agent, person, &o.scope);
-        match bosses.store.find(&key).await {
-            Ok(Some(c)) => self.notice(c.id, about, dedupe, text).await,
-            Ok(None) => false,
-            Err(e) => {
-                tracing::warn!(agent, error = %format!("{e:#}"), "a boss's conversation wasn't read: the person's answer goes to its DM");
-                false
-            }
+    ) -> Result<(), Untold> {
+        let bosses = self.state.boss.as_ref().ok_or(Untold::Unreached)?;
+        let running = self.running_with(bosses, agent).await.map_err(|e| {
+            tracing::warn!(agent, error = %format!("{e:#}"), "a boss's conversations weren't read: the person's doing isn't told");
+            Untold::Unreached
+        })?;
+        match running.as_slice() {
+            [c] => match self.notice(c.id, about, dedupe, text).await {
+                true => Ok(()),
+                false => Err(Untold::Unreached),
+            },
+            [] => Err(Untold::Unreached),
+            _ => Err(Untold::Whose),
         }
+    }
+
+    /// Every person's conversation with the boss `agent` that it runs now.
+    async fn running_with(
+        &self,
+        bosses: &crate::boss::Bosses,
+        agent: &str,
+    ) -> eyre::Result<Vec<Conversation>> {
+        let mut running = Vec::new();
+        for (person, _) in bosses.store.people().await? {
+            running.extend(
+                bosses
+                    .store
+                    .of_person(&person)
+                    .await?
+                    .into_iter()
+                    .filter(|c| {
+                        c.key.agent == agent
+                            && crate::boss::conversation::running(self, c).is_some()
+                    }),
+            );
+        }
+        Ok(running)
     }
 
     /// Records the person's doing elsewhere in `conversation`: whether it
@@ -788,6 +806,15 @@ impl CrewHub {
             }
         }
     }
+}
+
+/// Why the person's doing elsewhere wasn't told to their boss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Untold {
+    /// It runs no conversation, or it couldn't be kept just now.
+    Unreached,
+    /// More than one person has a conversation with it here.
+    Whose,
 }
 
 const DESK_REFUSES: &str = "Not done: Desk's own rules keep that from you, so it isn't even suggested. Tell the person what you'd want instead.";

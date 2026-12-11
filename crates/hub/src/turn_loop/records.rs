@@ -227,6 +227,13 @@ pub(crate) fn add_redacted_assistant_message(
     let masked = workforce_common::redact::redact_secrets(response);
     let tokens = estimate_tokens(&masked);
     let (id, mark) = reply_slot(desk, &session.channel);
+    let mark = match desk.is_none() && answers_boss_round(session) {
+        true => Some(workforce_common::channels::desk::DeskMark {
+            note: true,
+            ..mark.unwrap_or_default()
+        }),
+        false => mark,
+    };
     session.add_assistant_message_with_id(
         id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         &masked,
@@ -235,6 +242,21 @@ pub(crate) fn add_redacted_assistant_message(
     if let Some(reply) = session.messages.last_mut() {
         reply.desk = mark;
     }
+}
+
+/// Whether `session`'s turn answers a round of a boss's conversation: its
+/// notices, never the person's own message, so what it says is a note.
+pub(crate) fn answers_boss_round(session: &Session) -> bool {
+    session.is_boss_conversation()
+        && session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == workforce_common::session::MessageRole::User
+                    && !m.desk.as_ref().is_some_and(|d| d.noticed)
+            })
+            .is_some_and(|m| m.content.starts_with(crate::desk_surface::CHECK_IN))
 }
 
 /// What a live Desk turn's `invocations` leave on the answer it just saved

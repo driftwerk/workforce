@@ -152,3 +152,40 @@ async fn the_persons_stop_of_one_conversation_outlasts_their_stop_of_all() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hubs_own_token_stops_no_one() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let c = hub.conversation().await;
+        let gateway = hub_with(
+            std::slice::from_ref(&hub.overseer),
+            Some(hub.bosses.clone()),
+        );
+        let app = crate::boss::state::routes(Arc::clone(&gateway), Arc::clone(&hub.crew));
+
+        for token in [Some(gateway.auth_token.as_str()), None] {
+            let mut put =
+                Request::put("/api/desk/boss/stop").header("content-type", "application/json");
+            if let Some(token) = token {
+                put = put.header("authorization", format!("Bearer {token}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(put.body(Body::from(r#"{"stopped":true}"#)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        assert_eq!(kept.store.person_stopped(PERSON).await.unwrap(), None);
+        let now = kept.store.conversation(c.id).await.unwrap().unwrap();
+        assert_eq!(now.pause, None, "no one's stopped");
+    })
+    .await;
+}

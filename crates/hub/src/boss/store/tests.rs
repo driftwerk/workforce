@@ -1018,6 +1018,59 @@ fn an_item_is_due_once_per_due_time_while_open() {
     .due_by(now));
 }
 
+pub(super) async fn tally(store: &dyn BossStore) {
+    let c = conversation(store, &unique("kingsley"), BossKey::MAIN).await;
+    let other = conversation(store, &unique("sam"), BossKey::MAIN).await;
+    assert_eq!(store.tally(c.id).await.unwrap(), Tally::default());
+
+    for dedupe in ["a", "b", "c"] {
+        store
+            .record(&notice(c.id, NoticeKind::TurnEnd, dedupe))
+            .await
+            .unwrap();
+    }
+    store
+        .record(&notice(other.id, NoticeKind::TurnEnd, "x"))
+        .await
+        .unwrap();
+    let first: Vec<i64> = store
+        .pending(c.id, 1)
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.seq)
+        .collect();
+    store.give(c.id, &first, "turn-1").await.unwrap();
+
+    store
+        .open_watch(&watch(c.id, Utc::now()), 50)
+        .await
+        .unwrap();
+    let ended = watch(c.id, Utc::now());
+    store.open_watch(&ended, 50).await.unwrap();
+    assert!(store.cancel_watch(c.id, ended.id, "done").await.unwrap());
+
+    store.add_item(&item(c.id, "Ship A", 0)).await.unwrap();
+    let done = store.add_item(&item(c.id, "Ship B", 1)).await.unwrap();
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..done
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.tally(c.id).await.unwrap(),
+        Tally {
+            pending: 2,
+            given: 1,
+            open_work: 1,
+            open_watches: 1,
+        }
+    );
+}
+
 mod memory {
     use super::*;
 
@@ -1037,6 +1090,7 @@ mod memory {
         work,
         transcripts,
         people,
+        tally,
         stops
     );
 }
@@ -1121,6 +1175,7 @@ mod postgres {
         work,
         transcripts,
         people,
+        tally,
         stops
     );
 
