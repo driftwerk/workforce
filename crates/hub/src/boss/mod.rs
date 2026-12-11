@@ -3,6 +3,7 @@
 pub mod store;
 #[cfg(feature = "postgres")]
 pub mod watch;
+pub mod work;
 
 pub use store::BossStore;
 
