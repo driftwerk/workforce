@@ -381,6 +381,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_interrupt_after_an_unsettled_result_ends_the_run_at_the_next_result() {
+        let mut kept = kept();
+        assert!(kept.feed.send(&text("also staging")));
+        kept.stand(1, 1, false);
+        assert!(kept.undecided().await);
+        assert!(kept.feed.interrupt());
+        kept.stand(2, 2, false);
+        assert_eq!(kept.verdict().await, Some(EXIT_GRACE));
+    }
+
+    #[tokio::test]
     async fn a_cli_that_stops_reading_its_stdin_is_ended_at_once() {
         let mut kept = kept();
         for _ in 0..=BACKLOG {
