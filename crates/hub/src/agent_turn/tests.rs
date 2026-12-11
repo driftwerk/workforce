@@ -134,6 +134,7 @@ async fn seated_on(
             seats
                 .clone()
                 .map(|seats| seats as Arc<dyn crate::coding_sandbox::SandboxLauncher>),
+            dir.path().to_path_buf(),
             RotationPolicy::default(),
             Duration::from_secs(3600),
             Duration::from_secs(300),
@@ -2974,6 +2975,7 @@ async fn agent_turn_remote_placement_is_connection_bound() {
         tools: None,
         transcript: &transcript,
         pinned_effort: None,
+        data_dir: hub.dir.path(),
         deadline: tokio::time::Instant::now() + AGENT_TURN_TIMEOUT,
         program: None,
     };
@@ -4363,6 +4365,267 @@ async fn codex_resume_across_turns() {
         "the thread already holds the first turn: {stdin}"
     );
     assert_eq!(hub.session(ALICE).engine_slot(CODEX_SLOT).unwrap().turns, 2);
+}
+
+/// A run that goes on in thread `thread`, its rollout in the round's home
+/// gaining `record`, made with `meta` when it has none yet, and answers
+/// `last` with the thread's usage in all at `used`.
+fn codex_rollout_run(thread: &str, record: &Value, last: &str, used: (u64, u64, u64)) -> String {
+    let meta = json!({"type": "session_meta", "payload": {"id": thread}});
+    format!(
+        r#"f=$(find "$CODEX_HOME/sessions" -name '*{thread}.jsonl' 2>/dev/null | head -n 1)
+printf '%s\n' "$f" > "$dir/$n.rollout"
+if [ -z "$f" ]; then
+  mkdir -p "$CODEX_HOME/sessions/2026/12/11"
+  f="$CODEX_HOME/sessions/2026/12/11/rollout-2026-12-11T10-00-00-{thread}.jsonl"
+  printf '%s\n' '{meta}' > "$f"
+fi
+printf '%s\n' '{record}' >> "$f"
+printf '%s' '{last}' > "$out"
+{events}"#,
+        events = print(&[
+            json!({"type": "thread.started", "thread_id": thread}),
+            json!({"type": "turn.started"}),
+            message_event(last),
+            completed_event(used.0, used.1, used.2),
+        ]),
+    )
+}
+
+#[tokio::test]
+async fn a_desk_hubs_codex_boss_runs_here_read_only_and_goes_on_in_its_kept_thread() {
+    use crate::hub_core::personal_routes::{MemoryRouteStore, PersonRouteStore};
+    use workforce_common::personal_route::{PersonalRoute, PersonalRouteKind, RouteFallback};
+    const THREAD: &str = "019a0000-0000-7000-8000-0000000000c1";
+    let hub = hub(|config| {
+        config.desk.enabled = true;
+        config.llm.personal_routes.enabled = true;
+    })
+    .await;
+    let routes = Arc::new(MemoryRouteStore::default());
+    hub.service
+        .subscriptions()
+        .personal_routes()
+        .attach_store(Arc::clone(&routes) as Arc<dyn PersonRouteStore>);
+    crate::serve::testing::store_chatgpt_login(&hub.service, ALICE);
+    routes
+        .set_every_agent(
+            ALICE.parse().unwrap(),
+            Some(PersonalRoute::new(
+                PersonalRouteKind::Codex,
+                RouteFallback::Hub,
+            )),
+            "test",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        personal_refusal(&hub.service, CliKind::Codex),
+        Some(crate::personal_route::CODEX_NEEDS_WORKER),
+        "no boss runs as one conversation here yet"
+    );
+
+    let (_, classic) = hub.stream(ALICE, "hello", None, None).await;
+    assert!(
+        format!("{:#}", classic.unwrap_err()).contains(crate::personal_route::CODEX_NEEDS_WORKER)
+    );
+    assert_eq!(
+        hub.codex.runs(),
+        0,
+        "a turn not in a boss's conversation needs the worker"
+    );
+
+    workforce_common::config_files::replace(
+        &hub.service
+            .workspace
+            .join(workforce_common::config_files::WORKSPACE_CONFIG),
+        b"[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n",
+    )
+    .unwrap();
+    assert_eq!(personal_refusal(&hub.service, CliKind::Codex), None);
+    let dm = hub.session(ALICE);
+    hub.service
+        .sessions
+        .merge_metadata(
+            &dm.id,
+            serde_json::Map::from_iter([(
+                workforce_common::session::BOSS_KEY.to_string(),
+                json!({ "agent": hub.service.agent_id.as_str(), "person": ALICE, "scope": "main", "runtime": "conversation" }),
+            )]),
+            &[],
+        )
+        .unwrap();
+    let (_, elsewhere) = hub
+        .stream_at(("api", None, None), ALICE, "hello", None, None)
+        .await;
+    assert!(
+        format!("{:#}", elsewhere.unwrap_err()).contains(crate::personal_route::CODEX_NEEDS_WORKER)
+    );
+    assert_eq!(
+        hub.codex.runs(),
+        0,
+        "the boss's turns elsewhere than its one conversation still need the worker"
+    );
+    let store: Arc<dyn crate::boss::BossStore> =
+        Arc::new(crate::boss::store::MemoryBossStore::default());
+    let conversation = store
+        .ensure(
+            dm.id.parse().unwrap(),
+            &crate::boss::BossKey::main(hub.service.agent_id.as_str(), ALICE),
+        )
+        .await
+        .unwrap();
+    store.begin_turn(conversation.id).await.unwrap();
+    hub.service
+        .turn_rig
+        .get::<AgentTurnRig>()
+        .unwrap()
+        .keep_transcripts_with(Arc::new(crate::boss::transcript::KeptTranscripts {
+            store: Arc::clone(&store),
+            tz: chrono_tz::UTC,
+        }));
+    let usage = |used: (u64, u64, u64)| {
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+            "input_tokens": used.0, "cached_input_tokens": used.1, "output_tokens": used.2
+        }}}})
+    };
+    hub.codex.script(
+        Some(1),
+        &codex_rollout_run(THREAD, &usage((120, 20, 7)), SCRIPTED_ANSWER, (120, 20, 7)),
+    );
+    hub.codex.script(
+        Some(2),
+        &codex_rollout_run(THREAD, &usage((200, 30, 10)), "On it.", (200, 30, 10)),
+    );
+    hub.codex.script(
+        Some(3),
+        &codex_rollout_run(
+            THREAD,
+            &json!({"type": "compacted", "payload": {"message": "what came before"}}),
+            "Still here.",
+            (300, 50, 19),
+        ),
+    );
+
+    let (_, first) = hub.stream(ALICE, "Ship ticket A.", None, None).await;
+
+    assert_eq!(first.unwrap().response, SCRIPTED_ANSWER);
+    let config = codex_config(&hub, 1);
+    assert_eq!(config["sandbox_mode"].as_str(), Some("read-only"));
+    assert_eq!(config["approval_policy"].as_str(), Some("never"));
+    assert_eq!(config["features"]["shell_tool"].as_bool(), Some(false));
+    assert!(
+        config["mcp_servers"]["workforce"].is_table(),
+        "the hub's tools are served to it: {config:?}"
+    );
+    let workdir = PathBuf::from(hub.codex.recorded(1, "cwd").trim());
+    assert!(
+        workdir.starts_with(hub.dir.path()),
+        "seated on this host: {}",
+        workdir.display()
+    );
+    let slot = hub.session(ALICE).engine_slot(CODEX_SLOT).unwrap();
+    let kept = store
+        .transcript(conversation.id, CliKind::Codex)
+        .await
+        .unwrap()
+        .expect("the rollout is kept");
+    assert_eq!(kept.thread, slot.id.to_string());
+    let home = hub
+        .dir
+        .path()
+        .join(format!("codex-homes/.codex-{}", slot.id));
+    assert!(home.is_dir(), "its home is under the hub's data directory");
+    let resumes = |n: usize| {
+        let args: Vec<String> = hub
+            .codex
+            .recorded(n, "args")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            args.windows(2).any(|w| w[0] == "resume" && w[1] == THREAD),
+            "run {n} goes on in the thread: {args:?}"
+        );
+    };
+    let used = |result: &RunResult| {
+        (
+            result.total_usage.input_tokens,
+            result.total_usage.cache_read_input_tokens,
+            result.total_usage.output_tokens,
+        )
+    };
+
+    let (_, second) = hub.stream(ALICE, "And ticket B.", None, None).await;
+
+    let second = second.unwrap();
+    assert_eq!(second.response, "On it.");
+    resumes(2);
+    assert!(
+        hub.codex.recorded(2, "rollout").contains("/2026/12/11/"),
+        "the home that ran it is left as Codex filed it"
+    );
+    assert_eq!(used(&second), (70, 10, 3));
+    let slot = hub.session(ALICE).engine_slot(CODEX_SLOT).unwrap();
+    assert_eq!((slot.turns, slot.compactions), (2, 0));
+    std::fs::remove_dir_all(&home).unwrap();
+
+    let (_, third) = hub.stream(ALICE, "And ticket C.", None, None).await;
+
+    let third = third.unwrap();
+    assert_eq!(third.response, "Still here.");
+    resumes(3);
+    assert!(
+        hub.codex
+            .recorded(3, "rollout")
+            .trim()
+            .ends_with(&format!("sessions/rollout-{THREAD}.jsonl")),
+        "put back where Codex finds it"
+    );
+    assert_eq!(
+        used(&third),
+        (80, 20, 9),
+        "billed what the turn added to the thread put back, not its whole"
+    );
+    let slot = hub.session(ALICE).engine_slot(CODEX_SLOT).unwrap();
+    assert_eq!(slot.turns, 3);
+    assert_eq!(
+        slot.compactions, 1,
+        "the thread compacting itself is counted, so its work list is given again"
+    );
+    assert_eq!(hub.codex.runs(), 3);
+
+    const FRESH: &str = "019a0000-0000-7000-8000-0000000000c2";
+    hub.codex.script(
+        Some(4),
+        &codex_rollout_run(FRESH, &usage((40, 0, 2)), "Starting over.", (40, 0, 2)),
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+    let kept = store
+        .transcript(conversation.id, CliKind::Codex)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .keep_transcript(&crate::boss::store::Transcript {
+            thread: uuid::Uuid::new_v4().to_string(),
+            ..kept
+        })
+        .await
+        .unwrap();
+
+    let (_, fourth) = hub.stream(ALICE, "And ticket D.", None, None).await;
+
+    assert_eq!(
+        fourth.unwrap().response,
+        "Starting over.",
+        "a thread lost with no copy kept goes on in a fresh one"
+    );
+    assert!(!hub.codex.recorded(4, "args").contains("resume"));
+    assert_ne!(
+        hub.session(ALICE).engine_slot(CODEX_SLOT).unwrap().id,
+        slot.id
+    );
 }
 
 #[tokio::test]

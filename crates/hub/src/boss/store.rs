@@ -351,7 +351,8 @@ impl WorkItem {
 pub struct Transcript {
     pub conversation: Uuid,
     pub engine: CliKind,
-    /// The CLI's own id for it: Claude Code's session, Codex's thread.
+    /// Its engine slot's id: Claude Code's session, or the home of Codex's
+    /// thread.
     pub thread: String,
     pub body: Vec<u8>,
     pub sha256: Vec<u8>,

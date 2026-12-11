@@ -115,6 +115,9 @@ pub(crate) struct Round<'a> {
     /// The effort the session's thread was opened at (`effort:` on a `/cc`
     /// or `/cx` command), which beats the agent's configured one.
     pub(crate) pinned_effort: Option<&'a str>,
+    /// The hub's data directory, under which a Codex round seated on this
+    /// host keeps its thread's home.
+    pub(crate) data_dir: &'a std::path::Path,
     pub(crate) deadline: Instant,
     #[cfg(test)]
     pub(crate) program: Option<&'a PathBuf>,
@@ -291,6 +294,7 @@ impl Round<'_> {
                     let (_placed, images) = images.unzip();
                     crate::coding_engine::CodexEngine::drive_contained(
                         self.service.subscriptions(),
+                        Some(self.data_dir),
                         self.sandbox.as_ref(),
                         &round,
                         self.login,

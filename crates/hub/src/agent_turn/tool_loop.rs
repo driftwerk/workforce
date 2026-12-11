@@ -135,7 +135,7 @@ impl TurnChain {
                     model,
                     personal,
                 } => {
-                    let rig = match rig_or_miss(service, route) {
+                    let rig = match rig_or_miss(service, route, None) {
                         Ok(rig) => rig,
                         Err(miss) => {
                             misses.push(miss);
