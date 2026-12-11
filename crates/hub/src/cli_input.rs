@@ -186,7 +186,9 @@ async fn hold(
     let mut open = true;
     let mut results = 0;
     loop {
+        // Lines written before a result are read before it is judged.
         tokio::select! {
+            biased;
             fed = intake.0.recv(), if open => match fed {
                 Some(fed) => {
                     stopping |= fed.interrupts();
@@ -371,10 +373,22 @@ mod tests {
         assert!(kept.feed.send(&text("also staging")));
         assert!(kept.feed.interrupt());
         kept.stand(1, 1, false);
-        assert!(
-            kept.verdict().await.is_some(),
+        assert_eq!(
+            kept.verdict().await,
+            Some(Duration::ZERO),
             "the run is not left waiting"
         );
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_after_an_unsettled_result_ends_the_run_at_the_next_result() {
+        let mut kept = kept();
+        assert!(kept.feed.send(&text("also staging")));
+        kept.stand(1, 1, false);
+        assert!(kept.undecided().await);
+        assert!(kept.feed.interrupt());
+        kept.stand(2, 2, false);
+        assert_eq!(kept.verdict().await, Some(EXIT_GRACE));
     }
 
     #[tokio::test]

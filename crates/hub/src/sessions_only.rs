@@ -55,7 +55,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use eyre::Result;
 use workforce_agent::tools::{Tool, ToolDefinition, ToolResult};
-use workforce_common::oversight::{Level, Oversight, WorkStyle};
+use workforce_common::oversight::{Level, Oversight, Runtime, WorkStyle};
 use workforce_core::computer::Effect;
 
 /// What a held call would do, for which style refuses it.
@@ -70,20 +70,24 @@ pub enum Doing {
 }
 
 /// The words a refusal starts with, for the style that refuses it.
-fn says(style: WorkStyle) -> &'static str {
-    match style {
-        WorkStyle::PreferSessions => {
+fn says(o: &Oversight) -> String {
+    let start = match o.runtime {
+        Runtime::Conversation => "crew.start",
+        Runtime::Classic => "crew.start_session",
+    };
+    match o.work.style {
+        WorkStyle::PreferSessions => format!(
             "Desk's “How it works” setting for you is Prefer sessions: changing code and long \
-             tasks go to a real session the person can watch; start one with \
-             crew.start_session. Checks, lookups and ops you may still run yourself (ssh, gh, \
-             reading files and logs, a quick command), and sub-agents with profile \"worker\"."
-        }
-        _ => {
+             tasks go to a real session the person can watch; start one with {start}. Checks, \
+             lookups and ops you may still run yourself (ssh, gh, reading files and logs, a \
+             quick command), and sub-agents with profile \"worker\"."
+        ),
+        _ => format!(
             "Desk's “How it works” setting for you is Only in sessions: all work goes to a real \
-             session the person can watch; start one with crew.start_session. Here only \
-             read-only lookups run: reads, search, notes in the agent's own workspace, and \
-             sub-agents with profile \"worker\"."
-        }
+             session the person can watch; start one with {start}. Here only read-only lookups \
+             run: reads, search, notes in the agent's own workspace, and sub-agents with \
+             profile \"worker\"."
+        ),
     }
 }
 
@@ -102,6 +106,7 @@ fn allows(style: WorkStyle, doing: Doing) -> &'static str {
 /// suggested: at Suggest, or at Act with “Hand out work” off.
 fn then(o: &Oversight) -> &'static str {
     match o.level {
+        Level::Watch => " At Watch you only look: tell the person what you'd start.",
         Level::Suggest => " At Suggest, the start is a suggestion.",
         Level::Act | Level::Full if !o.act.hand_out_work => {
             " “Hand out work” is off, so the start is a suggestion; tell the person turning \
@@ -128,8 +133,11 @@ pub fn always_sessions_refusal(workspace: &Path, doing: Doing) -> Option<String>
 }
 
 /// [`always_sessions_refusal`] for the oversight `o`.
+///
+/// A boss that runs as one conversation is held to it at every level, as
+/// a hard line (DW-868 §5.3); a classic one only once it acts.
 pub fn refusal_for(o: &Oversight, doing: Doing) -> Option<String> {
-    if !o.enabled || o.level == Level::Watch {
+    if !o.enabled || (o.level == Level::Watch && o.runtime == Runtime::Classic) {
         return None;
     }
     let refused = match o.work.style {
@@ -137,14 +145,7 @@ pub fn refusal_for(o: &Oversight, doing: Doing) -> Option<String> {
         WorkStyle::PreferSessions => doing != Doing::Command,
         WorkStyle::Direct => false,
     };
-    refused.then(|| {
-        format!(
-            "{}{}{}",
-            says(o.work.style),
-            allows(o.work.style, doing),
-            then(o)
-        )
-    })
+    refused.then(|| format!("{}{}{}", says(o), allows(o.work.style, doing), then(o)))
 }
 
 /// What a held tool is, for what of its calls is refused.
@@ -931,6 +932,30 @@ mod tests {
                 assert!(at.runs(name, effect, input).await, "{name} refused under {config:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_conversation_boss_is_held_to_sessions_at_every_level_watch_too() {
+        for level in ["watch", "suggest", "act", "full"] {
+            let config = format!(
+                "[oversight]\nenabled = true\nlevel = \"{level}\"\nruntime = \"conversation\"\n[oversight.work]\nstyle = \"sessions_only\"\n"
+            );
+            let at = Place::new(&config);
+            for (name, effect, input) in working_calls(&at) {
+                assert!(!at.runs(name, effect, input).await, "{name} ran at {level}");
+            }
+        }
+        let o = Oversight {
+            enabled: true,
+            level: Level::Watch,
+            runtime: Runtime::Conversation,
+            ..Oversight::default()
+        };
+        let said = refusal_for(&o, Doing::Command).unwrap_or_default();
+        assert!(
+            said.contains("crew.start.") && said.contains("At Watch you only look"),
+            "{said}"
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,477 @@
+//! A boss that runs as one conversation acts with its fifteen tools
+//! (DW-868 §5): what it may do is said in each result, by its level and
+//! the person's switches, nothing it sends is dropped unseen, and the
+//! person's newer word holds what it would do on an old picture.
+
+use std::future::Future;
+use std::sync::Mutex;
+
+use chrono::Utc;
+use uuid::Uuid;
+
+use workforce_desk::decision::DecisionKind;
+use workforce_desk::line::Delivery;
+use workforce_postgres::PostgresPool;
+
+use super::*;
+use crate::boss::store::postgres::PostgresBossStore;
+use crate::boss::store::{NewNotice, NoticeKind};
+use crate::boss::{BossKey, BossStore};
+
+/// A Desk pool and a boss store beside it, on one test database.
+async fn with_stores<F, Fut>(test: F)
+where
+    F: FnOnce(PostgresPool, Arc<dyn BossStore>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let config = Mutex::new(None);
+    let config = &config;
+    with_test_pool(
+        |c| {
+            *config.lock().unwrap() = Some(c.clone());
+            workforce_desk::store::build_pool(c)
+        },
+        |pool| async move {
+            let c = config.lock().unwrap().take().unwrap();
+            let boss: Arc<dyn BossStore> = Arc::new(PostgresBossStore::new(&c).await.unwrap());
+            test(pool, boss).await
+        },
+    )
+    .await;
+}
+
+fn conversing(level: &str, act: &str) -> String {
+    format!(
+        "[oversight]\nenabled = true\nlevel = \"{level}\"\nruntime = \"conversation\"\nact = {{ {act} }}\n"
+    )
+}
+
+/// The boss's conversation, and a turn of it running.
+struct Boss {
+    overseer: Arc<AgentService>,
+    crew: Arc<CrewHub>,
+    d: Desk,
+    store: Arc<dyn BossStore>,
+    conversation: Uuid,
+}
+
+impl Boss {
+    async fn new(
+        dir: &Path,
+        pool: PostgresPool,
+        store: Arc<dyn BossStore>,
+        oversight: &str,
+    ) -> Self {
+        let (overseer, crew, d, _llm) =
+            overseeing_conversing(dir, pool, oversight, Arc::clone(&store)).await;
+        let c = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(c.id).await.unwrap();
+        Self {
+            overseer,
+            crew,
+            d,
+            store,
+            conversation: c.id,
+        }
+    }
+
+    /// `tool` called with `input` in the conversation's running turn.
+    async fn call(&self, tool: &str, input: Value) -> Result<Value, String> {
+        let t = self
+            .overseer
+            .tools
+            .get(tool)
+            .unwrap_or_else(|| panic!("{tool} isn't registered"));
+        let r = workforce_agent::runner::CURRENT_SESSION_ID
+            .scope(self.conversation.to_string(), t.execute(input))
+            .await
+            .unwrap();
+        match r.success {
+            true => Ok(r.output),
+            false => Err(r.error.unwrap_or_default()),
+        }
+    }
+
+    async fn send(&self, to: Uuid, message: &str) -> Result<Value, String> {
+        self.call(
+            "crew.send",
+            json!({ "session_id": to, "message": message, "reason": "The ticket says so." }),
+        )
+        .await
+    }
+
+    /// What the boss's line to `s` carries, oldest first.
+    async fn told(&self, s: Uuid) -> Vec<(String, Delivery)> {
+        self.d
+            .line_thread(s, None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.from.kind == PartyKind::Manager && m.delivery != Delivery::Noted)
+            .map(|m| (m.text, m.delivery))
+            .collect()
+    }
+
+    async fn notices(&self) -> Vec<NewNotice> {
+        self.store
+            .pending(self.conversation, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.notice)
+            .collect()
+    }
+
+    async fn decisions(&self) -> Vec<workforce_desk::decision::BossDecision> {
+        self.d
+            .store()
+            .decisions_since("desk", Utc::now() - chrono::Duration::hours(1), 50)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_boss_has_its_fifteen_tools_and_none_of_the_classic_ones() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        for name in crate::boss::tools::NAMES {
+            assert!(b.overseer.tools.get(name).is_some(), "{name}");
+        }
+        for gone in ["crew.nudge", "crew.overview", "crew.approve", "crew.plan"] {
+            assert!(b.overseer.tools.get(gone).is_none(), "{gone}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_watch_it_only_looks_and_is_told_so() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(
+            dir.path(),
+            pool,
+            store,
+            &conversing("watch", "nudge = true"),
+        )
+        .await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let refused = b.send(s.id, "Run the tests.").await.unwrap_err();
+        assert!(refused.starts_with("At Watch I only look"), "{refused}");
+        assert!(b.told(s.id).await.is_empty());
+        let read = b.call("crew.sessions", json!({})).await.unwrap();
+        assert!(read.to_string().contains("acme-web"), "{read}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_suggest_a_send_is_a_card_whose_answer_comes_back_as_a_notice() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(
+            dir.path(),
+            pool,
+            store,
+            &conversing("suggest", "nudge = true"),
+        )
+        .await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let carded = b.send(s.id, "Run the tests.").await.unwrap();
+        assert!(
+            carded["said"]
+                .as_str()
+                .unwrap()
+                .starts_with("Suggested to the person (card "),
+            "{carded}"
+        );
+        assert!(b.told(s.id).await.is_empty(), "nothing done yet");
+        let mut card =
+            b.d.store()
+                .suggestions(10)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == carded["card"].as_str().unwrap())
+                .unwrap();
+        card.state = workforce_desk::crew::SuggestionState::Dismissed;
+        b.crew.card_answered(&card).await;
+        b.crew.card_answered(&card).await;
+        let told: Vec<NewNotice> = b
+            .notices()
+            .await
+            .into_iter()
+            .filter(|n| n.kind == NoticeKind::PersonElsewhere)
+            .collect();
+        assert_eq!(told.len(), 1, "once: {told:?}");
+        assert!(
+            told[0].text.contains("dismissed your card") && told[0].text.contains("OWN_DATA"),
+            "fenced as its own card's words: {}",
+            told[0].text
+        );
+        assert_eq!(told[0].about, Some(format!("session:{}", s.id)));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_each_switch_runs_what_it_allows_and_cards_the_rest_by_name() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let off = Boss::new(
+            dir.path(),
+            pool.clone(),
+            Arc::clone(&store),
+            &conversing("act", "nudge = false"),
+        )
+        .await;
+        let s = new_session(&off.d, dir.path(), "acme-web").await;
+        let carded = off.send(s.id, "Run the tests.").await.unwrap();
+        let said = carded["said"].as_str().unwrap();
+        assert!(
+            said.contains(workforce_common::oversight::switch::NUDGE),
+            "{said}"
+        );
+        assert!(off.told(s.id).await.is_empty());
+    })
+    .await;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let s = new_session(&on.d, dir.path(), "acme-web").await;
+        let sent = on.send(s.id, "Run the tests.").await.unwrap();
+        assert!(sent["said"].is_string(), "{sent}");
+        assert_eq!(on.told(s.id).await.len(), 1);
+    })
+    .await;
+}
+
+/// §15.5: nothing silently drops a send. The same words twice are sent
+/// twice, each said where it stands; one to a session that isn't there
+/// is refused in words.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_repeat_or_picture_check_drops_a_send_and_a_refused_one_is_said() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        b.crew.picture_turn_began("dm");
+        b.crew.picture_person_told("desk", "Hold on the migration.");
+        for _ in 0..2 {
+            let sent = b
+                .send(s.id, "Rebase on main, then run the tests.")
+                .await
+                .unwrap();
+            let said = sent["said"].as_str().unwrap();
+            assert!(
+                said.starts_with("Sent to")
+                    || said.starts_with("Queued")
+                    || said.starts_with("Held"),
+                "{said}"
+            );
+            assert_eq!(
+                sent["delivery"].as_str(),
+                Some(b.told(s.id).await.last().unwrap().1.as_str())
+            );
+        }
+        assert_eq!(b.told(s.id).await.len(), 2);
+        let gone = b.send(Uuid::new_v4(), "Are you there?").await.unwrap_err();
+        assert!(!gone.is_empty());
+    })
+    .await;
+}
+
+/// §15.5: a send to a session that has gone is refused in words, and
+/// recorded as the boss's decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_to_a_session_gone_is_refused_in_words_and_recorded() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        b.d.remove(s.id, workforce_desk::Removal::default())
+            .await
+            .unwrap();
+        let refused = b.send(s.id, "Are you there?").await.unwrap_err();
+        assert!(!refused.is_empty());
+        let d = b
+            .decisions()
+            .await
+            .into_iter()
+            .find(|d| d.kind == DecisionKind::Refused)
+            .expect("its decision");
+        assert_eq!(d.session, None, "a session it can't see isn't named");
+        assert_eq!(d.why, refused);
+    })
+    .await;
+}
+
+/// §5.3: at Act a session it runs is its own to stop, which the classic
+/// gate leaves to the person below Act fully; one it doesn't run is the
+/// person's card.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_it_stops_a_session_it_runs_and_cards_one_it_doesnt() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let mine = new_session(&b.d, dir.path(), "acme-web").await;
+        let theirs = new_session(&b.d, dir.path(), "acme-api").await;
+        b.d.take_on(
+            mine.id,
+            &workforce_desk::crew::Party::manager("desk", "Desk"),
+            workforce_desk::charge::How::Handed,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        let stop =
+            |s: Uuid| json!({ "action": "stop", "session_id": s, "reason": "Its ticket is done." });
+        match b.call("crew.control", stop(mine.id)).await {
+            Ok(done) => assert!(done.get("suggested").is_none(), "{done}"),
+            Err(why) => assert!(
+                why.contains("not running"),
+                "only Desk's own stop refuses it: {why}"
+            ),
+        }
+        let carded = b.call("crew.control", stop(theirs.id)).await.unwrap();
+        assert!(
+            carded["said"].as_str().unwrap().starts_with("Suggested"),
+            "{carded}"
+        );
+        assert_eq!(
+            b.decisions()
+                .await
+                .iter()
+                .filter(|d| d.session == Some(theirs.id))
+                .count(),
+            1,
+            "its card is drafted as a decision"
+        );
+    })
+    .await;
+}
+
+/// §15.9: the person's words the boss hasn't read hold its send once,
+/// quoted, recorded as its decision; decided again, it goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_newer_word_holds_a_send_once_and_is_quoted() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let theirs = "Sam owns the fix: don't write your own.";
+        b.store
+            .record(&NewNotice {
+                conversation: b.conversation,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "person:1".into(),
+                text: theirs.into(),
+                at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let held = b.send(s.id, "Prepare your fix's PR.").await.unwrap_err();
+        assert!(held.starts_with("Not sent: "), "{held}");
+        assert!(held.contains(theirs), "{held}");
+        assert!(b.told(s.id).await.is_empty());
+        let refused = b
+            .decisions()
+            .await
+            .into_iter()
+            .find(|d| d.kind == DecisionKind::Refused)
+            .expect("its decision");
+        assert_eq!(refused.action["refused"], "person_spoke");
+        assert_eq!(refused.session, Some(s.id));
+        b.send(s.id, "Review Sam's PR read-only.").await.unwrap();
+        assert_eq!(b.told(s.id).await.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preference_change_is_a_card_at_every_level_and_a_list_is_read() {
+    for level in ["watch", "suggest", "act", "full"] {
+        with_stores(|pool, store| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let b = Boss::new(dir.path(), pool, store, &conversing(level, "nudge = true")).await;
+            b.call("crew.preferences", json!({ "action": "list" }))
+                .await
+                .unwrap();
+            let carded = b
+                .call(
+                    "crew.preferences",
+                    json!({ "action": "add", "when": "a PR is green", "then": "merge it", "reason": "They said so." }),
+                )
+                .await
+                .unwrap();
+            assert!(carded["said"].as_str().unwrap().starts_with("Suggested"), "{level}: {carded}");
+        })
+        .await;
+    }
+}
+
+/// A turn its runner runs is its conversation's: the boss's acting call in
+/// it passes the turn check and is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_its_runner_runs_acts_as_its_conversation() {
+    use crate::boss::runner::{Ended, Hands as _};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "nudge = true"),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let hands = crate::boss::hands::HubHands::new(
+            &crew,
+            crate::boss::Bosses::local(Arc::clone(&store)),
+        );
+        hands.ready().await;
+        let c = store
+            .find(&BossKey::main("desk", PERSON))
+            .await
+            .unwrap()
+            .expect("made when readied");
+        calls_tool_once(
+            &llm,
+            "Tell them it's done.",
+            "crew_tell_person",
+            json!({ "text": "The build is green." }),
+        )
+        .await;
+
+        let ended = hands.run(&c, "Tell them it's done.").await;
+
+        assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
+        let sent: Vec<String> = llm
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert!(
+            sent.iter().any(|b| b.contains("Told the person.")),
+            "its call was done"
+        );
+        assert!(!sent
+            .iter()
+            .any(|b| b.contains("isn't one of your conversation's")));
+    })
+    .await;
+}

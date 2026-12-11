@@ -83,8 +83,13 @@ async fn a_boss_newly_at_act_fully_asks_the_persons_directives_once() {
             extras[&card.id].directives.as_ref().unwrap().boss_scope,
             MAIN
         );
-        let asking = d.store().directive_asking(YOU, MAIN).await.unwrap();
-        assert_eq!(asking.card_message.as_deref(), Some(card.id.as_str()));
+        // The look that posted it may be the crew's own minute's, still
+        // keeping which message it was.
+        eventually("the card kept as asked", async || {
+            let asking = d.store().directive_asking(YOU, MAIN).await.unwrap();
+            (asking.card_message.as_deref() == Some(card.id.as_str())).then_some(())
+        })
+        .await;
         // Still at Act fully: never again, even while it is held at Act
         // (its budget spent for the day, or not read after a restart).
         let id = overseer.agent_id.as_str().to_string();
@@ -100,15 +105,16 @@ async fn a_boss_newly_at_act_fully_asks_the_persons_directives_once() {
         assert_eq!(cards(&overseer).len(), 1);
 
         // Off Act fully, then on again: asked afresh while some are open.
+        // A look of the minute's that read Act fully before the switch
+        // takes back its mark once it reads the level again.
         set_level(&overseer, WATCH);
         crew.look_at_directives().await;
-        assert!(d
-            .store()
-            .directive_asking(YOU, MAIN)
-            .await
-            .unwrap()
-            .full_since
-            .is_none());
+        eventually("Act fully seen off", async || {
+            let asking = d.store().directive_asking(YOU, MAIN).await.unwrap();
+            asking.full_since.is_none().then_some(())
+        })
+        .await;
+        assert_eq!(cards(&overseer).len(), 1, "nothing asked while off");
         set_level(&overseer, FULL);
         crew.look_at_directives().await;
         assert_eq!(cards_by(&overseer, 2).await.len(), 2);

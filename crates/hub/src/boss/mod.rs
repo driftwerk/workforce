@@ -6,6 +6,7 @@ pub(crate) mod conversation;
 #[cfg(feature = "postgres")]
 pub(crate) mod hands;
 pub mod inbox;
+pub mod newer_word;
 #[cfg(feature = "postgres")]
 pub mod notices;
 #[cfg(feature = "postgres")]
@@ -14,7 +15,7 @@ pub mod prompt;
 pub(crate) mod runner;
 pub mod store;
 #[cfg(feature = "postgres")]
-pub(crate) mod tools;
+pub mod tools;
 pub mod transcript;
 #[cfg(feature = "postgres")]
 pub mod watch;

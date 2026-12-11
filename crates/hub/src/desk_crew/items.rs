@@ -1529,6 +1529,9 @@ impl CrewHub {
         if let Some(done) = self.overrule_answered(&closed, answer).await {
             return Ok(done);
         }
+        if self.item_answered(&closed, answer).await {
+            return Ok("Answered.".into());
+        }
         let Some((service, _)) = self.overseer_named(&closed.boss) else {
             return Ok("Answered.".into());
         };
@@ -1547,6 +1550,18 @@ impl CrewHub {
                 .await;
         });
         Ok("Answered.".into())
+    }
+
+    /// The person's `answer` to `closed`, told to its boss as a notice when
+    /// it runs as one conversation: whether it was.
+    async fn item_answered(&self, closed: &OpenItem, answer: &str) -> bool {
+        self.notice_conversing(
+            &closed.boss,
+            closed.session.map(|s| format!("session:{s}")),
+            format!("item:{}:answered", closed.id),
+            crate::boss::notices::quoted_own(&answer_message(closed, answer), "the person"),
+        )
+        .await
     }
 
     /// The person's `answer` to `closed` goes to its boss as their message:

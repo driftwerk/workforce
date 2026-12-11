@@ -270,7 +270,7 @@ impl Runner {
             true => Some(self.regiven(c).await?),
             false => None,
         };
-        let turn = format!("{}:{}", c.id, store.begin_turn(c.id).await?);
+        let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
         let batch = self.give(c.id, pending, &turn).await?;
         if batch.is_empty() {
             return Ok(true);

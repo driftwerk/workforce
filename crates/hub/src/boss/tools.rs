@@ -1,31 +1,198 @@
-//! What a boss that runs as one conversation acts with (DW-868): the crew
-//! tools of its level, less those that keep classic state nothing runs for
-//! it now, and its work list. The one place its set is made.
+//! The tools of a boss that runs as one conversation (DW-868 §5.1): fifteen,
+//! registered for the boss alone and bound to its scope. Each is written
+//! once over the crew; what it may do is weighed at each call by the level
+//! table ([`allowed`]), and every answer is said in its result, so nothing
+//! it sends is dropped unseen (§5.2).
 
-use std::sync::Arc;
+pub mod allowed;
 
-use workforce_agent::tools::Tool;
+use std::sync::{Arc, Weak};
+use std::time::Instant;
 
-use super::work::{WorkTool, NAME as WORK};
-use super::Bosses;
+use async_trait::async_trait;
+use eyre::Result;
+use serde_json::Value;
+use uuid::Uuid;
+use workforce_agent::runner::CURRENT_SESSION_ID;
+use workforce_agent::tools::{Reach, Tool, ToolResult};
+use workforce_core::scope::Scope;
 
-/// The tools a conversation's set adds to its level's: off every other
-/// agent.
-pub(crate) const ADDED: [&str; 1] = [WORK];
+use super::store::{BossStore, Conversation};
+use super::work::WorkTool;
+use super::BossKey;
+use crate::desk_crew::conversing::{route, schema, Call};
+use crate::desk_crew::CrewHub;
 
-/// The set of the boss `agent` whose level gives it `level`, `classic` the
-/// names of those it goes without.
-pub(crate) fn of(
-    bosses: &Bosses,
+/// The key a suggestion card keeps its boss's conversation under, so its
+/// answer is told back there.
+pub(crate) const CONVERSATION: &str = "conversation";
+
+/// The fifteen tools' names.
+pub const NAMES: [&str; 15] = [
+    "crew.sessions",
+    "crew.read",
+    "crew.start",
+    "crew.send",
+    "crew.control",
+    "crew.decide",
+    "crew.tickets",
+    "crew.ticket_edit",
+    "crew.watch",
+    super::work::NAME,
+    "crew.ask_person",
+    "crew.tell_person",
+    "crew.github",
+    "crew.machines",
+    "crew.preferences",
+];
+
+/// The tools of the boss `agent` overseeing `scope` as one conversation
+/// kept in `store`.
+pub fn for_boss(
+    crew: &Arc<CrewHub>,
+    store: &Arc<dyn BossStore>,
     agent: &str,
-    level: Vec<Arc<dyn Tool>>,
-    classic: &[&str],
+    scope: &Scope,
 ) -> Vec<Arc<dyn Tool>> {
-    level
-        .into_iter()
-        .filter(|t| !classic.contains(&t.name()))
-        .chain(std::iter::once(
-            Arc::new(WorkTool::new(Arc::clone(&bosses.store), agent)) as Arc<dyn Tool>,
-        ))
+    NAMES
+        .iter()
+        .map(|&name| -> Arc<dyn Tool> {
+            match name {
+                super::work::NAME => Arc::new(WorkTool::new(store.clone(), agent)),
+                _ => Arc::new(BossTool {
+                    name,
+                    crew: Arc::downgrade(crew),
+                    store: store.clone(),
+                    agent: agent.to_string(),
+                    scope: scope.clone(),
+                }),
+            }
+        })
         .collect()
 }
+
+/// One of a conversing boss's tools.
+pub struct BossTool {
+    name: &'static str,
+    crew: Weak<CrewHub>,
+    store: Arc<dyn BossStore>,
+    agent: String,
+    scope: Scope,
+}
+
+impl BossTool {
+    async fn run(&self, input: &Value) -> Result<Value, String> {
+        let crew = self.crew.upgrade().ok_or("Desk is not running.")?;
+        let call = route(self.name, input)?;
+        let b = crew.conversing_bound(&self.agent, &self.scope)?;
+        match call {
+            Call::Read(tool, input) | Call::Own(tool, input) => {
+                crew.crew_call(&self.agent, &self.scope, tool, input).await
+            }
+            Call::Sessions { logins } => crew.crew_sessions(&self.agent, &self.scope, logins).await,
+            Call::Tell(text) => {
+                let c = self.conversation().await?;
+                crew.tell_person(&b, &c.key.person, &text).await
+            }
+            Call::Act(tool, input) => {
+                // Read first: the person's words given after this are newer
+                // than what the boss decided on.
+                let since = self.store.now().await.map_err(unread)?;
+                let c = self.conversation().await?;
+                crew.act_conversing(self.store.as_ref(), &c, since, &b, tool, &input)
+                    .await
+            }
+        }
+    }
+
+    /// The conversation whose turn this is, when it is this boss's over
+    /// its scope.
+    async fn conversation(&self) -> Result<Conversation, String> {
+        let session = CURRENT_SESSION_ID
+            .try_with(|s| s.parse::<Uuid>().ok())
+            .ok()
+            .flatten();
+        let found = match session {
+            Some(id) => self.store.conversation(id).await.map_err(unread)?,
+            None => None,
+        };
+        let scope = self.scope.group().unwrap_or(BossKey::MAIN);
+        found
+            .filter(|c| c.key.agent == self.agent && c.key.scope == scope)
+            .ok_or_else(|| "Nothing was done: this turn isn't one of your conversation's.".into())
+    }
+}
+
+fn unread(e: eyre::Report) -> String {
+    tracing::warn!(error = %format!("{e:#}"), "a boss's conversation couldn't be read");
+    "Nothing was done: your conversation couldn't be read just now; try again in a moment.".into()
+}
+
+#[async_trait]
+impl Tool for BossTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        describe(self.name)
+    }
+
+    fn input_schema(&self) -> Value {
+        schema(self.name, || {
+            self.crew
+                .upgrade()
+                .map(|c| c.engines_to_start())
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(workforce_desk::engine::startable)
+        })
+    }
+
+    async fn execute(&self, input: Value) -> Result<ToolResult> {
+        let started = Instant::now();
+        let ran = self.run(&input).await;
+        let ms = started.elapsed().as_millis() as u64;
+        Ok(match ran {
+            Ok(v) => ToolResult::success(v, ms),
+            Err(e) => ToolResult::failure(e, ms),
+        })
+    }
+
+    /// What it may do is weighed at each call, by the boss's level and the
+    /// person's switches: the person's standing choice for every call.
+    fn standing_choice(&self, _input: &Value) -> bool {
+        true
+    }
+
+    fn reach(&self, input: &Value) -> Option<Reach> {
+        match route(self.name, input).ok()? {
+            Call::Read(..) | Call::Sessions { .. } => Some(Reach::Reads),
+            Call::Own(..) => Some(Reach::Stays),
+            Call::Act(..) | Call::Tell(_) => None,
+        }
+    }
+}
+
+/// What each tool does, as the boss reads it.
+fn describe(name: &str) -> &'static str {
+    match name {
+        "crew.sessions" => "The sessions you oversee: each one's name, state, what it's doing and asks (with approval ids), its folder or machine, engine and login, whether you run it, and slots (how many you run are starting or working, of your limit). logins: true adds the person's logins.",
+        "crew.read" => "One session in depth (session_id): its last prompt and whole reply, pending request and transcript tail; facet for transcript, logs, git, records or glance. message_id reads one line message whole; agent_id an agent's DM with the person.",
+        "crew.start" => "Start a real session the person can watch, which you run: folder and goal, engine and model only when the person named one, worktree for a branch of its own, review_of or pull_request for a pull request's work. ticket starts it for a ready ticket; from hands a session's work to another engine; take_on runs a session the person runs, for them. The result says what Desk did, or why not.",
+        "crew.send" => "Tell or ask a session (session_id) or an agent (agent_id) something: kind tell (default) or ask; reply_to answers a session's question on its line; urgent gets it in now with its next step. The result says where it stands: sent, queued (and on what), held, or not sent and why. A queued message goes in by itself: never send it again.",
+        "crew.control" => "Act on a session (session_id): stop, interrupt, resume, restart (prompt optional), close, set_mode (mode), switch_login (login) or release (let the person run it). The result says what Desk did, or why not.",
+        "crew.decide" => "Answer a session's permission request (session_id, approval_id): allow or deny, with reason. always allows what is like it for the rest of the session, where its engine offers that. What stays the person's is refused, and it waits for them.",
+        "crew.tickets" => "Tickets on the person's boards: ticket reads one in full (its key, like ACM-12); without it, find them by board, state, label, type, epic or when made.",
+        "crew.ticket_edit" => "Change the person's boards: create, edit, move, assign (to a session, an agent or a new session), comment, link or delete a ticket, or create_board. Each with reason.",
+        "crew.watch" => "Your background waits: start one on a pull request, a run, a branch or a time (with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
+        "crew.ask_person" => "Ask the person something as a card in Desk, with options: their answer comes back to you as a notice. For what only they can decide.",
+        "crew.tell_person" => "Tell the person something in your Desk conversation with them, in your own words (text): what finished, what you decided, what waits on them.",
+        "crew.github" => "Read GitHub as the person: kind pr (a pull request: state, checks, reviews), run (a workflow run) or branch. It only reads.",
+        "crew.machines" => "The person's machines: list them, folders (what is on one, or a repository's checkouts), make_folder, or run a short read-only check (command). Making and running are weighed as acting.",
+        "crew.preferences" => "The person's preferences (of: preferences), directives (directives) and how you update them (updates): action list reads them at every level. Any change is a card the person accepts: you never change their settings yourself.",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests;

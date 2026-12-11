@@ -522,6 +522,7 @@ impl CrewHub {
                     ..
                 } | Action::Escalate { .. }
                     | Action::ChangeOversight { .. }
+                    | Action::Preference { .. }
                     | Action::MachineRun { .. }
             )
         {

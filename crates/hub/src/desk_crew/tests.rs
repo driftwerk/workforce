@@ -247,6 +247,14 @@ fn all_at_once(toml: &str) -> String {
 
 /// A gateway serving `agents`, each knowing the registry.
 pub(super) fn hub(agents: &[Arc<AgentService>]) -> Arc<GatewayState> {
+    hub_with(agents, None)
+}
+
+/// [`hub`], keeping conversing bosses in `boss`.
+pub(super) fn hub_with(
+    agents: &[Arc<AgentService>],
+    boss: Option<crate::boss::Bosses>,
+) -> Arc<GatewayState> {
     let fixture = crate::remote_mcp::testing::fixture(false);
     let map: HashMap<String, Arc<AgentService>> = agents
         .iter()
@@ -261,6 +269,7 @@ pub(super) fn hub(agents: &[Arc<AgentService>]) -> Arc<GatewayState> {
             ),
         )),
         broadcast_tx: tokio::sync::broadcast::channel(4096).0,
+        boss,
         ..Arc::try_unwrap(fixture.state)
             .ok()
             .expect("the fixture's only handle")
@@ -1083,6 +1092,27 @@ async fn overseeing_on(
         .get_or_create(DESK_CHANNEL, PERSON, "desk")
         .unwrap();
     overseer.sessions.save(&dm).unwrap();
+    (overseer, crew, d, llm)
+}
+
+/// [`overseeing`], its boss's conversations kept in `store`: one that
+/// runs as one conversation acts with the boss's fifteen tools; and its
+/// model.
+pub(crate) async fn overseeing_conversing(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+    oversight: &str,
+    store: Arc<dyn crate::boss::BossStore>,
+) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
+    let d = desk(pool, dir).await;
+    let (overseer, llm) = agent(dir, "desk", "ok").await;
+    write_config(&overseer, oversight);
+    let state = hub_with(
+        std::slice::from_ref(&overseer),
+        Some(crate::boss::Bosses::local(store)),
+    );
+    let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+    crew.tooled(&overseer).await;
     (overseer, crew, d, llm)
 }
 
@@ -2334,6 +2364,7 @@ mod idle;
 mod inside;
 
 mod closing;
+mod conversing;
 
 mod decisions;
 mod directives;

@@ -16,6 +16,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
+use workforce_agent::tools::Tool;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Level, Oversight, Runtime, Scope, WorkStyle};
 use workforce_desk::crew::Crew as _;
@@ -450,18 +451,6 @@ pub(super) const DO_IT_YOURSELF: &str = "Your “How it works” setting is Do i
 pub(super) const OWN_WORK_SESSIONS_ONLY: &str = "Your “How it works” setting is Only in sessions: commands, builds and code changes go to a session (crew.start_session, which may only suggest one), never here; you read, search and keep notes yourself.";
 pub(super) const OWN_WORK_PREFER: &str = "Your “How it works” setting is Prefer sessions: code changes, builds and long tasks go to a session (crew.start_session, which may only suggest one); checks, lookups and ops (ssh to one of their machines, gh, reading files and logs, a quick command) you run yourself.";
 
-/// The crew tools a boss that runs as one conversation goes without: it
-/// keeps its work in `crew.work`, and nothing runs classic plans or items
-/// for it.
-const CLASSIC_ONLY: [&str; 6] = [
-    super::items::CLOSE,
-    super::items::OPEN,
-    super::items::PROMISE,
-    super::items::ORDER,
-    super::plan::NAME,
-    super::plan::UPDATE,
-];
-
 /// What every DM turn of a boss is told before it speaks of a session.
 pub(super) const CHECK_FIRST: &str = "Before you say anything about a session, look at it yourself: crew.inside shows what it is doing from evidence, crew.account its account; never guess. Answer as Done / Now / Next / Waiting on, from the account, and say how fresh it is if it's over a few minutes old.";
 
@@ -493,12 +482,12 @@ impl CrewHub {
         // and Desk told again what each may ship in.
         self.read_spent_today(&current).await;
         let current = self.overseers();
-        let want: HashMap<String, (Scope, String, Runtime)> = current
+        let want: HashMap<String, (Scope, Level, Runtime)> = current
             .iter()
             .map(|(s, o)| {
                 (
                     s.agent_id.as_str().to_string(),
-                    (o.scope.clone(), o.level.as_str().to_string(), o.runtime),
+                    (o.scope.clone(), o.level, o.runtime),
                 )
             })
             .collect();
@@ -506,32 +495,21 @@ impl CrewHub {
         if want != had {
             // Registered over the old ones, so a running turn never finds
             // them gone.
-            let mut tools: HashMap<String, Vec<Arc<dyn workforce_agent::tools::Tool>>> = current
+            let mut tools: HashMap<String, Vec<Arc<dyn Tool>>> = current
                 .iter()
                 .map(|(s, o)| {
                     let id = s.agent_id.as_str();
-                    let at = CrewTool::for_level(&self.me(), id, &o.scope, o.level == Level::Watch)
-                        .into_iter()
-                        .map(|t| Arc::new(t) as Arc<dyn workforce_agent::tools::Tool>)
-                        .collect();
-                    let at = match (o.runtime, &self.state.boss) {
-                        (Runtime::Conversation, Some(bosses)) => {
-                            crate::boss::tools::of(bosses, id, at, &CLASSIC_ONLY)
-                        }
-                        _ => at,
-                    };
-                    (id.to_string(), at)
+                    (id.to_string(), self.tools_of(id, o))
                 })
                 .collect();
             for s in self.services() {
                 let kept = tools.get(s.agent_id.as_str());
                 let keeps = |name: &str| kept.is_some_and(|t| t.iter().any(|t| t.name() == name));
-                for name in READ
+                let every = READ
                     .iter()
                     .chain(ACT.iter())
-                    .chain(crate::boss::tools::ADDED.iter())
-                    .filter(|n| !keeps(n))
-                {
+                    .chain(crate::boss::tools::NAMES.iter());
+                for name in every.filter(|n| !keeps(n)) {
                     s.tools.unregister(name);
                 }
                 // `desk.*` only on agents that oversee nothing.
@@ -550,7 +528,7 @@ impl CrewHub {
                 }
                 // An overseer has Desk's browser.
                 crate::desk_browser::equip(s);
-                tracing::info!(agent_id = %s.agent_id, group = o.scope.group().unwrap_or("ungrouped"), level = o.level.as_str(), "Oversees the crew");
+                tracing::info!(agent_id = %s.agent_id, group = o.scope.group().unwrap_or("ungrouped"), level = o.level.as_str(), runtime = o.runtime.as_str(), "Oversees the crew");
             }
             *self.tooled.lock() = want;
         }
@@ -567,6 +545,21 @@ impl CrewHub {
             if kept.memory.agent_recall_scope != now.memory.agent_recall_scope {
                 s.resolved.store(kept);
             }
+        }
+    }
+
+    /// The tools the overseer `agent` acts with under `o`: the fifteen of
+    /// a boss that runs as one conversation, where its store is kept, or
+    /// the crew's classic ones for its level.
+    fn tools_of(&self, agent: &str, o: &Oversight) -> Vec<Arc<dyn Tool>> {
+        match (o.runtime, self.state.boss.as_ref()) {
+            (Runtime::Conversation, Some(bosses)) => {
+                crate::boss::tools::for_boss(&self.me(), &bosses.store, agent, &o.scope)
+            }
+            _ => CrewTool::for_level(&self.me(), agent, &o.scope, o.level == Level::Watch)
+                .into_iter()
+                .map(|t| Arc::new(t) as Arc<dyn Tool>)
+                .collect(),
         }
     }
 

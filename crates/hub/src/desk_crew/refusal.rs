@@ -35,6 +35,9 @@ pub(crate) enum Refusal {
     JobHeld,
     /// Desk couldn't record who holds its job just now.
     Unrecorded,
+    /// The person said something the boss hadn't seen when it decided
+    /// (DW-868 §5.4): decided again with their words.
+    PersonSpoke,
     /// Anything else: the session gone, its line refusing it, Desk failing.
     Other,
 }
@@ -58,7 +61,22 @@ impl Refusal {
             Self::JobUnclear => "I couldn't say for sure which job it is, so Desk held it back to keep two sessions from both doing it",
             Self::JobHeld => "it looks like work another session already has, so Desk held it back to keep two sessions from both doing it",
             Self::Unrecorded => "Desk couldn't record who has the work just now",
+            Self::PersonSpoke => "you'd said something I hadn't read yet, so I decided again",
             Self::Stale | Self::TakenBack | Self::Other => "Desk wouldn't send it",
+        }
+    }
+
+    /// The kind as a decision keeps it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Stale => "stale",
+            Self::TakenBack => "taken_back",
+            Self::NoJob => "no_job",
+            Self::JobUnclear => "job_unclear",
+            Self::JobHeld => "job_held",
+            Self::Unrecorded => "unrecorded",
+            Self::PersonSpoke => "person_spoke",
+            Self::Other => "other",
         }
     }
 }
@@ -112,6 +130,7 @@ mod tests {
             Refusal::JobUnclear,
             Refusal::JobHeld,
             Refusal::Unrecorded,
+            Refusal::PersonSpoke,
             Refusal::Other,
         ];
         for k in all {
