@@ -64,6 +64,13 @@ impl PauseWhy {
         }
     }
 
+    /// Whether pausing for `self` a conversation paused for `current` goes
+    /// beneath the person's stop of all their conversations, to hold once
+    /// it lifts: any pause but a stop, which the stop of all is already.
+    pub fn goes_beneath(self, current: Option<Self>) -> bool {
+        current == Some(Self::GlobalStop) && !matches!(self, Self::Stop | Self::GlobalStop)
+    }
+
     /// What pausing for `self` does to a conversation paused for `current`.
     pub fn over(self, current: Option<Self>) -> Pausing {
         match current {
@@ -103,6 +110,9 @@ pub struct Conversation {
     /// Turns begun: the number of the latest.
     pub turns: i64,
     pub pause: Option<Pause>,
+    /// The pause the person's stop of all their conversations took the
+    /// place of, back when it lifts.
+    pub beneath: Option<Pause>,
     /// Until when the person's "go on" lifts the refusal to start work.
     pub go_on_until: Option<DateTime<Utc>>,
     /// Turns failed in a row, and the latest failure.
@@ -367,16 +377,22 @@ pub trait BossStore: Send + Sync {
     /// `since`, is taken from here, never from a replica's own clock.
     async fn now(&self) -> Result<DateTime<Utc>>;
 
-    /// The conversation for `key`, made with `id` when there is none.
+    /// The conversation for `key`, made with `id` when there is none: one
+    /// made while its person has stopped all theirs is paused for it.
     async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation>;
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>>;
     async fn find(&self, key: &BossKey) -> Result<Option<Conversation>>;
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>>;
     /// Counts a turn begun; its number.
     async fn begin_turn(&self, id: Uuid) -> Result<i64>;
+    /// Pauses the conversation for `why`; under the person's stop of all
+    /// their conversations, beneath it ([`PauseWhy::goes_beneath`]), said
+    /// as outranked.
     async fn pause(&self, id: Uuid, why: PauseWhy, until: Option<DateTime<Utc>>)
         -> Result<Pausing>;
-    /// Lifts the pause when it is for one of `whys`; the pause lifted.
+    /// Lifts the pause when it is for one of `whys`, or the one the
+    /// person's stop of all their conversations holds beneath it: the pause
+    /// lifted, when none is left.
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>>;
     /// Those whose pause has an end that has passed.
     async fn lapsed(&self) -> Result<Vec<Conversation>>;
@@ -393,12 +409,19 @@ pub trait BossStore: Send + Sync {
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32>;
     /// Ends a run of failures; how many there were.
     async fn succeeded(&self, id: Uuid) -> Result<i32>;
+    /// Stops all of `person`'s conversations, and each one made while the
+    /// stop lasts, each pause it takes the place of kept beneath it, or
+    /// lifts that stop, those pauses back: the conversations it changed.
+    async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Conversation>>;
+    /// Since when `person` has stopped all their conversations.
+    async fn person_stopped(&self, person: &str) -> Result<Option<DateTime<Utc>>>;
     /// Everyone with a conversation, and how many each has.
     async fn people(&self) -> Result<Vec<(String, u64)>>;
     /// Removes the person's conversations and all they hold.
     async fn forget_person(&self, person: &str) -> Result<u64>;
     /// Gives `from`'s conversations to `to`. One whose key `to` already has
-    /// is kept beside it, its scope marked with `tag`.
+    /// is kept beside it, its scope marked with `tag`. They are stopped as
+    /// `to` is: `from`'s stop goes with `from`.
     async fn reassign_person(&self, from: &str, to: &str, tag: &str) -> Result<u64>;
 
     /// Records a notice; its `seq`, or `None` when its `dedupe` was there.

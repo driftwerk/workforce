@@ -127,13 +127,15 @@ pub const MAX_HOPS: i16 = workforce_desk::rooms::MAX_HOPS;
 pub const TURN_BUDGET: usize = workforce_desk::rooms::TURN_BUDGET as usize;
 
 /// How often the watcher looks, how long it gathers what happened into one
-/// wake-up, and how long a "minute" of `[oversight.wake]` is (shorter in
-/// tests).
+/// wake-up, how long a "minute" of `[oversight.wake]` is, and how long a
+/// boss conversation's turn waits for the person's own turn in the DM to
+/// end (shorter in tests).
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
     pub tick: Duration,
     pub coalesce: Duration,
     pub minute: Duration,
+    pub free_within: Duration,
 }
 
 impl Default for Timing {
@@ -142,6 +144,7 @@ impl Default for Timing {
             tick: Duration::from_secs(30),
             coalesce: Duration::from_secs(60),
             minute: Duration::from_secs(60),
+            free_within: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -1037,6 +1040,11 @@ impl CrewHub {
 
     pub fn desk(&self) -> &Desk {
         &self.desk
+    }
+
+    /// How the crew paces what it does.
+    pub(crate) fn timing(&self) -> Timing {
+        self.timing
     }
 
     /// Where the hub tells its clients what happens.

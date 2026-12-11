@@ -9,13 +9,16 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Oversight, Runtime};
-use workforce_common::session::BOSS_KEY;
+use workforce_common::session::{Session, BOSS_KEY};
+use workforce_nats::chat::TurnControl;
 
 use super::store::{Conversation, PauseWhy, Pausing};
 use super::work::import::{self, Classic};
 use super::{BossKey, Bosses};
 use crate::desk_crew::CrewHub;
+use crate::gateway::steer;
 use crate::serve::AgentService;
+use crate::session_turn_claim::SessionTurnClaim;
 
 /// How long after a conversation was first brought its classic boss's work
 /// it is brought what more a classic turn running at the switch left.
@@ -48,23 +51,16 @@ pub(crate) async fn ensure(
     let Some(key) = key_of(crew, service, o) else {
         return Ok(None);
     };
-    let agent = service.agent_id.as_str();
-    let person = key.person.as_str();
     if let Some(c) = bosses.store.find(&key).await? {
         match service.sessions.get(&c.id.to_string())? {
             Some(dm) if !dm.is_sealed() => return Ok(Some(c)),
             _ => switched_off(bosses, &c, true).await?,
         }
     }
-    let session = service
-        .sessions
-        .get_or_create(DESK_CHANNEL, person, agent)?;
-    let id: Uuid = session.id.parse().map_err(|_| {
-        eyre!(
-            "the boss's Desk DM {} has no id a conversation can take",
-            session.id
-        )
-    })?;
+    let Some(session) = dm_for(bosses, service, &key).await? else {
+        return Ok(None);
+    };
+    let id = id_of(&session)?;
     if !session.is_boss_conversation() {
         let mark = json!({
             "agent": key.agent,
@@ -79,6 +75,52 @@ pub(crate) async fn ensure(
         )?;
     }
     Ok(Some(bosses.store.ensure(id, &key).await?))
+}
+
+/// The Desk DM a new conversation for `key` runs in: the boss's with the
+/// person (whose conversation another sweep may have just made for `key`),
+/// started afresh when a conversation of a scope its boss left still runs
+/// in it. That one is set aside first, holding its turns'
+/// claim, so no turn of it goes on there and no other replica starts the
+/// DM afresh as well. `None` while a turn of it holds the claim.
+async fn dm_for(
+    bosses: &Bosses,
+    service: &Arc<AgentService>,
+    key: &BossKey,
+) -> Result<Option<Session>> {
+    let (person, agent) = (key.person.as_str(), service.agent_id.as_str());
+    let dm = service
+        .sessions
+        .get_or_create(DESK_CHANNEL, person, agent)?;
+    let left = match bosses.store.conversation(id_of(&dm)?).await? {
+        Some(c) if c.key != *key || dm.is_sealed() => c,
+        _ => return Ok(Some(dm)),
+    };
+    let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &claim_key(left.id))?
+    else {
+        return Ok(None);
+    };
+    switched_off(bosses, &left, true).await?;
+    Ok(Some(match service.sessions.find(DESK_CHANNEL, person)? {
+        Some(active) if active.id != dm.id && !active.is_sealed() => active,
+        _ => service.sessions.start_fresh(DESK_CHANNEL, person, agent)?,
+    }))
+}
+
+/// The conversation `session` runs, by its id.
+fn id_of(session: &Session) -> Result<Uuid> {
+    session.id.parse().map_err(|_| {
+        eyre!(
+            "the boss's Desk DM {} has no id a conversation can take",
+            session.id
+        )
+    })
+}
+
+/// The claim a conversation's turns hold, apart from its session's own,
+/// which the person's own turns in the DM take too.
+pub(crate) fn claim_key(conversation: Uuid) -> String {
+    format!("boss:{conversation}")
 }
 
 /// Readies `c`, which its boss runs as one conversation now: the pause a
@@ -177,6 +219,29 @@ pub(crate) async fn person_spoke(bosses: &Bosses, c: &Conversation) -> Result<()
     bosses.store.resume(c.id, &[PauseWhy::Stop]).await?;
     bosses.bus.kick(c.id).await;
     Ok(())
+}
+
+/// Stops all of `person`'s bosses' conversations, cutting each turn that
+/// runs wherever it runs (over `nats` when the hub has a bus), or lets them
+/// go on again, waking each no other pause holds: those it changed.
+pub(crate) async fn stop_all(
+    crew: &CrewHub,
+    bosses: &Bosses,
+    nats: Option<&async_nats::Client>,
+    person: &str,
+    stopped: bool,
+) -> Result<Vec<Uuid>> {
+    let changed = bosses.store.stop_person(person, stopped).await?;
+    for c in &changed {
+        match (stopped, running(crew, c), &c.pause) {
+            (true, Some((service, _)), _) => {
+                steer(nats, &service, &c.id.to_string(), TurnControl::Cancel).await;
+            }
+            (false, _, None) => bosses.bus.kick(c.id).await,
+            _ => {}
+        }
+    }
+    Ok(changed.iter().map(|c| c.id).collect())
 }
 
 #[cfg(test)]

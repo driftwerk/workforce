@@ -509,6 +509,9 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         "scope",
         NotPersonal("what a boss oversees: `main`, or a bossed group's key"),
     ),
+    // The person's stop of all their bosses' conversations, forgotten and
+    // moved with them.
+    ("hub", "stops", "person", By(C::Sessions)),
     // What a person's Desk shared with this hub's agents (Sees,
     // `desk_knows`): erased with their decisions.
     ("hub", "items", "person", By(C::DecisionRecords)),
