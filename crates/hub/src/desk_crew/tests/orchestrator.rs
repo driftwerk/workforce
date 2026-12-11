@@ -11,7 +11,7 @@ use workforce_desk::crew::Party;
 use workforce_desk::plan::{Draft, DraftTicket, PlanState};
 use workforce_desk::NewPlan;
 
-use super::super::orchestrator::Notice;
+use super::super::orchestrator::{Notice, TURN_MINUTES};
 use super::super::watcher::check_in_channel;
 
 const FULL: &str =
@@ -451,12 +451,7 @@ async fn notices_wait_their_turn_and_the_persons_dm_words_come_with_them() {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = github(0).await;
-        // A turn is cut off after thirty crew minutes (3 s at FAST's
-        // 100 ms), and the first turn here is held 1.2 s: on a slow runner
-        // that turn ran past the cutoff, was retried with its notice back in
-        // front of the later ones, and the next turn carried all three. The
-        // cutoff isn't what this test is about, so its minute is long enough
-        // (cutoff 300 s) that no runner reaches it.
+        // A long crew minute keeps the turn cutoff out of reach of a slow runner.
         let calm = Timing {
             minute: Duration::from_secs(10),
             ..FAST
@@ -524,6 +519,49 @@ async fn notices_wait_their_turn_and_the_persons_dm_words_come_with_them() {
             let given = t.rsplit(NOTICES).next().unwrap_or("");
             given.contains("FIRST-NOTICE") && given.contains("SECOND-NOTICE")
         }));
+    })
+    .await;
+}
+
+/// A notices turn that runs past its time is cut off, and its notices are
+/// given again, in front of those that came meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notices_turn_that_runs_too_long_is_cut_off_and_its_notices_given_again() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let gh = github(0).await;
+        let (_overseer, crew, _d, llm) = hub_on(&base, pool, &gh, FAST).await;
+        super::one_picture::slow_once(
+            &llm,
+            "FIRST-NOTICE",
+            FAST.minute * (TURN_MINUTES * 2),
+            super::one_picture::Answer::Tool("crew_watches", json!({})),
+        )
+        .await;
+        crew.notify("desk", PERSON, Notice::new("FIRST-NOTICE"));
+        eventually("the first turn", async || {
+            notices_turns(&llm)
+                .await
+                .iter()
+                .any(|t| t.contains("FIRST-NOTICE"))
+                .then_some(())
+        })
+        .await;
+        crew.notify("desk", PERSON, Notice::new("SECOND-NOTICE"));
+        let again = eventually("the turn that tries them again", async || {
+            notices_turns(&llm)
+                .await
+                .into_iter()
+                .find(|t| t.contains("(again, as the last turn didn't run)"))
+        })
+        .await;
+        let given = again.rsplit(NOTICES).next().unwrap_or("");
+        let (first, second) = (given.find("FIRST-NOTICE"), given.find("SECOND-NOTICE"));
+        assert!(
+            first.is_some() && first < second,
+            "the cut-off turn's notice comes first, then the one that came meanwhile"
+        );
     })
     .await;
 }
