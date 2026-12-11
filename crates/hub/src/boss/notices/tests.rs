@@ -1145,6 +1145,32 @@ fn only_a_running_session_mid_turn_on_nothing_it_started_goes_quiet() {
     assert!(!quiet::gone_quiet(&gone, now, quiet), "it doesn't run");
 }
 
+/// A question not yet the boss's is kept only so long: past its patience
+/// it is looked past, and what is settled or waiting is as it was.
+#[test]
+fn a_question_not_yet_the_bosss_is_kept_only_its_patience() {
+    use crate::desk_crew::Unanswered;
+    use unanswered::outwaited;
+    let patience = chrono::Duration::minutes(61);
+    let within = chrono::Duration::minutes(60);
+    assert_eq!(
+        outwaited(Unanswered::<()>::NotYet, within, patience),
+        Unanswered::NotYet
+    );
+    assert_eq!(
+        outwaited(Unanswered::<()>::NotYet, patience, patience),
+        Unanswered::Settled
+    );
+    assert_eq!(
+        outwaited(Unanswered::Waiting(7), patience, patience),
+        Unanswered::Waiting(7)
+    );
+    assert_eq!(
+        outwaited(Unanswered::<()>::Settled, within, patience),
+        Unanswered::Settled
+    );
+}
+
 #[test]
 fn an_asked_notices_key_says_what_it_was_asked_on() {
     use unanswered::Asking;
@@ -1179,6 +1205,20 @@ const PAST_QUIET: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 /// Its boss's fair chance to answer, past.
 const PAST_THE_BOUND: std::time::Duration = std::time::Duration::from_millis(1_200);
+
+/// [`FOLLOWING`] with the person's prompt keeping a session's questions
+/// theirs for `minutes` of the crew's.
+fn holding_for(minutes: u32) -> String {
+    FOLLOWING.replace(
+        "waiting_after_minutes = 1",
+        &format!("waiting_after_minutes = 1, answer_after_minutes = {minutes}"),
+    )
+}
+
+/// A crew minute.
+fn minutes(n: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(100 * n)
+}
 
 /// How many of the boss's DM messages with the person say `has`.
 fn posted(crew: &CrewHub, has: &str) -> usize {
@@ -1395,7 +1435,8 @@ async fn a_question_its_boss_leaves_unanswered_goes_to_the_person_once_across_re
 async fn a_question_answered_in_time_is_never_the_persons_and_one_left_is_given_once() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
+        let oversight = holding_for(30);
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, &oversight).await;
         let line = new_session(&d, dir.path(), "acme-web").await;
         let mut ask = LineMessage::new(
             Party::session(&line),
@@ -1450,7 +1491,7 @@ async fn a_question_answered_in_time_is_never_the_persons_and_one_left_is_given_
 
         let swept = crew.conversation_notices().unwrap();
         swept.sweep().await;
-        let open: Vec<_> = store
+        let open: std::collections::HashSet<_> = store
             .open_asks(conversation, 10)
             .await
             .unwrap()
@@ -1462,11 +1503,11 @@ async fn a_question_answered_in_time_is_never_the_persons_and_one_left_is_given_
             turns
                 .iter()
                 .map(|s| Some(format!("session:{}", s.id)))
-                .collect::<Vec<_>>(),
+                .collect(),
             "the answered ask is looked past; the person's prompts keep the turns' for later"
         );
 
-        tokio::time::sleep(PAST_THE_BOUND).await;
+        tokio::time::sleep(minutes(35)).await;
         swept.sweep().await;
         swept.sweep().await;
         assert_eq!(

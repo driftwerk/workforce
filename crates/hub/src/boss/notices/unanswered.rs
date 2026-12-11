@@ -22,6 +22,10 @@ use crate::desk_crew::{CrewHub, Unanswered};
 /// The most of one conversation's questions looked at in a sweep.
 const ASKS_PER_SWEEP: usize = 50;
 
+/// How long past its bound a question not yet the boss's is kept: then it
+/// is looked past, so one whose session stays out of reach holds no place.
+const NOT_YET_MINUTES: u32 = 60;
+
 /// What an `asked` notice's question was asked on, as the key
 /// [`super::line_draft`] or [`super::session_drafts`] gave it says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +99,8 @@ fn superseded(asks: &[Notice]) -> HashSet<i64> {
 }
 
 /// Looks past question `n` once it is settled or no longer `open`, leaves
-/// it while it is not yet the boss's, or gives it to the person once it
+/// it while it is not yet the boss's (for [`NOT_YET_MINUTES`] past its
+/// bound at most), or gives it to the person once it
 /// has waited `bound` by `now` with no turn of its boss's holding it: on
 /// whichever replica marks it first.
 async fn look_at(
@@ -111,7 +116,8 @@ async fn look_at(
         true => waiting(crew, &l.agent, n).await?,
         false => Unanswered::Settled,
     };
-    let question = match standing {
+    let patience = bound + crew.minutes(NOT_YET_MINUTES);
+    let question = match outwaited(standing, now - n.recorded_at, patience) {
         Unanswered::Waiting(question) => question,
         Unanswered::NotYet => return Ok(()),
         Unanswered::Settled => {
@@ -164,6 +170,19 @@ async fn waiting(crew: &CrewHub, agent: &str, n: &Notice) -> Result<Unanswered<Q
             .map(|(view, q)| Question::Turn(view, q)),
         None => Unanswered::Settled,
     })
+}
+
+/// `standing`, a question not yet the boss's taken as settled once it has
+/// waited `patience`.
+pub(super) fn outwaited<T>(
+    standing: Unanswered<T>,
+    waited: chrono::Duration,
+    patience: chrono::Duration,
+) -> Unanswered<T> {
+    match standing {
+        Unanswered::NotYet if waited >= patience => Unanswered::Settled,
+        standing => standing,
+    }
 }
 
 /// Gives the person the line ask `ask` of the boss `agent`'s, saying `why`:
