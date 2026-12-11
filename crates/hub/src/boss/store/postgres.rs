@@ -51,7 +51,7 @@ impl PostgresBossStore {
     pub const SCHEMA: &'static str = "boss";
 
     pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
-        PostgresPool::from_config_with_session_init(config, &[SEARCH_PATH])
+        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
     }
 
     pub async fn new(config: &PostgresConfig) -> Result<Self> {
@@ -651,6 +651,9 @@ impl BossStore for PostgresBossStore {
             .iter()
             .map(watch_of)
             .collect::<Result<Vec<_>>>()?;
+        if let Some(same) = open.iter().find(|o| o.same_wait(watch)) {
+            return Ok(Opened::Exists(same.clone()));
+        }
         if open.len() >= max_open {
             return Ok(Opened::Full(open));
         }

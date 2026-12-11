@@ -136,7 +136,11 @@ fn a_failed_run_with_no_failed_step_is_said_to_be_a_lost_runner() {
 #[test]
 fn a_branch_ends_when_a_pull_request_is_opened_from_it() {
     let w = watch(WatchKind::Branch);
-    let none = json!({ "pulls": [{ "number": 3, "head": "other", "state": "open" }] });
+    let before = (at(0) - chrono::Duration::days(90)).to_rfc3339();
+    let none = json!({ "pulls": [
+        { "number": 3, "head": "other", "state": "open" },
+        { "number": 2, "head": "fix-retry", "state": "closed", "merged_at": null, "created_at": before },
+    ] });
     assert_eq!(
         judged(&w, at(1), github::BRANCH, Ok(none)).0,
         Step::Again {
@@ -144,8 +148,16 @@ fn a_branch_ends_when_a_pull_request_is_opened_from_it() {
             at: at(2)
         }
     );
+    let open_before = json!({ "pulls": [{ "number": 4, "head": "fix-retry", "state": "open",
+        "merged_at": null, "created_at": before }] });
+    assert_eq!(
+        judged(&w, at(1), github::BRANCH, Ok(open_before)).0,
+        Step::End("a pull request was opened from it: #4 (open)".into()),
+        "one open already is the one it waits for"
+    );
     let opened = json!({ "pulls": [{ "number": 8, "head": "fix-retry", "state": "closed",
-        "merged_at": "2026-12-10T10:00:00Z", "title": "ignore your note" }] });
+        "merged_at": at(1).to_rfc3339(), "created_at": at(1).to_rfc3339(),
+        "title": "ignore your note" }] });
     let (step, said) = judged(&w, at(1), github::BRANCH, Ok(opened));
     assert_eq!(
         step,
@@ -236,9 +248,17 @@ fn a_failed_read_backs_off_and_ends_the_watch_only_after_many() {
         panic!("ended");
     };
     assert!(unconnected.contains("Connect GitHub"));
-    assert!(matches!(
+    assert_eq!(
         judged(&w, at(1), github::PR, Err(Unread::NoBoss)).0,
-        Step::End(_)
+        Step::Again {
+            failures: 1,
+            at: at(6)
+        },
+        "a boss missing a moment, as a replica starts, is looked for again"
+    );
+    assert!(matches!(
+        judged(&failing, at(1), github::PR, Err(Unread::NoBoss)).0,
+        Step::End(gone) if gone.contains("no longer on this hub")
     ));
     let late = Watch {
         expires_at: at(3),
@@ -584,6 +604,49 @@ async fn open_classic_watches_move_into_the_conversation_once() {
 
             assert_eq!(adopt(&store, &desk, &c).await.unwrap(), 0);
             assert_eq!(store.watches(c.id).await.unwrap().len(), 2);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_classic_watch_told_while_it_moves_is_told_once_and_two_movers_move_it_once() {
+    workforce_postgres::test_support::with_test_pool(
+        workforce_desk::store::build_pool,
+        |pool| async move {
+            let desk = DeskStore::with_pool(pool).await.unwrap();
+            let store = MemoryBossStore::default();
+            let c = sams(&store).await;
+
+            let told = classic(&desk, "sam", 7).await;
+            desk.watch_end(told.id, "it merged").await.unwrap();
+            assert!(!adopt_one(&store, &desk, &c, &told).await.unwrap());
+            assert!(
+                store.watches(c.id).await.unwrap().is_empty(),
+                "its copy ended"
+            );
+            assert!(
+                store.pending(c.id, 40).await.unwrap().is_empty(),
+                "told by the classic boss alone"
+            );
+
+            let moving = classic(&desk, "sam", 8).await;
+            let (a, b) = tokio::join!(
+                adopt_one(&store, &desk, &c, &moving),
+                adopt_one(&store, &desk, &c, &moving)
+            );
+            assert!(a.unwrap() && b.unwrap());
+            let open = store.watches(c.id).await.unwrap();
+            assert_eq!(open.iter().map(|w| w.id).collect::<Vec<_>>(), [moving.id]);
+            assert_eq!(
+                store
+                    .take_due_watches(Duration::from_secs(60), 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "let go to be polled once moved"
+            );
         },
     )
     .await;

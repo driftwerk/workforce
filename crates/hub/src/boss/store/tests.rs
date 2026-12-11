@@ -47,14 +47,16 @@ fn notice(conversation: Uuid, kind: NoticeKind, dedupe: &str) -> NewNotice {
     }
 }
 
+/// A watch on a pull request no other is on.
 fn watch(conversation: Uuid, next_poll_at: DateTime<Utc>) -> Watch {
+    static NUMBER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
     let now = exact(Utc::now());
     Watch {
         id: Uuid::new_v4(),
         conversation,
         kind: WatchKind::Pr,
         repo: Some("driftwerk/workforce".into()),
-        number: Some(618),
+        number: Some(NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
         run_id: None,
         branch: None,
         until_merged: false,
@@ -357,6 +359,21 @@ pub(super) async fn watches(store: &dyn BossStore) {
     assert_eq!(
         store.open_watch(&due, 2).await.unwrap(),
         Opened::Exists(due.clone())
+    );
+    assert_eq!(
+        store
+            .open_watch(
+                &Watch {
+                    id: Uuid::new_v4(),
+                    note: "again".into(),
+                    ..due.clone()
+                },
+                2
+            )
+            .await
+            .unwrap(),
+        Opened::Exists(due.clone()),
+        "one wait on the same thing"
     );
     let later = Watch {
         created_at: due.created_at + chrono::Duration::seconds(1),

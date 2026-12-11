@@ -198,11 +198,29 @@ pub struct Watch {
     pub outcome: Option<String>,
 }
 
+impl Watch {
+    /// Whether `self` waits on what `other` does: two times never do.
+    pub fn same_wait(&self, other: &Watch) -> bool {
+        let on = |w: &Watch| {
+            (
+                w.kind,
+                w.repo.clone(),
+                w.number,
+                w.run_id,
+                w.branch.clone(),
+                w.until_merged,
+            )
+        };
+        self.kind != WatchKind::Time && on(self) == on(other)
+    }
+}
+
 /// The answer to opening a watch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
     New(Watch),
-    /// One with its id was there already, as it is.
+    /// One with its id, or an open one of its conversation's that waits on
+    /// the same, was there already, as it is.
     Exists(Watch),
     /// The conversation has its most open already: these.
     Full(Vec<Watch>),
@@ -381,8 +399,9 @@ pub trait BossStore: Send + Sync {
     /// Deletes the notices done, and the watches ended, before `before`.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
-    /// Opens `watch` unless the conversation has `max_open` open already. An
-    /// id another conversation's watch has is an error.
+    /// Opens `watch` unless the conversation has `max_open` open already, or
+    /// an open one that waits on the same ([`Watch::same_wait`]). An id
+    /// another conversation's watch has is an error.
     async fn open_watch(&self, watch: &Watch, max_open: usize) -> Result<Opened>;
     /// The conversation's open watches, oldest first.
     async fn watches(&self, conversation: Uuid) -> Result<Vec<Watch>>;

@@ -430,6 +430,9 @@ impl BossStore for MemoryBossStore {
                 .map(Opened::Exists);
         }
         let open = rows.open_watches(watch.conversation);
+        if let Some(same) = open.iter().find(|o| o.same_wait(watch)) {
+            return Ok(Opened::Exists(same.clone()));
+        }
         if open.len() >= max_open {
             return Ok(Opened::Full(open));
         }

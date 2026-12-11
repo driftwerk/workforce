@@ -279,7 +279,8 @@ impl CrewHub {
     }
 
     /// Moves the open classic watches of every boss that runs as one
-    /// conversation into its conversation ([`crate::boss::watch::adopt`]).
+    /// conversation into its conversation ([`crate::boss::watch::adopt`]):
+    /// its person's newest, as classic watches have no scope.
     async fn adopt_watches(&self) {
         let Some(store) = self.state.boss.as_deref() else {
             return;

@@ -222,18 +222,27 @@ pub(crate) fn ended(
 /// with no failed step: runners lost, not the code, so rerunning the failed
 /// jobs is the fix. One real failure among them, and it isn't.
 fn lost_runner(got: &Value) -> bool {
+    // The jobs are fenced as data for the boss; their shape is read here.
     let named = got["named"].to_string().replace("\\\"", "\"");
     let failed = named.matches("\"failed_steps\":").count();
     failed > 0 && named.matches("\"failed_steps\":[]").count() == failed
 }
 
 /// The pull request opened from `branch`, as GitHub's list of them (`got`,
-/// unfenced) shows it, if there is one.
-fn opened_from(branch: &str, got: &Value) -> Option<String> {
+/// unfenced) shows it, if there is one: open, or opened since `since`. One
+/// closed before, from a branch of the same name, isn't it.
+fn opened_from(branch: &str, since: DateTime<Utc>, got: &Value) -> Option<String> {
+    let new = |p: &Value| {
+        p["created_at"]
+            .as_str()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| at >= since)
+    };
     got["pulls"]
         .as_array()?
         .iter()
-        .find(|p| p["head"].as_str() == Some(branch))
+        .filter(|p| p["head"].as_str() == Some(branch))
+        .find(|p| p["state"].as_str() == Some("open") || new(p))
         .map(|p| {
             let state = match p["merged_at"].is_null() {
                 true => p["state"].as_str().unwrap_or("?"),
@@ -338,7 +347,7 @@ fn judged(
 ) -> (Step, Option<Value>) {
     let got = match read {
         Ok(got) => got,
-        Err(Unread::NoBoss) => {
+        Err(Unread::NoBoss) if w.failures + 1 >= MAX_FAILED_READS => {
             return (
                 Step::End("its boss is no longer on this hub, so it stopped waiting".into()),
                 None,
@@ -371,11 +380,16 @@ fn judged(
                 None,
             )
         }
-        Err(Unread::Github(_)) => return (again(w, w.failures + 1, now + BACKOFF), None),
+        Err(Unread::NoBoss | Unread::Github(_)) => {
+            return (again(w, w.failures + 1, now + BACKOFF), None)
+        }
     };
     let said = github::shaped(name, &got);
     let end = match w.kind {
-        WatchKind::Branch => w.branch.as_deref().and_then(|b| opened_from(b, &got)),
+        WatchKind::Branch => w
+            .branch
+            .as_deref()
+            .and_then(|b| opened_from(b, w.created_at, &got)),
         kind => ended(kind, w.until_merged, w.run_id, &said),
     };
     match end {
@@ -505,6 +519,9 @@ impl Poller {
             Look::Decided(step) => (step, None),
             Look::Read { name, input } => {
                 let read = self.read(w.conversation, name, &input).await?;
+                if let Err(e) = &read {
+                    tracing::info!(watch = %w.id, error = ?e, "a boss's watch's read failed");
+                }
                 judged(&w, now, name, read)
             }
         };
@@ -655,23 +672,6 @@ async fn start(
         None => None,
     };
     let until_merged = kind == WatchKind::Pr && input["until_merged"].as_bool().unwrap_or(false);
-    let open = store.watches(c.id).await.map_err(internal)?;
-    if let Some(same) = open.iter().find(|o| {
-        kind != WatchKind::Time
-            && (
-                o.kind,
-                &o.repo,
-                o.number,
-                o.run_id,
-                &o.branch,
-                o.until_merged,
-            ) == (kind, &repo, number, run_id, &branch, until_merged)
-    }) {
-        return Ok(json!({
-            "already": said(same, tz),
-            "note": "That wait is open already: you're told when it ends.",
-        }));
-    }
     let now = store.now().await.map_err(internal)?;
     let hours = input["hours"]
         .as_i64()
@@ -754,25 +754,58 @@ fn adopted(conversation: Uuid, w: &workforce_desk::boss_watch::Watch, now: DateT
     }
 }
 
-/// Moves the open classic watches of `c`'s boss and person into `c`, once:
-/// each is opened here with its own id, then ended in the classic store
-/// as told, so the classic poller never reads it again. Run again, it moves
-/// only what is left. How many it moved.
+/// Moves the open classic watches of `c`'s boss and person into `c`, once
+/// each ([`adopt_one`]). Run again, or on another replica at once, it moves
+/// only what is left. How many it found to move.
 pub(crate) async fn adopt(
     store: &dyn BossStore,
     desk: &DeskStore,
     c: &Conversation,
 ) -> Result<usize> {
-    let (agent, person) = (&c.key.agent, &c.key.person);
-    let now = store.now().await?;
     let mut moved = 0;
-    for w in desk.watches_open(agent, person).await? {
-        store
-            .open_watch(&adopted(c.id, &w, now), usize::MAX)
-            .await?;
-        moved += usize::from(desk.watch_cancel(agent, person, w.id).await?);
+    for w in desk.watches_open(&c.key.agent, &c.key.person).await? {
+        moved += usize::from(adopt_one(store, desk, c, &w).await?);
     }
     Ok(moved)
+}
+
+/// Moves classic watch `w` into `c` so only one poller ever tells it: a
+/// copy with `w`'s id is opened here, held from this poller for a lease,
+/// and `w` is then ended as moved. The copy is let go when `w` moved, and
+/// ended untold when the classic poller ended `w` first and told it.
+/// Whether `w` is in `c` now.
+async fn adopt_one(
+    store: &dyn BossStore,
+    desk: &DeskStore,
+    c: &Conversation,
+    w: &workforce_desk::boss_watch::Watch,
+) -> Result<bool> {
+    let (agent, person) = (&c.key.agent, &c.key.person);
+    let now = store.now().await?;
+    let copy = adopted(c.id, w, now);
+    let held = Watch {
+        next_poll_at: now + chrono::Duration::from_std(LEASE)?,
+        ..copy.clone()
+    };
+    let ours = matches!(
+        store.open_watch(&held, usize::MAX).await?,
+        Opened::New(o) | Opened::Exists(o) if o.id == w.id
+    );
+    match (ours, desk.watch_move(agent, person, w.id).await?) {
+        (true, true) => {
+            let after = (copy.next_poll_at - now).to_std().unwrap_or_default();
+            store.polled(w.id, w.failures, after).await?;
+            Ok(true)
+        }
+        (true, false) => {
+            store
+                .cancel_watch(c.id, w.id, "told by the classic boss")
+                .await?;
+            Ok(false)
+        }
+        // `c` waits on the same already: `w` ends in it.
+        (false, moved) => Ok(moved),
+    }
 }
 
 #[cfg(test)]
