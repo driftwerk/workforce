@@ -157,3 +157,20 @@ async fn a_boss_that_leaves_its_scope_and_comes_back_has_a_conversation_and_dm_e
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sweeps_making_the_conversation_at_once_make_one_and_set_none_aside() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+
+        futures::future::join_all((0..8).map(|_| hub.ready())).await;
+
+        let theirs = kept.store.of_person(PERSON).await.unwrap();
+        assert!(
+            matches!(theirs.as_slice(), [c] if c.key == BossKey::main(BOSS, PERSON) && c.pause.is_none()),
+            "{theirs:?}"
+        );
+    })
+    .await;
+}

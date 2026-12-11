@@ -78,8 +78,9 @@ pub(crate) async fn ensure(
 }
 
 /// The Desk DM a new conversation for `key` runs in: the boss's with the
-/// person, started afresh when a conversation of a scope its boss left
-/// still runs in it. That one is set aside first, holding its turns'
+/// person (whose conversation another sweep may have just made for `key`),
+/// started afresh when a conversation of a scope its boss left still runs
+/// in it. That one is set aside first, holding its turns'
 /// claim, so no turn of it goes on there and no other replica starts the
 /// DM afresh as well. `None` while a turn of it holds the claim.
 async fn dm_for(
@@ -91,8 +92,9 @@ async fn dm_for(
     let dm = service
         .sessions
         .get_or_create(DESK_CHANNEL, person, agent)?;
-    let Some(left) = bosses.store.conversation(id_of(&dm)?).await? else {
-        return Ok(Some(dm));
+    let left = match bosses.store.conversation(id_of(&dm)?).await? {
+        Some(c) if c.key != *key || dm.is_sealed() => c,
+        _ => return Ok(Some(dm)),
     };
     let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &claim_key(left.id))?
     else {
