@@ -1,5 +1,14 @@
 //! What a boss conversation's every turn is told, the same each turn so the
-//! engine's prompt cache holds: the loop it works in.
+//! engine's prompt cache holds: how it may act, and the loop it works in.
+
+use workforce_common::oversight::Oversight;
+
+use crate::desk_crew::CrewHub;
+
+/// The system prompt of every turn of a boss overseeing as `o`.
+pub(crate) fn system(o: &Oversight) -> String {
+    format!("{}\n\n{LOOP}", CrewHub::standing(o))
+}
 
 /// How the boss works its notices (DW-868 §4.5).
 pub const LOOP: &str = "This is your one running conversation as the person's boss: their goals, \

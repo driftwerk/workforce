@@ -75,6 +75,28 @@ impl CrewHub {
         self.update_poke.notify_one();
     }
 
+    /// The person wrote to the boss `service` in its DM: the Stop they put
+    /// on its conversation is lifted, and what waited for it runs.
+    fn lift_stop(&self, service: &AgentService) {
+        let (Some((_, o)), Some(bosses)) = (
+            self.overseer_named(service.agent_id.as_str()),
+            self.state.boss.clone(),
+        ) else {
+            return;
+        };
+        if o.runtime != workforce_common::oversight::Runtime::Conversation {
+            return;
+        }
+        let Some(key) = crate::boss::conversation::key_of(self, service, &o) else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(e) = crate::boss::conversation::person_spoke(&bosses, &key).await {
+                tracing::warn!(error = %format!("{e:#}"), "the boss's Stop couldn't be lifted");
+            }
+        });
+    }
+
     /// Starts recording a turn of `service`'s, unless it is one the crew
     /// leaves out.
     pub(super) fn track(
@@ -114,6 +136,7 @@ impl CrewHub {
             let sid = session_id?.to_string();
             if !message.starts_with(CHECK_IN) {
                 self.person_spoke();
+                self.lift_stop(service);
             }
             // The reply is running before anything waiting on the person
             // looks again, so nothing posts into the middle of it.

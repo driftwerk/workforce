@@ -281,7 +281,7 @@ impl CrewHub {
 
     /// Moves the open classic watches of every boss that runs as one
     /// conversation into its conversation ([`crate::boss::watch::adopt`]):
-    /// its person's newest, as classic watches have no scope.
+    /// its person's main one, as classic watches have no scope.
     async fn adopt_watches(&self) {
         let Some(store) = self.state.boss.as_ref().map(|b| &*b.store) else {
             return;
@@ -313,7 +313,7 @@ impl CrewHub {
                     .of_person(&person)
                     .await?
                     .into_iter()
-                    .filter(|c| c.key.agent == boss)
+                    .filter(|c| c.key.agent == boss && c.key.scope == crate::boss::BossKey::MAIN)
                     .max_by_key(|c| c.created_at);
                 match conversation {
                     Some(c) => crate::boss::watch::adopt(store, self.desk.store(), &c).await,

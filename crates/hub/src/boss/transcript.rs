@@ -91,7 +91,10 @@ impl TranscriptKeeper for KeptTranscripts {
             return Ok(Kept::Kept);
         };
         match sandbox.size_of(&path).await? {
-            None => return Err(eyre!("the CLI left no transcript at {}", path.display())),
+            None => {
+                tracing::warn!(path = %path.display(), "the CLI left no transcript where it keeps them; this conversation's can't be put back elsewhere");
+                return Ok(Kept::Kept);
+            }
             Some(size) if size > MOST as u64 => return Ok(Kept::Outgrown),
             Some(_) => {}
         }
@@ -133,7 +136,64 @@ impl TranscriptKeeper for KeptTranscripts {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    use parking_lot::Mutex;
+
     use super::*;
+    use crate::boss::store::MemoryBossStore;
+    use crate::boss::BossKey;
+    use crate::coding_sandbox::{DirEntry, ExecOutcome, SandboxCommand};
+    use crate::projects::setup::SetupReport;
+
+    /// A home whose files are kept in memory: a replica's, or a fresh one.
+    #[derive(Default)]
+    struct Home(Mutex<HashMap<PathBuf, Vec<u8>>>);
+
+    #[async_trait]
+    impl CodingSandbox for Home {
+        fn workdir(&self) -> &Path {
+            Path::new("/work/at-1")
+        }
+        fn setup(&self) -> &[SetupReport] {
+            &[]
+        }
+        fn hub_tool_patterns(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn fresh(&self) -> bool {
+            true
+        }
+        async fn exec(&self, _: SandboxCommand) -> Result<ExecOutcome> {
+            unreachable!()
+        }
+        async fn read(&self, _: &Path, _: usize) -> Result<Option<String>> {
+            unreachable!()
+        }
+        async fn write(&self, _: &Path, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        async fn list(&self, _: &Path) -> Result<Vec<DirEntry>> {
+            unreachable!()
+        }
+        fn home(&self) -> PathBuf {
+            PathBuf::from("/home/agent")
+        }
+        fn placement(&self) -> Option<crate::claude_code::RemotePlacement> {
+            None
+        }
+        async fn size_of(&self, path: &Path) -> Result<Option<u64>> {
+            Ok(self.0.lock().get(path).map(|b| b.len() as u64))
+        }
+        async fn read_bytes(&self, path: &Path, _: usize) -> Result<Option<Vec<u8>>> {
+            Ok(self.0.lock().get(path).cloned())
+        }
+        async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+            self.0.lock().insert(path.to_path_buf(), bytes.to_vec());
+            Ok(())
+        }
+    }
 
     #[test]
     fn a_transcript_comes_back_as_it_was_kept() {
@@ -141,5 +201,58 @@ mod tests {
         let body = compress(&bytes).unwrap();
         assert!(body.len() < bytes.len());
         assert_eq!(decompress(&body, bytes.len()).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn a_kept_transcript_is_put_back_in_a_fresh_home_and_only_its_own() {
+        let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+        let c = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .await
+            .unwrap();
+        store.begin_turn(c.id).await.unwrap();
+        let keeper = KeptTranscripts(Arc::clone(&store));
+        let mut session = Session::new("desk", "kingsley", "desk");
+        session.id = c.id.to_string();
+        let slot = EngineSlot::fresh();
+        let path = transcript_path(CliKind::ClaudeCode, &Home::default(), &slot).unwrap();
+        assert_eq!(
+            path,
+            PathBuf::from(format!(
+                "/home/agent/.claude/projects/-work-at-1/{}.jsonl",
+                slot.id
+            ))
+        );
+
+        let ran = Home::default();
+        keeper
+            .keep(&session, CliKind::ClaudeCode, &slot, &ran)
+            .await
+            .unwrap();
+        assert!(
+            store.transcript(c.id, CliKind::ClaudeCode).await.unwrap().is_none(),
+            "the CLI left none: nothing is kept, and the turn stands"
+        );
+        let lines = b"{\"type\":\"assistant\"}\n".repeat(500);
+        ran.write_bytes(&path, &lines).await.unwrap();
+        assert_eq!(
+            keeper.keep(&session, CliKind::ClaudeCode, &slot, &ran).await.unwrap(),
+            Kept::Kept
+        );
+
+        let fresh = Home::default();
+        assert!(keeper.restore(&session, CliKind::ClaudeCode, &slot, &fresh).await.unwrap());
+        assert_eq!(fresh.read_bytes(&path, MOST).await.unwrap(), Some(lines));
+
+        let other = EngineSlot::fresh();
+        let empty = Home::default();
+        assert!(
+            !keeper.restore(&session, CliKind::ClaudeCode, &other, &empty).await.unwrap(),
+            "another transcript's copy is never put back as this one"
+        );
+        assert!(
+            !keeper.restore(&session, CliKind::Codex, &slot, &empty).await.unwrap(),
+            "Codex's aren't kept yet"
+        );
     }
 }

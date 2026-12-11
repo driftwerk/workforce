@@ -1015,12 +1015,23 @@ impl CrewHub {
             Arc::clone(&crew),
             cancel.clone(),
         ));
+        if let Some(bosses) = crew.state.boss.clone() {
+            let hands = crate::boss::hands::HubHands::new(&crew, bosses.clone());
+            crate::boss::runner::Runner::new(Arc::new(hands), bosses).spawn(cancel.clone());
+        }
         tokio::spawn(line::line_loop(Arc::clone(&crew), cancel));
         crew
     }
 
     pub fn desk(&self) -> &Desk {
         &self.desk
+    }
+
+    /// Where the hub tells its clients what happens.
+    pub(crate) fn broadcast_tx(
+        &self,
+    ) -> tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage> {
+        self.state.broadcast_tx.clone()
     }
 
     fn me(&self) -> Arc<CrewHub> {
@@ -1095,6 +1106,13 @@ impl CrewHub {
 
     /// The overseers that run as one conversation, and their settings, as
     /// their configs say now ([`Self::overseeing`]).
+    /// Whether the classic crew runs `agent`'s turns: not for a boss that
+    /// runs as one conversation, whose runner (`crate::boss::runner`) does.
+    pub(crate) fn runs_classic(&self, agent: &str) -> bool {
+        self.overseer_named(agent)
+            .is_none_or(|(_, o)| o.runtime == Runtime::Classic)
+    }
+
     pub(crate) fn conversing(&self) -> Vec<(Arc<AgentService>, Oversight)> {
         self.overseeing()
             .into_iter()
@@ -1246,7 +1264,7 @@ impl CrewHub {
                 .into_iter()
                 .find(|(s, _)| s.agent_id == service.agent_id)
                 .is_none_or(|(_, o)| {
-                    self.tooled.lock().get(id) == Some(&(o.scope, o.level.as_str().to_string()))
+                    self.tooled.lock().get(id) == Some(&(o.scope, o.level.as_str().to_string(), o.runtime))
                 })
         };
         let mut synced = self.synced.subscribe();

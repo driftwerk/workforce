@@ -16,7 +16,6 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
-use workforce_agent::tools::Tool as _;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Level, Oversight, Runtime, Scope, WorkStyle};
 use workforce_desk::crew::Crew as _;
@@ -507,24 +506,34 @@ impl CrewHub {
         if want != had {
             // Registered over the old ones, so a running turn never finds
             // them gone.
-            let mut tools: HashMap<String, Vec<CrewTool>> = current
+            let mut tools: HashMap<String, Vec<Arc<dyn workforce_agent::tools::Tool>>> = current
                 .iter()
                 .map(|(s, o)| {
                     let id = s.agent_id.as_str();
                     let at = CrewTool::for_level(&self.me(), id, &o.scope, o.level == Level::Watch)
                         .into_iter()
-                        .filter(|t| o.runtime == Runtime::Classic || !CLASSIC_ONLY.contains(&t.name()))
+                        .map(|t| Arc::new(t) as Arc<dyn workforce_agent::tools::Tool>)
                         .collect();
+                    let at = match (o.runtime, &self.state.boss) {
+                        (Runtime::Conversation, Some(bosses)) => {
+                            crate::boss::tools::of(bosses, id, at, &CLASSIC_ONLY)
+                        }
+                        _ => at,
+                    };
                     (id.to_string(), at)
                 })
                 .collect();
             for s in self.services() {
                 let kept = tools.get(s.agent_id.as_str());
                 let keeps = |name: &str| kept.is_some_and(|t| t.iter().any(|t| t.name() == name));
-                for name in READ.iter().chain(ACT.iter()).filter(|n| !keeps(n)) {
+                for name in READ
+                    .iter()
+                    .chain(ACT.iter())
+                    .chain(crate::boss::tools::ADDED.iter())
+                    .filter(|n| !keeps(n))
+                {
                     s.tools.unregister(name);
                 }
-                s.tools.unregister(crate::boss::work::NAME);
                 // `desk.*` only on agents that oversee nothing.
                 match kept.is_some() {
                     true => crate::connector_pins::pin(&s),
@@ -537,13 +546,7 @@ impl CrewHub {
                 }
                 let id = s.agent_id.as_str();
                 for tool in tools.remove(id).unwrap_or_default() {
-                    s.tools.register(Arc::new(tool));
-                }
-                if let (Runtime::Conversation, Some(boss)) = (o.runtime, &self.state.boss) {
-                    s.tools.register(Arc::new(crate::boss::work::WorkTool::new(
-                        Arc::clone(&boss.store),
-                        id,
-                    )));
+                    s.tools.register(tool);
                 }
                 // An overseer has Desk's browser.
                 crate::desk_browser::equip(s);
@@ -1154,6 +1157,14 @@ impl CrewHub {
         )
     }
 
+    /// What a boss overseeing as `o` is told it may do, every turn alike.
+    pub(crate) fn standing(o: &Oversight) -> String {
+        match o.level {
+            Level::Full => Self::boss_hint(o),
+            level => Self::level_hint(level, o),
+        }
+    }
+
     /// What the overseer is told it may do at `level`, under `o`'s
     /// switches: at Act and Act fully, also which of them are off, so what
     /// becomes a suggestion is said with the switch that would let it act.
@@ -1382,6 +1393,10 @@ impl CrewHub {
         listed: Option<Vec<MentionedApproval>>,
         quiet: bool,
     ) -> Option<String> {
+        // A boss that runs as one conversation is woken by its notices.
+        if !self.runs_classic(service.agent_id.as_str()) {
+            return None;
+        }
         let record = CheckIn {
             id: crew::new_id(),
             at: crew::now(),
@@ -1763,6 +1778,9 @@ pub(super) fn wake_loop(
                 let Some((_, o)) = crew.overseer_named(&id) else {
                     continue;
                 };
+                if o.runtime != Runtime::Classic {
+                    continue;
+                }
                 let remind = (o.wake.remind_minutes > 0).then(|| {
                     chrono::Duration::from_std(crew.timing.minute * o.wake.remind_minutes)
                         .unwrap_or(RAISED_FOR)
@@ -1796,7 +1814,10 @@ pub(super) fn wake_loop(
                 if w.held_until.is_some_and(|until| Utc::now() < until) {
                     continue;
                 }
-                let Some((service, o)) = crew.overseer_named(&id) else {
+                let Some((service, o)) = crew
+                    .overseer_named(&id)
+                    .filter(|(_, o)| o.runtime == Runtime::Classic)
+                else {
                     w.window = None;
                     w.pending.clear();
                     continue;

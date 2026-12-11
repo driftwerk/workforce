@@ -54,7 +54,7 @@ impl CodingSandbox for Seat {
         self.inner.list(path).await
     }
     fn home(&self) -> PathBuf {
-        PathBuf::from("/home/agent")
+        self.inner.home()
     }
 
     fn placement(&self) -> Option<RemotePlacement> {

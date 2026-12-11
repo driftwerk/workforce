@@ -581,8 +581,8 @@ pub const DESK_BOSS_KEY: &str = "desk_boss";
 
 /// The session metadata key of a boss's one continuous conversation
 /// (DW-868): the agent, person and scope it is kept for. Only the boss's
-/// own `ensure` writes it. Such a session is never rotated, rolled over or
-/// started afresh.
+/// own `ensure` writes it. Such a session is never rotated or rolled over,
+/// nor started afresh at the person's word; leaving its scope seals it.
 pub const BOSS_KEY: &str = "boss";
 
 /// The metadata key a turn's guard is kept under while the turn is
@@ -3136,9 +3136,6 @@ pub trait SessionStore: Send + Sync {
         let Some(mut current) = self.find(channel, owner)? else {
             return self.get_or_create(channel, owner, agent_id);
         };
-        if current.is_boss_conversation() {
-            return Ok(current);
-        }
         let successor = current.successor();
         current.seal();
         match self.seal_and_insert_successor(&current, &successor) {

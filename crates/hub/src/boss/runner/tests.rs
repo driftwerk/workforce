@@ -1,0 +1,456 @@
+use std::collections::VecDeque;
+
+use serde_json::json;
+use tokio::sync::Notify;
+
+use super::*;
+use crate::boss::bus::LocalBus;
+use crate::boss::store::{MemoryBossStore, NewNotice, NoticeKind};
+use crate::boss::{BossKey, BossStore};
+
+/// How a scripted turn ends, once the test lets it.
+#[derive(Clone)]
+enum Turn {
+    Kept,
+    /// Kept, the engine having compacted its context on the way.
+    Compacted,
+    Failed,
+    Stopped,
+}
+
+/// The claims of a fleet: one set every replica's hands share.
+type Fleet = Arc<Mutex<HashSet<Uuid>>>;
+
+struct Claim(Fleet, Uuid);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
+    }
+}
+
+/// A boss's turns as a test scripts them: what each turn does, whether its
+/// engine takes input mid-run (Claude Code) or not (Codex), and a gate a
+/// turn waits at until the test opens it.
+struct Fake {
+    fleet: Fleet,
+    mid_run: bool,
+    script: Mutex<VecDeque<Turn>>,
+    inputs: Mutex<Vec<String>>,
+    follow_ups: Mutex<Vec<String>>,
+    followed: Mutex<Vec<String>>,
+    said: Mutex<Vec<String>>,
+    context: Mutex<Value>,
+    kept: Mutex<Option<Value>>,
+    held: Mutex<bool>,
+    began: Notify,
+    gate: Notify,
+}
+
+impl Fake {
+    fn new(fleet: &Fleet, mid_run: bool, script: impl IntoIterator<Item = Turn>) -> Arc<Self> {
+        Arc::new(Self {
+            fleet: Arc::clone(fleet),
+            mid_run,
+            script: Mutex::new(script.into_iter().collect()),
+            inputs: Mutex::default(),
+            follow_ups: Mutex::default(),
+            followed: Mutex::default(),
+            said: Mutex::default(),
+            context: Mutex::new(json!({ "transcript": 1, "compactions": 0 })),
+            kept: Mutex::default(),
+            held: Mutex::new(false),
+            began: Notify::new(),
+            gate: Notify::new(),
+        })
+    }
+
+    /// Turns from now on wait at the gate until [`Fake::open`].
+    fn hold(&self) {
+        *self.held.lock() = true;
+    }
+
+    fn open(&self) {
+        *self.held.lock() = false;
+        self.gate.notify_waiters();
+    }
+
+    fn inputs(&self) -> Vec<String> {
+        self.inputs.lock().clone()
+    }
+}
+
+#[async_trait]
+impl Hands for Fake {
+    async fn ready(&self) {}
+
+    fn conversing(&self, _: &Conversation) -> Option<bool> {
+        Some(true)
+    }
+
+    fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {
+        Ok(self
+            .fleet
+            .lock()
+            .insert(c.id)
+            .then(|| Box::new(Claim(Arc::clone(&self.fleet), c.id)) as Box<dyn Send + Sync>))
+    }
+
+    async fn context(&self, _: &Conversation) -> Result<Value> {
+        Ok(self.context.lock().clone())
+    }
+
+    async fn kept_context(&self, _: &Conversation) -> Result<Option<Value>> {
+        Ok(self.kept.lock().clone())
+    }
+
+    async fn keep_context(&self, _: &Conversation, mark: &Value) -> Result<()> {
+        *self.kept.lock() = Some(mark.clone());
+        Ok(())
+    }
+
+    async fn run(&self, _: &Conversation, input: &str) -> Ended {
+        self.inputs.lock().push(input.to_string());
+        let gate = self.gate.notified();
+        self.began.notify_waiters();
+        if *self.held.lock() {
+            gate.await;
+        }
+        match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
+            Turn::Kept => Ended::Kept {
+                took: self.follow_ups.lock().drain(..).collect(),
+            },
+            Turn::Compacted => {
+                self.context.lock()["compactions"] = json!(1);
+                Ended::Kept {
+                    took: self.follow_ups.lock().drain(..).collect(),
+                }
+            }
+            Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
+            Turn::Stopped => Ended::Stopped,
+        }
+    }
+
+    async fn follow_up(&self, _: &Conversation, text: String, external_id: String) -> bool {
+        if self.mid_run {
+            self.followed.lock().push(text);
+            self.follow_ups.lock().push(external_id);
+        }
+        self.mid_run
+    }
+
+    async fn say(&self, _: &Conversation, text: String) {
+        self.said.lock().push(text);
+    }
+
+    fn timezone(&self) -> Tz {
+        chrono_tz::UTC
+    }
+}
+
+fn runner(store: &Arc<dyn BossStore>, fake: &Arc<Fake>) -> Arc<Runner> {
+    Runner::new(
+        Arc::clone(fake) as Arc<dyn Hands>,
+        Bosses {
+            store: Arc::clone(store),
+            bus: Arc::new(LocalBus::default()),
+        },
+    )
+}
+
+async fn conversation(store: &dyn BossStore) -> Conversation {
+    store
+        .ensure(Uuid::new_v4(), &BossKey::main("desk", Uuid::new_v4().to_string()))
+        .await
+        .unwrap()
+}
+
+async fn notice(store: &dyn BossStore, c: &Conversation, text: &str) -> i64 {
+    store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::TurnEnd,
+            source: "desk".into(),
+            about: None,
+            dedupe: text.into(),
+            text: text.into(),
+            at: Utc::now(),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Runs `woken` in the background and waits for its turn to begin.
+async fn begun(r: &Arc<Runner>, fake: &Fake, c: &Conversation) -> tokio::task::JoinHandle<()> {
+    let began = fake.began.notified();
+    let (r, id) = (Arc::clone(r), c.id);
+    let task = tokio::spawn(async move { r.woken(id).await.unwrap() });
+    began.await;
+    task
+}
+
+pub(super) async fn notices_are_given_oldest_first_and_done_once_kept(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    for text in ["first", "second", "third"] {
+        notice(store.as_ref(), &c, text).await;
+    }
+    r.woken(c.id).await.unwrap();
+
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 1, "one turn holds them all");
+    let said = &inputs[0];
+    assert!(said.starts_with(crate::desk_surface::CHECK_IN), "{said}");
+    assert!(said.contains("[Your work list, whole"), "a first turn is given its list: {said}");
+    let at = |t: &str| said.find(t).unwrap();
+    assert!(at("1. ") < at("first") && at("first") < at("second") && at("second") < at("third"));
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty(), "all done");
+    assert!(!said.contains("(again"), "{said}");
+}
+
+pub(super) async fn what_arrives_mid_run_goes_into_the_running_turn(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    notice(store.as_ref(), &c, "PR #618 is green.").await;
+    r.woken(c.id).await.unwrap();
+    let followed = fake.followed.lock().clone();
+    assert_eq!(followed.len(), 1);
+    assert!(followed[0].contains("PR #618 is green."), "{followed:?}");
+    fake.open();
+    task.await.unwrap();
+
+    assert_eq!(fake.inputs().len(), 1, "no second turn: it was taken mid-run");
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn a_codex_boss_is_given_what_came_mid_run_once_its_run_ends(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, false, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    notice(store.as_ref(), &c, "PR #618 is green.").await;
+    r.woken(c.id).await.unwrap();
+    assert!(
+        store.pending(c.id, 10).await.unwrap().len() == 1,
+        "it waits, pending, for the run to end"
+    );
+    fake.open();
+    task.await.unwrap();
+
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 2, "the next turn has it");
+    assert!(inputs[1].contains("PR #618 is green."), "{}", inputs[1]);
+    assert!(!inputs[1].contains("(again"), "never given before: {}", inputs[1]);
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn two_replicas_run_one_turn_and_give_no_notice_twice(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let (one, two) = (Fake::new(&fleet, true, []), Fake::new(&fleet, true, []));
+    let (a, b) = (runner(&store, &one), runner(&store, &two));
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    one.hold();
+    let task = begun(&a, &one, &c).await;
+    notice(store.as_ref(), &c, "Ticket 2 finished.").await;
+    b.woken(c.id).await.unwrap();
+    assert!(two.inputs().is_empty(), "the other replica runs no turn");
+    a.woken(c.id).await.unwrap();
+    one.open();
+    task.await.unwrap();
+    b.woken(c.id).await.unwrap();
+
+    assert_eq!(one.inputs().len(), 1);
+    assert!(two.inputs().is_empty());
+    let given: Vec<String> = one
+        .inputs()
+        .into_iter()
+        .chain(one.followed.lock().clone())
+        .collect();
+    for ticket in ["Ticket 1 finished.", "Ticket 2 finished."] {
+        let times: usize = given.iter().map(|t| t.matches(ticket).count()).sum();
+        assert_eq!(times, 1, "{ticket} given once: {given:?}");
+    }
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn a_turn_lost_with_its_replica_is_given_again_said_so(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let (lost, next) = (Fake::new(&fleet, true, []), Fake::new(&fleet, true, []));
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    lost.hold();
+    let a = runner(&store, &lost);
+    let task = begun(&a, &lost, &c).await;
+    task.abort();
+    let _ = task.await;
+    assert!(
+        store.pending(c.id, 10).await.unwrap().is_empty(),
+        "given to the turn that was lost"
+    );
+
+    runner(&store, &next).woken(c.id).await.unwrap();
+    let inputs = next.inputs();
+    assert_eq!(inputs.len(), 1, "the plan goes on on the replica that took it");
+    assert!(inputs[0].contains("(again: you may have seen this"), "{}", inputs[0]);
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn stop_pauses_and_keeps_the_notices_until_the_person_speaks(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Stopped]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+    let paused = store.conversation(c.id).await.unwrap().unwrap().pause;
+    assert_eq!(paused.map(|p| p.why), Some(PauseWhy::Stop));
+    notice(store.as_ref(), &c, "Ticket 2 finished.").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1, "a stopped conversation runs no turn");
+    assert_eq!(store.pending(c.id, 10).await.unwrap().len(), 2, "they wait");
+
+    let bosses = Bosses {
+        store: Arc::clone(&store),
+        bus: Arc::new(LocalBus::default()),
+    };
+    super::super::conversation::person_spoke(&bosses, &c.key)
+        .await
+        .unwrap();
+    r.woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[1].contains("Ticket 1") && inputs[1].contains("Ticket 2"));
+    assert!(store.conversation(c.id).await.unwrap().unwrap().pause.is_none());
+}
+
+pub(super) async fn the_list_is_given_again_after_a_compaction_only(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Kept, Turn::Compacted, Turn::Kept, Turn::Kept]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    for n in 1..=4 {
+        notice(store.as_ref(), &c, &format!("Ticket {n} finished.")).await;
+        r.woken(c.id).await.unwrap();
+    }
+    let regiven: Vec<bool> = fake
+        .inputs()
+        .iter()
+        .map(|i| i.contains("[Your work list, whole"))
+        .collect();
+    assert_eq!(
+        regiven,
+        [true, false, true, false],
+        "first, then after the turn that compacted, and once"
+    );
+}
+
+pub(super) async fn failing_turns_back_off_say_so_once_and_say_when_back(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Failed, Turn::Failed, Turn::Failed]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    for n in 1..=3 {
+        r.woken(c.id).await.unwrap();
+        let now = store.conversation(c.id).await.unwrap().unwrap();
+        let pause = now.pause.unwrap();
+        assert_eq!(pause.why, PauseWhy::Failing);
+        assert!(pause.until.unwrap() > Utc::now(), "a wait before the next try");
+        assert_eq!(now.failures, n);
+        r.woken(c.id).await.unwrap();
+        assert_eq!(fake.inputs().len(), n as usize, "nothing runs while it waits");
+        store.resume(c.id, &[PauseWhy::Failing]).await.unwrap();
+    }
+    assert_eq!(
+        fake.said.lock().clone(),
+        ["I'm failing to run: the plan's limit was reached"]
+    );
+    assert_eq!(store.pending(c.id, 10).await.unwrap().len(), 1, "still owed");
+
+    r.woken(c.id).await.unwrap();
+    assert!(fake.inputs()[3].contains("(again"), "it may have been seen");
+    assert_eq!(fake.said.lock().last().unwrap(), "Back: I'm running again.");
+    assert_eq!(store.conversation(c.id).await.unwrap().unwrap().failures, 0);
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+#[test]
+fn the_wait_doubles_to_its_most() {
+    assert_eq!(backoff(1), SWEEP);
+    assert_eq!(backoff(2), SWEEP * 2);
+    assert_eq!(backoff(30), MOST_BACKOFF);
+}
+
+macro_rules! contract {
+    ($($name:ident),+ $(,)?) => {
+        mod memory {
+            use super::*;
+            $(
+                #[tokio::test]
+                async fn $name() {
+                    super::$name(Arc::new(MemoryBossStore::default())).await;
+                }
+            )+
+        }
+
+        #[cfg(feature = "postgres")]
+        mod postgres {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            use workforce_postgres::test_support::with_test_pool;
+
+            use super::*;
+            use crate::boss::store::postgres::PostgresBossStore;
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn postgres_runs_the_conversations() {
+                let ran = Arc::new(AtomicBool::new(false));
+                let reached = Arc::clone(&ran);
+                with_test_pool(PostgresBossStore::build_pool, |pool| async move {
+                    let store: Arc<dyn BossStore> =
+                        Arc::new(PostgresBossStore::with_pool(pool).await.expect("store"));
+                    $( super::$name(Arc::clone(&store)).await; )+
+                    reached.store(true, Ordering::SeqCst);
+                })
+                .await;
+                assert!(
+                    ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
+                    "the Postgres test body ran"
+                );
+            }
+        }
+    };
+}
+
+contract!(
+    notices_are_given_oldest_first_and_done_once_kept,
+    what_arrives_mid_run_goes_into_the_running_turn,
+    a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,
+    two_replicas_run_one_turn_and_give_no_notice_twice,
+    a_turn_lost_with_its_replica_is_given_again_said_so,
+    stop_pauses_and_keeps_the_notices_until_the_person_speaks,
+    the_list_is_given_again_after_a_compaction_only,
+    failing_turns_back_off_say_so_once_and_say_when_back,
+);

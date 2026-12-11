@@ -244,6 +244,9 @@ impl CrewHub {
     /// Tells `boss`'s oversight conversation with `person` of `notice`; its
     /// turn starts now unless one runs, or it is held.
     pub(super) fn notify(self: &Arc<Self>, boss: &str, person: &str, notice: Notice) {
+        if !self.runs_classic(boss) {
+            return;
+        }
         let key = (boss.to_string(), person.to_string());
         let start = {
             let mut all = self.notices.0.lock();
@@ -264,6 +267,7 @@ impl CrewHub {
             all.retain(|_, q| {
                 !q.pending.is_empty() || q.running || q.last_turn.is_some() || q.hold.is_some()
             });
+            all.retain(|(boss, _), _| self.runs_classic(boss));
             all.iter_mut()
                 .filter_map(|(k, q)| claim(q).then(|| k.clone()))
                 .collect()

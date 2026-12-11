@@ -2088,7 +2088,7 @@ impl CrewHub {
                 return;
             }
         };
-        for s in plans {
+        for s in plans.into_iter().filter(|s| self.runs_classic(&s.plan.boss)) {
             self.close_if_finished(&s).await;
             self.run_plan(s.plan).await;
         }

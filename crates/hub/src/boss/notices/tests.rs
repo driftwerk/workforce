@@ -14,6 +14,7 @@ use workforce_postgres::PostgresPool;
 
 use super::*;
 use crate::boss::store::postgres::PostgresBossStore;
+use crate::boss::BossKey;
 use crate::desk_crew::tests::{eventually, hook, hook_url, new_session, overseeing, PERSON};
 
 const BOSS: &str = "desk";

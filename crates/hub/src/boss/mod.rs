@@ -2,8 +2,20 @@
 
 pub mod bus;
 #[cfg(feature = "postgres")]
+pub(crate) mod conversation;
+#[cfg(feature = "postgres")]
+pub(crate) mod hands;
+pub mod inbox;
+#[cfg(feature = "postgres")]
 pub mod notices;
+#[cfg(feature = "postgres")]
+pub mod prompt;
+#[cfg(feature = "postgres")]
+pub(crate) mod runner;
 pub mod store;
+#[cfg(feature = "postgres")]
+pub(crate) mod tools;
+pub mod transcript;
 #[cfg(feature = "postgres")]
 pub mod watch;
 pub mod work;

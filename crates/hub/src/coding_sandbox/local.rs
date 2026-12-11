@@ -97,6 +97,7 @@ impl SandboxLauncher for LocalLauncher {
             hub_tools: self.mcp.hub_tools(),
             runner: self.setup.runner.clone(),
             env: self.setup.env.clone(),
+            home: hub_home(),
         }))
     }
 
@@ -130,6 +131,13 @@ struct LocalSandbox {
     /// the environment setup and rounds share.
     runner: Option<RunnerEndpoint>,
     env: Vec<(String, String)>,
+    /// The hub's own home, which its CLI runs with
+    /// ([`claude_code::inherited_toolchain_env`]).
+    home: PathBuf,
+}
+
+fn hub_home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
 /// A workspace materialised by someone else (a workflow worktree) as a
@@ -146,6 +154,7 @@ pub fn adopt_workdir(
         hub_tools,
         runner,
         env: claude_code::inherited_toolchain_env(),
+        home: hub_home(),
     })
 }
 
@@ -303,10 +312,8 @@ impl CodingSandbox for LocalSandbox {
         None
     }
 
-    /// The hub's own: its CLI runs with the hub's home
-    /// ([`claude_code::inherited_toolchain_env`]).
     fn home(&self) -> PathBuf {
-        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+        self.home.clone()
     }
 
     async fn size_of(&self, path: &Path) -> Result<Option<u64>> {
@@ -437,6 +444,79 @@ mod tests {
             std::fs::read_to_string(workdir.join("src/main.rs")).unwrap(),
             "fn main() {}"
         );
+    }
+
+    /// A boss conversation's transcript goes in and out of Claude Code's
+    /// folder in the home whole, and nothing else of the home is reached.
+    #[tokio::test]
+    async fn a_transcript_is_read_and_written_whole_in_the_home_and_only_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workdir, home) = (root.join("work/at-1"), root.join("home"));
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".profile"), "secret").unwrap();
+        let sandbox = LocalSandbox {
+            workdir,
+            setup: Vec::new(),
+            fresh: true,
+            hub_tools: Vec::new(),
+            runner: None,
+            env: Vec::new(),
+            home: home.clone(),
+        };
+        let path = home.join(".claude/projects/-work-at-1/abc.jsonl");
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+
+        assert_eq!(sandbox.size_of(&path).await.unwrap(), None);
+        assert_eq!(sandbox.read_bytes(&path, 10).await.unwrap(), None);
+        sandbox.write_bytes(&path, &bytes).await.unwrap();
+        assert_eq!(sandbox.size_of(&path).await.unwrap(), Some(bytes.len() as u64));
+        assert_eq!(
+            sandbox.read_bytes(&path, bytes.len()).await.unwrap(),
+            Some(bytes.clone())
+        );
+        assert!(sandbox.read_bytes(&path, 10).await.is_err(), "past its most");
+        assert!(sandbox.read_bytes(&home.join(".profile"), 100).await.is_err());
+        assert!(sandbox.write_bytes(&home.join(".profile"), b"x").await.is_err());
+        assert_eq!(std::fs::read_to_string(home.join(".profile")).unwrap(), "secret");
+    }
+
+    /// Through the sandbox's own commands, as a remote worker's are run:
+    /// in chunks, whole, and moved into place only once all of it is there.
+    #[tokio::test]
+    async fn a_transcript_goes_through_the_sandbox_s_commands_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workdir, home) = (root.join("work/at-1"), root.join("home"));
+        std::fs::create_dir_all(&workdir).unwrap();
+        let sandbox = LocalSandbox {
+            workdir,
+            setup: Vec::new(),
+            fresh: true,
+            hub_tools: Vec::new(),
+            runner: None,
+            env: Vec::new(),
+            home: home.clone(),
+        };
+        let path = home.join(".claude/projects/-work-at-1/abc.jsonl");
+        let bytes: Vec<u8> = (0..(super::super::WRITE_CHUNK as u32 + 777))
+            .map(|i| (i % 253) as u8)
+            .collect();
+
+        assert_eq!(super::super::size_by_exec(&sandbox, &path).await.unwrap(), None);
+        super::super::write_by_exec(&sandbox, &path, &bytes).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            super::super::read_by_exec(&sandbox, &path, bytes.len())
+                .await
+                .unwrap(),
+            Some(bytes.clone())
+        );
+        assert!(super::super::read_by_exec(&sandbox, &path, 10).await.is_err());
+        assert!(super::super::write_by_exec(&sandbox, Path::new("/etc/x"), b"x")
+            .await
+            .is_err());
     }
 
     #[tokio::test]

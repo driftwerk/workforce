@@ -30,7 +30,7 @@ use workforce_desk::model::{PendingApproval, SessionView};
 use super::store::postgres::record_in;
 use super::store::{NewNotice, NoticeKind};
 use super::bus::BossBus;
-use super::{BossKey, BossStore};
+use super::BossStore;
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
 
@@ -69,10 +69,9 @@ impl DeskNotices {
         service: &AgentService,
         o: &Oversight,
     ) -> Result<Option<Uuid>> {
-        let Some(person) = crew.person(Some(service)) else {
+        let Some(key) = super::conversation::key_of(crew, service, o) else {
             return Ok(None);
         };
-        let key = BossKey::of(service.agent_id.as_str(), person, &o.scope);
         Ok(self.store.find(&key).await?.map(|c| c.id))
     }
 }

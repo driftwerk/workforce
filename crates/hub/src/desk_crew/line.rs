@@ -561,6 +561,10 @@ impl CrewHub {
                 .await;
             return LineTurn::None;
         };
+        // A boss that runs as one conversation has it as notices.
+        if o.runtime != workforce_common::oversight::Runtime::Classic {
+            return LineTurn::None;
+        }
         // Held by Desk's breaker, it takes no turns: what its session asks
         // goes straight to the person, saying why, and its turn's end waits
         // for no one.
