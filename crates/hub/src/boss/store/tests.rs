@@ -282,34 +282,41 @@ pub(super) async fn asks(store: &dyn BossStore) {
     assert_eq!(open().await, [a, b], "its asks alone, oldest first");
     assert_eq!(store.open_asks(c, 1).await.unwrap()[0].seq, a);
 
-    assert!(store.mark_waited(c, a, true).await.unwrap());
+    let now = Utc::now();
+    assert!(store.claim_ask(c, a, now).await.unwrap());
     assert!(
-        !store.mark_waited(c, a, true).await.unwrap(),
-        "looked past once"
+        !store.claim_ask(c, a, now - minutes(1)).await.unwrap(),
+        "claimed by one replica"
     );
-    assert!(!store.mark_waited(other, b, true).await.unwrap());
+    assert!(!store.claim_ask(other, b, now).await.unwrap());
     assert!(
-        !store.mark_waited(c, ended, true).await.unwrap(),
-        "only a question is waited on"
+        !store.claim_ask(c, ended, now).await.unwrap(),
+        "only a question is claimed"
+    );
+    assert_eq!(open().await, [a, b], "claimed, not yet looked past");
+    assert!(
+        store
+            .claim_ask(c, a, Utc::now() + minutes(1))
+            .await
+            .unwrap(),
+        "a claim lapses"
+    );
+
+    assert!(store.mark_waited(c, a).await.unwrap());
+    assert!(!store.mark_waited(c, a).await.unwrap(), "looked past once");
+    assert!(!store.mark_waited(c, ended).await.unwrap());
+    assert!(
+        !store
+            .claim_ask(c, a, Utc::now() + minutes(1))
+            .await
+            .unwrap(),
+        "looked past, never claimed again"
     );
     assert_eq!(open().await, [b]);
     let marked = store.pending(c, 40).await.unwrap();
-    assert!(marked
-        .iter()
-        .find(|n| n.seq == a)
-        .unwrap()
-        .waited_at
-        .is_some());
-    assert!(marked
-        .iter()
-        .find(|n| n.seq == b)
-        .unwrap()
-        .waited_at
-        .is_none());
-
-    assert!(store.mark_waited(c, a, false).await.unwrap());
-    assert!(!store.mark_waited(c, a, false).await.unwrap());
-    assert_eq!(open().await, [a, b], "looked at again");
+    let of = |seq: i64| marked.iter().find(|n| n.seq == seq).unwrap();
+    assert!(of(a).waited_at.is_some() && of(a).wait_claimed_at.is_some());
+    assert!(of(b).waited_at.is_none() && of(b).wait_claimed_at.is_none());
 }
 
 pub(super) async fn inbox(store: &dyn BossStore) {

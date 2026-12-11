@@ -63,6 +63,7 @@ impl Rows {
                 done_at: None,
                 note: None,
                 waited_at: None,
+                wait_claimed_at: None,
             },
         );
         Ok(Some(self.seq))
@@ -444,7 +445,12 @@ impl BossStore for MemoryBossStore {
             .collect())
     }
 
-    async fn mark_waited(&self, conversation: Uuid, seq: i64, waited: bool) -> Result<bool> {
+    async fn claim_ask(
+        &self,
+        conversation: Uuid,
+        seq: i64,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<bool> {
         let now = Utc::now();
         Ok(self
             .rows
@@ -453,9 +459,21 @@ impl BossStore for MemoryBossStore {
             .find(|n| {
                 n.seq == seq
                     && n.notice.kind == NoticeKind::Asked
-                    && n.waited_at.is_none() == waited
+                    && n.waited_at.is_none()
+                    && n.wait_claimed_at.is_none_or(|at| at < lapsed_before)
             })
-            .map(|n| n.waited_at = waited.then_some(now))
+            .map(|n| n.wait_claimed_at = Some(now))
+            .is_some())
+    }
+
+    async fn mark_waited(&self, conversation: Uuid, seq: i64) -> Result<bool> {
+        let now = Utc::now();
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .find(|n| n.seq == seq && n.notice.kind == NoticeKind::Asked && n.waited_at.is_none())
+            .map(|n| n.waited_at = Some(now))
             .is_some())
     }
 

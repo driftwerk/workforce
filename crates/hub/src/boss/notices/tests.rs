@@ -1145,28 +1145,29 @@ fn only_a_running_session_mid_turn_on_nothing_it_started_goes_quiet() {
     assert!(!quiet::gone_quiet(&gone, now, quiet), "it doesn't run");
 }
 
-/// A question not yet the boss's is kept only so long: past its patience
-/// it is looked past, and what is settled or waiting is as it was.
+/// A question not yet the boss's waits only so long: past its patience
+/// it is the person's all the same, and what is settled or waiting is as
+/// it was.
 #[test]
-fn a_question_not_yet_the_bosss_is_kept_only_its_patience() {
+fn a_question_not_yet_the_bosss_waits_only_its_patience() {
     use crate::desk_crew::Unanswered;
     use unanswered::outwaited;
     let patience = chrono::Duration::minutes(61);
     let within = chrono::Duration::minutes(60);
     assert_eq!(
-        outwaited(Unanswered::<()>::NotYet, within, patience),
-        Unanswered::NotYet
+        outwaited(Unanswered::NotYet(7), within, patience),
+        Unanswered::NotYet(7)
     );
     assert_eq!(
-        outwaited(Unanswered::<()>::NotYet, patience, patience),
-        Unanswered::Settled
+        outwaited(Unanswered::NotYet(7), patience, patience),
+        Unanswered::Waiting(7)
     );
     assert_eq!(
         outwaited(Unanswered::Waiting(7), patience, patience),
         Unanswered::Waiting(7)
     );
     assert_eq!(
-        outwaited(Unanswered::<()>::Settled, within, patience),
+        outwaited(Unanswered::<()>::Settled, patience, patience),
         Unanswered::Settled
     );
 }
@@ -1626,4 +1627,130 @@ async fn the_classic_look_for_silent_waits_leaves_a_conversing_boss_alone() {
         })
         .await;
     }
+}
+
+/// Its boss's patience past the bound for a question not yet its, past.
+const PAST_THE_PATIENCE: std::time::Duration = std::time::Duration::from_millis(7_200);
+
+/// A session that stopped on a question to its boss, its turn over.
+async fn stopped_on(
+    d: &workforce_desk::Desk,
+    dir: &std::path::Path,
+    question: &str,
+) -> SessionView {
+    let s = new_session(d, dir, "acme-docs").await;
+    let url = hook_url(dir, s.id).await;
+    for hooked in [
+        json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": "Ship the release"}),
+        json!({"hook_event_name": "Stop", "last_assistant_message": format!("I built both.\n\n{question}")}),
+    ] {
+        hook(&url, hooked).await;
+    }
+    s
+}
+
+/// The waiting items open for the boss's sessions.
+async fn waits(d: &workforce_desk::Desk) -> Vec<workforce_desk::open_item::OpenItem> {
+    d.store()
+        .items_not_closed(Some(BOSS))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.dedupe_key.starts_with("waiting:"))
+        .collect()
+}
+
+/// A replica that stopped between claiming a question and giving it loses
+/// it to no one: its claim lapses, the other gives it once, and giving it
+/// again gives nothing new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_claimed_by_a_replica_that_stopped_is_given_once_by_another() {
+    with_replicas(|pool, [one, two]| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &one, FOLLOWING).await;
+        let question = "Deploy main or release/4.2?";
+        let s = stopped_on(&d, dir.path(), question).await;
+        eventually("the question told", async || {
+            notices(&one, conversation)
+                .await
+                .into_iter()
+                .any(|n| n.kind == NoticeKind::Asked)
+                .then_some(())
+        })
+        .await;
+        let [n] = one
+            .open_asks(conversation, 10)
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        assert!(two
+            .claim_ask(conversation, n.seq, Utc::now())
+            .await
+            .unwrap());
+
+        let swept = crew.conversation_notices().unwrap();
+        swept.sweep().await;
+        assert_eq!(waits(&d).await, Vec::new(), "the other replica holds it");
+
+        tokio::time::sleep(minutes(6)).await;
+        swept.sweep().await;
+        swept.sweep().await;
+        let [given] = waits(&d).await.try_into().unwrap();
+        assert_eq!(given.session, Some(s.id));
+        assert_eq!(one.open_asks(conversation, 10).await.unwrap(), Vec::new());
+
+        let view = d.view(s.id).unwrap();
+        let q = ItemQuestion {
+            text: question.into(),
+            options: None,
+        };
+        crew.give_question_to_person(BOSS, &view, q, n.notice.at, "again".into())
+            .await
+            .unwrap();
+        assert_eq!(waits(&d).await, vec![given]);
+        assert_eq!(posted(&crew, "acme-docs waits on a decision"), 1);
+    })
+    .await;
+}
+
+/// A question whose session is out of reach isn't dropped while the person
+/// is away: past its patience it is theirs, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_whose_session_is_out_of_reach_goes_to_the_person_past_its_patience() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
+        let s = stopped_on(&d, dir.path(), "Deploy main or release/4.2?").await;
+        eventually("the question told", async || {
+            notices(&store, conversation)
+                .await
+                .into_iter()
+                .any(|n| n.kind == NoticeKind::Asked)
+                .then_some(())
+        })
+        .await;
+        d.stop(s.id, None).unwrap();
+        eventually("it to stop", async || {
+            (!d.view(s.id).unwrap().live).then_some(())
+        })
+        .await;
+
+        let swept = crew.conversation_notices().unwrap();
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        swept.sweep().await;
+        assert_eq!(waits(&d).await, Vec::new(), "not yet the boss's");
+        assert_eq!(store.open_asks(conversation, 10).await.unwrap().len(), 1);
+
+        tokio::time::sleep(PAST_THE_PATIENCE).await;
+        swept.sweep().await;
+        swept.sweep().await;
+        let [given] = waits(&d).await.try_into().unwrap();
+        assert_eq!(given.session, Some(s.id));
+        assert_eq!(posted(&crew, "acme-docs waits on a decision"), 1);
+        assert_eq!(store.open_asks(conversation, 10).await.unwrap(), Vec::new());
+    })
+    .await;
 }

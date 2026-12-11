@@ -6,25 +6,28 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_common::oversight::Oversight;
-use workforce_desk::board::TicketState;
+use workforce_desk::board::{Board, TicketState};
 use workforce_desk::model::{SessionState, SessionView};
 use workforce_desk::sight::lasted;
 use workforce_desk::{TicketQuery, TicketView};
 
-use super::{about_session, from_session, named, named_as, quoted, ticket_of, Draft};
+use super::{about_session, from_session, named, named_as, quoted, ticket_of, Draft, Listener};
 use crate::boss::store::NoticeKind;
 use crate::desk_crew::CrewHub;
 
-/// What the boss `agent`, overseeing as `o`, is told has gone quiet now.
-pub(super) async fn drafts(crew: &CrewHub, agent: &str, o: &Oversight) -> Vec<Draft> {
+/// The tickets in Doing, board by board, read once a sweep for every boss.
+pub(super) type Doing = Vec<(Board, Vec<TicketView>)>;
+
+/// What the boss `agent`, overseeing as `o`, is told has gone quiet now,
+/// of its sessions and of the tickets in `doing`.
+pub(super) fn drafts(crew: &CrewHub, agent: &str, o: &Oversight, doing: &Doing) -> Vec<Draft> {
     if o.wake.quiet_minutes == 0 {
         return Vec::new();
     }
     let quiet = crew.minutes(o.wake.quiet_minutes);
     let now = Utc::now();
     let tz = crew.desk().timezone();
-    let mut drafts: Vec<Draft> = crew
-        .desk()
+    crew.desk()
         .list()
         .iter()
         .filter(|v| crew.runs(v.id, agent) && gone_quiet(v, now, quiet))
@@ -33,9 +36,45 @@ pub(super) async fn drafts(crew: &CrewHub, agent: &str, o: &Oversight) -> Vec<Dr
             let seen = glance.as_of.map(|_| glance.line(tz, now));
             quiet_session(v, seen.as_deref(), now)
         })
-        .collect();
-    drafts.extend(orphaned(crew, o, now, quiet).await);
-    drafts
+        .chain(orphaned(crew, o, doing, now, quiet))
+        .collect()
+}
+
+/// The tickets in Doing on every board, when a boss of `listeners` is
+/// told of quiet: none read otherwise.
+pub(super) async fn doing(crew: &CrewHub, listeners: &[Listener]) -> Doing {
+    if listeners
+        .iter()
+        .all(|l| l.oversight.wake.quiet_minutes == 0)
+    {
+        return Vec::new();
+    }
+    let boards = match crew.desk().boards().await {
+        Ok(boards) => boards,
+        Err(e) => {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "the boards couldn't be read for tickets left with no session"
+            );
+            return Vec::new();
+        }
+    };
+    let query = TicketQuery {
+        state: Some(TicketState::Doing),
+        ..TicketQuery::default()
+    };
+    let mut doing = Vec::new();
+    for b in boards {
+        match crew.desk().tickets(b.id, &query).await {
+            Ok(tickets) => doing.push((b, tickets)),
+            Err(e) => tracing::warn!(
+                board = %b.id,
+                error = format!("{e:#}"),
+                "a board couldn't be read for tickets left with no session"
+            ),
+        }
+    }
+    doing
 }
 
 /// Whether `view` is mid-turn, waiting on nothing it started, and has shown
@@ -47,36 +86,21 @@ pub(super) fn gone_quiet(view: &SessionView, now: DateTime<Utc>, quiet: chrono::
         && now - view.updated_at >= quiet
 }
 
-/// The tickets in Doing on the boards `o`'s scope sees whose session hasn't
-/// run for `quiet` by `now`.
-async fn orphaned(
-    crew: &CrewHub,
+/// The tickets of `doing` on the boards `o`'s scope sees whose session
+/// hasn't run for `quiet` by `now`.
+fn orphaned<'a>(
+    crew: &'a CrewHub,
     o: &Oversight,
+    doing: &'a Doing,
     now: DateTime<Utc>,
     quiet: chrono::Duration,
-) -> Vec<Draft> {
+) -> impl Iterator<Item = Draft> + 'a {
     let seen = crew.desk().seen_by(&o.scope);
-    let boards = match crew.desk().boards().await {
-        Ok(boards) => boards,
-        Err(e) => {
-            tracing::warn!(error = %e, "the boards couldn't be read for tickets left with no session");
-            return Vec::new();
-        }
-    };
-    let doing = TicketQuery {
-        state: Some(TicketState::Doing),
-        ..TicketQuery::default()
-    };
-    let mut drafts = Vec::new();
-    for b in boards.iter().filter(|b| seen.sees(b.group.as_deref())) {
-        let tickets = match crew.desk().tickets(b.id, &doing).await {
-            Ok(tickets) => tickets,
-            Err(e) => {
-                tracing::warn!(board = %b.id, error = %e, "a board couldn't be read for tickets left with no session");
-                continue;
-            }
-        };
-        drafts.extend(tickets.iter().filter_map(|t| {
+    doing
+        .iter()
+        .filter(move |(b, _)| seen.sees(b.group.as_deref()))
+        .flat_map(|(_, tickets)| tickets)
+        .filter_map(move |t| {
             let session = t
                 .ticket
                 .session()
@@ -88,9 +112,7 @@ async fn orphaned(
                 .as_ref()
                 .map_or(t.ticket.state_at, |v| v.updated_at.max(t.ticket.state_at));
             (now - since >= quiet).then(|| orphan(t, session, label, since, now))
-        }));
-    }
-    drafts
+        })
 }
 
 /// The notice of `view`, quiet mid-turn at `now`, with what Desk sees in it

@@ -140,11 +140,13 @@ impl DeskNotices {
         let Some(crew) = self.crew.upgrade() else {
             return;
         };
-        for l in self.listeners(&crew).await {
-            for draft in quiet::drafts(&crew, &l.agent, &l.oversight).await {
+        let listeners = self.listeners(&crew).await;
+        let doing = quiet::doing(&crew, &listeners).await;
+        for l in &listeners {
+            for draft in quiet::drafts(&crew, &l.agent, &l.oversight, &doing) {
                 self.tell(draft.to(l.conversation)).await;
             }
-            unanswered::pass_on(&crew, self.store.as_ref(), &l).await;
+            unanswered::pass_on(&crew, self.store.as_ref(), l).await;
         }
     }
 

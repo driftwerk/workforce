@@ -231,6 +231,7 @@ fn notice_of(row: &Row) -> Result<Notice> {
         done_at: row.try_get("done_at")?,
         note: row.try_get("note")?,
         waited_at: row.try_get("waited_at")?,
+        wait_claimed_at: row.try_get("wait_claimed_at")?,
     })
 }
 
@@ -639,13 +640,31 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
-    async fn mark_waited(&self, conversation: Uuid, seq: i64, waited: bool) -> Result<bool> {
+    async fn claim_ask(
+        &self,
+        conversation: Uuid,
+        seq: i64,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<bool> {
         Ok(self
             .changed(
-                "UPDATE inbox SET waited_at = CASE WHEN $3 THEN now() END \
+                "UPDATE inbox SET wait_claimed_at = now() \
                  WHERE conversation = $1 AND seq = $2 AND kind = 'asked' \
-                 AND (waited_at IS NULL) = $3",
-                &[&conversation, &seq, &waited],
+                 AND waited_at IS NULL \
+                 AND (wait_claimed_at IS NULL OR wait_claimed_at < $3)",
+                &[&conversation, &seq, &lapsed_before],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn mark_waited(&self, conversation: Uuid, seq: i64) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE inbox SET waited_at = now() \
+                 WHERE conversation = $1 AND seq = $2 AND kind = 'asked' \
+                 AND waited_at IS NULL",
+                &[&conversation, &seq],
             )
             .await?
             == 1)

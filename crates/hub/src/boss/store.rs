@@ -168,6 +168,9 @@ pub struct Notice {
     /// When the hub looked past it, as a question waiting on the boss
     /// ([`BossStore::mark_waited`]).
     pub waited_at: Option<DateTime<Utc>>,
+    /// When a replica last claimed it to give it to the person
+    /// ([`BossStore::claim_ask`]).
+    pub wait_claimed_at: Option<DateTime<Utc>>,
 }
 
 text_enum!(WatchKind {
@@ -412,10 +415,18 @@ pub trait BossStore: Send + Sync {
     /// Up to `limit` of its `asked` notices the hub hasn't looked past yet,
     /// oldest first.
     async fn open_asks(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>>;
-    /// Marks its `asked` notice `seq` looked past, or with `waited` false
-    /// not again; whether this call changed it, so of every replica marking
-    /// one only one is told it did.
-    async fn mark_waited(&self, conversation: Uuid, seq: i64, waited: bool) -> Result<bool>;
+    /// Claims its `asked` notice `seq`, not looked past and claimed by no
+    /// replica since `lapsed_before`, to give it to the person; whether
+    /// this call claimed it, so of every replica claiming one only one is
+    /// told it did.
+    async fn claim_ask(
+        &self,
+        conversation: Uuid,
+        seq: i64,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<bool>;
+    /// Marks its `asked` notice `seq` looked past; whether this call did.
+    async fn mark_waited(&self, conversation: Uuid, seq: i64) -> Result<bool>;
     /// Leaves every notice not done done, with `note`.
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
     /// Deletes the notices done, and the watches ended, before `before`.
