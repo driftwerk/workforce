@@ -6,6 +6,8 @@ pub(crate) mod conversation;
 #[cfg(feature = "postgres")]
 pub(crate) mod hands;
 pub mod inbox;
+#[cfg(feature = "postgres")]
+pub mod limit;
 pub mod newer_word;
 #[cfg(feature = "postgres")]
 pub mod notices;

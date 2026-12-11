@@ -53,6 +53,11 @@ pub trait Ceilings: Send + Sync {
     fn plan_pause_at(&self) -> Option<f64> {
         None
     }
+    /// The person's own "Keep coordinating past my background limit", in
+    /// place of `[budget.plan] coordinate_past`, when they set it.
+    fn plan_coordinate_past(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// What [`Ceilings::stand`] decides.
@@ -225,6 +230,14 @@ impl CostGovernor {
             .unwrap_or_else(|| self.cfg.plan.pause_at())
     }
 
+    /// Whether a boss's coordination goes on past the plan threshold: the
+    /// person's own setting when they set one, else `[budget.plan]`'s.
+    pub fn coordinates_past(&self) -> bool {
+        self.ceilings()
+            .and_then(|c| c.plan_coordinate_past())
+            .unwrap_or(self.cfg.plan.coordinate_past)
+    }
+
     /// [`Self::plan_pause_at`], while the plan guard is on.
     pub fn plan_threshold(&self) -> Option<f64> {
         self.cfg.plan.enabled.then(|| self.plan_pause_at())
@@ -295,35 +308,49 @@ impl CostGovernor {
         if budgets.is_empty() && held.is_none() {
             return Admission::Proceed;
         }
-        let now = Utc::now();
-        let mut standings = Vec::with_capacity(budgets.len());
-        for b in &budgets {
-            match self.used_since(agent_id, b.period, now) {
-                Ok((usd, tokens)) => {
-                    let used = match b.unit {
-                        Unit::Usd => usd,
-                        Unit::Tokens => tokens as f64,
-                    };
-                    standings.push(budget::standing_of(
-                        b,
-                        used,
-                        budget::window_start(b.period, now, self.tz),
-                        budget::window_end(b.period, now, self.tz),
-                    ));
-                }
-                Err(e) => {
-                    warn!(error = %e, agent = %agent_id, "Agent use lookup failed — admitting turn");
-                    // What already holds it still does.
-                    return held.map_or(Admission::Proceed, Admission::Held);
-                }
+        let standings = match self.standings(agent_id, &budgets) {
+            Ok(standings) => standings,
+            Err(e) => {
+                warn!(error = %e, agent = %agent_id, "Agent use lookup failed — admitting turn");
+                // What already holds it still does.
+                return held.map_or(Admission::Proceed, Admission::Held);
             }
-        }
+        };
         // Stood every time, held or not: a hold lapses when its period ends.
         match ceilings.stand(agent_id, standings, preflight) {
             Verdict::Proceed => Admission::Proceed,
             Verdict::Warn(w) => Admission::Warn(w),
             Verdict::Held(why) => Admission::Held(why),
         }
+    }
+
+    /// Where `agent_id` stands on each of `budgets` now.
+    fn standings(&self, agent_id: &str, budgets: &[Budget]) -> eyre::Result<Vec<Standing>> {
+        let now = Utc::now();
+        budgets
+            .iter()
+            .map(|b| {
+                let (usd, tokens) = self.used_since(agent_id, b.period, now)?;
+                let used = match b.unit {
+                    Unit::Usd => usd,
+                    Unit::Tokens => tokens as f64,
+                };
+                Ok(budget::standing_of(
+                    b,
+                    used,
+                    budget::window_start(b.period, now, self.tz),
+                    budget::window_end(b.period, now, self.tz),
+                ))
+            })
+            .collect()
+    }
+
+    /// The person's budget of `agent_id`'s that is past its warning now,
+    /// the tightest when more are: read alone, nothing is stood on it.
+    pub fn budget_warning(&self, agent_id: &str) -> Option<Standing> {
+        let budgets = self.ceilings()?.budgets(agent_id);
+        let standings = self.standings(agent_id, &budgets).ok()?;
+        budget::tightest(standings).filter(|s| s.status != budget::Status::Under)
     }
 
     pub fn config(&self) -> &BudgetConfig {
@@ -443,12 +470,16 @@ impl CostGovernor {
         if let Some(work) = workforce_common::work_use::current() {
             use crate::hub_core::plan_guard::Verdict as Plan;
             // The threshold only holds work from starting: a run with a turn
-            // already admitted goes on (a runaway is still judged).
-            let threshold = if !preflight && workforce_common::work_use::underway() {
-                crate::hub_core::plan_guard::NEVER_PAUSES
-            } else {
-                self.plan_pause_at()
-            };
+            // already admitted goes on, and so does a boss's coordination
+            // while the person lets it (a runaway is still judged).
+            let coordinating = work.class == workforce_common::work_use::WorkClass::Coordination
+                && self.coordinates_past();
+            let threshold =
+                if coordinating || (!preflight && workforce_common::work_use::underway()) {
+                    crate::hub_core::plan_guard::NEVER_PAUSES
+                } else {
+                    self.plan_pause_at()
+                };
             match self
                 .plan_guard
                 .check(&self.cfg.plan, threshold, &work, on.login, Utc::now())
@@ -1078,6 +1109,55 @@ mod tests {
         fn plan_pause_at(&self) -> Option<f64> {
             Some(self.0)
         }
+    }
+
+    /// The person's "Keep coordinating past my background limit", as Desk
+    /// keeps it.
+    struct Coordinates(bool);
+
+    impl Ceilings for Coordinates {
+        fn budgets(&self, _: &str) -> Vec<Budget> {
+            Vec::new()
+        }
+        fn held(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn stand(&self, _: &str, _: Vec<Standing>, _: bool) -> Verdict {
+            Verdict::Proceed
+        }
+        fn plan_coordinate_past(&self) -> Option<bool> {
+            Some(self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bosss_coordination_goes_past_the_threshold_while_the_person_lets_it() {
+        let guard = Arc::new(PlanGuard::new());
+        let g = governor(cfg(), &[]).with_plan_guard(Arc::clone(&guard));
+        let login = plan_login();
+        let on = OnPlan {
+            login: Some(&login),
+        };
+        guard.observe(&login, &[weekly(96.0)], Utc::now());
+        let admitted = |work: workforce_common::work_use::Work| {
+            workforce_common::work_use::sync_within_opt(Some(work), || {
+                g.preflight_on("a", None, on)
+            })
+        };
+        let coordinating = workforce_common::work_use::Work::coordination("a", "p", "Atlas");
+        let own_turns = workforce_common::work_use::Work::boss("a", "p", "Atlas");
+        assert!(g.coordinates_past(), "on by default");
+        assert_eq!(admitted(coordinating.clone()), Admission::Proceed);
+        assert!(matches!(admitted(own_turns.clone()), Admission::Waits(_)));
+        g.use_ceilings(Arc::new(Coordinates(false)));
+        assert!(!g.coordinates_past());
+        assert!(matches!(
+            admitted(coordinating.clone()),
+            Admission::Waits(_)
+        ));
+        g.use_ceilings(Arc::new(Coordinates(true)));
+        assert_eq!(admitted(coordinating), Admission::Proceed);
+        assert!(matches!(admitted(own_turns), Admission::Waits(_)));
     }
 
     #[tokio::test]
