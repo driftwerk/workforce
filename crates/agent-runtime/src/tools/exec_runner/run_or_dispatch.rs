@@ -71,7 +71,7 @@ pub async fn run_or_dispatch(
             consume(|sink| dispatch_exec(endpoint, req, sink, CancellationToken::new(), None))
                 .await?
         }
-        None => consume(|sink| run_exec(&req, allowed_workdirs, local_env, sink)).await?,
+        None => consume(|sink| run_exec(&req, allowed_workdirs, local_env, sink, None)).await?,
     };
     Ok(ExecOutcome {
         stdout,

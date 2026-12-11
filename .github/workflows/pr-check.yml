@@ -380,6 +380,47 @@ jobs:
           overwrite: true
           if-no-files-found: warn
 
+  # The hub's Claude Code rounds against the real CLI, at the version the
+  # image ships, its model a stand-in Messages API in the test: no login,
+  # no tokens. Required, so a missing CLI fails the run instead of skipping
+  # the tests. Its npm install's scripts are never handed the run's token.
+  claude-code-real:
+    name: Claude Code CLI tests
+    needs: [changes, test-build]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      WORKFORCE_SKIP_POSTGRES_TESTS: "1"
+      RUST_MIN_STACK: "16777216"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2
+        with:
+          tool: cargo-nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive
+          path: ${{ runner.temp }}
+      - run: mkdir -p ui/dist
+      - env:
+          GITHUB_TOKEN: ''
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^ARG CLAUDE_CODE_VERSION=//p' Dockerfile.ci)"
+          [ -n "$version" ] || { echo "::error::no CLAUDE_CODE_VERSION in Dockerfile.ci"; exit 1; }
+          npm i -g --prefix "$RUNNER_TEMP/claude" "@anthropic-ai/claude-code@$version"
+          "$RUNNER_TEMP/claude/bin/claude" --version
+          echo "WORKFORCE_CLAUDE_BIN=$RUNNER_TEMP/claude/bin/claude" >> "$GITHUB_ENV"
+          echo "WORKFORCE_CLAUDE_REQUIRED=1" >> "$GITHUB_ENV"
+      - run: |
+          cargo nextest run --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst" --workspace-remap . \
+            -E 'package(workforce-hub) & test(/claude_code::real_tests::/)' --no-tests fail
+
   # Fails unless the partitions together ran every test in the archive, so a
   # partition that is dropped from the matrix, or that runs nothing, can't
   # shrink the suite unseen. Both `test-run`'s and `postgres`'s count.
@@ -778,7 +819,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [changes, secrets, scripts, ui, fmt, licenses, clippy, test-build, test-run, postgres, test-count, test-doc, desk-postgres, vellev-node, docs-embed]
+    needs: [changes, secrets, scripts, ui, fmt, licenses, clippy, test-build, test-run, postgres, test-count, test-doc, desk-postgres, claude-code-real, vellev-node, docs-embed]
     runs-on: ubuntu-latest
     permissions: {}
     steps:

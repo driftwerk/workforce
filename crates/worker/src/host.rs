@@ -70,6 +70,7 @@ fn request(program: &str, args: &[String], timeout_secs: u64) -> ExecRequest {
         allow_retry: false,
         env: Vec::new(),
         stdin: None,
+        stdin_open: false,
         scope: None,
         mcp: None,
     }
@@ -409,6 +410,7 @@ impl Containers for HostContainers {
         container: &ContainerId,
         spec: ExecSpec,
         sink: mpsc::Sender<ServerFrame>,
+        input: Option<mpsc::Receiver<String>>,
     ) -> Result<ExecSummary> {
         let env_file = env_file(&spec.env)?;
         let mut args = strings([
@@ -429,6 +431,7 @@ impl Containers for HostContainers {
         args.extend(spec.args.iter().cloned());
         let request = ExecRequest {
             stdin: spec.stdin,
+            stdin_open: input.is_some(),
             ..request("docker", &args, spec.timeout_secs)
         };
         workforce_agent::tools::exec_runner::run_exec(
@@ -436,6 +439,7 @@ impl Containers for HostContainers {
             &[],
             EnvMode::Inherit { remove: &[] },
             sink,
+            input,
         )
         .await
     }

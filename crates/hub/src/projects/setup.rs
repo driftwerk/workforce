@@ -66,6 +66,7 @@ pub async fn run_once(
             allow_retry: false,
             env: runner.env.clone(),
             stdin: None,
+            stdin_open: false,
             scope: None,
             mcp: None,
         };

@@ -345,6 +345,7 @@ impl CodingSandbox for RemoteSandbox {
             allow_retry: false,
             env: command.env,
             stdin: command.stdin,
+            stdin_open: false,
             scope: Some(self.scope.clone()),
             mcp: None,
         };
@@ -644,9 +645,14 @@ mod tests {
                         scope: None,
                         ..exec
                     };
-                    let summary =
-                        run_exec(&mapped, &[], EnvMode::Inherit { remove: &[] }, link.sink())
-                            .await?;
+                    let summary = run_exec(
+                        &mapped,
+                        &[],
+                        EnvMode::Inherit { remove: &[] },
+                        link.sink(),
+                        link.take_stdin(),
+                    )
+                    .await?;
                     ServerFrame::Done(summary)
                 }
                 Request::Release { scope } if scope.as_str().starts_with("gone") => {

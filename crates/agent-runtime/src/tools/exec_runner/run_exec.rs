@@ -163,17 +163,23 @@ fn exit_code_of(status: &std::process::ExitStatus) -> Option<i32> {
 /// pre-dispatch validation) and populated for the in-process path. `env_mode`
 /// selects how the child's environment is built: [`EnvMode::Inherit`] for the
 /// in-process path (today's pass-through behaviour) and [`EnvMode::Scrubbed`]
-/// for the daemon (the audit-F7 boundary).
+/// for the daemon (the audit-F7 boundary). `input`, for a request with
+/// [`ExecRequest::stdin_open`], is written to its stdin after the payload,
+/// which closes when `input` ends; such a command is never retried.
 pub async fn run_exec(
     req: &ExecRequest,
     allowed_workdirs: &[PathBuf],
     env_mode: EnvMode,
     sink: mpsc::Sender<ServerFrame>,
+    mut input: Option<mpsc::Receiver<String>>,
 ) -> Result<ExecSummary> {
     preflight(req, allowed_workdirs)?;
 
     let timeout = Duration::from_secs(req.timeout_secs);
-    let max_retries = if req.allow_retry { MAX_RETRIES } else { 0 };
+    let max_retries = match req.allow_retry && !req.stdin_open {
+        true => MAX_RETRIES,
+        false => 0,
+    };
 
     let mut attempts: u32 = 0;
     let mut retries_left = max_retries;
@@ -182,9 +188,9 @@ pub async fn run_exec(
         attempts += 1;
 
         let mut cmd = command(req, &env_mode);
-        cmd.stdin(match req.stdin {
-            Some(_) => Stdio::piped(),
-            None => Stdio::null(),
+        cmd.stdin(match req.stdin.is_some() || req.stdin_open {
+            true => Stdio::piped(),
+            false => Stdio::null(),
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -193,15 +199,10 @@ pub async fn run_exec(
             Err(e) => return Err(eyre::eyre!("Failed to spawn command: {e}")),
         };
 
-        // Write the payload and close, so a child reading to EOF is not left
-        // waiting on a pipe that never closes. Detached: a child that never
-        // reads stdin must not deadlock the run.
-        if let (Some(payload), Some(mut pipe)) = (req.stdin.clone(), child.stdin.take()) {
-            tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                let _ = pipe.write_all(payload.as_bytes()).await;
-                let _ = pipe.shutdown().await;
-            });
+        // Detached: a child that never reads stdin must not deadlock the run.
+        if let Some(pipe) = child.stdin.take() {
+            let streamed = input.take().filter(|_| req.stdin_open);
+            tokio::spawn(feed_stdin(pipe, req.stdin.clone(), streamed));
         }
 
         let stdout = child.stdout.take();
@@ -298,7 +299,7 @@ pub async fn run_interactive(
     allowed_workdirs: &[PathBuf],
     env_mode: EnvMode,
     sink: mpsc::Sender<ServerFrame>,
-    mut stdin: mpsc::Receiver<String>,
+    stdin: mpsc::Receiver<String>,
 ) -> Result<ExecSummary> {
     let exec = &req.exec;
     preflight(exec, allowed_workdirs)?;
@@ -309,23 +310,13 @@ pub async fn run_interactive(
     let mut child =
         GroupChild::spawn(&mut cmd).map_err(|e| eyre::eyre!("Failed to spawn command: {e}"))?;
 
-    let pipe = child.stdin.take();
-    let first = exec.stdin.clone();
-    let _feeder = AbortOnDropHandle::new(tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        let Some(mut pipe) = pipe else { return };
-        if let Some(first) = first {
-            if pipe.write_all(first.as_bytes()).await.is_err() {
-                return;
-            }
-        }
-        while let Some(chunk) = stdin.recv().await {
-            if pipe.write_all(chunk.as_bytes()).await.is_err() || pipe.flush().await.is_err() {
-                return;
-            }
-        }
-        let _ = pipe.shutdown().await;
-    }));
+    let _feeder = child.stdin.take().map(|pipe| {
+        AbortOnDropHandle::new(tokio::spawn(feed_stdin(
+            pipe,
+            exec.stdin.clone(),
+            Some(stdin),
+        )))
+    });
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let stdout_sink = sink.clone();
@@ -378,6 +369,35 @@ pub async fn run_interactive(
             ))
         }
     }
+}
+
+/// Write `first`, then each piece `rest` carries as it comes, to a child's
+/// stdin, closing it once `rest` ends, or straight after `first` without one.
+/// The first failed write ends the feed: the child stopped reading.
+pub async fn feed_stdin(
+    mut pipe: impl tokio::io::AsyncWrite + Unpin,
+    first: Option<String>,
+    rest: Option<mpsc::Receiver<String>>,
+) {
+    if let Some(first) = first {
+        if !written(&mut pipe, &first).await {
+            return;
+        }
+    }
+    if let Some(mut rest) = rest {
+        while let Some(piece) = rest.recv().await {
+            if !written(&mut pipe, &piece).await {
+                return;
+            }
+        }
+    }
+    let _ = tokio::io::AsyncWriteExt::shutdown(&mut pipe).await;
+}
+
+/// Whether `piece` reached the child's stdin.
+async fn written(pipe: &mut (impl tokio::io::AsyncWrite + Unpin), piece: &str) -> bool {
+    use tokio::io::AsyncWriteExt;
+    pipe.write_all(piece.as_bytes()).await.is_ok() && pipe.flush().await.is_ok()
 }
 
 /// How long the pumps get to finish after the leader exited, before a still-open
@@ -512,6 +532,7 @@ pub(crate) mod tests {
             allow_retry: false,
             env: Vec::new(),
             stdin: None,
+            stdin_open: false,
             scope: None,
             mcp: None,
         }
@@ -577,7 +598,9 @@ pub(crate) mod tests {
         let mut r = req("sh", &["-c", "echo should-not-run"]);
         r.env = vec![("not a name".into(), "v".into())];
         let (tx, _rx) = mpsc::channel::<ServerFrame>(64);
-        assert!(run_exec(&r, &[], EnvMode::Scrubbed, tx).await.is_err());
+        assert!(run_exec(&r, &[], EnvMode::Scrubbed, tx, None)
+            .await
+            .is_err());
     }
 
     /// Drain the sink concurrently with the producer to avoid a bounded-channel
@@ -605,7 +628,7 @@ pub(crate) mod tests {
             }
             (out, err)
         });
-        let summary = run_exec(req, allowed, env_mode, tx).await.unwrap();
+        let summary = run_exec(req, allowed, env_mode, tx, None).await.unwrap();
         let (out, err) = drain.await.unwrap();
         (out, err, summary)
     }
@@ -779,7 +802,7 @@ pub(crate) mod tests {
         let mut bad = req("ls", &[]);
         bad.workdir = Some("/etc".to_string());
         let (tx, _rx) = mpsc::channel::<ServerFrame>(8);
-        let err = run_exec(&bad, &allowed, EnvMode::Scrubbed, tx)
+        let err = run_exec(&bad, &allowed, EnvMode::Scrubbed, tx, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("outside allowed"));

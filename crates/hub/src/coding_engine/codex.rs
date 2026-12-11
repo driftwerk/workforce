@@ -925,6 +925,7 @@ fn result_of(
             .and_then(|failure| codex_limit_text(failure, chrono::Utc::now())),
         plan_usage: Vec::new(),
         job: None,
+        answered_follow_ups: Vec::new(),
     }
 }
 
@@ -1165,7 +1166,7 @@ impl CodexEngine {
             lost: asks_resume && resume_thread.is_none() && self.policy == CodexPolicy::Contained,
             invocation: CliInvocation {
                 command: cmd,
-                stdin: prompt,
+                stdin: crate::cli_input::Stdin::Once(prompt),
                 timeout: round.timeout,
                 remote: placement,
                 mcp: tunnelled.map(|tools| tools.endpoint().clone()),
@@ -2828,7 +2829,7 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
         );
         assert_eq!(args.last().map(String::as_str), Some("-"));
         assert_eq!(
-            prepared.invocation.stdin,
+            prepared.invocation.stdin.first(),
             "# Instructions\n\nBe brief.\n\nfix x"
         );
         assert!(prepared.invocation.remote.is_some());
@@ -3598,7 +3599,7 @@ curl -s -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/j
                 Some(instructions.to_str().unwrap()),
                 "and Codex reads it in place of its own"
             );
-            assert_eq!(prepared.invocation.stdin, "and now?");
+            assert_eq!(prepared.invocation.stdin.first(), "and now?");
             assert_eq!(prepared.resumed, resume);
         }
     }

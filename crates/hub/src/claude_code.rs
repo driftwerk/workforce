@@ -25,15 +25,17 @@ use eyre::{eyre, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 use uuid::Uuid;
 use workforce_agent::llm::types::TokenUsage;
 use workforce_agent::runner::ProgressEvent;
 use workforce_agent::tools::exec_runner::{
-    CodexMcpConfig, ExecRequest, ExecSummary, GroupChild, JobId, McpBinding, McpResponder,
-    RunnerEndpoint, ScopeId,
+    feed_stdin, CodexMcpConfig, ExecRequest, ExecSummary, GroupChild, JobId, McpBinding,
+    McpResponder, RunnerEndpoint, ScopeId,
 };
 
+use crate::cli_input::{Intake, Standing, Stdin};
 use crate::mcp::{McpEndpoint, MCP_SERVER_KEY};
 use crate::subscription::limits::{is_rate_limited, is_usage_capped, looks_like_auth_failure};
 use crate::vault::Vault;
@@ -341,11 +343,7 @@ impl Contained {
     /// The stdin a contained round reads: its one user message, as a JSON
     /// line.
     pub(crate) fn user_line(&self) -> String {
-        let message = serde_json::json!({
-            "type": "user",
-            "message": { "role": "user", "content": self.input },
-        });
-        format!("{message}\n")
+        crate::cli_input::user_line(&self.input)
     }
 }
 
@@ -387,6 +385,14 @@ pub trait StreamGrammar: Default + Send + 'static {
     /// The stream has delivered its result; a process that lingers past it
     /// is ended after a grace.
     fn finished(&self) -> bool;
+
+    /// Where the stream stands for the keeper of the run's stdin.
+    fn standing(&self) -> Standing {
+        Standing {
+            results: usize::from(self.finished()),
+            ..Standing::default()
+        }
+    }
 
     /// What the model calls the stream has reported so far used.
     fn spent(&self) -> TokenUsage {
@@ -451,7 +457,7 @@ pub(crate) fn acted_before(error: &eyre::Report) -> bool {
 /// and where it runs.
 pub struct CliInvocation {
     pub command: Command,
-    pub stdin: String,
+    pub stdin: Stdin,
     pub timeout: Duration,
     /// A prepared scope on the remote worker; `None` runs on this host, in
     /// process or on the hub-local runner.
@@ -551,6 +557,10 @@ pub struct ClaudeCodeResult {
     /// collect after a restart. Keys its cost row, so a job collected again
     /// is recorded once.
     pub job: Option<JobId>,
+    /// For each follow-up written into the running CLI, in the order
+    /// written, whether a turn that ended well took it. One past the end
+    /// was never taken.
+    pub answered_follow_ups: Vec<bool>,
 }
 
 impl ClaudeCodeResult {
@@ -796,7 +806,15 @@ struct StreamCapture {
     /// The model call the last assistant event belonged to: the CLI splits
     /// one call's content blocks into an event each.
     last_call: Option<String>,
+    /// The last result the CLI reported.
     result: Option<serde_json::Value>,
+    /// Each result's turn, in order: a CLI whose stdin is held reports one
+    /// per turn it runs.
+    turns: Vec<TurnEnd>,
+    /// The stdin user messages the CLI echoed as it took them.
+    replays: usize,
+    /// A result ended the last turn and no other has answered since.
+    between_turns: bool,
     subtype: Option<String>,
     /// The CLI reports an API failure (a 429, an auth error) as a `success`
     /// result flagged `is_error`, with the error text as the answer.
@@ -819,6 +837,24 @@ struct StreamCapture {
     acted: bool,
 }
 
+/// What one result reported of the turn it ended.
+struct TurnEnd {
+    /// The stdin user messages taken by then.
+    taken: usize,
+    /// The turn ended well.
+    ok: bool,
+    usage: [u64; 4],
+    num_turns: Option<u32>,
+}
+
+/// The usage fields a result reports, in [`TurnEnd::usage`]'s order.
+const USAGE_FIELDS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+];
+
 /// How a round's stream reads as progress.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ProgressShape {
@@ -834,18 +870,39 @@ pub(crate) enum ProgressShape {
 
 impl StreamGrammar for StreamCapture {
     fn record(&mut self, event: &serde_json::Value) -> Vec<ProgressEvent> {
+        if is_replay(event) {
+            self.replays += 1;
+            return Vec::new();
+        }
         log_stream_event(event);
+        let anew = self.shape == ProgressShape::Turn
+            && self.between_turns
+            && event.get("type").and_then(|t| t.as_str()) == Some("assistant");
         self.keep(event);
-        match self.shape {
+        let progress = match self.shape {
             ProgressShape::Coding => progress_events_of(event, &mut self.progress_round),
             ProgressShape::Turn => {
                 turn_progress_of(event, &mut self.progress_round, &mut self.last_call)
             }
-        }
+        };
+        anew.then_some(ProgressEvent::StreamDiscard {
+            reason: workforce_agent::runner::StreamDiscardReason::Superseded,
+        })
+        .into_iter()
+        .chain(progress)
+        .collect()
     }
 
     fn finished(&self) -> bool {
         self.result.is_some()
+    }
+
+    fn standing(&self) -> Standing {
+        Standing {
+            results: self.turns.len(),
+            taken: self.replays,
+            failed: self.turns.last().is_some_and(|turn| !turn.ok),
+        }
     }
 
     fn spent(&self) -> TokenUsage {
@@ -869,6 +926,7 @@ impl StreamCapture {
         match event.get("type").and_then(|t| t.as_str()) {
             Some("assistant") => {
                 self.assistant_turns += 1;
+                self.between_turns = false;
                 self.note_call(event);
                 let blocks = || {
                     event
@@ -900,6 +958,21 @@ impl StreamCapture {
                     .get("is_error")
                     .and_then(|e| e.as_bool())
                     .unwrap_or(false);
+                self.turns.push(TurnEnd {
+                    taken: self.replays,
+                    ok: self.subtype.as_deref() == Some("success") && !self.is_error,
+                    usage: USAGE_FIELDS.map(|field| {
+                        event
+                            .pointer(&format!("/usage/{field}"))
+                            .and_then(|t| t.as_u64())
+                            .unwrap_or(0)
+                    }),
+                    num_turns: event
+                        .get("num_turns")
+                        .and_then(|n| n.as_u64())
+                        .map(|n| n as u32),
+                });
+                self.between_turns = true;
                 self.result = Some(event.clone());
             }
             Some("system")
@@ -918,16 +991,39 @@ impl StreamCapture {
         }
     }
 
-    /// The CLI's own turn count when it reported one, else what we observed.
-    /// The two are not interchangeable — the CLI counts its internal turns,
-    /// which is the number `--max-turns` is compared against.
+    /// The CLI's own turn count for its last turn when it reported one, else
+    /// what we observed. The two are not interchangeable — the CLI counts its
+    /// internal turns, which is the number `--max-turns` is compared against,
+    /// one user turn at a time.
     fn num_turns(&self) -> u32 {
-        self.result
-            .as_ref()
-            .and_then(|v| v.get("num_turns"))
-            .and_then(|n| n.as_u64())
-            .map(|n| n as u32)
+        self.turns
+            .last()
+            .and_then(|turn| turn.num_turns)
             .unwrap_or(self.assistant_turns)
+    }
+
+    /// The internal turns of every user turn the CLI ran, as it counted
+    /// them, else what we observed.
+    fn total_turns(&self) -> u32 {
+        self.turns
+            .iter()
+            .map(|turn| turn.num_turns)
+            .sum::<Option<u32>>()
+            .filter(|_| !self.turns.is_empty())
+            .unwrap_or(self.assistant_turns)
+    }
+
+    /// For each follow-up after the first line, whether the turn that took
+    /// it ended well: the first result by which it was echoed.
+    fn answered_follow_ups(&self) -> Vec<bool> {
+        (1..self.replays)
+            .map(|line| {
+                self.turns
+                    .iter()
+                    .find(|turn| turn.taken > line)
+                    .is_some_and(|turn| turn.ok)
+            })
+            .collect()
     }
 
     /// The CLI's final answer, or — when it never got to produce one — the
@@ -996,12 +1092,11 @@ impl StreamCapture {
         self.result.is_none() && self.assistant_text.is_empty()
     }
 
-    fn usage(&self, pointer: &str) -> u64 {
-        self.result
-            .as_ref()
-            .and_then(|v| v.pointer(pointer))
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0)
+    /// What every turn's result reported it used, in [`USAGE_FIELDS`] order.
+    fn usage(&self) -> [u64; 4] {
+        self.turns.iter().fold([0; 4], |sum, turn| {
+            std::array::from_fn(|i| sum[i].saturating_add(turn.usage[i]))
+        })
     }
 }
 
@@ -1133,6 +1228,7 @@ pub fn exec_request_for(
             .filter_map(|(key, value)| value.map(|v| (lossy(key), lossy(v))))
             .collect(),
         stdin: Some(stdin_payload),
+        stdin_open: false,
         scope: None,
         mcp: None,
     }
@@ -1586,6 +1682,30 @@ pub async fn run(
     cancel: Option<CancellationToken>,
     progress_tx: Option<tokio::sync::mpsc::Sender<workforce_agent::runner::ProgressEvent>>,
 ) -> Result<ClaudeCodeResult> {
+    run_with(config, vault, global_vault, None, cancel, progress_tx).await
+}
+
+/// [`run`] a contained round with its stdin held for the follow-ups written
+/// into `intake` while it runs: each is a turn's input, answered before the
+/// CLI is let go. Its result sums every turn the CLI ran and says which of
+/// them answered each follow-up.
+pub async fn run_fed(
+    config: &ClaudeCodeConfig,
+    intake: Intake,
+    cancel: Option<CancellationToken>,
+    progress_tx: Option<tokio::sync::mpsc::Sender<workforce_agent::runner::ProgressEvent>>,
+) -> Result<ClaudeCodeResult> {
+    run_with(config, None, None, Some(intake), cancel, progress_tx).await
+}
+
+async fn run_with(
+    config: &ClaudeCodeConfig,
+    vault: Option<&Vault>,
+    global_vault: Option<&Vault>,
+    intake: Option<Intake>,
+    cancel: Option<CancellationToken>,
+    progress_tx: Option<tokio::sync::mpsc::Sender<workforce_agent::runner::ProgressEvent>>,
+) -> Result<ClaudeCodeResult> {
     let auth = ResolvedAuth::resolve(&config.auth).await?;
 
     let start = Instant::now();
@@ -1593,11 +1713,19 @@ pub async fn run(
     // Held for the turn, so no route out of this function can leave its
     // listener serving.
     let (local, mcp_config) = round_mcp(config).await?;
-    let cmd = command(config, &auth, mcp_config.as_deref(), vault, global_vault);
-    let stdin = config
-        .contained
-        .as_ref()
-        .map_or_else(|| config.task.clone(), Contained::user_line);
+    let mut cmd = command(config, &auth, mcp_config.as_deref(), vault, global_vault);
+    // Only a stream-json prompt can be followed by more.
+    let stdin = match (&config.contained, intake) {
+        (Some(contained), Some(intake)) => Stdin::Held {
+            first: contained.user_line(),
+            intake,
+        },
+        (Some(contained), None) => Stdin::Once(contained.user_line()),
+        (None, _) => Stdin::Once(config.task.clone()),
+    };
+    if stdin.held() {
+        cmd.arg("--replay-user-messages");
+    }
 
     let run = run_cli(
         CliInvocation {
@@ -1983,6 +2111,8 @@ fn assemble_result(
         &stderr_tail,
     );
     let text = run.capture.text();
+    let [input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens] =
+        run.capture.usage();
     let error_text = run.capture.error_text().unwrap_or_default();
     let limit = limit_of(
         run.capture.limit.clone(),
@@ -1997,10 +2127,10 @@ fn assemble_result(
         model: config.model.clone(),
         exit_code,
         duration,
-        input_tokens: run.capture.usage("/usage/input_tokens"),
-        output_tokens: run.capture.usage("/usage/output_tokens"),
-        cache_creation_tokens: run.capture.usage("/usage/cache_creation_input_tokens"),
-        cache_read_tokens: run.capture.usage("/usage/cache_read_input_tokens"),
+        input_tokens,
+        output_tokens,
+        cache_creation_tokens,
+        cache_read_tokens,
         context_tokens: run.capture.context_tokens(),
         compacted: run.capture.compacted,
         cost_usd: run
@@ -2010,7 +2140,7 @@ fn assemble_result(
             .and_then(|v| v.get("total_cost_usd"))
             .and_then(|c| c.as_f64())
             .unwrap_or(0.0),
-        num_turns: run.capture.num_turns().max(1),
+        num_turns: run.capture.total_turns().max(1),
         acted: run.capture.acted,
         completion,
         crash_kind,
@@ -2020,6 +2150,7 @@ fn assemble_result(
         limit,
         plan_usage: run.capture.plan_usage.clone(),
         job: config.jobs.as_ref().map(RoundJobs::job),
+        answered_follow_ups: run.capture.answered_follow_ups(),
     }
 }
 
@@ -2123,8 +2254,8 @@ pub(crate) enum Ended {
     Exited,
     /// The wall clock ran out and the hub killed the group.
     WallClock,
-    /// The leader lingered past [`RESULT_EXIT_GRACE`] after its result and the
-    /// hub killed the group; the round itself was over.
+    /// The leader lingered past the grace its stdin's keeper gave it once the
+    /// round was over, and the hub killed the group.
     AfterResult,
 }
 
@@ -2215,10 +2346,39 @@ pub(crate) async fn next_line_lossy(
         .map(|line| String::from_utf8_lossy(&line).into_owned())
 }
 
+/// A run's stdin as its transport carries it: the payload, the lines that
+/// follow it while it is held, where the stream's standing is told to its
+/// keeper, and when the keeper says the run is over. The keeper runs for as
+/// long as this is held.
+struct Carried {
+    payload: String,
+    input: Option<tokio::sync::mpsc::Receiver<String>>,
+    standing: tokio::sync::watch::Sender<Standing>,
+    ending: tokio::sync::watch::Receiver<Option<Duration>>,
+    _keeper: AbortOnDropHandle<()>,
+}
+
+impl Carried {
+    fn of(stdin: Stdin) -> Self {
+        let (payload, keeper) = stdin.split();
+        let (sink, input) = keeper.input();
+        let (standing, watched) = tokio::sync::watch::channel(Standing::default());
+        let (ended, ending) = tokio::sync::watch::channel(None);
+        Self {
+            payload,
+            input,
+            standing,
+            ending,
+            _keeper: AbortOnDropHandle::new(tokio::spawn(keeper.keep(sink, watched, ended))),
+        }
+    }
+}
+
 /// Run `invocation` wherever it belongs — a remote scope, the hub-local
 /// runner, or this process — reading its stream with `grammar`. One transport
-/// for every CLI engine: the routes, the wall clock, the grace after the
-/// result and the MCP tunnel are decided here and nowhere else.
+/// for every CLI engine: the routes, the wall clock, the stdin and its close,
+/// the grace after the result and the MCP tunnel are decided here and nowhere
+/// else.
 pub(crate) async fn run_cli<G: StreamGrammar>(
     invocation: CliInvocation,
     grammar: G,
@@ -2280,7 +2440,7 @@ fn program_name(cmd: &Command) -> String {
 /// yield `Err`.
 async fn spawn_and_capture<G: StreamGrammar>(
     mut cmd: Command,
-    stdin_payload: String,
+    stdin: Stdin,
     timeout: Duration,
     cancel: Option<CancellationToken>,
     progress_tx: Option<tokio::sync::mpsc::Sender<ProgressEvent>>,
@@ -2296,11 +2456,15 @@ async fn spawn_and_capture<G: StreamGrammar>(
     let mut child = GroupChild::spawn(&mut cmd)
         .map_err(|e| eyre!("Failed to spawn {program} CLI (is it installed in the image?): {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        tokio::spawn(async move {
-            let _ = stdin.write_all(stdin_payload.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        });
+    let Carried {
+        payload,
+        input,
+        standing,
+        ending,
+        _keeper,
+    } = Carried::of(stdin);
+    if let Some(stdin) = child.stdin.take() {
+        tokio::spawn(feed_stdin(stdin, Some(payload), input));
     }
 
     let stdout_handle = child.stdout.take();
@@ -2330,16 +2494,15 @@ async fn spawn_and_capture<G: StreamGrammar>(
             }
         }
     });
-    let result_seen = CancellationToken::new();
     let stream_task = tokio::spawn(consume_stream_lines(
         program.clone(),
         line_rx,
         Arc::clone(&capture),
         progress_tx,
-        result_seen.clone(),
+        standing,
     ));
 
-    let wait = await_exit(&mut child, timeout, &result_seen);
+    let wait = await_exit(&mut child, timeout, ending);
     let finished = match cancel {
         Some(token) => tokio::select! {
             outcome = wait => Some(outcome),
@@ -2371,35 +2534,24 @@ async fn spawn_and_capture<G: StreamGrammar>(
     })
 }
 
-/// How long a `claude` that has already emitted its result may linger before
-/// the round is ended for it. The CLI normally exits within a second of its
-/// result; one that does not is being held open by a background child, and a
-/// round is over when Claude Code has replied.
-const RESULT_EXIT_GRACE: Duration = Duration::from_secs(10);
 /// How long a round asked to end is given to report that it has.
 const END_GRACE: Duration = Duration::from_secs(20);
 /// Beyond a durable round's own budget, how long to keep reaching for it: the
 /// worker enforces the budget and then reports how the round ended.
 const DURABLE_ROUND_GRACE: Duration = Duration::from_secs(60);
 
-/// Wait for the leader to exit within `timeout`, cutting the wait short once the
-/// result event has arrived: after [`RESULT_EXIT_GRACE`] the group is killed.
+/// Wait for the leader to exit within `timeout`, cutting the wait short once
+/// the keeper of its stdin says the run is over and the grace it gave has
+/// passed: the group is then killed.
 async fn await_exit(
     child: &mut GroupChild,
     timeout: Duration,
-    result_seen: &CancellationToken,
+    ending: tokio::sync::watch::Receiver<Option<Duration>>,
 ) -> (Option<std::process::ExitStatus>, Ended) {
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
-    tokio::select! {
-        status = child.wait() => return (status.ok(), Ended::Exited),
-        _ = &mut deadline => return kill_and_reap(child, Ended::WallClock).await,
-        _ = result_seen.cancelled() => {}
-    }
     tokio::select! {
         status = child.wait() => (status.ok(), Ended::Exited),
-        _ = &mut deadline => kill_and_reap(child, Ended::WallClock).await,
-        _ = tokio::time::sleep(RESULT_EXIT_GRACE) => kill_and_reap(child, Ended::AfterResult).await,
+        _ = tokio::time::sleep(timeout) => kill_and_reap(child, Ended::WallClock).await,
+        _ = crate::cli_input::ended(ending) => kill_and_reap(child, Ended::AfterResult).await,
     }
 }
 
@@ -2410,8 +2562,7 @@ async fn kill_and_reap(
     match ended {
         Ended::AfterResult => warn!(
             target: "cc",
-            grace_secs = RESULT_EXIT_GRACE.as_secs(),
-            "claude replied but did not exit — killing its process group"
+            "claude's run is over but it did not exit — killing its process group"
         ),
         _ => warn!(
             target: "cc",
@@ -2508,8 +2659,15 @@ impl<'a> DispatchTarget<'a> {
         }
     }
 
-    fn request(&self, cmd: &Command, stdin_payload: String, timeout: Duration) -> ExecRequest {
+    fn request(
+        &self,
+        cmd: &Command,
+        stdin_payload: String,
+        held: bool,
+        timeout: Duration,
+    ) -> ExecRequest {
         ExecRequest {
+            stdin_open: held,
             scope: self.scope.clone(),
             mcp: self.mcp.map(|endpoint| McpBinding {
                 server_name: MCP_SERVER_KEY.to_string(),
@@ -2522,21 +2680,33 @@ impl<'a> DispatchTarget<'a> {
 
     /// Run `request` to its summary: as a durable job the worker keeps
     /// through a lost link, when the scope can run one, and as a plain
-    /// command otherwise. A round that ends without the job's summary, by a
+    /// command otherwise, its stdin fed what `input` carries. A durable job
+    /// takes its stdin whole, so `input` is dropped for one, and the round
+    /// takes no follow-up. A round that ends without the job's summary, by a
     /// cancel, an error or being dropped, ends the job too, unless the hub is
     /// draining and leaves it for its successor.
     async fn run(
         &self,
         request: ExecRequest,
+        input: Option<tokio::sync::mpsc::Receiver<String>>,
         sink: tokio::sync::mpsc::Sender<workforce_agent::tools::exec_runner::ServerFrame>,
         cancel: CancellationToken,
     ) -> Result<ExecSummary> {
         use workforce_agent::tools::exec_runner::{
-            dispatch_exec, dispatch_job, forget_job, DurableJob,
+            dispatch_exec_fed, dispatch_job, forget_job, DurableJob,
         };
         let Some(scope) = self.scope.clone().filter(|_| self.jobs) else {
-            return dispatch_exec(self.endpoint, request, sink, cancel, self.responder()).await;
+            return dispatch_exec_fed(
+                self.endpoint,
+                request,
+                sink,
+                input,
+                cancel,
+                self.responder(),
+            )
+            .await;
         };
+        drop(input);
         let job = match &self.job {
             Some(job) => {
                 if let Some(call) = workforce_agent::turn_journal::ToolCall::current() {
@@ -2557,7 +2727,10 @@ impl<'a> DispatchTarget<'a> {
         let durable = DurableJob {
             job: job.clone(),
             scope,
-            exec: Some(request),
+            exec: Some(ExecRequest {
+                stdin_open: false,
+                ..request
+            }),
         };
         let summary = tokio::select! {
             summary = dispatch_job(
@@ -2642,7 +2815,7 @@ impl Drop for HeldJob {
 /// the hub user with the vault in reach.
 async fn dispatch_and_capture<G: StreamGrammar>(
     cmd: Command,
-    stdin_payload: String,
+    stdin: Stdin,
     timeout: Duration,
     cancel: Option<CancellationToken>,
     progress_tx: Option<tokio::sync::mpsc::Sender<ProgressEvent>>,
@@ -2651,21 +2824,27 @@ async fn dispatch_and_capture<G: StreamGrammar>(
 ) -> Result<CapturedRun<G>> {
     use workforce_agent::tools::exec_runner::{LineReassembler, ServerFrame};
 
+    let Carried {
+        payload,
+        input,
+        standing,
+        ending,
+        _keeper,
+    } = Carried::of(stdin);
     let program = program_name(&cmd);
-    let req = target.request(&cmd, stdin_payload, timeout);
+    let req = target.request(&cmd, payload, input.is_some(), timeout);
     let capture = Arc::new(Mutex::new(grammar));
     let stderr = Arc::new(Mutex::new(StderrCapture::default()));
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<ServerFrame>(256);
     let (line_tx, line_rx) = tokio::sync::mpsc::channel::<String>(256);
 
-    let result_seen = CancellationToken::new();
     let stream_task = tokio::spawn(consume_stream_lines(
         program.clone(),
         line_rx,
         Arc::clone(&capture),
         progress_tx,
-        result_seen.clone(),
+        standing,
     ));
 
     // Chunk boundaries fall wherever the pipe split, so stdout is reassembled
@@ -2696,7 +2875,8 @@ async fn dispatch_and_capture<G: StreamGrammar>(
 
     let cancel = cancel.unwrap_or_default();
     let end = cancel.child_token();
-    let settled = settle_dispatch(target.run(req, event_tx, end.clone()), &result_seen, &end).await;
+    let settled =
+        settle_dispatch(target.run(req, input, event_tx, end.clone()), ending, &end).await;
 
     if settled.is_err() && cancel.is_cancelled() {
         warn!(target: "cc", program, "subprocess cancelled via token");
@@ -2718,14 +2898,14 @@ async fn dispatch_and_capture<G: StreamGrammar>(
     })
 }
 
-/// Drive a dispatch to its summary, or to the result event plus
-/// [`RESULT_EXIT_GRACE`], whichever comes first. Past the grace `end` is
-/// fired, which has the daemon end the round's process group, and the round
-/// carries a synthetic summary; its completion comes from the result it
-/// already reported.
+/// Drive a dispatch to its summary, or until the keeper of its stdin says
+/// the round is over and the grace it gave has passed, whichever comes
+/// first. Past the grace `end` is fired, which has the daemon end the round's
+/// process group, and the round carries a synthetic summary; its completion
+/// comes from the result it already reported.
 async fn settle_dispatch(
     run: impl std::future::Future<Output = Result<ExecSummary>>,
-    result_seen: &CancellationToken,
+    ending: tokio::sync::watch::Receiver<Option<Duration>>,
     end: &CancellationToken,
 ) -> Result<(ExecSummary, Ended)> {
     let ended_by_daemon = |summary: ExecSummary| {
@@ -2738,16 +2918,11 @@ async fn settle_dispatch(
     };
     tokio::pin!(run);
     tokio::select! {
-        summary = &mut run => return summary.map(ended_by_daemon),
-        _ = result_seen.cancelled() => {}
-    }
-    match tokio::time::timeout(RESULT_EXIT_GRACE, &mut run).await {
-        Ok(summary) => summary.map(ended_by_daemon),
-        Err(_) => {
+        summary = &mut run => summary.map(ended_by_daemon),
+        _ = crate::cli_input::ended(ending) => {
             warn!(
                 target: "cc",
-                grace_secs = RESULT_EXIT_GRACE.as_secs(),
-                "claude replied but did not exit — ending its process group"
+                "claude's run is over but it did not exit — ending its process group"
             );
             end.cancel();
             let _ = tokio::time::timeout(END_GRACE, &mut run).await;
@@ -2778,7 +2953,7 @@ async fn consume_stream_lines<G: StreamGrammar>(
     mut lines: tokio::sync::mpsc::Receiver<String>,
     capture: Arc<Mutex<G>>,
     progress_tx: Option<tokio::sync::mpsc::Sender<ProgressEvent>>,
-    result_seen: CancellationToken,
+    standing: tokio::sync::watch::Sender<Standing>,
 ) {
     let mut total_bytes = 0usize;
     while let Some(line) = lines.recv().await {
@@ -2791,9 +2966,8 @@ async fn consume_stream_lines<G: StreamGrammar>(
         let progress = {
             let mut capture = lock(&capture);
             let progress = capture.record(&event);
-            if capture.finished() {
-                result_seen.cancel();
-            }
+            let now = capture.standing();
+            standing.send_if_modified(|told| std::mem::replace(told, now) != now);
             progress
         };
         if let Some(tx) = &progress_tx {
@@ -3212,6 +3386,15 @@ pub(crate) fn segment(text: &str) -> [ProgressEvent; 3] {
     ]
 }
 
+/// Whether an event is the CLI's echo of a user message it took from stdin.
+fn is_replay(event: &serde_json::Value) -> bool {
+    event.get("type").and_then(|t| t.as_str()) == Some("user")
+        && event
+            .get("isReplay")
+            .and_then(|flag| flag.as_bool())
+            .unwrap_or(false)
+}
+
 /// Whether an assistant event is the CLI's own report of an API error (a
 /// refused login, a spent limit) rather than anything the model said.
 fn reports_api_error(event: &serde_json::Value) -> bool {
@@ -3422,6 +3605,7 @@ pub(crate) mod tests {
     }
 
     use super::*;
+    use crate::cli_input::EXIT_GRACE;
 
     tokio::task_local! {
         /// The `claude` a test's rounds run instead of the real CLI.
@@ -3437,7 +3621,10 @@ pub(crate) mod tests {
 
         /// A scripted CLI. Each run records its arguments, working directory
         /// and stdin, and what `records` keeps besides, then plays the reply
-        /// scripted for its number, else the default one.
+        /// scripted for its number, else the default one. A run whose stdin
+        /// is held, as `--replay-user-messages` says, reads its first line
+        /// alone and echoes it as taken, as Claude Code does; the reply may
+        /// read on.
         pub(crate) struct ScriptedCli {
             dir: tempfile::TempDir,
             name: &'static str,
@@ -3457,7 +3644,13 @@ pub(crate) mod tests {
         printf '%s\n' "$@" > "$dir/$n.args"
         pwd > "$dir/$n.cwd"
         {records}
-        cat > "$dir/$n.stdin"
+        case " $* " in
+        *" --replay-user-messages "*)
+            IFS= read -r line
+            printf '%s\n' "$line" > "$dir/$n.stdin"
+            printf '{{"isReplay":true,%s\n' "${{line#\{{}}" ;;
+        *) cat > "$dir/$n.stdin" ;;
+        esac
         reply="$dir/reply-$n"
         [ -f "$reply" ] || reply="$dir/reply"
         . "$reply"
@@ -3639,6 +3832,30 @@ pub(crate) mod tests {
                 "result": text,
                 "usage": { "input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100 },
                 "total_cost_usd": 7.5,
+            })
+        }
+
+        /// A script reading the next line the hub writes into a held stdin,
+        /// keeping it in the run's `follow` record.
+        pub(crate) const READ_LINE: &str = r#"IFS= read -r follow
+        printf '%s\n' "$follow" >> "$dir/$n.follow"
+        "#;
+
+        /// [`READ_LINE`], then echoing the line as taken, as Claude Code
+        /// does a message it takes mid-turn.
+        pub(crate) fn take_follow_up() -> String {
+            format!("{READ_LINE}printf '{{\"isReplay\":true,%s\\n' \"${{follow#\\{{}}\"\n")
+        }
+
+        /// A result ending a turn on `subtype`, flagged as an error.
+        pub(crate) fn failed_result(subtype: &str, text: &str) -> Value {
+            json!({
+                "type": "result",
+                "subtype": subtype,
+                "is_error": true,
+                "num_turns": 1,
+                "result": text,
+                "usage": { "input_tokens": 10, "output_tokens": 5 },
             })
         }
 
@@ -4159,8 +4376,12 @@ pub(crate) mod tests {
             .env("GH_TOKEN", "t");
         let endpoint = RunnerEndpoint::Unix(PathBuf::from("/run/exec.sock"));
 
-        let local =
-            DispatchTarget::local(&endpoint).request(&cmd, "task".into(), Duration::from_secs(9));
+        let local = DispatchTarget::local(&endpoint).request(
+            &cmd,
+            "task".into(),
+            false,
+            Duration::from_secs(9),
+        );
         assert_eq!(local.scope, None);
         assert_eq!(local.mcp, None);
         assert_eq!(local.workdir.as_deref(), Some("/work/rails"));
@@ -4181,7 +4402,7 @@ pub(crate) mod tests {
             jobs: false,
         };
         let target = DispatchTarget::remote(&placement, Some(&served), None, None);
-        let remote = target.request(&cmd, "task".into(), Duration::from_secs(9));
+        let remote = target.request(&cmd, "task".into(), false, Duration::from_secs(9));
         assert_eq!(remote.scope, Some(ScopeId::new("scope-1")));
         assert_eq!(
             remote.mcp,
@@ -4196,7 +4417,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             DispatchTarget::remote(&placement, None, None, None)
-                .request(&cmd, String::new(), Duration::ZERO)
+                .request(&cmd, String::new(), false, Duration::ZERO)
                 .mcp,
             None
         );
@@ -4279,9 +4500,9 @@ pub(crate) mod tests {
                 ..DispatchTarget::remote(&placement, None, None, None)
             };
             let cmd = Command::new("claude");
-            let request = target.request(&cmd, "task".into(), Duration::from_secs(600));
+            let request = target.request(&cmd, "task".into(), false, Duration::from_secs(600));
             target
-                .run(request, tokio::sync::mpsc::channel(64).0, cancel)
+                .run(request, None, tokio::sync::mpsc::channel(64).0, cancel)
                 .await
         })
     }
@@ -4308,11 +4529,13 @@ pub(crate) mod tests {
             let request = target.request(
                 &Command::new("claude"),
                 "task".into(),
+                false,
                 Duration::from_secs(600),
             );
             target
                 .run(
                     request,
+                    None,
                     tokio::sync::mpsc::channel(64).0,
                     CancellationToken::new(),
                 )
@@ -4407,11 +4630,13 @@ pub(crate) mod tests {
         let request = target.request(
             &Command::new("claude"),
             "task".into(),
+            false,
             Duration::from_secs(60),
         );
         target
             .run(
                 request,
+                None,
                 tokio::sync::mpsc::channel(64).0,
                 CancellationToken::new(),
             )
@@ -5027,7 +5252,7 @@ pub(crate) mod tests {
         let started = Instant::now();
         let run = spawn_and_capture(
             cmd,
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(30),
             None,
             None,
@@ -5057,7 +5282,7 @@ pub(crate) mod tests {
 
         let run = spawn_and_capture(
             cmd,
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(30),
             None,
             None,
@@ -5109,7 +5334,7 @@ pub(crate) mod tests {
         let started = Instant::now();
         let run = spawn_and_capture(
             cmd,
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(2),
             None,
             None,
@@ -5149,7 +5374,7 @@ pub(crate) mod tests {
         let started = Instant::now();
         let err = spawn_and_capture(
             cmd,
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(30),
             Some(token),
             None,
@@ -5179,7 +5404,7 @@ pub(crate) mod tests {
         let started = Instant::now();
         let run = spawn_and_capture(
             cmd,
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(60),
             None,
             None,
@@ -5191,7 +5416,7 @@ pub(crate) mod tests {
         assert_eq!(run.ended, Ended::AfterResult);
         assert_eq!(run.capture.num_turns(), 7);
         assert!(
-            started.elapsed() < RESULT_EXIT_GRACE + Duration::from_secs(10),
+            started.elapsed() < EXIT_GRACE + Duration::from_secs(10),
             "the round must end at the grace, not the wall clock"
         );
         let completion = completion_of(
@@ -5212,11 +5437,10 @@ pub(crate) mod tests {
             truncated: false,
             timed_out: false,
         };
-        let token = CancellationToken::new();
-        token.cancel();
+        let (_over, ending) = tokio::sync::watch::channel(Some(Duration::ZERO));
         let (settled, ended) = settle_dispatch(
             std::future::ready(Ok(summary.clone())),
-            &token,
+            ending,
             &CancellationToken::new(),
         )
         .await
@@ -5227,10 +5451,9 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn settle_dispatch_cuts_a_lingering_leader_at_the_grace_without_a_timeout() {
-        let token = CancellationToken::new();
-        token.cancel();
+        let (_over, ending) = tokio::sync::watch::channel(Some(EXIT_GRACE));
         let end = CancellationToken::new();
-        let (settled, ended) = settle_dispatch(std::future::pending(), &token, &end)
+        let (settled, ended) = settle_dispatch(std::future::pending(), ending, &end)
             .await
             .unwrap();
         assert_eq!(settled.exit_code, None);
@@ -5339,7 +5562,7 @@ pub(crate) mod tests {
 
         let run = spawn_and_capture(
             cmd,
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(10),
             None,
             None,
@@ -5443,7 +5666,7 @@ pub(crate) mod tests {
         cmd.args(["-c", script]);
         dispatch_and_capture(
             cmd,
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(30),
             None,
             None,
@@ -5486,7 +5709,7 @@ pub(crate) mod tests {
         let started = Instant::now();
         let run = dispatch_and_capture(
             cmd,
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(60),
             None,
             None,
@@ -5499,7 +5722,7 @@ pub(crate) mod tests {
         assert_eq!(run.ended, Ended::AfterResult);
         assert_eq!(run.exit_code, None);
         assert_eq!(run.capture.num_turns(), 6);
-        assert!(started.elapsed() < RESULT_EXIT_GRACE + Duration::from_secs(10));
+        assert!(started.elapsed() < EXIT_GRACE + Duration::from_secs(10));
         assert_eq!(
             completion_of(-1, false, false, &run.capture, Some(30)),
             Completion::Success
@@ -5530,7 +5753,7 @@ pub(crate) mod tests {
 
         let local = spawn_and_capture(
             build(),
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(30),
             None,
             None,
@@ -5540,7 +5763,7 @@ pub(crate) mod tests {
         .unwrap();
         let dispatched = dispatch_and_capture(
             build(),
-            String::new(),
+            Stdin::Once(String::new()),
             Duration::from_secs(30),
             None,
             None,
@@ -6073,3 +6296,7 @@ mod session_feed_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "claude_code_real_tests.rs"]
+mod real_tests;

@@ -16,7 +16,8 @@ use workforce_common::subscription::SubscriptionKind;
 
 use super::*;
 use crate::claude_code::tests::scripted::{
-    answer, assistant, print, rejected, rejected_until, result, ScriptedClaude,
+    answer, assistant, failed_result, print, rejected, rejected_until, result, take_follow_up,
+    ScriptedClaude, READ_LINE,
 };
 use crate::cli_session::RotationPolicy;
 use crate::coding_engine::codex::tests::{
@@ -405,6 +406,10 @@ async fn process_message_with_progress_serves_claude_code_route() {
     let result = result.unwrap();
     assert_eq!(result.response, "Streamed from Claude.");
     assert_eq!(result.model, "claude-code:sonnet");
+    assert!(
+        !hub.claude.calls()[0].has("--replay-user-messages"),
+        "a turn no follow-up can reach closes its stdin with its prompt"
+    );
     assert!(events.iter().any(|e| matches!(
         e,
         ProgressEvent::Response { text } if text == "Streamed from Claude."
@@ -1171,6 +1176,235 @@ async fn mid_round_follow_up_runs_second_round_with_superseded_discard() {
         .any(|m| m.content == "also check staging"));
 }
 
+/// `text` from the person, sent once the scripted `claude` has started.
+fn follow_up_once_running(
+    hub: &Hub,
+    text: &'static str,
+) -> (
+    mpsc::Receiver<InjectedMessage>,
+    tokio::task::JoinHandle<mpsc::Sender<InjectedMessage>>,
+) {
+    let (tx, rx) = mpsc::channel(8);
+    let running = hub.claude.started(1);
+    let sent = tokio::spawn(async move {
+        running.await;
+        tx.send(InjectedMessage::UserMessage {
+            text: text.into(),
+            user: ALICE.into(),
+            external_id: None,
+        })
+        .await
+        .unwrap();
+        tx
+    });
+    (rx, sent)
+}
+
+#[tokio::test]
+async fn a_follow_up_is_written_into_the_running_claude_turn_and_answered_there() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.claude.script(
+        Some(1),
+        &format!(
+            "{}{}{}",
+            print(&[assistant("msg-1", "Checking prod.")]),
+            take_follow_up(),
+            print(&answer("Prod and staging are fine."))
+        ),
+    );
+    let (rx, sent) = follow_up_once_running(&hub, "also check staging");
+
+    let (_, result) = hub.stream(ALICE, "check prod", Some(rx), None).await;
+    drop(sent.await);
+
+    let result = result.unwrap();
+    assert_eq!(result.response, "Prod and staging are fine.");
+    assert_eq!(result.injected_user_messages.len(), 1);
+    assert_eq!(hub.claude.runs(), 1, "the running CLI took the follow-up");
+    let written: Value = serde_json::from_str(hub.claude.recorded(1, "follow").trim()).unwrap();
+    assert_eq!(written["type"], "user");
+    assert!(
+        written["message"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("also check staging")),
+        "{written}"
+    );
+    assert!(hub.claude.calls()[0].has("--replay-user-messages"));
+    assert!(hub
+        .session(ALICE)
+        .messages
+        .iter()
+        .any(|m| m.content == "also check staging"));
+}
+
+#[tokio::test]
+async fn a_follow_up_taken_by_a_capped_turn_is_given_again_in_the_next_round() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.claude.script(
+        Some(1),
+        &format!(
+            "{}{}",
+            take_follow_up(),
+            print(&[failed_result("error_max_turns", "Ran out of turns.")])
+        ),
+    );
+    hub.claude.reply(Some(2), &answer("Staging too."));
+    let (rx, sent) = follow_up_once_running(&hub, "also check staging");
+
+    let (_, result) = hub.stream(ALICE, "check prod", Some(rx), None).await;
+    drop(sent.await);
+
+    let result = result.unwrap();
+    assert_eq!(result.response, "Staging too.");
+    assert_eq!(result.injected_user_messages.len(), 1, "given once");
+    let calls = hub.claude.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1].text().contains("also check staging"),
+        "{}",
+        calls[1].text()
+    );
+}
+
+#[tokio::test]
+async fn a_stop_interrupts_the_running_claude_turn_then_wraps_up() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.claude.script(
+        Some(1),
+        &format!(
+            "{}{READ_LINE}{}",
+            print(&[assistant("msg-1", "Working on it.")]),
+            print(&[
+                json!({ "type": "control_response", "response": { "subtype": "success" } }),
+                failed_result("error_during_execution", ""),
+            ])
+        ),
+    );
+    hub.claude.reply(Some(2), &answer("Stopped as asked."));
+    let (tx, rx) = mpsc::channel(8);
+    let running = hub.claude.started(1);
+    let stop = tokio::spawn(async move {
+        running.await;
+        tx.send(InjectedMessage::SteerStop {
+            text: "stop".into(),
+            user: ALICE.into(),
+        })
+        .await
+        .unwrap();
+        tx
+    });
+
+    let started = std::time::Instant::now();
+    let (_, result) = hub.stream(ALICE, "do the long thing", Some(rx), None).await;
+    drop(stop.await);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the interrupt ended the turn before Stop's fallback"
+    );
+    assert_eq!(result.unwrap().response, "Stopped as asked.");
+    let interrupt: Value = serde_json::from_str(hub.claude.recorded(1, "follow").trim()).unwrap();
+    assert_eq!(interrupt["type"], "control_request");
+    assert_eq!(interrupt["request"]["subtype"], "interrupt");
+    let calls = hub.claude.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].text().contains("The user asked you to stop"));
+    assert_eq!(calls[1].flag("--max-turns"), Some("1"));
+}
+
+#[tokio::test]
+async fn a_stop_landing_as_the_turn_ends_well_keeps_its_answer_and_runs_no_more() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.claude.script(
+        Some(1),
+        &format!(
+            "{}{READ_LINE}{READ_LINE}{}",
+            print(&[assistant("msg-1", "Working on it.")]),
+            print(&answer("All done."))
+        ),
+    );
+    let (tx, rx) = mpsc::channel(8);
+    let running = hub.claude.started(1);
+    let sent = tokio::spawn(async move {
+        running.await;
+        for message in [
+            InjectedMessage::UserMessage {
+                text: "also check staging".into(),
+                user: ALICE.into(),
+                external_id: None,
+            },
+            InjectedMessage::SteerStop {
+                text: "stop".into(),
+                user: ALICE.into(),
+            },
+        ] {
+            tx.send(message).await.unwrap();
+        }
+        tx
+    });
+
+    let (_, result) = hub.stream(ALICE, "do the thing", Some(rx), None).await;
+    drop(sent.await);
+
+    assert_eq!(result.unwrap().response, "All done.");
+    assert_eq!(
+        hub.claude.runs(),
+        1,
+        "Stop holds back the untaken follow-up"
+    );
+}
+
+#[tokio::test]
+async fn follow_ups_left_by_rounds_in_a_row_are_given_in_the_order_sent() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.claude.script(
+        Some(1),
+        &format!("sleep 1\n{}", print(&answer("First draft."))),
+    );
+    hub.claude.script(
+        Some(2),
+        "sleep 1\necho 'No conversation found with session ID' >&2\nexit 1\n",
+    );
+    hub.claude.script(
+        Some(3),
+        &format!("sleep 1\n{}", print(&answer("Second draft."))),
+    );
+    hub.claude.reply(Some(4), &answer("All of it."));
+    let (tx, rx) = mpsc::channel(8);
+    let runs = [1, 2, 3].map(|n| hub.claude.started(n));
+    let sent = tokio::spawn(async move {
+        for (running, text) in runs
+            .into_iter()
+            .zip(["see prod", "then staging", "then dev"])
+        {
+            running.await;
+            tx.send(InjectedMessage::UserMessage {
+                text: text.into(),
+                user: ALICE.into(),
+                external_id: None,
+            })
+            .await
+            .unwrap();
+        }
+        tx
+    });
+
+    let (_, result) = hub.stream(ALICE, "check", Some(rx), None).await;
+    drop(sent.await);
+
+    assert_eq!(result.unwrap().response, "All of it.");
+    let calls = hub.claude.calls();
+    assert_eq!(calls.len(), 4);
+    let last = calls[3].text();
+    let at = |text: &str| last.find(text).unwrap_or_else(|| panic!("{text}: {last}"));
+    assert!(at("then staging") < at("then dev"), "{last}");
+}
+
 #[tokio::test]
 async fn session_not_found_retry_keeps_the_rounds_follow_ups() {
     let hub = hub(claude_first).await;
@@ -1242,8 +1476,9 @@ async fn steer_stop_cancels_cli_round() {
     drop(stop.await);
 
     assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "the round was cut short"
+        (super::round::STOP_GRACE..Duration::from_secs(30)).contains(&started.elapsed()),
+        "a CLI deaf to the interrupt is cut short at Stop's fallback: {:?}",
+        started.elapsed()
     );
     assert_eq!(result.unwrap().response, "Stopped as asked.");
     let calls = hub.claude.calls();

@@ -647,6 +647,7 @@ mod tests {
             allow_retry: false,
             env: vec![("CLAUDE_CODE_OAUTH_TOKEN".into(), "secret".into())],
             stdin: Some("the task".into()),
+            stdin_open: false,
             scope: Some(ScopeId::new("s1")),
             mcp: None,
         }

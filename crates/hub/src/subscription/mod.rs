@@ -25,7 +25,7 @@ pub(crate) mod test_support;
 pub use chatgpt_auth::{
     store_login, write_back, AuthJson, RefreshError, RefreshFailure, StoreError, TokenRefresher,
 };
-pub use cli_kind::CliKind;
+pub use cli_kind::{CliKind, MidRunInput};
 pub use completion::CliCompletion;
 pub use cooldown::{CooldownStore, LimitSignal, LimitStatus};
 pub use device_login::{

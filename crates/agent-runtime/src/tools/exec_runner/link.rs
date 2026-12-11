@@ -46,14 +46,14 @@ impl JobLink {
         }
     }
 
-    /// The link of an interactive job, whose stdin the client feeds.
+    /// The link of a job whose stdin the client feeds.
     pub(super) fn with_stdin(self, stdin: mpsc::Receiver<String>) -> Self {
         *self.stdin.lock() = Some(stdin);
         self
     }
 
     /// What the client writes to the job's stdin, for the one taker; `None`
-    /// for a job that is not interactive.
+    /// for a job that takes no streamed input.
     pub fn take_stdin(&self) -> Option<mpsc::Receiver<String>> {
         self.stdin.lock().take()
     }
@@ -65,6 +65,14 @@ impl JobLink {
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(frames: mpsc::Sender<ServerFrame>) -> Self {
         Self::new(frames, CancellationToken::new(), CancellationToken::new())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests_with_stdin(
+        frames: mpsc::Sender<ServerFrame>,
+        stdin: mpsc::Receiver<String>,
+    ) -> Self {
+        Self::for_tests(frames).with_stdin(stdin)
     }
 
     #[cfg(any(test, feature = "test-support"))]

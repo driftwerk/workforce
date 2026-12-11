@@ -25,7 +25,7 @@ impl JobHandler for LocalJobHandler {
     async fn run(&self, request: Request, link: JobLink) -> Result<ServerFrame> {
         match request {
             Request::Exec(req) if req.scope.is_none() && req.mcp.is_none() => {
-                let exec = run_exec(&req, &[], EnvMode::Scrubbed, link.sink());
+                let exec = run_exec(&req, &[], EnvMode::Scrubbed, link.sink(), link.take_stdin());
                 tokio::pin!(exec);
                 tokio::select! {
                     biased;

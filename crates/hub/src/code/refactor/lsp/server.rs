@@ -206,6 +206,7 @@ impl ProcessLauncher {
                 allow_retry: false,
                 env: spec.kind.env(),
                 stdin: None,
+                stdin_open: false,
                 scope: None,
                 mcp: None,
             },
