@@ -178,6 +178,13 @@ pub(crate) struct Order {
     /// The turn end whose question this message answers (`answer`): while
     /// that is still what its session asks, it goes in as the answer.
     pub answers: Option<workforce_desk::line::TurnMark>,
+    /// From a boss that runs as one conversation: it goes as said, refused
+    /// only by what stays at every level (DW-868 §5.2), never checked
+    /// against the picture, told once, held for a job or loop-guarded.
+    pub conversing: bool,
+    /// A request allowed with this allows what is like it for the rest of
+    /// its session, where its engine offers that.
+    pub always: bool,
 }
 
 impl Order {
@@ -697,7 +704,7 @@ impl CrewHub {
         by: &By,
         order: &Order,
     ) -> Result<Before, Refused> {
-        if by.party.kind != PartyKind::Manager || order.unrecorded {
+        if by.party.kind != PartyKind::Manager || order.unrecorded || order.conversing {
             return Ok(Before::Not);
         }
         let Some((to, text, read_as)) = assigned(action) else {

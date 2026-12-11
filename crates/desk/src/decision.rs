@@ -59,6 +59,9 @@ pub enum DecisionKind {
     Escalated,
     /// The person undid one of its decisions.
     Undone,
+    /// It meant to do something and Desk didn't: why, with the refusal's
+    /// kind in its action.
+    Refused,
     /// It did something for a session; a kind this build doesn't know
     /// reads as this, so a read never fails on it.
     #[default]
@@ -73,6 +76,7 @@ impl DecisionKind {
             Self::LeftAlone => "left_alone",
             Self::Escalated => "escalated",
             Self::Undone => "undone",
+            Self::Refused => "refused",
         }
     }
 
@@ -83,6 +87,7 @@ impl DecisionKind {
             "left_alone" => Self::LeftAlone,
             "escalated" => Self::Escalated,
             "undone" => Self::Undone,
+            "refused" => Self::Refused,
             _ => Self::Acted,
         })
     }
@@ -790,6 +795,7 @@ mod tests {
             DecisionKind::LeftAlone,
             DecisionKind::Escalated,
             DecisionKind::Undone,
+            DecisionKind::Refused,
         ] {
             assert_eq!(DecisionKind::parse(k.as_str()).unwrap(), k);
             assert_eq!(serde_json::to_value(k).unwrap(), k.as_str());

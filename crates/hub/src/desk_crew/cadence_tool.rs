@@ -237,6 +237,15 @@ impl CrewHub {
         if !theirs {
             return Err("Only the person changes how you tell them things, in their own message to you: suggest it to them instead.".into());
         }
+        self.keep_cadence(b, &changes).await
+    }
+
+    /// Keeps `changes` to the boss `b`'s cadence, on the person's word.
+    pub(super) async fn keep_cadence(
+        &self,
+        b: &Bound,
+        changes: &[(&'static str, toml_edit::Value)],
+    ) -> Result<Value, String> {
         if workforce_desk::grant::is_served(b.service.agent_id.as_str()) {
             return Err(
                 "Your settings are kept on the hub that serves you, so they can't be changed here."
@@ -253,7 +262,7 @@ impl CrewHub {
         let current = workforce_common::config_files::read(&path)
             .map_err(|_| "Its config.toml can't be read, so nothing was changed.".to_string())?
             .unwrap_or_default();
-        let (body, cadence) = apply(&current, &changes)?;
+        let (body, cadence) = apply(&current, changes)?;
         crate::agent_config_write::save(
             &b.service,
             b.service.agent_id.as_str(),

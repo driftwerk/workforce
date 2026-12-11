@@ -99,6 +99,8 @@ impl DeskStore {
     }
 
     /// The card went out as `message`: kept with when, and Skip undone.
+    /// Whether the boss is still at Act fully is the claim's, and a look
+    /// that saw it turned off since keeps it off.
     pub async fn directive_card_posted(
         &self,
         owner: &str,
@@ -111,7 +113,6 @@ impl DeskStore {
                 "INSERT INTO boss_directive_asks (owner, boss_scope, full_since, card_message, card_at) \
                  VALUES ($1, $2, now(), $3, now()) \
                  ON CONFLICT (owner, boss_scope) DO UPDATE SET \
-                   full_since = COALESCE(boss_directive_asks.full_since, now()), \
                    card_message = $3, card_at = now(), skipped_at = NULL",
                 &[&owner, &boss_scope, &message],
             )

@@ -16,9 +16,9 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
-use workforce_agent::tools::Tool as _;
+use workforce_agent::tools::Tool;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{Level, Oversight, Scope, WorkStyle};
+use workforce_common::oversight::{Level, Oversight, Runtime, Scope, WorkStyle};
 use workforce_desk::crew::Crew as _;
 use workforce_desk::crew::{
     self, Event, ItemKind, ItemState, Kind, MentionedApproval, Party, PartyKind,
@@ -482,12 +482,12 @@ impl CrewHub {
         // and Desk told again what each may ship in.
         self.read_spent_today(&current).await;
         let current = self.overseers();
-        let want: HashMap<String, (Scope, String)> = current
+        let want: HashMap<String, (Scope, Level, Runtime)> = current
             .iter()
             .map(|(s, o)| {
                 (
                     s.agent_id.as_str().to_string(),
-                    (o.scope.clone(), o.level.as_str().to_string()),
+                    (o.scope.clone(), o.level, o.runtime),
                 )
             })
             .collect();
@@ -495,18 +495,21 @@ impl CrewHub {
         if want != had {
             // Registered over the old ones, so a running turn never finds
             // them gone.
-            let mut tools: HashMap<String, Vec<CrewTool>> = current
+            let mut tools: HashMap<String, Vec<Arc<dyn Tool>>> = current
                 .iter()
                 .map(|(s, o)| {
                     let id = s.agent_id.as_str();
-                    let at = CrewTool::for_level(&self.me(), id, &o.scope, o.level == Level::Watch);
-                    (id.to_string(), at)
+                    (id.to_string(), self.tools_of(id, o))
                 })
                 .collect();
             for s in self.services() {
                 let kept = tools.get(s.agent_id.as_str());
                 let keeps = |name: &str| kept.is_some_and(|t| t.iter().any(|t| t.name() == name));
-                for name in READ.iter().chain(ACT.iter()).filter(|n| !keeps(n)) {
+                let every = READ
+                    .iter()
+                    .chain(ACT.iter())
+                    .chain(crate::boss::tools::NAMES.iter());
+                for name in every.filter(|n| !keeps(n)) {
                     s.tools.unregister(name);
                 }
                 // `desk.*` only on agents that oversee nothing.
@@ -521,11 +524,11 @@ impl CrewHub {
                 }
                 let id = s.agent_id.as_str();
                 for tool in tools.remove(id).unwrap_or_default() {
-                    s.tools.register(Arc::new(tool));
+                    s.tools.register(tool);
                 }
                 // An overseer has Desk's browser.
                 crate::desk_browser::equip(s);
-                tracing::info!(agent_id = %s.agent_id, group = o.scope.group().unwrap_or("ungrouped"), level = o.level.as_str(), "Oversees the crew");
+                tracing::info!(agent_id = %s.agent_id, group = o.scope.group().unwrap_or("ungrouped"), level = o.level.as_str(), runtime = o.runtime.as_str(), "Oversees the crew");
             }
             *self.tooled.lock() = want;
         }
@@ -542,6 +545,21 @@ impl CrewHub {
             if kept.memory.agent_recall_scope != now.memory.agent_recall_scope {
                 s.resolved.store(kept);
             }
+        }
+    }
+
+    /// The tools the overseer `agent` acts with under `o`: the fifteen of
+    /// a boss that runs as one conversation, where its store is kept, or
+    /// the crew's classic ones for its level.
+    fn tools_of(&self, agent: &str, o: &Oversight) -> Vec<Arc<dyn Tool>> {
+        match (o.runtime, self.state.boss.as_ref()) {
+            (Runtime::Conversation, Some(store)) => {
+                crate::boss::tools::for_boss(&self.me(), store, agent, &o.scope)
+            }
+            _ => CrewTool::for_level(&self.me(), agent, &o.scope, o.level == Level::Watch)
+                .into_iter()
+                .map(|t| Arc::new(t) as Arc<dyn Tool>)
+                .collect(),
         }
     }
 

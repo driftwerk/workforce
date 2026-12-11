@@ -1,0 +1,170 @@
+use serde_json::json;
+
+use super::*;
+
+#[test]
+fn each_tool_picks_the_crew_call_its_word_names() {
+    let cases = [
+        ("crew.control", json!({ "action": "close" }), closing::TOOL),
+        (
+            "crew.control",
+            json!({ "action": "switch_login" }),
+            tools::SWITCH_LOGIN,
+        ),
+        (
+            "crew.decide",
+            json!({ "decision": "allow" }),
+            "crew.approve",
+        ),
+        ("crew.decide", json!({ "decision": "deny" }), "crew.deny"),
+        (
+            "crew.ticket_edit",
+            json!({ "action": "create_board" }),
+            plan::BOARD_CREATE,
+        ),
+        (
+            "crew.ticket_edit",
+            json!({ "action": "move" }),
+            "crew.move_ticket",
+        ),
+        ("crew.machines", json!({ "action": "run" }), machines::RUN),
+        ("crew.send", json!({ "message": "hi" }), "crew.nudge"),
+        (
+            "crew.send",
+            json!({ "kind": "ask", "message": "why?" }),
+            "crew.ask_session",
+        ),
+        (
+            "crew.start",
+            json!({ "folder": "/x", "goal": "g" }),
+            "crew.start_session",
+        ),
+        (
+            "crew.start",
+            json!({ "from": "s", "engine": "codex" }),
+            "crew.handoff",
+        ),
+        ("crew.start", json!({ "take_on": "s" }), "crew.take_on"),
+        (
+            "crew.start",
+            json!({ "ticket": "ACM-1", "folder": "/x" }),
+            "crew.assign_ticket",
+        ),
+        (
+            "crew.preferences",
+            json!({ "action": "add", "when": "w", "then": "t" }),
+            preferences::PREFER,
+        ),
+        (
+            "crew.preferences",
+            json!({ "of": "directives", "action": "add" }),
+            directives::NAME,
+        ),
+    ];
+    for (tool, input, want) in cases {
+        match route(tool, &input) {
+            Ok(Call::Act(got, _)) => assert_eq!(got, want, "{tool} {input}"),
+            other => panic!("{tool} {input}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
+    let reads = [
+        ("crew.read", json!({ "session_id": "s" }), "crew.history"),
+        (
+            "crew.read",
+            json!({ "session_id": "s", "facet": "git" }),
+            inside::NAME,
+        ),
+        ("crew.tickets", json!({ "ticket": "ACM-1" }), tickets::READ),
+        ("crew.tickets", json!({}), find::NAME),
+        ("crew.github", json!({ "kind": "run" }), github::CI),
+        (
+            "crew.machines",
+            json!({ "action": "folders" }),
+            machines::FOLDERS,
+        ),
+    ];
+    for (tool, input, want) in reads {
+        assert_eq!(
+            route(tool, &input),
+            Ok(Call::Read(want, input.clone())),
+            "{tool}"
+        );
+    }
+    assert_eq!(
+        route("crew.watch", &json!({ "action": "end", "watch_id": "w" })),
+        Ok(Call::Own(watches::WATCHES, json!({ "end": "w" })))
+    );
+    assert_eq!(
+        route("crew.watch", &json!({ "action": "list" })),
+        Ok(Call::Own(watches::WATCHES, json!({})))
+    );
+    assert!(matches!(
+        route("crew.preferences", &json!({ "of": "directives" })),
+        Ok(Call::Own(directives::NAME, _))
+    ));
+    assert!(matches!(
+        route("crew.preferences", &json!({ "of": "updates" })),
+        Ok(Call::Own(super::super::super::cadence_tool::NAME, _))
+    ));
+    assert!(matches!(
+        route(
+            "crew.preferences",
+            &json!({ "of": "updates", "roundup": "1h" })
+        ),
+        Ok(Call::Act(super::super::super::cadence_tool::NAME, _))
+    ));
+    assert_eq!(
+        route("crew.sessions", &json!({ "logins": true })),
+        Ok(Call::Sessions { logins: true })
+    );
+    assert_eq!(
+        route("crew.tell_person", &json!({ "text": " done " })),
+        Ok(Call::Tell("done".into()))
+    );
+}
+
+#[test]
+fn a_word_it_doesnt_know_is_said_back_with_the_ones_it_does() {
+    let e = route("crew.control", &json!({ "action": "pause" })).unwrap_err();
+    assert!(e.contains("stop, interrupt, resume"), "{e}");
+    assert!(route("crew.watch", &json!({ "action": "end" })).is_err());
+    assert!(route("crew.send", &json!({ "kind": "shout", "message": "x" })).is_err());
+    assert!(route("crew.tell_person", &json!({ "text": "  " })).is_err());
+    assert!(route("crew.preferences", &json!({ "of": "limits" })).is_err());
+    assert!(route("crew.overview", &json!({})).is_err());
+}
+
+#[test]
+fn each_tool_takes_its_crew_calls_fields_and_the_word_that_picks_one() {
+    let engines = || vec!["claude", "codex"];
+    let control = schema("crew.control", engines);
+    assert_eq!(control["required"], json!(["action", "reason"]));
+    for f in ["session_id", "mode", "login", "prompt", "reason"] {
+        assert!(control["properties"].get(f).is_some(), "control: {f}");
+    }
+    let machines = schema("crew.machines", engines);
+    assert_eq!(machines["required"], json!(["action"]));
+    let send = schema("crew.send", engines);
+    assert!(send["properties"].get("urgent").is_some());
+    assert!(send["properties"].get("kind").is_some());
+    let watch = schema("crew.watch", engines);
+    assert_eq!(watch["required"], json!(["action"]));
+    assert!(watch["properties"].get("until_merged").is_some());
+    let read = schema("crew.read", engines);
+    assert!(read["properties"].get("facet").is_some());
+    assert!(read["properties"].get("message_id").is_some());
+}
+
+#[test]
+fn a_card_changing_the_persons_settings_is_the_holders_alone() {
+    for tool in crew_calls("crew.preferences") {
+        assert!(
+            workforce_desk::crew::HOLDERS_TOOLS.contains(&tool),
+            "{tool}"
+        );
+    }
+}

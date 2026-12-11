@@ -220,6 +220,7 @@ impl CrewHub {
         if !directive::card_due(true, &asking, v.open().len()) {
             if asking.full_since.is_none() {
                 store.directive_full_seen(YOU, scope).await?;
+                self.still_full(service, scope).await?;
             }
             return Ok(());
         }
@@ -230,7 +231,9 @@ impl CrewHub {
             ..Default::default()
         };
         // One look posts it, however many look at once.
-        if !store.directive_card_claim(YOU, scope).await? {
+        if !store.directive_card_claim(YOU, scope).await?
+            || !self.still_full(service, scope).await?
+        {
             return Ok(());
         }
         let delivery =
@@ -251,6 +254,23 @@ impl CrewHub {
             .await?;
         tracing::info!(agent = %service.agent_id, scope, "a boss at Act fully asked the person's directives");
         Ok(())
+    }
+
+    /// Whether `service` is still set to Act fully, read again after this
+    /// look marked it so: a look that read it before the person turned Act
+    /// fully off, on this instance or another, takes its mark back, so the
+    /// next time it is turned on asks afresh.
+    async fn still_full(&self, service: &AgentService, scope: &str) -> eyre::Result<bool> {
+        let full = self
+            .overseer_named(service.agent_id.as_str())
+            .is_some_and(|(_, o)| o.level == Level::Full);
+        if !full {
+            self.desk
+                .store()
+                .directive_full_off(YOU, &[scope.to_string()])
+                .await?;
+        }
+        Ok(full)
     }
 
     /// The one line `p`, an update `boss` is about to send, may
