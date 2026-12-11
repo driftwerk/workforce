@@ -24,16 +24,17 @@ use crate::gateway::GatewayState;
 use crate::serve::AgentService;
 use crate::serve::Compose as _;
 
-pub(super) const FAST: Timing = Timing {
+pub(crate) const FAST: Timing = Timing {
     tick: Duration::from_millis(50),
     coalesce: Duration::from_millis(150),
     minute: Duration::from_millis(100),
+    free_within: Duration::from_secs(2),
 };
 
 pub(crate) const PERSON: &str = "person-1";
 
 /// An agent `id` whose model answers everything with `reply`.
-pub(super) async fn agent(
+pub(crate) async fn agent(
     dir: &Path,
     id: &str,
     reply: &str,
@@ -140,7 +141,7 @@ pub(super) async fn answers_after(server: &wiremock::MockServer, marker: &str, a
 
 /// The mock model answers the first streamed request carrying `marker` with
 /// a call to `tool` given `arguments`.
-async fn calls_tool_once(
+pub(crate) async fn calls_tool_once(
     server: &wiremock::MockServer,
     marker: &str,
     tool: &str,
@@ -251,7 +252,7 @@ pub(super) fn hub(agents: &[Arc<AgentService>]) -> Arc<GatewayState> {
 }
 
 /// [`hub`], keeping conversing bosses in `boss`.
-pub(super) fn hub_with(
+pub(crate) fn hub_with(
     agents: &[Arc<AgentService>],
     boss: Option<crate::boss::Bosses>,
 ) -> Arc<GatewayState> {
@@ -549,7 +550,7 @@ impl Authorize for Anyone {
 pub(crate) async fn ticket_doing(
     d: &Desk,
     title: &str,
-    s: Uuid,
+    s: uuid::Uuid,
 ) -> workforce_desk::TicketView {
     use workforce_desk::board::TicketState;
     use workforce_desk::{AssignTo, NewBoard, NewTicket};

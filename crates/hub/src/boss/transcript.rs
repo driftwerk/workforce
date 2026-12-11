@@ -20,8 +20,12 @@ use crate::hub_core::subscriptions::CliKind;
 /// goes on in a fresh one given its work again.
 pub const MOST: usize = 64 * 1024 * 1024;
 
-/// Keeps transcripts in the boss store.
-pub struct KeptTranscripts(pub Arc<dyn BossStore>);
+/// Keeps transcripts in the boss store; what a fresh one is owed has its
+/// times read in `tz`.
+pub struct KeptTranscripts {
+    pub store: Arc<dyn BossStore>,
+    pub tz: chrono_tz::Tz,
+}
 
 /// The conversation `session` is: a boss conversation's id is its session's.
 fn conversation_of(session: &Session) -> Result<Uuid> {
@@ -70,7 +74,7 @@ impl TranscriptKeeper for KeptTranscripts {
         };
         let here = sandbox.size_of(&path).await?;
         let kept = self
-            .0
+            .store
             .transcript(conversation_of(session)?, cli)
             .await?
             .filter(|t| t.thread == slot.id.to_string());
@@ -117,7 +121,7 @@ impl TranscriptKeeper for KeptTranscripts {
         let conversation = conversation_of(session)?;
         let sha256 = sha256(&bytes);
         let same = self
-            .0
+            .store
             .transcript(conversation, cli)
             .await?
             .is_some_and(|t| t.thread == slot.id.to_string() && t.sha256 == sha256);
@@ -125,12 +129,12 @@ impl TranscriptKeeper for KeptTranscripts {
             return Ok(Kept::Kept);
         }
         let turn = self
-            .0
+            .store
             .conversation(conversation)
             .await?
             .ok_or_else(|| eyre!("the boss conversation {conversation} is gone"))?
             .turns;
-        self.0
+        self.store
             .keep_transcript(&Transcript {
                 conversation,
                 engine: cli,
@@ -139,10 +143,20 @@ impl TranscriptKeeper for KeptTranscripts {
                 sha256,
                 size: i64::try_from(bytes.len())?,
                 turn,
-                kept_at: self.0.now().await?,
+                kept_at: self.store.now().await?,
             })
             .await?;
         Ok(Kept::Kept)
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn afresh(&self, session: &Session, task: &str) -> Result<Option<String>> {
+        if task.contains(super::work::WHOLE) {
+            return Ok(None);
+        }
+        super::runner::owed_whole(self.store.as_ref(), conversation_of(session)?, self.tz)
+            .await
+            .map(Some)
     }
 }
 
@@ -256,7 +270,10 @@ mod tests {
             .await
             .unwrap();
         store.begin_turn(c.id).await.unwrap();
-        let keeper = KeptTranscripts(Arc::clone(&store));
+        let keeper = KeptTranscripts {
+            store: Arc::clone(&store),
+            tz: chrono_tz::UTC,
+        };
         let mut session = Session::new("desk", "kingsley", "desk");
         session.id = c.id.to_string();
         let slot = EngineSlot::fresh();

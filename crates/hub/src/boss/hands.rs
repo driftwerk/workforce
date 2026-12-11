@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono_tz::Tz;
@@ -36,8 +35,6 @@ use crate::live_turns::{Ending, Unfreed};
 use crate::serve::AgentService;
 use crate::session_turn_claim::{held, SessionTurnClaim};
 
-/// How long a turn waits for the person's own turn in the DM to end.
-const FREE_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// The session metadata key of where the conversation's context stood when
 /// its last kept turn ended.
 const CONTEXT_KEY: &str = "boss_context";
@@ -68,7 +65,10 @@ impl HubHands {
         o: &Oversight,
     ) -> Result<Option<Conversation>> {
         if let Some(rig) = service.turn_rig.get::<AgentTurnRig>() {
-            rig.keep_transcripts_with(Arc::new(KeptTranscripts(Arc::clone(&self.bosses.store))));
+            rig.keep_transcripts_with(Arc::new(KeptTranscripts {
+                store: Arc::clone(&self.bosses.store),
+                tz: crew.desk().timezone(),
+            }));
         }
         let Some(c) = conversation::ensure(crew, &self.bosses, service, o).await? else {
             return Ok(None);
@@ -109,12 +109,6 @@ impl HubHands {
             .ok_or_else(|| eyre!("the boss conversation's session {} is gone", c.id))?;
         Ok((service, session))
     }
-}
-
-/// The claim a conversation's turns hold, apart from its session's own,
-/// which the person's own turns in the DM take too.
-fn claim_key(c: &Conversation) -> String {
-    format!("boss:{}", c.id)
 }
 
 /// Where `session`'s context stands: each CLI transcript it has and how
@@ -177,7 +171,7 @@ impl Hands for HubHands {
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         Ok(
-            SessionTurnClaim::try_acquire(&service.sessions, &claim_key(c))?
+            SessionTurnClaim::try_acquire(&service.sessions, &conversation::claim_key(c.id))?
                 .map(|claim| Box::new(claim) as Box<dyn Send + Sync>),
         )
     }
@@ -239,12 +233,12 @@ impl Hands for HubHands {
         match crate::live_turns::when_free(
             &service,
             || Some(sid.clone()),
-            FREE_WITHIN,
+            crew.timing().free_within,
             crate::shutdown::begun(),
             || {
                 work_use::within(
                     work.clone(),
-                    attempt(&crew, &service, &o, c, &sid, input, &self.live),
+                    attempt(self, &crew, &service, &o, c, &sid, input),
                 )
             },
         )
@@ -307,20 +301,30 @@ impl Drop for Own {
 }
 
 /// One turn of `c` on `input` in its session, its progress shown in the DM
-/// as the person's own turns' is.
+/// as the person's own turns' is. Unrun when `c` was paused before it went
+/// live: a stop made since finds it live, to cut it, or this sees it.
 async fn attempt(
+    hands: &HubHands,
     crew: &CrewHub,
     service: &Arc<AgentService>,
     o: &Oversight,
     c: &Conversation,
     sid: &str,
     input: &str,
-    own: &Arc<Mutex<HashSet<Uuid>>>,
 ) -> Result<Ended> {
     let (mut live, inbox) = service
         .begin_live_turn(sid, SelfServe::answerable_if(false), None)
         .await?;
-    let ours = Own::mark(own, c.id);
+    if hands
+        .bosses
+        .store
+        .conversation(c.id)
+        .await?
+        .is_none_or(|now| now.pause.is_some())
+    {
+        return Ok(Ended::Unrun);
+    }
+    let ours = Own::mark(&hands.live, c.id);
     let person = c.key.person.as_str();
     let scope = DeskScope {
         target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),

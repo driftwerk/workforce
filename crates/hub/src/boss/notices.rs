@@ -69,6 +69,8 @@ pub fn install(crew: &Arc<CrewHub>, bosses: &Bosses) {
         .store()
         .notice_bosses_with(Arc::clone(&notices) as Arc<dyn BossNotices>);
     crew.notice_with(notices);
+    let desk = crew.desk().clone();
+    tokio::spawn(async move { desk.tell_bosses_lost().await });
 }
 
 /// The conversation `service`, overseeing with `o`, has in `store` with

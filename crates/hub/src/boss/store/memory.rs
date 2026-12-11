@@ -31,6 +31,8 @@ struct Rows {
     watches: BTreeMap<Uuid, Watch>,
     items: BTreeMap<Uuid, WorkItem>,
     transcripts: HashMap<(Uuid, CliKind), Transcript>,
+    /// Who stopped all their conversations, and when.
+    stops: HashMap<String, DateTime<Utc>>,
 }
 
 impl Rows {
@@ -112,6 +114,36 @@ impl Rows {
         kept
     }
 
+    /// Brings `person`'s conversations in line with their stop of all of
+    /// them: while it lasts each other pause is kept beneath it, and once it
+    /// lifts each is back. Those it changed.
+    fn stop_kept(&mut self, person: &str) -> Vec<Conversation> {
+        let stop = self.stops.get(person).copied();
+        self.conversations
+            .values_mut()
+            .filter(|c| c.key.person == person)
+            .filter(|c| {
+                c.pause
+                    .as_ref()
+                    .is_some_and(|p| p.why == PauseWhy::GlobalStop)
+                    != stop.is_some()
+            })
+            .map(|c| {
+                match stop {
+                    Some(at) => {
+                        c.beneath = c.pause.replace(Pause {
+                            why: PauseWhy::GlobalStop,
+                            at,
+                            until: None,
+                        })
+                    }
+                    None => c.pause = c.beneath.take(),
+                }
+                c.clone()
+            })
+            .collect()
+    }
+
     fn drop_conversation(&mut self, id: Uuid) {
         self.conversations.remove(&id);
         self.inbox.retain(|_, n| n.notice.conversation != id);
@@ -149,14 +181,16 @@ impl BossStore for MemoryBossStore {
             created_at: Utc::now(),
             turns: 0,
             pause: None,
+            beneath: None,
             go_on_until: None,
             failures: 0,
             last_failure: None,
             reseed: false,
             imported_at: None,
         };
-        rows.conversations.insert(id, made.clone());
-        Ok(made)
+        rows.conversations.insert(id, made);
+        rows.stop_kept(&key.person);
+        Ok(rows.conversation(id)?.clone())
     }
 
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
@@ -185,31 +219,45 @@ impl BossStore for MemoryBossStore {
         until: Option<DateTime<Utc>>,
     ) -> Result<Pausing> {
         let mut rows = self.rows.lock();
-        let conversation = rows.conversation(id)?;
-        let pausing = why.over(conversation.pause.as_ref().map(|p| p.why));
+        let c = rows.conversation(id)?;
+        let under = why.goes_beneath(c.pause.as_ref().map(|p| p.why));
+        let held = match under {
+            true => &mut c.beneath,
+            false => &mut c.pause,
+        };
+        let pausing = why.over(held.as_ref().map(|p| p.why));
         match pausing {
             Pausing::Paused => {
-                conversation.pause = Some(Pause {
+                *held = Some(Pause {
                     why,
                     at: Utc::now(),
                     until,
                 })
             }
             Pausing::Renewed => {
-                if let Some(pause) = conversation.pause.as_mut() {
+                if let Some(pause) = held.as_mut() {
                     pause.until = until;
                 }
             }
             Pausing::Outranked => {}
         }
-        Ok(pausing)
+        Ok(match under {
+            true => Pausing::Outranked,
+            false => pausing,
+        })
     }
 
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
         let mut rows = self.rows.lock();
-        let conversation = rows.conversation(id)?;
-        Ok(match &conversation.pause {
-            Some(pause) if whys.contains(&pause.why) => conversation.pause.take(),
+        let c = rows.conversation(id)?;
+        Ok(match c.pause.as_ref().map(|p| p.why) {
+            Some(PauseWhy::GlobalStop) => {
+                if c.beneath.as_ref().is_some_and(|p| whys.contains(&p.why)) {
+                    c.beneath = None;
+                }
+                None
+            }
+            Some(why) if whys.contains(&why) => c.pause.take(),
             _ => None,
         })
     }
@@ -278,6 +326,23 @@ impl BossStore for MemoryBossStore {
         Ok(std::mem::take(&mut conversation.failures))
     }
 
+    async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Conversation>> {
+        let mut rows = self.rows.lock();
+        match stopped {
+            true => {
+                rows.stops.entry(person.into()).or_insert_with(Utc::now);
+            }
+            false => {
+                rows.stops.remove(person);
+            }
+        }
+        Ok(rows.stop_kept(person))
+    }
+
+    async fn person_stopped(&self, person: &str) -> Result<Option<DateTime<Utc>>> {
+        Ok(self.rows.lock().stops.get(person).copied())
+    }
+
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         let mut people = BTreeMap::<String, u64>::new();
         for c in self.rows.lock().conversations.values() {
@@ -295,6 +360,7 @@ impl BossStore for MemoryBossStore {
             .map(|c| c.id)
             .collect();
         theirs.iter().for_each(|id| rows.drop_conversation(*id));
+        rows.stops.remove(person);
         Ok(count(theirs.len()))
     }
 
@@ -317,6 +383,8 @@ impl BossStore for MemoryBossStore {
             }
             rows.conversation(*id)?.key = key;
         }
+        rows.stops.remove(from);
+        rows.stop_kept(to);
         Ok(count(theirs.len()))
     }
 
