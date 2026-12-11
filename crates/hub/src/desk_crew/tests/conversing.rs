@@ -418,6 +418,86 @@ async fn a_preference_change_is_a_card_at_every_level_and_a_list_is_read() {
     }
 }
 
+/// §15.4: past the person's plan limit a conversation boss is refused a
+/// new session in words, recorded as its decision; taking on a session
+/// the person runs starts none and isn't refused for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn past_the_plan_limit_a_new_session_is_refused_in_words_and_recorded() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(
+            dir.path(),
+            pool,
+            Arc::clone(&store),
+            &conversing("act", "hand_out_work = true"),
+        )
+        .await;
+        crate::boss::limit::desk::install(&b.crew, store);
+        b.overseer
+            .vault
+            .as_ref()
+            .unwrap()
+            .set(
+                "claude_code/oauth_token",
+                &format!("token-{}", Uuid::new_v4()),
+            )
+            .unwrap();
+        *b.overseer.active_model.write() = Some("claude-code:sonnet".into());
+        let login = crate::turn_loop::route_login(&b.overseer, None)
+            .await
+            .expect("the boss's plan login");
+        b.overseer.cost_governor.plan_guard().observe(
+            &login,
+            &[workforce_common::usage::Window {
+                used_percent: 96.0,
+                resets_at: Some(Utc::now() + chrono::Duration::days(2)),
+                minutes: workforce_common::usage::SEVEN_DAY,
+            }],
+            Utc::now(),
+        );
+        let folder = dir.path().join("acme-web");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let refused = b
+            .call(
+                "crew.start",
+                json!({ "folder": folder, "goal": "Fix the build", "reason": "Ticket 4 is next." }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .starts_with("Not started: your weekly Claude plan is at 96%, past the person's "),
+            "{refused}"
+        );
+        assert!(b.d.list().iter().all(|s| s.goal != "Fix the build"));
+        let d = b
+            .decisions()
+            .await
+            .into_iter()
+            .find(|d| d.kind == DecisionKind::Refused)
+            .expect("its decision");
+        assert_eq!(d.why, refused);
+        assert_eq!(d.action["refused"], "past_limit");
+
+        let s = new_session(&b.d, dir.path(), "acme-api").await;
+        let taken = b
+            .call(
+                "crew.start",
+                json!({ "take_on": s.id, "reason": "They asked me to." }),
+            )
+            .await;
+        assert!(
+            taken
+                .as_ref()
+                .err()
+                .is_none_or(|e| !e.starts_with("Not started:")),
+            "{taken:?}"
+        );
+    })
+    .await;
+}
+
 /// A turn its runner runs is its conversation's: the boss's acting call in
 /// it passes the turn check and is done.
 #[tokio::test(flavor = "multi_thread")]
@@ -455,7 +535,10 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         )
         .await;
 
-        let ended = hands.run(&c, "Tell them it's done.").await;
+        let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+        let ended = hands.run(&c, "Tell them it's done.", work).await;
 
         assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
         let sent: Vec<String> = llm

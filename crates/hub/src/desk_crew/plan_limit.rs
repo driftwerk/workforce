@@ -135,7 +135,7 @@ pub(super) fn answers(item: &OpenItem, answer: &str) -> bool {
 
 /// "09:00" today, "Fri 09:00" within the week, else "Fri 4 Dec 09:00", in
 /// the person's time.
-pub(super) fn at_time(t: DateTime<Utc>, now: DateTime<Utc>, tz: chrono_tz::Tz) -> String {
+pub(crate) fn at_time(t: DateTime<Utc>, now: DateTime<Utc>, tz: chrono_tz::Tz) -> String {
     let (local, today) = (t.with_timezone(&tz), now.with_timezone(&tz));
     let days = (local.date_naive() - today.date_naive()).num_days();
     let format = match days {

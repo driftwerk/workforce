@@ -318,11 +318,13 @@ async fn breaker_rules(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanPauseBody {
-    percent: f64,
+    percent: Option<f64>,
+    coordinate_past: Option<bool>,
 }
 
-/// The person sets the plan limit: new background work pauses from this
-/// share of a plan window (1-100).
+/// The person sets the plan limit (new background work pauses from this
+/// share of a plan window, 1-100), whether their bosses keep coordinating
+/// past it, or both.
 async fn breaker_plan(
     State(s): S,
     h: HeaderMap,
@@ -330,11 +332,30 @@ async fn breaker_plan(
     Json(b): Json<PlanPauseBody>,
 ) -> Response {
     guarded!(s, h, q);
-    s.desk
-        .set_plan_pause_at(b.percent)
+    set_plan(&s.desk, b)
         .await
-        .map(|percent| Json(serde_json::json!({ "planPauseAt": percent })))
+        .map(|()| {
+            Json(serde_json::json!({
+                "planPauseAt": s.desk.plan_pause_at(),
+                "coordinatePast": s.desk.plan_coordinate_past(),
+            }))
+        })
         .into_response()
+}
+
+async fn set_plan(desk: &Desk, b: PlanPauseBody) -> Result<(), DeskError> {
+    if b.percent.is_none() && b.coordinate_past.is_none() {
+        return Err(DeskError::Invalid(
+            "say the plan limit, whether to keep coordinating past it, or both".into(),
+        ));
+    }
+    if let Some(percent) = b.percent {
+        desk.set_plan_pause_at(percent).await?;
+    }
+    if let Some(on) = b.coordinate_past {
+        desk.set_plan_coordinate_past(on).await?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -3376,6 +3397,43 @@ mod tests {
                 started["deps"],
                 json!({ "state": "left", "why": "it has no lockfile" })
             );
+        })
+        .await;
+    }
+
+    /// Today's Desk sets the plan limit alone and reads a number back; the
+    /// "keep coordinating" switch is set alone or with it; a body saying
+    /// neither is refused.
+    #[tokio::test]
+    async fn the_plan_limit_and_keeping_coordinating_are_set_through_their_route() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            DeskStore::migrate(&pool).await.unwrap();
+            let desk = crate::Desk::start(
+                DeskStore::from_pool(pool),
+                options(dir.path()),
+                Default::default(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let app = super::sessions_router(desk.clone(), allow_all());
+            let uri = "/api/desk/breaker/plan";
+            let (status, body) = call(&app, "PUT", uri, Some(json!({ "percent": 95 }))).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["planPauseAt"], json!(95.0));
+            let (status, body) =
+                call(&app, "PUT", uri, Some(json!({ "coordinatePast": false }))).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(
+                body,
+                json!({ "planPauseAt": 95.0, "coordinatePast": false })
+            );
+            assert_eq!(desk.plan_coordinate_past(), Some(false));
+            let (status, _) = call(&app, "PUT", uri, Some(json!({}))).await;
+            assert_eq!(status, 400);
+            let (status, _) = call(&app, "PUT", uri, Some(json!({ "percent": 0 }))).await;
+            assert_eq!(status, 400);
         })
         .await;
     }
