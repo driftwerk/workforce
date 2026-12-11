@@ -9,7 +9,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{GenericClient, Row, Transaction};
 use uuid::Uuid;
 
-use crate::boss_notice::{Addressed, Noticed};
+use crate::boss_notice::{Addressed, Listening, Noticed};
 use crate::crew::Party;
 use crate::line::{Asked, Delivery, LineKind, LineMessage, Urgency};
 use crate::store::{record_notices, DeskStore};
@@ -119,6 +119,26 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
     Ok(())
 }
 
+/// Records on `tx` the notices each of `rows`, as written there, makes for
+/// the bosses `listening`; what it recorded, to say once `tx` commits.
+async fn notice_lines(
+    tx: &mut Transaction<'_>,
+    listening: Option<&dyn Listening>,
+    rows: &[LineMessage],
+) -> Result<Vec<Box<dyn Addressed>>> {
+    let Some(listening) = listening else {
+        return Ok(Vec::new());
+    };
+    let mut recorded = Vec::new();
+    for row in rows {
+        if let Some(notices) = listening.address(Noticed::Line(row)).await {
+            record_notices(tx, &*notices).await?;
+            recorded.push(notices);
+        }
+    }
+    Ok(recorded)
+}
+
 /// Says `notices` were committed, once their transaction has.
 async fn committed(notices: &[Box<dyn Addressed>]) {
     for n in notices {
@@ -147,14 +167,14 @@ impl DeskStore {
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<LineMessage>> {
         let mut client = self.pool().get().await?;
-        if self.listening().is_none() {
+        let Some(listening) = self.listening().await else {
             return client
                 .query(sql, params)
                 .await?
                 .iter()
                 .map(message)
                 .collect();
-        }
+        };
         let mut tx = client.transaction().await?;
         let rows = tx
             .query(sql, params)
@@ -162,28 +182,10 @@ impl DeskStore {
             .iter()
             .map(message)
             .collect::<Result<Vec<_>>>()?;
-        let notices = self.notice_lines(&mut tx, &rows).await?;
+        let notices = notice_lines(&mut tx, Some(&*listening), &rows).await?;
         tx.commit().await?;
         committed(&notices).await;
         Ok(rows)
-    }
-
-    /// Records on `tx` the notices each of `rows`, as written there, makes
-    /// for the bosses that hear of it; what it recorded, to say once `tx`
-    /// commits.
-    async fn notice_lines(
-        &self,
-        tx: &mut Transaction<'_>,
-        rows: &[LineMessage],
-    ) -> Result<Vec<Box<dyn Addressed>>> {
-        let mut recorded = Vec::new();
-        for row in rows {
-            if let Some(notices) = self.addressed(Some(Noticed::Line(row))).await {
-                record_notices(tx, &*notices).await?;
-                recorded.push(notices);
-            }
-        }
-        Ok(recorded)
     }
 
     pub async fn line_message(&self, id: Uuid) -> Result<Option<LineMessage>> {
@@ -311,6 +313,7 @@ impl DeskStore {
         id: Uuid,
         escalation: &crate::line::Escalation,
     ) -> Result<Option<(LineMessage, Option<LineMessage>)>> {
+        let listening = self.listening().await;
         let mut client = self.pool().get().await?;
         let mut tx = client.transaction().await?;
         let Some(row) = tx
@@ -327,9 +330,12 @@ impl DeskStore {
             return Ok(None);
         };
         let withdrawn = message(&row)?;
-        let notices = self
-            .notice_lines(&mut tx, std::slice::from_ref(&withdrawn))
-            .await?;
+        let notices = notice_lines(
+            &mut tx,
+            listening.as_deref(),
+            std::slice::from_ref(&withdrawn),
+        )
+        .await?;
         let mut reopened = None;
         if let (LineKind::Answer, Some(ask)) = (withdrawn.kind, withdrawn.in_reply_to) {
             reopened = tx
@@ -893,8 +899,9 @@ impl DeskStore {
         ask: Uuid,
         answer: &LineMessage,
     ) -> Result<Result<LineMessage, NotAnswered>> {
+        let listening = self.listening().await;
         let mut client = self.pool().get().await?;
-        let tx = client.transaction().await?;
+        let mut tx = client.transaction().await?;
         let Some(row) = tx
             .query_opt(
                 &format!(
@@ -953,6 +960,7 @@ impl DeskStore {
             &[&ask],
         )
         .await?;
+        notice_lines(&mut tx, listening.as_deref(), std::slice::from_ref(answer)).await?;
         tx.commit().await?;
         asked.asked = Some(Asked::Answered);
         Ok(Ok(asked))

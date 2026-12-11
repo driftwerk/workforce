@@ -1,7 +1,7 @@
 //! What Desk records that a boss running as one conversation hears of
-//! (DW-868): a session's turn ending, its question, its failure, a request
-//! it waits on, the person's own words in it or taking it back, a
-//! session's ask on its line, and a boss's message that never went in.
+//! (DW-868): a session's turn ending, its question, its failure, the
+//! person's own words in it or taking it back, a session's ask on its line,
+//! and a boss's message that never went in.
 //! Each notice goes into the boss's inbox in the same transaction as the
 //! change it reports, so a crash never loses one and a retry never doubles
 //! one. The hub says which bosses hear of a change, and in what words.
@@ -12,9 +12,8 @@ use tokio_postgres::Transaction;
 
 use crate::charge::Charge;
 use crate::crew::ItemQuestion;
-use crate::floor::Outcome;
 use crate::line::LineMessage;
-use crate::model::{PendingApproval, SessionView};
+use crate::model::SessionView;
 
 /// A change Desk is recording, as the row it writes says it.
 #[derive(Debug, Clone, Copy)]
@@ -36,12 +35,12 @@ pub struct SessionChange {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Happened {
-    /// Its turn ended as `Outcome` says; one that asked is [`Happened::Asked`].
-    Ended(Outcome),
+    /// Its turn ended, done.
+    Finished,
     /// Its turn ended on a question.
     Asked(ItemQuestion),
-    /// It waits on a permission request.
-    Requested(Box<PendingApproval>),
+    /// Its turn failed: on a limit, an error, a refusal.
+    Failed,
     /// It stopped by itself or was lost, in words.
     Stopped(String),
     /// The person's own words into it, at its terminal or from Desk.
@@ -60,11 +59,18 @@ pub trait Addressed: Send + Sync {
 /// The hub's side: who hears of what Desk records, and in what words.
 #[async_trait]
 pub trait BossNotices: Send + Sync {
-    /// Whether any boss hears of what Desk records now: while none does,
-    /// Desk writes as it always has.
-    fn listening(&self) -> bool;
+    /// The bosses that hear of what Desk records now; none while none
+    /// does, and Desk then writes as it always has.
+    async fn listening(&self) -> Option<Box<dyn Listening>>;
+}
+
+/// The bosses that hear of what Desk records, found before the change's
+/// transaction opens: a line or a charge is addressed with nothing more
+/// read, so its rows are never held while the hub looks things up.
+#[async_trait]
+pub trait Listening: Send + Sync {
     /// The notices `noticed` makes; none when no boss hears of it.
-    async fn address(&self, noticed: Noticed<'_>) -> Result<Option<Box<dyn Addressed>>>;
+    async fn address(&self, noticed: Noticed<'_>) -> Option<Box<dyn Addressed>>;
 }
 
 #[cfg(test)]

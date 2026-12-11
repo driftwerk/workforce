@@ -2321,7 +2321,7 @@ mod ships;
 
 mod act_fully_budget;
 
-mod decides_at_once;
+pub(crate) mod decides_at_once;
 mod default_allow;
 mod standing;
 

@@ -5,9 +5,10 @@
 //!
 //! A boss hears of a session its scope holds and its settings track,
 //! unless another boss runs it or the person took it back; of the person's
-//! words only in a session it runs; of a request only at Act fully in
-//! force, and only one Desk's own rules leave to it. What a session says is
-//! fenced as data; the person's words as theirs.
+//! words only in a session it runs; of a request only from its decide loop,
+//! at Act fully in force, when Desk's own rules leave it to it. What a
+//! session or a tracker says is fenced as data, cut to its end past
+//! [`REPLY_MAX`]; the person's words are fenced as theirs.
 
 use std::sync::{Arc, Weak};
 
@@ -19,22 +20,23 @@ use tokio_postgres::Transaction;
 use uuid::Uuid;
 use workforce_common::oversight::Oversight;
 use workforce_desk::board::Ticket;
-use workforce_desk::boss_notice::{Addressed, BossNotices, Happened, Noticed, SessionChange};
+use workforce_desk::boss_notice::{
+    Addressed, BossNotices, Happened, Listening, Noticed, SessionChange,
+};
 use workforce_desk::charge::{left_alone, Charge};
 use workforce_desk::computer::boss::Class;
 use workforce_desk::crew::{ItemQuestion, Party, PartyKind};
-use workforce_desk::floor::Outcome;
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{PendingApproval, SessionView};
 
 use super::bus::BossBus;
 use super::store::postgres::record_in;
 use super::store::{NewNotice, NoticeKind};
-use super::BossStore;
+use super::{BossStore, Bosses};
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
 
-/// The most of a session's reply a notice carries: past it, its end.
+/// The most of any one text a notice quotes: past it, its end.
 pub const REPLY_MAX: usize = 24_000;
 
 /// Where these notices come from ([`NewNotice::source`]).
@@ -45,22 +47,29 @@ const PERSONS: &str =
     "The person has been in it lately, so its questions are theirs for now: leave this to them.";
 
 /// Desk's notices for this hub's conversation bosses: installed on Desk's
-/// store, which writes them with the changes they report.
+/// store, which writes them with the changes they report, and on the crew,
+/// whose decide loop says the requests it leaves to them.
 pub struct DeskNotices {
     crew: Weak<CrewHub>,
     store: Arc<dyn BossStore>,
     bus: Arc<dyn BossBus>,
 }
 
-impl DeskNotices {
-    pub fn new(crew: &Arc<CrewHub>, store: Arc<dyn BossStore>, bus: Arc<dyn BossBus>) -> Self {
-        Self {
-            crew: Arc::downgrade(crew),
-            store,
-            bus,
-        }
-    }
+/// Installs Desk's notices for `crew`'s conversation bosses, kept in
+/// `bosses`' store and woken on its bus.
+pub fn install(crew: &Arc<CrewHub>, bosses: &Bosses) {
+    let notices = Arc::new(DeskNotices {
+        crew: Arc::downgrade(crew),
+        store: Arc::clone(&bosses.store),
+        bus: Arc::clone(&bosses.bus),
+    });
+    crew.desk()
+        .store()
+        .notice_bosses_with(Arc::clone(&notices) as Arc<dyn BossNotices>);
+    crew.notice_with(notices);
+}
 
+impl DeskNotices {
     /// The conversation `service`, overseeing with `o`, has with the
     /// person whose Desk this is, once it has one.
     async fn conversation(
@@ -74,36 +83,110 @@ impl DeskNotices {
         };
         Ok(self.store.find(&key).await?.map(|c| c.id))
     }
+
+    /// The conversation bosses with a conversation now: one whose
+    /// conversation can't be read is left out, and said.
+    async fn listeners(&self, crew: &CrewHub) -> Vec<Listener> {
+        let mut listeners = Vec::new();
+        for (service, o) in crew.conversing() {
+            match self.conversation(crew, &service, &o).await {
+                Ok(Some(conversation)) => listeners.push(Listener {
+                    agent: service.agent_id.as_str().to_string(),
+                    oversight: o,
+                    conversation,
+                }),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    agent = %service.agent_id,
+                    error = format!("{e:#}"),
+                    "a boss's conversation wasn't read: it misses this change's notices"
+                ),
+            }
+        }
+        listeners
+    }
+
+    /// Tells `boss`, when it runs as one conversation, of `view`'s request
+    /// `p`, a `class` step Desk's own rules leave to it: its decide loop
+    /// says so, past every check of whose the request is.
+    pub(crate) async fn request_left(
+        &self,
+        view: &SessionView,
+        p: &PendingApproval,
+        class: Class,
+        boss: &str,
+    ) {
+        let Some(crew) = self.crew.upgrade() else {
+            return;
+        };
+        let Some(listener) = self
+            .listeners(&crew)
+            .await
+            .into_iter()
+            .find(|l| l.agent == boss)
+        else {
+            return;
+        };
+        let notice = request_draft(view, p, class).to(listener.conversation);
+        match self.store.record(&notice).await {
+            Ok(Some(_)) => self.bus.kick(listener.conversation).await,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                session = %view.id,
+                error = format!("{e:#}"),
+                "a request's notice for its boss couldn't be recorded"
+            ),
+        }
+    }
 }
 
 #[async_trait]
 impl BossNotices for DeskNotices {
-    fn listening(&self) -> bool {
-        self.crew
-            .upgrade()
-            .is_some_and(|crew| !crew.conversing().is_empty())
+    async fn listening(&self) -> Option<Box<dyn Listening>> {
+        let crew = self.crew.upgrade()?;
+        let listeners = self.listeners(&crew).await;
+        (!listeners.is_empty()).then(|| {
+            Box::new(Listeners {
+                crew,
+                listeners,
+                bus: Arc::clone(&self.bus),
+            }) as Box<dyn Listening>
+        })
     }
+}
 
-    async fn address(&self, noticed: Noticed<'_>) -> Result<Option<Box<dyn Addressed>>> {
-        let Some(crew) = self.crew.upgrade() else {
-            return Ok(None);
-        };
+/// A conversation boss and its conversation with the person.
+struct Listener {
+    agent: String,
+    oversight: Oversight,
+    conversation: Uuid,
+}
+
+/// The conversation bosses listening to one change.
+struct Listeners {
+    crew: Arc<CrewHub>,
+    listeners: Vec<Listener>,
+    bus: Arc<dyn BossBus>,
+}
+
+#[async_trait]
+impl Listening for Listeners {
+    async fn address(&self, noticed: Noticed<'_>) -> Option<Box<dyn Addressed>> {
         let mut inbox = Vec::new();
-        for (service, o) in crew.conversing() {
-            let drafts = drafts(&crew, noticed, service.agent_id.as_str(), &o).await;
-            if drafts.is_empty() {
-                continue;
-            }
-            if let Some(conversation) = self.conversation(&crew, &service, &o).await? {
-                inbox.extend(drafts.into_iter().map(|d| d.to(conversation)));
-            }
+        for l in &self.listeners {
+            inbox.extend(
+                drafts(&self.crew, noticed, &l.agent, &l.oversight)
+                    .await
+                    .into_iter()
+                    .map(|d| d.to(l.conversation)),
+            );
         }
-        Ok((!inbox.is_empty()).then(|| {
+        (!inbox.is_empty()).then(|| {
             Box::new(Inbox {
                 notices: inbox,
                 bus: Arc::clone(&self.bus),
             }) as Box<dyn Addressed>
-        }))
+        })
     }
 }
 
@@ -186,11 +269,8 @@ struct Standing {
     runs: bool,
     /// The person has been in the session lately: its questions are theirs.
     persons: bool,
-    /// The requests it decides itself, and their kind: the ones Desk's own
-    /// rules leave to it at Act fully in force.
-    decides: Vec<(Uuid, Class)>,
-    /// The session's ticket, in words.
-    ticket: Option<String>,
+    /// The session's ticket: its key and its title.
+    ticket: Option<(String, String)>,
 }
 
 async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Oversight) -> Standing {
@@ -209,22 +289,7 @@ async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Overs
     if !oversees {
         return Standing::default();
     }
-    let mut decides = Vec::new();
-    let unbound = crew.unbound_given(agent, o) && !crew.dialog_is_persons(view, agent);
-    for p in change.happened.iter().filter_map(|h| match h {
-        Happened::Requested(p) if unbound && p.answerable => Some(p),
-        _ => None,
-    }) {
-        let ruled = crew.by_rules(view, p, agent).await;
-        if ruled.verdict.is_none() {
-            decides.push((p.id, ruled.class));
-        }
-    }
-    let ended = change
-        .happened
-        .iter()
-        .any(|h| matches!(h, Happened::Ended(Outcome::Finished)));
-    let ticket = match ended {
+    let ticket = match change.happened.contains(&Happened::Finished) {
         true => crew
             .desk()
             .store()
@@ -232,14 +297,13 @@ async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Overs
             .await
             .inspect_err(|e| tracing::debug!(session = %view.id, error = %format!("{e:#}"), "a session's tickets weren't read for its turn's notice"))
             .ok()
-            .and_then(|t| t.first().map(ticket_words)),
+            .and_then(|t| t.first().map(ticket_of)),
         false => None,
     };
     Standing {
         oversees,
         runs: charge.is_some_and(|c| c.live() && c.boss == agent),
         persons: crew.person_has_questions(view, agent),
-        decides,
         ticket,
     }
 }
@@ -269,12 +333,12 @@ fn line_standing(crew: &CrewHub, m: &LineMessage, agent: &str, o: &Oversight) ->
     }
 }
 
-fn ticket_words(t: &Ticket) -> String {
+fn ticket_of(t: &Ticket) -> (String, String) {
     let key = t
         .external
         .as_ref()
         .map_or_else(|| format!("#{}", t.number), |e| e.key.clone());
-    format!("{key} “{}”", t.title)
+    (key, t.title.clone())
 }
 
 fn about_session(id: Uuid) -> String {
@@ -283,7 +347,12 @@ fn about_session(id: Uuid) -> String {
 
 /// A session as a boss reads it named.
 fn named(view: &SessionView) -> String {
-    format!("“{}” (session {})", view.label(), view.id)
+    named_as(view.label(), view.id)
+}
+
+/// The session `id`, labelled `label`, as a boss reads it named.
+fn named_as(label: &str, id: Uuid) -> String {
+    format!("“{label}” (session {id})")
 }
 
 /// What a session's words are fenced as coming from.
@@ -302,29 +371,30 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
         .happened
         .iter()
         .filter_map(|happened| {
-            let (kind, text) = match happened {
-                Happened::Ended(Outcome::Finished) => (
+            let (kind, tag, text) = match happened {
+                Happened::Finished => (
                     NoticeKind::TurnEnd,
-                    turn_end(view, change.reply.as_deref(), standing.ticket.as_deref()),
+                    "turn_end",
+                    turn_end(view, change.reply.as_deref(), standing.ticket.as_ref()),
                 ),
-                Happened::Ended(_) => (NoticeKind::Failed, turn_failed(view, tz)),
+                Happened::Failed => (NoticeKind::Failed, "failed", turn_failed(view, tz)),
                 Happened::Asked(q) => (
                     NoticeKind::Asked,
+                    "asked",
                     asked(view, q, change.reply.as_deref(), standing.persons),
                 ),
-                Happened::Requested(p) => {
-                    let (_, class) = standing.decides.iter().find(|(id, _)| *id == p.id)?;
-                    (NoticeKind::Request, request(view, p, *class))
-                }
-                Happened::Stopped(words) => {
-                    (NoticeKind::Failed, format!("{} {words}.", named(view)))
-                }
+                Happened::Stopped(words) => (
+                    NoticeKind::Failed,
+                    "stopped",
+                    format!("{} {words}.", named(view)),
+                ),
                 Happened::PersonSaid(words) if standing.runs => (
                     NoticeKind::PersonElsewhere,
+                    "person",
                     format!(
                         "The person wrote into {}, which you run:\n{}",
                         named(view),
-                        own(words, "the person")
+                        quoted_own(words, "the person")
                     ),
                 ),
                 Happened::PersonSaid(_) => return None,
@@ -332,12 +402,7 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
             Some(Draft {
                 kind,
                 about: Some(about_session(view.id)),
-                dedupe: format!(
-                    "{}:{}:{}",
-                    kind.as_str(),
-                    view.id,
-                    view.updated_at.timestamp_micros()
-                ),
+                dedupe: format!("{tag}:{}:{}", view.id, view.updated_at.timestamp_micros()),
                 text,
                 at: view.updated_at,
             })
@@ -345,12 +410,18 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
         .collect()
 }
 
-fn turn_end(view: &SessionView, reply: Option<&str>, ticket: Option<&str>) -> String {
+fn turn_end(view: &SessionView, reply: Option<&str>, ticket: Option<&(String, String)>) -> String {
     let mut lines = vec![format!("{} finished its turn.", named(view))];
     let mut facts = vec![format!("folder {}", view.cwd)];
     facts.extend(view.branch.as_ref().map(|b| format!("branch {b}")));
-    facts.extend(ticket.map(|t| format!("ticket {t}")));
+    facts.extend(ticket.map(|(key, _)| format!("ticket {key}")));
     lines.push(format!("It works in {}.", facts.join(", ")));
+    lines.extend(ticket.map(|(key, title)| {
+        format!(
+            "Its ticket's title:\n{}",
+            quoted(title, &format!("ticket {key}"))
+        )
+    }));
     match view.waiting_on() {
         0 => {}
         1 => lines.push("It still waits on 1 piece of work it started.".into()),
@@ -370,17 +441,47 @@ fn final_reply(view: &SessionView, reply: Option<&str>) -> String {
     else {
         return "It ended with no reply Desk heard.".into();
     };
-    let length = reply.chars().count();
-    let (head, kept) = match length.checked_sub(REPLY_MAX).filter(|cut| *cut > 0) {
-        None => ("Its final reply:".to_string(), reply.to_string()),
-        Some(cut) => (
-            format!(
-                "Its final reply, its last {REPLY_MAX} of {length} characters (crew.read gives the rest):"
-            ),
-            reply.chars().skip(cut).collect(),
+    let (cut, kept) = clipped(reply);
+    let head = match cut {
+        None => "Its final reply:".to_string(),
+        Some(length) => format!(
+            "Its final reply, its last {REPLY_MAX} of {length} characters (crew.read gives the rest):"
         ),
     };
     format!("{head}\n{}", reported(&kept, &from_session(view.label())))
+}
+
+/// `text`, past [`REPLY_MAX`] characters its end: with its whole length
+/// when it was cut.
+fn clipped(text: &str) -> (Option<usize>, String) {
+    let length = text.chars().count();
+    match length.checked_sub(REPLY_MAX).filter(|cut| *cut > 0) {
+        None => (None, text.to_string()),
+        Some(cut) => (Some(length), text.chars().skip(cut).collect()),
+    }
+}
+
+/// `text` from `from` fenced as outside data, past [`REPLY_MAX`] its end,
+/// said so.
+fn quoted(text: &str, from: &str) -> String {
+    clipped_in(text, |kept| reported(kept, from))
+}
+
+/// `text`, the person's or the boss's own, fenced as theirs: past
+/// [`REPLY_MAX`] its end, said so.
+fn quoted_own(text: &str, from: &str) -> String {
+    clipped_in(text, |kept| own(kept, from))
+}
+
+/// `text` past [`REPLY_MAX`] cut to its end, fenced by `fence`, with how
+/// much of it there was when cut.
+fn clipped_in(text: &str, fence: impl Fn(&str) -> String) -> String {
+    let (cut, kept) = clipped(text);
+    let fenced = fence(&kept);
+    match cut {
+        None => fenced,
+        Some(length) => format!("(its last {REPLY_MAX} of {length} characters)\n{fenced}"),
+    }
 }
 
 fn turn_failed(view: &SessionView, tz: Tz) -> String {
@@ -404,13 +505,13 @@ fn asked(view: &SessionView, q: &ItemQuestion, reply: Option<&str>, persons: boo
     let label = view.label();
     let mut lines = vec![
         format!("{} ended its turn asking:", named(view)),
-        reported(&q.text, &from_session(label)),
+        quoted(&q.text, &from_session(label)),
     ];
     lines.extend(
         q.options
             .as_ref()
             .filter(|o| !o.is_empty())
-            .map(|o| reported(&o.join("\n"), &from_session(label)))
+            .map(|o| quoted(&o.join("\n"), &from_session(label)))
             .map(|o| format!("Its options:\n{o}")),
     );
     if reply.is_some_and(|r| r.trim() != q.text.trim()) {
@@ -421,8 +522,9 @@ fn asked(view: &SessionView, q: &ItemQuestion, reply: Option<&str>, persons: boo
     lines.join("\n")
 }
 
-fn request(view: &SessionView, p: &PendingApproval, class: Class) -> String {
-    let label = view.label();
+/// The notice of `view`'s request `p`, a `class` step its boss decides.
+fn request_draft(view: &SessionView, p: &PendingApproval, class: Class) -> Draft {
+    let from = from_session(view.label());
     let mut lines = vec![
         format!(
             "{} waits on your decision to allow a {} step ({}):",
@@ -430,18 +532,24 @@ fn request(view: &SessionView, p: &PendingApproval, class: Class) -> String {
             class.as_str().replace('_', " "),
             p.tool
         ),
-        reported(&p.detail, &from_session(label)),
+        quoted(&p.detail, &from),
     ];
     lines.extend(
         p.why
             .as_ref()
-            .map(|why| format!("Its engine says: {}", reported(why, &from_session(label)))),
+            .map(|why| format!("Its engine says: {}", quoted(why, &from))),
     );
     lines.push(format!(
         "Allow or deny it with crew.decide (request {}).",
         p.id
     ));
-    lines.join("\n")
+    Draft {
+        kind: NoticeKind::Request,
+        about: Some(about_session(view.id)),
+        dedupe: format!("request:{}", p.id),
+        text: lines.join("\n"),
+        at: p.since,
+    }
 }
 
 /// What line message `m`, as its row now is, tells the boss `agent`.
@@ -458,11 +566,11 @@ fn line_draft(m: &LineMessage, agent: &str, standing: &LineStanding) -> Option<D
             format!("asked:{}", m.id),
             line_asked(m, standing.persons),
         ),
-        (_, PartyKind::Manager) if from_agent && undelivered(m.delivery) => (
+        (_, PartyKind::Manager) if from_agent => (
             NoticeKind::Delivery,
             m.to_session(),
             format!("delivery:{}:{}", m.id, m.delivery.as_str()),
-            delivery(m),
+            delivery(m, undelivered(m.delivery)?),
         ),
         (LineKind::Tell | LineKind::Answer, PartyKind::You) if standing.runs_recipient => (
             NoticeKind::PersonElsewhere,
@@ -481,46 +589,48 @@ fn line_draft(m: &LineMessage, agent: &str, standing: &LineStanding) -> Option<D
     })
 }
 
-/// Whether a message's delivery says it never went in, and never will.
-fn undelivered(d: Delivery) -> bool {
-    matches!(
-        d,
-        Delivery::Unreceived | Delivery::Refused | Delivery::Withdrawn
-    )
+/// Why a message's delivery says it never went in, and never will; none
+/// while it may yet, or did.
+fn undelivered(d: Delivery) -> Option<&'static str> {
+    match d {
+        Delivery::Unreceived => {
+            Some("it never showed there, though Desk tried twice; it isn't put in again")
+        }
+        Delivery::Refused => Some("the session has gone"),
+        Delivery::Withdrawn => Some(
+            "it was withdrawn before it went in: the person runs it now, or took your message back",
+        ),
+        Delivery::Queued
+        | Delivery::Held
+        | Delivery::Handed
+        | Delivery::Delivered
+        | Delivery::Noted => None,
+    }
 }
 
 fn line_asked(m: &LineMessage, persons: bool) -> String {
     let from = from_session(&m.from.name);
     let mut lines = vec![
         format!("“{}” asks you on its line (message {}):", m.from.name, m.id),
-        reported(&m.text, &from),
+        quoted(&m.text, &from),
     ];
-    lines.extend(m.details.as_ref().map(|d| reported(d, &from)));
+    lines.extend(m.details.as_ref().map(|d| quoted(d, &from)));
     lines.extend(m.chose.as_ref().map(|c| {
         format!(
             "If no answer comes in time, it goes ahead with: {}",
-            reported(c, &from)
+            quoted(c, &from)
         )
     }));
     lines.extend(persons.then(|| PERSONS.to_string()));
     lines.join("\n")
 }
 
-fn delivery(m: &LineMessage) -> String {
-    let why = match m.delivery {
-        Delivery::Unreceived => {
-            "it never showed there, though Desk tried twice; it isn't put in again"
-        }
-        Delivery::Refused => "it has gone",
-        _ => {
-            "it was withdrawn before it went in: the person runs it now, or took your message back"
-        }
-    };
+fn delivery(m: &LineMessage, why: &str) -> String {
     format!(
         "Your message to “{}” (message {}) was not delivered: {why}. It said:\n{}",
         m.to.name,
         m.id,
-        own(&m.text, "you")
+        quoted_own(&m.text, "you")
     )
 }
 
@@ -532,7 +642,7 @@ fn person_on_line(m: &LineMessage) -> String {
     format!(
         "The person {did} “{}”, which you run, from Desk:\n{}",
         m.to.name,
-        own(&m.text, "the person")
+        quoted_own(&m.text, "the person")
     )
 }
 
@@ -546,7 +656,7 @@ fn charge_draft(c: &Charge, agent: &str, label: &str) -> Option<Draft> {
         kind: NoticeKind::PersonElsewhere,
         about: Some(about_session(c.session)),
         dedupe: format!("taken_back:{}:{}", c.session, at.timestamp_micros()),
-        text: left_alone(&format!("“{label}” (session {})", c.session)),
+        text: left_alone(&named_as(label, c.session)),
         at,
     })
 }
