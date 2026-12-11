@@ -270,7 +270,7 @@ impl CrewHub {
         let at = Utc::now();
         let text = match tokio::time::timeout(
             super::decide::WITHIN,
-            self.decide_by(&decider, &prompt),
+            self.decide_by(&decider, &prompt, None),
         )
         .await
         {

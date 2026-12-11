@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_common::oversight::Oversight;
+use workforce_common::oversight::{Oversight, Runtime};
 use workforce_desk::charge::Wheel;
 use workforce_desk::crew::{self, By, Event, Kind};
 use workforce_desk::grant::{BossRef, Grant};
@@ -44,6 +44,9 @@ use crate::serve::AgentService;
 
 /// The take the Mac relays to a machine for its boss's work there.
 pub const WORK_TAKE: &str = "crew.work_take";
+/// A take's word that its home's boss hears it as notices (DW-868): what
+/// the person does in a session and what never went in are handed too.
+pub(crate) const NOTICES: &str = "notices";
 
 /// How long a home's take keeps its boss reading its sessions' line on a
 /// machine.
@@ -90,6 +93,10 @@ pub(crate) struct Run {
     /// check-in watches, as for a session here.
     #[serde(default)]
     pub item: Option<crew::Item>,
+    /// Whether the person has been in it lately, so its questions are
+    /// theirs for now: said only to a home that takes for notices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persons: bool,
 }
 
 impl Run {
@@ -132,6 +139,10 @@ pub(crate) struct Frame {
     pub line: String,
     #[serde(default)]
     pub hop: i16,
+    /// What happened ([`Kind`]), for an event: none from an older machine,
+    /// and for a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 /// A machine's answer to a take.
@@ -149,6 +160,32 @@ pub(crate) struct Taken {
     pub asks: Vec<Line>,
     pub reports: Vec<Line>,
     pub requests: Vec<Frame>,
+    /// What the boss sent its sessions that ended never to go in, since
+    /// the take's cursor: handed only to a home that takes for notices
+    /// ([`NOTICES`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undelivered: Vec<Undelivered>,
+}
+
+/// A message of the boss's to a session it runs that never went in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Undelivered {
+    pub session: Uuid,
+    pub delivery: Delivery,
+    pub at: DateTime<Utc>,
+    #[serde(flatten)]
+    pub said: Said,
+}
+
+impl Undelivered {
+    fn of(m: &LineMessage) -> Option<Self> {
+        Some(Self {
+            session: m.to_session()?,
+            delivery: m.delivery,
+            at: m.updated_at,
+            said: Said::from(m),
+        })
+    }
 }
 
 /// The last event a take read: its time and id.
@@ -306,14 +343,13 @@ impl AwayRun {
 
 /// Whether event `e` of session `run` is the boss's to hear: what
 /// [`CrewHub::grant_event`] tells a served boss, a turn's end only while
-/// it has the wheel, and the wheel coming back to it.
-fn work_frame(base: Option<Value>, e: &Event, run: &ChargeView) -> Option<Frame> {
+/// it has the wheel, and the wheel coming back to it; for a home that
+/// takes for `notices`, the person taking the wheel too.
+fn work_frame(base: Option<Value>, e: &Event, run: &ChargeView, notices: bool) -> Option<Frame> {
+    let subject = || e.subject.as_ref().map_or("", |s| s.name.as_str());
     let line = match e.kind {
-        Kind::HandedBack => format!(
-            "{} {}",
-            e.subject.as_ref().map_or("", |s| s.name.as_str()),
-            e.text
-        ),
+        Kind::HandedBack => format!("{} {}", subject(), e.text),
+        Kind::Driving if notices => format!("{}: the person {}", subject(), e.text),
         Kind::Finished if run.wheel != Wheel::Boss => return None,
         _ => base?["line"].as_str()?.to_string(),
     };
@@ -322,6 +358,7 @@ fn work_frame(base: Option<Value>, e: &Event, run: &ChargeView) -> Option<Frame>
         subject: run.session,
         line: workforce_desk::sees::capped(&line, 2_000),
         hop: e.hop,
+        kind: Some(e.kind.as_str().to_string()),
     })
 }
 
@@ -559,6 +596,7 @@ impl CrewHub {
             .map(|v| v.id)
             .collect();
         let items = self.desk.session_items(self, &views);
+        let notices = input[NOTICES].as_bool() == Some(true);
         let ids: Vec<String> = runs.iter().map(|c| c.session.to_string()).collect();
         let events = match ids.is_empty() {
             true => Vec::new(),
@@ -591,7 +629,7 @@ impl CrewHub {
                 if asked && answered.contains(&run.session) {
                     return None;
                 }
-                work_frame(self.grant_event(g, e), e, run)
+                work_frame(self.grant_event(g, e), e, run, notices)
             })
             .collect();
         let replies = workforce_desk::sees::shows(g.sees, workforce_desk::sees::Part::Reply);
@@ -616,6 +654,7 @@ impl CrewHub {
                         subject: c.session,
                         line: super::served::request_line(g, v, p),
                         hop: 0,
+                        kind: None,
                     });
                 let ends = events.iter().any(|e| e.subject == c.session) || request.is_some();
                 let reply = |most| {
@@ -635,10 +674,26 @@ impl CrewHub {
                     reply_page: ends.then(|| reply(crew::REPLY_PAGE)).flatten(),
                     answered: answered.contains(&c.session),
                     item,
+                    persons: notices && self.person_has_questions(v, party),
                 };
                 Some((run, request))
             })
             .unzip();
+        let undelivered = match notices && !runs.is_empty() {
+            true => self
+                .desk
+                .store()
+                .line_undelivered_from(
+                    party,
+                    &runs.iter().map(|c| c.session).collect::<Vec<_>>(),
+                    from.since(),
+                )
+                .await?
+                .iter()
+                .filter_map(Undelivered::of)
+                .collect(),
+            false => Vec::new(),
+        };
         Ok((
             Taken {
                 now: now.timestamp_millis(),
@@ -648,6 +703,7 @@ impl CrewHub {
                 asks,
                 reports: reports.iter().map(Line::from).collect(),
                 requests: requests.into_iter().flatten().collect(),
+                undelivered,
             },
             read,
         ))
@@ -715,21 +771,25 @@ impl Work {
 }
 
 /// One machine's grant, as the Mac's work loop keeps it.
-struct Pump {
+pub(super) struct Pump {
     next: Instant,
     busy: bool,
     /// Where the next take reads from: past the latest event read.
-    cursor: Option<ReadTo>,
+    pub(super) cursor: Option<ReadTo>,
     /// The events heard last ([`HEARD_KEPT`]): one a machine hands again,
     /// as it restarted, is not heard twice.
     seen: VecDeque<String>,
     /// The reports a turn took, for the next take to acknowledge.
-    acked: Vec<Uuid>,
+    pub(super) acked: Vec<Uuid>,
     /// What was given to a turn, while it is still open: none to be given
     /// again, or when to give it again (a turn that didn't run).
     offered: HashMap<String, Option<Instant>>,
     gathered: HashMap<Uuid, Work>,
     turning: HashSet<Uuid>,
+    /// The notices a boss that runs as one conversation was told of what
+    /// the latest take handed, by their dedupe keys: not recorded again
+    /// while a take still hands them.
+    noticed: HashSet<String>,
 }
 
 impl Default for Pump {
@@ -743,11 +803,19 @@ impl Default for Pump {
             offered: HashMap::new(),
             gathered: HashMap::new(),
             turning: HashSet::new(),
+            noticed: HashSet::new(),
         }
     }
 }
 
 impl Pump {
+    /// The next take reads on past what `t` handed.
+    fn read_to(&mut self, t: &Taken) {
+        if let Some(r) = &t.after {
+            self.cursor = Some(r.clone());
+        }
+    }
+
     /// Takes in what `t` handed back: each new event, question, report and
     /// request, gathered by session for its turn.
     fn heard(&mut self, t: &Taken) {
@@ -848,7 +916,7 @@ impl Pump {
     }
 }
 
-type Pumps = Arc<Mutex<HashMap<(String, String), Pump>>>;
+pub(super) type Pumps = Arc<Mutex<HashMap<(String, String), Pump>>>;
 
 /// How often the Mac takes, by the crew's tick (30 s): every 3 s while its
 /// boss runs sessions there, every 15 s while it runs none or the machine
@@ -1041,23 +1109,28 @@ async fn take(
 ) {
     let (machine, group) = &k;
     let agent = service.agent_id.as_str().to_string();
+    let conversing = o.runtime == Runtime::Conversation;
     let started = Instant::now();
     let (cursor, sent) = {
         let mut p = pumps.lock();
         let p = p.entry(k.clone()).or_default();
         (p.cursor.clone(), p.acked.clone())
     };
-    let input = match cursor {
+    let mut input = match cursor {
         Some(r) => json!({ "after": r, "taken": sent }),
         None => json!({ "taken": sent }),
     };
+    if conversing {
+        input[NOTICES] = json!(true);
+    }
     let ceiling = crew.ceiling_now(&agent, &o);
     let got = crew
         .relay(machine, group, WORK_TAKE, input, &agent, &ceiling)
         .await;
     // A plan's sessions' turn ends go to its plan's turn (`super::plan`):
-    // only what they say on the line and wait on comes here.
-    let planned = workforce_desk::grant::plan_of(group).is_some();
+    // only what they say on the line and wait on comes here. A boss that
+    // runs as one conversation runs no plan turns, and hears them all.
+    let planned = !conversing && workforce_desk::grant::plan_of(group).is_some();
     let taken = match &got {
         Ok(a) if a.status == ServedStatus::Ok => serde_json::from_value::<Taken>(a.body.clone())
             .ok()
@@ -1079,12 +1152,15 @@ async fn take(
         p.next = started + next_take(crew.timing.tick, runs, older);
         match &taken {
             Some(t) => {
-                if let Some(r) = &t.after {
-                    p.cursor = Some(r.clone());
-                }
                 p.acked.retain(|id| !sent.contains(id));
-                p.heard(t);
-                p.due()
+                match conversing {
+                    true => Vec::new(),
+                    false => {
+                        p.read_to(t);
+                        p.heard(t);
+                        p.due()
+                    }
+                }
             }
             None => Vec::new(),
         }
@@ -1093,6 +1169,10 @@ async fn take(
         return;
     };
     crew.away_heard(&k, &agent, &t, started);
+    if conversing {
+        crew.machine_noticed(&service, &o, &k, &t, &pumps).await;
+        return;
+    }
     for (session, work) in due {
         let Some(run) = t.sessions.iter().find(|s| s.id == session).cloned() else {
             pumps.lock().entry(k.clone()).or_default().turned(
@@ -1148,6 +1228,57 @@ async fn work_turn(
 }
 
 impl CrewHub {
+    /// Tells the boss `service`, running as one conversation with `o`, what
+    /// `t`, a take from `k`'s machine, handed: each notice once while takes
+    /// hand it, each report it was told of acknowledged on the next take,
+    /// and the next take reading on past it, never before it was kept.
+    pub(super) async fn machine_noticed(
+        &self,
+        service: &AgentService,
+        o: &Oversight,
+        k: &(String, String),
+        t: &Taken,
+        pumps: &Pumps,
+    ) {
+        let heard = crate::boss::notices::machine::taken(&k.0, t, Utc::now());
+        let fresh: Vec<_> = {
+            let p = pumps.lock();
+            let noticed = p.get(k).map(|p| &p.noticed);
+            heard
+                .iter()
+                .filter(|h| !noticed.is_some_and(|n| n.contains(h.dedupe())))
+                .cloned()
+                .collect()
+        };
+        let kept = crate::boss::notices::machine::record(self, service, o, &fresh)
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(
+                    machine = %k.0,
+                    error = %format!("{e:#}"),
+                    "a machine's notices for its boss weren't all kept; the next take hands them again"
+                );
+            });
+        let mut p = pumps.lock();
+        let p = p.entry(k.clone()).or_default();
+        if kept.is_ok() {
+            p.read_to(t);
+        }
+        let kept: HashSet<String> = kept.unwrap_or_default().into_iter().collect();
+        p.noticed = heard
+            .iter()
+            .map(|h| h.dedupe().to_string())
+            .filter(|d| p.noticed.contains(d) || kept.contains(d))
+            .collect();
+        let told: Vec<Uuid> = t
+            .reports
+            .iter()
+            .map(|r| r.said.id)
+            .filter(|id| p.noticed.contains(&format!("told:{id}")) && !p.acked.contains(id))
+            .collect();
+        p.acked.extend(told);
+    }
+
     /// Relays `tool` with `input` under `k`'s grant for `agent`: whether
     /// it reached the machine. A refusal is only logged, as for a line
     /// turn's own settling here.
@@ -1365,6 +1496,7 @@ mod tests {
             reply_page: None,
             answered: false,
             item: None,
+            persons: false,
         }
     }
 
@@ -1374,6 +1506,7 @@ mod tests {
             subject,
             line: format!("{id} happened"),
             hop: 0,
+            kind: None,
         }
     }
 
@@ -1391,6 +1524,7 @@ mod tests {
             asks: vec![ask.clone()],
             reports: vec![report.clone()],
             requests: vec![frame("r1", s)],
+            undelivered: Vec::new(),
         };
         let mut p = Pump::default();
         p.heard(&t);
@@ -1609,6 +1743,12 @@ mod tests {
             asks: vec![line(s, LineKind::Ask)],
             reports: vec![line(s, LineKind::Tell)],
             requests: vec![frame("r", s)],
+            undelivered: vec![Undelivered {
+                session: s,
+                delivery: workforce_desk::line::Delivery::Refused,
+                at: Utc::now(),
+                said: line(s, LineKind::Tell).said,
+            }],
         };
         let back: Taken = serde_json::from_value(json!(t)).unwrap();
         assert_eq!(back, t);
@@ -1637,17 +1777,26 @@ mod tests {
             released_at: None,
             released_by: None,
         };
-        assert_eq!(
-            work_frame(base.clone(), &e, &c).unwrap().line,
-            "VEL-9 finished"
-        );
+        let finished = work_frame(base.clone(), &e, &c, false).unwrap();
+        assert_eq!(finished.line, "VEL-9 finished");
+        assert_eq!(finished.kind.as_deref(), Some("finished"));
         c.wheel = Wheel::Person;
-        assert!(work_frame(base.clone(), &e, &c).is_none());
+        assert!(work_frame(base.clone(), &e, &c, true).is_none());
         e.kind = Kind::HandedBack;
-        assert!(work_frame(None, &e, &c).is_some(), "the wheel coming back");
+        assert!(
+            work_frame(None, &e, &c, false).is_some(),
+            "the wheel coming back"
+        );
+        e.kind = Kind::Driving;
+        assert!(work_frame(None, &e, &c, false).is_none());
+        assert_eq!(
+            work_frame(None, &e, &c, true).unwrap().kind.as_deref(),
+            Some("driving"),
+            "taken, for notices"
+        );
         e.kind = Kind::Failed;
         assert!(
-            work_frame(None, &e, &c).is_none(),
+            work_frame(None, &e, &c, true).is_none(),
             "nothing the grant doesn't tell"
         );
     }

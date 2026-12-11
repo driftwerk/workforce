@@ -1115,6 +1115,12 @@ impl CrewHub {
         list
     }
 
+    /// Where this hub keeps the conversations of its bosses that run as
+    /// one, and the bus that wakes them.
+    pub(crate) fn bosses(&self) -> Option<&crate::boss::Bosses> {
+        self.state.boss.as_ref()
+    }
+
     /// What the bosses that run as one conversation hear, once installed.
     pub(crate) fn conversation_notices(&self) -> Option<&Arc<crate::boss::notices::DeskNotices>> {
         self.conversation_notices.get()
@@ -1938,6 +1944,9 @@ impl Crew for CrewHub {
     }
 
     async fn accept(&self, suggestion: &Suggestion) -> Result<(), String> {
+        if let Some(done) = self.accept_machine(suggestion).await {
+            return done;
+        }
         let action = actions::Action::from_suggestion(&suggestion.action)?;
         let mut by = By::you();
         by.suggestion_id = Some(suggestion.id.clone());
