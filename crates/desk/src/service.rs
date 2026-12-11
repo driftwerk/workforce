@@ -2764,6 +2764,7 @@ impl Desk {
     /// the lock it was changed under: what it writes leaves in the order the
     /// session changed.
     fn saved(&self, st: &mut State, before: Option<SessionView>, r: SessionRecord) {
+        let said = st.person_said.remove(&r.id);
         if st.forgotten.contains(&r.id) {
             // Forgotten while it was changed elsewhere (a resume that failed
             // to launch): it stays forgotten.
@@ -2791,7 +2792,6 @@ impl Desk {
                 st.decided.remove(&pending.id);
             }
         });
-        let said = st.person_said.remove(&r.id);
         let change = self
             .0
             .store
@@ -3443,9 +3443,10 @@ impl Desk {
         });
     }
 
-    /// What a boss may hear of `transitions`, the change of a session from
-    /// `before` to `now` ([`crate::boss_notice`]): never what a boss or the
-    /// person did to it through Desk, who recorded that, nor its progress.
+    /// What a boss may hear of `transitions`, a session's change to `now`
+    /// ([`crate::boss_notice`]): never what a boss or the person did to it
+    /// through Desk, who recorded that, nor its progress, nor a request it
+    /// waits on, which the boss deciding it hears of.
     fn boss_change(
         st: &State,
         said: Option<String>,
@@ -3458,16 +3459,17 @@ impl Desk {
             .map(Happened::PersonSaid)
             .into_iter()
             .chain(transitions.iter().filter_map(|t| match *t {
-                Transition::Blocked { pending } => {
-                    Some(Happened::Requested(Box::new(pending.clone())))
-                }
                 Transition::Asked { asked, .. } => Some(Happened::Asked(crew::ItemQuestion {
                     text: asked.ask.clone(),
                     options: asked.options.clone(),
                 })),
                 Transition::Finished { reply } => Some(match transition::finished(reply, now) {
                     (Outcome::Asked, _, Some(question)) => Happened::Asked(question),
-                    (outcome, ..) => Happened::Ended(outcome),
+                    (Outcome::Finished | Outcome::Asked, ..) => Happened::Finished,
+                    (
+                        Outcome::Failed | Outcome::Limit | Outcome::Stopped | Outcome::Interrupted,
+                        ..,
+                    ) => Happened::Failed,
                 }),
                 Transition::Stopped { .. } | Transition::Interrupted if died.is_some() => {
                     died.clone().map(Happened::Stopped)

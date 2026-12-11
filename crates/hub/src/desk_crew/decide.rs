@@ -131,13 +131,6 @@ pub(crate) enum Verdict {
     Ask(String),
 }
 
-/// What Desk's own rules make of a request ([`CrewHub::by_rules`]).
-pub(crate) struct Ruled {
-    pub class: Class,
-    pub verdict: Option<Verdict>,
-    pub standing: bool,
-}
-
 /// The boss's answer, read; `None` when it is none of them.
 pub(super) fn verdict(text: &str) -> Option<Verdict> {
     let key = |l: &str| {
@@ -974,16 +967,29 @@ impl CrewHub {
         Some(Verdict::Allow(ACT_FULLY_ALLOWS.into()))
     }
 
-    /// What Desk's own rules make of `view`'s request `p` under `boss`,
-    /// with no model call: what kind of step it is, the verdict they reach
-    /// (none: the boss's model decides it), and whether a standing verdict
-    /// of the boss's may decide it first.
-    pub(crate) async fn by_rules(
-        &self,
+    /// The boss's decision on `view`'s request `p`, done.
+    async fn decide_request(
+        self: &Arc<Self>,
         view: &SessionView,
         p: &PendingApproval,
         boss: &str,
-    ) -> Ruled {
+        slot: &Arc<tokio::sync::Semaphore>,
+        cancel: &CancellationToken,
+    ) -> Outcome {
+        // This hub's own boss, or one on another hub served from a grant
+        // here, whose call is made on its own hub ([`super::remote_decide`]).
+        let Some(decider) = self.decider_of(boss, view) else {
+            // A boss on another hub whose grant no longer holds the session
+            // while its charge does: nobody decides it, so it's the person's.
+            if workforce_desk::grant::is_served(boss) {
+                self.left_by_served(boss, view.id, p.id);
+            }
+            return Outcome::NotOurs;
+        };
+        let name = decider.name.clone();
+        let mut failed = String::new();
+        // What a failure leaves of it, as its code says.
+        let mut undecided = Undecided::Passing;
         // A request that only reads is allowed with no call, whatever
         // holds the session: a hold stops new work, never reading.
         let only_reads = read_only_in(&view.cwd, p);
@@ -1020,60 +1026,33 @@ impl CrewHub {
             ))
         };
         let reads = only_reads && risky.is_none();
-        let verdict = match (reads, class) {
+        let mut decided = match (reads, class) {
             (true, _) => Some(Verdict::Allow(ONLY_READS.into())),
             (false, Class::GhPrMerge) => self.own_merge(view, p, boss).await,
             (false, _) if past => self.own_push(boss).await,
-            (false, _) => self.own_allow(view, boss, risky.as_deref(), covered).await,
-        };
-        Ruled {
-            class,
-            verdict,
-            standing: !reads && class != Class::GhPrMerge && !past,
-        }
-    }
-
-    /// The boss's decision on `view`'s request `p`, done.
-    async fn decide_request(
-        self: &Arc<Self>,
-        view: &SessionView,
-        p: &PendingApproval,
-        boss: &str,
-        slot: &Arc<tokio::sync::Semaphore>,
-        cancel: &CancellationToken,
-    ) -> Outcome {
-        // This hub's own boss, or one on another hub served from a grant
-        // here, whose call is made on its own hub ([`super::remote_decide`]).
-        let Some(decider) = self.decider_of(boss, view) else {
-            // A boss on another hub whose grant no longer holds the session
-            // while its charge does: nobody decides it, so it's the person's.
-            if workforce_desk::grant::is_served(boss) {
-                self.left_by_served(boss, view.id, p.id);
-            }
-            return Outcome::NotOurs;
-        };
-        let name = decider.name.clone();
-        let mut failed = String::new();
-        // What a failure leaves of it, as its code says.
-        let mut undecided = Undecided::Passing;
-        let ruled = self.by_rules(view, p, boss).await;
-        let class = ruled.class;
-        let mut decided = match ruled.verdict {
-            Some(v) => Some(v),
-            None if ruled.standing => self
-                .standing_allow(&decider, view, class, boss, slot, cancel)
-                .await
-                .map(Verdict::Allow),
-            None => None,
+            (false, _) => match self.own_allow(view, boss, risky.as_deref(), covered).await {
+                Some(v) => Some(v),
+                None => self
+                    .standing_allow(&decider, view, class, boss, slot, cancel)
+                    .await
+                    .map(Verdict::Allow),
+            },
         };
         // Allowed by default at Act fully (no call, nothing asked of a home).
         let defaulted = matches!(&decided, Some(Verdict::Allow(w)) if w == ACT_FULLY_ALLOWS);
         let prompt = match decided {
             Some(_) => None,
-            None => Some(
-                self.decision_prompt(boss, view, p, class, &decider.oversight)
-                    .await,
-            ),
+            None => {
+                // Left to the boss: one that runs as one conversation hears
+                // of it in its inbox too, while this call still decides it.
+                if let Some(notices) = self.conversation_notices() {
+                    notices.request_left(view, p, class, boss).await;
+                }
+                Some(
+                    self.decision_prompt(boss, view, p, class, &decider.oversight)
+                        .await,
+                )
+            }
         };
         // Asked at most twice.
         for prompt in std::iter::repeat_n(prompt.as_deref(), 2).flatten() {

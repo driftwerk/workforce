@@ -15,7 +15,7 @@ use crate::store::DeskStore;
 struct Probe {
     listening: bool,
     failing: bool,
-    addressed: Mutex<Vec<String>>,
+    addressed: Arc<Mutex<Vec<String>>>,
 }
 
 impl Probe {
@@ -23,13 +23,19 @@ impl Probe {
         Arc::new(Self {
             listening,
             failing,
-            addressed: Mutex::new(Vec::new()),
+            addressed: Arc::default(),
         })
     }
 
     fn addressed(&self) -> Vec<String> {
         self.addressed.lock().unwrap().clone()
     }
+}
+
+/// The probe's boss, listening.
+struct Listened {
+    failing: bool,
+    addressed: Arc<Mutex<Vec<String>>>,
 }
 
 struct Note {
@@ -51,21 +57,29 @@ impl Addressed for Note {
 
 #[async_trait]
 impl BossNotices for Probe {
-    fn listening(&self) -> bool {
-        self.listening
+    async fn listening(&self) -> Option<Box<dyn Listening>> {
+        self.listening.then(|| {
+            Box::new(Listened {
+                failing: self.failing,
+                addressed: Arc::clone(&self.addressed),
+            }) as Box<dyn Listening>
+        })
     }
+}
 
-    async fn address(&self, noticed: Noticed<'_>) -> Result<Option<Box<dyn Addressed>>> {
+#[async_trait]
+impl Listening for Listened {
+    async fn address(&self, noticed: Noticed<'_>) -> Option<Box<dyn Addressed>> {
         let key = match noticed {
             Noticed::Session(c) => format!("session:{}", c.session.id),
             Noticed::Line(m) => format!("line:{}:{}", m.id, m.delivery.as_str()),
             Noticed::Charge(c) => format!("charge:{}", c.session),
         };
         self.addressed.lock().unwrap().push(key.clone());
-        Ok(Some(Box::new(Note {
+        Some(Box::new(Note {
             key,
             failing: self.failing,
-        })))
+        }))
     }
 }
 
@@ -96,7 +110,7 @@ async fn recorded(s: &DeskStore) -> Vec<String> {
 fn finished(r: &crate::model::SessionRecord) -> SessionChange {
     SessionChange {
         session: SessionView::new(r, true, None, None),
-        happened: vec![Happened::Ended(Outcome::Finished)],
+        happened: vec![Happened::Finished],
         reply: Some("Done.".into()),
     }
 }
@@ -195,6 +209,34 @@ async fn a_line_row_changed_in_bulk_is_addressed_as_it_now_is_once_per_change() 
             format!("line:{}:queued", b.id),
             format!("line:{}:withdrawn", a.id),
             format!("line:{}:withdrawn", b.id),
+        ];
+        keys.sort();
+        assert_eq!(recorded(&s).await, keys);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_answer_on_the_line_is_addressed_with_it() {
+    with_test_pool(crate::store::build_pool, |pool| async move {
+        let s = DeskStore::with_pool(pool).await.unwrap();
+        let probe = Probe::new(true, false);
+        probed(&s, &probe).await;
+        let asker = tell(Uuid::new_v4()).to;
+        let ask = LineMessage::new(
+            asker.clone(),
+            Party::you(),
+            LineKind::Ask,
+            "Which branch?".into(),
+            0,
+        );
+        s.put_line(&ask).await.unwrap();
+        let mut answer = LineMessage::new(Party::you(), asker, LineKind::Answer, "main".into(), 1);
+        answer.in_reply_to = Some(ask.id);
+        s.line_answer(ask.id, &answer).await.unwrap().unwrap();
+        let mut keys = vec![
+            format!("line:{}:{}", ask.id, ask.delivery.as_str()),
+            format!("line:{}:{}", answer.id, answer.delivery.as_str()),
         ];
         keys.sort();
         assert_eq!(recorded(&s).await, keys);

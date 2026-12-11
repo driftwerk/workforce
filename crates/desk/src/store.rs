@@ -12,7 +12,7 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
-use crate::boss_notice::{Addressed, BossNotices, Noticed, SessionChange};
+use crate::boss_notice::{Addressed, BossNotices, Listening, Noticed, SessionChange};
 use crate::model::{Approvals, Engine, Origin, SessionRecord, SessionState, View};
 use crate::reads::ReadPlace;
 
@@ -153,26 +153,18 @@ impl DeskStore {
         self.notices.get().is_some()
     }
 
-    /// Who hears of what is recorded, while any boss does.
-    pub(crate) fn listening(&self) -> Option<&dyn BossNotices> {
-        self.notices.get().map(|n| &**n).filter(|n| n.listening())
+    /// The bosses that hear of what is recorded, while any does.
+    pub(crate) async fn listening(&self) -> Option<Box<dyn Listening>> {
+        self.notices.get()?.listening().await
     }
 
-    /// The notices `noticed` makes, when a boss hears of it. One that
-    /// can't be addressed is let go, said, and the change is written all
-    /// the same.
+    /// The notices `noticed` makes, when a boss hears of it.
     pub(crate) async fn addressed(
         &self,
         noticed: Option<Noticed<'_>>,
     ) -> Option<Box<dyn Addressed>> {
-        let (notices, noticed) = self.listening().zip(noticed)?;
-        notices.address(noticed).await.unwrap_or_else(|e| {
-            tracing::warn!(
-                error = format!("{e:#}"),
-                "a change's notices for its bosses couldn't be addressed"
-            );
-            None
-        })
+        let noticed = noticed?;
+        self.listening().await?.address(noticed).await
     }
 
     /// Runs `write`, and records `notices` with it, in one transaction.

@@ -213,6 +213,9 @@ pub struct CrewHub {
     relayed: Mutex<relayed_decide::Outbox>,
     /// On a machine: its relayed bosses' homes' takes of their work.
     work_homes: Mutex<relayed_work::Homes>,
+    /// What the bosses that run as one conversation hear, once the hub
+    /// opened their store ([`crate::boss::notices`]).
+    conversation_notices: std::sync::OnceLock<Arc<crate::boss::notices::DeskNotices>>,
     /// On the Mac: its bosses' work on machines.
     work_away: Mutex<relayed_work::Away>,
     /// When the overseer's turns in its DM started, by session.
@@ -876,6 +879,7 @@ impl CrewHub {
             plan_turns_failed: Mutex::default(),
             waits_woken: Mutex::default(),
             keeping: decisions::Kept::default(),
+            conversation_notices: std::sync::OnceLock::new(),
             relayed: Mutex::default(),
             work_homes: Mutex::default(),
             work_away: Mutex::default(),
@@ -1091,6 +1095,19 @@ impl CrewHub {
         let mut list: Vec<(Arc<AgentService>, Oversight)> = by_scope.into_values().collect();
         list.sort_by(|(_, a), (_, b)| a.scope.group().cmp(&b.scope.group()));
         list
+    }
+
+    /// What the bosses that run as one conversation hear, once installed.
+    pub(crate) fn conversation_notices(&self) -> Option<&Arc<crate::boss::notices::DeskNotices>> {
+        self.conversation_notices.get()
+    }
+
+    /// Has the bosses that run as one conversation hear what `notices`
+    /// addresses to them.
+    pub(crate) fn notice_with(&self, notices: Arc<crate::boss::notices::DeskNotices>) {
+        if self.conversation_notices.set(notices).is_err() {
+            tracing::warn!("the bosses' notices were installed twice; the first stays");
+        }
     }
 
     /// The overseers that run as one conversation, and their settings, as
