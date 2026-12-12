@@ -38,6 +38,21 @@ pub fn shows(sees: Sees, part: Part) -> bool {
     }
 }
 
+/// Whether what was put together at `written` may still be shown at `now`:
+/// `now` shows every part `written` did.
+pub fn still_shown(written: Sees, now: Sees) -> bool {
+    [
+        Part::Status,
+        Part::Question,
+        Part::Reply,
+        Part::Terminal,
+        Part::Inside,
+        Part::Words,
+    ]
+    .into_iter()
+    .all(|p| !shows(written, p) || shows(now, p))
+}
+
 /// The most characters one served result's text may hold.
 pub const MAX_CHARS: usize = 16_000;
 /// The most terminal rows a served result may hold.
@@ -170,6 +185,22 @@ mod tests {
         assert!(shows(Sees::Everything, Part::Terminal));
         assert!(!shows(Sees::Replies, Part::Inside));
         assert!(shows(Sees::Everything, Part::Inside));
+    }
+
+    #[test]
+    fn what_was_put_together_is_shown_only_while_as_much_is() {
+        use Sees::{Everything, Replies, Status};
+        for (written, now, shown) in [
+            (Status, Status, true),
+            (Status, Everything, true),
+            (Replies, Replies, true),
+            (Replies, Everything, true),
+            (Replies, Status, false),
+            (Everything, Replies, false),
+            (Everything, Status, false),
+        ] {
+            assert_eq!(still_shown(written, now), shown, "{written:?} at {now:?}");
+        }
     }
 
     #[test]

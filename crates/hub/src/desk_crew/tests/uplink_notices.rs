@@ -1,0 +1,308 @@
+//! A boss on another hub that runs as one conversation there hears what
+//! happens in its group from this engine's outbox (DW-868, H11): only its
+//! grant's sessions, only what the grant's Sees shows, every secret hidden,
+//! each notice sent until its hub acks it and never as an `event` frame.
+
+use futures::StreamExt;
+
+use super::uplink_client::{send, with_vault, HubToken, BOSS_HUB};
+use super::*;
+use crate::desk_uplink::{self, Ended, Uplink};
+
+const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB";
+const SAID: &str = "only-a-boss-seeing-replies-reads-this";
+
+/// A boss hub that takes notices for the one link it is offered: every
+/// frame the engine sends is kept in `got`, and each sent on `down` goes
+/// to the engine; `{"close": true}` closes the socket.
+struct BossHub {
+    addr: std::net::SocketAddr,
+    got: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    down: tokio::sync::mpsc::UnboundedSender<Value>,
+}
+
+impl BossHub {
+    async fn start(link: uuid::Uuid) -> Self {
+        let got = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (down, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let app = {
+            let got = Arc::clone(&got);
+            axum::Router::new().route(
+                "/ws/desk-boss",
+                axum::routing::get(move |ws: axum::extract::WebSocketUpgrade| {
+                    let (got, rx) = (Arc::clone(&got), Arc::clone(&rx));
+                    async move {
+                        ws.on_upgrade(move |mut s| async move {
+                            use axum::extract::ws::Message as M;
+                            let nonce = base64::Engine::encode(
+                                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                                [7u8; 32],
+                            );
+                            let challenge = json!({"type": "challenge", "nonce": nonce});
+                            let _ = s.send(M::Text(challenge.to_string().into())).await;
+                            let Some(Ok(M::Text(_hello))) = s.next().await else {
+                                return;
+                            };
+                            let ready = json!({"type": "ready", "refused": [],
+                                               "links": [{"linkId": link, "notices": true}]});
+                            let _ = s.send(M::Text(ready.to_string().into())).await;
+                            let mut rx = rx.lock().await;
+                            loop {
+                                tokio::select! {
+                                    m = s.next() => match m {
+                                        Some(Ok(M::Text(t))) => {
+                                            got.lock().await.push(serde_json::from_str(&t).unwrap());
+                                        }
+                                        Some(Ok(_)) => {}
+                                        _ => return,
+                                    },
+                                    d = rx.recv() => match d {
+                                        Some(d) if d["close"] == json!(true) => return,
+                                        Some(d) => {
+                                            let _ = s.send(M::Text(d.to_string().into())).await;
+                                        }
+                                        None => return,
+                                    },
+                                }
+                            }
+                        })
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { addr, got, down }
+    }
+
+    /// The `notice` frames it got, in order.
+    async fn notices(&self) -> Vec<Value> {
+        self.got
+            .lock()
+            .await
+            .iter()
+            .filter(|f| f["type"] == "notice")
+            .cloned()
+            .collect()
+    }
+
+    /// Waits for the `notice` frames it got to be `n`.
+    async fn notices_got(&self, n: usize) -> Vec<Value> {
+        eventually("the notices sent up", async || {
+            let got = self.notices().await;
+            (got.len() >= n).then_some(got)
+        })
+        .await
+    }
+}
+
+/// Grants Acme, with `mine` in it, to Allan on Driftwerk at `sees`, as the
+/// home's `revision`th write.
+async fn grant(d: &Desk, revision: i64, sees: &str, mine: uuid::Uuid) {
+    let app = workforce_desk::sessions_router(d.clone(), Arc::new(HubToken));
+    let (code, out) = send(
+        &app,
+        "PUT",
+        "/api/desk/grants/acme",
+        "hub",
+        json!({"grantVersion": 1, "revision": revision, "name": "Acme",
+               "boss": "remote:driftwerk/allan", "level": "act", "sees": sees,
+               "members": [mine]}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+}
+
+/// What the link is owed now, oldest first.
+async fn owed(d: &Desk, link: uuid::Uuid) -> Vec<workforce_desk::boss_outbox::Owed> {
+    d.store()
+        .outbox_due(&[link], chrono::Utc::now() + chrono::Duration::days(1), 100)
+        .await
+        .unwrap()
+}
+
+/// `url`'s session takes a prompt from the person and ends its turn on
+/// `reply`.
+async fn turn(url: &str, reply: &str) {
+    hook(
+        url,
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": "go on"}),
+    )
+    .await;
+    hook(
+        url,
+        json!({"hook_event_name": "Stop", "last_assistant_message": reply}),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_acks_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let state = with_vault(dir.path());
+        let d = desk(pool, dir.path()).await;
+        let crew = CrewHub::start(Arc::clone(&state), d.clone(), FAST, CancellationToken::new());
+        crate::boss::notices::install(
+            &crew,
+            &crate::boss::Bosses::local(Arc::new(
+                crate::boss::store::MemoryBossStore::default(),
+            )),
+        );
+        let mine = new_session(&d, dir.path(), "acme-api").await;
+        let other = new_session(&d, dir.path(), "elsewhere").await;
+        let item = workforce_desk::session_item(mine.id);
+        d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        grant(&d, 1, "status", mine.id).await;
+        let (mine_url, other_url) = (
+            hook_url(dir.path(), mine.id).await,
+            hook_url(dir.path(), other.id).await,
+        );
+        for (url, s) in [(&mine_url, &mine), (&other_url, &other)] {
+            hook(
+                url,
+                json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+            )
+            .await;
+        }
+
+        let link = uuid::Uuid::new_v4();
+        let (code, _) = send(
+            &desk_uplink::routes(Arc::clone(&state)),
+            "PUT",
+            "/api/desk/boss-links/acme",
+            &state.auth_token,
+            json!({"hub": "driftwerk", "hubUrl": BOSS_HUB, "canonicalHub": BOSS_HUB,
+                   "linkId": link, "tokenId": uuid::Uuid::new_v4(),
+                   "token": format!("wfb_{}", "abcdefghij".repeat(4)), "engineId": "devbox",
+                   "agentId": "allan", "expiresAt": chrono::Utc::now() + chrono::Duration::days(1)}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        let vault = state.vault.as_ref().unwrap();
+
+        // Before its hub says it takes notices, none is kept for it.
+        turn(&mine_url, "before the hub said").await;
+        eventually("the turn's end kept", async || {
+            d.store()
+                .get(mine.id)
+                .await
+                .unwrap()
+                .filter(|r| r.state == workforce_desk::model::SessionState::Done)
+        })
+        .await;
+        assert!(owed(&d, link).await.is_empty());
+
+        let hub = BossHub::start(link).await;
+        let uplink = Uplink {
+            state: Arc::clone(&state),
+            crew: Arc::clone(&crew),
+            limits: Default::default(),
+            dial: Some(format!("ws://{}", hub.addr)),
+            rates: Default::default(),
+        };
+        let connect = || {
+            let (u, held) = (uplink.clone(), desk_uplink::held_links(vault));
+            tokio::spawn(async move { u.connect_once(BOSS_HUB, &held, None).await })
+        };
+        let close = || hub.down.send(json!({"close": true})).unwrap();
+
+        // Its hub says so: kept, across sockets.
+        let first = connect();
+        eventually("the link kept as taking notices", async || {
+            desk_uplink::held_links(vault)
+                .iter()
+                .any(|l| l.link_id == link && l.notices)
+                .then_some(())
+        })
+        .await;
+        close();
+        assert!(matches!(first.await.unwrap(), Ended::Dropped(_)));
+
+        // Away: a turn of its grant's session, at Status, and one of a
+        // session outside it.
+        turn(&mine_url, &format!("{SAID} with {TOKEN}")).await;
+        turn(&other_url, "outside the grant").await;
+        let [kept] = eventually("the turn's notice kept", async || {
+            let o = owed(&d, link).await;
+            (!o.is_empty()).then_some(o)
+        })
+        .await
+        .try_into()
+        .unwrap();
+        eventually("the other session's turn kept", async || {
+            d.store()
+                .get(other.id)
+                .await
+                .unwrap()
+                .filter(|r| r.state == workforce_desk::model::SessionState::Done)
+        })
+        .await;
+        assert_eq!(owed(&d, link).await.len(), 1, "never a session outside the grant");
+        assert_eq!(kept.kind, "turn_end");
+        assert_eq!(kept.about, Some(format!("session:{}", mine.id)));
+        assert_eq!(kept.sees, workforce_desk::grant::Sees::Status);
+        assert!(!kept.text.contains(SAID) && !kept.text.contains("ghp_"), "{}", kept.text);
+
+        // Back: it goes up at once; not acked, it goes again on the next
+        // socket, the same frame.
+        let second = connect();
+        let [sent] = hub.notices_got(1).await.try_into().unwrap();
+        assert_eq!(
+            (&sent["linkId"], &sent["id"], &sent["kind"], &sent["about"], &sent["text"]),
+            (&json!(link), &json!(kept.id), &json!("turn_end"), &json!(kept.about), &json!(kept.text))
+        );
+        close();
+        second.await.unwrap();
+        let third = connect();
+        let again = hub.notices_got(2).await;
+        assert_eq!(again[1], sent, "sent again as it was");
+
+        // Acked: never again.
+        hub.down
+            .send(json!({"type": "notice_ack", "linkId": link, "ids": [kept.id]}))
+            .unwrap();
+        eventually("acked", async || owed(&d, link).await.is_empty().then_some(())).await;
+
+        // At Replies its reply goes, its secret hidden whole.
+        grant(&d, 2, "replies", mine.id).await;
+        turn(&mine_url, &format!("{SAID} with {TOKEN}")).await;
+        let replied = hub.notices_got(3).await[2].clone();
+        let text = replied["text"].as_str().unwrap();
+        assert!(text.contains(SAID), "{text}");
+        assert!(!text.contains("ghp_") && text.contains("[REDACTED"), "{text}");
+        hub.down
+            .send(json!({"type": "notice_ack", "linkId": link, "ids": [replied["id"]]}))
+            .unwrap();
+        eventually("acked", async || owed(&d, link).await.is_empty().then_some(())).await;
+
+        // Written at Replies while away, then narrowed to Status before it
+        // went: let go, never sent.
+        close();
+        third.await.unwrap();
+        turn(&mine_url, "narrowed before it went").await;
+        eventually("kept at Replies", async || {
+            let o = owed(&d, link).await;
+            (!o.is_empty()).then_some(())
+        })
+        .await;
+        grant(&d, 3, "status", mine.id).await;
+        let fourth = connect();
+        eventually("let go", async || owed(&d, link).await.is_empty().then_some(())).await;
+        close();
+        fourth.await.unwrap();
+
+        let got = hub.got.lock().await.clone();
+        assert_eq!(hub.notices().await.len(), 3, "{got:?}");
+        assert!(got.iter().all(|f| f["type"] != "event"), "{got:?}");
+        let all = serde_json::to_string(&got).unwrap();
+        assert!(!all.contains("narrowed before it went"), "{all}");
+        assert!(!all.contains("ghp_"), "{all}");
+        assert!(!all.contains("outside the grant"), "{all}");
+    })
+    .await;
+}

@@ -2400,6 +2400,7 @@ mod served_unbound;
 mod unbound;
 
 mod uplink_client;
+mod uplink_notices;
 
 mod relay;
 mod relayed_decide;

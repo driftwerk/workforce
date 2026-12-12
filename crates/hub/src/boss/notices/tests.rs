@@ -473,6 +473,113 @@ fn the_person_taking_a_session_back_is_told_to_the_boss_that_ran_it() {
     );
 }
 
+/// A boss that sees its sessions' status alone is told what happened and
+/// to which session, in its folder, with its ticket's key: never a word of
+/// the session's or the person's, nor its branch or ticket title.
+#[test]
+fn a_boss_seeing_status_alone_hears_what_happened_and_not_a_word_said() {
+    let said = [
+        "Opened PR #620",
+        "Deploy main or release/4.2?",
+        "release/4.2",
+        "hit Work's weekly limit",
+        "use main",
+        "retry-budget",
+    ];
+    let status = Standing {
+        status_only: true,
+        runs: true,
+        ticket: Some(("DW-901".into(), "retry budget".into())),
+        ..overseen()
+    };
+    let q = ItemQuestion {
+        text: "Deploy main or release/4.2?".into(),
+        options: Some(vec!["main".into(), "release/4.2".into()]),
+    };
+    let mut c = change(
+        vec![
+            Happened::Finished,
+            Happened::Asked(q),
+            Happened::Failed,
+            Happened::PersonSaid("use main".into()),
+        ],
+        Some("Opened PR #620"),
+    );
+    c.session.failed = Some("hit Work's weekly limit".into());
+    let drafts = drafted(&c, &status);
+    assert_eq!(
+        drafts.iter().map(|d| d.kind).collect::<Vec<_>>(),
+        [
+            NoticeKind::TurnEnd,
+            NoticeKind::Asked,
+            NoticeKind::Failed,
+            NoticeKind::PersonElsewhere
+        ]
+    );
+    for d in &drafts {
+        for word in said {
+            assert!(!d.text.contains(word), "{word:?} in {}", d.text);
+        }
+    }
+    assert!(
+        drafts[0]
+            .text
+            .contains("It works in folder /work/acme-web, ticket DW-901."),
+        "{}",
+        drafts[0].text
+    );
+    assert!(drafts[0].text.ends_with(UNSHOWN), "{}", drafts[0].text);
+    assert!(drafts[1].text.contains(UNSHOWN), "{}", drafts[1].text);
+    assert!(drafts[1].text.contains("It waits on an answer."));
+    assert!(
+        drafts[2].text.ends_with("stopped: its turn failed."),
+        "{}",
+        drafts[2].text
+    );
+    assert!(drafts[3].text.ends_with(UNSHOWN), "{}", drafts[3].text);
+
+    let status = LineStanding {
+        status_only: true,
+        runs_recipient: true,
+        ..seen()
+    };
+    let ask = LineMessage::new(
+        session_party(),
+        Party::manager(BOSS, "Desk"),
+        LineKind::Ask,
+        "Which branch do I rebase on?".into(),
+        0,
+    );
+    let mut tell = LineMessage::new(
+        Party::manager(BOSS, "Desk"),
+        session_party(),
+        LineKind::Tell,
+        "Rebase on main first.".into(),
+        0,
+    );
+    tell.delivery = Delivery::Refused;
+    let answer = LineMessage::new(
+        Party::you(),
+        session_party(),
+        LineKind::Answer,
+        "release/4.2".into(),
+        0,
+    );
+    for m in [&ask, &tell, &answer] {
+        let d = line_draft(m, BOSS, &status).unwrap();
+        assert!(!d.text.contains(&m.text), "{}", d.text);
+        assert!(
+            d.text.contains(UNSHOWN) || d.kind == NoticeKind::Delivery,
+            "{}",
+            d.text
+        );
+    }
+    assert!(line_draft(&tell, BOSS, &status)
+        .unwrap()
+        .text
+        .ends_with("was not delivered: the session has gone."));
+}
+
 /// A Desk pool and a boss store beside it, on one test database.
 async fn with_stores<F, Fut>(test: F)
 where

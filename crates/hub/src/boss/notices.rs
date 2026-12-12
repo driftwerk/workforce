@@ -9,6 +9,10 @@
 //! at Act fully in force, when Desk's own rules leave it to it. What a
 //! session or a tracker says is fenced as data, cut to its end past
 //! [`REPLY_MAX`]; the person's words are fenced as theirs.
+//!
+//! The same changes make the notices of the bosses on other hubs this
+//! engine's links carry them to ([`remote`]), kept in their outbox in the
+//! same transaction.
 
 use std::sync::{Arc, Weak};
 
@@ -23,6 +27,7 @@ use workforce_desk::board::Ticket;
 use workforce_desk::boss_notice::{
     Addressed, BossNotices, Happened, Listening, Noticed, SessionChange,
 };
+use workforce_desk::boss_outbox::Outgoing;
 use workforce_desk::charge::{left_alone, Charge};
 use workforce_desk::computer::boss::Class;
 use workforce_desk::crew::{ItemQuestion, Party, PartyKind};
@@ -42,6 +47,10 @@ pub const REPLY_MAX: usize = 24_000;
 /// Where these notices come from ([`NewNotice::source`]).
 const SOURCE: &str = "desk";
 
+/// Said in place of what a session or the person said, to a boss that sees
+/// its sessions' status alone.
+const UNSHOWN: &str = "Its words aren't shown: this Desk shows you its sessions' status alone.";
+
 /// Said of a session the person has been in lately ([`CrewHub::person_has_questions`]).
 const PERSONS: &str =
     "The person has been in it lately, so its questions are theirs for now: leave this to them.";
@@ -56,7 +65,8 @@ pub struct DeskNotices {
 }
 
 /// Installs Desk's notices for `crew`'s conversation bosses, kept in
-/// `bosses`' store and woken on its bus.
+/// `bosses`' store and woken on its bus, and for the bosses on other hubs
+/// its links carry notices to, kept in their outbox.
 pub fn install(crew: &Arc<CrewHub>, bosses: &Bosses) {
     let notices = Arc::new(DeskNotices {
         crew: Arc::downgrade(crew),
@@ -172,10 +182,12 @@ impl BossNotices for DeskNotices {
     async fn listening(&self) -> Option<Box<dyn Listening>> {
         let crew = self.crew.upgrade()?;
         let listeners = self.listeners(&crew).await;
-        (!listeners.is_empty()).then(|| {
+        let linked = remote::linked(&crew);
+        (!listeners.is_empty() || !linked.is_empty()).then(|| {
             Box::new(Listeners {
                 crew,
                 listeners,
+                linked,
                 bus: Arc::clone(&self.bus),
             }) as Box<dyn Listening>
         })
@@ -189,10 +201,12 @@ struct Listener {
     conversation: Uuid,
 }
 
-/// The conversation bosses listening to one change.
+/// The bosses listening to one change: this hub's conversation bosses, and
+/// the bosses on other hubs its links carry notices to.
 struct Listeners {
     crew: Arc<CrewHub>,
     listeners: Vec<Listener>,
+    linked: Vec<remote::Linked>,
     bus: Arc<dyn BossBus>,
 }
 
@@ -208,20 +222,28 @@ impl Listening for Listeners {
                     .map(|d| d.to(l.conversation)),
             );
         }
-        (!inbox.is_empty()).then(|| {
+        let mut outbox = Vec::new();
+        for l in &self.linked {
+            outbox.extend(remote::outgoing(&self.crew, noticed, l).await);
+        }
+        (!inbox.is_empty() || !outbox.is_empty()).then(|| {
             Box::new(Inbox {
                 notices: inbox,
+                outbox,
                 bus: Arc::clone(&self.bus),
+                outboxed: self.crew.outboxed().clone(),
             }) as Box<dyn Addressed>
         })
     }
 }
 
-/// Notices addressed, written together, and their conversations woken once
-/// they are.
+/// Notices addressed, written together, and their conversations and
+/// uplinks woken once they are.
 struct Inbox {
     notices: Vec<NewNotice>,
+    outbox: Vec<Outgoing>,
     bus: Arc<dyn BossBus>,
+    outboxed: tokio::sync::watch::Sender<u64>,
 }
 
 #[async_trait]
@@ -229,6 +251,9 @@ impl Addressed for Inbox {
     async fn record(&self, tx: &Transaction<'_>) -> Result<()> {
         for notice in &self.notices {
             record_in(tx, notice).await?;
+        }
+        for n in &self.outbox {
+            workforce_desk::boss_outbox::put(tx, n).await?;
         }
         Ok(())
     }
@@ -238,6 +263,9 @@ impl Addressed for Inbox {
             self.notices.iter().map(|n| n.conversation).collect();
         for conversation in woken {
             self.bus.kick(conversation).await;
+        }
+        if !self.outbox.is_empty() {
+            self.outboxed.send_modify(|n| *n += 1);
         }
     }
 }
@@ -298,6 +326,9 @@ struct Standing {
     persons: bool,
     /// The session's ticket: its key and its title.
     ticket: Option<(String, String)>,
+    /// The boss sees the session's status alone: none of its words, nor the
+    /// person's in it.
+    status_only: bool,
 }
 
 async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Oversight) -> Standing {
@@ -316,7 +347,20 @@ async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Overs
     if !oversees {
         return Standing::default();
     }
-    let ticket = match change.happened.contains(&Happened::Finished) {
+    Standing {
+        oversees,
+        runs: charge.is_some_and(|c| c.live() && c.boss == agent),
+        persons: crew.person_has_questions(view, agent),
+        ticket: ticket(crew, change).await,
+        status_only: false,
+    }
+}
+
+/// The ticket of `change`'s session, when its turn finished: its key and
+/// its title.
+async fn ticket(crew: &CrewHub, change: &SessionChange) -> Option<(String, String)> {
+    let view = &change.session;
+    match change.happened.contains(&Happened::Finished) {
         true => crew
             .desk()
             .store()
@@ -326,12 +370,6 @@ async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Overs
             .ok()
             .and_then(|t| t.first().map(ticket_of)),
         false => None,
-    };
-    Standing {
-        oversees,
-        runs: charge.is_some_and(|c| c.live() && c.boss == agent),
-        persons: crew.person_has_questions(view, agent),
-        ticket,
     }
 }
 
@@ -344,6 +382,8 @@ struct LineStanding {
     runs_recipient: bool,
     /// The person has been in the session it came from lately.
     persons: bool,
+    /// The boss sees its sessions' status alone ([`Standing::status_only`]).
+    status_only: bool,
 }
 
 fn line_standing(crew: &CrewHub, m: &LineMessage, agent: &str, o: &Oversight) -> LineStanding {
@@ -357,6 +397,7 @@ fn line_standing(crew: &CrewHub, m: &LineMessage, agent: &str, o: &Oversight) ->
             .from_session()
             .and_then(|s| crew.desk().view(s).ok())
             .is_some_and(|v| crew.person_has_questions(&v, agent)),
+        status_only: false,
     }
 }
 
@@ -394,6 +435,7 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
     if !standing.oversees {
         return Vec::new();
     }
+    let words = !standing.status_only;
     change
         .happened
         .iter()
@@ -402,26 +444,31 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
                 Happened::Finished => (
                     NoticeKind::TurnEnd,
                     "turn_end",
-                    turn_end(view, change.reply.as_deref(), standing.ticket.as_ref()),
+                    turn_end(
+                        view,
+                        change.reply.as_deref(),
+                        standing.ticket.as_ref(),
+                        words,
+                    ),
                 ),
-                Happened::Failed => (NoticeKind::Failed, "failed", turn_failed(view, tz)),
+                Happened::Failed => (NoticeKind::Failed, "failed", turn_failed(view, tz, words)),
                 Happened::Asked(q) => (
                     NoticeKind::Asked,
                     "asked",
-                    asked(view, q, change.reply.as_deref(), standing.persons),
+                    asked(view, q, change.reply.as_deref(), standing.persons, words),
                 ),
-                Happened::Stopped(words) => (
+                Happened::Stopped(why) => (
                     NoticeKind::Failed,
                     "stopped",
-                    format!("{} {words}.", named(view)),
+                    format!("{} {why}.", named(view)),
                 ),
-                Happened::PersonSaid(words) if standing.runs => (
+                Happened::PersonSaid(said) if standing.runs => (
                     NoticeKind::PersonElsewhere,
                     "person",
                     format!(
                         "The person wrote into {}, which you run:\n{}",
                         named(view),
-                        quoted_own(words, "the person")
+                        shown(words, || quoted_own(said, "the person"))
                     ),
                 ),
                 Happened::PersonSaid(_) => return None,
@@ -437,13 +484,31 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
         .collect()
 }
 
-fn turn_end(view: &SessionView, reply: Option<&str>, ticket: Option<&(String, String)>) -> String {
+/// `text()` where `words` are shown, else [`UNSHOWN`].
+fn shown(words: bool, text: impl FnOnce() -> String) -> String {
+    match words {
+        true => text(),
+        false => UNSHOWN.into(),
+    }
+}
+
+fn turn_end(
+    view: &SessionView,
+    reply: Option<&str>,
+    ticket: Option<&(String, String)>,
+    words: bool,
+) -> String {
     let mut lines = vec![format!("{} finished its turn.", named(view))];
     let mut facts = vec![format!("folder {}", view.cwd)];
-    facts.extend(view.branch.as_ref().map(|b| format!("branch {b}")));
+    facts.extend(
+        view.branch
+            .as_ref()
+            .filter(|_| words)
+            .map(|b| format!("branch {b}")),
+    );
     facts.extend(ticket.map(|(key, _)| format!("ticket {key}")));
     lines.push(format!("It works in {}.", facts.join(", ")));
-    lines.extend(ticket.map(|(key, title)| {
+    lines.extend(ticket.filter(|_| words).map(|(key, title)| {
         format!(
             "Its ticket's title:\n{}",
             quoted(title, &format!("ticket {key}"))
@@ -454,7 +519,7 @@ fn turn_end(view: &SessionView, reply: Option<&str>, ticket: Option<&(String, St
         1 => lines.push("It still waits on 1 piece of work it started.".into()),
         n => lines.push(format!("It still waits on {n} pieces of work it started.")),
     }
-    lines.push(final_reply(view, reply));
+    lines.push(shown(words, || final_reply(view, reply)));
     lines.join("\n")
 }
 
@@ -511,8 +576,12 @@ fn clipped_in(text: &str, fence: impl Fn(&str) -> String) -> String {
     }
 }
 
-fn turn_failed(view: &SessionView, tz: Tz) -> String {
-    let why = view.failed.as_deref().unwrap_or("its turn failed");
+fn turn_failed(view: &SessionView, tz: Tz, words: bool) -> String {
+    let why = view
+        .failed
+        .as_deref()
+        .filter(|_| words)
+        .unwrap_or("its turn failed");
     let resets = view
         .failure
         .as_ref()
@@ -528,20 +597,26 @@ fn turn_failed(view: &SessionView, tz: Tz) -> String {
     format!("{} stopped: {why}.{resets}", named(view))
 }
 
-fn asked(view: &SessionView, q: &ItemQuestion, reply: Option<&str>, persons: bool) -> String {
+fn asked(
+    view: &SessionView,
+    q: &ItemQuestion,
+    reply: Option<&str>,
+    persons: bool,
+    words: bool,
+) -> String {
     let label = view.label();
     let mut lines = vec![
         format!("{} ended its turn asking:", named(view)),
-        quoted(&q.text, &from_session(label)),
+        shown(words, || quoted(&q.text, &from_session(label))),
     ];
     lines.extend(
         q.options
             .as_ref()
-            .filter(|o| !o.is_empty())
+            .filter(|o| words && !o.is_empty())
             .map(|o| quoted(&o.join("\n"), &from_session(label)))
             .map(|o| format!("Its options:\n{o}")),
     );
-    if reply.is_some_and(|r| r.trim() != q.text.trim()) {
+    if words && reply.is_some_and(|r| r.trim() != q.text.trim()) {
         lines.push(final_reply(view, reply));
     }
     lines.push("It waits on an answer.".into());
@@ -625,6 +700,7 @@ fn line_draft(m: &LineMessage, agent: &str, standing: &LineStanding) -> Option<D
                     text: &m.text,
                     details: m.details.as_deref(),
                     chose: m.chose.as_deref(),
+                    words: !standing.status_only,
                 },
                 standing.persons,
             ),
@@ -633,13 +709,19 @@ fn line_draft(m: &LineMessage, agent: &str, standing: &LineStanding) -> Option<D
             NoticeKind::Delivery,
             m.to_session(),
             format!("delivery:{}:{}", m.id, m.delivery.as_str()),
-            delivery(&m.to.name, m.id, &m.text, undelivered(m.delivery)?),
+            delivery(
+                &m.to.name,
+                m.id,
+                &m.text,
+                undelivered(m.delivery)?,
+                !standing.status_only,
+            ),
         ),
         (LineKind::Tell | LineKind::Answer, PartyKind::You) if standing.runs_recipient => (
             NoticeKind::PersonElsewhere,
             m.to_session(),
             format!("person:{}", m.id),
-            person_on_line(m),
+            person_on_line(m, !standing.status_only),
         ),
         _ => return None,
     };
@@ -677,16 +759,18 @@ struct OnLine<'a> {
     text: &'a str,
     details: Option<&'a str>,
     chose: Option<&'a str>,
+    /// Its words are shown.
+    words: bool,
 }
 
 fn line_asked(asker: &Asker<'_>, m: &OnLine<'_>, persons: bool) -> String {
     let from = from_session(asker.label);
     let mut lines = vec![
         format!("{} asks you on its line (message {}):", asker.named, m.id),
-        quoted(m.text, &from),
+        shown(m.words, || quoted(m.text, &from)),
     ];
-    lines.extend(m.details.map(|d| quoted(d, &from)));
-    lines.extend(m.chose.map(|c| {
+    lines.extend(m.details.filter(|_| m.words).map(|d| quoted(d, &from)));
+    lines.extend(m.chose.filter(|_| m.words).map(|c| {
         format!(
             "If no answer comes in time, it goes ahead with: {}",
             quoted(c, &from)
@@ -696,15 +780,17 @@ fn line_asked(asker: &Asker<'_>, m: &OnLine<'_>, persons: bool) -> String {
     lines.join("\n")
 }
 
-/// Your message `id` to `to`, saying `text`, never delivered for `why`.
-fn delivery(to: &str, id: Uuid, text: &str, why: &str) -> String {
-    format!(
-        "Your message to “{to}” (message {id}) was not delivered: {why}. It said:\n{}",
-        quoted_own(text, "you")
-    )
+/// Your message `id` to `to`, saying `text`, never delivered for `why`:
+/// what it said where `words` are shown.
+fn delivery(to: &str, id: Uuid, text: &str, why: &str, words: bool) -> String {
+    let said = match words {
+        true => format!(" It said:\n{}", quoted_own(text, "you")),
+        false => String::new(),
+    };
+    format!("Your message to “{to}” (message {id}) was not delivered: {why}.{said}")
 }
 
-fn person_on_line(m: &LineMessage) -> String {
+fn person_on_line(m: &LineMessage, words: bool) -> String {
     let did = match m.kind {
         LineKind::Answer => "answered the question of",
         _ => "wrote to",
@@ -712,7 +798,7 @@ fn person_on_line(m: &LineMessage) -> String {
     format!(
         "The person {did} “{}”, which you run, from Desk:\n{}",
         m.to.name,
-        quoted_own(&m.text, "the person")
+        shown(words, || quoted_own(&m.text, "the person"))
     )
 }
 
@@ -733,6 +819,7 @@ fn charge_draft(c: &Charge, agent: &str, label: &str) -> Option<Draft> {
 
 pub(crate) mod machine;
 mod quiet;
+pub(crate) mod remote;
 #[cfg(test)]
 mod tests;
 mod unanswered;
