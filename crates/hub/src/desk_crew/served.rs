@@ -372,8 +372,9 @@ pub fn folder_inside(folder: &str, allowed: &[String]) -> Option<std::path::Path
 }
 
 /// What tells a served boss of `g` that session `view` waits on request
-/// `p`: its words only where Sees shows its question.
-pub(super) fn request_line(
+/// `p`: its words only where Sees shows its question, every secret hidden
+/// whole before it is cut.
+pub(crate) fn request_line(
     g: &Grant,
     view: &workforce_desk::model::SessionView,
     p: &workforce_desk::model::PendingApproval,
@@ -381,7 +382,11 @@ pub(super) fn request_line(
     let what = match (sees::shows(g.sees, Part::Question), p.detail.trim()) {
         (false, _) => String::new(),
         (true, "") => format!(": {}", p.tool),
-        (true, detail) => format!(": {}: {}", p.tool, workforce_desk::crew::clip(detail, 300)),
+        (true, detail) => format!(
+            ": {}: {}",
+            p.tool,
+            workforce_desk::crew::clip(&crate::redact::hide_secrets(detail), 300)
+        ),
     };
     let line = format!(
         "{} ({}) waits on a request{what} (approval_id {})",
@@ -652,10 +657,23 @@ impl CrewHub {
         boss: &BossRef,
         event: &workforce_desk::crew::Event,
     ) -> Option<Value> {
-        let g = self.desk.grant_live(group).ok()?;
-        self.serves_remote(&g, boss)
-            .then(|| self.grant_event(&g, event))
-            .flatten()
+        self.serving(group, boss)
+            .and_then(|g| self.grant_event(&g, event))
+    }
+
+    /// `group`'s live grant, while it serves `boss`, a boss on another hub,
+    /// here ([`Self::serves_remote`]).
+    pub(crate) fn serving(&self, group: &str, boss: &BossRef) -> Option<Grant> {
+        self.desk
+            .grant_live(group)
+            .ok()
+            .filter(|g| self.serves_remote(g, boss))
+    }
+
+    /// Whether session `id`, its rows stamped with `group`, is one of
+    /// `g`'s.
+    pub(crate) fn in_served(&self, g: &Grant, id: Uuid, group: Option<&str>) -> bool {
+        self.in_grant(g, id) && group == stamped_as(g)
     }
 
     /// What `event` tells the boss of `g` ([`Self::served_event`]), its
@@ -684,7 +702,7 @@ impl CrewHub {
         }
         let subject = event.subject.as_ref()?;
         let id: Uuid = subject.id.parse().ok()?;
-        if !self.in_grant(g, id) || event.group.as_deref() != stamped_as(g) {
+        if !self.in_served(g, id, event.group.as_deref()) {
             return None;
         }
         let words = sees::shows(g.sees, Part::Words);
@@ -809,6 +827,21 @@ impl CrewHub {
         boss: &BossRef,
         offered: &mut HashMap<(Uuid, String), Offered>,
     ) -> Vec<(Uuid, Value)> {
+        self.owed_remote_as(group, boss, offered, request_frame)
+    }
+
+    /// [`Self::owed_remote`], each request told as `tell` puts it.
+    pub(crate) fn owed_remote_as<T>(
+        &self,
+        group: &str,
+        boss: &BossRef,
+        offered: &mut HashMap<(Uuid, String), Offered>,
+        tell: impl Fn(
+            &Grant,
+            &workforce_desk::model::SessionView,
+            &workforce_desk::model::PendingApproval,
+        ) -> T,
+    ) -> Vec<(Uuid, T)> {
         let Ok(g) = self.desk.grant_live(group) else {
             offered.clear();
             return Vec::new();
@@ -867,7 +900,7 @@ impl CrewHub {
                     left: false,
                 },
             );
-            owed.push((p.id, request_frame(&g, &view, p)));
+            owed.push((p.id, tell(&g, &view, p)));
         }
         offered.retain(|(id, _), _| open.contains(id));
         owed

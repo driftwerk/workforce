@@ -32,6 +32,31 @@
 //!   the link it opened with revoked here, and no socket is opened for it
 //!   again.
 //!
+//! **Notices** (DW-868, H11). A link whose boss runs as one conversation on
+//! its hub is said so in `ready`, `{"linkId", "notices": true}`, and kept
+//! so here ([`HeldLink::notices`]). From then on what happens in its group
+//! is kept in its outbox with the change itself ([`crate::boss::notices`],
+//! [`workforce_desk::boss_outbox`]), filtered by the grant's Sees and its
+//! secrets hidden; and it goes up as `notice` frames rather than `event`
+//! ones:
+//!
+//! - `{"type": "notice", "linkId", "id", "kind", "about", "at", "text"}`:
+//!   `id` is the same for one notice however often it is sent; `kind` one
+//!   of `turn_end`, `asked`, `failed`, `delivery`, `person_elsewhere`,
+//!   `request`; `about` `session:<id>` or null; `text` at most
+//!   [`NOTICE_MAX`](crate::boss::notices::remote::NOTICE_MAX) characters,
+//!   fenced, never more than the grant shows;
+//! - the hub answers `{"type": "notice_ack", "linkId", "ids": [...],
+//!   "refused": [{"id", "why"}]}` once what it took is kept, a notice it
+//!   already had acked as taken; one refused is never sent again;
+//! - everything a link is owed goes up at once on each new socket, oldest
+//!   first, and what isn't acked goes again after 30 s, doubling to 30
+//!   minutes; at most [`NOTICES_PER_MINUTE`] a link, sent again or not;
+//! - a notice is sent only while the grant serves the link's boss, and
+//!   never once the grant shows less than it was written under: it is let
+//!   go instead. What no hub acked goes after 7 days, past a link's newest
+//!   1,000, or once its link is no longer held.
+//!
 //! Every route here is the hub's own token's alone, from the
 //! `Authorization` header alone, as grants are: Desk's native side holds it,
 //! and no page, agent or session can ask them. The engine key is also the
@@ -55,12 +80,15 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 use workforce_common::settings::{DeskBossesConfig, VaultActor};
 use workforce_common::vault_scope::{desk_boss_link_path, DESK_BOSS_LINKS, DESK_ENGINE_KEY};
-use workforce_desk::grant::BossRef;
+use workforce_desk::boss_outbox::{Outgoing, Owed};
+use workforce_desk::grant::{BossRef, Grant};
 use zeroize::Zeroizing;
 
+use crate::boss::notices::remote::still_ours;
 use crate::boss_links::engine_key::{canonical_hub, Challenge, EngineKey, StoredEngineKey};
 use crate::boss_links::uplink::{PROTOCOL, PROTOCOL_HEADER};
 use crate::desk_crew::served::Offered;
@@ -99,6 +127,10 @@ pub struct HeldLink {
     pub agent_id: String,
     #[serde(default)]
     pub revoked: bool,
+    /// Its boss's hub takes `notice` frames for it, as its last `ready`
+    /// said: its boss runs as one conversation there.
+    #[serde(default)]
+    pub notices: bool,
 }
 
 impl std::fmt::Debug for HeldLink {
@@ -133,6 +165,33 @@ pub fn held_links(vault: &Vault) -> Vec<HeldLink> {
         .filter_map(|p| vault.get(p))
         .filter_map(|v| serde_json::from_str::<HeldLink>(&v).ok())
         .collect()
+}
+
+/// The links held here, live at `now`, whose boss's hub takes `notice`
+/// frames for them.
+pub fn noticing(vault: &Vault, now: DateTime<Utc>) -> Vec<HeldLink> {
+    held_links(vault)
+        .into_iter()
+        .filter(|l| l.notices && l.live(now))
+        .collect()
+}
+
+/// Keeps, for each held link of `links`, whether its hub takes notices for
+/// it, as `noticing` says: only where that changed.
+fn remember_notices(vault: &Vault, links: &BTreeMap<Uuid, &HeldLink>, noticing: &HashSet<Uuid>) {
+    held_links(vault)
+        .into_iter()
+        .filter(|l| links.contains_key(&l.link_id))
+        .filter(|l| l.notices != noticing.contains(&l.link_id))
+        .for_each(|l| {
+            let changed = HeldLink {
+                notices: !l.notices,
+                ..l
+            };
+            if let Err(e) = keep(vault, &changed) {
+                tracing::warn!(link = %changed.link_id, error = %e, "whether a boss link takes notices wasn't kept");
+            }
+        });
 }
 
 fn keep(vault: &Vault, link: &HeldLink) -> eyre::Result<()> {
@@ -340,6 +399,9 @@ async fn put_link(
     if !token_ok {
         return bad("that isn't a boss link token");
     }
+    let notices = held_links(vault)
+        .iter()
+        .any(|l| l.link_id == p.link_id && l.notices);
     let link = HeldLink {
         group,
         hub: p.hub,
@@ -351,6 +413,7 @@ async fn put_link(
         engine_id: p.engine_id,
         agent_id: p.agent_id,
         revoked: false,
+        notices,
     };
     match keep(vault, &link) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -716,6 +779,17 @@ impl Uplink {
         let decide_taken = ready["features"]
             .as_array()
             .is_some_and(|f| f.iter().any(|x| x == "decide"));
+        // The links whose boss runs as one conversation: what happens in
+        // their groups goes up from their outbox, never as `event` frames.
+        let noticing: HashSet<Uuid> = ready["links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|l| l["notices"] == json!(true))
+            .filter_map(|l| l["linkId"].as_str()?.parse().ok())
+            .filter(|id| accepted.contains_key(id))
+            .collect();
+        remember_notices(vault, &accepted, &noticing);
         // What it asks open goes up again with the first look, and what
         // happened in each group while it was away now.
         let _ = sink
@@ -728,7 +802,8 @@ impl Uplink {
         // Results go out through one writer, so calls can be decided side
         // by side.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
-        let writer = tokio::spawn(async move {
+        // Every task this socket spawns goes with it, however it ends.
+        let writer = AbortOnDropHandle::new(tokio::spawn(async move {
             while let Some(v) = rx.recv().await {
                 let sent = tokio::time::timeout(
                     Duration::from_secs(10),
@@ -740,19 +815,30 @@ impl Uplink {
                 }
             }
             let _ = sink.close().await;
-        });
+        }));
         // What happens in each accepted link's group wakes its boss.
-        let events = tokio::spawn(send_events(
+        let events = AbortOnDropHandle::new(tokio::spawn(send_events(
             Arc::clone(&self.crew),
             accepted
                 .values()
                 .map(|l| (l.link_id, l.group.clone(), l.boss()))
                 .collect(),
+            noticing.clone(),
             tx.clone(),
-        ));
+        )));
+        // What each link whose boss runs as one conversation is owed.
+        let notices = AbortOnDropHandle::new(tokio::spawn(send_notices(
+            Arc::clone(&self.crew),
+            accepted
+                .values()
+                .filter(|l| noticing.contains(&l.link_id))
+                .map(|l| (l.link_id, l.group.clone(), l.boss()))
+                .collect(),
+            tx.clone(),
+        )));
         // What its sessions ask the person goes up each link whose person
         // the hub named, when the hub takes asks.
-        let asks = tokio::spawn(send_asks(
+        let asks = AbortOnDropHandle::new(tokio::spawn(send_asks(
             Arc::clone(&self.crew),
             accepted
                 .values()
@@ -760,7 +846,7 @@ impl Uplink {
                 .map(|l| (l.link_id, l.group.clone(), l.boss()))
                 .collect(),
             tx.clone(),
-        ));
+        )));
         // Where each accepted link's boss's decisions go up, while this
         // socket is up, when the hub takes them.
         let decide_up = self.crew.decide_up(
@@ -922,15 +1008,26 @@ impl Uplink {
                 // What its boss's model answered of a decision sent up:
                 // taken only for one sent on this socket, on its link.
                 Some("decided") => self.crew.decided(&decide_up, &frame),
+                // What a boss's hub kept of the notices sent up, or will
+                // never take: only for a link on this socket that takes
+                // them.
+                Some("notice_ack") => {
+                    let Some(link) = frame["linkId"]
+                        .as_str()
+                        .and_then(|l| l.parse::<Uuid>().ok())
+                        .filter(|l| noticing.contains(l))
+                    else {
+                        continue;
+                    };
+                    tokio::spawn(acked(Arc::clone(&self.crew), link, frame));
+                }
                 Some("state") => {
                     tracing::info!(state = ?frame["state"], "a boss hub said a link's state");
                 }
                 _ => {}
             }
         };
-        events.abort();
-        asks.abort();
-        drop(decide_up);
+        drop((events, notices, asks, decide_up));
         drop(tx);
         let _ = writer.await;
         ended
@@ -986,12 +1083,21 @@ const OWED_EVERY: Duration = Duration::from_millis(500);
 /// is counted and said with the next one sent.
 pub const EVENTS_PER_HOUR: usize = 120;
 
+/// An `event` frame for a link, with the request it gives, if one.
+type Framed = (Uuid, Option<Uuid>, Value);
+
+/// A request kept for a link that takes notices: the link, the request.
+type Kept = (Uuid, Uuid, Outgoing);
+
 /// Sends `event` frames up `tx` for what happens in each of `links`' groups
 /// ([`CrewHub::served_event`] decides what, and what of it the boss sees),
-/// at most [`EVENTS_PER_HOUR`] a link; until the socket ends.
+/// at most [`EVENTS_PER_HOUR`] a link; until the socket ends. A link of
+/// `noticing` is sent none: the requests its boss owes an answer to are
+/// kept in its outbox instead, and the rest was kept there as it happened.
 async fn send_events(
     crew: Arc<CrewHub>,
     links: Vec<(Uuid, String, BossRef)>,
+    noticing: HashSet<Uuid>,
     tx: tokio::sync::mpsc::Sender<Value>,
 ) {
     use tokio::sync::broadcast::error::RecvError;
@@ -1008,8 +1114,7 @@ async fn send_events(
     let mut look = tokio::time::interval(OWED_EVERY);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        // (link, the request it gives, if one, frame)
-        let frames: Vec<(Uuid, Option<Uuid>, Value)> = tokio::select! {
+        let (frames, kept): (Vec<Framed>, Vec<Kept>) = tokio::select! {
             got = rx.recv() => {
                 let event = match got {
                     Ok(workforce_desk::model::DeskEvent::Activity { event }) => event,
@@ -1017,22 +1122,54 @@ async fn send_events(
                     Err(RecvError::Closed) => return,
                 };
                 // Each link wakes its own boss alone.
-                links
+                let frames = links
                     .iter()
+                    .filter(|(link, _, _)| !noticing.contains(link))
                     .filter_map(|(link, group, boss)| {
                         crew.served_event(group, boss, &event).map(|f| (*link, None, f))
                     })
-                    .collect()
+                    .collect();
+                (frames, Vec::new())
             }
-            _ = look.tick() => links
-                .iter()
-                .flat_map(|(link, group, boss)| {
-                    crew.owed_remote(group, boss, offered.entry(*link).or_default())
+            _ = look.tick() => {
+                let frames = links
+                    .iter()
+                    .filter(|(link, _, _)| !noticing.contains(link))
+                    .flat_map(|(link, group, boss)| {
+                        crew.owed_remote(group, boss, offered.entry(*link).or_default())
+                            .into_iter()
+                            .map(|(asked, f)| (*link, Some(asked), f))
+                    })
+                    .collect();
+                let kept = links
+                    .iter()
+                    .filter(|(link, _, _)| noticing.contains(link))
+                    .flat_map(|(link, group, boss)| {
+                        crew.owed_remote_as(group, boss, offered.entry(*link).or_default(), |g, view, p| {
+                            crate::boss::notices::remote::request(*link, g, view, p)
+                        })
                         .into_iter()
-                        .map(|(asked, f)| (*link, Some(asked), f))
-                })
-                .collect(),
+                        .map(|(asked, n)| (*link, asked, n))
+                    })
+                    .collect();
+                (frames, kept)
+            }
         };
+        for (link, asked, n) in kept {
+            match crew.desk().store().outbox_put(&n).await {
+                Ok(new) => {
+                    if new {
+                        crew.outboxed().send_modify(|n| *n += 1);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(link = %link, error = format!("{e:#}"), "a request for a boss on another hub wasn't kept: it is looked at again");
+                    if let Some(o) = offered.get_mut(&link) {
+                        o.retain(|(id, _), _| *id != asked);
+                    }
+                }
+            }
+        }
         for (link, asked, mut frame) in frames {
             let link = &link;
             // A request not sent is looked at again next time.
@@ -1142,6 +1279,174 @@ async fn send_asks(
     }
 }
 
+/// How often what each link is owed is looked at, besides whenever more is
+/// kept.
+const NOTICES_EVERY: Duration = Duration::from_secs(5);
+
+/// The most `notice` frames one link sends a minute, sent again or not:
+/// within a boss hub's share of a link's frames.
+pub const NOTICES_PER_MINUTE: i64 = 30;
+
+/// The most notices one `notice_ack` is taken for.
+const ACKED_MOST: usize = 256;
+
+/// How often the outbox lets go of what it no longer keeps.
+const PRUNE_EVERY: Duration = Duration::from_secs(3_600);
+
+/// Sends `notice` frames up `tx` for what each of `links` is owed: all of it
+/// at once on this new socket, then whatever is kept, and what isn't acked
+/// once its wait is past; a link's only while its grant serves its boss, at
+/// most [`NOTICES_PER_MINUTE`]; until the socket ends.
+async fn send_notices(
+    crew: Arc<CrewHub>,
+    links: Vec<(Uuid, String, BossRef)>,
+    tx: tokio::sync::mpsc::Sender<Value>,
+) {
+    if links.is_empty() {
+        return;
+    }
+    let store = crew.desk().store();
+    let ids: Vec<Uuid> = links.iter().map(|(l, _, _)| *l).collect();
+    if let Err(e) = store.outbox_again(&ids, Utc::now()).await {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "what boss links are owed wasn't made due on their new socket"
+        );
+    }
+    let mut kept = crew.outboxed().subscribe();
+    let mut minutes: HashMap<Uuid, (Instant, i64)> = HashMap::new();
+    loop {
+        for (link, group, boss) in &links {
+            let Some(g) = crew.serving(group, boss) else {
+                continue;
+            };
+            let (since, n) = minutes.entry(*link).or_insert((Instant::now(), 0));
+            if since.elapsed() >= Duration::from_secs(60) {
+                (*since, *n) = (Instant::now(), 0);
+            }
+            if *n >= NOTICES_PER_MINUTE {
+                continue;
+            }
+            match send_owed(&crew, *link, &g, NOTICES_PER_MINUTE - *n, &tx).await {
+                Some(sent) => *n += sent,
+                None => return,
+            }
+        }
+        tokio::select! {
+            changed = kept.changed() => if changed.is_err() { return },
+            _ = tokio::time::sleep(NOTICES_EVERY) => {}
+        }
+    }
+}
+
+/// Sends up `tx` what `link` is owed and is due, at most `room`, while `g`
+/// serves its boss: how many went, or none once the socket has gone. What
+/// `g` no longer shows ([`still_ours`]) is let go unsent.
+async fn send_owed(
+    crew: &CrewHub,
+    link: Uuid,
+    g: &Grant,
+    room: i64,
+    tx: &tokio::sync::mpsc::Sender<Value>,
+) -> Option<i64> {
+    use tokio::sync::mpsc::error::TrySendError;
+    let store = crew.desk().store();
+    let now = Utc::now();
+    let due = match store.outbox_due(link, now, room).await {
+        Ok(due) => due,
+        Err(e) => {
+            tracing::warn!(link = %link, error = format!("{e:#}"), "what a boss link is owed couldn't be read");
+            return Some(0);
+        }
+    };
+    let (shown, unshown): (Vec<Owed>, Vec<Owed>) =
+        due.into_iter().partition(|o| still_ours(crew, g, o));
+    if !unshown.is_empty() {
+        let ids: Vec<Uuid> = unshown.iter().map(|o| o.id).collect();
+        match store.outbox_drop(link, &ids).await {
+            Ok(n) => {
+                tracing::info!(target: "sentinel.audit", link = %link, n, "notices a boss's grant no longer shows were let go unsent")
+            }
+            Err(e) => {
+                tracing::warn!(link = %link, error = format!("{e:#}"), "notices a boss's grant no longer shows weren't let go; they stay unsent")
+            }
+        }
+    }
+    let mut sent = Vec::new();
+    for o in &shown {
+        match tx.try_send(notice_frame(o)) {
+            Ok(()) => sent.push(o.id),
+            Err(TrySendError::Full(_)) => break,
+            Err(TrySendError::Closed(_)) => return None,
+        }
+    }
+    if sent.is_empty() {
+        return Some(0);
+    }
+    if let Err(e) = store.outbox_sent(&sent, now).await {
+        tracing::warn!(link = %link, error = format!("{e:#}"), "notices sent up weren't marked so: they go again");
+    }
+    Some(sent.len() as i64)
+}
+
+/// The `notice` frame of `o`.
+fn notice_frame(o: &Owed) -> Value {
+    json!({"type": "notice", "linkId": o.link, "id": o.id, "kind": o.kind,
+           "about": o.about, "at": o.at, "text": o.text})
+}
+
+/// Takes a boss hub's `notice_ack` for `link`: what it kept is acked, and
+/// what it will never take let go.
+async fn acked(crew: Arc<CrewHub>, link: Uuid, frame: Value) {
+    let id = |v: &Value| v.as_str().and_then(|i| i.parse::<Uuid>().ok());
+    let listed = |k: &str| -> Vec<Value> {
+        frame[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(ACKED_MOST)
+            .cloned()
+            .collect()
+    };
+    let kept: Vec<Uuid> = listed("ids").iter().filter_map(id).collect();
+    let refused: Vec<(Uuid, String)> = listed("refused")
+        .iter()
+        .filter_map(|r| {
+            let why = r["why"].as_str().unwrap_or_default();
+            Some((id(&r["id"])?, workforce_desk::crew::clip(why, 200)))
+        })
+        .collect();
+    let store = crew.desk().store();
+    if !kept.is_empty() {
+        if let Err(e) = store.outbox_acked(link, &kept, Utc::now()).await {
+            tracing::warn!(link = %link, error = format!("{e:#}"), "a boss hub's ack wasn't kept: those notices go again");
+        }
+    }
+    for (id, why) in &refused {
+        tracing::warn!(link = %link, notice = %id, why, "a boss hub refused a notice: it isn't sent again");
+    }
+    let refused: Vec<Uuid> = refused.into_iter().map(|(id, _)| id).collect();
+    if !refused.is_empty() {
+        if let Err(e) = store.outbox_drop(link, &refused).await {
+            tracing::warn!(link = %link, error = format!("{e:#}"), "notices a boss hub refused weren't let go");
+        }
+    }
+}
+
+/// Lets go of what the outbox no longer keeps
+/// ([`workforce_desk::store::DeskStore::outbox_prune`]): `kept` are the
+/// links held live whose hub takes notices.
+async fn prune(crew: &CrewHub, kept: &[Uuid]) {
+    match crew.desk().store().outbox_prune(kept, Utc::now()).await {
+        Ok(p) if p.unacked > 0 => tracing::warn!(
+            unacked = p.unacked,
+            "notices for bosses on other hubs that no hub acked were let go: past their keeping, or their link isn't held"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = format!("{e:#}"), "the outbox of boss notices couldn't be pruned"),
+    }
+}
+
 /// The wait before the next try after `tries` failed ones: 1 s, doubling to
 /// 60 s, with up to a quarter more at random.
 pub fn backoff(tries: u32) -> Duration {
@@ -1156,6 +1461,7 @@ pub fn backoff(tries: u32) -> Duration {
 pub fn start(uplink: Uplink, cancel: CancellationToken) {
     tokio::spawn(async move {
         let mut running: HashMap<String, (Vec<Uuid>, tokio::task::JoinHandle<()>)> = HashMap::new();
+        let mut pruned: Option<Instant> = None;
         loop {
             let now = Utc::now();
             let mut by_hub: BTreeMap<String, Vec<HeldLink>> = BTreeMap::new();
@@ -1175,6 +1481,16 @@ pub fn start(uplink: Uplink, cancel: CancellationToken) {
             let held: std::collections::HashSet<Uuid> =
                 by_hub.values().flatten().map(|l| l.link_id).collect();
             uplink.rates.lock().prune(&held);
+            if pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+                let noticing: Vec<Uuid> = by_hub
+                    .values()
+                    .flatten()
+                    .filter(|l| l.notices)
+                    .map(|l| l.link_id)
+                    .collect();
+                prune(&uplink.crew, &noticing).await;
+                pruned = Some(Instant::now());
+            }
             running.retain(|hub, (ids, task)| {
                 let same = by_hub
                     .get(hub)

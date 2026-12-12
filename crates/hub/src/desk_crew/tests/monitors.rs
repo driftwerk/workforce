@@ -399,7 +399,9 @@ async fn a_relayed_turn_in_an_agents_dm_leaves_the_persons_typing_hold() {
 async fn a_new_finding_waits_behind_older_ones_for_the_same_dm() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
+        let raw = pool.clone();
         let (_overseer, scout, crew, d) = scout_under(dir.path(), pool, |_| String::new()).await;
+        // Not yet due, so the crew's own look can't take it first.
         let older = workforce_desk::monitor_held_store::HeldFinding {
             id: uuid::Uuid::new_v4(),
             agent: "scout".into(),
@@ -410,11 +412,23 @@ async fn a_new_finding_waits_behind_older_ones_for_the_same_dm() {
             text: "Older invoice".into(),
             reason: HeldFor::Away,
             held_at: chrono::Utc::now() - chrono::Duration::minutes(5),
-            release_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+            release_at: chrono::Utc::now() + chrono::Duration::hours(1),
         };
         d.store().monitor_hold(&older).await.unwrap();
-        // Being told (taken) by a look that hasn't finished.
-        d.store().monitor_held_take(&[older.id]).await.unwrap();
+        // Being told (taken) by a look that hasn't finished, its time come.
+        assert_eq!(
+            d.store().monitor_held_take(&[older.id]).await.unwrap(),
+            [older.id]
+        );
+        raw.get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE monitor_held SET release_at = now() - interval '1 second' WHERE id = $1",
+                &[&older.id],
+            )
+            .await
+            .unwrap();
         let held = crew
             .monitor_told(&scout, PERSON, finding(DeskDelivery::Dm, "Newer invoice"))
             .await
