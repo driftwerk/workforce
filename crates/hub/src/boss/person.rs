@@ -56,6 +56,14 @@ impl Via {
         }
     }
 
+    /// The place and own id of the person's words whose notice is keyed
+    /// `dedupe` ([`Via::dedupe`]).
+    pub(super) fn of_dedupe(dedupe: &str) -> Option<(Self, &str)> {
+        [Self::Desk, Self::Slack]
+            .into_iter()
+            .find_map(|via| dedupe.strip_prefix(&*via.dedupe("")).map(|id| (via, id)))
+    }
+
     /// Who the boss reads they are from.
     fn from(self) -> &'static str {
         match self {
@@ -185,13 +193,19 @@ pub(crate) async fn take(
 /// each time Desk sends them, so a save that races another keeps one.
 fn row(conversation: Uuid, words: Words<'_>) -> SessionMessage {
     SessionMessage {
-        id: Uuid::new_v5(&conversation, words.id.as_bytes()).to_string(),
+        id: row_id(conversation, &words.id),
         desk: Some(DeskMark {
             noticed: true,
             ..words.mark
         }),
         ..SessionMessage::user(words.shown, Some(&words.id), None, words.trust)
     }
+}
+
+/// The id of the DM's row of the person's words `id` in conversation
+/// `conversation`.
+pub(super) fn row_id(conversation: Uuid, id: &str) -> String {
+    Uuid::new_v5(&conversation, id.as_bytes()).to_string()
 }
 
 /// The `person` notice of `words` in conversation `conversation`, their

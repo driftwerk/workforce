@@ -125,6 +125,13 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         route("crew.tell_person", &json!({ "text": " done " })),
         Ok(Call::Tell("done".into()))
     );
+    for emoji in ["👍", "🙏🏽", "👨‍👩‍👧", "✅"] {
+        assert_eq!(
+            route("crew.react", &json!({ "emoji": emoji })),
+            Ok(Call::React(emoji.into())),
+            "{emoji}"
+        );
+    }
 }
 
 #[test]
@@ -134,6 +141,12 @@ fn a_word_it_doesnt_know_is_said_back_with_the_ones_it_does() {
     assert!(route("crew.watch", &json!({ "action": "end" })).is_err());
     assert!(route("crew.send", &json!({ "kind": "shout", "message": "x" })).is_err());
     assert!(route("crew.tell_person", &json!({ "text": "  " })).is_err());
+    for words in ["", "ok", "👍 thanks", ":thumbsup:", "好"] {
+        assert!(
+            route("crew.react", &json!({ "emoji": words })).is_err(),
+            "{words}"
+        );
+    }
     assert!(route("crew.preferences", &json!({ "of": "limits" })).is_err());
     assert!(route("crew.overview", &json!({})).is_err());
 }

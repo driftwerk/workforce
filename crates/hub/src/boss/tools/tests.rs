@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use super::*;
 
 #[test]
-fn the_boss_has_fifteen_tools_each_said_and_each_with_its_input() {
+fn the_boss_has_sixteen_tools_each_said_and_each_with_its_input() {
     let names: HashSet<&str> = NAMES.iter().copied().collect();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 16);
     for name in NAMES.iter().filter(|n| **n != super::super::work::NAME) {
         assert!(!describe(name).is_empty(), "{name}");
         let s = schema(name, || vec!["claude"]);

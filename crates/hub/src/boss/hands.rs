@@ -17,7 +17,7 @@ use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, TurnEnd};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
-use workforce_common::session::Session;
+use workforce_common::session::{CompactionConfig, ReservedContext, Session};
 use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
 use workforce_nats::chat::ChatProgress;
@@ -34,10 +34,16 @@ use crate::hub_core::subscriptions::CliKind;
 use crate::live_turns::{Ending, Unfreed};
 use crate::serve::AgentService;
 use crate::session_turn_claim::{held, SessionTurnClaim};
+use crate::turn_loop::Compactor;
 
 /// The session metadata key of where the conversation's context stood when
 /// its last kept turn ended.
 const CONTEXT_KEY: &str = "boss_context";
+
+/// The share of its model's window past which an idle conversation is
+/// compacted ahead of its next turn: well below where a turn would compact,
+/// so a round of notices never carries it there.
+const IDLE_SHARE: f32 = 0.6;
 
 pub(crate) struct HubHands {
     crew: Weak<CrewHub>,
@@ -99,6 +105,31 @@ impl HubHands {
         Some((crew, service, o))
     }
 
+    /// Compacts `c` once it has grown past [`IDLE_SHARE`] of its model's
+    /// window, under a claim of its own: a turn that comes meanwhile runs at
+    /// once, and the compaction, finding the session moved on, gives way.
+    async fn compacted(&self, c: &Conversation) -> Result<()> {
+        let (service, session) = self.session(c)?;
+        let model = service.resolve_model(&session, None, None);
+        let config = service.compaction_config_for(&model).await;
+        let config = CompactionConfig {
+            compaction_threshold: config.compaction_threshold.min(IDLE_SHARE),
+            ..config
+        };
+        let reserved = ReservedContext::default();
+        if !session.needs_compaction(&config, reserved) {
+            return Ok(());
+        }
+        let key = conversation::compaction_key(c.id);
+        let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &key)? else {
+            return Ok(());
+        };
+        Compactor::of(&service)
+            .compact(&session.id, config, Some(model), reserved)
+            .await;
+        Ok(())
+    }
+
     fn session(&self, c: &Conversation) -> Result<(Arc<AgentService>, Session)> {
         let (_, service, _) = self
             .boss(c)
@@ -112,18 +143,24 @@ impl HubHands {
 }
 
 /// Where `session`'s context stands: each CLI transcript it has and how
-/// many times that compacted, and the summaries a runner compacted into it.
+/// many times that compacted, else the summaries a runner compacted into
+/// it. A CLI's turns read its own transcript, never the session's, so what
+/// the hub compacted there starts no context over.
 fn context_mark(session: &Session) -> Value {
     let slot = |cli: CliKind| {
         session
             .engine_slot(cli.slot_key())
             .map(|s| json!({ "id": s.id, "compactions": s.compactions }))
     };
-    json!({
-        "claude": slot(CliKind::ClaudeCode),
-        "codex": slot(CliKind::Codex),
-        "summaries": session.messages.iter().filter(|m| m.is_compaction_summary()).count(),
-    })
+    let (claude, codex) = (slot(CliKind::ClaudeCode), slot(CliKind::Codex));
+    let summaries = (claude.is_none() && codex.is_none()).then(|| {
+        session
+            .messages
+            .iter()
+            .filter(|m| m.is_compaction_summary())
+            .count()
+    });
+    json!({ "claude": claude, "codex": codex, "summaries": summaries })
 }
 
 #[async_trait]
@@ -274,6 +311,12 @@ impl Hands for HubHands {
         };
         if let Err(e) = crate::desk_surface::notice(&service, &c.key.person, text).await {
             tracing::warn!(error = %e, "the boss's word in its DM couldn't be posted");
+        }
+    }
+
+    async fn compact(&self, c: &Conversation) {
+        if let Err(e) = self.compacted(c).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "an idle boss conversation couldn't be compacted");
         }
     }
 

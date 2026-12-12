@@ -1,4 +1,4 @@
-//! The tools of a boss that runs as one conversation (DW-868 §5.1): fifteen,
+//! The tools of a boss that runs as one conversation (DW-868 §5.1): sixteen,
 //! registered for the boss alone and bound to its scope. Each is written
 //! once over the crew; what it may do is weighed at each call by the level
 //! table ([`allowed`]), and every answer is said in its result, so nothing
@@ -27,8 +27,8 @@ use crate::desk_crew::CrewHub;
 /// answer is told back there.
 pub(crate) const CONVERSATION: &str = "conversation";
 
-/// The fifteen tools' names.
-pub const NAMES: [&str; 15] = [
+/// The sixteen tools' names.
+pub const NAMES: [&str; 16] = [
     "crew.sessions",
     "crew.read",
     "crew.start",
@@ -41,6 +41,7 @@ pub const NAMES: [&str; 15] = [
     super::work::NAME,
     "crew.ask_person",
     "crew.tell_person",
+    "crew.react",
     "crew.github",
     "crew.machines",
     "crew.preferences",
@@ -93,6 +94,10 @@ impl BossTool {
             Call::Tell(text) => {
                 let c = self.conversation().await?;
                 crew.tell_person(&b, &c, &text).await
+            }
+            Call::React(emoji) => {
+                let c = self.conversation().await?;
+                crew.react(&b, &c, &emoji).await
             }
             Call::Act(tool, input) => {
                 // Read first: the person's words given after this are newer
@@ -168,7 +173,7 @@ impl Tool for BossTool {
         match route(self.name, input).ok()? {
             Call::Read(..) | Call::Sessions { .. } => Some(Reach::Reads),
             Call::Own(..) => Some(Reach::Stays),
-            Call::Act(..) | Call::Tell(_) => None,
+            Call::Act(..) | Call::Tell(_) | Call::React(_) => None,
         }
     }
 }
@@ -187,6 +192,7 @@ fn describe(name: &str) -> &'static str {
         "crew.watch" => "Your background waits: start one on a pull request, a run, a branch or a time (with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
         "crew.ask_person" => "Ask the person something as a card in Desk, with options: their answer comes back to you as a notice. For what only they can decide.",
         "crew.tell_person" => "Tell the person something in your Desk conversation with them, in your own words (text): what finished, what you decided, what waits on them.",
+        "crew.react" => "React with one emoji (like 👍) on what the person wrote in this turn: the whole answer to words that need none (thanks, ok, got it), with nothing else said.",
         "crew.github" => "Read GitHub as the person: kind pr (a pull request: state, checks, reviews), run (a workflow run) or branch. It only reads.",
         "crew.machines" => "The person's machines: list them, folders (what is on one, or a repository's checkouts), make_folder, or run a short read-only check (command). Making and running are weighed as acting.",
         "crew.preferences" => "The person's preferences (of: preferences), directives (directives) and how you update them (updates): action list reads them at every level. Any change is a card the person accepts: you never change their settings yourself.",

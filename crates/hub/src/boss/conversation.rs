@@ -123,6 +123,12 @@ pub(crate) fn claim_key(conversation: Uuid) -> String {
     format!("boss:{conversation}")
 }
 
+/// The claim a compaction of a conversation's context holds while it is
+/// idle, apart from its turns', which go on meanwhile.
+pub(crate) fn compaction_key(conversation: Uuid) -> String {
+    format!("boss-compaction:{conversation}")
+}
+
 /// Readies `c`, which its boss runs as one conversation now: the pause a
 /// switch to classic left is lifted, and what its classic boss held is
 /// brought to it until [`CLASSIC_SETTLES`] after it first was, for what a

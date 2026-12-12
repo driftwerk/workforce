@@ -745,13 +745,25 @@ pub struct DeskMark {
     /// `watch_end`, …): one row of the DM, with the notice's whole text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// A boss's reaction, its text an emoji, on the person's message of
+    /// this id in the conversation: shown on that message, never as one of
+    /// its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reacts_to: Option<String>,
 }
 
 impl DeskMark {
     /// A row of a boss's conversation beside what it tells the person (a
-    /// notice it was given, or its working note): never new to them.
+    /// notice it was given, its working note or a reaction): never new to
+    /// them.
     pub fn is_aside(&self) -> bool {
-        self.note || self.notice.is_some()
+        self.note || self.notice.is_some() || self.reacts_to.is_some()
+    }
+
+    /// A row the DM shows that the model never reads: a copy of what a
+    /// boss's conversation is given as a notice, or a boss's reaction.
+    pub fn is_shown_only(&self) -> bool {
+        self.noticed || self.reacts_to.is_some()
     }
 }
 

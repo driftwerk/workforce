@@ -71,6 +71,10 @@ pub(crate) trait Hands: Send + Sync {
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
     /// Tells `c`'s person `text`.
     async fn say(&self, c: &Conversation, text: String);
+    /// Compacts `c`'s context ahead of its next turn, now that it is idle,
+    /// when it has grown enough to: apart from its turns, which run
+    /// meanwhile as ever.
+    async fn compact(&self, c: &Conversation);
     fn timezone(&self) -> Tz;
 }
 
@@ -102,6 +106,17 @@ pub(crate) struct Runner {
     running: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<Gives>>>>,
     /// Due items whose notice failed to record of late, tried after the rest.
     due_failing: Mutex<HashSet<Uuid>>,
+    /// The conversations this replica compacts now.
+    compacting: Mutex<HashSet<Uuid>>,
+}
+
+/// A conversation this replica compacts, for as long as it does.
+struct Compacting(Arc<Runner>, Uuid);
+
+impl Drop for Compacting {
+    fn drop(&mut self) {
+        self.0.compacting.lock().remove(&self.1);
+    }
 }
 
 /// What a running turn was given: its id once it has one, and the ids its
@@ -119,6 +134,7 @@ impl Runner {
             bosses,
             running: Mutex::default(),
             due_failing: Mutex::default(),
+            compacting: Mutex::default(),
         })
     }
 
@@ -251,8 +267,13 @@ impl Runner {
     }
 
     /// Takes `id`'s claim and runs its turns while notices are pending;
-    /// whether it held the claim and ran them all.
-    async fn claimed(&self, id: Uuid, gives: &tokio::sync::Mutex<Gives>) -> Result<bool> {
+    /// whether it held the claim and ran them all. Once none is pending, it
+    /// is compacted while idle.
+    async fn claimed(
+        self: &Arc<Self>,
+        id: Uuid,
+        gives: &tokio::sync::Mutex<Gives>,
+    ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
         let Some(c) = store.conversation(id).await? else {
             return Ok(false);
@@ -284,6 +305,7 @@ impl Runner {
             };
             let pending = store.pending(id, ROUND_NOTICES).await?;
             if pending.is_empty() {
+                self.compact_idle(c);
                 return Ok(true);
             }
             if !self.turn(&c, &pending, gives, work).await? {
@@ -358,6 +380,17 @@ impl Runner {
             Ended::Failed(error) => self.failed(c, error).await?,
         }
         Ok(matches!(ended, Ended::Kept { .. }))
+    }
+
+    /// Compacts `c`, idle, apart from its turns and from what wakes it, so
+    /// the person's next message never waits on it; once at a time here,
+    /// and fleet-wide by the compaction's own claim.
+    fn compact_idle(self: &Arc<Self>, c: Conversation) {
+        if !self.compacting.lock().insert(c.id) {
+            return;
+        }
+        let compacting = Compacting(Arc::clone(self), c.id);
+        tokio::spawn(async move { compacting.0.hands.compact(&c).await });
     }
 
     /// `c`'s turn failed with `error`: it waits longer each time, and the

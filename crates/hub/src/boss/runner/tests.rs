@@ -62,6 +62,11 @@ struct Fake {
     shown: Mutex<Vec<Vec<i64>>>,
     /// Its DM can't be written.
     unshowable: Mutex<bool>,
+    /// How many idle compactions began, and the gate each waits at while
+    /// the test holds it.
+    compactions: Mutex<usize>,
+    compacting: Mutex<bool>,
+    compaction_gate: Notify,
 }
 
 impl Fake {
@@ -84,6 +89,9 @@ impl Fake {
             unweighable: Mutex::new(false),
             shown: Mutex::default(),
             unshowable: Mutex::new(false),
+            compactions: Mutex::default(),
+            compacting: Mutex::new(false),
+            compaction_gate: Notify::new(),
         })
     }
 
@@ -216,6 +224,14 @@ impl Hands for Fake {
 
     async fn say(&self, _: &Conversation, text: String) {
         self.said.lock().push(text);
+    }
+
+    async fn compact(&self, _: &Conversation) {
+        let gate = self.compaction_gate.notified();
+        *self.compactions.lock() += 1;
+        if *self.compacting.lock() {
+            gate.await;
+        }
     }
 
     fn timezone(&self) -> Tz {
@@ -766,7 +782,35 @@ macro_rules! contract {
     };
 }
 
+pub(super) async fn an_idle_conversation_compacts_apart_from_the_turns_that_come_meanwhile(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    *fake.compacting.lock() = true;
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+    until(|| async { *fake.compactions.lock() == 1 }).await;
+
+    notice(store.as_ref(), &c, "ok thanks").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 2, "the next turn never waits on it");
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    assert_eq!(*fake.compactions.lock(), 1, "one compaction at a time here");
+
+    *fake.compacting.lock() = false;
+    fake.compaction_gate.notify_waiters();
+    until(|| async { r.compacting.lock().is_empty() }).await;
+    notice(store.as_ref(), &c, "PR #618 is green.").await;
+    r.woken(c.id).await.unwrap();
+    until(|| async { *fake.compactions.lock() == 2 }).await;
+    assert!(!fleet.lock().contains(&c.id), "no turn's claim held");
+}
+
 contract!(
+    an_idle_conversation_compacts_apart_from_the_turns_that_come_meanwhile,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
     a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,

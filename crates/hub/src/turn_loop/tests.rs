@@ -809,6 +809,27 @@ fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_no
             .is_some_and(|d| d.note),
         "the person writing mid-turn leaves the reply a note"
     );
+
+    let mut compacted = workforce_common::session::Session::new("desk", "u", "agent");
+    compacted.metadata = serde_json::json!({
+        (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+    });
+    compacted.add_user_message(&round, None);
+    compacted.add_user_message(
+        "[System note: context was compacted. 56 messages were summarised.]",
+        None,
+    );
+    add_redacted_assistant_message(&mut compacted, "Nothing needs a reply.", None);
+    assert!(
+        compacted
+            .messages
+            .last()
+            .unwrap()
+            .desk
+            .as_ref()
+            .is_some_and(|d| d.note),
+        "a compaction on the round's way leaves the reply a note"
+    );
 }
 
 // ── should_inject_session_intro visibility gating ──────────────────
