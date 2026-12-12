@@ -246,7 +246,7 @@ impl CompactionEngine {
                 let total_compactable = session
                     .messages
                     .iter()
-                    .filter(|m| m.role != MessageRole::System || m.is_compaction_summary())
+                    .filter(|m| m.is_replayed() || m.is_compaction_summary())
                     .count();
                 let needed = total_compactable.saturating_sub(self.config.min_messages_to_compact);
                 let adaptive_keep = needed.max(3); // never fewer than 3 recent
@@ -677,10 +677,7 @@ impl CompactionEngine {
         session: &'a Session,
         keep_recent: usize,
     ) -> Vec<&'a workforce_common::session::SessionMessage> {
-        let total = session.messages.len();
-        let keep_from = total.saturating_sub(keep_recent);
-
-        session.messages[..keep_from]
+        session.messages[..session.keep_from(keep_recent)]
             .iter()
             .filter(|m| m.role != MessageRole::System || m.is_compaction_summary())
             .collect()
@@ -1436,7 +1433,8 @@ mod tests {
     #[tokio::test]
     async fn a_summary_is_weighed_on_what_it_is_given_never_on_rows_only_shown() {
         let mut session = make_large_session(30);
-        for message in &mut session.messages {
+        let kept = session.messages.len() - CompactionConfig::default().keep_recent_messages;
+        for message in &mut session.messages[..kept] {
             message.tokens = 500;
             message.desk = Some(workforce_common::channels::desk::DeskMark {
                 noticed: true,
