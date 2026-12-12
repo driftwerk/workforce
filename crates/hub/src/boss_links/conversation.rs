@@ -22,6 +22,7 @@ use axum::Json;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::session::Session;
+use workforce_identity::remote_mcp_token::DeskLink;
 
 use super::links;
 use crate::gateway::GatewayState;
@@ -155,6 +156,26 @@ pub struct Opened {
     pub slack: Option<super::slack::Thread>,
 }
 
+/// `person`'s live link `token_id`, which `device_id` minted.
+fn link_of(
+    state: &GatewayState,
+    person: Uuid,
+    device_id: &str,
+    token_id: Uuid,
+) -> Result<DeskLink, (StatusCode, &'static str)> {
+    links::list(state, person, device_id)
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The links couldn't be read.",
+            )
+        })?
+        .into_iter()
+        .find(|t| t.id == token_id)
+        .and_then(|t| t.desk_link)
+        .ok_or((StatusCode::NOT_FOUND, "Link not found"))
+}
+
 /// Makes sure the boss conversation of `person`'s link `token_id`, which
 /// `device_id` minted, exists with its metadata, and, with `slack`, its
 /// thread in the person's Slack DM with the agent.
@@ -165,18 +186,18 @@ pub async fn ensure(
     token_id: Uuid,
     slack: bool,
 ) -> Result<Opened, (StatusCode, &'static str)> {
+    let link = link_of(state, person, device_id, token_id)?;
+    ensure_for(state, person, &link, slack).await
+}
+
+/// [`ensure`] for `link`, a live link of `person`'s.
+pub(crate) async fn ensure_for(
+    state: &GatewayState,
+    person: Uuid,
+    link: &DeskLink,
+    slack: bool,
+) -> Result<Opened, (StatusCode, &'static str)> {
     let not_found = (StatusCode::NOT_FOUND, "Link not found");
-    let token = links::list(state, person, device_id)
-        .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "The links couldn't be read.",
-            )
-        })?
-        .into_iter()
-        .find(|t| t.id == token_id)
-        .ok_or(not_found)?;
-    let link = token.desk_link.ok_or(not_found)?;
     let service = state.registry.get(&link.agent_id).ok_or(not_found)?;
     let channel = boss_channel(&link.group_key);
     let owner = person.to_string();
@@ -226,25 +247,77 @@ pub struct OpenBody {
     pub slack: bool,
 }
 
+type Rejection = crate::api_handlers::desk_boss_links::Rejection;
+
+/// The paired Desk asking, and its own live link `id`.
+async fn asked(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<(Uuid, DeskLink), Rejection> {
+    use crate::api_handlers::desk_boss_links as api;
+    links::require_enabled(state).map_err(api::rejection)?;
+    let (device, person) =
+        crate::api_handlers::remote_mcp_tokens::paired_device(state, headers).await?;
+    let id = Uuid::parse_str(id).map_err(|_| api::err(StatusCode::NOT_FOUND, "Link not found"))?;
+    let link = link_of(state, person, &device.id, id).map_err(|(s, why)| api::err(s, why))?;
+    Ok((person, link))
+}
+
+/// What a Desk is told of its link's boss conversation: its channel, and
+/// whether its boss runs it as one conversation.
+fn view_of(state: &GatewayState, link: &DeskLink) -> Value {
+    let runtime = match links::takes_notices(state, &link.agent_id) {
+        true => "conversation",
+        false => "classic",
+    };
+    json!({ "channel": boss_channel(&link.group_key), "runtime": runtime })
+}
+
+/// `GET /api/me/desk-boss-links/{id}/conversation`: where the paired Desk's
+/// link's boss conversation is, and how its boss runs it, read alone:
+/// nothing is opened. Device-only, for its own link only.
+pub async fn shown(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Rejection> {
+    let (_, link) = asked(&state, &headers, &id).await?;
+    Ok(Json(view_of(&state, &link)))
+}
+
 /// `POST /api/me/desk-boss-links/{id}/conversation`: the paired Desk opens
-/// its link's boss conversation. Device-only, for its own link only.
+/// its link's boss conversation, kept in its boss's store as well when its
+/// boss runs it as one, so the person's first words go to it. Device-only,
+/// for its own link only.
 pub async fn open(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<OpenBody>>,
-) -> Result<Json<Value>, crate::api_handlers::desk_boss_links::Rejection> {
+) -> Result<Json<Value>, Rejection> {
     use crate::api_handlers::desk_boss_links as api;
-    links::require_enabled(&state).map_err(api::rejection)?;
-    let (device, person) =
-        crate::api_handlers::remote_mcp_tokens::paired_device(&state, &headers).await?;
+    let (person, link) = asked(&state, &headers, &id).await?;
     crate::api_handlers::my_settings::enforce_action_rate_limit(&state, &person.to_string())?;
-    let id = Uuid::parse_str(&id).map_err(|_| api::err(StatusCode::NOT_FOUND, "Link not found"))?;
     let slack = body.is_some_and(|Json(b)| b.slack);
-    let opened = ensure(&state, person, &device.id, id, slack)
+    let opened = ensure_for(&state, person, &link, slack)
         .await
         .map_err(|(s, why)| api::err(s, why))?;
-    let mut view = json!({ "sessionId": opened.session_id, "channel": opened.channel });
+    let mut view = view_of(&state, &link);
+    #[cfg(feature = "postgres")]
+    if let Some(bosses) = state
+        .boss
+        .as_ref()
+        .filter(|_| view["runtime"] == "conversation")
+    {
+        crate::boss::remote::ensure(&state, bosses, person, &link)
+            .await
+            .map_err(|e| {
+                tracing::warn!(link = %link.link_id, error = %format!("{e:#}"), "a group's boss conversation wasn't kept");
+                api::err(StatusCode::SERVICE_UNAVAILABLE, "The conversation couldn't be kept.")
+            })?;
+    }
+    view["sessionId"] = json!(opened.session_id);
     if let Some(thread) = &opened.slack {
         view["slack"] = thread.view();
     }

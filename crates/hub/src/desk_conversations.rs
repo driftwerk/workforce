@@ -14,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
-use workforce_common::channels::{is_desk_conversation, DESK_CHANNEL};
+use workforce_common::channels::{is_desk_boss_channel, is_desk_conversation, DESK_CHANNEL};
 use workforce_common::session::{
     MessageRole, Session, SessionAttachment, SessionStore, TranscriptEntry, UnknownCursor,
 };
@@ -212,7 +212,7 @@ fn read_with(
     mut held: Option<&mut HeldFiles<'_>>,
 ) -> Result<(Page, Span), ConversationError> {
     let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
-    if !is_desk_conversation(channel) {
+    if !(is_desk_conversation(channel) || is_desk_boss_channel(channel)) {
         return Err(ConversationError::Invalid(format!(
             "{channel:?} is not a Desk conversation"
         )));
@@ -924,6 +924,11 @@ impl Conversations for HubConversations {
     ) -> Result<Page, ConversationError> {
         let owner = self.person(headers, token).await?;
         let service = self.agent(agent)?;
+        if let Some(refused) =
+            crate::boss_links::conversation::refused_for(&service, channel, &owner)
+        {
+            return Err(ConversationError::Forbidden(refused.into()));
+        }
         let speaker = Speaker::agent(
             agent,
             &service.display_name().unwrap_or_else(|| agent.to_string()),

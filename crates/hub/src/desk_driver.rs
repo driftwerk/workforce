@@ -1135,7 +1135,10 @@ pub async fn mount(
         }));
     }
     if !config.desk.enabled {
-        return Ok(app);
+        // A boss hub's bosses of Desk groups elsewhere, each group's
+        // conversation read through its person's paired Desk.
+        let banners = crate::boss::state::routes(Arc::clone(state), None);
+        return Ok(app.merge(crate::gateway::hardened(banners)));
     }
     let pg = config
         .postgres
@@ -1267,7 +1270,7 @@ pub async fn mount(
     // The banner over each of the person's boss conversations.
     let app = app.merge(crate::gateway::hardened(crate::boss::state::routes(
         Arc::clone(state),
-        Arc::clone(&crew),
+        Some(Arc::clone(&crew)),
     )));
     let voice = Realtime::new(Arc::new(VaultKeys::new(state.vault.clone())));
     let app = app.merge(crate::gateway::hardened(crate::desk_connections::install(

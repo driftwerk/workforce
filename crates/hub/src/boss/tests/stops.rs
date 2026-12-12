@@ -167,7 +167,7 @@ async fn the_hubs_own_token_stops_no_one() {
             std::slice::from_ref(&hub.overseer),
             Some(hub.bosses.clone()),
         );
-        let app = crate::boss::state::routes(Arc::clone(&gateway), Arc::clone(&hub.crew));
+        let app = crate::boss::state::routes(Arc::clone(&gateway), Some(Arc::clone(&hub.crew)));
 
         for token in [Some(gateway.auth_token.as_str()), None] {
             let mut put =
