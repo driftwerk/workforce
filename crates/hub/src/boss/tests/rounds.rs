@@ -62,24 +62,20 @@ async fn a_busy_dm_leaves_what_waited_unmarked_and_it_is_given_once_free() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
-        let store = kept.store.as_ref();
         let c = hub.conversation().await;
         let (person, _inbox) = hold_session(&hub.overseer, &c.id.to_string()).await;
 
-        hub.tell(&c, NoticeKind::TurnEnd, "Ticket 2 finished.")
-            .await;
+        let told = "Ticket 2 finished.";
+        hub.tell(&c, NoticeKind::TurnEnd, told).await;
 
         eventually("a turn that never began", async || {
-            let turns = store.conversation(c.id).await.unwrap().unwrap().turns;
             let rows = kept.inbox(c.id).await;
-            (turns > c.turns && rows[0].state == "pending" && rows[0].gives == 0).then_some(())
+            (hub.posted(told) == 1 && rows[0].state == "pending" && rows[0].gives == 0)
+                .then_some(())
         })
         .await;
         assert!(
-            !hub.sent()
-                .await
-                .iter()
-                .any(|b| b.contains("Ticket 2 finished.")),
+            !hub.sent().await.iter().any(|b| b.contains(told)),
             "the boss never saw it"
         );
 
@@ -89,10 +85,7 @@ async fn a_busy_dm_leaves_what_waited_unmarked_and_it_is_given_once_free() {
             .await
             .unwrap();
         let given = eventually("given once the DM is free", async || {
-            hub.sent()
-                .await
-                .into_iter()
-                .find(|b| b.contains("Ticket 2 finished."))
+            hub.sent().await.into_iter().find(|b| b.contains(told))
         })
         .await;
         assert!(!given.contains(AGAIN), "never seen: {given}");
