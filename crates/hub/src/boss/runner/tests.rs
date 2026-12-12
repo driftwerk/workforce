@@ -58,6 +58,10 @@ struct Fake {
     works: Mutex<Vec<Work>>,
     /// Its limits can't be read.
     unweighable: Mutex<bool>,
+    /// The notices each round showed in the DM, by their seqs.
+    shown: Mutex<Vec<Vec<i64>>>,
+    /// Its DM can't be written.
+    unshowable: Mutex<bool>,
 }
 
 impl Fake {
@@ -78,6 +82,8 @@ impl Fake {
             limits: None,
             works: Mutex::default(),
             unweighable: Mutex::new(false),
+            shown: Mutex::default(),
+            unshowable: Mutex::new(false),
         })
     }
 
@@ -157,6 +163,16 @@ impl Hands for Fake {
             Some(limits) => limits.sweep().await,
             None => Vec::new(),
         }
+    }
+
+    async fn show(&self, _: &Conversation, given: &[Notice]) -> Result<()> {
+        if *self.unshowable.lock() {
+            return Err(eyre::eyre!("the DM is away"));
+        }
+        self.shown
+            .lock()
+            .push(given.iter().map(|n| n.seq).collect());
+        Ok(())
     }
 
     async fn run(&self, _: &Conversation, input: &str, work: Work) -> Ended {
@@ -438,6 +454,45 @@ pub(super) async fn what_never_reached_the_boss_is_given_again_unmarked(store: A
     );
 }
 
+pub(super) async fn each_round_shows_what_it_gives_before_the_boss_has_it(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let first = notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    *fake.unshowable.lock() = true;
+    r.woken(c.id).await.unwrap();
+    assert!(fake.inputs().is_empty(), "never given unshown");
+    let pending = store.pending(c.id, 10).await.unwrap();
+    assert_eq!(
+        (pending.len(), pending[0].gives),
+        (1, 0),
+        "as never given, and tried again"
+    );
+    let failing = store.conversation(c.id).await.unwrap().unwrap();
+    assert_eq!(
+        (failing.pause.map(|p| p.why), failing.failures),
+        (Some(PauseWhy::Failing), 1),
+        "a failure of its turn, waited out and said as one, never silent"
+    );
+
+    store.resume(c.id, &[PauseWhy::Failing]).await.unwrap();
+    *fake.unshowable.lock() = false;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    let second = notice(store.as_ref(), &c, "PR #618 is green.").await;
+    r.woken(c.id).await.unwrap();
+    fake.open();
+    task.await.unwrap();
+    assert_eq!(
+        fake.shown.lock().clone(),
+        [vec![first], vec![second]],
+        "the round, then what came into it mid-run"
+    );
+}
+
 pub(super) async fn stop_pauses_and_keeps_the_notices_until_the_person_speaks(
     store: Arc<dyn BossStore>,
 ) {
@@ -531,7 +586,8 @@ pub(super) async fn failing_turns_back_off_say_so_once_and_say_when_back(
     }
     assert_eq!(
         fake.said.lock().clone(),
-        ["I'm failing to run: the plan's limit was reached"]
+        ["I'm failing to run (3 in a row). I'll keep trying; Resume tries again now."],
+        "never the raw error, which is logged"
     );
     assert_eq!(
         store.pending(c.id, 10).await.unwrap().len(),
@@ -717,6 +773,7 @@ contract!(
     two_replicas_run_one_turn_and_give_no_notice_twice,
     a_turn_lost_with_its_replica_is_given_again_said_so,
     what_never_reached_the_boss_is_given_again_unmarked,
+    each_round_shows_what_it_gives_before_the_boss_has_it,
     stop_pauses_and_keeps_the_notices_until_the_person_speaks,
     the_list_is_given_again_after_a_compaction_only,
     failing_turns_back_off_say_so_once_and_say_when_back,

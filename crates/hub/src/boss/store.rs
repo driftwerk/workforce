@@ -6,6 +6,7 @@
 //! Postgres (schema `boss`) wherever the hub has it; this process's memory
 //! otherwise, where it is the only instance.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -468,6 +469,13 @@ pub trait BossStore: Send + Sync {
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
     /// Deletes the notices done, and the watches ended, before `before`.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
+
+    /// Stamps `sessions` as all `holder` runs, each stamp holding for
+    /// `holds` unless renewed: a session it stamped before and leaves out
+    /// now is no longer its, and every stamp past its hold goes.
+    async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()>;
+    /// The sessions some holder's stamp says run now.
+    async fn running(&self) -> Result<HashSet<Uuid>>;
 
     /// Opens `watch` unless the conversation has `max_open` open already, or
     /// an open one that waits on the same ([`Watch::same_wait`]). An id

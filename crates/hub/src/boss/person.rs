@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use eyre::{eyre, Result};
+use eyre::Result;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskMark, DeskPlace, DeskTurnContext};
 use workforce_common::session::{SessionMessage, SessionStore};
@@ -127,24 +127,7 @@ pub(crate) async fn take(
     words: Words<'_>,
 ) -> Result<bool> {
     let noticed = bosses.store.record(&notice(c.id, &words)).await?.is_some();
-    let message = row(c.id, words);
-    let sid = c.id.to_string();
-    let head = || {
-        sessions
-            .get(&sid)?
-            .ok_or_else(|| eyre!("the boss conversation's session {sid} is gone"))
-    };
-    let current = head()?;
-    let shown = !current.messages.iter().any(|m| m.id == message.id);
-    let kept = match shown {
-        true => crate::desk_surface::save_on_head(sessions, head, &message)?,
-        false => current.id,
-    };
-    if sessions.read_archive_message(&kept, &message.id)?.is_none() {
-        if let Err(e) = sessions.append_to_archive(&kept, &message) {
-            tracing::warn!(session = %kept, error = %e, "archiving the person's message to their boss");
-        }
-    }
+    let shown = super::dm::keep_once(sessions, c.id, &row(c.id, words))?;
     let new = noticed || shown;
     match new {
         true => conversation::person_spoke(bosses, c).await?,

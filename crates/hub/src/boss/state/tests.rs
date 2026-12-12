@@ -121,11 +121,11 @@ fn a_pause_says_why_and_when_it_lifts_in_the_persons_time() {
         Some(now() + chrono::Duration::minutes(10)),
     )));
     failing.failures = 3;
-    failing.last_failure = Some("the engine exited".into());
+    failing.last_failure = Some("spawn /Users/kim/.local/bin/claude failed: exit status 1".into());
     let failing = standing(&failing, Tally::default(), now(), LONDON);
     assert_eq!(
-        failing.said,
-        "I'm failing to run (3 in a row: the engine exited). Trying again at 09:10."
+        failing.said, "I'm failing to run (3 in a row). Trying again at 09:10.",
+        "never the raw error, its paths or what it holds"
     );
     let json = serde_json::to_value(&failing).unwrap();
     assert_eq!(json["paused"]["why"], "failing");

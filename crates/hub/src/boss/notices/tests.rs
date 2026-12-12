@@ -17,7 +17,9 @@ use crate::boss::bus::LocalBus;
 use crate::boss::store::postgres::PostgresBossStore;
 use crate::boss::{BossKey, Bosses};
 use crate::desk_crew::tests::decides_at_once::{asked as requested, behavior, decides, THEIRS};
-use crate::desk_crew::tests::{eventually, hook, hook_url, new_session, overseeing, PERSON};
+use crate::desk_crew::tests::{
+    eventually, hook, hook_url, new_session, overseeing, ticket_doing, PERSON,
+};
 
 const BOSS: &str = "desk";
 
@@ -1307,8 +1309,6 @@ async fn a_session_the_boss_runs_gone_quiet_mid_turn_is_told_once() {
 /// board its boss sees.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ticket_in_doing_whose_session_has_gone_is_told_once() {
-    use workforce_desk::board::TicketState;
-    use workforce_desk::{AssignTo, NewBoard, NewTicket};
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
@@ -1318,31 +1318,7 @@ async fn a_ticket_in_doing_whose_session_has_gone_is_told_once() {
             json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
         )
         .await;
-        let board = d
-            .create_board(NewBoard {
-                name: "Acme".into(),
-                group: None,
-                prefix: Some("ACM".into()),
-            })
-            .await
-            .unwrap()
-            .id;
-        let ticket = d
-            .create_ticket(
-                NewTicket {
-                    board,
-                    title: "Retry budget".into(),
-                    body: String::new(),
-                    state: Some(TicketState::Doing),
-                    needs: vec![],
-                },
-                &By::you(),
-            )
-            .await
-            .unwrap();
-        d.assign_ticket(ticket.ticket.id, Some(AssignTo::Session(s.id)), &By::you())
-            .await
-            .unwrap();
+        let ticket = ticket_doing(&d, "Retry budget", s.id).await;
         let swept = crew.conversation_notices().unwrap();
         tokio::time::sleep(PAST_QUIET).await;
         swept.sweep().await;
@@ -1381,6 +1357,45 @@ async fn a_ticket_in_doing_whose_session_has_gone_is_told_once() {
     .await;
 }
 
+/// A ticket whose session runs on the other replica is no orphan of this
+/// one's sweep: each replica stamps the sessions it runs where both read
+/// them, and the one it stops running is told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_whose_session_runs_on_another_replica_is_no_orphan() {
+    with_replicas(|pool, [one, two]| async move {
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (crew_b, d_b, _, _llm_b) = bossed(dir_b.path(), pool.clone(), &two, FOLLOWING).await;
+        let s = new_session(&d_b, dir_b.path(), "acme-web").await;
+        hook(
+            &hook_url(dir_b.path(), s.id).await,
+            json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+        )
+        .await;
+        let ticket = ticket_doing(&d_b, "Retry budget", s.id).await;
+        let (crew_a, _d_a, conversation, _llm_a) =
+            bossed(dir_a.path(), pool, &one, FOLLOWING).await;
+        let (a, b) = (
+            crew_a.conversation_notices().unwrap(),
+            crew_b.conversation_notices().unwrap(),
+        );
+        tokio::time::sleep(PAST_QUIET).await;
+        b.sweep().await;
+        a.sweep().await;
+        assert_eq!(
+            quiet_notices(&one, conversation).await,
+            Vec::new(),
+            "its session runs on the other replica"
+        );
+
+        d_b.end(s.id, Some(By::you())).await.unwrap();
+        b.sweep().await;
+        a.sweep().await;
+        let [told] = quiet_notices(&one, conversation).await.try_into().unwrap();
+        assert_eq!(told.about, Some(format!("ticket:{}", ticket.key.unwrap())));
+    })
+    .await;
+}
+
 /// A session's question on its line, left unanswered by its boss past the
 /// bound, is the person's: given once, though two replicas look at once,
 /// and never before the boss had its chance.
@@ -1410,11 +1425,7 @@ async fn a_question_its_boss_leaves_unanswered_goes_to_the_person_once_across_re
         .await;
         let replicas = [
             Arc::clone(crew.conversation_notices().unwrap()),
-            Arc::new(DeskNotices {
-                crew: Arc::downgrade(&crew),
-                store: two,
-                bus: Arc::new(LocalBus::default()),
-            }),
+            Arc::new(DeskNotices::new(&crew, two, Arc::new(LocalBus::default()))),
         ];
         let asked = async || d.store().line_message(ask).await.unwrap().unwrap().asked;
         replicas[0].sweep().await;

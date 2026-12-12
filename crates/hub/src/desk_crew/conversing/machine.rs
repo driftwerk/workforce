@@ -59,9 +59,14 @@ impl<'a> Carded<'a> {
             "crew.resume" => format!("Resume {session}"),
             "crew.restart" => format!("Restart {session}"),
             "crew.release" => format!("Let the person run {session} on their own"),
-            tool => format!("{tool} on {session}"),
+            tool => format!("{} on {session}", on_machine(tool)),
         }
     }
+}
+
+/// What the machine call `tool` does, as a card's words begin.
+fn on_machine(tool: &str) -> String {
+    workforce_desk::update_write::capitalised(super::plainly(tool))
 }
 
 /// What a machine call's card is about: its session, as the boss names it.
@@ -113,7 +118,10 @@ impl CrewHub {
             "grant": grant,
             crate::boss::tools::CONVERSATION: conversation,
         });
-        let text = Carded::of(&action).map_or_else(|| format!("{tool} on {machine}"), |c| c.said());
+        let text = Carded::of(&action).map_or_else(
+            || format!("{} on {machine}", on_machine(tool)),
+            |c| c.said(),
+        );
         let card = Suggestion {
             id: crew::new_id(),
             at: crew::now(),
@@ -218,6 +226,14 @@ mod tests {
         assert_eq!(
             card("crew.stop", json!({"session_id": format!("devbox/{id}")})),
             Some(format!("Stop devbox/{id}"))
+        );
+        assert_eq!(
+            card(
+                "crew.set_mode",
+                json!({"session_id": format!("devbox/{id}")})
+            ),
+            Some(format!("Change a session's mode on devbox/{id}")),
+            "never a call's own name"
         );
         assert_eq!(
             Carded::of(&json!({"tool": "crew.stop", "input": {}})).map(|c| c.said()),
