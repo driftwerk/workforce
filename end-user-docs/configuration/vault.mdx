@@ -133,7 +133,7 @@ By default, `vault.set` writes to your personal user scope when you have an acti
 
 ## Redaction policies
 
-In cloud deployments, secret values returned to the LLM are redacted to `abcd…wxyz` (first four and last four characters). Non‑secret paths like `skills/jira/default_workspace` are returned in cleartext.
+In cloud deployments, secret values returned to the LLM are redacted to `***`, with no part of the secret shown. Non‑secret paths like `skills/jira/default_workspace` are returned in cleartext.
 
 Built‑in adapters and WASM skills bypass redaction — they read the raw vault to construct HTTP `Authorization` headers.
 
