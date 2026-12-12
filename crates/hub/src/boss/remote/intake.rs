@@ -186,7 +186,7 @@ async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
     if !super::takes_notices(state, &live.link.agent_id) {
         return false;
     }
-    let c = match ensure(state, bosses, live).await {
+    let c = match ensure(state, bosses, live.person.id, &live.link).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(%link, error = %format!("{e:#}"), "a boss's conversation couldn't be opened for an engine's notice: it is sent again");

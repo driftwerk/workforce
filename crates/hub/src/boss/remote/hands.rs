@@ -137,15 +137,8 @@ impl Hands for RemoteHands {
     /// Its boss runs as one conversation, and still bosses the group for
     /// its person, with a live link of theirs.
     fn conversing(&self, c: &Conversation) -> bool {
-        let Some((state, service, _)) = self.boss(c) else {
-            return false;
-        };
-        let Ok(person) = c.key.person.parse::<Uuid>() else {
-            return false;
-        };
-        super::converses(&state, &service)
-            && crate::boss_links::links::still_bossed(&state, person, &c.key.agent, &c.key.scope)
-                .is_ok()
+        self.boss(c)
+            .is_some_and(|(state, service, _)| super::conversing(&state, &service, c))
     }
 
     fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {

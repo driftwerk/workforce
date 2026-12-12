@@ -3533,6 +3533,319 @@ mod uplink_tests {
         assert!(context.contains("its engines: devbox"), "{context}");
     }
 
+    /// A group's boss conversation is its person's to read, resume and
+    /// write to through their paired Desk: its standing, its work, its
+    /// messages and their words, of that group alone, and never anyone
+    /// else's.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_groups_boss_conversation_is_its_persons_alone_through_their_desk() {
+        use crate::boss::person::{given, Via, Words};
+        use crate::boss::store::{NoticeKind, PauseWhy};
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let store = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let hub = bossing_on(store, "conversation").await;
+        let (sam, device, bearer) = hub.sam();
+        let mut mia = hub.person(IdentityRole::Member);
+        let (_, mias) = pair_device(&hub.fx, &hub.devices, &mut mia, "Mia's Mac");
+        // The scopes every device is paired with, and healed to as the hub starts.
+        workforce_pairing::PairingStore::normalize_device_scopes(
+            hub.devices.as_ref(),
+            &crate::jwt::device_scopes(),
+        )
+        .unwrap();
+        let devbox = key();
+        let acme = links::mint(
+            hub.state(),
+            sam.id,
+            &device.id,
+            &request(&devbox, "acme", "devbox"),
+        )
+        .unwrap();
+        let mut s = open_link(
+            serve(&hub).await,
+            &acme.plaintext,
+            acme.record.id,
+            &devbox,
+            "devbox",
+        )
+        .await;
+        let first = Uuid::new_v4();
+        send(
+            &mut s,
+            notice(acme.link.link_id, first, "turn_end", "acme-web finished"),
+        )
+        .await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([first]));
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let scope = acme.link.group_key.clone();
+        let c = bosses
+            .store
+            .find(&crate::boss::remote::key_of(sam.id, "allan", &scope))
+            .await
+            .unwrap()
+            .unwrap();
+        bosses
+            .store
+            .pause(c.id, PauseWhy::Stop, None)
+            .await
+            .unwrap();
+
+        let app = crate::boss::state::routes(Arc::clone(&hub.fx.state), None)
+            .merge(crate::desk_conversations::router(Arc::clone(&hub.fx.state)));
+        let ask = |method: &str, path: String, bearer: &str| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status().as_u16();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                )
+            }
+        };
+        let state_path = |scope: &str| format!("/api/desk/boss/allan/state?scope={scope}");
+
+        let (status, read) = ask("GET", state_path(&scope), &bearer).await;
+        assert_eq!(status, 200, "{read}");
+        assert_eq!(read["runtime"], "conversation");
+        let shown = read["conversations"].as_array().unwrap();
+        assert_eq!(shown.len(), 1, "{read}");
+        assert_eq!(shown[0]["scope"], json!(scope));
+        assert_eq!(shown[0]["paused"]["why"], "stop");
+        let no_boss = (404, json!("no_boss"));
+        let (status, plain) = ask("GET", "/api/desk/boss/allan/state".into(), &bearer).await;
+        assert_eq!(
+            (status, plain["error"].clone()),
+            no_boss,
+            "the plain DM stays what it was"
+        );
+        let (status, other) = ask("GET", state_path("another-group"), &bearer).await;
+        assert_eq!(
+            (status, other["error"].clone()),
+            no_boss,
+            "that group's alone"
+        );
+        let (status, theirs) = ask("GET", state_path(&scope), &mias).await;
+        assert_eq!(
+            (status, theirs["error"].clone()),
+            no_boss,
+            "never another's"
+        );
+        let (status, _) = ask("GET", state_path(&scope), &hub.fx.state.auth_token).await;
+        assert_eq!(status, 401, "the hub's own token is no one's");
+        let (status, declined) = ask(
+            "GET",
+            format!("/api/desk/boss/bea/state?scope={scope}"),
+            &bearer,
+        )
+        .await;
+        assert_eq!((status, declined["error"].clone()), no_boss);
+        let (status, work) = ask(
+            "GET",
+            format!("/api/desk/boss/allan/work?scope={scope}"),
+            &bearer,
+        )
+        .await;
+        assert_eq!(status, 200, "{work}");
+        assert_eq!(work["conversations"][0]["scope"], json!(scope));
+        let (status, _) = ask("GET", "/api/desk/boss/stop".into(), &bearer).await;
+        assert_eq!(status, 404, "stopping all is a person's own Desk's");
+
+        let (status, none) = ask(
+            "POST",
+            format!("/api/desk/boss/allan/resume?scope={scope}"),
+            &mias,
+        )
+        .await;
+        assert_eq!(
+            (status, none["error"].clone()),
+            no_boss,
+            "Mia lifts nothing of Sam's"
+        );
+        let (status, resumed) = ask(
+            "POST",
+            format!("/api/desk/boss/allan/resume?scope={scope}"),
+            &bearer,
+        )
+        .await;
+        assert_eq!(status, 200, "{resumed}");
+        assert_eq!(resumed["resumed"], json!([{"scope": scope, "why": "stop"}]));
+        let lifted = bosses.store.conversation(c.id).await.unwrap().unwrap();
+        assert_eq!(lifted.pause, None);
+
+        let channel = crate::boss_links::conversation::boss_channel(&scope);
+        let history = format!("/api/desk/conversations/allan?channel={channel}");
+        let (status, page) = ask("GET", history.clone(), &bearer).await;
+        assert_eq!(status, 200, "{page}");
+        let (status, _) = ask("GET", history, &mias).await;
+        assert_eq!(status, 403, "only its link opens it");
+
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let message = Uuid::new_v4();
+        let turn = crate::turn_loop::tests::dm_turn(message);
+        let say = |owner: String| {
+            let (allan, turn) = (Arc::clone(&allan), turn.clone());
+            let session = c.id.to_string();
+            let state = Arc::clone(&hub.fx.state);
+            async move {
+                given(
+                    &state,
+                    &allan,
+                    &session,
+                    &owner,
+                    &turn,
+                    Words {
+                        id: message.to_string(),
+                        text: "Hold acme-web until Matt says.",
+                        shown: "Hold acme-web until Matt says.",
+                        mark: turn.turn.mark(),
+                        trust: None,
+                        via: Via::Desk,
+                    },
+                    false,
+                )
+                .await
+            }
+        };
+        assert_eq!(say(mia.id.to_string()).await, None, "not Mia's to write in");
+        assert_eq!(say(sam.id.to_string()).await, Some(Ok(())));
+        assert_eq!(say(sam.id.to_string()).await, Some(Ok(())), "sent again");
+        let words: Vec<_> = bosses
+            .store
+            .pending(c.id, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.notice.kind == NoticeKind::Person)
+            .collect();
+        assert_eq!(words.len(), 1, "kept once: {words:?}");
+        assert!(words[0]
+            .notice
+            .text
+            .contains("Hold acme-web until Matt says."));
+
+        runs_as(&hub, "classic");
+        let (_, classic) = ask("GET", state_path(&scope), &bearer).await;
+        assert_eq!(classic["runtime"], "classic", "{classic}");
+        assert_eq!(
+            say(sam.id.to_string()).await,
+            None,
+            "a classic boss's turn takes them"
+        );
+    }
+
+    /// A Desk reads how its group's boss runs before it opens anything: a
+    /// classic boss's read leaves no conversation behind, and a conversing
+    /// one's open keeps it in the boss's store at once, so the person's
+    /// first words go to it before any notice has.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_desk_reads_how_its_groups_boss_runs_and_opens_only_a_conversing_ones() {
+        use crate::boss::person::{given, Via, Words};
+        use crate::boss::store::NoticeKind;
+        use crate::boss_links::conversation::{open, shown};
+
+        let store = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let hub = bossing_on(store, "classic").await;
+        let (sam, device, bearer_token) = hub.sam();
+        let mut mia = hub.person(IdentityRole::Member);
+        let (_, mias) = pair_device(&hub.fx, &hub.devices, &mut mia, "Mia's Mac");
+        let acme = links::mint(
+            hub.state(),
+            sam.id,
+            &device.id,
+            &request(&key(), "acme", "devbox"),
+        )
+        .unwrap();
+        let id = acme.record.id.to_string();
+        let channel = crate::boss_links::conversation::boss_channel(&acme.link.group_key);
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let read = |who: String| {
+            let (state, id) = (Arc::clone(&hub.fx.state), id.clone());
+            async move {
+                shown(State(state), bearer(&who), Path(id))
+                    .await
+                    .map(|Json(v)| v)
+                    .map_err(|(status, _)| status)
+            }
+        };
+        let none_opened = || {
+            allan
+                .sessions
+                .find(&channel, &sam.id.to_string())
+                .unwrap()
+                .is_none()
+        };
+
+        let classic = read(bearer_token.clone()).await.unwrap();
+        assert_eq!(classic, json!({"channel": channel, "runtime": "classic"}));
+        assert!(none_opened(), "reading opens nothing");
+        assert_eq!(read(mias).await.err(), Some(StatusCode::NOT_FOUND));
+
+        runs_as(&hub, "conversation");
+        assert_eq!(
+            read(bearer_token.clone()).await.unwrap()["runtime"],
+            "conversation"
+        );
+        assert!(none_opened());
+        let Json(opened) = open(
+            State(Arc::clone(&hub.fx.state)),
+            bearer(&bearer_token),
+            Path(id.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened["channel"], json!(channel));
+        assert_eq!(opened["runtime"], "conversation");
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let c = bosses
+            .store
+            .find(&crate::boss::remote::key_of(
+                sam.id,
+                "allan",
+                &acme.link.group_key,
+            ))
+            .await
+            .unwrap()
+            .expect("kept in the boss's store as it opens");
+        assert_eq!(opened["sessionId"], json!(c.id.to_string()));
+
+        let message = Uuid::new_v4();
+        let turn = crate::turn_loop::tests::dm_turn(message);
+        let words = Words {
+            id: message.to_string(),
+            text: "Start with acme-web.",
+            shown: "Start with acme-web.",
+            mark: turn.turn.mark(),
+            trust: None,
+            via: Via::Desk,
+        };
+        let session = c.id.to_string();
+        let owner = sam.id.to_string();
+        let given = given(&hub.fx.state, &allan, &session, &owner, &turn, words, false).await;
+        assert_eq!(
+            given,
+            Some(Ok(())),
+            "the first words go to the conversation"
+        );
+        let pending = bosses.store.pending(c.id, 10).await.unwrap();
+        assert!(pending.iter().any(|p| p.notice.kind == NoticeKind::Person));
+    }
+
     /// A group's conversation keeps what waits for it through a config
     /// caught half-written, its socket left open; only its config saying
     /// classic hands it back.

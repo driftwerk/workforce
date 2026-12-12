@@ -10,6 +10,14 @@
 //! - `POST /api/desk/boss/{agent}/resume`: lifts the person's Stop, and a
 //!   pause for failing turns, from each of them, and wakes them. While the
 //!   person has stopped all their conversations, only what is beneath that.
+//!
+//! `?scope=` narrows each to the one conversation of that scope: `main`, or
+//! a group's key. On a boss hub they serve its bosses of Desk groups
+//! elsewhere too (DW-868 §9.4), a group at a time: each group's
+//! conversation read by its key through the person's paired Desk, so the
+//! person's plain DM with the agent stays what it was.
+//!
+//! On a hub that is a person's Desk:
 //! - `GET /api/desk/boss/stop`: whether the person has stopped all their
 //!   bosses' conversations (DW-868 §8), and since when.
 //! - `PUT /api/desk/boss/stop` `{ "stopped": bool }`: stops them all, each
@@ -174,21 +182,31 @@ pub struct OnTheFloor {
     pub watches: Vec<ShownWatch>,
 }
 
-/// The person's conversations with the boss `agent` its banner reads: none
-/// set aside.
-async fn theirs(bosses: &Bosses, person: &str, agent: &str) -> eyre::Result<Vec<Conversation>> {
+/// The person's conversations with the boss `agent` its banner reads, of
+/// `scope` alone when it names one: none set aside.
+async fn theirs(
+    bosses: &Bosses,
+    person: &str,
+    agent: &str,
+    scope: Option<&str>,
+) -> eyre::Result<Vec<Conversation>> {
     Ok(bosses
         .store
         .of_person(person)
         .await?
         .into_iter()
-        .filter(|c| c.key.agent == agent && !conversation::set_aside(c))
+        .filter(|c| {
+            c.key.agent == agent
+                && !conversation::set_aside(c)
+                && scope.is_none_or(|s| c.key.scope == s)
+        })
         .collect())
 }
 
+/// Where the routes read: the hub, and its Desk's crew on a person's Desk.
 struct Routes {
     state: Arc<GatewayState>,
-    crew: Arc<CrewHub>,
+    crew: Option<Arc<CrewHub>>,
 }
 
 type S = State<Arc<Routes>>;
@@ -198,14 +216,24 @@ struct TokenQuery {
     token: Option<String>,
 }
 
-/// The banner's routes.
-pub(crate) fn routes(state: Arc<GatewayState>, crew: Arc<CrewHub>) -> Router {
-    Router::new()
+#[derive(Deserialize)]
+struct Asked {
+    token: Option<String>,
+    scope: Option<String>,
+}
+
+/// The banner's routes, and with `crew`, a person's Desk's, their stop of
+/// all their bosses' conversations.
+pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Router {
+    let theirs = Router::new()
         .route("/api/desk/boss/{agent}/state", get(state_of))
         .route("/api/desk/boss/{agent}/work", get(work_shown))
-        .route("/api/desk/boss/{agent}/resume", post(resume))
-        .route("/api/desk/boss/stop", get(stop_of).put(stop))
-        .with_state(Arc::new(Routes { state, crew }))
+        .route("/api/desk/boss/{agent}/resume", post(resume));
+    let routes = match crew {
+        Some(_) => theirs.route("/api/desk/boss/stop", get(stop_of).put(stop)),
+        None => theirs,
+    };
+    routes.with_state(Arc::new(Routes { state, crew }))
 }
 
 fn refusal(status: StatusCode, error: &str) -> Response {
@@ -247,43 +275,70 @@ async fn person_asking(
         })?;
     let bosses = r
         .crew
-        .bosses()
+        .as_ref()
+        .and_then(|crew| crew.bosses())
+        .or(r.state.boss.as_ref())
         .cloned()
         .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_conversations"))?;
     Ok((person, bosses))
 }
 
+/// How the boss `agent` runs for `person`: as this hub's Desk's boss, or,
+/// asked of one group's conversation (`scope`), as the boss here of that
+/// Desk group of theirs elsewhere, over a live link of theirs. None when it
+/// is neither.
+fn runtime_of(r: &Routes, person: &str, agent: &str, scope: Option<&str>) -> Option<Runtime> {
+    use crate::boss_links::links;
+    let desks = r
+        .crew
+        .as_ref()
+        .and_then(|crew| crew.overseer_named(agent))
+        .map(|(_, o)| o.runtime);
+    let of_groups = || {
+        let person = person.parse::<uuid::Uuid>().ok()?;
+        links::still_bossed(&r.state, person, agent, scope?).ok()?;
+        let id = links::boss_agent(&r.state, person, agent).ok()?;
+        let service = r.state.registry.get(&id)?;
+        Some(match super::remote::converses(&r.state, &service) {
+            true => Runtime::Conversation,
+            false => Runtime::Classic,
+        })
+    };
+    desks.or_else(of_groups)
+}
+
 /// Who asks about the boss `agent`, where their conversations are kept,
 /// and how it runs: refused unless the caller is a person and `agent` a
-/// boss here.
+/// boss of theirs here, as asked.
 async fn asker(
     r: &Routes,
     headers: &HeaderMap,
-    token: Option<&str>,
+    asked: &Asked,
     agent: &str,
 ) -> Result<(String, Bosses, Runtime), Response> {
-    let (person, bosses) = person_asking(r, headers, token).await?;
-    let (_, o) = r
-        .crew
-        .overseer_named(agent)
+    let (person, bosses) = person_asking(r, headers, asked.token.as_deref()).await?;
+    let runtime = runtime_of(r, &person, agent, asked.scope.as_deref())
         .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_boss"))?;
-    Ok((person, bosses, o.runtime))
+    Ok((person, bosses, runtime))
 }
 
 async fn state_of(
     State(r): S,
     h: HeaderMap,
     Path(agent): Path<String>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<Asked>,
 ) -> Response {
-    let (person, bosses, runtime) = match asker(&r, &h, q.token.as_deref(), &agent).await {
+    let (person, bosses, runtime) = match asker(&r, &h, &q, &agent).await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let tz = r.crew.desk().timezone();
+    let tz = r
+        .crew
+        .as_ref()
+        .map_or(chrono_tz::UTC, |crew| crew.desk().timezone());
     let read = async {
         let mut conversations = Vec::new();
-        for c in theirs(&bosses, &person, &agent).await? {
+        for c in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
             let t = bosses.store.tally(c.id).await?;
             conversations.push(standing(&c, t, Utc::now(), tz));
         }
@@ -313,15 +368,15 @@ async fn work_shown(
     State(r): S,
     h: HeaderMap,
     Path(agent): Path<String>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<Asked>,
 ) -> Response {
-    let (person, bosses, runtime) = match asker(&r, &h, q.token.as_deref(), &agent).await {
+    let (person, bosses, runtime) = match asker(&r, &h, &q, &agent).await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
     let read = async {
         let mut conversations = Vec::new();
-        for c in theirs(&bosses, &person, &agent).await? {
+        for c in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
             let (work, more_work) =
                 work::shown(&bosses.store.items(c.id, false).await?, work::FLOOR_MAX);
             conversations.push(OnTheFloor {
@@ -346,15 +401,15 @@ async fn resume(
     State(r): S,
     h: HeaderMap,
     Path(agent): Path<String>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<Asked>,
 ) -> Response {
-    let (person, bosses, _) = match asker(&r, &h, q.token.as_deref(), &agent).await {
+    let (person, bosses, _) = match asker(&r, &h, &q, &agent).await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
     let lifted = async {
         let mut lifted = Vec::new();
-        for c in theirs(&bosses, &person, &agent).await? {
+        for c in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
             if let Some(p) = bosses
                 .store
                 .resume(c.id, &[PauseWhy::Stop, PauseWhy::Failing])
@@ -402,8 +457,11 @@ async fn stop(
         Ok(found) => found,
         Err(refused) => return refused,
     };
+    let Some(crew) = r.crew.as_ref() else {
+        return refusal(StatusCode::NOT_FOUND, "no_conversations");
+    };
     let nats = r.state.nats.as_ref();
-    match conversation::stop_all(&r.crew, &bosses, nats, &person, body.stopped).await {
+    match conversation::stop_all(crew, &bosses, nats, &person, body.stopped).await {
         Ok(_) => stopped(&bosses, &person).await,
         Err(e) => failed(e),
     }

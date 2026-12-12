@@ -459,11 +459,11 @@ pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<R
             if files {
                 return Some(Err(person::NO_FILES.into()));
             }
-            person::spoke(&crew, &bosses, sessions, &c, words(id, text, false)).await
+            person::spoke(Some(&*crew), &bosses, sessions, &c, words(id, text, false)).await
         }
         Change::Edited { text, at } => {
             let id = format!("{id}:edited:{at}");
-            person::spoke(&crew, &bosses, sessions, &c, words(id, text, true)).await
+            person::spoke(Some(&*crew), &bosses, sessions, &c, words(id, text, true)).await
         }
         Change::Deleted => taken_back(&bosses, &c, &id).await,
     })

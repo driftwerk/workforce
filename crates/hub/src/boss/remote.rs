@@ -26,12 +26,12 @@ use eyre::{eyre, Result};
 use serde_json::json;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
-use workforce_common::session::BOSS_KEY;
+use workforce_common::session::{Session, BOSS_KEY};
+use workforce_identity::remote_mcp_token::DeskLink;
 
 use super::store::Conversation;
 use super::{BossKey, Bosses};
-use crate::boss_links::auth::LiveLink;
-use crate::boss_links::conversation::{boss_channel, is_desk_boss_channel};
+use crate::boss_links::conversation::{boss_channel, is_desk_boss_channel, BossConversation};
 pub(crate) use crate::boss_links::links::{converses, takes_notices};
 use crate::gateway::GatewayState;
 use crate::serve::AgentService;
@@ -57,34 +57,52 @@ pub(crate) fn is_remote(service: &AgentService, c: &Conversation) -> bool {
         .is_some_and(|s| is_desk_boss_channel(&s.channel))
 }
 
-/// The conversation of the boss of `live`'s group, opened (as the group's
-/// boss conversation, marked as its boss's one) when there is none, or when
-/// the one there lost its session.
+/// Whether `service`'s agent, here, runs `c` as the boss of its person's
+/// Desk group elsewhere now: it runs each group as one conversation, `c` is
+/// that group's boss conversation, and its person still has the agent boss
+/// the group with a live link of theirs.
+pub(crate) fn conversing(state: &GatewayState, service: &AgentService, c: &Conversation) -> bool {
+    let its_group = |s: Session| {
+        BossConversation::of(&s, &c.key.agent, &c.key.person)
+            .is_some_and(|b| b.group_key == c.key.scope)
+    };
+    converses(state, service)
+        && service
+            .sessions
+            .get(&c.id.to_string())
+            .ok()
+            .flatten()
+            .is_some_and(its_group)
+        && c.key.person.parse::<Uuid>().is_ok_and(|person| {
+            crate::boss_links::links::still_bossed(state, person, &c.key.agent, &c.key.scope)
+                .is_ok()
+        })
+}
+
+/// The conversation of the boss of `person`'s group that `link`, a live
+/// link of theirs, links: opened (as the group's boss conversation, marked
+/// as its boss's one) when there is none, or when the one there lost its
+/// session.
 pub(crate) async fn ensure(
     state: &GatewayState,
     bosses: &Bosses,
-    live: &LiveLink,
+    person: Uuid,
+    link: &DeskLink,
 ) -> Result<Conversation> {
-    let key = key_of(live.person.id, &live.link.agent_id, &live.link.group_key);
+    let key = key_of(person, &link.agent_id, &link.group_key);
     let service = state
         .registry
-        .get(&live.link.agent_id)
-        .ok_or_else(|| eyre!("the boss {} isn't serving", live.link.agent_id))?;
+        .get(&link.agent_id)
+        .ok_or_else(|| eyre!("the boss {} isn't serving", link.agent_id))?;
     if let Some(c) = bosses.store.find(&key).await? {
         match service.sessions.get(&c.id.to_string())? {
             Some(s) if !s.is_sealed() => return Ok(c),
             _ => super::conversation::switched_off(bosses, &c, true).await?,
         }
     }
-    let opened = crate::boss_links::conversation::ensure(
-        state,
-        live.person.id,
-        &live.device_id,
-        live.token.id,
-        false,
-    )
-    .await
-    .map_err(|(_, why)| eyre!("{why}"))?;
+    let opened = crate::boss_links::conversation::ensure_for(state, person, link, false)
+        .await
+        .map_err(|(_, why)| eyre!("{why}"))?;
     let mark = json!({
         "agent": key.agent,
         "person": key.person,
