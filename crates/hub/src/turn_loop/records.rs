@@ -9,7 +9,7 @@ use workforce_common::cost::CostTracker;
 use workforce_common::persistence::{
     RoundTelemetryRecord, TaskTelemetryRecord, ToolTelemetryRecord,
 };
-use workforce_common::session::{estimate_tokens, Session, TurnPrincipal};
+use workforce_common::session::{estimate_tokens, Session, SessionMessage, TurnPrincipal};
 use workforce_common::settings::LlmConfig;
 use workforce_common::subscription::is_automated_source;
 use workforce_common::telemetry::TelemetryStore;
@@ -245,8 +245,11 @@ pub(crate) fn add_redacted_assistant_message(
 }
 
 /// Whether `session`'s turn answers a round of a boss's conversation: its
-/// notices, never the person's own message, so what it says is a note.
+/// notices, never the person's own message, so what it says is a note. The
+/// round is the last user row the model was given, past the rows only the
+/// DM shows and the notes the hub wrote since (a compaction's orientation).
 pub(crate) fn answers_boss_round(session: &Session) -> bool {
+    let check_in = |m: &SessionMessage| m.content.starts_with(crate::desk_surface::CHECK_IN);
     session.is_boss_conversation()
         && session
             .messages
@@ -254,9 +257,10 @@ pub(crate) fn answers_boss_round(session: &Session) -> bool {
             .rev()
             .find(|m| {
                 m.role == workforce_common::session::MessageRole::User
-                    && !m.desk.as_ref().is_some_and(|d| d.noticed)
+                    && m.is_replayed()
+                    && (check_in(m) || !crate::desk_surface::hub_note(m.content.trim()))
             })
-            .is_some_and(|m| m.content.starts_with(crate::desk_surface::CHECK_IN))
+            .is_some_and(check_in)
 }
 
 /// What a live Desk turn's `invocations` leave on the answer it just saved

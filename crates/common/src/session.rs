@@ -1020,6 +1020,17 @@ impl SessionMessage {
     pub fn is_compaction_summary(&self) -> bool {
         self.role == MessageRole::System && self.content.starts_with(COMPACTION_SUMMARY_PREFIX)
     }
+
+    /// Whether the model's history replays this message: no system row,
+    /// and none a Desk DM only shows
+    /// ([`DeskMark::is_shown_only`](crate::channels::desk::DeskMark::is_shown_only)).
+    pub fn is_replayed(&self) -> bool {
+        self.role != MessageRole::System
+            && !self
+                .desk
+                .as_ref()
+                .is_some_and(crate::channels::desk::DeskMark::is_shown_only)
+    }
 }
 
 /// Message roles.
@@ -2105,10 +2116,12 @@ impl Session {
     /// history is assembled without System-role messages), and
     /// `ReservedContext::system_prompt_tokens` accounts for it — so the
     /// compaction threshold must exclude it here to avoid counting it twice.
+    /// A row the history never replays ([`SessionMessage::is_replayed`]) costs
+    /// the request nothing, and counts for nothing either.
     pub fn non_system_message_tokens(&self) -> u32 {
         self.messages
             .iter()
-            .filter(|m| m.role != MessageRole::System)
+            .filter(|m| m.is_replayed())
             .map(|m| m.tokens)
             .sum()
     }
@@ -10654,6 +10667,32 @@ mod tests {
             response_reservation_tokens: 8_192,
         };
         assert!(session.needs_compaction(&config, reserved));
+    }
+
+    #[test]
+    fn rows_a_desk_dm_only_shows_cost_the_context_nothing() {
+        let mut session = session_with_message_tokens(1_000);
+        let asked = session.non_system_message_tokens();
+        let mut shown = SessionMessage {
+            role: MessageRole::Assistant,
+            tokens: 10_000,
+            ..SessionMessage::user(&"y".repeat(40_000), None, None, None)
+        };
+        shown.desk = Some(crate::channels::desk::DeskMark {
+            noticed: true,
+            ..Default::default()
+        });
+        session.push_message(shown.clone());
+        shown.desk = Some(crate::channels::desk::DeskMark {
+            reacts_to: Some("m-1".into()),
+            ..Default::default()
+        });
+        session.push_message(shown);
+
+        assert_eq!(session.non_system_message_tokens(), asked);
+        assert!(!session.messages[1].is_replayed());
+        assert!(!session.messages[2].is_replayed());
+        assert!(session.messages[0].is_replayed());
     }
 
     #[test]

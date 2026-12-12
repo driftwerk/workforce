@@ -7,8 +7,13 @@ use crate::desk_crew::CrewHub;
 
 /// The system prompt of every turn of a boss overseeing as `o`.
 pub(crate) fn system(o: &Oversight) -> String {
-    format!("{}\n\n{LOOP}", CrewHub::standing(o))
+    format!("{}\n\n{LOOP} {REACT}", CrewHub::standing(o))
 }
+
+/// How a boss with its DM on this hub answers words that need none.
+const REACT: &str = "9. When what the person wrote needs no answer (thanks, ok, 👍, got it), \
+react to it with crew.react and end your turn there, with no other words: never say that there \
+is nothing to reply.";
 
 /// How the boss works its notices (DW-868 §4.5).
 pub const LOOP: &str = "This is your one running conversation as the person's boss: their goals, \

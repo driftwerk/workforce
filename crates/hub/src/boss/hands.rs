@@ -18,7 +18,7 @@ use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, TurnEnd};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
-use workforce_common::session::Session;
+use workforce_common::session::{CompactionConfig, ReservedContext, Session};
 use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
 use workforce_nats::chat::ChatProgress;
@@ -35,10 +35,16 @@ use crate::hub_core::subscriptions::CliKind;
 use crate::live_turns::{Ending, Unfreed};
 use crate::serve::AgentService;
 use crate::session_turn_claim::{held, SessionTurnClaim};
+use crate::turn_loop::Compactor;
 
 /// The session metadata key of where the conversation's context stood when
 /// its last kept turn ended.
 const CONTEXT_KEY: &str = "boss_context";
+
+/// The share of its model's window past which an idle conversation is
+/// compacted ahead of its next turn: well below where a turn would compact,
+/// so a round of notices never carries it there.
+const IDLE_SHARE: f32 = 0.6;
 
 pub(crate) struct HubHands {
     crew: Weak<CrewHub>,
@@ -111,6 +117,57 @@ impl HubHands {
     }
 }
 
+tokio::task_local! {
+    /// Set over a turn a conversation's runner runs.
+    static ROUND: ();
+}
+
+/// Whether the turn in scope is one a boss conversation's runner runs: its
+/// session is compacted while idle ([`compact_idle`]), never on the turn,
+/// so the person's next word never waits on it. A classic turn in the same
+/// DM, once its boss runs classic again, compacts as any other.
+pub(crate) fn in_round() -> bool {
+    ROUND.try_with(|_| ()).is_ok()
+}
+
+/// Compacts `c`, its session `found` with the service it is of, once it
+/// has grown past [`IDLE_SHARE`] of its model's window, under a claim of its
+/// own and on its person's plan, as their turns are: a turn that comes
+/// meanwhile runs at once, and the compaction, finding the session moved
+/// on, gives way.
+pub(crate) async fn compact_idle(found: Result<(Arc<AgentService>, Session)>, c: &Conversation) {
+    if let Err(e) = compacted(found, c).await {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "an idle boss conversation couldn't be compacted");
+    }
+}
+
+async fn compacted(found: Result<(Arc<AgentService>, Session)>, c: &Conversation) -> Result<()> {
+    let (service, session) = found?;
+    let model = service.resolve_model(&session, None, None);
+    let config = service.compaction_config_for(&model).await;
+    let config = CompactionConfig {
+        compaction_threshold: config.compaction_threshold.min(IDLE_SHARE),
+        ..config
+    };
+    let reserved = ReservedContext::default();
+    if !session.needs_compaction(&config, reserved) {
+        return Ok(());
+    }
+    if crate::shutdown::in_progress() {
+        return Ok(());
+    }
+    let key = conversation::compaction_key(c.id);
+    let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &key)? else {
+        return Ok(());
+    };
+    crate::user_config::billed_to(
+        c.key.person.parse().ok(),
+        Compactor::of(&service).compact(&session.id, config, Some(model), reserved),
+    )
+    .await;
+    Ok(())
+}
+
 /// Keeps the transcripts of `service`'s conversations in `bosses`' store
 /// from now on, their times read in `tz`.
 pub(crate) fn keep_transcripts(service: &AgentService, bosses: &Bosses, tz: Tz) {
@@ -123,18 +180,24 @@ pub(crate) fn keep_transcripts(service: &AgentService, bosses: &Bosses, tz: Tz) 
 }
 
 /// Where `session`'s context stands: each CLI transcript it has and how
-/// many times that compacted, and the summaries a runner compacted into it.
+/// many times that compacted, else the summaries a runner compacted into
+/// it. A CLI's turns read its own transcript, never the session's, so what
+/// the hub compacted there starts no context over.
 pub(crate) fn context_mark(session: &Session) -> Value {
     let slot = |cli: CliKind| {
         session
             .engine_slot(cli.slot_key())
             .map(|s| json!({ "id": s.id, "compactions": s.compactions }))
     };
-    json!({
-        "claude": slot(CliKind::ClaudeCode),
-        "codex": slot(CliKind::Codex),
-        "summaries": session.messages.iter().filter(|m| m.is_compaction_summary()).count(),
-    })
+    let (claude, codex) = (slot(CliKind::ClaudeCode), slot(CliKind::Codex));
+    let summaries = (claude.is_none() && codex.is_none()).then(|| {
+        session
+            .messages
+            .iter()
+            .filter(|m| m.is_compaction_summary())
+            .count()
+    });
+    json!({ "claude": claude, "codex": codex, "summaries": summaries })
 }
 
 #[async_trait]
@@ -271,6 +334,10 @@ impl Hands for HubHands {
         }
     }
 
+    async fn compact(&self, c: &Conversation) {
+        compact_idle(self.session(c), c).await;
+    }
+
     fn timezone(&self) -> Tz {
         self.crew
             .upgrade()
@@ -351,7 +418,7 @@ impl Turns {
             seat.free_within,
             crate::shutdown::begun(),
             || {
-                let turn = attempt(self, service, &seat, c, &sid, input);
+                let turn = ROUND.scope((), attempt(self, service, &seat, c, &sid, input));
                 let origin = seat.origin.map(str::to_string);
                 work_use::within(work.clone(), async move {
                     match origin {

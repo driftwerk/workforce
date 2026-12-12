@@ -24,6 +24,8 @@ pub(crate) enum Call {
     Sessions { logins: bool },
     /// Words of the boss's own for the person.
     Tell(String),
+    /// The boss's reaction, an emoji, on the person's message.
+    React(String),
 }
 
 /// A tool, the word in its input that picks the crew call, and the crew
@@ -225,6 +227,12 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 .ok_or("Say what to tell the person, in text.")?
                 .to_string(),
         ),
+        "crew.react" => Call::React(
+            text(input, "emoji")
+                .filter(|e| crate::boss::dm::is_emoji(e))
+                .ok_or("Say one emoji to react with, like 👍.")?
+                .to_string(),
+        ),
         "crew.preferences" => preference_call(input)?,
         _ => return Err(format!("{tool} isn't one of your tools.")),
     })
@@ -331,6 +339,7 @@ fn required_of(tool: &str) -> &'static [&'static str] {
     match tool {
         "crew.start" => &["reason"],
         "crew.tell_person" => &["text"],
+        "crew.react" => &["emoji"],
         _ => &[],
     }
 }
@@ -399,6 +408,10 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
         "crew.tell_person" => vec![(
             "text",
             json!({ "type": "string", "description": "What to tell them, in your own words" }),
+        )],
+        "crew.react" => vec![(
+            "emoji",
+            json!({ "type": "string", "description": "One emoji, like 👍" }),
         )],
         "crew.preferences" => vec![(
             "of",

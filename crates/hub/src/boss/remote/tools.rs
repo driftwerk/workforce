@@ -114,7 +114,7 @@ fn served(call: &Call) -> bool {
     match call {
         Call::Read(c, _) => SERVED_READ.contains(c),
         Call::Act(c, _) => SERVED_ACT.contains(c),
-        Call::Sessions { .. } | Call::Own(..) | Call::Tell(_) => true,
+        Call::Sessions { .. } | Call::Own(..) | Call::Tell(_) | Call::React(_) => true,
     }
 }
 
@@ -188,6 +188,9 @@ impl RemoteTool {
                     "Not told: it couldn't be posted just now; try again in a moment.".to_string()
                 })?;
                 Ok(json!("Told the person."))
+            }
+            Call::React(_) => {
+                Err("Not reacted: a Desk elsewhere shows no reaction; say it with crew.tell_person if it needs saying.".into())
             }
         }
     }
@@ -447,7 +450,7 @@ impl Tool for RemoteTool {
         match call_of(self.name, input).ok()? {
             Call::Read(..) | Call::Sessions { .. } => Some(Reach::Reads),
             Call::Own(..) => Some(Reach::Stays),
-            Call::Act(..) | Call::Tell(_) => None,
+            Call::Act(..) | Call::Tell(_) | Call::React(_) => None,
         }
     }
 }

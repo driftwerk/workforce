@@ -330,6 +330,21 @@ pub(crate) async fn announce(
         files,
     )
     .await;
+    signal(outbox, owner, target, delivered, kind).await;
+}
+
+/// Tell the person's Desk hub links on every replica that `delivered` landed
+/// in their conversation at `target`, for them to drain it.
+pub(crate) async fn signal(
+    outbox: Outbox<'_>,
+    owner: &str,
+    target: &DeskTarget,
+    delivered: &Delivered,
+    kind: DeliveryKind,
+) {
+    let Some(push) = crate::session_push::installed() else {
+        return;
+    };
     push.delivered(
         owner,
         DeskDelivered {

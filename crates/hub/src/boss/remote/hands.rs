@@ -208,6 +208,10 @@ impl Hands for RemoteHands {
         }
     }
 
+    async fn compact(&self, c: &Conversation) {
+        hands::compact_idle(self.session(c), c).await;
+    }
+
     fn timezone(&self) -> Tz {
         chrono_tz::UTC
     }

@@ -2988,44 +2988,97 @@ pub(crate) fn note_surfaced_lessons(
     }
 }
 
-/// Compacts `fresh` with `engine` and saves it only over what it was read
-/// from, writing what the compaction flushed to memory only once it is
-/// saved: one whose session moved on meanwhile is left, unwritten, for the
-/// next turn to compact again.
-async fn compact_read(
-    sessions: &dyn workforce_common::session::SessionStore,
-    engine: &workforce_agent::compaction::CompactionEngine,
-    mut fresh: workforce_common::session::Session,
-    reserved: workforce_common::session::ReservedContext,
-) {
-    match engine.compact_if_needed(&mut fresh, reserved).await {
-        Ok(true) => match sessions
-            .save_if_current(&fresh, workforce_common::session::COMPACTION_OWNED_METADATA)
-        {
-            Ok(true) => {
-                engine.write_held_flushes(&fresh).await;
-                tracing::info!(
-                    session_id = %fresh.id,
-                    tokens = fresh.estimated_total_tokens(),
-                    "Background compaction complete"
-                );
+/// What compacts an agent's session apart from a turn, once the turn's answer
+/// is saved: the agent's own model provider, memory and cost tracker.
+#[derive(Clone)]
+pub(crate) struct Compactor {
+    sessions: Arc<dyn workforce_common::session::SessionStore>,
+    llm: Arc<dyn workforce_agent::llm::provider::LlmProvider>,
+    workspace: std::path::PathBuf,
+    memory_store: Option<Arc<dyn workforce_memory::store::MemoryStore>>,
+    agent_id: workforce_core::types::AgentId,
+    cost_tracker: Arc<workforce_common::cost::CostTracker>,
+}
+
+impl Compactor {
+    pub(crate) fn of(service: &AgentService) -> Self {
+        Self {
+            sessions: Arc::clone(&service.sessions),
+            llm: Arc::clone(&service.llm),
+            workspace: service.workspace.clone(),
+            memory_store: service.memory_store.clone(),
+            agent_id: service.agent_id.clone(),
+            cost_tracker: Arc::clone(&service.cost_tracker),
+        }
+    }
+
+    /// Compacts the session `session_id`, as stored now, by `config` on
+    /// `model`, and saves it only over what it was read from, writing what
+    /// the compaction flushed to memory only once it is saved: one whose
+    /// session moved on meanwhile is left, unwritten, to be compacted again.
+    pub(crate) async fn compact(
+        &self,
+        session_id: &str,
+        config: workforce_common::session::CompactionConfig,
+        model: Option<String>,
+        reserved: workforce_common::session::ReservedContext,
+    ) {
+        let mut fresh = match self.sessions.get(session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                tracing::warn!(session_id, "Background compaction: session not found");
+                return;
             }
-            Ok(false) => tracing::info!(
-                session_id = %fresh.id,
-                "Background compaction left for the next turn: the session moved on"
-            ),
+            Err(e) => {
+                tracing::warn!(session_id, error = %e, "Background compaction: failed to load session");
+                return;
+            }
+        };
+        let writer: Arc<dyn workforce_agent::compaction::MemoryWriter> =
+            Arc::new(crate::notes_tool::memory_writer_of(
+                self.workspace.clone(),
+                self.memory_store.clone(),
+                self.agent_id.clone(),
+                &fresh,
+            ));
+        let engine = workforce_agent::compaction::CompactionEngine::with_memory_writer(
+            config,
+            Arc::clone(&self.llm),
+            model,
+            writer,
+        )
+        .with_cost_tracker(Arc::clone(&self.cost_tracker), self.agent_id.to_string())
+        .holding_flushes();
+        match engine.compact_if_needed(&mut fresh, reserved).await {
+            Ok(true) => match self
+                .sessions
+                .save_if_current(&fresh, workforce_common::session::COMPACTION_OWNED_METADATA)
+            {
+                Ok(true) => {
+                    engine.write_held_flushes(&fresh).await;
+                    tracing::info!(
+                        session_id = %fresh.id,
+                        tokens = fresh.estimated_total_tokens(),
+                        "Background compaction complete"
+                    );
+                }
+                Ok(false) => tracing::info!(
+                    session_id = %fresh.id,
+                    "Background compaction left for the next turn: the session moved on"
+                ),
+                Err(e) => tracing::warn!(
+                    session_id = %fresh.id,
+                    error = %e,
+                    "Background compaction: failed to save session"
+                ),
+            },
+            Ok(false) => {}
             Err(e) => tracing::warn!(
                 session_id = %fresh.id,
                 error = %e,
-                "Background compaction: failed to save session"
+                "Background compaction failed"
             ),
-        },
-        Ok(false) => {}
-        Err(e) => tracing::warn!(
-            session_id = %fresh.id,
-            error = %e,
-            "Background compaction failed"
-        ),
+        }
     }
 }
 
@@ -3823,7 +3876,11 @@ pub(crate) async fn process_admitted(
     let reserved = runner
         .reserved_context_for(&resolved_model)
         .with_prompt_tokens(estimate_tokens(&turn_prompt.turn_context));
-    let needs_compaction = session.needs_compaction(&model_aware_config, reserved);
+    // A boss conversation's round never waits on a compaction: its runner
+    // compacts it while idle, and a prompt past its window is trimmed as the
+    // call overflows.
+    let needs_compaction =
+        !crate::boss::hands::in_round() && session.needs_compaction(&model_aware_config, reserved);
     let needs_urgent = session.needs_urgent_compaction(&model_aware_config, reserved);
 
     if needs_compaction {
@@ -4206,34 +4263,16 @@ pub(crate) async fn process_admitted(
 
     // Fire-and-forget background compaction if deferred
     if needs_compaction && !needs_urgent {
-        let bg_sessions = Arc::clone(&service.sessions);
-        let bg_session_id = session.id.clone();
-        let bg_llm = Arc::clone(&service.llm);
-        let bg_model = Some(cost_model.clone());
-        let bg_config = model_aware_config.clone();
-        let bg_workspace = service.workspace.clone();
-        let bg_memory_store = service.memory_store.clone();
-        let bg_agent_id = service.agent_id.clone();
-        let bg_cost_tracker = Arc::clone(&service.cost_tracker);
-        let bg_reserved = reserved;
+        let compactor = Compactor::of(service);
+        let (session_id, config, model) = (
+            session.id.clone(),
+            model_aware_config.clone(),
+            cost_model.clone(),
+        );
         spawn_in_session_context(async move {
-            let fresh = match bg_sessions.get(&bg_session_id) {
-                Ok(Some(s)) => s,
-                _ => return,
-            };
-            let writer: Arc<dyn workforce_agent::compaction::MemoryWriter> =
-                Arc::new(crate::notes_tool::memory_writer_of(
-                    bg_workspace,
-                    bg_memory_store,
-                    bg_agent_id.clone(),
-                    &fresh,
-                ));
-            let engine = workforce_agent::compaction::CompactionEngine::with_memory_writer(
-                bg_config, bg_llm, bg_model, writer,
-            )
-            .with_cost_tracker(bg_cost_tracker, bg_agent_id.to_string())
-            .holding_flushes();
-            compact_read(bg_sessions.as_ref(), &engine, fresh, bg_reserved).await;
+            compactor
+                .compact(&session_id, config, Some(model), reserved)
+                .await;
         });
     }
 
@@ -5456,7 +5495,11 @@ pub(crate) async fn stream_admitted(
     let reserved = runner
         .reserved_context_for(&resolved_model)
         .with_prompt_tokens(estimate_tokens(&turn_prompt.turn_context));
-    let needs_compaction = session.needs_compaction(&model_aware_config, reserved);
+    // A boss conversation's round never waits on a compaction: its runner
+    // compacts it while idle, and a prompt past its window is trimmed as the
+    // call overflows.
+    let needs_compaction =
+        !crate::boss::hands::in_round() && session.needs_compaction(&model_aware_config, reserved);
     let needs_urgent = session.needs_urgent_compaction(&model_aware_config, reserved);
     let deferred_compaction = needs_compaction && !needs_urgent;
 
@@ -5622,34 +5665,14 @@ pub(crate) async fn stream_admitted(
     // DW-400: capture ticket_id for the spawned closure
     let ticket_id_owned = ticket_id.map(|s| s.to_string());
 
-    // Prepare background compaction variables (only if deferred)
-    let bg_llm = if deferred_compaction {
-        Some(Arc::clone(&service.llm))
-    } else {
-        None
-    };
-    let bg_compaction_config = if deferred_compaction {
-        Some(model_aware_config.clone())
-    } else {
-        None
-    };
-    let bg_model = if deferred_compaction {
-        Some(compaction_model.clone())
-    } else {
-        None
-    };
-    let bg_workspace = if deferred_compaction {
-        Some(service.workspace.clone())
-    } else {
-        None
-    };
-    let bg_memory_store2 = if deferred_compaction {
-        service.memory_store.clone()
-    } else {
-        None
-    };
-    let bg_agent_id2 = service.agent_id.clone();
-    let bg_cost_tracker2 = Arc::clone(&service.cost_tracker);
+    // What compacts the session once the turn is saved, when it was deferred.
+    let deferred = deferred_compaction.then(|| {
+        (
+            Compactor::of(service),
+            model_aware_config.clone(),
+            compaction_model.clone(),
+        )
+    });
 
     // Post-turn extraction (passive memory + DM-only relationship capture)
     // is delegated to `spawn_turn_extraction` from inside the agent task so
@@ -6197,54 +6220,13 @@ pub(crate) async fn stream_admitted(
                 }
 
                 // Spawn background compaction if it was deferred earlier
-                if deferred_compaction {
-                    if let (Some(bg_llm), Some(bg_config), Some(bg_workspace)) =
-                        (bg_llm, bg_compaction_config, bg_workspace)
-                    {
-                        let bg_sessions = sessions.clone();
-                        let bg_session_id = session.id.clone();
-                        let bg_model = bg_model;
-                        let bg_reserved = reserved;
-                        spawn_in_session_context(async move {
-                            // Re-load fresh session (includes the response we just saved)
-                            let fresh = match bg_sessions.get(&bg_session_id) {
-                                Ok(Some(s)) => s,
-                                Ok(None) => {
-                                    tracing::warn!(
-                                        session_id = %bg_session_id,
-                                        "Background compaction: session not found"
-                                    );
-                                    return;
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "Background compaction: failed to load session"
-                                    );
-                                    return;
-                                }
-                            };
-                            let memory_writer: Arc<
-                                dyn workforce_agent::compaction::MemoryWriter,
-                            > = Arc::new(crate::notes_tool::memory_writer_of(
-                                bg_workspace,
-                                bg_memory_store2.clone(),
-                                bg_agent_id2.clone(),
-                                &fresh,
-                            ));
-                            let engine =
-                            workforce_agent::compaction::CompactionEngine::with_memory_writer(
-                                bg_config,
-                                bg_llm,
-                                bg_model,
-                                memory_writer,
-                            )
-                            .with_cost_tracker(bg_cost_tracker2, bg_agent_id2.to_string())
-                            .holding_flushes();
-                            compact_read(bg_sessions.as_ref(), &engine, fresh, bg_reserved)
-                                .await;
-                        });
-                    }
+                if let Some((compactor, config, model)) = deferred {
+                    let session_id = session.id.clone();
+                    spawn_in_session_context(async move {
+                        compactor
+                            .compact(&session_id, config, Some(model), reserved)
+                            .await;
+                    });
                 }
 
                 // Proactive thread rollover (see `process_message` for the

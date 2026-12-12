@@ -9,6 +9,7 @@
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
+use workforce_common::channels::desk::DeskMark;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_desk::account::{Account, Staleness};
 use workforce_desk::model::SessionState;
@@ -479,8 +480,9 @@ fn recent_posts(boss: &AgentService, owner: &str) -> Vec<Post> {
         .messages
         .into_iter()
         .filter(|m| m.from == workforce_desk::Author::Agent && !m.text.trim().is_empty())
-        // What a conversation boss was given, shown in its DM, it never told.
-        .filter(|m| !m.mark.as_ref().is_some_and(|k| k.noticed))
+        // What a conversation boss was given, or its reactions, shown in its
+        // DM, it never told.
+        .filter(|m| !m.mark.as_ref().is_some_and(DeskMark::is_shown_only))
         .map(|m| Post {
             at: m.at,
             text: m.text,

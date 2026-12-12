@@ -147,7 +147,7 @@ impl Boss {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_conversation_boss_has_its_fifteen_tools_and_none_of_the_classic_ones() {
+async fn a_conversation_boss_has_its_sixteen_tools_and_none_of_the_classic_ones() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;

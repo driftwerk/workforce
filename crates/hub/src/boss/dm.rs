@@ -1,14 +1,28 @@
 //! What a boss's conversation shows in its Desk DM beside its turns: the
-//! person's words it is given, and each notice a round gives it as a row of
-//! its own (DW-868 §8.1). Each is kept once by an id of its own, however
-//! often it is given again, by whichever replica gives it.
+//! person's words it is given, each notice a round gives it as a row of its
+//! own (DW-868 §8.1), and its reactions on the person's words. Each is kept
+//! once by an id of its own, however often it is given again, by whichever
+//! replica gives it.
 
 use eyre::{eyre, Result};
+use unicode_properties::UnicodeEmoji;
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeliveryKind, DeskMark};
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 
-use super::store::{Notice, NoticeKind};
+use super::person::{row_id, Via};
+use super::store::{BossStore, Notice, NoticeKind, NoticeState};
+
+/// The most characters a reaction's emoji takes: one emoji, however many
+/// code points make it.
+const REACTION_CHARS: usize = 16;
+
+/// What encloses a digit, `#` or `*` as a keycap emoji.
+const KEYCAP: char = '\u{20E3}';
+
+/// How far back the person's words a running turn was given are looked for.
+const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 
 /// Keeps `message` in the DM of conversation `conversation`, its head and
 /// its archive, unless there already: whether its head was without it.
@@ -66,6 +80,79 @@ fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
             delivery: Some(DeliveryKind::Notice),
             noticed: true,
             notice: Some(n.notice.kind.as_str().to_string()),
+            ..DeskMark::default()
+        }),
+        ..SessionMessage::user("", None, None, None)
+    }
+}
+
+/// Whether `text` is one emoji, as a reaction is: one character as it is
+/// shown, made only of emoji and the parts that join them (a skin tone, a
+/// joiner, a keycap), with no letters and something beyond plain text.
+pub(crate) fn is_emoji(text: &str) -> bool {
+    text.chars().count() <= REACTION_CHARS
+        && text.graphemes(true).count() == 1
+        && text
+            .chars()
+            .all(|c| c.is_emoji_char_or_emoji_component() && !c.is_alphabetic())
+        && text
+            .chars()
+            .any(|c| (c.is_emoji_char() && !c.is_ascii()) || c == KEYCAP)
+}
+
+/// What became of a boss's reaction.
+#[derive(Debug)]
+pub(crate) enum Reacted {
+    /// Kept as its row in the DM, and whether it was new there.
+    Kept(Box<SessionMessage>, bool),
+    /// The running turn was given none of the person's words.
+    NothingGiven,
+    /// The words were written in Slack, which shows no reaction of the
+    /// boss's: they are answered in words.
+    InSlack,
+}
+
+/// Keeps `emoji`, the boss's reaction, on the person's message conversation
+/// `conversation`'s running turn was given last, in its DM.
+pub(crate) async fn react(
+    store: &dyn BossStore,
+    sessions: &dyn SessionStore,
+    conversation: Uuid,
+    emoji: &str,
+) -> Result<Reacted> {
+    let since = store.now().await? - GIVEN_WITHIN;
+    let given = store
+        .person_words(conversation, since)
+        .await?
+        .into_iter()
+        .filter(|n| n.notice.kind == NoticeKind::Person && n.state == NoticeState::Given)
+        .max_by_key(|n| n.seq);
+    Ok(
+        match given
+            .as_ref()
+            .and_then(|n| Via::of_dedupe(&n.notice.dedupe))
+        {
+            None => Reacted::NothingGiven,
+            Some((Via::Slack, _)) => Reacted::InSlack,
+            Some((Via::Desk, id)) => {
+                let reaction = reaction(conversation, &row_id(conversation, id), emoji);
+                let new = keep_once(sessions, conversation, &reaction)?;
+                Reacted::Kept(Box::new(reaction), new)
+            }
+        },
+    )
+}
+
+/// The row of `emoji`, a reaction on the DM's message `on` in conversation
+/// `conversation`: one per message and emoji, however often it is made.
+fn reaction(conversation: Uuid, on: &str, emoji: &str) -> SessionMessage {
+    SessionMessage {
+        id: Uuid::new_v5(&conversation, format!("reaction:{on}:{emoji}").as_bytes()).to_string(),
+        role: MessageRole::Assistant,
+        tokens: estimate_tokens(emoji),
+        content: emoji.to_string(),
+        desk: Some(DeskMark {
+            reacts_to: Some(on.to_string()),
             ..DeskMark::default()
         }),
         ..SessionMessage::user("", None, None, None)

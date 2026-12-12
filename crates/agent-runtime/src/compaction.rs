@@ -654,53 +654,12 @@ impl CompactionEngine {
 
     /// Summarise the old messages (those that will be compacted) into a single text.
     async fn summarise_old_messages(&self, session: &Session) -> Result<String> {
-        let messages_to_summarise = self.messages_to_compact(session);
-        if messages_to_summarise.is_empty() {
-            return Ok("No prior conversation to summarise.".to_string());
-        }
-
-        // Estimate tokens in messages being compacted
-        let compacting_tokens: u32 = messages_to_summarise.iter().map(|m| m.tokens).sum();
-
-        // Dynamic token budget: target ~20% of input, clamped to [1024, 16384].
-        // This prevents the summary from being as large as (or larger than) the input
-        // when compacting only a few messages.
-        let target_summary_tokens = (compacting_tokens / 5).clamp(1024, 32768);
-
-        // Filter out low-value (and, in a shared conversation, all) tool messages
-        // before sending to the LLM.
-        let filtered: Vec<&workforce_common::session::SessionMessage> = messages_to_summarise
-            .into_iter()
-            .filter(|msg| keep_message_for_summary(session, msg))
-            .collect();
-
-        if filtered.is_empty() {
-            return Ok("No substantive conversation to summarise.".to_string());
-        }
-
-        let conversation_text = format_messages_for_summary(&filtered);
-
-        let system_prompt = self.summary_system_prompt(session);
-
-        let text = self
-            .summarise_with_retry(
-                system_prompt,
-                &conversation_text,
-                target_summary_tokens,
-                compacting_tokens,
-                !workforce_core::desk::is_crew_channel(&session.channel),
-            )
-            .await?;
-
-        info!(
-            session_id = %session.id,
-            summary_tokens = estimate_tokens(&text),
-            target_summary_tokens,
-            compacting_tokens,
-            "Summarisation complete"
-        );
-
-        Ok(text)
+        self.summarise_kept(
+            session,
+            self.config.keep_recent_messages,
+            "Summarisation complete",
+        )
+        .await
     }
 
     /// Determine which messages should be compacted (everything except
@@ -755,13 +714,23 @@ impl CompactionEngine {
         session: &Session,
         keep_recent: usize,
     ) -> Result<String> {
+        self.summarise_kept(session, keep_recent, "Emergency summarisation complete")
+            .await
+    }
+
+    /// Summarise everything older than the last `keep_recent` messages, its
+    /// budget and its least length weighed on what the summary is given:
+    /// what [`keep_message_for_summary`] keeps of them.
+    async fn summarise_kept(
+        &self,
+        session: &Session,
+        keep_recent: usize,
+        done: &str,
+    ) -> Result<String> {
         let messages_to_summarise = self.messages_to_compact_with_keep(session, keep_recent);
         if messages_to_summarise.is_empty() {
             return Ok("No prior conversation to summarise.".to_string());
         }
-
-        let compacting_tokens: u32 = messages_to_summarise.iter().map(|m| m.tokens).sum();
-        let target_summary_tokens = (compacting_tokens / 5).clamp(1024, 32768);
 
         let filtered: Vec<&workforce_common::session::SessionMessage> = messages_to_summarise
             .into_iter()
@@ -771,6 +740,11 @@ impl CompactionEngine {
         if filtered.is_empty() {
             return Ok("No substantive conversation to summarise.".to_string());
         }
+
+        // Target ~20% of what is summarised, so the summary is never as
+        // large as (or larger than) the few messages it replaces.
+        let compacting_tokens: u32 = filtered.iter().map(|m| m.tokens).sum();
+        let target_summary_tokens = (compacting_tokens / 5).clamp(1024, 32768);
 
         let conversation_text = format_messages_for_summary(&filtered);
 
@@ -782,7 +756,7 @@ impl CompactionEngine {
                 &conversation_text,
                 target_summary_tokens,
                 compacting_tokens,
-                !workforce_core::desk::is_crew_channel(&session.channel),
+                retries_short(session),
             )
             .await?;
 
@@ -792,7 +766,7 @@ impl CompactionEngine {
             target_summary_tokens,
             compacting_tokens,
             keep_recent,
-            "Emergency summarisation complete"
+            "{done}"
         );
 
         Ok(text)
@@ -837,8 +811,7 @@ impl CompactionEngine {
     }
 
     /// Call the LLM to summarise, retrying once if the output is absurdly
-    /// short and `retry_short`. A boss's own conversation off its DM keeps
-    /// what it got: its turns open from Desk's stores, not its summary.
+    /// short and `retry_short` ([`retries_short`]).
     async fn summarise_with_retry(
         &self,
         system_prompt: &str,
@@ -908,7 +881,17 @@ impl CompactionEngine {
     }
 }
 
-/// Whether a to-be-compacted message should feed the summary. Non-tool messages
+/// Whether a summary too short for `session` is asked for again. A boss's
+/// conversation keeps what it got: its classic turns off its DM open from
+/// Desk's stores, and its one conversation is given its work list and open
+/// watches whole after a compaction, so a retry would only make its person
+/// wait for words it is given anyway.
+fn retries_short(session: &Session) -> bool {
+    !workforce_core::desk::is_crew_channel(&session.channel) && !session.is_boss_conversation()
+}
+
+/// Whether a to-be-compacted message should feed the summary. A row a Desk DM
+/// only shows never does: the model never read it. Other non-tool messages
 /// always do. A tool message is dropped when it carries little information
 /// (already-truncated output or a trivial completion note) and — in a shared
 /// multi-human conversation — unconditionally: the summary is replayed to every
@@ -920,6 +903,13 @@ fn keep_message_for_summary(
     session: &Session,
     msg: &workforce_common::session::SessionMessage,
 ) -> bool {
+    if msg
+        .desk
+        .as_ref()
+        .is_some_and(workforce_common::channels::desk::DeskMark::is_shown_only)
+    {
+        return false;
+    }
     if msg.role != MessageRole::Tool {
         return true;
     }
@@ -1404,9 +1394,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_short_summary_is_retried_except_in_a_boss_s_own_conversation() {
-        let summarise = |channel: &str| {
+        let summarise = |channel: &str, boss: bool| {
             let mut session = make_large_session(30);
             session.channel = channel.to_string();
+            if boss {
+                session.metadata = serde_json::json!({
+                    (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+                });
+            }
             for message in &mut session.messages {
                 message.tokens = 500;
             }
@@ -1421,16 +1416,45 @@ mod tests {
             }
         };
 
-        let (summary, left) = summarise("web").await;
+        let (summary, left) = summarise("web", false).await;
         assert!(
             summary.starts_with("A summary that says enough"),
             "{summary}"
         );
         assert_eq!(left, 0, "retried once");
 
-        let (summary, left) = summarise("desk:line:6f1c2a4e-0b7d-4c55-9a51-3d2e8f9b1c07").await;
-        assert_eq!(summary, "Too short.");
-        assert_eq!(left, 1, "no second call");
+        for (channel, boss) in [
+            ("desk:line:6f1c2a4e-0b7d-4c55-9a51-3d2e8f9b1c07", false),
+            ("desk", true),
+        ] {
+            let (summary, left) = summarise(channel, boss).await;
+            assert_eq!(summary, "Too short.", "{channel}");
+            assert_eq!(left, 1, "no second call in {channel}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summary_is_weighed_on_what_it_is_given_never_on_rows_only_shown() {
+        let mut session = make_large_session(30);
+        for message in &mut session.messages {
+            message.tokens = 500;
+            message.desk = Some(workforce_common::channels::desk::DeskMark {
+                noticed: true,
+                ..Default::default()
+            });
+        }
+        session.messages[1].desk = None;
+        session.messages[1].content = "Merge the export once CI is green.".into();
+        let llm = Arc::new(MockCompactionLlm::new(vec![
+            "Short.",
+            &"A longer summary. ".repeat(40),
+        ]));
+        let engine = CompactionEngine::new(CompactionConfig::default(), llm.clone(), None);
+
+        let summary = engine.summarise_old_messages(&session).await.unwrap();
+
+        assert_eq!(summary, "Short.", "500 tokens summarised need no more");
+        assert_eq!(llm.responses.lock().unwrap().len(), 1, "never asked again");
     }
 
     #[tokio::test]

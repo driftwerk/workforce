@@ -299,8 +299,8 @@ fn sanitize_speaker_label(name: &str) -> String {
     }
 }
 
-/// The stored transcript as the model replays it: system rows dropped, and
-/// the person's words a boss's conversation is given as notices, tool rows
+/// The stored transcript as the model replays it: the rows it never replays
+/// ([`SessionMessage::is_replayed`]) dropped, tool rows
 /// rendered as user-role text, the last row skipped (it becomes the `task`),
 /// empty rows dropped and same-role neighbours merged.
 ///
@@ -326,10 +326,7 @@ pub fn build_prior_messages_reading<'m>(
     shared: Option<&SharedReplay>,
     assistant: impl Fn(&'m str) -> std::borrow::Cow<'m, str>,
 ) -> Vec<LlmMessage> {
-    let filtered: Vec<&SessionMessage> = messages
-        .iter()
-        .filter(|m| m.role != MessageRole::System && !m.desk.as_ref().is_some_and(|d| d.noticed))
-        .collect();
+    let filtered: Vec<&SessionMessage> = messages.iter().filter(|m| m.is_replayed()).collect();
 
     // Skip the last message (the just-added user message — it becomes the `task`)
     let history = if filtered.is_empty() {

@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use uuid::Uuid;
+use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget, DESK_CHANNEL};
 use workforce_common::oversight::{Level, Runtime, Scope};
 use workforce_desk::crew::By;
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
@@ -695,6 +696,51 @@ impl CrewHub {
             })?;
         let slack = slack::post(self, c, slack::Post::Text(text)).await;
         Ok(json!(slack::said_with("Told the person.", slack)))
+    }
+
+    /// Reacts with `emoji` on the person's message the boss `b`'s
+    /// conversation `c` was given in this turn, in its Desk DM: the answer to
+    /// words that need none in return.
+    pub(crate) async fn react(
+        &self,
+        b: &Bound,
+        c: &Conversation,
+        emoji: &str,
+    ) -> Result<Value, String> {
+        let bosses = self.bosses().ok_or("Not reacted: Desk is not running.")?;
+        let sessions = b.service.sessions.as_ref();
+        let reacted = crate::boss::dm::react(bosses.store.as_ref(), sessions, c.id, emoji)
+            .await
+            .map_err(|e| {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reaction wasn't kept");
+                "Not reacted: Desk couldn't keep it just now; try again in a moment.".to_string()
+            })?;
+        let (row, new) = match reacted {
+            crate::boss::dm::Reacted::Kept(row, new) => (row, new),
+            crate::boss::dm::Reacted::NothingGiven => {
+                return Err("Not reacted: the person wrote nothing in this turn to react to.".into())
+            }
+            crate::boss::dm::Reacted::InSlack => {
+                return Err("Not reacted: they wrote in Slack, which shows no reaction; answer them with crew.tell_person.".into())
+            }
+        };
+        if new {
+            let target =
+                DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+            let delivered = crate::desk_surface::Delivered {
+                session_id: c.id.to_string(),
+                message_id: row.id,
+            };
+            crate::desk_surface::signal(
+                (&b.service).into(),
+                &c.key.person,
+                &target,
+                &delivered,
+                DeliveryKind::Update,
+            )
+            .await;
+        }
+        Ok(json!(format!("Reacted {emoji} on their message.")))
     }
 
     /// The person accepted (and it was done) or dismissed `s`, a card a
