@@ -2702,40 +2702,60 @@ impl Session {
     }
 
     /// Where the last `keep_recent` messages the history replays begin
-    /// ([`SessionMessage::is_replayed`]), so a row only shown, or a system
-    /// row, never takes the place of one the model reads: compaction keeps
-    /// every message from here on.
+    /// ([`SessionMessage::is_replayed`]), or the first of them when it has
+    /// fewer, so a row only shown, or a system row, never takes the place of
+    /// one the model reads: compaction keeps every message from here on.
     pub fn keep_from(&self, keep_recent: usize) -> usize {
-        keep_recent
-            .checked_sub(1)
-            .map_or(self.messages.len(), |nth| {
-                self.messages
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .filter(|(_, m)| m.is_replayed())
-                    .nth(nth)
-                    .map_or(0, |(at, _)| at)
-            })
+        let replayed: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.is_replayed())
+            .map(|(at, _)| at)
+            .collect();
+        replayed
+            .get(replayed.len().saturating_sub(keep_recent))
+            .copied()
+            .unwrap_or(self.messages.len())
     }
 
     /// This session, a compaction of `read`, carried onto `now`, `read` as
-    /// stored since: its messages followed by those `now` appended to
-    /// `read`, and the metadata keys `owned` as it has them, onto everything
-    /// else of `now`'s, at `now`'s revision. None unless `now` only appended
-    /// messages to `read`'s, each as it was.
+    /// stored since: its messages, each it kept as `now` has it where a
+    /// write changed it since, followed by those `now` appended to `read`;
+    /// the metadata keys `owned` as it has them, onto everything else of
+    /// `now`'s, at `now`'s revision. None unless `now` holds `read`'s
+    /// messages in their order, each it summarised as it was.
     pub fn compaction_onto(&self, read: &Session, now: Session, owned: &[&str]) -> Option<Session> {
-        let appended = now
+        let kept: HashSet<&str> = self.messages.iter().map(|m| m.id.as_str()).collect();
+        let (was, appended) = now
             .messages
-            .strip_prefix(read.messages.as_slice())
+            .split_at_checked(read.messages.len())
             .filter(|_| now.cached_message_count.is_none())?;
-        let messages: Vec<SessionMessage> = self.messages.iter().chain(appended).cloned().collect();
+        read.messages
+            .iter()
+            .zip(was)
+            .all(|(r, w)| r.id == w.id && (r == w || kept.contains(r.id.as_str())))
+            .then_some(())?;
+        let rewritten: HashMap<&str, &SessionMessage> = read
+            .messages
+            .iter()
+            .zip(was)
+            .filter(|(r, w)| r != w)
+            .map(|(_, w)| (w.id.as_str(), w))
+            .collect();
+        let messages: Vec<SessionMessage> = self
+            .messages
+            .iter()
+            .map(|m| rewritten.get(m.id.as_str()).copied().unwrap_or(m))
+            .chain(appended)
+            .cloned()
+            .collect();
         Some(Session {
             total_tokens: messages.iter().map(|m| u64::from(m.tokens)).sum(),
             messages,
             compaction_history: self.compaction_history.clone(),
             metadata: owning(now.metadata.clone(), &self.metadata, owned),
-            updated_at: self.updated_at,
+            updated_at: self.updated_at.max(now.updated_at),
             ..now
         })
     }
@@ -6472,6 +6492,84 @@ pub(crate) fn assert_save_if_current_contract(store: &dyn SessionStore) {
     );
 }
 
+/// A compaction carried onto what a turn appended meanwhile
+/// ([`Session::compaction_onto`]) is saved over it, and the turn's later
+/// save neither undoes it nor brings back what it summarised: each of the
+/// turn's rows is kept once, after it. A row it summarised that was
+/// rewritten since makes it give way.
+#[cfg(test)]
+pub(crate) fn assert_compaction_carries_contract(store: &dyn SessionStore) {
+    let texts = |session: &Session| -> Vec<String> {
+        session.messages.iter().map(|m| m.content.clone()).collect()
+    };
+    let mut turn = store.get_or_create("c", "o", "agent-a").unwrap();
+    turn.set_system_message("You are the boss.");
+    for n in 0..4 {
+        turn.add_user_message(&format!("Ticket {n} finished."), None);
+    }
+    store.save_refreshing(&mut turn).unwrap();
+
+    let read = store.get(&turn.id).unwrap().unwrap();
+    let mut compacted = read.clone();
+    compacted.compact_with_summary(
+        "Tickets 0 and 1 finished.",
+        2,
+        CompactionKind::Summarisation,
+    );
+    turn.set_system_message("You are the boss, still.");
+    turn.add_user_message("PR #618 is green.", None);
+    store.save_refreshing(&mut turn).unwrap();
+    assert!(!store
+        .save_if_current(&compacted, COMPACTION_OWNED_METADATA)
+        .unwrap());
+    let onto = compacted
+        .compaction_onto(
+            &read,
+            store.get(&turn.id).unwrap().unwrap(),
+            COMPACTION_OWNED_METADATA,
+        )
+        .expect("only appended to, and a kept row rewritten");
+    assert!(store
+        .save_if_current(&onto, COMPACTION_OWNED_METADATA)
+        .unwrap());
+
+    turn.add_assistant_message("Merging it.", 3);
+    store.save_refreshing(&mut turn).unwrap();
+    let stored = store.get(&turn.id).unwrap().unwrap();
+    assert!(
+        stored.messages[1].is_compaction_summary(),
+        "{:?}",
+        texts(&stored)
+    );
+    let mut said = texts(&stored);
+    said.remove(1);
+    assert_eq!(
+        said,
+        [
+            "You are the boss, still.",
+            "Ticket 2 finished.",
+            "Ticket 3 finished.",
+            "PR #618 is green.",
+            "Merging it."
+        ]
+    );
+    assert_eq!(stored.compaction_history.len(), 1);
+
+    let read = store.get(&turn.id).unwrap().unwrap();
+    let mut compacted = read.clone();
+    compacted.compact_with_summary("All but the last.", 1, CompactionKind::Summarisation);
+    let mut edit = store.get(&turn.id).unwrap().unwrap();
+    edit.messages[2].content = "Ticket 2 finished, said again.".into();
+    store.save(&edit).unwrap();
+    assert!(compacted
+        .compaction_onto(
+            &read,
+            store.get(&turn.id).unwrap().unwrap(),
+            COMPACTION_OWNED_METADATA
+        )
+        .is_none());
+}
+
 /// A name or model changed since a save's copy was read is kept through
 /// that save; one the copy changed itself lands.
 #[cfg(test)]
@@ -7342,6 +7440,12 @@ mod tests {
     fn the_file_store_saves_a_rewrite_only_over_what_it_read() {
         let dir = tempfile::tempdir().unwrap();
         assert_save_if_current_contract(&JsonlSessionStore::new(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn the_file_store_keeps_a_compaction_carried_onto_what_was_appended() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_compaction_carries_contract(&JsonlSessionStore::new(dir.path()).unwrap());
     }
 
     #[test]
@@ -10710,6 +10814,17 @@ mod tests {
             0,
             "fewer replayed than kept keeps them all"
         );
+        let mut few = Session::new("desk", "kingsley", "desk");
+        few.set_system_message("You are the boss.");
+        few.messages.push(shown("Notice 0"));
+        few.add_user_message("Ticket 4 finished.", None);
+        assert_eq!(
+            few.keep_from(9),
+            2,
+            "from the first replayed, past the system row"
+        );
+        few.messages.truncate(2);
+        assert_eq!(few.keep_from(9), 2, "none replayed keeps none");
 
         session.compact_with_summary("what came before", 2, CompactionKind::Summarisation);
         let kept: Vec<&str> = session.messages[1..]

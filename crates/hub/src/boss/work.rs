@@ -50,6 +50,8 @@ const INDEX_TITLE: usize = 80;
 const INDEX_WHO: usize = 40;
 /// How many of an id's first characters are its handle.
 const HANDLE: usize = 8;
+/// How many of the items a handle shared by several names are said.
+const AMBIGUOUS_SHOWN: usize = 10;
 /// The most tasks one goal is added with.
 const TASKS_MAX: usize = 50;
 const TITLE_MAX: usize = 200;
@@ -228,16 +230,17 @@ fn item_id(input: &Value, key: &str, items: &[WorkItem]) -> Result<Option<Option
         .transpose()
 }
 
-/// The item `said` names: an id, as it is, or the start of the id of only
-/// one of `items`, as its handle is.
+/// The one of `items` `said` names: by its id, or by its handle or any
+/// longer start of its id, so long as no other item's id starts so.
 pub(super) fn resolved(items: &[WorkItem], said: &str) -> Result<Uuid, String> {
-    if said.is_empty() {
-        return Err("Say which item: its handle or id.".into());
+    if said.chars().count() < HANDLE {
+        return Err(format!(
+            "Say which item: its handle ({HANDLE} characters) or id."
+        ));
     }
-    if let Ok(id) = said.parse() {
-        return Ok(id);
-    }
-    let said = said.to_ascii_lowercase();
+    let said = said
+        .parse::<Uuid>()
+        .map_or_else(|_| said.to_ascii_lowercase(), |id| id.to_string());
     let named: Vec<&WorkItem> = items
         .iter()
         .filter(|i| i.id.to_string().starts_with(&said))
@@ -249,7 +252,8 @@ pub(super) fn resolved(items: &[WorkItem], said: &str) -> Result<Uuid, String> {
             "{said} starts the ids of {} items: say the whole id of one of them: {}.",
             many.len(),
             many.iter()
-                .map(|i| format!("“{}” {}", i.title, i.id))
+                .take(AMBIGUOUS_SHOWN)
+                .map(|i| format!("“{}” {}", clip(&i.title, INDEX_TITLE), i.id))
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
@@ -639,14 +643,28 @@ pub fn regiven(items: &[WorkItem]) -> String {
     };
     let body = std::iter::once(listing)
         .chain((left > 0).then(|| {
-            format!("{left} more open items aren't shown: crew.work list reads them.")
+            format!(
+                "{} not shown: crew.work list reads them.",
+                counted(left, "more open item")
+            )
         }))
         .chain((closed_elsewhere > 0).then(|| {
-            format!("{closed_elsewhere} closed items stand under no open item: crew.work list with all reads them.")
+            format!(
+                "{} under no open item: crew.work list with all reads them.",
+                counted(closed_elsewhere, "closed item")
+            )
         }))
         .collect::<Vec<_>>()
         .join("\n");
     format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
+}
+
+/// `n` of `what`, as said.
+fn counted(n: usize, what: &str) -> String {
+    match n {
+        1 => format!("1 {what}"),
+        n => format!("{n} {what}s"),
+    }
 }
 
 /// `item`'s line in the index, `depth` deep, with `closed` items under it.
@@ -666,14 +684,6 @@ fn indexed(depth: usize, item: &WorkItem, closed: Option<usize>) -> String {
         handle(item.id),
         item.state.as_str()
     )
-}
-
-/// The list owed to `conversation`'s next round, when one is.
-pub async fn regive(store: &dyn BossStore, conversation: &Conversation) -> Result<Option<String>> {
-    Ok(match conversation.reseed {
-        true => Some(regiven(&store.items(conversation.id, false).await?)),
-        false => None,
-    })
 }
 
 /// The `due` notice of `item`, due at `due_at`: one per item and due time.

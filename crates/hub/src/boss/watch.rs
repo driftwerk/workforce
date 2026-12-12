@@ -691,16 +691,10 @@ async fn start(
         return Err("Say in note why you wait and what you'll do when it ends.".into());
     }
     let item = match input["item_id"].as_str() {
-        Some(said) => {
-            let items = store.items(c.id, false).await.map_err(internal)?;
-            let id = super::work::resolved(&items, said.trim())?;
-            items
-                .iter()
-                .any(|i| i.id == id)
-                .then_some(id)
-                .ok_or("That isn't one of your work items.")?;
-            Some(id)
-        }
+        Some(said) => Some(super::work::resolved(
+            &store.items(c.id, false).await.map_err(internal)?,
+            said.trim(),
+        )?),
         None => None,
     };
     let until_merged = kind == WatchKind::Pr && input["until_merged"].as_bool().unwrap_or(false);

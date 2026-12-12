@@ -266,10 +266,7 @@ pub(super) async fn what_is_refused_is_said(store: Arc<dyn BossStore>) {
             json!({ "action": "update", "id": goal.id.to_string() }),
             "Say what changes",
         ),
-        (
-            json!({ "action": "update", "id": "seven" }),
-            "No item seven",
-        ),
+        (json!({ "action": "update", "id": "seven" }), "its handle"),
         (
             json!({ "action": "update", "id": goal.id.to_string(), "parent": task.id.to_string() }),
             "under itself",
@@ -559,31 +556,20 @@ pub(super) async fn the_list_is_given_again_as_an_index(store: Arc<dyn BossStore
     )
     .await;
 
-    assert_eq!(
-        regive(store.as_ref(), &c).await.unwrap(),
-        None,
-        "nothing owed"
-    );
-    store.set_reseed(c.id, true).await.unwrap();
-    let c = store.conversation(c.id).await.unwrap().unwrap();
-    let block = regive(store.as_ref(), &c).await.unwrap().expect("owed");
+    let block = regiven(&store.items(c.id, false).await.unwrap());
     assert!(block.starts_with(INDEX), "{block}");
     let goal = titled(store.as_ref(), &c, "G").await;
     let b = titled(store.as_ref(), &c, "B").await;
     for shown in [
         format!("- {} [open] G · you · 1 closed", handle(goal.id)),
         format!("  - {} [open] B · you", handle(b.id)),
-        "1 closed items stand under no open item".to_string(),
+        "1 closed item under no open item".to_string(),
     ] {
         assert!(block.contains(&shown), "{shown}: {block}");
     }
     assert!(
         !block.contains(&handle(a.id)) && !block.contains("Gone") && !block.contains("[done]"),
         "never a closed item: {block}"
-    );
-    assert!(
-        store.conversation(c.id).await.unwrap().unwrap().reseed,
-        "owed until the round that carries it is kept"
     );
 }
 
@@ -970,11 +956,9 @@ mod postgres {
             assert!(!items.iter().any(|i| i.title == "Not this boss's"));
             let c = store.conversation(c.id).await.unwrap().unwrap();
             assert!(c.reseed, "the list is owed whole to its first turn");
-            assert!(regive(&store, &c)
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("Make the suite green"));
+            assert!(
+                regiven(&store.items(c.id, false).await.unwrap()).contains("Make the suite green")
+            );
 
             store.set_reseed(c.id, false).await.unwrap();
             assert_eq!(import(&store, &c, &classic).await.unwrap(), 0, "once");
@@ -1130,7 +1114,7 @@ fn a_full_list_is_given_again_as_a_bounded_index_of_its_open_items() {
         );
         assert_eq!(shown.len(), 200, "every open item");
         assert_eq!(given.matches(" · 7 closed").count(), 25, "{given}");
-        assert!(!given.contains("aren't shown"));
+        assert!(!given.contains("not shown"));
         assert_eq!(regiven(&items), given, "the same every time");
     }
 }
@@ -1145,7 +1129,7 @@ fn an_index_past_its_bounds_is_cut_in_its_order_and_says_how_many_more() {
     assert!(given.chars().count() <= INDEX_CHARS);
     assert!(given.contains(&handle(many[0].id)) && !given.contains(&handle(many[OPEN_MAX].id)));
     assert!(
-        given.contains("50 more open items aren't shown: crew.work list reads them."),
+        given.contains("50 more open items not shown: crew.work list reads them."),
         "{given}"
     );
     let entries = || ["one", "two", "three"].map(String::from).to_vec();
@@ -1204,8 +1188,25 @@ fn a_handle_names_the_one_item_whose_id_it_starts() {
         shared.contains(&two.id.to_string()) && shared.contains(&three.id.to_string()),
         "{shared}"
     );
-    assert!(resolved(&items, "ffff")
+    assert!(resolved(&items, "ffffffff")
         .unwrap_err()
-        .contains("No item ffff"));
+        .contains("No item ffffffff"));
+    assert!(
+        resolved(&items, "abcd").unwrap_err().contains("its handle"),
+        "never less than a handle"
+    );
     assert!(resolved(&items, "").is_err());
+    assert!(
+        resolved(&items, &one.id.to_string().to_uppercase()) == Ok(one.id),
+        "a whole id in any case"
+    );
+    let crowd: Vec<WorkItem> = (0..AMBIGUOUS_SHOWN as u128 + 5)
+        .map(|n| at(0xabcd_0003 << 96 | n))
+        .collect();
+    let said = resolved(&crowd, &handle(crowd[0].id)).unwrap_err();
+    assert!(
+        said.contains(&format!("{} items", crowd.len()))
+            && said.matches("“item ").count() == AMBIGUOUS_SHOWN,
+        "{said}"
+    );
 }
