@@ -3551,7 +3551,7 @@ mod uplink_tests {
         let (sam, device, bearer) = hub.sam();
         let mut mia = hub.person(IdentityRole::Member);
         let (_, mias) = pair_device(&hub.fx, &hub.devices, &mut mia, "Mia's Mac");
-        // What every paired device is given as the hub starts.
+        // The scopes every device is paired with, and healed to as the hub starts.
         workforce_pairing::PairingStore::normalize_device_scopes(
             hub.devices.as_ref(),
             &crate::jwt::device_scopes(),
@@ -3745,6 +3745,105 @@ mod uplink_tests {
             None,
             "a classic boss's turn takes them"
         );
+    }
+
+    /// A Desk reads how its group's boss runs before it opens anything: a
+    /// classic boss's read leaves no conversation behind, and a conversing
+    /// one's open keeps it in the boss's store at once, so the person's
+    /// first words go to it before any notice has.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_desk_reads_how_its_groups_boss_runs_and_opens_only_a_conversing_ones() {
+        use crate::boss::person::{given, Via, Words};
+        use crate::boss::store::NoticeKind;
+        use crate::boss_links::conversation::{open, shown};
+
+        let store = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let hub = bossing_on(store, "classic").await;
+        let (sam, device, bearer_token) = hub.sam();
+        let mut mia = hub.person(IdentityRole::Member);
+        let (_, mias) = pair_device(&hub.fx, &hub.devices, &mut mia, "Mia's Mac");
+        let acme = links::mint(
+            hub.state(),
+            sam.id,
+            &device.id,
+            &request(&key(), "acme", "devbox"),
+        )
+        .unwrap();
+        let id = acme.record.id.to_string();
+        let channel = crate::boss_links::conversation::boss_channel(&acme.link.group_key);
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let read = |who: String| {
+            let (state, id) = (Arc::clone(&hub.fx.state), id.clone());
+            async move {
+                shown(State(state), bearer(&who), Path(id))
+                    .await
+                    .map(|Json(v)| v)
+                    .map_err(|(status, _)| status)
+            }
+        };
+        let none_opened = || {
+            allan
+                .sessions
+                .find(&channel, &sam.id.to_string())
+                .unwrap()
+                .is_none()
+        };
+
+        let classic = read(bearer_token.clone()).await.unwrap();
+        assert_eq!(classic, json!({"channel": channel, "runtime": "classic"}));
+        assert!(none_opened(), "reading opens nothing");
+        assert_eq!(read(mias).await.err(), Some(StatusCode::NOT_FOUND));
+
+        runs_as(&hub, "conversation");
+        assert_eq!(
+            read(bearer_token.clone()).await.unwrap()["runtime"],
+            "conversation"
+        );
+        assert!(none_opened());
+        let Json(opened) = open(
+            State(Arc::clone(&hub.fx.state)),
+            bearer(&bearer_token),
+            Path(id.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened["channel"], json!(channel));
+        assert_eq!(opened["runtime"], "conversation");
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let c = bosses
+            .store
+            .find(&crate::boss::remote::key_of(
+                sam.id,
+                "allan",
+                &acme.link.group_key,
+            ))
+            .await
+            .unwrap()
+            .expect("kept in the boss's store as it opens");
+        assert_eq!(opened["sessionId"], json!(c.id.to_string()));
+
+        let message = Uuid::new_v4();
+        let turn = crate::turn_loop::tests::dm_turn(message);
+        let words = Words {
+            id: message.to_string(),
+            text: "Start with acme-web.",
+            shown: "Start with acme-web.",
+            mark: turn.turn.mark(),
+            trust: None,
+            via: Via::Desk,
+        };
+        let session = c.id.to_string();
+        let owner = sam.id.to_string();
+        let given = given(&hub.fx.state, &allan, &session, &owner, &turn, words, false).await;
+        assert_eq!(
+            given,
+            Some(Ok(())),
+            "the first words go to the conversation"
+        );
+        let pending = bosses.store.pending(c.id, 10).await.unwrap();
+        assert!(pending.iter().any(|p| p.notice.kind == NoticeKind::Person));
     }
 
     /// A group's conversation keeps what waits for it through a config

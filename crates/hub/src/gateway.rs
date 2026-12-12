@@ -1108,7 +1108,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/me/remote-mcp-tokens/{id}", axum::routing::delete(crate::api_handlers::remote_mcp_tokens::revoke_my_token))
         .route("/api/me/desk-boss-links", get(crate::api_handlers::desk_boss_links::list).post(crate::api_handlers::desk_boss_links::create))
         .route("/api/me/desk-boss-links/{id}", axum::routing::delete(crate::api_handlers::desk_boss_links::revoke))
-        .route("/api/me/desk-boss-links/{id}/conversation", post(crate::boss_links::conversation::open))
+        .route("/api/me/desk-boss-links/{id}/conversation", get(crate::boss_links::conversation::shown).post(crate::boss_links::conversation::open))
         // A person's Desk sharing their work with an agent here (Sees): the
         // device mints and revokes; the `wfk_` token pushes, forgets and
         // reads its counts, each checking its own token.
