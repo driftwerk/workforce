@@ -5087,6 +5087,7 @@ pub fn spawn_slack_dispatch_loop(
                         user = %user,
                         message_ts = %message_ts,
                         thread_ts = ?thread_ts,
+                        edit_ts = ?edit_ts,
                         old_len = old_text.len(),
                         new_len = new_text.len(),
                         "message changed"
