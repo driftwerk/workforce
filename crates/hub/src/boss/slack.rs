@@ -316,11 +316,13 @@ fn unread(e: eyre::Report) -> String {
     UNREAD.into()
 }
 
-/// `text` as Slack shows it plainly, lines kept: its secrets redacted, its
-/// broadcasts defused, and `&`, `<` and `>` escaped so no mention, link or
-/// channel markup in it works.
+/// `text` as Slack shows it plainly, lines kept: out of the fences outside
+/// content is kept in, its secrets redacted, its broadcasts defused, and
+/// `&`, `<` and `>` escaped so no mention, link or channel markup in it
+/// works.
 fn plain(text: &str) -> String {
-    crate::slack_blocks::card_text(text)
+    let text = workforce_agent::security::external_content::unfenced(text);
+    crate::slack_blocks::card_text(&text)
         .chars()
         .filter(|c| !c.is_control() || *c == '\n')
         .fold(String::with_capacity(text.len()), |mut out, c| {

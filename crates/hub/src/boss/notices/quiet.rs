@@ -3,6 +3,8 @@
 //! on a board it sees whose session hasn't run for as long. Each is told
 //! once per silence: its key carries when the session last moved.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_common::oversight::Oversight;
@@ -12,11 +14,23 @@ use workforce_desk::sight::lasted;
 use workforce_desk::{TicketQuery, TicketView};
 
 use super::{about_session, from_session, named, named_as, quoted, ticket_of, Draft, Listener};
+use crate::boss::runner::SWEEP;
 use crate::boss::store::NoticeKind;
+use crate::boss::BossStore;
 use crate::desk_crew::CrewHub;
 
-/// The tickets in Doing, board by board, read once a sweep for every boss.
-pub(super) type Doing = Vec<(Board, Vec<TicketView>)>;
+/// How long a replica's stamp of the sessions its Desk runs holds without
+/// its next sweep: ten sweeps, so a slow or late one is no orphan, and only
+/// a replica gone that long has its sessions taken as stopped.
+const REPLICA_HOLDS: std::time::Duration = std::time::Duration::from_secs(10 * SWEEP.as_secs());
+
+/// What a sweep reads once for every boss: the tickets in Doing, board by
+/// board, and the sessions seen running on any replica or machine.
+#[derive(Default)]
+pub(super) struct Doing {
+    tickets: Vec<(Board, Vec<TicketView>)>,
+    running: HashSet<Uuid>,
+}
 
 /// What the boss `agent`, overseeing as `o`, is told has gone quiet now,
 /// of its sessions and of the tickets in `doing`.
@@ -40,15 +54,45 @@ pub(super) fn drafts(crew: &CrewHub, agent: &str, o: &Oversight, doing: &Doing) 
         .collect()
 }
 
-/// The tickets in Doing on every board, when a boss of `listeners` is
-/// told of quiet: none read otherwise.
-pub(super) async fn doing(crew: &CrewHub, listeners: &[Listener]) -> Doing {
+/// The tickets in Doing on every board, and the sessions running, when a
+/// boss of `listeners` is told of quiet: none read otherwise. This Desk's
+/// own running sessions are stamped first, in `store` as `holder`'s, for
+/// every replica. What can't be stamped or read leaves no ticket to tell
+/// of: a ticket said orphaned whose session runs would have it started
+/// twice.
+pub(super) async fn doing(
+    crew: &CrewHub,
+    store: &dyn BossStore,
+    holder: &str,
+    listeners: &[Listener],
+) -> Doing {
     if listeners
         .iter()
         .all(|l| l.oversight.wake.quiet_minutes == 0)
     {
-        return Vec::new();
+        return Doing::default();
     }
+    let here: Vec<Uuid> = crew
+        .desk()
+        .list()
+        .iter()
+        .filter(|v| v.live && v.state != SessionState::Closed)
+        .map(|v| v.id)
+        .collect();
+    let running = async {
+        store.seen_running(&here, holder, REPLICA_HOLDS).await?;
+        store.running().await
+    };
+    let running = match running.await {
+        Ok(running) => running,
+        Err(e) => {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "the sessions running couldn't be read for tickets left with no session"
+            );
+            return Doing::default();
+        }
+    };
     let boards = match crew.desk().boards().await {
         Ok(boards) => boards,
         Err(e) => {
@@ -56,17 +100,17 @@ pub(super) async fn doing(crew: &CrewHub, listeners: &[Listener]) -> Doing {
                 error = format!("{e:#}"),
                 "the boards couldn't be read for tickets left with no session"
             );
-            return Vec::new();
+            return Doing::default();
         }
     };
     let query = TicketQuery {
         state: Some(TicketState::Doing),
         ..TicketQuery::default()
     };
-    let mut doing = Vec::new();
+    let mut tickets = Vec::new();
     for b in boards {
         match crew.desk().tickets(b.id, &query).await {
-            Ok(tickets) => doing.push((b, tickets)),
+            Ok(of_board) => tickets.push((b, of_board)),
             Err(e) => tracing::warn!(
                 board = %b.id,
                 error = format!("{e:#}"),
@@ -74,7 +118,7 @@ pub(super) async fn doing(crew: &CrewHub, listeners: &[Listener]) -> Doing {
             ),
         }
     }
-    doing
+    Doing { tickets, running }
 }
 
 /// Whether `view` is mid-turn, waiting on nothing it started, and has shown
@@ -87,7 +131,7 @@ pub(super) fn gone_quiet(view: &SessionView, now: DateTime<Utc>, quiet: chrono::
 }
 
 /// The tickets of `doing` on the boards `o`'s scope sees whose session
-/// hasn't run for `quiet` by `now`.
+/// no replica or machine runs, and hasn't for `quiet` by `now`.
 fn orphaned<'a>(
     crew: &'a CrewHub,
     o: &Oversight,
@@ -97,6 +141,7 @@ fn orphaned<'a>(
 ) -> impl Iterator<Item = Draft> + 'a {
     let seen = crew.desk().seen_by(&o.scope);
     doing
+        .tickets
         .iter()
         .filter(move |(b, _)| seen.sees(b.group.as_deref()))
         .flat_map(|(_, tickets)| tickets)
@@ -105,7 +150,7 @@ fn orphaned<'a>(
                 .ticket
                 .session()
                 .filter(|_| t.ticket.state == TicketState::Doing && !t.snoozed)
-                .filter(|s| !crew.session_runs(&s.to_string()))?;
+                .filter(|s| !doing.running.contains(s))?;
             let view = crew.desk().view(session).ok();
             let label = view.as_ref().map(SessionView::label);
             let since = view

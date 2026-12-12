@@ -606,6 +606,77 @@ fn an_open_goal_shows_only_its_latest_closed_items() {
 }
 
 #[test]
+fn the_floor_is_shown_what_the_boss_is_given_as_a_tree() {
+    let c = Uuid::new_v4();
+    let goal = item(c, "goal", None, 0);
+    let session = Uuid::new_v4();
+    let held = WorkItem {
+        holder: Holder::Session(session),
+        state: ItemState::Waiting,
+        waits_on: Some("w".repeat(WAITS_MAX)),
+        ..item(c, "held", Some(goal.id), 1)
+    };
+    let first = WorkItem {
+        state: ItemState::Done,
+        evidence: Some("e".repeat(TEXT_MAX)),
+        ..item(c, "first", Some(goal.id), 0)
+    };
+    let orphan = WorkItem {
+        holder: Holder::Outside("the design team".into()),
+        ..item(c, "orphan", Some(Uuid::new_v4()), 0)
+    };
+    let closed = WorkItem {
+        state: ItemState::Dropped,
+        ..item(c, "closed", None, 0)
+    };
+    let (tree, more) = shown(&[goal, first, held, orphan, closed], FLOOR_MAX);
+    assert_eq!(more, 0);
+    let titles = |items: &[ShownItem]| items.iter().map(|i| i.title.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        titles(&tree),
+        ["goal", "orphan"],
+        "a closed top item is left out"
+    );
+    assert_eq!(titles(&tree[0].children), ["first", "held"]);
+    assert_eq!(tree[0].children[1].holder, ShownHolder::Session { session });
+    let clipped = |text: &Option<String>| text.as_ref().unwrap().chars().count() <= SHOWN_MAX;
+    assert!(clipped(&tree[0].children[1].waits_on));
+    assert!(clipped(&tree[0].children[0].evidence));
+    assert_eq!(
+        serde_json::to_value(&tree[1].holder).unwrap(),
+        json!({ "kind": "outside", "who": "the design team" })
+    );
+}
+
+#[test]
+fn the_floor_is_shown_a_long_list_cut_in_its_order_and_told_how_many_more() {
+    let c = Uuid::new_v4();
+    let goals: Vec<WorkItem> = (0..3)
+        .map(|n| item(c, &format!("goal {n}"), None, n))
+        .collect();
+    let tasks: Vec<WorkItem> = goals
+        .iter()
+        .flat_map(|g| (0..2).map(|n| item(c, &format!("{} task {n}", g.title), Some(g.id), n)))
+        .collect();
+    let all: Vec<WorkItem> = goals.into_iter().chain(tasks).collect();
+    fn titles(items: &[ShownItem]) -> Vec<String> {
+        items
+            .iter()
+            .flat_map(|i| [vec![i.title.clone()], titles(&i.children)].concat())
+            .collect()
+    }
+    let (tree, more) = shown(&all, 4);
+    assert_eq!(
+        titles(&tree),
+        ["goal 0", "goal 0 task 0", "goal 0 task 1", "goal 1"],
+        "a goal before its tasks, in their order"
+    );
+    assert_eq!(more, 5);
+    assert_eq!(shown(&all, all.len()).1, 0);
+    assert!(shown(&all, 0).0.is_empty());
+}
+
+#[test]
 fn a_due_notice_is_one_per_item_and_time() {
     let check = item(Uuid::new_v4(), "check", None, 0);
     let at = Utc::now();

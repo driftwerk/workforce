@@ -175,3 +175,30 @@ fn a_card_changing_the_persons_settings_is_the_holders_alone() {
         );
     }
 }
+
+/// Every call a tool acts by, in words the person reads: what a boss
+/// didn't do is never said by a tool's name.
+#[test]
+fn every_acting_call_is_said_in_plain_words() {
+    let tabled = [&CONTROL, &DECIDE, &TICKET_EDIT, &MACHINES]
+        .into_iter()
+        .flat_map(|r| r.calls)
+        .filter(|(_, _, kind)| *kind == Kind::Act)
+        .map(|(_, call, _)| *call);
+    let acting: Vec<&str> = tabled
+        .chain(crew_calls("crew.start"))
+        .chain(crew_calls("crew.send"))
+        .chain([
+            "crew.ask_session",
+            preferences::PREFER,
+            directives::NAME,
+            super::super::super::cadence_tool::NAME,
+        ])
+        .collect();
+    let unknown = plainly("crew.unheard_of");
+    for call in acting {
+        let said = plainly(call);
+        assert_ne!(said, unknown, "{call}");
+        assert!(!said.contains("crew."), "{call}: {said}");
+    }
+}

@@ -53,16 +53,18 @@ pub struct DeskNotices {
     crew: Weak<CrewHub>,
     store: Arc<dyn BossStore>,
     bus: Arc<dyn BossBus>,
+    /// What this hub stamps the sessions its Desk runs as ([`quiet::doing`]).
+    holder: String,
 }
 
 /// Installs Desk's notices for `crew`'s conversation bosses, kept in
 /// `bosses`' store and woken on its bus.
 pub fn install(crew: &Arc<CrewHub>, bosses: &Bosses) {
-    let notices = Arc::new(DeskNotices {
-        crew: Arc::downgrade(crew),
-        store: Arc::clone(&bosses.store),
-        bus: Arc::clone(&bosses.bus),
-    });
+    let notices = Arc::new(DeskNotices::new(
+        crew,
+        Arc::clone(&bosses.store),
+        Arc::clone(&bosses.bus),
+    ));
     crew.desk()
         .store()
         .notice_bosses_with(Arc::clone(&notices) as Arc<dyn BossNotices>);
@@ -86,6 +88,15 @@ pub(crate) async fn conversation_of(
 }
 
 impl DeskNotices {
+    fn new(crew: &Arc<CrewHub>, store: Arc<dyn BossStore>, bus: Arc<dyn BossBus>) -> Self {
+        Self {
+            crew: Arc::downgrade(crew),
+            store,
+            bus,
+            holder: format!("hub:{}", Uuid::new_v4()),
+        }
+    }
+
     /// The conversation bosses with a conversation now: one whose
     /// conversation can't be read is left out, and said.
     async fn listeners(&self, crew: &CrewHub) -> Vec<Listener> {
@@ -143,7 +154,7 @@ impl DeskNotices {
             return;
         };
         let listeners = self.listeners(&crew).await;
-        let doing = quiet::doing(&crew, &listeners).await;
+        let doing = quiet::doing(&crew, self.store.as_ref(), &self.holder, &listeners).await;
         for l in &listeners {
             for draft in quiet::drafts(&crew, &l.agent, &l.oversight, &doing) {
                 self.tell(draft.to(l.conversation)).await;

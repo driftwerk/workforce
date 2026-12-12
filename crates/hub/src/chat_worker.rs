@@ -296,7 +296,7 @@ async fn run_chat_turn(
 
 /// Publish a turn's progress; a Desk turn's (`desk`) also carries what only
 /// a Desk gateway knows how to show, so an older gateway never meets it.
-async fn forward_progress(
+pub(crate) async fn forward_progress(
     mut progress_rx: tokio::sync::mpsc::Receiver<ProgressEvent>,
     nats: async_nats::Client,
     subject: String,
@@ -473,7 +473,11 @@ pub(crate) fn after_answer(
         .chain(route.map(|line| ChatProgress::Route { line }))
 }
 
-async fn publish_progress(nats: &async_nats::Client, subject: &str, progress: ChatProgress) {
+pub(crate) async fn publish_progress(
+    nats: &async_nats::Client,
+    subject: &str,
+    progress: ChatProgress,
+) {
     match serde_json::to_vec(&progress) {
         Ok(bytes) => {
             if let Err(e) = nats.publish(subject.to_string(), bytes.into()).await {

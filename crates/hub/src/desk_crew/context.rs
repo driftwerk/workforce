@@ -479,6 +479,8 @@ fn recent_posts(boss: &AgentService, owner: &str) -> Vec<Post> {
         .messages
         .into_iter()
         .filter(|m| m.from == workforce_desk::Author::Agent && !m.text.trim().is_empty())
+        // What a conversation boss was given, shown in its DM, it never told.
+        .filter(|m| !m.mark.as_ref().is_some_and(|k| k.noticed))
         .map(|m| Post {
             at: m.at,
             text: m.text,

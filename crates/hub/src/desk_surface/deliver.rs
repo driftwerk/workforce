@@ -48,6 +48,8 @@ pub(crate) struct Delivery {
     pub text: String,
     pub files: Vec<DeskFile>,
     pub request_id: Option<String>,
+    /// A boss's own words to the person ([`DeskMark::told`]).
+    pub told: bool,
 }
 
 impl Delivery {
@@ -57,6 +59,7 @@ impl Delivery {
             text: text.into(),
             files: Vec::new(),
             request_id: None,
+            told: false,
         }
     }
 }
@@ -171,6 +174,7 @@ pub(crate) async fn deliver_as<'a>(
             delivery: Some(delivery.kind),
             request_id: delivery.request_id,
             files: delivery.files,
+            told: delivery.told,
             ..target.place.mark()
         }),
     };

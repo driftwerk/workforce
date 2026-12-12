@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -845,6 +846,38 @@ impl BossStore for PostgresBossStore {
             }
         }
         Ok(removed)
+    }
+
+    async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {
+        let holds = holds.as_secs_f64();
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "DELETE FROM sessions_seen \
+             WHERE holds_until < now() OR (holder = $2 AND session <> ALL($1::uuid[]))",
+            &[&sessions, &holder],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO sessions_seen (session, holder, holds_until) \
+             SELECT unnest($1::uuid[]), $2, now() + make_interval(secs => $3::double precision) \
+             ON CONFLICT (session, holder) DO UPDATE SET holds_until = EXCLUDED.holds_until",
+            &[&sessions, &holder, &holds],
+        )
+        .await?;
+        Ok(tx.commit().await?)
+    }
+
+    async fn running(&self) -> Result<HashSet<Uuid>> {
+        Ok(self
+            .many(
+                "SELECT DISTINCT session FROM sessions_seen WHERE holds_until >= now()",
+                &[],
+                |row| Ok(row.try_get::<_, Uuid>(0)?),
+            )
+            .await?
+            .into_iter()
+            .collect())
     }
 
     async fn open_watch(&self, watch: &Watch, max_open: usize) -> Result<Opened> {

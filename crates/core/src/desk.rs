@@ -727,15 +727,24 @@ pub struct DeskMark {
     /// the reply stays, and Desk says what it answered is gone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered_deleted: bool,
-    /// The person's message to a boss that runs as one conversation: its
-    /// conversation is given it as a notice, so the model's history of the
-    /// session leaves this copy out.
+    /// What a boss that runs as one conversation is given as a notice, shown
+    /// in its DM: the person's message, or a notice of its own
+    /// ([`DeskMark::notice`]). The model's history of the session leaves
+    /// this copy out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub noticed: bool,
     /// A boss's working note in its conversation, said between what it
     /// tells the person: shown muted, and never notifies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub note: bool,
+    /// A boss's own words to the person in its conversation
+    /// (`crew.tell_person`): a message for them, which notifies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
+    /// A notice a boss's conversation was given, by its kind (`turn_end`,
+    /// `watch_end`, …): one row of the DM, with the notice's whole text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// How far a person has read a place: through `at`, the item seen last
@@ -1868,6 +1877,24 @@ mod tests {
             DeskStep::of(&"t".repeat(200), false, 1).tool.len(),
             STEP_TOOL_CHARS
         );
+        let told = DeskMark {
+            delivery: Some(DeliveryKind::Update),
+            told: true,
+            ..DeskMark::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&told).unwrap(),
+            json!({"delivery": "update", "told": true})
+        );
+        let notice = DeskMark {
+            delivery: Some(DeliveryKind::Notice),
+            noticed: true,
+            notice: Some("turn_end".into()),
+            ..DeskMark::default()
+        };
+        let shown = json!({"delivery": "notice", "noticed": true, "notice": "turn_end"});
+        assert_eq!(serde_json::to_value(&notice).unwrap(), shown);
+        assert_eq!(serde_json::from_value::<DeskMark>(shown).unwrap(), notice);
         let newer: DeskMark = serde_json::from_value(json!({"delivery": "digest"})).unwrap();
         assert_eq!(
             newer.delivery,

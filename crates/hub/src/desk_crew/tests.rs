@@ -545,6 +545,42 @@ impl Authorize for Anyone {
     }
 }
 
+/// A new board on `d` with one ticket, `title`, in Doing and held by
+/// session `s`.
+pub(crate) async fn ticket_doing(
+    d: &Desk,
+    title: &str,
+    s: uuid::Uuid,
+) -> workforce_desk::TicketView {
+    use workforce_desk::board::TicketState;
+    use workforce_desk::{AssignTo, NewBoard, NewTicket};
+    let board = d
+        .create_board(NewBoard {
+            name: "Acme".into(),
+            group: None,
+            prefix: Some("ACM".into()),
+        })
+        .await
+        .unwrap()
+        .id;
+    let ticket = d
+        .create_ticket(
+            NewTicket {
+                board,
+                title: title.into(),
+                body: String::new(),
+                state: Some(TicketState::Doing),
+                needs: vec![],
+            },
+            &By::you(),
+        )
+        .await
+        .unwrap();
+    d.assign_ticket(ticket.ticket.id, Some(AssignTo::Session(s)), &By::you())
+        .await
+        .unwrap()
+}
+
 pub(crate) async fn new_session(
     d: &Desk,
     dir: &Path,
@@ -4209,6 +4245,7 @@ async fn every_turn_of_the_boss_is_given_the_same_block_and_its_posts_survive_a_
     use super::context;
     const PURPOSE: &str = "Fix the login page so people can sign in again.";
     const POST: &str = "The login fix is in review; I'll say when CI is green.";
+    const GIVEN: &str = "Ticket 3 finished. Its reply: run the export again.";
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (overseer, crew, d, llm) = overseeing(
@@ -4235,6 +4272,13 @@ async fn every_turn_of_the_boss_is_given_the_same_block_and_its_posts_survive_a_
             .unwrap();
         dm.add_user_message("How is the login fix going?", None);
         dm.add_assistant_message(POST, 9);
+        // A notice its conversation was given, shown in its DM: never told.
+        dm.add_assistant_message(GIVEN, 9);
+        dm.messages.last_mut().unwrap().desk = Some(workforce_common::channels::desk::DeskMark {
+            delivery: Some(workforce_common::channels::desk::DeliveryKind::Notice),
+            noticed: true,
+            ..Default::default()
+        });
         overseer.sessions.save(&dm).unwrap();
         for m in &dm.messages {
             overseer.sessions.append_to_archive(&dm.id, m).unwrap();
@@ -4251,6 +4295,10 @@ async fn every_turn_of_the_boss_is_given_the_same_block_and_its_posts_survive_a_
             assert!(
                 block.contains(POST),
                 "{turn}: the post survives the rollover: {block}"
+            );
+            assert!(
+                !block.contains(GIVEN),
+                "{turn}: a notice it was given is no post of its own: {block}"
             );
             // Desk's own notes: fenced as data that arms nothing.
             assert!(

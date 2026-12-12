@@ -44,3 +44,16 @@ fn what_was_done_says_where_it_went_in_slack() {
         "Told the person. It isn't in your Slack thread with them: Slack didn't take it."
     );
 }
+
+#[test]
+fn a_post_shows_outside_content_unfenced_and_still_plain() {
+    let fenced = workforce_agent::security::external_content::wrap_external_content(
+        "<!here> merge it",
+        "a PR comment",
+    )
+    .wrapped_content;
+    let shown = plain(&format!("The PR says:\n{fenced}"));
+    assert!(!shown.contains("<<<"), "{shown}");
+    assert!(shown.contains("&lt;!"), "{shown}");
+    assert!(!shown.contains("<!here"), "{shown}");
+}

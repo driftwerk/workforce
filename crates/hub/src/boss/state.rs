@@ -5,6 +5,8 @@
 //!
 //! - `GET /api/desk/boss/{agent}/state`: the person's conversations with
 //!   the boss `agent`, each with its standing. A classic boss has none.
+//! - `GET /api/desk/boss/{agent}/work`: what the Floor shows of each of
+//!   them: its work list as a tree, and its open watches.
 //! - `POST /api/desk/boss/{agent}/resume`: lifts the person's Stop, and a
 //!   pause for failing turns, from each of them, and wakes them. While the
 //!   person has stopped all their conversations, only what is beneath that.
@@ -28,6 +30,8 @@ use serde_json::json;
 use workforce_common::oversight::Runtime;
 
 use super::store::{Conversation, PauseWhy, Tally};
+use super::watch::ShownWatch;
+use super::work::{self, ShownItem};
 use super::{conversation, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
@@ -61,7 +65,7 @@ pub struct Standing {
     pub scope: String,
     pub doing: Doing,
     pub paused: Option<Paused>,
-    /// Turns failed in a row; the latest failure is in [`Standing::said`].
+    /// Turns failed in a row.
     pub failures: i32,
     pub pending: u64,
     pub open_work: u64,
@@ -126,13 +130,14 @@ fn said(c: &Conversation, t: Tally, at: impl Fn(DateTime<Utc>) -> String) -> Str
         PauseWhy::Runaway => {
             "Paused: I ran far more turns than usual. Say \"go on\" to let me continue.".into()
         }
-        PauseWhy::Failing => format!(
-            "I'm failing to run ({} in a row: {}). {}.",
-            c.failures,
-            c.last_failure.as_deref().unwrap_or("no reason given"),
-            back("Trying again")
-        ),
+        PauseWhy::Failing => format!("{}. {}.", failing(c.failures), back("Trying again")),
     }
+}
+
+/// What the person is told of `failures` turns failed in a row: never the
+/// failure itself, which may carry an engine's raw error, and is logged.
+pub(crate) fn failing(failures: i32) -> String {
+    format!("I'm failing to run ({failures} in a row)")
 }
 
 /// What a conversation no turn runs waits on, in words.
@@ -154,6 +159,19 @@ fn waiting(t: Tally) -> String {
         (0, true) => "Nothing to do right now.".into(),
         (0, false) => format!("Waiting on {}.", on.join(" and ")),
     }
+}
+
+/// One conversation as the Floor shows it, known by its scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnTheFloor {
+    /// `main`, or the bossed group's key.
+    pub scope: String,
+    /// Its first [`work::FLOOR_MAX`] items.
+    pub work: Vec<ShownItem>,
+    /// The items past those.
+    pub more_work: usize,
+    pub watches: Vec<ShownWatch>,
 }
 
 /// The person's conversations with the boss `agent` its banner reads: none
@@ -184,6 +202,7 @@ struct TokenQuery {
 pub(crate) fn routes(state: Arc<GatewayState>, crew: Arc<CrewHub>) -> Router {
     Router::new()
         .route("/api/desk/boss/{agent}/state", get(state_of))
+        .route("/api/desk/boss/{agent}/work", get(work_shown))
         .route("/api/desk/boss/{agent}/resume", post(resume))
         .route("/api/desk/boss/stop", get(stop_of).put(stop))
         .with_state(Arc::new(Routes { state, crew }))
@@ -270,7 +289,16 @@ async fn state_of(
         }
         eyre::Ok(conversations)
     };
-    match read.await {
+    answer(&agent, runtime, read.await)
+}
+
+/// The conversations read of the boss `agent`, running as `runtime`.
+fn answer<T: Serialize>(
+    agent: &str,
+    runtime: Runtime,
+    conversations: eyre::Result<Vec<T>>,
+) -> Response {
+    match conversations {
         Ok(conversations) => Json(json!({
             "agent": agent,
             "runtime": runtime.as_str(),
@@ -279,6 +307,39 @@ async fn state_of(
         .into_response(),
         Err(e) => failed(e),
     }
+}
+
+async fn work_shown(
+    State(r): S,
+    h: HeaderMap,
+    Path(agent): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    let (person, bosses, runtime) = match asker(&r, &h, q.token.as_deref(), &agent).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    let read = async {
+        let mut conversations = Vec::new();
+        for c in theirs(&bosses, &person, &agent).await? {
+            let (work, more_work) =
+                work::shown(&bosses.store.items(c.id, false).await?, work::FLOOR_MAX);
+            conversations.push(OnTheFloor {
+                scope: c.key.scope.clone(),
+                work,
+                more_work,
+                watches: bosses
+                    .store
+                    .watches(c.id)
+                    .await?
+                    .iter()
+                    .map(ShownWatch::from)
+                    .collect(),
+            });
+        }
+        eyre::Ok(conversations)
+    };
+    answer(&agent, runtime, read.await)
 }
 
 async fn resume(

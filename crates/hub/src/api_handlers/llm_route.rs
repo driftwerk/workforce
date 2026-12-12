@@ -295,9 +295,11 @@ async fn claude_list(
     }
 }
 
-/// Whether `service` runs Codex: only on the hub's coding worker.
-fn has_worker(service: &AgentService) -> bool {
+/// Whether `service` runs Codex: on the hub's coding worker, or on this
+/// host for a boss running as one conversation on a Desk hub.
+fn seats_codex(service: &AgentService) -> bool {
     service.config.coding_session.executor.kind == ExecutorKind::Remote
+        || crate::agent_turn::converses_here(service)
 }
 
 /// Why `route` can't be chosen where `switch` holds, the person holding
@@ -725,7 +727,7 @@ async fn agent_options(
         .options(
             hub_on,
             switch,
-            has_worker(service),
+            seats_codex(service),
             &service.tier_registry(),
         )
         .await
@@ -942,7 +944,7 @@ pub async fn put_my_agent_route(
     let switch = switch_for(&routes, &service);
     if let Some(AgentRoute::Personal(route)) = &write.route {
         let logins = agent_logins(&service, person);
-        let worker = has_worker(&service);
+        let worker = seats_codex(&service);
         let login = logins.of(route.kind);
         if let Some(reason) = refusal(
             route,
