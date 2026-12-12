@@ -153,5 +153,5 @@ pub fn start(state: &Arc<GatewayState>) {
         on_shutdown.cancel();
     });
     let hands = hands::RemoteHands::new(state, bosses.clone());
-    super::runner::Runner::new(Arc::new(hands), bosses).spawn(cancel);
+    super::runner::Runner::new(Arc::new(hands), bosses, cancel).spawn();
 }
