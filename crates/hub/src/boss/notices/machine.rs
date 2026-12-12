@@ -121,6 +121,7 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
             text: &l.said.text,
             details: None,
             chose: None,
+            words: true,
         };
         let (kind, dedupe, text) = match asks {
             true => (
@@ -166,6 +167,7 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
                     u.said.id,
                     &u.said.text,
                     why,
+                    true,
                 ),
                 at: u.at,
             },
