@@ -37,6 +37,9 @@ env:
   # the sha256 Weaviate publishes beside it. Moving it is these two lines.
   WEAVIATE_VERSION: "1.28.4"
   WEAVIATE_SHA256: 0892f23d1802872ddca3a7c489fe9eab17c76de3dc1058d21d51d3f741aa9a18
+  # The NATS the `postgres` job's cross-replica tests run against, as
+  # Driftwerk's prod runs it (infra configs/prod/docker-compose.yml).
+  NATS_IMAGE: nats:2.10-alpine
 
 jobs:
   # A change outside end-user-docs/ is code and runs the full gate; a
@@ -313,6 +316,10 @@ jobs:
   # connections.
   # Every nextest test is a process of its own, so the URL is what keeps
   # each from starting an embedded Postgres of its own.
+  # The hub's cross-replica tests (two replicas over one bus, as prod runs
+  # two hubs) are in these crates too, against a real NATS: without
+  # WORKFORCE_TEST_NATS_URL they skip themselves, and with it each connects
+  # or fails, so here it must be set.
   postgres:
     name: Postgres tests (${{ matrix.partition }}/8)
     needs: [changes, test-build]
@@ -328,6 +335,7 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ github.token }}
       WORKFORCE_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      WORKFORCE_TEST_NATS_URL: nats://127.0.0.1:4222
       # A debug build's deep futures overflow the default 2 MiB stack of a
       # spawned thread (SIGABRT, "has overflowed its stack").
       RUST_MIN_STACK: "16777216"
@@ -341,6 +349,10 @@ jobs:
         with:
           name: postgres
           user: postgres
+      - uses: ./.github/actions/start-nats
+        with:
+          name: nats
+          image: ${{ env.NATS_IMAGE }}
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2
         with:
           tool: cargo-nextest
@@ -354,6 +366,9 @@ jobs:
           set -euo pipefail
           if [ -n "${WORKFORCE_SKIP_POSTGRES_TESTS:-}" ]; then
             echo "::error::WORKFORCE_SKIP_POSTGRES_TESTS is set: the Postgres tests would skip"; exit 1
+          fi
+          if [ -z "${WORKFORCE_TEST_NATS_URL:-}" ]; then
+            echo "::error::WORKFORCE_TEST_NATS_URL is unset: the NATS tests would skip"; exit 1
           fi
           # Each test process holds its pools' sockets and files; the
           # default 1024 runs out ("Too many open files").
@@ -371,6 +386,14 @@ jobs:
           if [ "$made" -lt 40 ]; then
             echo "::error::only $made databases were made: the Postgres tests didn't run"; exit 1
           fi
+      # What the NATS server saw of this partition's tests: the clients that
+      # connected and the JetStream calls they made.
+      - name: The NATS tests reached NATS
+        if: always()
+        run: |
+          set -euo pipefail
+          curl -fsS http://127.0.0.1:8222/varz | jq '{version, total_connections, in_msgs, out_msgs}'
+          curl -fsS http://127.0.0.1:8222/jsz | jq '{streams, consumers, api}'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
