@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use eyre::Result;
 use futures::StreamExt;
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -275,6 +276,40 @@ pub(crate) fn what(w: &Watch) -> String {
             Some(at) => format!("a time, {}", at.format("%Y-%m-%d %H:%M UTC")),
             None => "a time".into(),
         },
+    }
+}
+
+/// An open watch as the person's Floor shows it: what it waits on, with no
+/// id of GitHub's or the hub's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShownWatch {
+    pub kind: WatchKind,
+    pub repo: Option<String>,
+    pub number: Option<i64>,
+    pub branch: Option<String>,
+    pub until_merged: bool,
+    /// The boss's own words: why it waits and what it does next.
+    pub note: String,
+    pub due_at: Option<DateTime<Utc>>,
+    pub expires_at: DateTime<Utc>,
+    /// Reads in a row that failed.
+    pub failures: i32,
+}
+
+impl From<&Watch> for ShownWatch {
+    fn from(w: &Watch) -> Self {
+        Self {
+            kind: w.kind,
+            repo: w.repo.clone(),
+            number: w.number,
+            branch: w.branch.clone(),
+            until_merged: w.until_merged,
+            note: w.note.clone(),
+            due_at: w.due_at,
+            expires_at: w.expires_at,
+            failures: w.failures,
+        }
     }
 }
 

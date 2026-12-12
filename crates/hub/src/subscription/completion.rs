@@ -280,6 +280,7 @@ impl CliCompletion {
         };
         CodexEngine::drive_contained(
             subscriptions.shared(),
+            None,
             sandbox.as_ref(),
             &round,
             login,
