@@ -52,7 +52,7 @@ mod goal_check;
 mod handed;
 pub(crate) use down::{data_volume_filling, data_volume_ok};
 pub(crate) use handed::delivering;
-pub(crate) use items::needs_you;
+pub(crate) use items::{goes_to_boss, needs_you};
 pub(crate) use plan_limit::at_time;
 mod handover;
 mod held;

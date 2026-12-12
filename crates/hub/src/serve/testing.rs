@@ -207,21 +207,64 @@ pub(crate) async fn answer_bearer(server: &wiremock::MockServer, access: &str) {
 }
 
 /// A Slack surface that records every message sent through it, as
-/// `(channel, thread, text)`.
+/// `(channel, thread, text)`, and their blocks; while refusing, it takes
+/// none, and while hanging, it never answers a message.
 #[derive(Default)]
-pub(crate) struct SentToSlack(parking_lot::Mutex<Vec<(String, Option<String>, String)>>);
+pub(crate) struct SentToSlack {
+    sent: parking_lot::Mutex<Vec<(String, Option<String>, String)>>,
+    blocks: parking_lot::Mutex<Vec<Option<Vec<serde_json::Value>>>>,
+    refusing: std::sync::atomic::AtomicBool,
+    hanging: std::sync::atomic::AtomicBool,
+}
 
 impl SentToSlack {
     /// What was sent, in order.
     pub(crate) fn sent(&self) -> Vec<(String, Option<String>, String)> {
-        self.0.lock().clone()
+        self.sent.lock().clone()
+    }
+
+    /// The blocks of what was sent, in order.
+    pub(crate) fn blocks(&self) -> Vec<Option<Vec<serde_json::Value>>> {
+        self.blocks.lock().clone()
+    }
+
+    /// Takes nothing from now on, or takes again.
+    pub(crate) fn refuse(&self, refusing: bool) {
+        self.refusing
+            .store(refusing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Never answers a message from now on, or answers again.
+    pub(crate) fn hang(&self, hanging: bool) {
+        self.hanging
+            .store(hanging, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Register a fresh one as `service`'s Slack surface.
     pub(crate) async fn on(service: &AgentService) -> Arc<Self> {
+        Self::registered(
+            service,
+            workforce_common::channels::SurfaceKey::platform("slack"),
+        )
+        .await
+    }
+
+    /// Register a fresh one as `service`'s Slack surface of `workspace`.
+    pub(crate) async fn in_workspace(service: &AgentService, workspace: &str) -> Arc<Self> {
+        Self::registered(
+            service,
+            workforce_common::channels::SurfaceKey::workspace("slack", workspace),
+        )
+        .await
+    }
+
+    async fn registered(
+        service: &AgentService,
+        key: workforce_common::channels::SurfaceKey,
+    ) -> Arc<Self> {
         let surface = Arc::new(Self::default());
         service.surface_registry.write().await.register(
-            workforce_common::channels::SurfaceKey::platform("slack"),
+            key,
             Arc::clone(&surface) as Arc<dyn workforce_common::channels::ChannelSurface>,
         );
         surface
@@ -251,6 +294,10 @@ impl workforce_common::channels::ChannelSurface for SentToSlack {
     }
 
     async fn open_conversation(&self, user_id: &str) -> eyre::Result<String> {
+        eyre::ensure!(
+            !self.refusing.load(std::sync::atomic::Ordering::SeqCst),
+            "Slack refused it"
+        );
         Ok(format!("D-{user_id}"))
     }
 
@@ -258,12 +305,20 @@ impl workforce_common::channels::ChannelSurface for SentToSlack {
         &self,
         message: &workforce_common::channels::OutboundMessage,
     ) -> eyre::Result<workforce_common::channels::SentMessage> {
-        let mut sent = self.0.lock();
+        eyre::ensure!(
+            !self.refusing.load(std::sync::atomic::Ordering::SeqCst),
+            "Slack refused it"
+        );
+        if self.hanging.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        let mut sent = self.sent.lock();
         sent.push((
             message.channel.clone(),
             message.thread_id.clone(),
             message.text.clone(),
         ));
+        self.blocks.lock().push(message.blocks.clone());
         Ok(workforce_common::channels::SentMessage {
             channel: message.channel.clone(),
             message_id: format!("{}.{}", sent.len(), 0),

@@ -363,6 +363,20 @@ pub struct Transcript {
     pub kept_at: DateTime<Utc>,
 }
 
+/// The Slack thread a conversation is had in beside Desk, in its person's
+/// DM with its agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackThread {
+    pub conversation: Uuid,
+    pub workspace: String,
+    /// The DM it is in.
+    pub channel: String,
+    /// Its first message's ts: `None` while a replica opens it.
+    pub ts: Option<String>,
+    /// When its opening was claimed: what a replica's claim is known by.
+    pub claimed_at: DateTime<Utc>,
+}
+
 /// `row`, which must be `conversation`'s: an id is never shared between
 /// two conversations.
 fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T> {
@@ -514,6 +528,37 @@ pub trait BossStore: Send + Sync {
         due_at: DateTime<Utc>,
         notice: &NewNotice,
     ) -> Result<Option<i64>>;
+
+    /// The conversation's Slack thread, opened or being opened.
+    async fn slack_thread(&self, conversation: Uuid) -> Result<Option<SlackThread>>;
+    /// The opened thread `ts` of the DM `channel` in `workspace`.
+    async fn slack_thread_at(
+        &self,
+        workspace: &str,
+        channel: &str,
+        ts: &str,
+    ) -> Result<Option<SlackThread>>;
+    /// Claims the opening of the conversation's thread in the DM `channel`
+    /// of `workspace`: it has none, or one whose opening was claimed before
+    /// `lapsed_before` and never finished. The claim, when this call made
+    /// it, so of every replica claiming it only one is told it did.
+    async fn claim_slack_thread(
+        &self,
+        conversation: Uuid,
+        workspace: &str,
+        channel: &str,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>>;
+    /// Marks the thread claimed at `claimed_at` opened at `ts`; whether that
+    /// claim still held it.
+    async fn open_slack_thread(
+        &self,
+        conversation: Uuid,
+        claimed_at: DateTime<Utc>,
+        ts: &str,
+    ) -> Result<bool>;
+    /// Drops `thread` while it is as read; whether this call dropped it.
+    async fn drop_slack_thread(&self, thread: &SlackThread) -> Result<bool>;
 
     /// Keeps `transcript` unless a later turn's copy is kept; whether it was.
     async fn keep_transcript(&self, transcript: &Transcript) -> Result<bool>;

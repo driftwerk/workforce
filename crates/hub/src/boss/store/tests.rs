@@ -1208,6 +1208,115 @@ pub(super) async fn tally(store: &dyn BossStore) {
     );
 }
 
+pub(super) async fn slack_threads(store: &dyn BossStore) {
+    let c = conversation(store, &unique("kingsley"), "main").await.id;
+    let (workspace, channel) = ("T1", unique("D0KINGSLEY"));
+    let now = store.now().await.unwrap();
+    let lapsed_before = now - minutes(1);
+    assert_eq!(store.slack_thread(c).await.unwrap(), None);
+    assert!(
+        store
+            .claim_slack_thread(Uuid::new_v4(), workspace, &channel, lapsed_before)
+            .await
+            .is_err(),
+        "a thread is a conversation's"
+    );
+
+    let claimed = store
+        .claim_slack_thread(c, workspace, &channel, lapsed_before)
+        .await
+        .unwrap()
+        .expect("claimed");
+    assert_eq!(
+        store
+            .claim_slack_thread(c, workspace, &channel, lapsed_before)
+            .await
+            .unwrap(),
+        None,
+        "claimed once while its claim holds"
+    );
+    let opening = store.slack_thread(c).await.unwrap().unwrap();
+    assert_eq!((opening.ts.as_deref(), opening.claimed_at), (None, claimed));
+    assert_eq!(
+        store
+            .slack_thread_at(workspace, &channel, "1.1")
+            .await
+            .unwrap(),
+        None,
+        "not found by a thread before it is opened"
+    );
+
+    let lapsed = store
+        .claim_slack_thread(c, workspace, &channel, exact(Utc::now()) + minutes(1))
+        .await
+        .unwrap()
+        .expect("a claim never finished lapses");
+    assert!(
+        !store.open_slack_thread(c, claimed, "1.1").await.unwrap(),
+        "the lapsed claim opens nothing"
+    );
+    assert!(store.open_slack_thread(c, lapsed, "1.2").await.unwrap());
+    assert!(
+        !store.open_slack_thread(c, lapsed, "1.3").await.unwrap(),
+        "opened once"
+    );
+    assert_eq!(
+        store
+            .claim_slack_thread(c, workspace, &channel, exact(Utc::now()) + minutes(1))
+            .await
+            .unwrap(),
+        None,
+        "an opened thread is never claimed again"
+    );
+    let open = store.slack_thread(c).await.unwrap().unwrap();
+    assert_eq!(open.ts.as_deref(), Some("1.2"));
+    assert_eq!(
+        store
+            .slack_thread_at(workspace, &channel, "1.2")
+            .await
+            .unwrap(),
+        Some(open.clone())
+    );
+    assert_eq!(
+        store.slack_thread_at("T2", &channel, "1.2").await.unwrap(),
+        None
+    );
+
+    assert!(
+        !store
+            .drop_slack_thread(&SlackThread {
+                ts: None,
+                ..open.clone()
+            })
+            .await
+            .unwrap(),
+        "dropped only as read"
+    );
+    assert!(store.drop_slack_thread(&open).await.unwrap());
+    assert!(
+        !store.drop_slack_thread(&open).await.unwrap(),
+        "dropped once"
+    );
+    assert_eq!(store.slack_thread(c).await.unwrap(), None);
+
+    let again = store
+        .claim_slack_thread(c, workspace, &channel, lapsed_before)
+        .await
+        .unwrap()
+        .expect("claimed anew");
+    assert!(store.open_slack_thread(c, again, "1.4").await.unwrap());
+    let person = store.conversation(c).await.unwrap().unwrap().key.person;
+    store.forget_person(&person).await.unwrap();
+    assert_eq!(
+        store
+            .slack_thread_at(workspace, &channel, "1.4")
+            .await
+            .unwrap(),
+        None,
+        "gone with its conversation"
+    );
+}
+
 mod memory {
     use super::*;
 
@@ -1230,7 +1339,8 @@ mod memory {
         people,
         tally,
         running_sessions,
-        stops
+        stops,
+        slack_threads
     );
 }
 
@@ -1317,7 +1427,8 @@ mod postgres {
         people,
         tally,
         running_sessions,
-        stops
+        stops,
+        slack_threads
     );
 
     const ROUNDS: usize = 20;
@@ -1349,6 +1460,34 @@ mod postgres {
         rounds
             .iter()
             .all(|[x, y]| usize::from(x.is_some()) + usize::from(y.is_some()) == 1)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_open_a_conversations_thread_once() {
+        on_postgres(|a, b, _, _| async move {
+            let person = unique("kingsley");
+            let mut ids = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                ids.push(conversation(&*a, &person, &format!("g{round}")).await.id);
+            }
+            let ids = Arc::new(ids);
+            let claims = raced(&a, &b, {
+                let ids = Arc::clone(&ids);
+                move |store, round| {
+                    let id = ids[round];
+                    async move {
+                        let lapsed_before = store.now().await.unwrap() - minutes(1);
+                        store
+                            .claim_slack_thread(id, "T1", "D0KINGSLEY", lapsed_before)
+                            .await
+                            .unwrap()
+                    }
+                }
+            })
+            .await;
+            assert!(once_each(&claims), "one replica opens each thread");
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
