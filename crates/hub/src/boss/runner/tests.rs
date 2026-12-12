@@ -67,6 +67,8 @@ struct Fake {
     compactions: Mutex<usize>,
     compacting: Mutex<bool>,
     compaction_gate: Notify,
+    /// Its idle compactions start its context over, as the hub's own do.
+    idle_compacts: Mutex<bool>,
 }
 
 impl Fake {
@@ -92,6 +94,7 @@ impl Fake {
             compactions: Mutex::default(),
             compacting: Mutex::new(false),
             compaction_gate: Notify::new(),
+            idle_compacts: Mutex::new(false),
         })
     }
 
@@ -231,6 +234,9 @@ impl Hands for Fake {
         *self.compactions.lock() += 1;
         if *self.compacting.lock() {
             gate.await;
+        }
+        if *self.idle_compacts.lock() {
+            self.context.lock()["summary"] = json!(*self.compactions.lock());
         }
     }
 
@@ -604,6 +610,29 @@ pub(super) async fn the_list_is_given_again_after_a_compaction_only(store: Arc<d
     );
 }
 
+pub(super) async fn the_list_is_given_again_after_an_idle_compaction(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    *fake.idle_compacts.lock() = true;
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    for n in 1..=2 {
+        notice(store.as_ref(), &c, &format!("Ticket {n} finished.")).await;
+        r.woken(c.id).await.unwrap();
+        until(|| async { *fake.compactions.lock() == n && r.compacting.lock().is_empty() }).await;
+    }
+    let regiven: Vec<bool> = fake
+        .inputs()
+        .iter()
+        .map(|i| i.contains(crate::boss::work::INDEX))
+        .collect();
+    assert_eq!(
+        regiven,
+        [true, true],
+        "a compaction the hub made while idle starts the context over, whatever route reads it next"
+    );
+}
+
 pub(super) async fn failing_turns_back_off_say_so_once_and_say_when_back(
     store: Arc<dyn BossStore>,
 ) {
@@ -851,6 +880,7 @@ contract!(
     each_round_shows_what_it_gives_before_the_boss_has_it,
     stop_pauses_and_keeps_the_notices_until_the_person_speaks,
     the_list_is_given_again_after_a_compaction_only,
+    the_list_is_given_again_after_an_idle_compaction,
     failing_turns_back_off_say_so_once_and_say_when_back,
     at_the_limit_a_conversing_boss_keeps_coordinating,
     a_spent_plan_pauses_its_turns_and_is_back_once_at_the_reset,

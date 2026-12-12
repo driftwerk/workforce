@@ -10687,6 +10687,48 @@ mod tests {
     }
 
     #[test]
+    fn compaction_keeps_the_last_rows_replayed_and_every_row_only_shown_after_them() {
+        let shown = |text: &str| SessionMessage {
+            desk: Some(crate::channels::desk::DeskMark {
+                noticed: true,
+                ..Default::default()
+            }),
+            ..SessionMessage::user(text, None, None, None)
+        };
+        let mut session = Session::new("desk", "kingsley", "desk");
+        for n in 0..4 {
+            session.add_user_message(&format!("Ticket {n} finished."), None);
+        }
+        session
+            .messages
+            .extend(["Notice 1", "Notice 2", "Notice 3"].map(shown));
+        let len = session.messages.len();
+        assert_eq!(session.keep_from(0), len);
+        assert_eq!(session.keep_from(2), 2);
+        assert_eq!(
+            session.keep_from(9),
+            0,
+            "fewer replayed than kept keeps them all"
+        );
+
+        session.compact_with_summary("what came before", 2, CompactionKind::Summarisation);
+        let kept: Vec<&str> = session.messages[1..]
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "Ticket 2 finished.",
+                "Ticket 3 finished.",
+                "Notice 1",
+                "Notice 2",
+                "Notice 3"
+            ]
+        );
+    }
+
+    #[test]
     fn needs_compaction_without_overhead_below_threshold() {
         let session = session_with_message_tokens(30_000);
         let config = config_with_max(131_072);
