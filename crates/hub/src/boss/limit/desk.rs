@@ -11,6 +11,7 @@ use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 
 use super::{cards_of, reading_of, Hub, Limits, Reading, GO_ON};
+use crate::boss::slack::{self, Post};
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::BossKey;
 use crate::desk_crew::CrewHub;
@@ -108,11 +109,14 @@ impl Hub for DeskHub {
     }
 
     async fn say(&self, c: &Conversation, text: String) {
-        let Some((_, service)) = self.boss(c) else {
+        let Some((crew, service)) = self.boss(c) else {
             return;
         };
-        if let Err(e) = crate::desk_surface::notice(&service, &c.key.person, text).await {
+        if let Err(e) = crate::desk_surface::notice(&service, &c.key.person, text.clone()).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's limit couldn't be said in its DM");
+        }
+        if let Some(Err(why)) = slack::post(&crew, c, Post::Text(&text)).await {
+            tracing::warn!(conversation = %c.id, why, "a boss's limit couldn't be said in its Slack thread");
         }
     }
 
@@ -133,6 +137,9 @@ impl Hub for DeskHub {
                     Vec::new(),
                 )
                 .await;
+                if let Some(Err(why)) = slack::post(&crew, c, Post::Card(&i)).await {
+                    tracing::warn!(conversation = %c.id, why, "a boss's go-on card couldn't be put in its Slack thread");
+                }
             }
             Ok(_) => {}
             Err(e) => {

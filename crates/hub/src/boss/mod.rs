@@ -20,6 +20,8 @@ pub mod prompt;
 #[cfg(feature = "postgres")]
 pub(crate) mod runner;
 #[cfg(feature = "postgres")]
+pub(crate) mod slack;
+#[cfg(feature = "postgres")]
 pub(crate) mod state;
 pub mod store;
 #[cfg(all(test, feature = "postgres"))]
