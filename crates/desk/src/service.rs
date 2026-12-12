@@ -1295,7 +1295,8 @@ enum Persist {
     /// of it ([`crate::boss_notice`]).
     Put(Box<SessionRecord>, Option<Box<SessionChange>>),
     /// A session was closed, or runs again when not: its tickets say so
-    /// ([`DeskStore::close_session_tickets`]).
+    /// ([`DeskStore::close_session_tickets`]), and a closed one's boss's
+    /// word that its work is done goes ([`DeskStore::said_done_forget`]).
     Closed(Uuid, bool),
     Attention(Uuid, DateTime<Utc>),
     /// Sessions forgotten with all Activity says of them and how far they
@@ -9992,10 +9993,16 @@ async fn persist_loop(
                 }
                 put
             }
-            Persist::Closed(id, closed) => store
-                .close_session_tickets(&id.to_string(), closed)
-                .await
-                .map(drop),
+            Persist::Closed(id, closed) => {
+                let tickets = store
+                    .close_session_tickets(&id.to_string(), closed)
+                    .await
+                    .map(drop);
+                match closed {
+                    true => tickets.and(store.said_done_forget(id).await),
+                    false => tickets,
+                }
+            }
             Persist::Attention(id, at) => store.set_attention(id, at).await,
             Persist::Forget {
                 ids,

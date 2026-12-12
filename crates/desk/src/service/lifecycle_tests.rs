@@ -529,10 +529,23 @@ async fn ending_a_session_closes_it_and_it_resumes_from_the_closed_list() {
         let store = DeskStore::from_pool(pool.clone());
         let d = desk(pool.clone(), dir.path()).await;
         let s = new_session(&d, dir.path()).await;
+        store
+            .said_done_put(s.id, "desk", "the fix shipped", s.updated_at)
+            .await
+            .unwrap();
         let ended = d.end(s.id, Some(By::you())).await.unwrap();
         assert_eq!((ended.state, ended.live), (SessionState::Closed, false));
         assert!(d.list().is_empty(), "it leaves the sessions Desk shows");
         kept_until(&store, s.id, |r| r.state == SessionState::Closed).await;
+        let mut said = store.said_done_of(s.id).await.unwrap();
+        for _ in 0..200 {
+            if said.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            said = store.said_done_of(s.id).await.unwrap();
+        }
+        assert_eq!(said, None, "its boss's word that it is done goes with it");
 
         // A later hub doesn't load it, but lists it, and resumes it.
         let again = desk(pool, dir.path()).await;
