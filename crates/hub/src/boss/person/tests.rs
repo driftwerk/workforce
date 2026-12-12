@@ -166,3 +166,48 @@ async fn a_message_sent_mid_turn_is_kept_once_beside_the_turns_reply() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_reaction_is_kept_once_on_the_row_of_the_words_its_turn_was_given() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    let store = bosses.store.as_ref();
+    let react = || crate::boss::dm::react(store, &sessions, c.id, "👍");
+    assert!(
+        react().await.unwrap().is_none(),
+        "nothing given to react to"
+    );
+
+    take(&bosses, &sessions, &c, words("m-1", "ok thanks"))
+        .await
+        .unwrap();
+    let given: Vec<i64> = store
+        .pending(c.id, 10)
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.seq)
+        .collect();
+    store.give(c.id, &given, "t1").await.unwrap();
+    take(&bosses, &sessions, &c, words("m-2", "one more thing"))
+        .await
+        .unwrap();
+
+    let (row, new) = react().await.unwrap().unwrap();
+    assert!(new);
+    assert_eq!(row.content, "👍");
+    assert_eq!(
+        row.desk.as_ref().unwrap().reacts_to.as_deref(),
+        Some(rows(&sessions, &c, "m-1")[0].id.as_str()),
+        "on the row Desk shows of what the turn was given, never of what waits"
+    );
+    assert!(!row.is_replayed(), "never in the model's history");
+    assert!(sessions
+        .read_archive_message(&c.id.to_string(), &row.id)
+        .unwrap()
+        .is_some());
+
+    let (again, new) = react().await.unwrap().unwrap();
+    assert!(!new);
+    assert_eq!(again.id, row.id, "kept once");
+}
