@@ -648,6 +648,14 @@ fn the_floor_is_shown_what_the_boss_is_given_as_a_tree() {
     );
 }
 
+/// Each title of `items` and under them, in their order.
+fn every_title(items: &[ShownItem]) -> Vec<String> {
+    items
+        .iter()
+        .flat_map(|i| [vec![i.title.clone()], every_title(&i.children)].concat())
+        .collect()
+}
+
 #[test]
 fn the_floor_is_shown_a_long_list_cut_in_its_order_and_told_how_many_more() {
     let c = Uuid::new_v4();
@@ -659,21 +667,68 @@ fn the_floor_is_shown_a_long_list_cut_in_its_order_and_told_how_many_more() {
         .flat_map(|g| (0..2).map(|n| item(c, &format!("{} task {n}", g.title), Some(g.id), n)))
         .collect();
     let all: Vec<WorkItem> = goals.into_iter().chain(tasks).collect();
-    fn titles(items: &[ShownItem]) -> Vec<String> {
-        items
-            .iter()
-            .flat_map(|i| [vec![i.title.clone()], titles(&i.children)].concat())
-            .collect()
-    }
     let (tree, more) = shown(&all, 4);
     assert_eq!(
-        titles(&tree),
+        every_title(&tree),
         ["goal 0", "goal 0 task 0", "goal 0 task 1", "goal 1"],
         "a goal before its tasks, in their order"
     );
     assert_eq!(more, 5);
     assert_eq!(shown(&all, all.len()).1, 0);
     assert!(shown(&all, 0).0.is_empty());
+}
+
+#[test]
+fn an_item_a_session_holds_is_shown_past_the_cut_under_its_goal() {
+    let c = Uuid::new_v4();
+    let held_by = |item: WorkItem| WorkItem {
+        holder: Holder::Session(Uuid::new_v4()),
+        ..item
+    };
+    let early = item(c, "early", None, 0);
+    let goal = item(c, "goal", None, 1);
+    let skipped = item(c, "skipped", Some(goal.id), 0);
+    let first = held_by(item(c, "first", Some(goal.id), 1));
+    let second = held_by(item(c, "second", Some(goal.id), 2));
+    let finished = WorkItem {
+        state: ItemState::Done,
+        ..held_by(item(c, "finished", Some(goal.id), 3))
+    };
+    let late = item(c, "late", None, 2);
+    let lone = held_by(item(c, "lone", None, 3));
+    let all = [early, goal, skipped, first, second, finished, late, lone];
+    let (tree, more) = shown(&all, 1);
+    assert_eq!(
+        every_title(&tree),
+        ["early", "goal", "first", "second", "lone"],
+        "each held item with the goal it stands under, once, in their order"
+    );
+    assert_eq!(more, 3, "skipped, finished and late");
+    let (tree, more) = shown(&all, 0);
+    assert_eq!(every_title(&tree), ["goal", "first", "second", "lone"]);
+    assert_eq!(more, 4);
+    let (tree, more) = shown(&all, 3);
+    assert_eq!(
+        every_title(&tree),
+        ["early", "goal", "skipped", "first", "second", "lone"],
+        "a held item within the cut takes its room"
+    );
+    assert_eq!(more, 2);
+}
+
+#[test]
+fn a_held_item_in_a_loop_of_parents_is_counted_not_climbed_forever() {
+    let c = Uuid::new_v4();
+    let one = item(c, "one", None, 0);
+    let two = WorkItem {
+        holder: Holder::Session(Uuid::new_v4()),
+        ..item(c, "two", Some(one.id), 0)
+    };
+    let one = WorkItem {
+        parent: Some(two.id),
+        ..one
+    };
+    assert_eq!(shown(&[one, two], FLOOR_MAX), (Vec::new(), 2));
 }
 
 #[test]

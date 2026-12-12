@@ -50,7 +50,8 @@ const SHOWN_MAX: usize = 300;
 /// The most closed items the list shows under one open parent: the latest.
 const CLOSED_SHOWN: usize = 5;
 /// The most items the Floor is shown of one list, in its order: past it, as
-/// an import can take a list, it is told how many more there are.
+/// an import can take a list, it is told how many more there are. An item
+/// a session holds is shown past it, so the session's tile says so.
 pub const FLOOR_MAX: usize = 250;
 
 const DESCRIPTION: &str = "Your work list: what you owe the person, who holds each piece and what it waits on. It outlives your turns, restarts and compaction, it is given back to you whole after a compaction, and the person sees it on the Floor. Keep it as you decide, not afterwards. add an item (a goal with its tasks in order, a task, an ask of the person, a promise you made), update what changes (its state, holder, ticket, PR, watch, what it waits on, when it is due), done with evidence (the merged PR, the green run, the ticket's column) once you have checked it, drop what is no longer owed, list to read it. due_at brings the item back to you as a notice at that time.";
@@ -406,21 +407,23 @@ pub struct ShownItem {
 }
 
 /// The list as the person's Floor shows it: what the boss is given of it
-/// ([`current`]), as a tree in its order, cut after `max` items; and how
-/// many more there are.
+/// ([`current`]), as a tree in its order, cut after `max` items but for
+/// each open item a session holds, shown with the items it stands under;
+/// and how many more there are.
 pub fn shown(items: &[WorkItem], max: usize) -> (Vec<ShownItem>, usize) {
     fn under(
         parent: Option<Uuid>,
         children: &HashMap<Option<Uuid>, Vec<&WorkItem>>,
+        held: &HashSet<Uuid>,
         room: &mut usize,
     ) -> Vec<ShownItem> {
         children
             .get(&parent)
             .into_iter()
             .flatten()
-            .map_while(|item| {
-                *room = room.checked_sub(1)?;
-                Some(ShownItem {
+            .filter_map(|item| {
+                let fits = room.checked_sub(1).map(|left| *room = left).is_some();
+                (fits || held.contains(&item.id)).then(|| ShownItem {
                     kind: item.kind,
                     title: item.title.clone(),
                     detail: clip(&item.detail, SHOWN_MAX),
@@ -431,15 +434,42 @@ pub fn shown(items: &[WorkItem], max: usize) -> (Vec<ShownItem>, usize) {
                     waits_on: item.waits_on.as_deref().map(|w| clip(w, SHOWN_MAX)),
                     due_at: item.due_at,
                     evidence: item.evidence.as_deref().map(|e| clip(e, SHOWN_MAX)),
-                    children: under(Some(item.id), children, room),
+                    children: under(Some(item.id), children, held, room),
                 })
             })
             .collect()
     }
+    fn count(tree: &[ShownItem]) -> usize {
+        tree.iter().map(|i| 1 + count(&i.children)).sum()
+    }
     let current = current(items);
     let mut room = max;
-    let tree = under(None, &by_parent(&current), &mut room);
-    (tree, current.len() - (max - room))
+    let tree = under(
+        None,
+        &by_parent(&current),
+        &session_held(&current),
+        &mut room,
+    );
+    let more = current.len() - count(&tree);
+    (tree, more)
+}
+
+/// Each open item of `items` a session holds, and each item it stands
+/// under among them.
+fn session_held(items: &[WorkItem]) -> HashSet<Uuid> {
+    let parents: HashMap<Uuid, Option<Uuid>> = items.iter().map(|i| (i.id, i.parent)).collect();
+    let mut held = HashSet::new();
+    for item in items
+        .iter()
+        .filter(|i| i.state.is_open() && matches!(i.holder, Holder::Session(_)))
+    {
+        std::iter::successors(Some(item.id), |id| {
+            parents[id].filter(|p| parents.contains_key(p))
+        })
+        .take_while(|id| held.insert(*id))
+        .for_each(drop);
+    }
+    held
 }
 
 /// What the boss is given of its list: every open item, and the latest

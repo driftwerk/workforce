@@ -167,7 +167,7 @@ fn waiting(t: Tally) -> String {
 pub struct OnTheFloor {
     /// `main`, or the bossed group's key.
     pub scope: String,
-    /// Its first [`work::FLOOR_MAX`] items.
+    /// Its first [`work::FLOOR_MAX`] items, and each a session holds.
     pub work: Vec<ShownItem>,
     /// The items past those.
     pub more_work: usize,
