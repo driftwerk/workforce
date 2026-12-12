@@ -62,7 +62,6 @@ async fn a_busy_dm_leaves_what_waited_unmarked_and_it_is_given_once_free() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
-        let store = kept.store.as_ref();
         let c = hub.conversation().await;
         let (person, _inbox) = hold_session(&hub.overseer, &c.id.to_string()).await;
 
@@ -70,9 +69,11 @@ async fn a_busy_dm_leaves_what_waited_unmarked_and_it_is_given_once_free() {
             .await;
 
         eventually("a turn that never began", async || {
-            let turns = store.conversation(c.id).await.unwrap().unwrap().turns;
             let rows = kept.inbox(c.id).await;
-            (turns > c.turns && rows[0].state == "pending" && rows[0].gives == 0).then_some(())
+            (hub.posted("Ticket 2 finished.") == 1
+                && rows[0].state == "pending"
+                && rows[0].gives == 0)
+                .then_some(())
         })
         .await;
         assert!(
