@@ -41,7 +41,7 @@ pub(crate) enum Via {
 
 impl Via {
     /// Where their notice comes from ([`NewNotice::source`]).
-    fn source(self) -> &'static str {
+    pub(super) fn source(self) -> &'static str {
         match self {
             Self::Desk => "desk",
             Self::Slack => "slack",
@@ -49,7 +49,7 @@ impl Via {
     }
 
     /// Their notice's key, by the id the place they said them in gives them.
-    fn dedupe(self, id: &str) -> String {
+    pub(super) fn dedupe(self, id: &str) -> String {
         match self {
             Self::Desk => format!("dm:{id}"),
             Self::Slack => format!("slack:{id}"),

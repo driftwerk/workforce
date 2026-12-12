@@ -208,12 +208,13 @@ pub(crate) async fn answer_bearer(server: &wiremock::MockServer, access: &str) {
 
 /// A Slack surface that records every message sent through it, as
 /// `(channel, thread, text)`, and their blocks; while refusing, it takes
-/// none.
+/// none, and while hanging, it never answers a message.
 #[derive(Default)]
 pub(crate) struct SentToSlack {
     sent: parking_lot::Mutex<Vec<(String, Option<String>, String)>>,
     blocks: parking_lot::Mutex<Vec<Option<Vec<serde_json::Value>>>>,
     refusing: std::sync::atomic::AtomicBool,
+    hanging: std::sync::atomic::AtomicBool,
 }
 
 impl SentToSlack {
@@ -231,6 +232,12 @@ impl SentToSlack {
     pub(crate) fn refuse(&self, refusing: bool) {
         self.refusing
             .store(refusing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Never answers a message from now on, or answers again.
+    pub(crate) fn hang(&self, hanging: bool) {
+        self.hanging
+            .store(hanging, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Register a fresh one as `service`'s Slack surface.
@@ -302,6 +309,9 @@ impl workforce_common::channels::ChannelSurface for SentToSlack {
             !self.refusing.load(std::sync::atomic::Ordering::SeqCst),
             "Slack refused it"
         );
+        if self.hanging.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let mut sent = self.sent.lock();
         sent.push((
             message.channel.clone(),

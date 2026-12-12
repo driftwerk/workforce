@@ -19,17 +19,18 @@ fn a_post_is_plain_slack_text_with_no_secret_broadcast_or_markup() {
 #[test]
 fn a_button_names_its_card_and_answer_and_nothing_else_reads_as_one() {
     let id = Uuid::new_v4();
-    assert_eq!(button_of(&format!("{id}:2")), Some((id, 2)));
-    for not in [
-        "",
-        "2",
-        &format!("{id}"),
-        &format!("{id}:x"),
-        "x:1",
-        &format!("{id}:-1"),
-    ] {
+    let yes = answer_key("Yes");
+    assert_eq!(button_of(&format!("{id}:{yes}")), Some((id, yes.as_str())));
+    for not in ["", "2", &format!("{id}"), &format!("{id}:"), "x:1"] {
         assert_eq!(button_of(not), None, "{not}");
     }
+}
+
+#[test]
+fn an_answers_key_is_its_very_words() {
+    assert_eq!(answer_key("Yes"), answer_key("Yes"));
+    assert_ne!(answer_key("Yes"), answer_key("Yes, and merge"));
+    assert!(!answer_key("Yes").contains(':'));
 }
 
 #[test]
@@ -56,4 +57,16 @@ fn a_post_shows_outside_content_unfenced_and_still_plain() {
     assert!(!shown.contains("<<<"), "{shown}");
     assert!(shown.contains("&lt;!"), "{shown}");
     assert!(!shown.contains("<!here"), "{shown}");
+}
+
+#[test]
+fn a_post_shows_no_tool_output_and_no_secret_marker() {
+    let marker = format!("[[secret:{}]]", "a".repeat(32));
+    let shown = plain(&format!(
+        "Done.\n[Tool Result: shell]\n{{\"out\": \"x\"}}\nThe key is {marker}."
+    ));
+    assert!(shown.starts_with("Done.\n"), "{shown}");
+    assert!(!shown.contains("[Tool Result"), "{shown}");
+    assert!(!shown.contains("[[secret:"), "{shown}");
+    assert!(shown.contains("The key is"), "{shown}");
 }

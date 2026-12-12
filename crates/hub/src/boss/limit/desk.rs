@@ -112,11 +112,11 @@ impl Hub for DeskHub {
         let Some((crew, service)) = self.boss(c) else {
             return;
         };
+        if let Err(e) = crate::desk_surface::notice(&service, &c.key.person, text.clone()).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's limit couldn't be said in its DM");
+        }
         if let Some(Err(why)) = slack::post(&crew, c, Post::Text(&text)).await {
             tracing::warn!(conversation = %c.id, why, "a boss's limit couldn't be said in its Slack thread");
-        }
-        if let Err(e) = crate::desk_surface::notice(&service, &c.key.person, text).await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's limit couldn't be said in its DM");
         }
     }
 

@@ -290,7 +290,10 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
             Some(Err(crate::boss::person::NO_FILES.into()))
         );
 
-        let edited = Change::Edited("Sam owns that fix, don't build your own.");
+        let edited = Change::Edited {
+            text: "Sam owns that fix, don't build your own.",
+            at: "9.5",
+        };
         for _ in 0..2 {
             assert_eq!(
                 s.heard(&thread, "9.1", SLACK_USER, edited).await,
@@ -304,6 +307,23 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
             "an edit is their newer words, once: {said:?}"
         );
         assert!(said[1].contains("Sam owns that fix"), "{said:?}");
+        for (text, at) in [
+            ("Matt owns that fix, don't build your own.", "9.6"),
+            ("Sam owns that fix, don't build your own.", "9.7"),
+        ] {
+            let edited = Change::Edited { text, at };
+            assert_eq!(
+                s.heard(&thread, "9.1", SLACK_USER, edited).await,
+                Some(Ok(()))
+            );
+        }
+        let said = s.persons().await;
+        assert_eq!(
+            said.len(),
+            4,
+            "each edit is new, even back to words said before: {said:?}"
+        );
+        assert!(said[3].contains("Sam owns that fix"), "{said:?}");
         let marks: Vec<bool> = s
             .overseer
             .sessions
@@ -319,7 +339,7 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
             })
             .map(|m| m.desk.as_ref().is_some_and(|d| d.edited && d.noticed))
             .collect();
-        assert_eq!(marks, [true], "shown once, as an edit");
+        assert_eq!(marks, [true; 3], "each shown once, as an edit");
 
         for _ in 0..2 {
             assert_eq!(
@@ -328,8 +348,8 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
             );
         }
         let said = s.persons().await;
-        assert_eq!(said.len(), 3, "a delete is said once: {said:?}");
-        assert!(said[2].contains("deleted a message"), "{said:?}");
+        assert_eq!(said.len(), 5, "a delete is said once: {said:?}");
+        assert!(said[4].contains("deleted a message"), "{said:?}");
     })
     .await;
 }
@@ -373,6 +393,20 @@ async fn a_card_is_answered_from_slack_only_with_what_goes_to_the_boss() {
             .unwrap()
             .starts_with(slack::CARD_ACTION));
         let item: Uuid = no.split(':').next().unwrap().parse().unwrap();
+        assert_eq!(no, format!("{item}:{}", slack::answer_key("No")));
+
+        assert!(
+            matches!(
+                s.press(
+                    Some(&thread),
+                    SLACK_USER,
+                    &format!("{item}:{}", slack::answer_key("Maybe"))
+                )
+                .await,
+                Answered::Refused(_)
+            ),
+            "an answer the card doesn't offer now is never given"
+        );
 
         assert!(matches!(
             s.press(Some(&thread), "U0EVE", &no).await,
@@ -415,8 +449,16 @@ async fn a_card_is_answered_from_slack_only_with_what_goes_to_the_boss() {
             .iter()
             .any(|b| b.to_string().contains("Answer it in Desk.")));
         assert!(matches!(
-            s.press(Some(&thread), SLACK_USER, &format!("{}:0", go_on.id))
-                .await,
+            s.press(
+                Some(&thread),
+                SLACK_USER,
+                &format!(
+                    "{}:{}",
+                    go_on.id,
+                    slack::answer_key(crate::boss::limit::GO_ON)
+                )
+            )
+            .await,
             Answered::Refused(_)
         ));
         assert_eq!(
@@ -429,6 +471,83 @@ async fn a_card_is_answered_from_slack_only_with_what_goes_to_the_boss() {
             OpenState::Open,
             "what the hub applies is answered in Desk alone"
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_slack_holds_up_neither_desk_nor_the_boss_for_long() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Slacked::new(
+            dir.path(),
+            pool,
+            store,
+            &oversight("\"conversation\"", "\"slack\""),
+        )
+        .await;
+        let in_desk = |text: &'static str| {
+            let dm = s
+                .overseer
+                .sessions
+                .get(&s.c.id.to_string())
+                .unwrap()
+                .unwrap();
+            dm.messages.iter().any(|m| m.content.contains(text))
+        };
+
+        s.slack.hang(true);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            s.tell("Ticket 3 is merged.").await,
+            "Told the person. It isn't in your Slack thread with them: Slack didn't take the thread's first message."
+        );
+        assert!(in_desk("Ticket 3 is merged."), "told in Desk all the same");
+        let opening = s.store.slack_thread(s.c.id).await.unwrap().unwrap();
+        assert_eq!(
+            opening.ts, None,
+            "a first message Slack may yet have taken is left to lapse, not sent again at once"
+        );
+        assert_eq!(
+            s.tell("Ticket 4 started.").await,
+            "Told the person. It isn't in your Slack thread with them: its thread is still being opened."
+        );
+        assert!(in_desk("Ticket 4 started."));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_slack_post_in_an_open_thread_is_given_up_on() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Slacked::new(
+            dir.path(),
+            pool,
+            store,
+            &oversight("\"conversation\"", "\"slack\""),
+        )
+        .await;
+        s.tell("Ticket 3 is merged.").await;
+        let thread = s.thread().await;
+
+        s.slack.hang(true);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            s.tell("Ticket 4 started.").await,
+            "Told the person. It isn't in your Slack thread with them: Slack didn't take it."
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(s.thread().await, thread, "still the conversation's");
     })
     .await;
 }

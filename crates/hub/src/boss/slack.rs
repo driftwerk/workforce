@@ -40,9 +40,13 @@ use crate::serve::AgentService;
 /// How long a replica's claim on opening a thread holds before another may
 /// take it over.
 const CLAIM_LAPSES: chrono::Duration = chrono::Duration::seconds(30);
-/// How long Slack is given to take a thread's first message, and another
-/// replica to open the thread.
-const SLACK_WITHIN: Duration = Duration::from_secs(10);
+/// How long Slack is given to answer each call, and another replica to open
+/// the thread: a slow or rate-limited Slack holds no post longer.
+const SLACK_WITHIN: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(10)
+};
 /// How often a thread another replica opens is looked at again.
 const LOOK_AGAIN: Duration = Duration::from_millis(250);
 
@@ -58,6 +62,7 @@ const NOT_LINKED: &str = "the person's Slack account isn't linked on this hub";
 const NO_DM: &str = "the agent can't open a Slack DM with the person";
 const NO_WORKSPACE: &str = "the agent's Slack workspace can't be told";
 const UNSENT: &str = "Slack didn't take the thread's first message";
+const UNTAKEN: &str = "Slack didn't take it";
 const OPENING: &str = "its thread is still being opened";
 const UNREAD: &str = "its thread couldn't be read just now";
 const LET_GO: &str = "This thread is no longer our Desk conversation: I no longer post here, and what you write here is our ordinary Slack chat again.";
@@ -85,8 +90,9 @@ pub(crate) enum Post<'a> {
 pub(crate) enum Change<'a> {
     /// Wrote `text`, its secrets as markers, with `files` or not.
     Wrote { text: &'a str, files: bool },
-    /// Changed a message of theirs to `text`, its secrets as markers.
-    Edited(&'a str),
+    /// Changed a message of theirs to `text`, its secrets redacted, in the
+    /// edit Slack gave the ts `at`.
+    Edited { text: &'a str, at: &'a str },
     /// Deleted a message of theirs.
     Deleted,
 }
@@ -198,9 +204,9 @@ async fn thread(
         let now = store.now().await.map_err(unread)?;
         match store.slack_thread(c.id).await.map_err(unread)? {
             Some(t) if t.ts.is_some() => {
-                match crate::boss_links::slack::thread_owned_by(service, &c.key.person, &key_of(&t))
-                    .await
-                {
+                let key = key_of(&t);
+                let owned = crate::boss_links::slack::thread_owned_by(service, &c.key.person, &key);
+                match within(owned).await.flatten() {
                     Some(true) => return Ok(t),
                     Some(false) => {
                         store.drop_slack_thread(&t).await.map_err(unread)?;
@@ -236,10 +242,10 @@ async fn open(
         return Err(NOT_LINKED.into());
     }
     let registry = service.surface_registry.read().await;
-    let (surface, dm) = registry
-        .resolve_user_dm("slack", &user, ChannelHint::default())
+    let (surface, dm) = within(registry.resolve_user_dm("slack", &user, ChannelHint::default()))
         .await
-        .map_err(|_| NO_DM.to_string())?;
+        .and_then(Result::ok)
+        .ok_or(NO_DM)?;
     let workspace = registry
         .workspace_of("slack", &dm)
         .await
@@ -260,14 +266,18 @@ async fn open(
         claimed_at,
     };
     let first = OutboundMessage::text(&claim.channel, first_line(service));
-    let ts = match tokio::time::timeout(SLACK_WITHIN, surface.send_message(&first)).await {
-        Ok(Ok(sent)) => sent.message_id,
-        _ => {
+    // A first message Slack refused is let go at once; one it was too slow
+    // to answer may have gone, so its claim is left to lapse rather than
+    // another sent straight after it.
+    let ts = match within(surface.send_message(&first)).await {
+        Some(Ok(sent)) => sent.message_id,
+        Some(Err(_)) => {
             if let Err(e) = store.drop_slack_thread(&claim).await {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a Slack thread Slack didn't open wasn't let go");
             }
             return Err(UNSENT.into());
         }
+        None => return Err(UNSENT.into()),
     };
     let opened = store
         .open_slack_thread(c.id, claimed_at, &ts)
@@ -296,11 +306,6 @@ fn key_of(t: &SlackThread) -> String {
     )
 }
 
-/// Whether `t` is in `c`'s person's own DM with `service`'s agent now.
-async fn theirs(service: &AgentService, c: &Conversation, t: &SlackThread) -> bool {
-    crate::boss_links::slack::thread_is_theirs(service, &c.key.person, &key_of(t)).await
-}
-
 /// Posts `text`, with `blocks` when there are any, into `t`.
 async fn send(
     service: &AgentService,
@@ -308,12 +313,24 @@ async fn send(
     text: &str,
     blocks: Vec<Value>,
 ) -> Result<(), String> {
-    crate::boss_links::slack::post_blocks_in_thread(service, &key_of(t), text, blocks)
-        .await
-        .map_err(|e| {
+    let key = key_of(t);
+    let posted = crate::boss_links::slack::post_blocks_in_thread(service, &key, text, blocks);
+    match within(posted).await {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => {
             tracing::warn!(conversation = %t.conversation, error = %e, "a boss's post wasn't taken by Slack");
-            "Slack didn't take it".to_string()
-        })
+            Err(UNTAKEN.into())
+        }
+        None => {
+            tracing::warn!(conversation = %t.conversation, "Slack didn't answer a boss's post in time");
+            Err(UNTAKEN.into())
+        }
+    }
+}
+
+/// `call`'s answer, unless Slack takes longer than [`SLACK_WITHIN`].
+async fn within<T>(call: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(SLACK_WITHIN, call).await.ok()
 }
 
 fn unread(e: eyre::Report) -> String {
@@ -321,15 +338,23 @@ fn unread(e: eyre::Report) -> String {
     UNREAD.into()
 }
 
-/// `text` as Slack shows it plainly, lines kept: out of the fences outside
-/// content is kept in, its secrets redacted, its broadcasts defused, and
-/// `&`, `<` and `>` escaped so no mention, link or channel markup in it
-/// works.
-fn plain(text: &str) -> String {
+/// `text` safe to show in Slack: out of the fences outside content is kept
+/// in, with no tool output, its secrets and their markers redacted, its
+/// broadcasts defused, and no control character but a line's end.
+fn safe(text: &str) -> String {
     let text = workforce_agent::security::external_content::unfenced(text);
+    let text = crate::slack_manager::sanitize_outbound_logged(&text);
     crate::slack_blocks::card_text(&text)
         .chars()
         .filter(|c| !c.is_control() || *c == '\n')
+        .collect()
+}
+
+/// `text` as Slack shows it plainly, lines kept: [`safe`], with `&`, `<`
+/// and `>` escaped so no mention, link or channel markup in it works.
+fn plain(text: &str) -> String {
+    safe(text)
+        .chars()
         .fold(String::with_capacity(text.len()), |mut out, c| {
             match c {
                 '&' => out.push_str("&amp;"),
@@ -363,17 +388,16 @@ fn card(item: &OpenItem, full: bool) -> (String, Vec<Value>) {
         }));
     }
     let options = item.offer(full).options;
-    let buttons: Vec<Value> = item
-        .options
+    let buttons: Vec<Value> = options
         .iter()
+        .filter(|o| goes_to_boss(item, o))
         .enumerate()
-        .filter(|(_, o)| options.contains(o) && goes_to_boss(item, o))
         .map(|(n, o)| {
             json!({
                 "type": "button",
-                "text": { "type": "plain_text", "text": workforce_desk::crew::clip(o, OPTION_SHOWN), "emoji": true },
+                "text": { "type": "plain_text", "text": workforce_desk::crew::clip(&safe(o), OPTION_SHOWN), "emoji": true },
                 "action_id": format!("{CARD_ACTION}{n}"),
-                "value": format!("{}:{n}", item.id),
+                "value": format!("{}:{}", item.id, answer_key(o)),
             })
         })
         .collect();
@@ -408,16 +432,21 @@ pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<R
             tracing::warn!(error = %format!("{e:#}"), "a Slack thread wasn't looked up as a boss's: what was said there is the DM's");
         })
         .ok()??;
-    let c = store.conversation(t.conversation).await.ok()??;
+    let c = store
+        .conversation(t.conversation)
+        .await
+        .inspect_err(|e| {
+            tracing::warn!(conversation = %t.conversation, error = %format!("{e:#}"), "a boss's Slack thread's conversation wasn't read: what was said there is the DM's");
+        })
+        .ok()??;
+    // The thread is one this hub opened in the person's DM, and Slack says
+    // it is their account as linked now that spoke in it.
     let person = service.resolve_platform_user_id(&c.key.person);
     if c.key.agent != service.agent_id.as_str() || person.is_empty() || h.user != person {
         return None;
     }
     if in_slack(&crew, &c).is_none() {
         let_go(service, store, &t).await;
-        return None;
-    }
-    if !theirs(service, &c, &t).await {
         return None;
     }
     let id = format!("{}:{}:{}", h.workspace, h.channel, h.ts);
@@ -432,9 +461,8 @@ pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<R
             }
             person::spoke(&crew, &bosses, sessions, &c, words(id, text, false)).await
         }
-        Change::Edited(text) => {
-            let edit = Uuid::new_v5(&Uuid::NAMESPACE_OID, text.as_bytes()).simple();
-            let id = format!("{id}:edited:{edit}");
+        Change::Edited { text, at } => {
+            let id = format!("{id}:edited:{at}");
             person::spoke(&crew, &bosses, sessions, &c, words(id, text, true)).await
         }
         Change::Deleted => taken_back(&bosses, &c, &id).await,
@@ -462,9 +490,9 @@ async fn taken_back(bosses: &Bosses, c: &Conversation, id: &str) -> Result<(), S
     let notice = NewNotice {
         conversation: c.id,
         kind: NoticeKind::Person,
-        source: "slack".into(),
+        source: Via::Slack.source().into(),
         about: None,
-        dedupe: format!("slack:{id}:deleted"),
+        dedupe: Via::Slack.dedupe(&format!("{id}:deleted")),
         text: DELETED.into(),
         at: chrono::Utc::now(),
     };
@@ -527,7 +555,7 @@ pub(crate) async fn pressed(service: &Arc<AgentService>, p: Pressed<'_>) -> Answ
     if service.resolve_platform_user_id(&c.key.person) != p.user {
         return refused(NOT_YOURS);
     }
-    let Some((id, n)) = p.value.and_then(button_of) else {
+    let Some((id, key)) = p.value.and_then(button_of) else {
         return refused(NOT_HERE);
     };
     let item = match crew.desk().store().open_item(id).await {
@@ -535,7 +563,8 @@ pub(crate) async fn pressed(service: &Arc<AgentService>, p: Pressed<'_>) -> Answ
         Ok(_) => return refused(NOT_HERE),
         Err(e) => return refused(&unread(e)),
     };
-    let Some(answer) = item.options.get(n) else {
+    let offered = item.offer(crew.acts_fully(&c.key.agent)).options;
+    let Some(answer) = offered.iter().find(|o| answer_key(o) == key) else {
         return refused(NOT_HERE);
     };
     if !goes_to_boss(&item, answer) {
@@ -553,10 +582,18 @@ pub(crate) async fn pressed(service: &Arc<AgentService>, p: Pressed<'_>) -> Answ
     }
 }
 
-/// The card and the answer of its own a button's `value` names.
-fn button_of(value: &str) -> Option<(Uuid, usize)> {
-    let (id, n) = value.split_once(':')?;
-    Some((id.parse().ok()?, n.parse().ok()?))
+/// The card and the [`answer_key`] of its answer a button's `value` names.
+fn button_of(value: &str) -> Option<(Uuid, &str)> {
+    let (id, key) = value.split_once(':')?;
+    Some((id.parse().ok()?, key)).filter(|_| !key.is_empty())
+}
+
+/// What a button names `answer` by: its very words, so a card whose answers
+/// changed since it was posted is never answered with another.
+pub(crate) fn answer_key(answer: &str) -> String {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, answer.as_bytes())
+        .simple()
+        .to_string()
 }
 
 #[cfg(test)]

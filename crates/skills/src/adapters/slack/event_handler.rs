@@ -170,6 +170,8 @@ pub enum SlackAction {
         message_ts: String,
         /// The thread it is in, when it is a thread's.
         thread_ts: Option<String>,
+        /// The edit's own ts: one per edit, the same in each retry of it.
+        edit_ts: Option<String>,
     },
     /// A message was deleted.
     MessageDeleted {
@@ -752,6 +754,7 @@ impl SlackEventHandler {
         let old_text = old_msg.text.unwrap_or_default();
         let message_ts = new_msg.ts.unwrap_or_default();
         let thread_ts = new_msg.thread_ts;
+        let edit_ts = event.ts;
 
         // Skip if the text didn't actually change
         if new_text == old_text {
@@ -766,6 +769,7 @@ impl SlackEventHandler {
             new_text,
             message_ts,
             thread_ts,
+            edit_ts,
         }
     }
 

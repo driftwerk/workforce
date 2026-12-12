@@ -640,12 +640,11 @@ impl CrewHub {
             Opened::New(i) => {
                 self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
                 let asked = format!("Asked: it is with the person now, as item {}.", i.id);
-                let slack = match classic {
-                    true => None,
-                    false => {
-                        crate::boss::slack::post_as(self, boss, crate::boss::slack::Post::Card(&i))
-                            .await
-                    }
+                let slack = if classic {
+                    None
+                } else {
+                    crate::boss::slack::post_as(self, boss, crate::boss::slack::Post::Card(&i))
+                        .await
                 };
                 Ok(json!(crate::boss::slack::said_with(&asked, slack)))
             }

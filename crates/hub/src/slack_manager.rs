@@ -2761,7 +2761,10 @@ pub fn spawn_slack_dispatch_loop(
                                 files: !files.is_empty(),
                             },
                         };
-                        if heard_in_thread(&svc, surfaces.first(), heard).await {
+                        let surface = workspace_surfaces
+                            .get(&workspace_id)
+                            .or_else(|| surfaces.first());
+                        if heard_in_thread(&svc, surface, heard).await {
                             continue;
                         }
                     }
@@ -5075,6 +5078,7 @@ pub fn spawn_slack_dispatch_loop(
                     new_text,
                     message_ts,
                     thread_ts,
+                    edit_ts,
                 } => {
                     info!(
                         target: "slack.edit",
@@ -5088,38 +5092,33 @@ pub fn spawn_slack_dispatch_loop(
                         "message changed"
                     );
                     #[cfg(feature = "postgres")]
-                    if let Some(thread) = thread_ts.as_deref().filter(|t| {
-                        *t != message_ts
-                            && old_text != new_text
-                            && crate::standing::suspended_on(
-                                identity_store.as_ref(),
-                                "slack",
-                                &user,
-                            )
-                            .is_none()
-                    }) {
-                        let text = workforce_common::redact::redact_secrets(&new_text);
-                        let agent = resolve_agent_for_slack(
-                            true,
-                            &user,
-                            &channel,
-                            &workspace_id,
-                            &bindings,
-                            &dm_routing,
-                        );
-                        if let Some(svc) = registry.resolve(agent.as_deref()) {
-                            let heard = crate::boss::slack::Heard {
-                                workspace: &workspace_id,
-                                channel: &channel,
-                                thread,
-                                ts: &message_ts,
-                                user: &user,
-                                change: crate::boss::slack::Change::Edited(&text),
-                            };
-                            let surface = workspace_surfaces
-                                .get(&workspace_id)
-                                .or_else(|| surfaces.first());
-                            heard_in_thread(&svc, surface, heard).await;
+                    if let Some(thread) = thread_ts.as_deref().filter(|t| *t != message_ts) {
+                        match edit_ts.as_deref() {
+                            Some(at) => {
+                                let text = workforce_common::redact::redact_secrets(&new_text);
+                                let heard = crate::boss::slack::Heard {
+                                    workspace: &workspace_id,
+                                    channel: &channel,
+                                    thread,
+                                    ts: &message_ts,
+                                    user: &user,
+                                    change: crate::boss::slack::Change::Edited { text: &text, at },
+                                };
+                                let surface = workspace_surfaces
+                                    .get(&workspace_id)
+                                    .or_else(|| surfaces.first());
+                                changed_in_thread(
+                                    &registry,
+                                    identity_store.as_ref(),
+                                    (&bindings, &dm_routing),
+                                    surface,
+                                    heard,
+                                )
+                                .await;
+                            }
+                            None => {
+                                warn!(%channel, %message_ts, "a Slack edit came with no ts of its own, so no boss is told of it")
+                            }
                         }
                     }
                 }
@@ -5142,33 +5141,27 @@ pub fn spawn_slack_dispatch_loop(
                     #[cfg(feature = "postgres")]
                     if let (Some(thread), Some(user)) = (
                         thread_ts.as_deref().filter(|t| *t != deleted_ts),
-                        user.as_deref().filter(|u| {
-                            crate::standing::suspended_on(identity_store.as_ref(), "slack", u)
-                                .is_none()
-                        }),
+                        user.as_deref(),
                     ) {
-                        let agent = resolve_agent_for_slack(
-                            true,
+                        let heard = crate::boss::slack::Heard {
+                            workspace: &workspace_id,
+                            channel: &channel,
+                            thread,
+                            ts: &deleted_ts,
                             user,
-                            &channel,
-                            &workspace_id,
-                            &bindings,
-                            &dm_routing,
-                        );
-                        if let Some(svc) = registry.resolve(agent.as_deref()) {
-                            let heard = crate::boss::slack::Heard {
-                                workspace: &workspace_id,
-                                channel: &channel,
-                                thread,
-                                ts: &deleted_ts,
-                                user,
-                                change: crate::boss::slack::Change::Deleted,
-                            };
-                            let surface = workspace_surfaces
-                                .get(&workspace_id)
-                                .or_else(|| surfaces.first());
-                            heard_in_thread(&svc, surface, heard).await;
-                        }
+                            change: crate::boss::slack::Change::Deleted,
+                        };
+                        let surface = workspace_surfaces
+                            .get(&workspace_id)
+                            .or_else(|| surfaces.first());
+                        changed_in_thread(
+                            &registry,
+                            identity_store.as_ref(),
+                            (&bindings, &dm_routing),
+                            surface,
+                            heard,
+                        )
+                        .await;
                     }
                 }
                 SlackAction::MemberJoinedChannel {
@@ -5924,8 +5917,6 @@ async fn handle_routed_permission_button(
     true
 }
 
-/// Post an ephemeral (visible-only-to-clicker) reply via the interaction
-/// `response_url`. No-op when the url is empty.
 /// Gives `heard`, what the person did in a Slack DM thread, to the boss
 /// conversation of `service`'s that the thread is had in, when it is one,
 /// saying in the thread what wasn't kept: whether it was one.
@@ -5940,17 +5931,45 @@ async fn heard_in_thread(
         None => false,
         Some(Ok(())) => true,
         Some(Err(why)) => {
-            if let Some(surface) = surface {
+            if let Some(surface) = surface.cloned() {
                 let reply = channels::OutboundMessage {
                     thread_id: Some(thread.to_string()),
                     ..channels::OutboundMessage::text(channel, why)
                 };
-                if let Err(e) = surface.send_message(&reply).await {
-                    warn!(error = %e, "what a boss's Slack thread didn't keep wasn't said there");
-                }
+                tokio::spawn(async move {
+                    if let Err(e) = surface.send_message(&reply).await {
+                        warn!(error = %e, "what a boss's Slack thread didn't keep wasn't said there");
+                    }
+                });
             }
             true
         }
+    }
+}
+
+/// [`heard_in_thread`] for an edit or delete in a Slack DM thread, by the
+/// agent that DM is routed to, unless its author is suspended.
+#[cfg(feature = "postgres")]
+async fn changed_in_thread(
+    registry: &AgentRegistry,
+    identity_store: Option<&Arc<dyn workforce_identity::store::IdentityStore>>,
+    (bindings, dm_routing): (&HashMap<String, String>, &DmRoutingConfig),
+    surface: Option<&Arc<dyn ChannelSurface>>,
+    heard: crate::boss::slack::Heard<'_>,
+) {
+    if crate::standing::suspended_on(identity_store, "slack", heard.user).is_some() {
+        return;
+    }
+    let agent = resolve_agent_for_slack(
+        true,
+        heard.user,
+        heard.channel,
+        heard.workspace,
+        bindings,
+        dm_routing,
+    );
+    if let Some(service) = registry.resolve(agent.as_deref()) {
+        heard_in_thread(&service, surface, heard).await;
     }
 }
 
@@ -5970,6 +5989,8 @@ async fn replace_original(response_url: &str, text: &str) {
     }
 }
 
+/// Post an ephemeral (visible-only-to-clicker) reply via the interaction
+/// `response_url`. No-op when the url is empty.
 async fn post_ephemeral(response_url: &str, text: &str) {
     if response_url.is_empty() {
         return;
