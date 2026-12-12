@@ -3450,9 +3450,10 @@ mod uplink_tests {
     async fn a_conversing_remote_boss_turn_has_its_conversations_tools() {
         let (hub, _s, acme, _, sam) = conversing().await;
         let device = acme.record.minted_by_device().unwrap().to_string();
-        let opened = super::super::conversation::ensure(hub.state(), sam, &device, acme.record.id, false)
-            .await
-            .unwrap();
+        let opened =
+            super::super::conversation::ensure(hub.state(), sam, &device, acme.record.id, false)
+                .await
+                .unwrap();
         let allan = hub.fx.state.registry.get("allan").unwrap();
         let session = allan.sessions.get(&opened.session_id).unwrap().unwrap();
         let registry = super::super::tools::for_turn_on(
