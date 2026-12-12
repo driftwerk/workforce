@@ -8,7 +8,7 @@ use crate::desk_uplink::{self, call_refused, Ended, HeldLink, Uplink};
 use futures::StreamExt;
 
 /// The hub's own token, as Desk's native side holds it.
-struct HubToken;
+pub(super) struct HubToken;
 
 #[async_trait::async_trait]
 impl Authorize for HubToken {
@@ -24,9 +24,9 @@ impl Authorize for HubToken {
     }
 }
 
-const BOSS_HUB: &str = "https://boss.example.com";
+pub(super) const BOSS_HUB: &str = "https://boss.example.com";
 
-async fn send(
+pub(super) async fn send(
     app: &axum::Router,
     method: &str,
     uri: &str,
@@ -57,7 +57,7 @@ async fn send(
 }
 
 /// A gateway state with a vault of its own, for the engine's links.
-fn with_vault(dir: &Path) -> Arc<GatewayState> {
+pub(super) fn with_vault(dir: &Path) -> Arc<GatewayState> {
     let fixture = crate::remote_mcp::testing::fixture(false);
     let vault = crate::vault::Vault::open(
         &dir.join("vault.json"),

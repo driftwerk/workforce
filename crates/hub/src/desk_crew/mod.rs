@@ -260,6 +260,9 @@ pub struct CrewHub {
     poke: tokio::sync::Notify,
     /// How many syncs have run ([`Self::tooled`]).
     synced: tokio::sync::watch::Sender<u64>,
+    /// How many times notices for bosses on other hubs were kept
+    /// ([`crate::boss::notices`]): their uplinks send them.
+    outboxed: tokio::sync::watch::Sender<u64>,
     /// The plain turn ends its Act fully boss's fast call handed to its
     /// full turn (`idle`), by session and prompt count: the work turn and
     /// check-in paths take them as any other turn's end ([`Self::rework`]).
@@ -907,6 +910,7 @@ impl CrewHub {
             tooled: Mutex::default(),
             poke: tokio::sync::Notify::new(),
             synced: tokio::sync::watch::channel(0).0,
+            outboxed: tokio::sync::watch::channel(0).0,
             to_work: Mutex::default(),
             rework: tokio::sync::broadcast::channel(64).0,
             refused_steps: Mutex::default(),
@@ -1122,6 +1126,17 @@ impl CrewHub {
         let mut list: Vec<(Arc<AgentService>, Oversight)> = by_scope.into_values().collect();
         list.sort_by(|(_, a), (_, b)| a.scope.group().cmp(&b.scope.group()));
         list
+    }
+
+    /// The vault this hub keeps, with the boss links it holds.
+    pub(crate) fn vault(&self) -> Option<&Arc<crate::vault::Vault>> {
+        self.state.vault.as_ref()
+    }
+
+    /// Counts what was kept for bosses on other hubs, for the uplinks that
+    /// send it.
+    pub(crate) fn outboxed(&self) -> &tokio::sync::watch::Sender<u64> {
+        &self.outboxed
     }
 
     /// Where this hub keeps the conversations of its bosses that run as
