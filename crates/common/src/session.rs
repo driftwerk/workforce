@@ -779,7 +779,7 @@ pub fn is_text_like_mime(mime: &str) -> bool {
 }
 
 /// A file or image attachment stored with a session message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionAttachment {
     /// Original filename.
     pub filename: String,
@@ -875,7 +875,7 @@ impl SessionAttachment {
 }
 
 /// A message in a session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMessage {
     /// Message ID.
     pub id: String,
@@ -2253,8 +2253,8 @@ impl Session {
     /// that exceeds the configured caps with truncation markers.
     ///
     /// Lightweight compaction strategy that reduces token usage without an
-    /// LLM summarisation call. Only modifies messages older than `keep_recent`
-    /// (counted from the end). A single message that has both bloated input
+    /// LLM summarisation call. Only modifies messages older than the last
+    /// `keep_recent` replayed ([`Self::keep_from`]). A single message that has both bloated input
     /// and bloated output counts once in the returned pruned-message tally.
     ///
     /// The pristine output is stashed under `output_full` before truncation so
@@ -2265,8 +2265,7 @@ impl Session {
         input_max_chars: usize,
         keep_recent: usize,
     ) -> usize {
-        let total = self.messages.len();
-        let prune_boundary = total.saturating_sub(keep_recent);
+        let prune_boundary = self.keep_from(keep_recent);
         let mut pruned = 0;
         let input_field_max = (input_max_chars / 4).max(1);
         let mut stash_budget =
@@ -2631,8 +2630,8 @@ impl Session {
     /// Perform a full compaction: replace old messages with a summary message.
     ///
     /// Keeps the system prompt (first system message) and the most recent
-    /// `keep_recent` messages. Everything in between is replaced with a single
-    /// system-role compaction summary.
+    /// `keep_recent` replayed messages ([`Self::keep_from`]). Everything in
+    /// between is replaced with a single system-role compaction summary.
     ///
     /// Returns the `CompactionEvent` metadata.
     pub fn compact_with_summary(
@@ -2642,9 +2641,7 @@ impl Session {
         kind: CompactionKind,
     ) -> CompactionEvent {
         let tokens_before = self.estimated_total_tokens() as u64;
-        let total = self.messages.len();
-
-        let keep_from = total.saturating_sub(keep_recent);
+        let keep_from = self.keep_from(keep_recent);
 
         let mut new_messages: Vec<SessionMessage> = Vec::new();
 
@@ -2702,6 +2699,45 @@ impl Session {
         // against a context that just shrank.
         self.record_compaction(event.clone());
         event
+    }
+
+    /// Where the last `keep_recent` messages the history replays begin
+    /// ([`SessionMessage::is_replayed`]), so a row only shown, or a system
+    /// row, never takes the place of one the model reads: compaction keeps
+    /// every message from here on.
+    pub fn keep_from(&self, keep_recent: usize) -> usize {
+        keep_recent
+            .checked_sub(1)
+            .map_or(self.messages.len(), |nth| {
+                self.messages
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, m)| m.is_replayed())
+                    .nth(nth)
+                    .map_or(0, |(at, _)| at)
+            })
+    }
+
+    /// This session, a compaction of `read`, carried onto `now`, `read` as
+    /// stored since: its messages followed by those `now` appended to
+    /// `read`, and the metadata keys `owned` as it has them, onto everything
+    /// else of `now`'s, at `now`'s revision. None unless `now` only appended
+    /// messages to `read`'s, each as it was.
+    pub fn compaction_onto(&self, read: &Session, now: Session, owned: &[&str]) -> Option<Session> {
+        let appended = now
+            .messages
+            .strip_prefix(read.messages.as_slice())
+            .filter(|_| now.cached_message_count.is_none())?;
+        let messages: Vec<SessionMessage> = self.messages.iter().chain(appended).cloned().collect();
+        Some(Session {
+            total_tokens: messages.iter().map(|m| u64::from(m.tokens)).sum(),
+            messages,
+            compaction_history: self.compaction_history.clone(),
+            metadata: owning(now.metadata.clone(), &self.metadata, owned),
+            updated_at: self.updated_at,
+            ..now
+        })
     }
 
     /// Get the total message count. When this is an unhydrated shell

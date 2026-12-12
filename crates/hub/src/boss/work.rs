@@ -1,8 +1,9 @@
 //! The boss's work list (§7 of the boss design): what it owes, who holds
 //! each piece and what each waits on. It is kept in the boss store, so it
 //! outlives turns, restarts, replicas and compaction. `crew.work` keeps it;
-//! a `due` notice brings an item back when its time comes; the list is
-//! given again whole whenever the conversation's context starts over.
+//! a `due` notice brings an item back when its time comes; an index of its
+//! open items is given again whenever the conversation's context starts
+//! over, and `crew.work list` reads any item whole by its handle.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -31,12 +32,24 @@ mod tests;
 pub use import::{import, work_of, Classic};
 
 pub const NAME: &str = "crew.work";
-/// What heads the list given whole.
-pub const WHOLE: &str = "[Your work list, whole, as you keep it with crew.work]";
+/// What heads the index of the list given again.
+pub const INDEX: &str = "[Your work list's open items by handle, as you keep it with crew.work]";
+/// How the index tells the boss to read an item whole.
+const INDEX_READS: &str = "crew.work list with an item's handle as id reads it whole, with everything under it, closed items too; update, done and drop take its handle as well.";
 
-/// The most items a conversation keeps open: a runaway stop, as the list
-/// is given whole after every compaction.
+/// The most items a conversation keeps open: a runaway stop.
 pub const OPEN_MAX: usize = 200;
+/// The most characters the index of the list given again takes, all told,
+/// and the most a list read takes.
+const INDEX_CHARS: usize = 32_000;
+const LIST_CHARS: usize = 40_000;
+/// What the index's header, fence and closing lines are given of it.
+const INDEX_FRAME: usize = 1_000;
+/// How much of an item's title and of an outside holder the index shows.
+const INDEX_TITLE: usize = 80;
+const INDEX_WHO: usize = 40;
+/// How many of an id's first characters are its handle.
+const HANDLE: usize = 8;
 /// The most tasks one goal is added with.
 const TASKS_MAX: usize = 50;
 const TITLE_MAX: usize = 200;
@@ -53,7 +66,7 @@ const CLOSED_SHOWN: usize = 5;
 /// a session holds is shown past it, so the session's tile says so.
 pub const FLOOR_MAX: usize = 250;
 
-const DESCRIPTION: &str = "Your work list: what you owe the person, who holds each piece and what it waits on. It outlives your turns, restarts and compaction, it is given back to you whole after a compaction, and the person sees it on the Floor. Keep it as you decide, not afterwards. add an item (a goal with its tasks in order, a task, an ask of the person, a promise you made), update what changes (its state, holder, ticket, PR, watch, what it waits on, when it is due), done with evidence (the merged PR, the green run, the ticket's column) once you have checked it, drop what is no longer owed, list to read it. due_at brings the item back to you as a notice at that time.";
+const DESCRIPTION: &str = "Your work list: what you owe the person, who holds each piece and what it waits on. It outlives your turns, restarts and compaction, an index of its open items by handle is given back to you after a compaction, and the person sees it on the Floor. Keep it as you decide, not afterwards. add an item (a goal with its tasks in order, a task, an ask of the person, a promise you made), update what changes (its state, holder, ticket, PR, watch, what it waits on, when it is due), done with evidence (the merged PR, the green run, the ticket's column) once you have checked it, drop what is no longer owed, list to read it, or one item whole with everything under it by its handle. Name an item by its handle or its id. due_at brings the item back to you as a notice at that time.";
 
 text_enum!(Act {
     Add => "add",
@@ -106,7 +119,7 @@ impl Fields {
             && self.due_at.is_none()
     }
 
-    fn read(input: &Value) -> Result<Self, String> {
+    fn read(input: &Value, items: &[WorkItem]) -> Result<Self, String> {
         Ok(Self {
             kind: word(input, "kind")?
                 .map(|k| {
@@ -121,7 +134,7 @@ impl Fields {
                 })
                 .transpose()?,
             detail: text(input, "detail", TEXT_MAX)?.map(Option::unwrap_or_default),
-            parent: id(input, "parent")?,
+            parent: item_id(input, "parent", items)?,
             position: match &input["position"] {
                 Value::Null => None,
                 v => Some(
@@ -194,17 +207,58 @@ fn word(input: &Value, key: &str) -> Result<Option<String>, String> {
     Ok(text(input, key, REF_MAX)?.flatten())
 }
 
-/// An item's or a watch's id at `key`: absent, or said, to none when empty.
+/// A watch's id at `key`: absent, or said, to none when empty.
 fn id(input: &Value, key: &str) -> Result<Option<Option<Uuid>>, String> {
     text(input, key, REF_MAX)?
         .map(|v| {
             v.map(|s| {
                 s.parse()
-                    .map_err(|_| format!("{key} is an id, as crew.work list gives it."))
+                    .map_err(|_| format!("{key} is an id, as crew.watch gives it."))
             })
             .transpose()
         })
         .transpose()
+}
+
+/// The item of `items` at `key`, by its id or its handle: absent, or said,
+/// to none when empty.
+fn item_id(input: &Value, key: &str, items: &[WorkItem]) -> Result<Option<Option<Uuid>>, String> {
+    text(input, key, REF_MAX)?
+        .map(|v| v.map(|s| resolved(items, &s)).transpose())
+        .transpose()
+}
+
+/// The item `said` names: an id, as it is, or the start of the id of only
+/// one of `items`, as its handle is.
+pub(super) fn resolved(items: &[WorkItem], said: &str) -> Result<Uuid, String> {
+    if said.is_empty() {
+        return Err("Say which item: its handle or id.".into());
+    }
+    if let Ok(id) = said.parse() {
+        return Ok(id);
+    }
+    let said = said.to_ascii_lowercase();
+    let named: Vec<&WorkItem> = items
+        .iter()
+        .filter(|i| i.id.to_string().starts_with(&said))
+        .collect();
+    match named.as_slice() {
+        [] => Err(format!("No item {said} is on your work list.")),
+        [one] => Ok(one.id),
+        many => Err(format!(
+            "{said} starts the ids of {} items: say the whole id of one of them: {}.",
+            many.len(),
+            many.iter()
+                .map(|i| format!("“{}” {}", i.title, i.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// The short name an item is given by: the start of its id.
+fn handle(id: Uuid) -> String {
+    id.to_string()[..HANDLE].to_string()
 }
 
 /// Refuses a due time already passed, as it would never come back, and a
@@ -295,9 +349,14 @@ fn holder_words(holder: &Holder) -> String {
 
 /// One item on one line, as the boss reads it.
 fn line(item: &WorkItem) -> String {
+    line_within(item, SHOWN_MAX)
+}
+
+/// [`line`], its evidence cut to `max` characters.
+fn line_within(item: &WorkItem, max: usize) -> String {
     let closed = item.evidence.as_deref().and_then(|e| match item.state {
-        ItemState::Done => Some(format!("shown by: {}", clip(e, SHOWN_MAX))),
-        ItemState::Dropped => Some(format!("why: {}", clip(e, SHOWN_MAX))),
+        ItemState::Done => Some(format!("shown by: {}", clip(e, max))),
+        ItemState::Dropped => Some(format!("why: {}", clip(e, max))),
         _ => None,
     });
     [
@@ -306,7 +365,7 @@ fn line(item: &WorkItem) -> String {
             item.title,
             item.state.as_str(),
             item.kind.as_str(),
-            item.id
+            handle(item.id)
         )),
         Some(format!("held by {}", holder_words(&item.holder))),
         item.ticket.as_ref().map(|t| format!("ticket {t}")),
@@ -323,42 +382,88 @@ fn line(item: &WorkItem) -> String {
 }
 
 /// `items` by the parent each stands under, `None` for the top.
-fn by_parent(items: &[WorkItem]) -> HashMap<Option<Uuid>, Vec<&WorkItem>> {
+fn by_parent<'a>(
+    items: impl IntoIterator<Item = &'a WorkItem>,
+) -> HashMap<Option<Uuid>, Vec<&'a WorkItem>> {
+    let items: Vec<&WorkItem> = items.into_iter().collect();
     let ids: HashSet<Uuid> = items.iter().map(|i| i.id).collect();
-    let mut children: HashMap<Option<Uuid>, Vec<&WorkItem>> = HashMap::new();
-    for item in items {
-        children
-            .entry(item.parent.filter(|p| ids.contains(p)))
-            .or_default()
-            .push(item);
-    }
-    children
+    items
+        .into_iter()
+        .fold(HashMap::new(), |mut children, item| {
+            children
+                .entry(item.parent.filter(|p| ids.contains(p)))
+                .or_default()
+                .push(item);
+            children
+        })
 }
 
-/// `items` as a tree under their parents, in their order; an item whose
-/// parent isn't among them stands at the top.
-pub fn render(items: &[WorkItem]) -> String {
-    fn walk(
+/// The items of `children` as a tree in their order, each with its depth:
+/// an item whose parent isn't among them stands at the top.
+fn in_order<'a>(children: &HashMap<Option<Uuid>, Vec<&'a WorkItem>>) -> Vec<(usize, &'a WorkItem)> {
+    fn walk<'a>(
         under: Option<Uuid>,
         depth: usize,
-        children: &HashMap<Option<Uuid>, Vec<&WorkItem>>,
-        out: &mut Vec<String>,
-    ) {
-        for item in children.get(&under).into_iter().flatten() {
-            let indent = "  ".repeat(depth);
-            out.push(format!("{indent}- {}", line(item)));
-            if !item.detail.is_empty() {
-                out.push(format!(
-                    "{indent}  {}",
-                    clip(&item.detail.replace('\n', " "), SHOWN_MAX)
-                ));
-            }
-            walk(Some(item.id), depth + 1, children, out);
-        }
+        children: &HashMap<Option<Uuid>, Vec<&'a WorkItem>>,
+    ) -> Vec<(usize, &'a WorkItem)> {
+        children
+            .get(&under)
+            .into_iter()
+            .flatten()
+            .flat_map(|item| {
+                std::iter::once((depth, *item)).chain(walk(Some(item.id), depth + 1, children))
+            })
+            .collect()
     }
-    let mut out = Vec::new();
-    walk(None, 0, &by_parent(items), &mut out);
-    out.join("\n")
+    walk(None, 0, children)
+}
+
+/// `items` as a tree under their parents, in their order, an entry each,
+/// what they say cut to `max` characters.
+fn render(items: &[WorkItem], max: usize) -> Vec<String> {
+    in_order(&by_parent(items))
+        .into_iter()
+        .map(|(depth, item)| {
+            let indent = "  ".repeat(depth);
+            let detail = (!item.detail.is_empty()).then(|| {
+                format!(
+                    "\n{indent}  {}",
+                    clip(
+                        &item.detail.split_whitespace().collect::<Vec<_>>().join(" "),
+                        max
+                    )
+                )
+            });
+            format!(
+                "{indent}- {}{}",
+                line_within(item, max),
+                detail.unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+/// As many of `entries` as `chars` characters and `most` entries hold, in
+/// their order, and how many are left out.
+fn cut(entries: Vec<String>, most: usize, chars: usize) -> (Vec<String>, usize) {
+    let all = entries.len();
+    let kept: Vec<String> = entries
+        .into_iter()
+        .take(most)
+        .scan(0, |used, entry| {
+            *used += entry.chars().count() + 1;
+            (*used <= chars).then_some(entry)
+        })
+        .collect();
+    let left = all - kept.len();
+    (kept, left)
+}
+
+/// `entries` cut to what a list read holds, and what reads the rest.
+fn listed(entries: Vec<String>, rest: &str) -> String {
+    let (kept, left) = cut(entries, usize::MAX, LIST_CHARS);
+    let more = (left > 0).then(|| format!("\n{left} more aren't shown: {rest}"));
+    format!("{}{}", kept.join("\n"), more.unwrap_or_default())
 }
 
 /// Who holds an item, as the person's Floor shows it.
@@ -405,8 +510,8 @@ pub struct ShownItem {
     pub children: Vec<ShownItem>,
 }
 
-/// The list as the person's Floor shows it: what the boss is given of it
-/// ([`current`]), as a tree in its order, cut after `max` items but for
+/// The list as the person's Floor shows it: what `crew.work list` reads of
+/// it ([`current`]), as a tree in its order, cut after `max` items but for
 /// each open item a session holds, shown with the items it stands under;
 /// and how many more there are.
 pub fn shown(items: &[WorkItem], max: usize) -> (Vec<ShownItem>, usize) {
@@ -471,7 +576,7 @@ fn session_held(items: &[WorkItem]) -> HashSet<Uuid> {
     held
 }
 
-/// What the boss is given of its list: every open item, and the latest
+/// What `crew.work list` reads of the list: every open item, and the latest
 /// closed ones beside them under an open parent, so a goal's finished
 /// tasks still show where it stands.
 pub fn current(items: &[WorkItem]) -> Vec<WorkItem> {
@@ -504,15 +609,63 @@ fn fenced(text: &str) -> String {
     wrap_own_content(text, "your work list").wrapped_content
 }
 
-/// The list as given again whole when the conversation's context starts
-/// over: after a compaction, on a fresh transcript, on its first turn.
+/// The index of the list given again when the conversation's context
+/// starts over (after a compaction, on a fresh transcript, on its first
+/// turn): its open items as a tree in their order, each by its handle,
+/// state, title and holder, with how many closed items stand under it;
+/// never the closed items themselves, and never past [`OPEN_MAX`] items or
+/// [`INDEX_CHARS`] characters.
 pub fn regiven(items: &[WorkItem]) -> String {
-    let shown = current(items);
-    let body = match shown.is_empty() {
-        true => "Nothing is on it.".to_string(),
-        false => render(&shown),
+    let open: Vec<&WorkItem> = items.iter().filter(|i| i.state.is_open()).collect();
+    let open_ids: HashSet<Uuid> = open.iter().map(|i| i.id).collect();
+    let closed_under = items
+        .iter()
+        .filter(|i| !i.state.is_open())
+        .filter_map(|i| i.parent.filter(|p| open_ids.contains(p)))
+        .fold(HashMap::<Uuid, usize>::new(), |mut counts, parent| {
+            *counts.entry(parent).or_default() += 1;
+            counts
+        });
+    let entries = in_order(&by_parent(open.iter().copied()))
+        .into_iter()
+        .map(|(depth, item)| indexed(depth, item, closed_under.get(&item.id).copied()))
+        .collect();
+    let (shown, _) = cut(entries, OPEN_MAX, INDEX_CHARS - INDEX_FRAME);
+    let left = open.len() - shown.len();
+    let closed_elsewhere = items.len() - open.len() - closed_under.values().sum::<usize>();
+    let listing = match shown.is_empty() {
+        true => "Nothing is open on it.".to_string(),
+        false => shown.join("\n"),
     };
-    format!("{WHOLE}\n{}", fenced(&body))
+    let body = std::iter::once(listing)
+        .chain((left > 0).then(|| {
+            format!("{left} more open items aren't shown: crew.work list reads them.")
+        }))
+        .chain((closed_elsewhere > 0).then(|| {
+            format!("{closed_elsewhere} closed items stand under no open item: crew.work list with all reads them.")
+        }))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
+}
+
+/// `item`'s line in the index, `depth` deep, with `closed` items under it.
+fn indexed(depth: usize, item: &WorkItem, closed: Option<usize>) -> String {
+    let holder = match &item.holder {
+        Holder::Outside(who) => clip(who, INDEX_WHO),
+        holder => holder_words(holder),
+    };
+    let title = clip(
+        &item.title.split_whitespace().collect::<Vec<_>>().join(" "),
+        INDEX_TITLE,
+    );
+    let closed = closed.map(|n| format!(" · {n} closed")).unwrap_or_default();
+    format!(
+        "{}- {} [{}] {title} · {holder}{closed}",
+        "  ".repeat(depth),
+        handle(item.id),
+        item.state.as_str()
+    )
 }
 
 /// The list owed to `conversation`'s next round, when one is.
@@ -596,7 +749,7 @@ fn under(items: &[WorkItem], id: Uuid) -> Vec<&WorkItem> {
 }
 
 fn named(items: &[WorkItem], id: Option<Uuid>) -> Result<&WorkItem, String> {
-    let id = id.ok_or("Say which item: its id, as crew.work list gives it.")?;
+    let id = id.ok_or("Say which item: its handle or id, as crew.work list gives it.")?;
     items
         .iter()
         .find(|i| i.id == id)
@@ -630,6 +783,42 @@ fn next_position(items: &[WorkItem], parent: Option<Uuid>) -> i32 {
         .unwrap_or(0)
 }
 
+/// The list as `crew.work list` reads it ([`current`]), or every item when
+/// `all`.
+fn read_list(items: &[WorkItem], all: bool) -> String {
+    let shown = match all {
+        true => items.to_vec(),
+        false => current(items),
+    };
+    match shown.is_empty() {
+        true => "Your work list is empty.".into(),
+        false => format!(
+            "Your work list ({} open):\n{}",
+            open_count(items),
+            fenced(&listed(
+                render(&shown, SHOWN_MAX),
+                "read an item by its handle for what is under it."
+            ))
+        ),
+    }
+}
+
+/// `item` whole, with everything under it, open and closed.
+fn read_whole(items: &[WorkItem], item: &WorkItem) -> String {
+    let whole: Vec<WorkItem> = std::iter::once(item)
+        .chain(under(items, item.id))
+        .cloned()
+        .collect();
+    format!(
+        "“{}”, whole, with everything under it:\n{}",
+        item.title,
+        fenced(&listed(
+            render(&whole, TEXT_MAX),
+            "read one of those shown by its handle for what is under it."
+        ))
+    )
+}
+
 /// What `act` with `input` does to `items`, the conversation's whole list,
 /// at `now`.
 fn change(
@@ -640,27 +829,19 @@ fn change(
     input: &Value,
     now: DateTime<Utc>,
 ) -> Result<Change, String> {
-    let item = || named(items, id(input, "id")?.flatten());
+    let item = || named(items, item_id(input, "id", items)?.flatten());
     match act {
-        Act::List => {
-            let all = input["all"].as_bool().unwrap_or(false);
-            let shown = match all {
-                true => items.to_vec(),
-                false => current(items),
-            };
-            let open = open_count(items);
-            Ok(Change {
-                said: match shown.is_empty() {
-                    true => "Your work list is empty.".into(),
-                    false => format!("Your work list ({open} open):\n{}", fenced(&render(&shown))),
-                },
-                ..Change::default()
-            })
-        }
+        Act::List => Ok(Change {
+            said: match item_id(input, "id", items)?.flatten() {
+                Some(id) => read_whole(items, named(items, Some(id))?),
+                None => read_list(items, input["all"].as_bool().unwrap_or(false)),
+            },
+            ..Change::default()
+        }),
         Act::Add => add(conversation, items, watches, input, now),
         Act::Update => {
             let item = item()?;
-            let fields = Fields::read(input)?;
+            let fields = Fields::read(input, items)?;
             checked(&fields, now, watches)?;
             if fields.is_empty() {
                 return Err("Say what changes.".into());
@@ -713,7 +894,7 @@ fn change(
             let open: Vec<String> = under(items, item.id)
                 .into_iter()
                 .filter(|i| i.state.is_open())
-                .map(|i| format!("“{}” {}", i.title, i.id))
+                .map(|i| format!("“{}” {}", i.title, handle(i.id)))
                 .collect();
             if !open.is_empty() {
                 return Err(format!(
@@ -798,7 +979,7 @@ fn add(
     input: &Value,
     now: DateTime<Utc>,
 ) -> Result<Change, String> {
-    let fields = Fields::read(input)?;
+    let fields = Fields::read(input, items)?;
     checked(&fields, now, watches)?;
     if fields.title.is_none() {
         return Err("Give it a title.".into());
@@ -820,7 +1001,7 @@ fn add(
             .iter()
             .enumerate()
             .map(|(n, task)| {
-                let fields = Fields::read(task)?;
+                let fields = Fields::read(task, items)?;
                 checked(&fields, now, watches)?;
                 if fields.title.is_none() {
                     return Err(format!("Task {} has no title.", n + 1));
@@ -934,7 +1115,7 @@ impl Tool for WorkTool {
             "kind": { "type": "string", "enum": ["goal", "task", "ask", "promise"], "description": "add: task unless said" },
             "title": { "type": "string", "description": "What it is, in a few words" },
             "detail": { "type": "string" },
-            "parent": { "type": ["string", "null"], "description": "The item it is under, by id: a goal's task" },
+            "parent": { "type": ["string", "null"], "description": "The item it is under, by handle or id: a goal's task" },
             "position": { "type": "integer", "minimum": 0, "description": "Its place among its parent's items; after them unless said" },
             "state": { "type": "string", "enum": ["open", "doing", "waiting"], "description": "open unless said; a closed item given one is reopened" },
             "holder": { "type": "string", "description": "Who holds it: session:<id>, person, boss (you) or outside:<who>; boss unless said" },
@@ -948,7 +1129,7 @@ impl Tool for WorkTool {
         properties.extend(
             json!({
                 "action": { "type": "string", "enum": ["add", "update", "done", "drop", "list"] },
-                "id": { "type": "string", "description": "update, done, drop: the item, by id from crew.work list" },
+                "id": { "type": "string", "description": "update, done, drop: the item, by its handle or id; list: the item to read whole, with everything under it" },
                 "tasks": { "type": "array", "items": { "type": "object", "properties": item, "required": ["title"] }, "description": "add a goal: its tasks, in order" },
                 "evidence": { "type": "string", "description": "done: what shows it done, as you checked it (needed for a goal or task)" },
                 "why": { "type": "string", "description": "drop: why it is no longer owed" },

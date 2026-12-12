@@ -311,7 +311,7 @@ pub(super) async fn notices_are_given_oldest_first_and_done_once_kept(store: Arc
     let said = &inputs[0];
     assert!(said.starts_with(crate::desk_surface::CHECK_IN), "{said}");
     assert!(
-        said.contains("[Your work list, whole"),
+        said.contains(crate::boss::work::INDEX),
         "a first turn is given its list: {said}"
     );
     let notices = &said[said.find("[Notices since").unwrap()..];
@@ -595,7 +595,7 @@ pub(super) async fn the_list_is_given_again_after_a_compaction_only(store: Arc<d
     let regiven: Vec<bool> = fake
         .inputs()
         .iter()
-        .map(|i| i.contains("[Your work list, whole"))
+        .map(|i| i.contains(crate::boss::work::INDEX))
         .collect();
     assert_eq!(
         regiven,

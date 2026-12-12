@@ -80,7 +80,7 @@ pub(crate) fn schema(name: &str) -> Value {
             "minutes": { "type": "integer", "description": "A time: this many minutes from now" },
             "note": { "type": "string", "description": "Why you wait and what you'll do when it ends: told back to you then" },
             "session_id": { "type": "string", "description": "The session the wait is for, if one" },
-            "item_id": { "type": "string", "description": "The work item the wait is for, if one" },
+            "item_id": { "type": "string", "description": "The work item the wait is for, if one, by its handle or id" },
             "hours": { "type": "integer", "description": "How long it may wait: 72 by default, at most 336" }
         }, "required": ["note"] }),
         _ => json!({ "type": "object", "properties": {
@@ -691,16 +691,13 @@ async fn start(
         return Err("Say in note why you wait and what you'll do when it ends.".into());
     }
     let item = match input["item_id"].as_str() {
-        Some(i) => {
-            let id: Uuid = i
-                .trim()
-                .parse()
-                .map_err(|_| "item_id is a work item's id.")?;
-            store
-                .item(id)
-                .await
-                .map_err(internal)?
-                .filter(|i| i.conversation == c.id)
+        Some(said) => {
+            let items = store.items(c.id, false).await.map_err(internal)?;
+            let id = super::work::resolved(&items, said.trim())?;
+            items
+                .iter()
+                .any(|i| i.id == id)
+                .then_some(id)
                 .ok_or("That isn't one of your work items.")?;
             Some(id)
         }

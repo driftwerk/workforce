@@ -2988,6 +2988,10 @@ pub(crate) fn note_surfaced_lessons(
     }
 }
 
+/// How many times a compaction apart from a turn tries to save itself onto
+/// a session that is written to as it saves.
+const COMPACTION_SAVES: usize = 5;
+
 /// What compacts an agent's session apart from a turn, once the turn's answer
 /// is saved: the agent's own model provider, memory and cost tracker.
 #[derive(Clone)]
@@ -3013,9 +3017,10 @@ impl Compactor {
     }
 
     /// Compacts the session `session_id`, as stored now, by `config` on
-    /// `model`, and saves it only over what it was read from, writing what
+    /// `model`, and saves it over what it was read from, or carried onto
+    /// what was only appended to that since ([`Self::saved`]), writing what
     /// the compaction flushed to memory only once it is saved: one whose
-    /// session moved on meanwhile is left, unwritten, to be compacted again.
+    /// session moved on otherwise is left, unwritten, to be compacted again.
     pub(crate) async fn compact(
         &self,
         session_id: &str,
@@ -3023,7 +3028,7 @@ impl Compactor {
         model: Option<String>,
         reserved: workforce_common::session::ReservedContext,
     ) {
-        let mut fresh = match self.sessions.get(session_id) {
+        let read = match self.sessions.get(session_id) {
             Ok(Some(s)) => s,
             Ok(None) => {
                 tracing::warn!(session_id, "Background compaction: session not found");
@@ -3039,7 +3044,7 @@ impl Compactor {
                 self.workspace.clone(),
                 self.memory_store.clone(),
                 self.agent_id.clone(),
-                &fresh,
+                &read,
             ));
         let engine = workforce_agent::compaction::CompactionEngine::with_memory_writer(
             config,
@@ -3049,36 +3054,61 @@ impl Compactor {
         )
         .with_cost_tracker(Arc::clone(&self.cost_tracker), self.agent_id.to_string())
         .holding_flushes();
-        match engine.compact_if_needed(&mut fresh, reserved).await {
-            Ok(true) => match self
-                .sessions
-                .save_if_current(&fresh, workforce_common::session::COMPACTION_OWNED_METADATA)
-            {
-                Ok(true) => {
-                    engine.write_held_flushes(&fresh).await;
+        let mut compacted = read.clone();
+        match engine.compact_if_needed(&mut compacted, reserved).await {
+            Ok(true) => match self.saved(&read, &compacted) {
+                Ok(Some(kept)) => {
+                    engine.write_held_flushes(&kept).await;
                     tracing::info!(
-                        session_id = %fresh.id,
-                        tokens = fresh.estimated_total_tokens(),
+                        session_id = %kept.id,
+                        tokens = kept.estimated_total_tokens(),
                         "Background compaction complete"
                     );
                 }
-                Ok(false) => tracing::info!(
-                    session_id = %fresh.id,
+                Ok(None) => tracing::info!(
+                    session_id = %read.id,
                     "Background compaction left for the next turn: the session moved on"
                 ),
                 Err(e) => tracing::warn!(
-                    session_id = %fresh.id,
+                    session_id = %read.id,
                     error = %e,
                     "Background compaction: failed to save session"
                 ),
             },
             Ok(false) => {}
             Err(e) => tracing::warn!(
-                session_id = %fresh.id,
+                session_id = %read.id,
                 error = %e,
                 "Background compaction failed"
             ),
         }
+    }
+
+    /// Saves `compacted`, a compaction of `read`, over `read` as stored, or
+    /// carried onto the messages a write appended to it since, as a busy
+    /// conversation's rows are; what it saved, or None when the session
+    /// moved on otherwise, or kept moving on through every try.
+    fn saved(
+        &self,
+        read: &workforce_common::session::Session,
+        compacted: &workforce_common::session::Session,
+    ) -> eyre::Result<Option<workforce_common::session::Session>> {
+        use workforce_common::session::COMPACTION_OWNED_METADATA as OWNED;
+        let mut onto = compacted.clone();
+        for _ in 0..COMPACTION_SAVES {
+            if self.sessions.save_if_current(&onto, OWNED)? {
+                return Ok(Some(onto));
+            }
+            match self
+                .sessions
+                .get(&read.id)?
+                .and_then(|now| compacted.compaction_onto(read, now, OWNED))
+            {
+                Some(next) => onto = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 }
 

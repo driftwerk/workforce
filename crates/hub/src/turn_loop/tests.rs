@@ -2878,12 +2878,26 @@ async fn only_the_persons_own_words_run_a_command() {
     assert!(kept("desk:theirs").is_some());
 }
 
-/// A summariser that, asked while `interrupting`, saves the person's next
-/// words into the session first, as a turn on another replica would.
+/// What a write does to a session as it is compacted apart from a turn.
+#[derive(Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// The person's next words saved into it, as a turn on another replica
+    /// would, once.
+    Appends,
+    /// A row saved into it at every model call, as a busy conversation's
+    /// notices are.
+    KeepsAppending,
+    /// Its first row rewritten.
+    Rewrites,
+}
+
+/// A summariser that, asked, writes to the session first as `meanwhile`
+/// says.
 struct Interrupting {
     sessions: std::sync::Arc<dyn workforce_common::session::SessionStore>,
     session_id: String,
-    interrupting: bool,
+    meanwhile: Meanwhile,
 }
 
 #[async_trait::async_trait]
@@ -2897,12 +2911,25 @@ impl workforce_agent::llm::provider::LlmProvider for Interrupting {
         _: Option<u32>,
         _: bool,
     ) -> eyre::Result<workforce_agent::llm::types::LlmResponse> {
-        if self.interrupting {
-            let mut session = self.sessions.get(&self.session_id)?.unwrap();
-            if !session.messages.iter().any(|m| m.content == INTERRUPTION) {
-                session.add_user_message(INTERRUPTION, None);
-                self.sessions.save(&session)?;
+        let mut session = self.sessions.get(&self.session_id)?.unwrap();
+        let wrote = match self.meanwhile {
+            Meanwhile::Nothing => false,
+            Meanwhile::Appends => {
+                let first = !session.messages.iter().any(|m| m.content == INTERRUPTION);
+                first.then(|| session.add_user_message(INTERRUPTION, None));
+                first
             }
+            Meanwhile::KeepsAppending => {
+                session.add_user_message(INTERRUPTION, None);
+                true
+            }
+            Meanwhile::Rewrites => {
+                session.messages[0].content = "Step 0, said again.".into();
+                true
+            }
+        };
+        if wrote {
+            self.sessions.save(&session)?;
         }
         Ok(workforce_agent::llm::types::LlmResponse {
             content: vec![workforce_agent::llm::types::ContentBlock::Text {
@@ -2922,8 +2949,9 @@ impl workforce_agent::llm::provider::LlmProvider for Interrupting {
 const INTERRUPTION: &str = "PR #618 is green.";
 
 /// The session a [`super::Compactor`] left, compacting one well past its
-/// threshold, and how many files its memory flush wrote.
-async fn compacted_by_compactor(interrupting: bool) -> (Session, usize) {
+/// threshold while it is written to as `meanwhile` says, and how many files
+/// its memory flush wrote.
+async fn compacted_by_compactor(meanwhile: Meanwhile) -> (Session, usize) {
     fn files(dir: &std::path::Path) -> usize {
         std::fs::read_dir(dir).map_or(0, |entries| {
             entries
@@ -2951,7 +2979,7 @@ async fn compacted_by_compactor(interrupting: bool) -> (Session, usize) {
         llm: std::sync::Arc::new(Interrupting {
             sessions: std::sync::Arc::clone(&sessions),
             session_id: session.id.clone(),
-            interrupting,
+            meanwhile,
         }),
         workspace: workspace.path().to_path_buf(),
         memory_store: None,
@@ -2979,18 +3007,38 @@ async fn compacted_by_compactor(interrupting: bool) -> (Session, usize) {
 }
 
 #[tokio::test]
-async fn a_compaction_apart_from_a_turn_saves_only_over_what_it_read() {
-    let (kept, flushed) = compacted_by_compactor(false).await;
+async fn a_compaction_apart_from_a_turn_saves_over_what_it_read_and_what_was_appended() {
+    let (kept, flushed) = compacted_by_compactor(Meanwhile::Nothing).await;
     assert!(kept.messages.iter().any(|m| m.is_compaction_summary()));
     assert!(kept.messages.len() < 80);
     assert!(flushed > 0, "its flush written once it was saved");
 
-    let (moved_on, flushed) = compacted_by_compactor(true).await;
+    for meanwhile in [Meanwhile::Appends, Meanwhile::KeepsAppending] {
+        let (busy, flushed) = compacted_by_compactor(meanwhile).await;
+        assert!(
+            busy.messages.iter().any(|m| m.is_compaction_summary()),
+            "a busy conversation is compacted all the same"
+        );
+        assert!(busy.messages.len() < 80);
+        let appended: Vec<&str> = busy
+            .messages
+            .iter()
+            .skip_while(|m| m.content != INTERRUPTION)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert!(
+            !appended.is_empty() && appended.iter().all(|c| *c == INTERRUPTION),
+            "what was appended meanwhile is kept, after what was kept"
+        );
+        if meanwhile == Meanwhile::Appends {
+            assert_eq!(appended.len(), 1);
+        }
+        assert!(flushed > 0);
+    }
+
+    let (moved_on, flushed) = compacted_by_compactor(Meanwhile::Rewrites).await;
     assert!(!moved_on.messages.iter().any(|m| m.is_compaction_summary()));
-    assert_eq!(moved_on.messages.len(), 81, "nothing lost");
-    assert_eq!(
-        moved_on.messages.last().map(|m| m.content.as_str()),
-        Some(INTERRUPTION)
-    );
+    assert_eq!(moved_on.messages.len(), 80, "nothing lost");
+    assert_eq!(moved_on.messages[0].content, "Step 0, said again.");
     assert_eq!(flushed, 0, "nothing flushed for a compaction never saved");
 }

@@ -144,10 +144,10 @@ impl TranscriptKeeper for KeptTranscripts {
 
     #[cfg(feature = "postgres")]
     async fn afresh(&self, session: &Session, task: &str) -> Result<Option<String>> {
-        if task.contains(super::work::WHOLE) {
+        if task.contains(super::work::INDEX) {
             return Ok(None);
         }
-        super::runner::owed_whole(self.store.as_ref(), conversation_of(session)?, self.tz)
+        super::runner::owed_again(self.store.as_ref(), conversation_of(session)?, self.tz)
             .await
             .map(Some)
     }

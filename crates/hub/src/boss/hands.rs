@@ -180,24 +180,26 @@ pub(crate) fn keep_transcripts(service: &AgentService, bosses: &Bosses, tz: Tz) 
 }
 
 /// Where `session`'s context stands: each CLI transcript it has and how
-/// many times that compacted, else the summaries a runner compacted into
-/// it. A CLI's turns read its own transcript, never the session's, so what
-/// the hub compacted there starts no context over.
+/// many times that compacted, and the summary the hub last compacted the
+/// session into. A CLI's turns read its own transcript, but a turn that
+/// fails over to a runner reads the session, so the hub's compaction starts
+/// the context over too.
 pub(crate) fn context_mark(session: &Session) -> Value {
     let slot = |cli: CliKind| {
         session
             .engine_slot(cli.slot_key())
             .map(|s| json!({ "id": s.id, "compactions": s.compactions }))
     };
-    let (claude, codex) = (slot(CliKind::ClaudeCode), slot(CliKind::Codex));
-    let summaries = (claude.is_none() && codex.is_none()).then(|| {
-        session
-            .messages
-            .iter()
-            .filter(|m| m.is_compaction_summary())
-            .count()
-    });
-    json!({ "claude": claude, "codex": codex, "summaries": summaries })
+    let summary = session
+        .messages
+        .iter()
+        .rfind(|m| m.is_compaction_summary())
+        .map(|m| m.id.as_str());
+    json!({
+        "claude": slot(CliKind::ClaudeCode),
+        "codex": slot(CliKind::Codex),
+        "summary": summary,
+    })
 }
 
 #[async_trait]
@@ -632,5 +634,45 @@ impl Shown {
                 crate::gateway::forward_local_progress(rx, tx, sid, false, mentions, None).boxed()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use workforce_common::session::{CompactionKind, EngineSlot};
+
+    use super::*;
+
+    #[test]
+    fn every_compaction_of_the_session_starts_its_context_over_on_any_engine() {
+        let mut session = Session::new("desk", "kingsley", "desk");
+        session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &EngineSlot::fresh());
+        let mut marks = vec![context_mark(&session)];
+        for n in 0..2 {
+            for _ in 0..4 {
+                session.add_user_message(&format!("Ticket {n} finished."), None);
+            }
+            session.compact_with_summary("what came before", 2, CompactionKind::Summarisation);
+            marks.push(context_mark(&session));
+        }
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .filter(|m| m.is_compaction_summary())
+                .count(),
+            1,
+            "a compaction folds the summary before it in"
+        );
+        assert!(
+            marks[0] != marks[1] && marks[1] != marks[2],
+            "each compaction the hub makes moves the mark, though a CLI holds the context, as a failover to a runner reads the session: {marks:?}"
+        );
+        session.add_user_message("PR #618 is green.", None);
+        assert_eq!(
+            context_mark(&session),
+            marks[2],
+            "a turn alone moves nothing"
+        );
     }
 }
