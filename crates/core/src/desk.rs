@@ -118,6 +118,9 @@ pub enum DeskAnchor<'a> {
     Room(Uuid),
     /// `desk:<slug>`: a room created before channels were frozen.
     Slug(&'a str),
+    /// `desk:boss:<key>`: a Desk group's boss conversation, had as its
+    /// person's DM with the boss; `<key>` the hub's key for the group.
+    Boss(&'a str),
 }
 
 impl<'a> DeskAnchor<'a> {
@@ -128,6 +131,12 @@ impl<'a> DeskAnchor<'a> {
         }
         if let Some(parent) = dm_thread_parent(channel) {
             return Some(Self::DmThread(parent));
+        }
+        if let Some(key) = channel
+            .strip_prefix(DESK_BOSS_PREFIX)
+            .filter(|key| !key.is_empty())
+        {
+            return Some(Self::Boss(key));
         }
         room_slug(channel).map(|slug| match slug {
             CALL_SLUG => Self::Call,
@@ -182,7 +191,8 @@ impl DeskPlace {
     /// Whether a turn in this place may run on `anchor`'s conversation.
     fn fits(&self, anchor: DeskAnchor<'_>) -> bool {
         match (self, anchor) {
-            (Self::Dm { thread: None }, DeskAnchor::Dm) | (Self::Call, DeskAnchor::Call) => true,
+            (Self::Dm { thread: None }, DeskAnchor::Dm | DeskAnchor::Boss(_))
+            | (Self::Call, DeskAnchor::Call) => true,
             (
                 Self::Dm {
                     thread: Some(parent),
@@ -506,7 +516,7 @@ impl DeskTurn {
     /// in the DM, on the call, or in a room known by its channel alone.
     pub fn legacy(anchor: &str) -> Option<Self> {
         let place = match DeskAnchor::of(anchor)? {
-            DeskAnchor::Dm => DeskPlace::Dm { thread: None },
+            DeskAnchor::Dm | DeskAnchor::Boss(_) => DeskPlace::Dm { thread: None },
             DeskAnchor::DmThread(parent) => DeskPlace::Dm {
                 thread: Some(parent.to_string()),
             },
@@ -1556,6 +1566,30 @@ mod tests {
         }
         assert!(is_desk_conversation("desk") && is_desk_conversation(&room));
         assert!(!is_desk_conversation("web"));
+    }
+
+    #[test]
+    fn a_groups_boss_conversation_is_had_as_the_dm_and_is_no_room() {
+        let channel = format!("{DESK_BOSS_PREFIX}9f2c");
+        assert_eq!(DeskAnchor::of(&channel), Some(DeskAnchor::Boss("9f2c")));
+        assert!(!is_desk_conversation(&channel), "only a link opens one");
+        for not_one in ["desk:boss:", "Desk:Boss:9f2c"] {
+            assert_eq!(DeskAnchor::of(not_one), None, "{not_one}");
+        }
+        let sent = |place: DeskPlace| turn(place).validated(&channel).map(|_| ());
+        assert_eq!(sent(DeskPlace::Dm { thread: None }), Ok(()));
+        for wrong in [
+            DeskPlace::Dm {
+                thread: Some(Uuid::new_v4().to_string()),
+            },
+            DeskPlace::Call,
+        ] {
+            assert_eq!(sent(wrong), Err(DeskTurnError::WrongPlace));
+        }
+        assert_eq!(
+            DeskTurn::legacy(&channel).unwrap().place,
+            DeskPlace::Dm { thread: None }
+        );
     }
 
     #[test]

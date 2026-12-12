@@ -745,6 +745,7 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
         let turn = crate::turn_loop::tests::dm_turn(message);
         let go_on = || {
             given(
+                &crew.state,
                 &overseer,
                 &dm.id,
                 PERSON,
@@ -847,7 +848,7 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         };
         let (ann_jwt, bob_jwt) = (sign_in(&ann), sign_in(&bob));
         let hub_token = state.auth_token.clone();
-        let app = crate::boss::state::routes(Arc::clone(&state), Arc::clone(&crew));
+        let app = crate::boss::state::routes(Arc::clone(&state), Some(Arc::clone(&crew)));
         let ask = |method: &'static str, path: String, bearer: Option<String>| {
             let app = app.clone();
             async move {

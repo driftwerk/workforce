@@ -26,12 +26,12 @@ use eyre::{eyre, Result};
 use serde_json::json;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
-use workforce_common::session::BOSS_KEY;
+use workforce_common::session::{Session, BOSS_KEY};
 
 use super::store::Conversation;
 use super::{BossKey, Bosses};
 use crate::boss_links::auth::LiveLink;
-use crate::boss_links::conversation::{boss_channel, is_desk_boss_channel};
+use crate::boss_links::conversation::{boss_channel, is_desk_boss_channel, BossConversation};
 pub(crate) use crate::boss_links::links::{converses, takes_notices};
 use crate::gateway::GatewayState;
 use crate::serve::AgentService;
@@ -55,6 +55,28 @@ pub(crate) fn is_remote(service: &AgentService, c: &Conversation) -> bool {
         .ok()
         .flatten()
         .is_some_and(|s| is_desk_boss_channel(&s.channel))
+}
+
+/// Whether `service`'s agent, here, runs `c` as the boss of its person's
+/// Desk group elsewhere now: it runs each group as one conversation, `c` is
+/// that group's boss conversation, and its person still has the agent boss
+/// the group with a live link of theirs.
+pub(crate) fn conversing(state: &GatewayState, service: &AgentService, c: &Conversation) -> bool {
+    let its_group = |s: Session| {
+        BossConversation::of(&s, &c.key.agent, &c.key.person)
+            .is_some_and(|b| b.group_key == c.key.scope)
+    };
+    converses(state, service)
+        && service
+            .sessions
+            .get(&c.id.to_string())
+            .ok()
+            .flatten()
+            .is_some_and(its_group)
+        && c.key.person.parse::<Uuid>().is_ok_and(|person| {
+            crate::boss_links::links::still_bossed(state, person, &c.key.agent, &c.key.scope)
+                .is_ok()
+        })
 }
 
 /// The conversation of the boss of `live`'s group, opened (as the group's

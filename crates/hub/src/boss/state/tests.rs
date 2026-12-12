@@ -200,13 +200,27 @@ async fn a_person_reads_their_own_conversations_with_that_boss_and_none_set_asid
         .await
         .unwrap();
 
-    let read: Vec<Uuid> = theirs(&bosses, "kingsley", "desk")
+    let read: Vec<Uuid> = theirs(&bosses, "kingsley", "desk", None)
         .await
         .unwrap()
         .iter()
         .map(|c| c.id)
         .collect();
     assert_eq!(read, [main.id, group.id]);
-    assert!(theirs(&bosses, "nobody", "desk").await.unwrap().is_empty());
+    assert!(theirs(&bosses, "nobody", "desk", None)
+        .await
+        .unwrap()
+        .is_empty());
+    let acme: Vec<Uuid> = theirs(&bosses, "kingsley", "desk", Some("acme"))
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(acme, [group.id], "its scope's alone");
+    assert!(theirs(&bosses, "kingsley", "desk", Some("atlas"))
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(bosses.store.tally(main.id).await.unwrap().pending, 1);
 }

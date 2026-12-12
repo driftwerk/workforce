@@ -16,6 +16,7 @@ use workforce_common::trust::TrustLevel;
 use super::store::{Conversation, NewNotice, NoticeKind};
 use super::{conversation, notices, Bosses};
 use crate::desk_crew::CrewHub;
+use crate::gateway::GatewayState;
 use crate::serve::AgentService;
 
 /// What files sent to a boss's conversation are answered with: it reads
@@ -82,10 +83,13 @@ pub(crate) struct Words<'a> {
 
 /// Gives the person's DM message to the conversation `session_id` is, when
 /// the boss of `service` runs that DM as one now and `owner` is its person:
-/// `None` when it isn't such a DM, or the message is a command or another
-/// agent's hand-off, so it runs as any turn does. Else what the person is
-/// answered with when it couldn't be given.
+/// the DM of a boss of this hub's Desk, or the boss conversation of their
+/// Desk group elsewhere that a boss here runs. `None` when it isn't such a
+/// DM, or the message is a command or another agent's hand-off, so it runs
+/// as any turn does. Else what the person is answered with when it couldn't
+/// be given.
 pub(crate) async fn given(
+    state: &GatewayState,
     service: &Arc<AgentService>,
     session_id: &str,
     owner: &str,
@@ -100,8 +104,12 @@ pub(crate) async fn given(
     {
         return None;
     }
-    let crew = crate::desk_crew::for_service(service)?;
-    let bosses = crew.bosses()?.clone();
+    let crew = crate::desk_crew::for_service(service);
+    let bosses = crew
+        .as_ref()
+        .and_then(|crew| crew.bosses())
+        .or(state.boss.as_ref())?
+        .clone();
     let id = session_id.parse::<Uuid>().ok()?;
     let found = match bosses.store.conversation(id).await {
         Ok(found) => found,
@@ -119,37 +127,43 @@ pub(crate) async fn given(
             return Some(Err(UNKEPT.into()));
         }
     };
-    let c = found.filter(|c| {
-        c.key.person == owner
-            && c.key.agent == service.agent_id.as_str()
-            && conversation::running(&crew, c).is_some()
-    })?;
+    let c = found.filter(|c| c.key.person == owner && c.key.agent == service.agent_id.as_str())?;
+    let here = crew
+        .as_deref()
+        .filter(|crew| conversation::running(crew, &c).is_some());
+    if here.is_none() && !super::remote::conversing(state, service, &c) {
+        return None;
+    }
     if files {
         return Some(Err(NO_FILES.into()));
     }
     if desk.turn.edit.is_some() {
         return Some(Err(NO_EDITS.into()));
     }
-    Some(spoke(&crew, &bosses, service.sessions.as_ref(), &c, words).await)
+    Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
 }
 
 /// Gives the person's `words` to `c`, which its boss runs as one
 /// conversation ([`take`]), their go-on lifting what holds it back the first
-/// time they are kept: else what they are answered with.
+/// time they are kept when its boss is of this hub's Desk (`crew`): else
+/// what they are answered with.
 pub(crate) async fn spoke(
-    crew: &CrewHub,
+    crew: Option<&CrewHub>,
     bosses: &Bosses,
     sessions: &dyn SessionStore,
     c: &Conversation,
     words: Words<'_>,
 ) -> Result<(), String> {
-    crew.dm_sent(&c.key.agent);
+    if let Some(crew) = crew {
+        crew.dm_sent(&c.key.agent);
+    }
     let said = words.text;
     let new = take(bosses, sessions, c, words).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
     })?;
-    if let Some(limits) = crew.conversation_limits().filter(|_| new) {
+    let limits = crew.and_then(CrewHub::conversation_limits).filter(|_| new);
+    if let Some(limits) = limits {
         match limits.person_wrote(&c.key, said).await {
             Ok(Some(id)) => bosses.bus.kick(id).await,
             Ok(None) => {}

@@ -1581,8 +1581,9 @@ async fn ws_handler(
     let rich = workforce_common::rich::RichFeatures::from_names(query.rich.as_deref());
     let accept =
         workforce_gateway_client::protocol::MediaAccept::from_names(query.accept.as_deref());
-    let declared =
-        query.desk == Some(1) && workforce_common::channels::is_desk_conversation(&anchor_channel);
+    let declared = query.desk == Some(1)
+        && (workforce_common::channels::is_desk_conversation(&anchor_channel)
+            || workforce_common::channels::is_desk_boss_channel(&anchor_channel));
     let card = declared && query.card == Some(1);
     let resync = declared && query.resync == Some(1);
     let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
@@ -1812,6 +1813,29 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
         .map(str::to_string)
         .collect()
+}
+
+/// What only a person's DM with the agent has: a group's boss conversation,
+/// read and written as a DM, keeps no threads, edits, deletes or search of
+/// its own.
+const DM_ALONE: &[&str] = &[
+    DESK_SEARCH,
+    DESK_DM_THREADS,
+    DESK_THREAD_STARTS,
+    DESK_DELETE,
+    DESK_EDIT,
+];
+
+/// What a declared Desk connection anchored on `channel` is offered.
+fn conversation_features(of_a_person: bool, channel: &str) -> Vec<String> {
+    let offered = desk_features(of_a_person);
+    match workforce_common::channels::is_desk_boss_channel(channel) {
+        true => offered
+            .into_iter()
+            .filter(|f| !DM_ALONE.contains(&f.as_str()))
+            .collect(),
+        false => offered,
+    }
 }
 
 /// The features of the link's signals, when this hub keeps a floor.
@@ -2083,6 +2107,24 @@ mod desk_frame_tests {
             },
         );
         assert_eq!(server_frame(snapshot, true).unwrap().progress, Some(card));
+    }
+
+    #[test]
+    fn a_groups_boss_conversation_is_offered_what_the_dm_is_bar_what_the_dm_alone_keeps() {
+        let dm = conversation_features(true, "desk");
+        assert_eq!(dm, desk_features(true));
+        let boss = conversation_features(true, "desk:boss:9f2c");
+        assert!(DM_ALONE.iter().all(|f| dm.iter().any(|d| d == f)));
+        assert!(
+            DM_ALONE.iter().all(|f| !boss.iter().any(|b| b == f)),
+            "{boss:?}"
+        );
+        assert_eq!(
+            boss,
+            dm.into_iter()
+                .filter(|f| !DM_ALONE.contains(&f.as_str()))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -2582,7 +2624,7 @@ async fn handle_ws(
         desk: None,
         id: None,
         author: None,
-        features: declared.then(|| desk_features(identity_id.is_some())),
+        features: declared.then(|| conversation_features(identity_id.is_some(), &anchor_channel)),
         turn_ref: None,
         status: None,
         since: None,
@@ -3202,6 +3244,7 @@ async fn handle_ws(
                                     via: crate::boss::person::Via::Desk,
                                 };
                                 let given = crate::boss::person::given(
+                                    &state,
                                     &service,
                                     &effective_session_id,
                                     session_owner,
