@@ -287,6 +287,10 @@ impl workforce_common::channels::ChannelSurface for SentToSlack {
     }
 
     async fn open_conversation(&self, user_id: &str) -> eyre::Result<String> {
+        eyre::ensure!(
+            !self.refusing.load(std::sync::atomic::Ordering::SeqCst),
+            "Slack refused it"
+        );
         Ok(format!("D-{user_id}"))
     }
 

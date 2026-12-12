@@ -165,12 +165,17 @@ pub async fn tell_ended(service: &AgentService, threads: Vec<(String, String)>) 
 /// now: their Slack account as linked today opens that very DM. A thread
 /// whose DM was another account's is never told anything.
 pub async fn thread_is_theirs(service: &AgentService, person: &str, key: &str) -> bool {
+    thread_owned_by(service, person, key).await.unwrap_or(false)
+}
+
+/// [`thread_is_theirs`], or `None` when Slack couldn't say just now.
+pub async fn thread_owned_by(service: &AgentService, person: &str, key: &str) -> Option<bool> {
     let Some((workspace, channel, _)) = dm_thread(key) else {
-        return false;
+        return Some(false);
     };
     let slack_user = service.resolve_platform_user_id(person);
     if slack_user.is_empty() {
-        return false;
+        return Some(false);
     }
     let hint = workforce_common::channels::ChannelHint::from_parts(
         Some(workspace.to_string()),
@@ -178,10 +183,11 @@ pub async fn thread_is_theirs(service: &AgentService, person: &str, key: &str) -
         None,
     );
     let registry = service.surface_registry.read().await;
-    matches!(
-        registry.resolve_user_dm("slack", &slack_user, hint).await,
-        Ok((_, dm)) if dm == channel
-    )
+    registry
+        .resolve_user_dm("slack", &slack_user, hint)
+        .await
+        .ok()
+        .map(|(_, dm)| dm == channel)
 }
 
 /// Posts `blocks`, an agent's answer laid out, into the Slack DM thread

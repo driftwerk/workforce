@@ -210,7 +210,7 @@ async fn the_boss_tells_the_person_in_one_slack_thread_it_opens_once() {
         s.slack.refuse(true);
         assert_eq!(
             s.tell("Ticket 5 is blocked.").await,
-            "Told the person. It isn't in your Slack thread with them: Slack didn't take it."
+            "Told the person. It isn't in your Slack thread with them: the agent can't open a Slack DM with the person."
         );
         let dm = s
             .overseer
@@ -224,6 +224,13 @@ async fn the_boss_tells_the_person_in_one_slack_thread_it_opens_once() {
                 .any(|m| m.content.contains("Ticket 5 is blocked.")),
             "told in Desk all the same"
         );
+
+        s.slack.refuse(false);
+        s.tell("Ticket 5 is unblocked.").await;
+        let sent = s.slack.sent();
+        assert_eq!(sent.len(), 4, "the same thread, not a new one: {sent:?}");
+        assert_eq!(sent[3].1.as_deref(), Some(ts.as_str()));
+        assert_eq!(s.thread().await, ts);
     })
     .await;
 }

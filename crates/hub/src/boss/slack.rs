@@ -197,12 +197,17 @@ async fn thread(
     loop {
         let now = store.now().await.map_err(unread)?;
         match store.slack_thread(c.id).await.map_err(unread)? {
-            Some(t) if t.ts.is_some() => match theirs(service, c, &t).await {
-                true => return Ok(t),
-                false => {
-                    store.drop_slack_thread(&t).await.map_err(unread)?;
+            Some(t) if t.ts.is_some() => {
+                match crate::boss_links::slack::thread_owned_by(service, &c.key.person, &key_of(&t))
+                    .await
+                {
+                    Some(true) => return Ok(t),
+                    Some(false) => {
+                        store.drop_slack_thread(&t).await.map_err(unread)?;
+                    }
+                    None => return Err(NO_DM.into()),
                 }
-            },
+            }
             Some(t) if t.claimed_at >= now - CLAIM_LAPSES => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(OPENING.into());
