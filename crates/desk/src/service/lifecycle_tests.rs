@@ -2,7 +2,7 @@
 //! and the CLI sessions removed from Desk that adoption leaves alone.
 
 use super::tests::{
-    desk, fake_cli, found, kept_until, logged_desk, logs, new_session, post, Logged,
+    desk, eventually, fake_cli, found, kept_until, logged_desk, logs, new_session, post, Logged,
 };
 use super::*;
 use crate::board::TicketState;
@@ -529,10 +529,23 @@ async fn ending_a_session_closes_it_and_it_resumes_from_the_closed_list() {
         let store = DeskStore::from_pool(pool.clone());
         let d = desk(pool.clone(), dir.path()).await;
         let s = new_session(&d, dir.path()).await;
+        store
+            .said_done_put(s.id, "desk", "the fix shipped", s.updated_at)
+            .await
+            .unwrap();
         let ended = d.end(s.id, Some(By::you())).await.unwrap();
         assert_eq!((ended.state, ended.live), (SessionState::Closed, false));
         assert!(d.list().is_empty(), "it leaves the sessions Desk shows");
         kept_until(&store, s.id, |r| r.state == SessionState::Closed).await;
+        eventually("its boss's word that it is done gone with it", async || {
+            store
+                .said_done_of(s.id)
+                .await
+                .unwrap()
+                .is_none()
+                .then_some(())
+        })
+        .await;
 
         // A later hub doesn't load it, but lists it, and resumes it.
         let again = desk(pool, dir.path()).await;

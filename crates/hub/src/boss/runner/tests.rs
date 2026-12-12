@@ -230,6 +230,7 @@ fn runner(store: &Arc<dyn BossStore>, fake: &Arc<Fake>) -> Arc<Runner> {
             store: Arc::clone(store),
             bus: Arc::new(LocalBus::default()),
         },
+        CancellationToken::new(),
     )
 }
 
@@ -355,6 +356,35 @@ pub(super) async fn a_codex_boss_is_given_what_came_mid_run_once_its_run_ends(
     assert!(inputs[1].contains("PR #618 is green."), "{}", inputs[1]);
     assert!(
         !inputs[1].contains("(again"),
+        "never given before: {}",
+        inputs[1]
+    );
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn a_cancelled_runner_begins_no_turn_and_leaves_its_notices_to_the_next(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, false, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    notice(store.as_ref(), &c, "PR #618 is green.").await;
+    r.cancel.cancel();
+    r.woken(c.id).await.unwrap();
+    fake.open();
+    task.await.unwrap();
+    r.woken(c.id).await.unwrap();
+
+    assert_eq!(fake.inputs().len(), 1, "only the turn begun before");
+    runner(&store, &fake).woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 2, "the hub that runs next has it");
+    assert!(
+        inputs[1].contains("PR #618 is green.") && !inputs[1].contains("(again"),
         "never given before: {}",
         inputs[1]
     );
@@ -770,6 +800,7 @@ contract!(
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
     a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,
+    a_cancelled_runner_begins_no_turn_and_leaves_its_notices_to_the_next,
     two_replicas_run_one_turn_and_give_no_notice_twice,
     a_turn_lost_with_its_replica_is_given_again_said_so,
     what_never_reached_the_boss_is_given_again_unmarked,
