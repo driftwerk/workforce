@@ -3,7 +3,7 @@
 //! unread after it: counted from the transcript, newest first.
 
 use chrono::{DateTime, SubsecRound, Utc};
-use workforce_common::channels::desk::{DeliveryKind, ReadPoint, DESK_CHANNEL};
+use workforce_common::channels::desk::{DeliveryKind, DeskMark, ReadPoint, DESK_CHANNEL};
 use workforce_common::session::SessionStore;
 use workforce_desk::{Author, ConversationRead, ConversationUnread, Cursor, Page, Speaker};
 
@@ -12,8 +12,9 @@ pub(crate) const UNREAD_CAP: i64 = 100;
 
 /// What is unread on `page`, a conversation's newest messages oldest
 /// first, after `point` (or `floor`, when it is later): the agent's
-/// messages, a notice only new. `more` says older messages remain beyond
-/// the page.
+/// messages, a notice only new, and a boss's asides ([`DeskMark::is_aside`])
+/// not at all, though marking it read passes them. `more` says older
+/// messages remain beyond the page.
 ///
 /// A point is kept to the microsecond, as Postgres keeps time, and a
 /// message in the live session is stamped to the nanosecond: it is
@@ -32,15 +33,16 @@ pub(crate) fn unread_of(
         .collect();
     let unread: Vec<_> = theirs
         .iter()
-        .filter(|m| m.at.trunc_subsecs(6) > from)
+        .filter(|m| {
+            m.at.trunc_subsecs(6) > from && !m.mark.as_ref().is_some_and(DeskMark::is_aside)
+        })
         .rev()
         .take(UNREAD_CAP as usize)
         .collect();
-    // A notice, and a boss's working note, are counted but never for them.
     let notice = |m: &&&workforce_desk::Said| {
         m.mark
             .as_ref()
-            .is_some_and(|mark| mark.note || mark.delivery == Some(DeliveryKind::Notice))
+            .is_some_and(|mark| mark.delivery == Some(DeliveryKind::Notice))
     };
     let reached_start = page
         .messages
@@ -89,7 +91,6 @@ pub(crate) fn dm_unread(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workforce_common::channels::desk::DeskMark;
     use workforce_desk::Said;
 
     fn at(s: i64) -> DateTime<Utc> {
@@ -188,22 +189,68 @@ mod tests {
         assert_eq!(unread_of(&page, Some(&read), at(0)).count, 0);
     }
 
-    #[test]
-    fn a_boss_conversations_working_note_is_never_for_the_person() {
-        let note = Said {
-            mark: Some(DeskMark {
-                note: true,
-                ..DeskMark::default()
-            }),
-            ..said("a2", Author::Agent, 2, None)
-        };
+    /// `aside`, said after the point, is unread in no way, and marking the
+    /// DM read passes it.
+    fn is_never_new(aside: DeskMark) {
         let page = Page {
-            messages: vec![said("a1", Author::Agent, 1, None), note],
+            messages: vec![
+                said("a1", Author::Agent, 1, None),
+                Said {
+                    mark: Some(aside),
+                    ..said("a2", Author::Agent, 2, None)
+                },
+            ],
+            more: false,
+            ..Page::default()
+        };
+        let point = ReadPoint {
+            at: at(1),
+            message: Some("a1".into()),
+        };
+        let unread = unread_of(&page, Some(&point), at(0));
+        assert_eq!(
+            (unread.count, unread.for_you, unread.first, unread.capped),
+            (0, 0, None, false)
+        );
+        assert_eq!(
+            unread.last,
+            Some(ConversationRead {
+                at: at(2),
+                message_id: Some("a2".into())
+            })
+        );
+    }
+
+    #[test]
+    fn a_boss_conversations_notice_row_is_never_new() {
+        is_never_new(DeskMark {
+            delivery: Some(DeliveryKind::Notice),
+            noticed: true,
+            notice: Some("turn_end".into()),
+            ..DeskMark::default()
+        });
+    }
+
+    #[test]
+    fn a_boss_conversations_working_note_is_never_new() {
+        is_never_new(DeskMark {
+            note: true,
+            ..DeskMark::default()
+        });
+    }
+
+    #[test]
+    fn a_plain_notice_is_still_new() {
+        let page = Page {
+            messages: vec![said("a1", Author::Agent, 1, Some(DeliveryKind::Notice))],
             more: false,
             ..Page::default()
         };
         let unread = unread_of(&page, None, at(0));
-        assert_eq!((unread.count, unread.for_you), (2, 1));
+        assert_eq!(
+            (unread.count, unread.for_you, unread.first.as_deref()),
+            (1, 0, Some("a1"))
+        );
     }
 
     #[test]

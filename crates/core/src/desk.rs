@@ -747,6 +747,14 @@ pub struct DeskMark {
     pub notice: Option<String>,
 }
 
+impl DeskMark {
+    /// A row of a boss's conversation beside what it tells the person (a
+    /// notice it was given, or its working note): never new to them.
+    pub fn is_aside(&self) -> bool {
+        self.note || self.notice.is_some()
+    }
+}
+
 /// How far a person has read a place: through `at`, the item seen last
 /// when there is one (a message's id, an event's, a version).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
