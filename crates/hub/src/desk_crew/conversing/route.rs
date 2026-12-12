@@ -253,6 +253,42 @@ fn preference_call(input: &Value) -> Result<Call, String> {
     })
 }
 
+/// What the acting crew call `call` does, in the person's words: never the
+/// call's own name.
+pub(crate) fn plainly(call: &str) -> &'static str {
+    match call {
+        "crew.start_session" => "start a session",
+        "crew.handoff" => "hand a session's work to another engine",
+        "crew.take_on" => "take on a session the person runs",
+        "crew.assign_ticket" => "hand out a ticket",
+        "crew.nudge" => "send a session a message",
+        "crew.ask_session" => "ask a session a question",
+        "crew.stop" => "stop a session",
+        "crew.interrupt" => "interrupt a session's turn",
+        "crew.resume" => "resume a session",
+        "crew.restart" => "restart a session",
+        closing::TOOL => "close a session",
+        "crew.set_mode" => "change a session's mode",
+        tools::SWITCH_LOGIN => "switch a session's login",
+        "crew.release" => "let the person run a session on their own",
+        "crew.approve" => "allow a session's request",
+        "crew.deny" => "deny a session's request",
+        tickets::CREATE => "create a ticket",
+        tickets::EDIT => "edit a ticket",
+        "crew.move_ticket" => "move a ticket",
+        tickets::COMMENT => "comment on a ticket",
+        tickets::LINK => "link tickets",
+        tickets::DELETE => "delete a ticket",
+        plan::BOARD_CREATE => "create a board",
+        machines::MAKE_FOLDER => "make a folder on a machine",
+        machines::RUN => "run a check on a machine",
+        preferences::PREFER => "add to the person's preferences",
+        directives::NAME => "change the person's directives",
+        super::super::cadence_tool::NAME => "change how the person's updates come",
+        _ => "act on the person's crew",
+    }
+}
+
 /// The input `tool` takes: the word that picks its crew call, and every
 /// field the calls it picks between take.
 pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Value {

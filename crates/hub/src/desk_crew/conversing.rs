@@ -30,7 +30,7 @@ use crate::boss::newer_word;
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 
-pub(crate) use route::{route, schema, Call};
+pub(crate) use route::{plainly, route, schema, Call};
 
 /// A boss's call read into what it would do, and what the level table
 /// weighs it by.
@@ -402,7 +402,7 @@ impl CrewHub {
                     .as_str()
                     .and_then(|s| s.parse().ok())
                     .filter(|s| self.session_seen(*s, &b.seen).is_ok());
-                self.record_not_done(b, tool, session, &Refused::other(why.clone()))
+                self.record_not_done(b, plainly(tool), session, &Refused::other(why.clone()))
                     .await;
                 return Err(why);
             }
@@ -644,8 +644,10 @@ impl CrewHub {
                 self.describe(&prepared.action),
                 Self::session_of(&prepared.action),
             ),
-            Doing::Machine { tool, machine, .. } => (format!("{tool} on {machine}"), None),
-            Doing::Tool { tool, .. } => (tool.to_string(), None),
+            Doing::Machine { tool, machine, .. } => {
+                (format!("{} on {machine}", plainly(tool)), None)
+            }
+            Doing::Tool { tool, .. } => (plainly(tool).to_string(), None),
         };
         self.record_not_done(b, &what, session, refused).await;
     }
@@ -677,10 +679,13 @@ impl CrewHub {
         owner: &str,
         text: &str,
     ) -> Result<Value, String> {
-        let delivery = crate::desk_surface::Delivery::text(
-            workforce_common::channels::desk::DeliveryKind::Update,
-            text,
-        );
+        let delivery = crate::desk_surface::Delivery {
+            told: true,
+            ..crate::desk_surface::Delivery::text(
+                workforce_common::channels::desk::DeliveryKind::Update,
+                text,
+            )
+        };
         self.deliver_with_extras(&b.service, owner, delivery, &Default::default())
             .await
             .map_err(|e| {

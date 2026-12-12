@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -1105,6 +1106,55 @@ fn an_item_is_due_once_per_due_time_while_open() {
     .due_by(now));
 }
 
+pub(super) async fn running_sessions(store: &dyn BossStore) {
+    let (here, there, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let holds = Duration::from_secs(60);
+    let running = async || store.running().await.unwrap();
+    store
+        .seen_running(&[here, gone], "replica-a", holds)
+        .await
+        .unwrap();
+    store
+        .seen_running(&[there], "machine:devbox", holds)
+        .await
+        .unwrap();
+    store
+        .seen_running(&[here], "replica-b", holds)
+        .await
+        .unwrap();
+    assert_eq!(
+        running().await,
+        HashSet::from([here, there, gone]),
+        "by any holder, each once"
+    );
+    store.seen_running(&[], "replica-b", holds).await.unwrap();
+    assert_eq!(
+        running().await,
+        HashSet::from([here, there, gone]),
+        "a holder that stops running a session leaves another's stamp of it"
+    );
+    store
+        .seen_running(&[here], "replica-a", holds)
+        .await
+        .unwrap();
+    assert_eq!(
+        running().await,
+        HashSet::from([here, there]),
+        "what a holder no longer runs, and only its own"
+    );
+    store
+        .seen_running(&[gone], "replica-c", Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert!(running().await.contains(&gone));
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        running().await,
+        HashSet::from([here, there]),
+        "a stamp no one renews ages out"
+    );
+}
+
 pub(super) async fn tally(store: &dyn BossStore) {
     let c = conversation(store, &unique("kingsley"), BossKey::MAIN).await;
     let other = conversation(store, &unique("sam"), BossKey::MAIN).await;
@@ -1179,6 +1229,7 @@ mod memory {
         transcripts,
         people,
         tally,
+        running_sessions,
         stops
     );
 }
@@ -1265,6 +1316,7 @@ mod postgres {
         transcripts,
         people,
         tally,
+        running_sessions,
         stops
     );
 

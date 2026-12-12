@@ -65,7 +65,7 @@ pub struct Standing {
     pub scope: String,
     pub doing: Doing,
     pub paused: Option<Paused>,
-    /// Turns failed in a row; the latest failure is in [`Standing::said`].
+    /// Turns failed in a row.
     pub failures: i32,
     pub pending: u64,
     pub open_work: u64,
@@ -130,13 +130,14 @@ fn said(c: &Conversation, t: Tally, at: impl Fn(DateTime<Utc>) -> String) -> Str
         PauseWhy::Runaway => {
             "Paused: I ran far more turns than usual. Say \"go on\" to let me continue.".into()
         }
-        PauseWhy::Failing => format!(
-            "I'm failing to run ({} in a row: {}). {}.",
-            c.failures,
-            c.last_failure.as_deref().unwrap_or("no reason given"),
-            back("Trying again")
-        ),
+        PauseWhy::Failing => format!("{}. {}.", failing(c.failures), back("Trying again")),
     }
+}
+
+/// What the person is told of `failures` turns failed in a row: never the
+/// failure itself, which may carry an engine's raw error, and is logged.
+pub(crate) fn failing(failures: i32) -> String {
+    format!("I'm failing to run ({failures} in a row)")
 }
 
 /// What a conversation no turn runs waits on, in words.

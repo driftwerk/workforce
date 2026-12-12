@@ -914,6 +914,10 @@ impl CrewHub {
 
     async fn update_of(&self, service: &Arc<AgentService>, o: &Oversight) -> eyre::Result<()> {
         let boss = service.agent_id.as_str();
+        // A boss that runs as one conversation tells the person itself.
+        if !self.runs_classic(boss) {
+            return Ok(());
+        }
         let Some(owner) = self.person(Some(service)) else {
             return Ok(());
         };

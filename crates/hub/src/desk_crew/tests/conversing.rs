@@ -56,7 +56,7 @@ pub(super) struct Boss {
 }
 
 impl Boss {
-    async fn new(
+    pub(super) async fn new(
         dir: &Path,
         pool: PostgresPool,
         store: Arc<dyn BossStore>,
@@ -319,6 +319,10 @@ async fn a_send_to_a_session_gone_is_refused_in_words_and_recorded() {
             .expect("its decision");
         assert_eq!(d.session, None, "a session it can't see isn't named");
         assert_eq!(d.why, refused);
+        assert_eq!(
+            d.what, "didn't do: send a session a message",
+            "said in words, never by the call's name"
+        );
     })
     .await;
 }
@@ -550,9 +554,38 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
             panic!("nothing holds it");
         };
+        let mut frames = crew.broadcast_tx().subscribe();
         let ended = hands.run(&c, "Tell them it's done.", work).await;
 
         assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
+        let sid = c.id.to_string();
+        let shown: Vec<String> = std::iter::from_fn(|| frames.try_recv().ok())
+            .filter(|f| f.session_id == sid)
+            .map(|f| f.msg_type)
+            .collect();
+        assert_eq!(
+            (
+                shown.first().map(String::as_str),
+                shown.last().map(String::as_str)
+            ),
+            (Some("typing"), Some("turn_end")),
+            "its DM is working from the turn's start to its end: {shown:?}"
+        );
+        let told = overseer
+            .sessions
+            .get(&sid)
+            .unwrap()
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|m| m.content == "The build is green.")
+            .and_then(|m| m.desk)
+            .expect("told in its DM");
+        assert!(told.told, "marked as the boss's own words to the person");
+        assert_eq!(
+            told.delivery,
+            Some(workforce_common::channels::desk::DeliveryKind::Update)
+        );
         let sent: Vec<String> = llm
             .received_requests()
             .await

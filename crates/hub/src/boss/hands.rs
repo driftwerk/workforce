@@ -8,21 +8,23 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use chrono_tz::Tz;
 use eyre::{eyre, Result};
+use futures::future::{BoxFuture, FutureExt};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_agent::runner::InjectedMessage;
+use workforce_agent::runner::{InjectedMessage, ProgressEvent};
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
+use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, TurnEnd};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
 use workforce_common::session::Session;
 use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
+use workforce_nats::chat::ChatProgress;
 
 use super::limit::Round;
 use super::runner::{Ended, Hands};
-use super::store::Conversation;
+use super::store::{Conversation, Notice};
 use super::transcript::KeptTranscripts;
 use super::{conversation, BossKey, Bosses};
 use crate::agent_turn::AgentTurnRig;
@@ -216,6 +218,13 @@ impl Hands for HubHands {
         }
     }
 
+    async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()> {
+        let (_, service, _) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        super::dm::show(service.sessions.as_ref(), c.id, given)
+    }
+
     async fn run(&self, c: &Conversation, input: &str, work: Work) -> Ended {
         let Some((crew, service, o)) = self.boss(c) else {
             return Ended::Failed(format!("the boss {} is gone", c.key.agent));
@@ -356,12 +365,9 @@ async fn attempt(
     ))
     .await?;
     let session_id = progress.session_id.clone();
-    let tx = crew.broadcast_tx();
-    let forward = {
-        let (tx, sid) = (tx.clone(), session_id.clone());
-        let mentions = crate::gateway::mentions_for(service, &sid);
-        move |rx| crate::gateway::forward_local_progress(rx, tx, sid, false, mentions, None)
-    };
+    let shown = Shown::of(crew, service, &session_id);
+    shown.say(&session_id, ChatProgress::Typing).await;
+    let forward = shown.forward(service, &session_id);
     let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
     let ended = match &conducted.ending {
         Ending::Finished(Ok(result)) => Ended::Kept {
@@ -377,13 +383,78 @@ async fn attempt(
         Ending::Failed(e) => Ended::Failed(e.clone()),
     };
     drop(ours);
-    for message in conducted
+    let end = ChatProgress::TurnEnd(TurnEnd {
+        turn_ref: None,
+        reply_id: None,
+        command: false,
+    });
+    // A turn that failed is said in words by the runner, once it keeps
+    // failing: its raw error is logged, never shown.
+    let closing = conducted
         .closing(service)
         .into_iter()
-        .filter_map(|p| crate::gateway::chat_progress_to_broadcast(p, &session_id))
-    {
-        let _ = tx.send(message);
+        .filter(|p| !matches!(p, ChatProgress::Error { .. }));
+    for p in closing.chain([end]) {
+        shown.say(&session_id, p).await;
     }
     drop(live);
     Ok(ended)
+}
+
+/// Where a boss's turn shows in its DM, from its start to its end, so Desk
+/// shows it working and offers Stop though the person never wrote: to the
+/// Desk connections of every replica by the hub's bus, where it has one,
+/// else to this one's.
+#[derive(Clone)]
+enum Shown {
+    Bus {
+        nats: async_nats::Client,
+        subject: String,
+    },
+    Here(tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>),
+}
+
+impl Shown {
+    fn of(crew: &CrewHub, service: &AgentService, sid: &str) -> Self {
+        match service.nats() {
+            Some(nats) => Self::Bus {
+                nats,
+                subject: workforce_nats::subjects::agent_progress(service.agent_id.as_str(), sid),
+            },
+            None => Self::Here(crew.broadcast_tx()),
+        }
+    }
+
+    async fn say(&self, sid: &str, progress: ChatProgress) {
+        match self {
+            Self::Bus { nats, subject } => {
+                crate::chat_worker::publish_progress(nats, subject, progress).await
+            }
+            Self::Here(tx) => {
+                if let Some(message) = crate::gateway::chat_progress_to_broadcast(progress, sid) {
+                    let _ = tx.send(message);
+                }
+            }
+        }
+    }
+
+    /// What passes the turn's progress on, as [`Self::say`] does.
+    fn forward(
+        &self,
+        service: &AgentService,
+        sid: &str,
+    ) -> impl FnOnce(tokio::sync::mpsc::Receiver<ProgressEvent>) -> BoxFuture<'static, ()> {
+        let (shown, sid) = (self.clone(), sid.to_string());
+        let mentions = matches!(shown, Self::Here(_))
+            .then(|| crate::gateway::mentions_for(service, &sid))
+            .flatten();
+        move |rx| match shown {
+            Self::Bus { nats, subject } => {
+                crate::chat_worker::forward_progress(rx, nats, subject, true).boxed()
+            }
+            Self::Here(tx) => {
+                crate::gateway::forward_local_progress(rx, tx, sid, false, mentions, None).boxed()
+            }
+        }
+    }
 }

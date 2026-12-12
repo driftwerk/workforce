@@ -27,6 +27,30 @@ fn source(machine: &str) -> String {
     format!("machine:{machine}")
 }
 
+/// How long a machine's word that a session runs there holds without a
+/// take: through a Mac's sleep or Desk's link dropped, a session left
+/// running there is still running, until a take says otherwise.
+const MACHINE_HOLDS: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Stamps the sessions `t`, `agent`'s take under the grant `k` (machine,
+/// group), says run there, so every replica's sweep knows them running
+/// ([`super::quiet`]): each take as all its grant runs, never another's.
+pub(crate) async fn seen(crew: &CrewHub, agent: &str, k: &(String, String), t: &Taken) {
+    let Some(bosses) = crew.bosses() else {
+        return;
+    };
+    let (machine, group) = k;
+    let sessions: Vec<Uuid> = t.sessions.iter().map(|s| s.id).collect();
+    let holder = format!("{}:{group}:{agent}", source(machine));
+    if let Err(e) = bosses
+        .store
+        .seen_running(&sessions, &holder, MACHINE_HOLDS)
+        .await
+    {
+        tracing::warn!(machine, error = %format!("{e:#}"), "a machine's running sessions weren't stamped");
+    }
+}
+
 /// The most of a name a machine gives that a notice repeats.
 const NAME_MAX: usize = 200;
 
