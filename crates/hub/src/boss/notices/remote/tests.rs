@@ -131,3 +131,36 @@ fn a_request_is_told_in_words_only_where_sees_shows_its_question() {
     assert!(!replies.text.contains("ghp_"), "{}", replies.text);
     assert_eq!(replies.id(), status.id());
 }
+
+/// Whether any 8 characters running in `TOKEN` are in `text`.
+fn leaks(text: &str) -> bool {
+    TOKEN
+        .as_bytes()
+        .windows(8)
+        .any(|w| text.contains(std::str::from_utf8(w).unwrap()))
+}
+
+#[test]
+fn a_secret_where_its_words_are_cut_is_hidden_whole_first() {
+    let p = pending(&format!("{} {TOKEN}", "a".repeat(290)));
+    assert!(!leaks(
+        &request(Uuid::new_v4(), &grant(Sees::Replies), &view(), &p).text
+    ));
+
+    let reply = format!(
+        "{TOKEN}{}",
+        "y".repeat(super::super::REPLY_MAX - TOKEN.len() / 2)
+    );
+    let change = SessionChange {
+        session: view(),
+        happened: vec![Happened::Finished],
+        reply: Some(reply),
+    };
+    let standing = Standing {
+        oversees: true,
+        ..Standing::default()
+    };
+    let drafts = session_drafts(&hidden_change(&change), &standing, chrono_tz::UTC);
+    let out = leaving(Uuid::new_v4(), Sees::Replies, drafts[0].clone());
+    assert!(!leaks(&out.text), "{}", &out.text[..200]);
+}

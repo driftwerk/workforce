@@ -12,19 +12,22 @@
 
 use chrono::Utc;
 use uuid::Uuid;
-use workforce_desk::boss_notice::{Noticed, SessionChange};
-use workforce_desk::boss_outbox::Outgoing;
+use workforce_desk::boss_notice::{Happened, Noticed, SessionChange};
+use workforce_desk::boss_outbox::{Outgoing, Owed};
+use workforce_desk::crew::ItemQuestion;
 use workforce_desk::grant::{Grant, Sees};
 use workforce_desk::line::LineMessage;
 use workforce_desk::model::{PendingApproval, SessionView};
 use workforce_desk::sees::{self, Part};
 
 use super::{
-    about_session, charge_draft, line_draft, session_drafts, ticket, Draft, LineStanding, Standing,
+    about_session, charge_draft, line_draft, session_about, session_drafts, ticket, Draft,
+    LineStanding, Standing,
 };
 use crate::boss::store::NoticeKind;
 use crate::desk_crew::served::request_line;
 use crate::desk_crew::CrewHub;
+use crate::redact::hide_secrets;
 
 /// The most characters a notice sent up holds.
 pub const NOTICE_MAX: usize = 32_000;
@@ -68,14 +71,20 @@ pub(super) async fn outgoing(crew: &CrewHub, noticed: Noticed<'_>, l: &Linked) -
 
 async fn drafts(crew: &CrewHub, noticed: Noticed<'_>, l: &Linked) -> Vec<Draft> {
     match noticed {
-        Noticed::Session(change) => session_drafts(
-            change,
-            &standing(crew, change, l).await,
-            crew.desk().timezone(),
-        ),
-        Noticed::Line(m) => line_draft(m, &l.party, &line_standing(crew, m, l))
-            .into_iter()
-            .collect(),
+        Noticed::Session(change) => {
+            let change = hidden_change(change);
+            session_drafts(
+                &change,
+                &standing(crew, &change, l).await,
+                crew.desk().timezone(),
+            )
+        }
+        Noticed::Line(m) => {
+            let m = hidden_line(m);
+            line_draft(&m, &l.party, &line_standing(crew, &m, l))
+                .into_iter()
+                .collect()
+        }
         Noticed::Charge(c) => crew
             .desk()
             .view(c.session)
@@ -84,6 +93,47 @@ async fn drafts(crew: &CrewHub, noticed: Noticed<'_>, l: &Linked) -> Vec<Draft> 
             .and_then(|v| charge_draft(c, &l.party, v.label()))
             .into_iter()
             .collect(),
+    }
+}
+
+/// `change` with every secret in its words hidden whole, before any of
+/// them is cut to fit.
+fn hidden_change(change: &SessionChange) -> SessionChange {
+    let hide = |t: &Option<String>| t.as_deref().map(hide_secrets);
+    let happened = change
+        .happened
+        .iter()
+        .map(|h| match h {
+            Happened::Asked(q) => Happened::Asked(ItemQuestion {
+                text: hide_secrets(&q.text),
+                options: q
+                    .options
+                    .as_ref()
+                    .map(|o| o.iter().map(|o| hide_secrets(o)).collect()),
+            }),
+            Happened::Stopped(why) => Happened::Stopped(hide_secrets(why)),
+            Happened::PersonSaid(said) => Happened::PersonSaid(hide_secrets(said)),
+            other => other.clone(),
+        })
+        .collect();
+    let mut session = change.session.clone();
+    (session.last_reply, session.failed) = (hide(&session.last_reply), hide(&session.failed));
+    SessionChange {
+        session,
+        happened,
+        reply: hide(&change.reply),
+    }
+}
+
+/// `m` with every secret in its words hidden whole, before any of them is
+/// cut to fit.
+fn hidden_line(m: &LineMessage) -> LineMessage {
+    let hide = |t: &Option<String>| t.as_deref().map(hide_secrets);
+    LineMessage {
+        text: hide_secrets(&m.text),
+        details: hide(&m.details),
+        chose: hide(&m.chose),
+        ..m.clone()
     }
 }
 
@@ -153,6 +203,19 @@ pub(crate) fn request(link: Uuid, g: &Grant, view: &SessionView, p: &PendingAppr
     )
 }
 
+/// Whether `o`, kept for the boss `g` serves, may still go to it: `g`
+/// shows all it was written under, and the session it is about is still
+/// one of `g`'s.
+pub(crate) fn still_ours(crew: &CrewHub, g: &Grant, o: &Owed) -> bool {
+    let session = o.about.as_deref().and_then(session_about).map(|id| {
+        id.parse()
+            .ok()
+            .and_then(|id| crew.desk().view(id).ok())
+            .is_some_and(|v| crew.in_served(g, v.id, group_of(&v)))
+    });
+    sees::still_shown(o.sees, g.sees) && session.unwrap_or(true)
+}
+
 /// `d`, for the boss of `link` under `sees`, as it may leave this engine:
 /// every secret hidden whole, at most [`NOTICE_MAX`] characters.
 fn leaving(link: Uuid, sees: Sees, d: Draft) -> Outgoing {
@@ -161,7 +224,7 @@ fn leaving(link: Uuid, sees: Sees, d: Draft) -> Outgoing {
         kind: d.kind.as_str().into(),
         about: d.about,
         dedupe: d.dedupe,
-        text: sees::capped(&crate::redact::hide_secrets(&d.text), NOTICE_MAX),
+        text: sees::capped(&hide_secrets(&d.text), NOTICE_MAX),
         sees,
         at: d.at,
     }

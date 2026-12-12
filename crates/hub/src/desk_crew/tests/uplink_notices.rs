@@ -12,9 +12,9 @@ use crate::desk_uplink::{self, Ended, Uplink};
 const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB";
 const SAID: &str = "only-a-boss-seeing-replies-reads-this";
 
-/// A boss hub that takes notices for the one link it is offered: every
-/// frame the engine sends is kept in `got`, and each sent on `down` goes
-/// to the engine; `{"close": true}` closes the socket.
+/// A boss hub that readies `links` as said: every frame the engine sends is
+/// kept in `got`, and each sent on `down` goes to the engine;
+/// `{"close": true}` closes the socket.
 struct BossHub {
     addr: std::net::SocketAddr,
     got: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -22,7 +22,7 @@ struct BossHub {
 }
 
 impl BossHub {
-    async fn start(link: uuid::Uuid) -> Self {
+    async fn start(links: Value) -> Self {
         let got = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let (down, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
@@ -31,7 +31,7 @@ impl BossHub {
             axum::Router::new().route(
                 "/ws/desk-boss",
                 axum::routing::get(move |ws: axum::extract::WebSocketUpgrade| {
-                    let (got, rx) = (Arc::clone(&got), Arc::clone(&rx));
+                    let (got, rx, links) = (Arc::clone(&got), Arc::clone(&rx), links.clone());
                     async move {
                         ws.on_upgrade(move |mut s| async move {
                             use axum::extract::ws::Message as M;
@@ -45,7 +45,7 @@ impl BossHub {
                                 return;
                             };
                             let ready = json!({"type": "ready", "refused": [],
-                                               "links": [{"linkId": link, "notices": true}]});
+                                               "links": links});
                             let _ = s.send(M::Text(ready.to_string().into())).await;
                             let mut rx = rx.lock().await;
                             loop {
@@ -98,27 +98,54 @@ impl BossHub {
     }
 }
 
-/// Grants Acme, with `mine` in it, to Allan on Driftwerk at `sees`, as the
-/// home's `revision`th write.
-async fn grant(d: &Desk, revision: i64, sees: &str, mine: uuid::Uuid) {
+/// Grants `group`, with `members` in it, to Allan on Driftwerk at `sees`,
+/// as the home's `revision`th write.
+async fn grant(d: &Desk, group: &str, revision: i64, sees: &str, members: &[uuid::Uuid]) {
     let app = workforce_desk::sessions_router(d.clone(), Arc::new(HubToken));
     let (code, out) = send(
         &app,
         "PUT",
-        "/api/desk/grants/acme",
+        &format!("/api/desk/grants/{group}"),
         "hub",
-        json!({"grantVersion": 1, "revision": revision, "name": "Acme",
+        json!({"grantVersion": 1, "revision": revision, "name": group,
                "boss": "remote:driftwerk/allan", "level": "act", "sees": sees,
-               "members": [mine]}),
+               "members": members}),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{out}");
 }
 
+/// Holds a link to Allan on Driftwerk for `group`.
+async fn hold(state: &Arc<GatewayState>, group: &str, link: uuid::Uuid) {
+    let (code, _) = send(
+        &desk_uplink::routes(Arc::clone(state)),
+        "PUT",
+        &format!("/api/desk/boss-links/{group}"),
+        &state.auth_token,
+        json!({"hub": "driftwerk", "hubUrl": BOSS_HUB, "canonicalHub": BOSS_HUB,
+               "linkId": link, "tokenId": uuid::Uuid::new_v4(),
+               "token": format!("wfb_{}", "abcdefghij".repeat(4)), "engineId": "devbox",
+               "agentId": "allan", "expiresAt": chrono::Utc::now() + chrono::Duration::days(1)}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NO_CONTENT);
+}
+
+/// An uplink of `state`'s engine, dialing `hub`.
+fn uplink(state: &Arc<GatewayState>, crew: &Arc<CrewHub>, hub: &BossHub) -> Uplink {
+    Uplink {
+        state: Arc::clone(state),
+        crew: Arc::clone(crew),
+        limits: Default::default(),
+        dial: Some(format!("ws://{}", hub.addr)),
+        rates: Default::default(),
+    }
+}
+
 /// What the link is owed now, oldest first.
 async fn owed(d: &Desk, link: uuid::Uuid) -> Vec<workforce_desk::boss_outbox::Owed> {
     d.store()
-        .outbox_due(&[link], chrono::Utc::now() + chrono::Duration::days(1), 100)
+        .outbox_due(link, chrono::Utc::now() + chrono::Duration::days(1), 100)
         .await
         .unwrap()
 }
@@ -144,12 +171,15 @@ async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_
         let dir = tempfile::tempdir().unwrap();
         let state = with_vault(dir.path());
         let d = desk(pool, dir.path()).await;
-        let crew = CrewHub::start(Arc::clone(&state), d.clone(), FAST, CancellationToken::new());
+        let crew = CrewHub::start(
+            Arc::clone(&state),
+            d.clone(),
+            FAST,
+            CancellationToken::new(),
+        );
         crate::boss::notices::install(
             &crew,
-            &crate::boss::Bosses::local(Arc::new(
-                crate::boss::store::MemoryBossStore::default(),
-            )),
+            &crate::boss::Bosses::local(Arc::new(crate::boss::store::MemoryBossStore::default())),
         );
         let mine = new_session(&d, dir.path(), "acme-api").await;
         let other = new_session(&d, dir.path(), "elsewhere").await;
@@ -157,7 +187,7 @@ async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_
         d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
             .await
             .unwrap();
-        grant(&d, 1, "status", mine.id).await;
+        grant(&d, "acme", 1, "status", &[mine.id]).await;
         let (mine_url, other_url) = (
             hook_url(dir.path(), mine.id).await,
             hook_url(dir.path(), other.id).await,
@@ -171,18 +201,7 @@ async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_
         }
 
         let link = uuid::Uuid::new_v4();
-        let (code, _) = send(
-            &desk_uplink::routes(Arc::clone(&state)),
-            "PUT",
-            "/api/desk/boss-links/acme",
-            &state.auth_token,
-            json!({"hub": "driftwerk", "hubUrl": BOSS_HUB, "canonicalHub": BOSS_HUB,
-                   "linkId": link, "tokenId": uuid::Uuid::new_v4(),
-                   "token": format!("wfb_{}", "abcdefghij".repeat(4)), "engineId": "devbox",
-                   "agentId": "allan", "expiresAt": chrono::Utc::now() + chrono::Duration::days(1)}),
-        )
-        .await;
-        assert_eq!(code, StatusCode::NO_CONTENT);
+        hold(&state, "acme", link).await;
         let vault = state.vault.as_ref().unwrap();
 
         // Before its hub says it takes notices, none is kept for it.
@@ -197,14 +216,8 @@ async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_
         .await;
         assert!(owed(&d, link).await.is_empty());
 
-        let hub = BossHub::start(link).await;
-        let uplink = Uplink {
-            state: Arc::clone(&state),
-            crew: Arc::clone(&crew),
-            limits: Default::default(),
-            dial: Some(format!("ws://{}", hub.addr)),
-            rates: Default::default(),
-        };
+        let hub = BossHub::start(json!([{"linkId": link, "notices": true}])).await;
+        let uplink = uplink(&state, &crew, &hub);
         let connect = || {
             let (u, held) = (uplink.clone(), desk_uplink::held_links(vault));
             tokio::spawn(async move { u.connect_once(BOSS_HUB, &held, None).await })
@@ -242,20 +255,47 @@ async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_
                 .filter(|r| r.state == workforce_desk::model::SessionState::Done)
         })
         .await;
-        assert_eq!(owed(&d, link).await.len(), 1, "never a session outside the grant");
+        assert_eq!(
+            owed(&d, link).await.len(),
+            1,
+            "never a session outside the grant"
+        );
         assert_eq!(kept.kind, "turn_end");
         assert_eq!(kept.about, Some(format!("session:{}", mine.id)));
         assert_eq!(kept.sees, workforce_desk::grant::Sees::Status);
-        assert!(!kept.text.contains(SAID) && !kept.text.contains("ghp_"), "{}", kept.text);
+        assert!(
+            !kept.text.contains(SAID) && !kept.text.contains("ghp_"),
+            "{}",
+            kept.text
+        );
 
         // Back: it goes up at once; not acked, it goes again on the next
         // socket, the same frame.
         let second = connect();
         let [sent] = hub.notices_got(1).await.try_into().unwrap();
         assert_eq!(
-            (&sent["linkId"], &sent["id"], &sent["kind"], &sent["about"], &sent["text"]),
-            (&json!(link), &json!(kept.id), &json!("turn_end"), &json!(kept.about), &json!(kept.text))
+            (
+                &sent["linkId"],
+                &sent["id"],
+                &sent["kind"],
+                &sent["about"],
+                &sent["text"]
+            ),
+            (
+                &json!(link),
+                &json!(kept.id),
+                &json!("turn_end"),
+                &json!(kept.about),
+                &json!(kept.text)
+            )
         );
+        // Another link's ack or refusal takes nothing of this one's.
+        hub.down
+            .send(
+                json!({"type": "notice_ack", "linkId": uuid::Uuid::new_v4(), "ids": [kept.id],
+                         "refused": [{"id": kept.id, "why": "not yours"}]}),
+            )
+            .unwrap();
         close();
         second.await.unwrap();
         let third = connect();
@@ -266,19 +306,28 @@ async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_
         hub.down
             .send(json!({"type": "notice_ack", "linkId": link, "ids": [kept.id]}))
             .unwrap();
-        eventually("acked", async || owed(&d, link).await.is_empty().then_some(())).await;
+        eventually("acked", async || {
+            owed(&d, link).await.is_empty().then_some(())
+        })
+        .await;
 
         // At Replies its reply goes, its secret hidden whole.
-        grant(&d, 2, "replies", mine.id).await;
+        grant(&d, "acme", 2, "replies", &[mine.id]).await;
         turn(&mine_url, &format!("{SAID} with {TOKEN}")).await;
         let replied = hub.notices_got(3).await[2].clone();
         let text = replied["text"].as_str().unwrap();
         assert!(text.contains(SAID), "{text}");
-        assert!(!text.contains("ghp_") && text.contains("[REDACTED"), "{text}");
+        assert!(
+            !text.contains("ghp_") && text.contains("[REDACTED"),
+            "{text}"
+        );
         hub.down
             .send(json!({"type": "notice_ack", "linkId": link, "ids": [replied["id"]]}))
             .unwrap();
-        eventually("acked", async || owed(&d, link).await.is_empty().then_some(())).await;
+        eventually("acked", async || {
+            owed(&d, link).await.is_empty().then_some(())
+        })
+        .await;
 
         // Written at Replies while away, then narrowed to Status before it
         // went: let go, never sent.
@@ -290,19 +339,148 @@ async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_
             (!o.is_empty()).then_some(())
         })
         .await;
-        grant(&d, 3, "status", mine.id).await;
+        grant(&d, "acme", 3, "status", &[mine.id]).await;
         let fourth = connect();
-        eventually("let go", async || owed(&d, link).await.is_empty().then_some(())).await;
+        eventually("let go", async || {
+            owed(&d, link).await.is_empty().then_some(())
+        })
+        .await;
         close();
         fourth.await.unwrap();
 
+        // Kept while its session was the grant's, which then let it go:
+        // never sent.
+        turn(&mine_url, "out of the grant before it went").await;
+        eventually("kept", async || {
+            (!owed(&d, link).await.is_empty()).then_some(())
+        })
+        .await;
+        grant(&d, "acme", 4, "status", &[]).await;
+        let fifth = connect();
+        eventually("let go", async || {
+            owed(&d, link).await.is_empty().then_some(())
+        })
+        .await;
+        close();
+        fifth.await.unwrap();
+
+        // One its hub refuses is let go, never sent again.
+        grant(&d, "acme", 5, "status", &[mine.id]).await;
+        let sixth = connect();
+        turn(&mine_url, "refused").await;
+        let refused = hub.notices_got(4).await[3].clone();
+        hub.down
+            .send(json!({"type": "notice_ack", "linkId": link, "ids": [],
+                         "refused": [{"id": refused["id"], "why": "malformed"}]}))
+            .unwrap();
+        eventually("refused", async || {
+            owed(&d, link).await.is_empty().then_some(())
+        })
+        .await;
+
+        // A socket given up sends nothing more, its sender stopped with it.
+        sixth.abort();
+        turn(&mine_url, "after the socket was given up").await;
+        eventually("kept", async || {
+            (!owed(&d, link).await.is_empty()).then_some(())
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let tries: Vec<i32> = owed(&d, link).await.iter().map(|o| o.tries).collect();
+        assert_eq!(tries, [0], "never sent");
+
         let got = hub.got.lock().await.clone();
-        assert_eq!(hub.notices().await.len(), 3, "{got:?}");
+        assert_eq!(hub.notices().await.len(), 4, "{got:?}");
         assert!(got.iter().all(|f| f["type"] != "event"), "{got:?}");
         let all = serde_json::to_string(&got).unwrap();
         assert!(!all.contains("narrowed before it went"), "{all}");
         assert!(!all.contains("ghp_"), "{all}");
         assert!(!all.contains("outside the grant"), "{all}");
+    })
+    .await;
+}
+
+/// One socket carrying a link whose boss runs as one conversation and a
+/// classic one: the first hears notices alone, the second `event` frames
+/// alone, as it always has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classic_link_beside_a_conversing_one_still_hears_events() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let state = with_vault(dir.path());
+        let d = desk(pool, dir.path()).await;
+        let crew = CrewHub::start(
+            Arc::clone(&state),
+            d.clone(),
+            FAST,
+            CancellationToken::new(),
+        );
+        crate::boss::notices::install(
+            &crew,
+            &crate::boss::Bosses::local(Arc::new(crate::boss::store::MemoryBossStore::default())),
+        );
+        let acme = new_session(&d, dir.path(), "acme-api").await;
+        let globex = new_session(&d, dir.path(), "globex-api").await;
+        for (group, s) in [("acme", &acme), ("globex", &globex)] {
+            let item = workforce_desk::session_item(s.id);
+            d.change_layout(|l| l.create(group, group, std::slice::from_ref(&item), None))
+                .await
+                .unwrap();
+            grant(&d, group, 1, "replies", &[s.id]).await;
+        }
+        let (conversing, classic) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        hold(&state, "acme", conversing).await;
+        hold(&state, "globex", classic).await;
+
+        let hub = BossHub::start(json!([{"linkId": conversing, "notices": true},
+                                        {"linkId": classic}]))
+        .await;
+        let vault = state.vault.as_ref().unwrap();
+        let (u, held) = (uplink(&state, &crew, &hub), desk_uplink::held_links(vault));
+        let socket = tokio::spawn(async move { u.connect_once(BOSS_HUB, &held, None).await });
+        eventually("the conversing link kept as taking notices", async || {
+            desk_uplink::held_links(vault)
+                .iter()
+                .any(|l| l.link_id == conversing && l.notices)
+                .then_some(())
+        })
+        .await;
+        for (s, said) in [(&acme, "acme's turn"), (&globex, "globex's turn")] {
+            let url = hook_url(dir.path(), s.id).await;
+            hook(
+                &url,
+                json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()}),
+            )
+            .await;
+            turn(&url, said).await;
+        }
+
+        let [notice] = hub.notices_got(1).await.try_into().unwrap();
+        let event = eventually("the classic link's event", async || {
+            let got = hub.got.lock().await;
+            got.iter().find(|f| f["type"] == "event").cloned()
+        })
+        .await;
+        assert_eq!(notice["linkId"], json!(conversing));
+        assert!(
+            notice["text"].as_str().unwrap().contains("acme's turn"),
+            "{notice}"
+        );
+        assert_eq!(event["linkId"], json!(classic));
+        assert!(
+            event["line"].as_str().unwrap().contains("globex's turn"),
+            "{event}"
+        );
+        let got = hub.got.lock().await.clone();
+        assert!(
+            got.iter().all(|f| match f["type"].as_str() {
+                Some("event") => f["linkId"] == json!(classic),
+                Some("notice") => f["linkId"] == json!(conversing),
+                _ => true,
+            }),
+            "{got:?}"
+        );
+        socket.abort();
     })
     .await;
 }

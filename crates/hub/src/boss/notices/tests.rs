@@ -474,8 +474,8 @@ fn the_person_taking_a_session_back_is_told_to_the_boss_that_ran_it() {
 }
 
 /// A boss that sees its sessions' status alone is told what happened and
-/// to which session, in its folder, with its ticket's key: never a word of
-/// the session's or the person's, nor its branch or ticket title.
+/// to which session, in its folder: never a word of the session's or the
+/// person's, nor its branch or ticket.
 #[test]
 fn a_boss_seeing_status_alone_hears_what_happened_and_not_a_word_said() {
     let said = [
@@ -485,6 +485,7 @@ fn a_boss_seeing_status_alone_hears_what_happened_and_not_a_word_said() {
         "hit Work's weekly limit",
         "use main",
         "retry-budget",
+        "DW-901",
     ];
     let status = Standing {
         status_only: true,
@@ -524,7 +525,7 @@ fn a_boss_seeing_status_alone_hears_what_happened_and_not_a_word_said() {
     assert!(
         drafts[0]
             .text
-            .contains("It works in folder /work/acme-web, ticket DW-901."),
+            .contains("It works in folder /work/acme-web.\n"),
         "{}",
         drafts[0].text
     );

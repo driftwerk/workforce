@@ -413,6 +413,11 @@ fn about_session(id: Uuid) -> String {
     format!("session:{id}")
 }
 
+/// The session a notice's `about` names ([`about_session`]), as written.
+fn session_about(about: &str) -> Option<&str> {
+    about.strip_prefix("session:")
+}
+
 /// A session as a boss reads it named.
 fn named(view: &SessionView) -> String {
     named_as(view.label(), view.id)
@@ -500,6 +505,7 @@ fn turn_end(
 ) -> String {
     let mut lines = vec![format!("{} finished its turn.", named(view))];
     let mut facts = vec![format!("folder {}", view.cwd)];
+    let ticket = ticket.filter(|_| words);
     facts.extend(
         view.branch
             .as_ref()
@@ -508,7 +514,7 @@ fn turn_end(
     );
     facts.extend(ticket.map(|(key, _)| format!("ticket {key}")));
     lines.push(format!("It works in {}.", facts.join(", ")));
-    lines.extend(ticket.filter(|_| words).map(|(key, title)| {
+    lines.extend(ticket.map(|(key, title)| {
         format!(
             "Its ticket's title:\n{}",
             quoted(title, &format!("ticket {key}"))

@@ -80,14 +80,15 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 use workforce_common::settings::{DeskBossesConfig, VaultActor};
 use workforce_common::vault_scope::{desk_boss_link_path, DESK_BOSS_LINKS, DESK_ENGINE_KEY};
 use workforce_desk::boss_outbox::{Outgoing, Owed};
-use workforce_desk::grant::{BossRef, Sees};
-use workforce_desk::store::DeskStore;
+use workforce_desk::grant::{BossRef, Grant};
 use zeroize::Zeroizing;
 
+use crate::boss::notices::remote::still_ours;
 use crate::boss_links::engine_key::{canonical_hub, Challenge, EngineKey, StoredEngineKey};
 use crate::boss_links::uplink::{PROTOCOL, PROTOCOL_HEADER};
 use crate::desk_crew::served::Offered;
@@ -801,7 +802,8 @@ impl Uplink {
         // Results go out through one writer, so calls can be decided side
         // by side.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
-        let writer = tokio::spawn(async move {
+        // Every task this socket spawns goes with it, however it ends.
+        let writer = AbortOnDropHandle::new(tokio::spawn(async move {
             while let Some(v) = rx.recv().await {
                 let sent = tokio::time::timeout(
                     Duration::from_secs(10),
@@ -813,9 +815,9 @@ impl Uplink {
                 }
             }
             let _ = sink.close().await;
-        });
+        }));
         // What happens in each accepted link's group wakes its boss.
-        let events = tokio::spawn(send_events(
+        let events = AbortOnDropHandle::new(tokio::spawn(send_events(
             Arc::clone(&self.crew),
             accepted
                 .values()
@@ -823,9 +825,9 @@ impl Uplink {
                 .collect(),
             noticing.clone(),
             tx.clone(),
-        ));
+        )));
         // What each link whose boss runs as one conversation is owed.
-        let notices = tokio::spawn(send_notices(
+        let notices = AbortOnDropHandle::new(tokio::spawn(send_notices(
             Arc::clone(&self.crew),
             accepted
                 .values()
@@ -833,10 +835,10 @@ impl Uplink {
                 .map(|l| (l.link_id, l.group.clone(), l.boss()))
                 .collect(),
             tx.clone(),
-        ));
+        )));
         // What its sessions ask the person goes up each link whose person
         // the hub named, when the hub takes asks.
-        let asks = tokio::spawn(send_asks(
+        let asks = AbortOnDropHandle::new(tokio::spawn(send_asks(
             Arc::clone(&self.crew),
             accepted
                 .values()
@@ -844,7 +846,7 @@ impl Uplink {
                 .map(|l| (l.link_id, l.group.clone(), l.boss()))
                 .collect(),
             tx.clone(),
-        ));
+        )));
         // Where each accepted link's boss's decisions go up, while this
         // socket is up, when the hub takes them.
         let decide_up = self.crew.decide_up(
@@ -1025,10 +1027,7 @@ impl Uplink {
                 _ => {}
             }
         };
-        events.abort();
-        notices.abort();
-        asks.abort();
-        drop(decide_up);
+        drop((events, notices, asks, decide_up));
         drop(tx);
         let _ = writer.await;
         ended
@@ -1328,7 +1327,7 @@ async fn send_notices(
             if *n >= NOTICES_PER_MINUTE {
                 continue;
             }
-            match send_owed(store, *link, g.sees, NOTICES_PER_MINUTE - *n, &tx).await {
+            match send_owed(&crew, *link, &g, NOTICES_PER_MINUTE - *n, &tx).await {
                 Some(sent) => *n += sent,
                 None => return,
             }
@@ -1340,33 +1339,33 @@ async fn send_notices(
     }
 }
 
-/// Sends up `tx` what `link` is owed and is due, at most `room`, while its
-/// grant shows `sees`: how many went, or none once the socket has gone.
-/// What was written under more than `sees` shows is let go unsent.
+/// Sends up `tx` what `link` is owed and is due, at most `room`, while `g`
+/// serves its boss: how many went, or none once the socket has gone. What
+/// `g` no longer shows ([`still_ours`]) is let go unsent.
 async fn send_owed(
-    store: &DeskStore,
+    crew: &CrewHub,
     link: Uuid,
-    sees: Sees,
+    g: &Grant,
     room: i64,
     tx: &tokio::sync::mpsc::Sender<Value>,
 ) -> Option<i64> {
     use tokio::sync::mpsc::error::TrySendError;
+    let store = crew.desk().store();
     let now = Utc::now();
-    let due = match store.outbox_due(&[link], now, room).await {
+    let due = match store.outbox_due(link, now, room).await {
         Ok(due) => due,
         Err(e) => {
             tracing::warn!(link = %link, error = format!("{e:#}"), "what a boss link is owed couldn't be read");
             return Some(0);
         }
     };
-    let (shown, wider): (Vec<Owed>, Vec<Owed>) = due
-        .into_iter()
-        .partition(|o| workforce_desk::sees::still_shown(o.sees, sees));
-    if !wider.is_empty() {
-        let ids: Vec<Uuid> = wider.iter().map(|o| o.id).collect();
+    let (shown, unshown): (Vec<Owed>, Vec<Owed>) =
+        due.into_iter().partition(|o| still_ours(crew, g, o));
+    if !unshown.is_empty() {
+        let ids: Vec<Uuid> = unshown.iter().map(|o| o.id).collect();
         match store.outbox_drop(link, &ids).await {
             Ok(n) => {
-                tracing::info!(target: "sentinel.audit", link = %link, n, "notices written under more than a boss's grant shows now were let go unsent")
+                tracing::info!(target: "sentinel.audit", link = %link, n, "notices a boss's grant no longer shows were let go unsent")
             }
             Err(e) => {
                 tracing::warn!(link = %link, error = format!("{e:#}"), "notices a boss's grant no longer shows weren't let go; they stay unsent")
@@ -1435,8 +1434,8 @@ async fn acked(crew: Arc<CrewHub>, link: Uuid, frame: Value) {
 }
 
 /// Lets go of what the outbox no longer keeps
-/// ([`DeskStore::outbox_prune`]): `kept` are the links held live whose hub
-/// takes notices.
+/// ([`workforce_desk::store::DeskStore::outbox_prune`]): `kept` are the
+/// links held live whose hub takes notices.
 async fn prune(crew: &CrewHub, kept: &[Uuid]) {
     match crew.desk().store().outbox_prune(kept, Utc::now()).await {
         Ok(p) if p.unacked > 0 => tracing::warn!(

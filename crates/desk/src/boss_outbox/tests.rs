@@ -16,7 +16,7 @@ fn notice(link: Uuid, dedupe: &str) -> Outgoing {
 
 async fn ids(store: &DeskStore, link: Uuid, now: DateTime<Utc>) -> Vec<Uuid> {
     store
-        .outbox_due(&[link], now, 100)
+        .outbox_due(link, now, 100)
         .await
         .unwrap()
         .iter()
@@ -44,7 +44,7 @@ async fn a_notice_recorded_twice_is_one_row_owed_oldest_first_as_written() {
         store.outbox_put(&second).await.unwrap();
         store.outbox_put(&notice(other, "first")).await.unwrap();
 
-        let due = store.outbox_due(&[link], Utc::now(), 100).await.unwrap();
+        let due = store.outbox_due(link, Utc::now(), 100).await.unwrap();
         assert_eq!(
             due.iter().map(|o| o.id).collect::<Vec<_>>(),
             [first.id(), second.id()]
@@ -61,11 +61,7 @@ async fn a_notice_recorded_twice_is_one_row_owed_oldest_first_as_written() {
             ("turn_end", &first.about, &first.text, Sees::Replies, 0)
         );
         assert_eq!(
-            store
-                .outbox_due(&[link], Utc::now(), 1)
-                .await
-                .unwrap()
-                .len(),
+            store.outbox_due(link, Utc::now(), 1).await.unwrap().len(),
             1
         );
     })
@@ -100,7 +96,7 @@ async fn a_notice_sent_goes_again_after_its_wait_and_at_once_on_a_new_socket_unt
         );
 
         store.outbox_again(&[link], now).await.unwrap();
-        let again = store.outbox_due(&[link], now, 10).await.unwrap();
+        let again = store.outbox_due(link, now, 10).await.unwrap();
         assert_eq!((again[0].id, again[0].tries), (n.id(), 0), "a new socket");
 
         assert_eq!(
@@ -218,10 +214,7 @@ async fn a_link_is_owed_its_newest_alone_past_the_most_kept() {
                 unacked: 1
             }
         );
-        let owed = store
-            .outbox_due(&[link], now, OWED_MOST + 10)
-            .await
-            .unwrap();
+        let owed = store.outbox_due(link, now, OWED_MOST + 10).await.unwrap();
         assert_eq!(owed.len() as i64, OWED_MOST);
         assert_eq!(owed[0].id, all[1].id(), "the oldest went");
     })

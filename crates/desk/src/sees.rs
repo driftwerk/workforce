@@ -27,6 +27,17 @@ pub enum Part {
     Words,
 }
 
+impl Part {
+    pub const ALL: [Part; 6] = [
+        Part::Status,
+        Part::Question,
+        Part::Reply,
+        Part::Terminal,
+        Part::Inside,
+        Part::Words,
+    ];
+}
+
 /// Whether `part` is shown at `sees`.
 pub fn shows(sees: Sees, part: Part) -> bool {
     match part {
@@ -41,16 +52,9 @@ pub fn shows(sees: Sees, part: Part) -> bool {
 /// Whether what was put together at `written` may still be shown at `now`:
 /// `now` shows every part `written` did.
 pub fn still_shown(written: Sees, now: Sees) -> bool {
-    [
-        Part::Status,
-        Part::Question,
-        Part::Reply,
-        Part::Terminal,
-        Part::Inside,
-        Part::Words,
-    ]
-    .into_iter()
-    .all(|p| !shows(written, p) || shows(now, p))
+    Part::ALL
+        .into_iter()
+        .all(|p| !shows(written, p) || shows(now, p))
 }
 
 /// The most characters one served result's text may hold.

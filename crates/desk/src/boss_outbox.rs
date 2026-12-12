@@ -114,21 +114,16 @@ impl DeskStore {
         put(&**self.pool().get().await?, n).await
     }
 
-    /// The notices `links` are owed that are due by `now`, oldest first, at
+    /// The notices `link` is owed that are due by `now`, oldest first, at
     /// most `most`.
-    pub async fn outbox_due(
-        &self,
-        links: &[Uuid],
-        now: DateTime<Utc>,
-        most: i64,
-    ) -> Result<Vec<Owed>> {
+    pub async fn outbox_due(&self, link: Uuid, now: DateTime<Utc>, most: i64) -> Result<Vec<Owed>> {
         let client = self.pool().get().await?;
         client
             .query(
                 "SELECT seq, id, link, kind, about, text, sees, at, tries FROM boss_outbox \
-                 WHERE acked_at IS NULL AND link = ANY($1) AND next_at <= $2 \
+                 WHERE acked_at IS NULL AND link = $1 AND next_at <= $2 \
                  ORDER BY seq LIMIT $3",
-                &[&links, &now, &most],
+                &[&link, &now, &most],
             )
             .await?
             .iter()

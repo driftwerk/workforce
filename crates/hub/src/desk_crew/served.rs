@@ -372,7 +372,8 @@ pub fn folder_inside(folder: &str, allowed: &[String]) -> Option<std::path::Path
 }
 
 /// What tells a served boss of `g` that session `view` waits on request
-/// `p`: its words only where Sees shows its question.
+/// `p`: its words only where Sees shows its question, every secret hidden
+/// whole before it is cut.
 pub(crate) fn request_line(
     g: &Grant,
     view: &workforce_desk::model::SessionView,
@@ -381,7 +382,11 @@ pub(crate) fn request_line(
     let what = match (sees::shows(g.sees, Part::Question), p.detail.trim()) {
         (false, _) => String::new(),
         (true, "") => format!(": {}", p.tool),
-        (true, detail) => format!(": {}: {}", p.tool, workforce_desk::crew::clip(detail, 300)),
+        (true, detail) => format!(
+            ": {}: {}",
+            p.tool,
+            workforce_desk::crew::clip(&crate::redact::hide_secrets(detail), 300)
+        ),
     };
     let line = format!(
         "{} ({}) waits on a request{what} (approval_id {})",
