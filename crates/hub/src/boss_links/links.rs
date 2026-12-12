@@ -394,6 +394,51 @@ pub fn group_links(
     Ok(links)
 }
 
+/// Whether the agent `agent` here runs each of its links' groups as one
+/// conversation, so its links' engines send notices: its config says so
+/// and this hub keeps conversations.
+pub(crate) fn takes_notices(state: &GatewayState, agent: &str) -> bool {
+    state.boss.is_some() && state.registry.get(agent).is_some_and(|s| converses(&s))
+}
+
+/// Whether `service`'s config says it runs as one conversation.
+pub(crate) fn converses(service: &crate::serve::AgentService) -> bool {
+    crate::sessions_only::oversight_of(&service.workspace).runtime
+        == workforce_common::oversight::Runtime::Conversation
+}
+
+/// Why `person`'s boss `agent` of the group `group_key` may not act for
+/// them now, checked again in full each time: boss work on here, the person
+/// active and still allowed it, the agent still theirs to use and taking
+/// boss work, and a live link of theirs for the group.
+pub(crate) fn still_bossed(
+    state: &GatewayState,
+    person: Uuid,
+    agent: &str,
+    group_key: &str,
+) -> Result<(), String> {
+    require_enabled(state).map_err(|e| e.to_string())?;
+    let active = state
+        .identity_store
+        .as_ref()
+        .and_then(|s| s.get_by_id(person).ok().flatten())
+        .is_some_and(|p| p.status == IdentityStatus::Active);
+    if !active {
+        return Err("the person isn't active here".into());
+    }
+    if !holds_desk_boss(state, person) {
+        return Err("the person may no longer make agents bosses".into());
+    }
+    boss_agent(state, person, agent).map_err(|e| e.to_string())?;
+    if group_links(state, person, agent, group_key)
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
+        return Err("no live link of the group's".into());
+    }
+    Ok(())
+}
+
 /// Revokes the boss link token `id`, when it is a live one the device
 /// `device_id` minted for `person`. Anything else is `false`, and nothing
 /// says which. Works while `[desk_boss]` is off too, so a link can always

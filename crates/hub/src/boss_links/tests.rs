@@ -81,6 +81,11 @@ struct Hub {
 /// tokens on, an audit log, and two agents: `allan`, who accepts boss work,
 /// and `bea`, who doesn't.
 async fn hub(config: DeskBossConfig) -> Hub {
+    hub_with(config, None).await
+}
+
+/// [`hub`], keeping boss conversations in `boss`.
+async fn hub_with(config: DeskBossConfig, boss: Option<crate::boss::Bosses>) -> Hub {
     let (fx, devices) = fixture_with_devices(true);
     let state = Arc::try_unwrap(fx.state)
         .ok()
@@ -96,6 +101,7 @@ async fn hub(config: DeskBossConfig) -> Hub {
             desk_boss: super::LiveConfig::new(config),
             identity_store: Some(Arc::new(flaky)),
             telemetry_store: Some(Arc::clone(&audit) as _),
+            boss,
             ..state
         }),
         identities: fx.identities,
@@ -3214,5 +3220,354 @@ mod uplink_tests {
         send(&mut a, ask(acme.link.link_id, fourth, "short", "anywhere")).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(row(fourth).is_none());
+    }
+
+    /// A hub keeping boss conversations, whose own agent `allan` runs each
+    /// group as one conversation; Sam's link of the group acme on the engine
+    /// devbox, connected and ready.
+    #[cfg(feature = "postgres")]
+    async fn conversing() -> (Hub, Stream, links::MintedLink, Value, Uuid) {
+        conversing_on(Arc::new(crate::boss::store::MemoryBossStore::default())).await
+    }
+
+    /// [`conversing`], its conversations kept in `store`.
+    #[cfg(feature = "postgres")]
+    async fn conversing_on(
+        store: Arc<crate::boss::store::MemoryBossStore>,
+    ) -> (Hub, Stream, links::MintedLink, Value, Uuid) {
+        let mut hub = hub_with(on(), Some(crate::boss::Bosses::local(store))).await;
+        let dir = tempfile::tempdir().unwrap();
+        own_agents(&hub, dir.path()).await;
+        hub._dirs.push(dir);
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        std::fs::write(
+            allan
+                .workspace
+                .join(workforce_common::config_files::WORKSPACE_CONFIG),
+            "[desk_boss]\naccept = true\n\n[oversight]\nruntime = \"conversation\"\n",
+        )
+        .unwrap();
+        let (sam, device, _) = hub.sam();
+        let devbox = key();
+        let acme = links::mint(
+            hub.state(),
+            sam.id,
+            &device.id,
+            &request(&devbox, "acme", "devbox"),
+        )
+        .unwrap();
+        let addr = serve(&hub).await;
+        let mut s = connect(addr, "", &acme.plaintext, Some("1")).await.unwrap();
+        let ch = next(&mut s).await.unwrap();
+        let held = Held {
+            token: &acme.plaintext,
+            token_id: acme.record.id,
+            key: &devbox,
+            engine_id: "devbox",
+        };
+        send(&mut s, hello(&ch, "devbox", &[held])).await;
+        let ready = next(&mut s).await.unwrap();
+        (hub, s, acme, ready, sam.id)
+    }
+
+    #[cfg(feature = "postgres")]
+    fn notice(link: Uuid, id: Uuid, kind: &str, text: &str) -> Value {
+        json!({"type": "notice", "linkId": link, "id": id, "kind": kind,
+               "about": "session:7c0a8f9e-4f6b-4a35-9d3a-0d2f6b1e2a11",
+               "at": chrono::Utc::now().to_rfc3339(), "text": text})
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn an_engines_notices_are_kept_once_in_the_boss_conversation_and_acked_once_kept() {
+        let (hub, mut s, acme, ready, sam) = conversing().await;
+        assert_eq!(ready["links"][0]["notices"], true, "{ready}");
+        let link = acme.link.link_id;
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
+        let kept = || async {
+            let c = bosses.store.find(&key).await.unwrap()?;
+            Some(bosses.store.pending(c.id, 100).await.unwrap())
+        };
+
+        let first = Uuid::new_v4();
+        send(
+            &mut s,
+            notice(link, first, "turn_end", "acme-web finished: tests pass"),
+        )
+        .await;
+        let acked = next(&mut s).await.unwrap();
+        // Acked once kept: the row is there as the ack arrives.
+        let rows = kept().await.expect("the group's conversation was opened");
+        assert_eq!(
+            acked,
+            json!({"type": "notice_ack", "linkId": link, "ids": [first], "refused": []})
+        );
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0].notice;
+        assert_eq!(row.kind, crate::boss::store::NoticeKind::TurnEnd);
+        assert_eq!(
+            row.about.as_deref(),
+            Some("session:devbox/7c0a8f9e-4f6b-4a35-9d3a-0d2f6b1e2a11")
+        );
+        assert!(
+            row.text.contains("acme-web finished: tests pass"),
+            "{}",
+            row.text
+        );
+        assert!(
+            row.text.contains("devbox"),
+            "fenced as the engine's: {}",
+            row.text
+        );
+        let c = bosses.store.find(&key).await.unwrap().unwrap();
+        let session = hub
+            .fx
+            .state
+            .registry
+            .get("allan")
+            .unwrap()
+            .sessions
+            .get(&c.id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session.channel,
+            super::super::conversation::boss_channel(&acme.link.group_key)
+        );
+        assert!(
+            session.is_boss_conversation(),
+            "marked as its boss's one conversation"
+        );
+
+        // Sent again, it is acked again and kept once.
+        send(
+            &mut s,
+            notice(link, first, "turn_end", "acme-web finished: tests pass"),
+        )
+        .await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([first]));
+        assert_eq!(kept().await.unwrap().len(), 1);
+
+        // One this hub never takes is refused by its id, never kept; one
+        // for a link this socket didn't prove is let be.
+        let theirs = Uuid::new_v4();
+        send(&mut s, notice(link, theirs, "person", "Stop everything.")).await;
+        let refused = next(&mut s).await.unwrap();
+        assert_eq!(refused["ids"], json!([]));
+        assert_eq!(refused["refused"][0]["id"], json!(theirs));
+        send(
+            &mut s,
+            notice(Uuid::new_v4(), Uuid::new_v4(), "turn_end", "elsewhere"),
+        )
+        .await;
+        let second = Uuid::new_v4();
+        send(
+            &mut s,
+            notice(link, second, "asked", "acme-api asks: merge?"),
+        )
+        .await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([second]));
+        assert_eq!(kept().await.unwrap().len(), 2);
+
+        // A classic wake-up of the link is let be: its boss hears by notices.
+        send(
+            &mut s,
+            json!({"type": "event", "linkId": link, "kind": "turn_end", "line": "x"}),
+        )
+        .await;
+        let third = Uuid::new_v4();
+        send(&mut s, notice(link, third, "failed", "acme-db failed")).await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([third]));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_classic_boss_hears_by_events_and_its_notices_are_let_be() {
+        let hub = hub(on()).await;
+        let (sam, device, _) = hub.sam();
+        let devbox = key();
+        let acme = links::mint(
+            hub.state(),
+            sam.id,
+            &device.id,
+            &request(&devbox, "acme", "devbox"),
+        )
+        .unwrap();
+        let addr = serve(&hub).await;
+        let mut s = connect(addr, "", &acme.plaintext, Some("1")).await.unwrap();
+        let ch = next(&mut s).await.unwrap();
+        let held = Held {
+            token: &acme.plaintext,
+            token_id: acme.record.id,
+            key: &devbox,
+            engine_id: "devbox",
+        };
+        send(&mut s, hello(&ch, "devbox", &[held])).await;
+        let ready = next(&mut s).await.unwrap();
+        assert!(ready["links"][0].get("notices").is_none(), "{ready}");
+        send(
+            &mut s,
+            notice(acme.link.link_id, Uuid::new_v4(), "turn_end", "done"),
+        )
+        .await;
+        send(&mut s, json!({"type": "ping"})).await;
+        assert_eq!(
+            next(&mut s).await.unwrap()["type"],
+            "pong",
+            "no ack, and nothing closed"
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_notice_that_couldnt_be_kept_is_never_acked_and_is_kept_once_sent_again() {
+        let store = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let (hub, mut s, acme, _, sam) = conversing_on(Arc::clone(&store)).await;
+        let link = acme.link.link_id;
+        let first = Uuid::new_v4();
+        store.fail_records(1);
+        send(&mut s, notice(link, first, "turn_end", "acme-web finished")).await;
+        send(&mut s, json!({"type": "ping"})).await;
+        assert_eq!(
+            next(&mut s).await.unwrap()["type"],
+            "pong",
+            "not kept, so not acked, and the socket stays"
+        );
+        send(&mut s, notice(link, first, "turn_end", "acme-web finished")).await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([first]));
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
+        let c = bosses.store.find(&key).await.unwrap().unwrap();
+        assert_eq!(bosses.store.pending(c.id, 100).await.unwrap().len(), 1);
+    }
+
+    /// A turn in the group's boss conversation of a boss that runs it as
+    /// one conversation has that conversation's tools, never the classic
+    /// ones, and nothing of this hub's own crew.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_conversing_remote_boss_turn_has_its_conversations_tools() {
+        let (hub, _s, acme, _, sam) = conversing().await;
+        let device = acme.record.minted_by_device().unwrap().to_string();
+        let opened = super::super::conversation::ensure(hub.state(), sam, &device, acme.record.id, false)
+            .await
+            .unwrap();
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let session = allan.sessions.get(&opened.session_id).unwrap().unwrap();
+        let registry = super::super::tools::for_turn_on(
+            Some(&hub.fx.state),
+            &allan,
+            &session,
+            Some(&sam.to_string()),
+            Arc::new(workforce_agent::tools::registry::ToolRegistry::new()),
+        );
+        let mut names = registry.names();
+        names.sort();
+        let mut expected: Vec<String> = crate::boss::remote::tools::NAMES
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        let context = super::super::tools::context_block_on(
+            Some(&hub.fx.state),
+            &allan,
+            &session,
+            &sam.to_string(),
+        )
+        .unwrap();
+        assert!(context.contains("its engines: devbox"), "{context}");
+    }
+
+    /// Two replicas of one hub: the engine's socket on the first, the
+    /// boss's turn on the second, one link bus between them.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_crew_call_from_another_replica_reaches_the_engine_through_its_holder() {
+        use crate::boss_links::route::{LinkBus, LinkCall, LocalLinks, Unreached};
+        let bus: Arc<dyn LinkBus> = Arc::new(LocalLinks::default());
+        let store = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let hub = hub_with(on(), Some(crate::boss::Bosses::local(store))).await;
+        hub.fx.state.uplinks.carry_over(Arc::clone(&bus));
+        let other = fixture_with_devices(true).0.state;
+        other.uplinks.carry_over(Arc::clone(&bus));
+        other.uplinks.set_timing(Timing {
+            hello_within: std::time::Duration::from_millis(500),
+            call_within: std::time::Duration::from_secs(5),
+            ping_every: std::time::Duration::from_secs(30),
+            resend_within: std::time::Duration::from_secs(30),
+        });
+        let (sam, device, _) = hub.sam();
+        let devbox = key();
+        let acme = links::mint(
+            hub.state(),
+            sam.id,
+            &device.id,
+            &request(&devbox, "acme", "devbox"),
+        )
+        .unwrap();
+        let link = acme.link.link_id;
+        let call = |person: Uuid| LinkCall {
+            id: Uuid::new_v4(),
+            link,
+            person,
+            agent: "allan".into(),
+            group_key: acme.link.group_key.clone(),
+            tool: "crew.overview".into(),
+            input: json!({}),
+        };
+        assert_eq!(
+            other.uplinks.reach(&other, call(sam.id)).await,
+            Err(Unreached::Offline),
+            "no replica holds it yet"
+        );
+        let addr = serve(&hub).await;
+        let mut s = connect(addr, "", &acme.plaintext, Some("1")).await.unwrap();
+        let ch = next(&mut s).await.unwrap();
+        let held = Held {
+            token: &acme.plaintext,
+            token_id: acme.record.id,
+            key: &devbox,
+            engine_id: "devbox",
+        };
+        send(&mut s, hello(&ch, "devbox", &[held])).await;
+        assert_eq!(next(&mut s).await.unwrap()["type"], "ready");
+        assert!(
+            !other.uplinks.connected(link),
+            "the socket is the first replica's"
+        );
+
+        let asked = {
+            let (other, call) = (Arc::clone(&other), call(sam.id));
+            tokio::spawn(async move { other.uplinks.reach(&other, call).await })
+        };
+        let down = next(&mut s).await.unwrap();
+        assert_eq!(down["type"], "call");
+        assert_eq!(down["tool"], "crew.overview");
+        send(
+            &mut s,
+            json!({"type": "result", "callId": down["callId"], "status": "ok", "body": {"sessions": "[]"}}),
+        )
+        .await;
+        let answered = asked.await.unwrap().unwrap().unwrap();
+        assert_eq!(answered["body"]["sessions"], "[]");
+
+        // Bound to whose link it is: another person's call isn't sent.
+        let stranger = other.uplinks.reach(&other, call(Uuid::new_v4())).await;
+        assert!(matches!(stranger, Ok(Err(_))), "{stranger:?}");
+
+        // Gone, it is reached nowhere: said so, not waited on.
+        drop(s);
+        for _ in 0..50 {
+            if !hub.fx.state.uplinks.connected(link) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            other.uplinks.reach(&other, call(sam.id)).await,
+            Err(Unreached::Offline)
+        );
     }
 }

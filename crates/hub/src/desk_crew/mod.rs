@@ -1068,6 +1068,11 @@ impl CrewHub {
         self.state.registry.all_services()
     }
 
+    /// The hub's agent `agent`, while it serves.
+    pub(crate) fn service(&self, agent: &str) -> Option<Arc<AgentService>> {
+        self.state.registry.get(agent)
+    }
+
     /// `service`'s `[oversight]` as its config.toml says now; off when there
     /// is none. One that can't be read (empty, half-written, invalid) is
     /// never kept: what was last read stands until it can be.

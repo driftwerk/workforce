@@ -19,6 +19,18 @@ use crate::hub_core::subscriptions::CliKind;
 #[derive(Default)]
 pub struct MemoryBossStore {
     rows: Mutex<Rows>,
+    /// How many records from now on fail, as a store that can't be
+    /// written to would.
+    #[cfg(test)]
+    failing: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl MemoryBossStore {
+    /// Fails the next `n` records.
+    pub(crate) fn fail_records(&self, n: usize) {
+        self.failing.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -389,6 +401,16 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering;
+            let failing = self
+                .failing
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if failing.is_ok() {
+                eyre::bail!("the store can't be written to");
+            }
+        }
         self.rows.lock().record(notice)
     }
 

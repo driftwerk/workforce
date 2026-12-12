@@ -390,8 +390,15 @@ const PICTURE_BODY_LIMIT: usize = crate::pictures::MAX_BYTES + 64 * 1024;
 pub fn router(state: Arc<GatewayState>) -> Router {
     // The boss tools of this hub's turns call its uplinks.
     crate::boss_links::tools::serve_for(&state);
-    // And what happens in their groups wakes them.
+    // Calls for links held on another replica go over the hub's bus.
+    state
+        .uplinks
+        .carry_over(crate::boss_links::route::of_hub(state.nats.clone()));
+    // And what happens in their groups wakes them, or, for a boss that runs
+    // each as one conversation, is kept for its turns here.
     crate::boss_links::wake::start(&state);
+    #[cfg(feature = "postgres")]
+    crate::boss::remote::start(&state);
     // Requests handed to a person's Desk that it never took are told.
     crate::desk_knows::handed::start(&state);
     let app = Router::new()
