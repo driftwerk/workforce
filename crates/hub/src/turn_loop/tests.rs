@@ -2877,3 +2877,118 @@ async fn only_the_persons_own_words_run_a_command() {
     assert!(answer.contains("Stored secret `bank_key`"), "{answer}");
     assert!(kept("desk:theirs").is_some());
 }
+
+/// A summariser that, asked while `interrupting`, saves the person's next
+/// words into the session first, as a turn on another replica would.
+struct Interrupting {
+    sessions: std::sync::Arc<dyn workforce_common::session::SessionStore>,
+    session_id: String,
+    interrupting: bool,
+}
+
+#[async_trait::async_trait]
+impl workforce_agent::llm::provider::LlmProvider for Interrupting {
+    async fn create_message(
+        &self,
+        _: Option<&str>,
+        _: &[LlmMessage],
+        _: &[workforce_agent::llm::types::LlmToolDef],
+        _: Option<&str>,
+        _: Option<u32>,
+        _: bool,
+    ) -> eyre::Result<workforce_agent::llm::types::LlmResponse> {
+        if self.interrupting {
+            let mut session = self.sessions.get(&self.session_id)?.unwrap();
+            if !session.messages.iter().any(|m| m.content == INTERRUPTION) {
+                session.add_user_message(INTERRUPTION, None);
+                self.sessions.save(&session)?;
+            }
+        }
+        Ok(workforce_agent::llm::types::LlmResponse {
+            content: vec![workforce_agent::llm::types::ContentBlock::Text {
+                text: "Ticket 3 merged; the export waits on CI. ".repeat(60),
+            }],
+            stop_reason: workforce_agent::llm::types::StopReason::EndTurn,
+            usage: workforce_agent::llm::types::TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                ..Default::default()
+            },
+            model: "mock".into(),
+        })
+    }
+}
+
+const INTERRUPTION: &str = "PR #618 is green.";
+
+/// The session a [`super::Compactor`] left, compacting one well past its
+/// threshold, and how many files its memory flush wrote.
+async fn compacted_by_compactor(interrupting: bool) -> (Session, usize) {
+    fn files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|e| match e.path().is_dir() {
+                    true => files(&e.path()),
+                    false => 1,
+                })
+                .sum()
+        })
+    }
+    let sessions: std::sync::Arc<dyn workforce_common::session::SessionStore> =
+        std::sync::Arc::new(workforce_common::session::InMemorySessionStore::new());
+    let mut session = Session::new("web", "u", "allan");
+    for i in 0..40 {
+        session.add_user_message(&format!("Step {i}: {}", "word ".repeat(400)), None);
+        session.add_assistant_message(&format!("Done step {i}."), 5);
+    }
+    sessions.save(&session).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let compactor = super::Compactor {
+        sessions: std::sync::Arc::clone(&sessions),
+        llm: std::sync::Arc::new(Interrupting {
+            sessions: std::sync::Arc::clone(&sessions),
+            session_id: session.id.clone(),
+            interrupting,
+        }),
+        workspace: workspace.path().to_path_buf(),
+        memory_store: None,
+        agent_id: workforce_core::types::AgentId::new("allan"),
+        cost_tracker: std::sync::Arc::new(workforce_common::cost::CostTracker::new()),
+    };
+    let config = workforce_common::session::CompactionConfig {
+        max_context_tokens: 20_000,
+        compaction_threshold: 0.5,
+        keep_recent_messages: 4,
+        ..Default::default()
+    };
+    compactor
+        .compact(
+            &session.id,
+            config,
+            None,
+            workforce_common::session::ReservedContext::default(),
+        )
+        .await;
+    (
+        sessions.get(&session.id).unwrap().unwrap(),
+        files(workspace.path()),
+    )
+}
+
+#[tokio::test]
+async fn a_compaction_apart_from_a_turn_saves_only_over_what_it_read() {
+    let (kept, flushed) = compacted_by_compactor(false).await;
+    assert!(kept.messages.iter().any(|m| m.is_compaction_summary()));
+    assert!(kept.messages.len() < 80);
+    assert!(flushed > 0, "its flush written once it was saved");
+
+    let (moved_on, flushed) = compacted_by_compactor(true).await;
+    assert!(!moved_on.messages.iter().any(|m| m.is_compaction_summary()));
+    assert_eq!(moved_on.messages.len(), 81, "nothing lost");
+    assert_eq!(
+        moved_on.messages.last().map(|m| m.content.as_str()),
+        Some(INTERRUPTION)
+    );
+    assert_eq!(flushed, 0, "nothing flushed for a compaction never saved");
+}

@@ -3876,8 +3876,8 @@ pub(crate) async fn process_admitted(
     let reserved = runner
         .reserved_context_for(&resolved_model)
         .with_prompt_tokens(estimate_tokens(&turn_prompt.turn_context));
-    let needs_compaction = session.needs_compaction(&model_aware_config, reserved);
-    let needs_urgent = session.must_compact_now(&model_aware_config, reserved);
+    let needs_compaction = session.compacts_on_turn(&model_aware_config, reserved);
+    let needs_urgent = session.needs_urgent_compaction(&model_aware_config, reserved);
 
     if needs_compaction {
         let memory_writer = crate::notes_tool::memory_writer(service, &session);
@@ -4258,7 +4258,7 @@ pub(crate) async fn process_admitted(
     }
 
     // Fire-and-forget background compaction if deferred
-    if needs_compaction && !needs_urgent && !session.compacts_when_idle() {
+    if needs_compaction && !needs_urgent {
         let compactor = Compactor::of(service);
         let (session_id, config, model) = (
             session.id.clone(),
@@ -5491,9 +5491,9 @@ pub(crate) async fn stream_admitted(
     let reserved = runner
         .reserved_context_for(&resolved_model)
         .with_prompt_tokens(estimate_tokens(&turn_prompt.turn_context));
-    let needs_compaction = session.needs_compaction(&model_aware_config, reserved);
-    let needs_urgent = session.must_compact_now(&model_aware_config, reserved);
-    let deferred_compaction = needs_compaction && !needs_urgent && !session.compacts_when_idle();
+    let needs_compaction = session.compacts_on_turn(&model_aware_config, reserved);
+    let needs_urgent = session.needs_urgent_compaction(&model_aware_config, reserved);
+    let deferred_compaction = needs_compaction && !needs_urgent;
 
     // Checkpoint before the longest setup phase: urgent compaction can run
     // for tens of seconds and an interrupted turn must not burn it.

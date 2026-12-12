@@ -5,6 +5,8 @@
 //! replica gives it.
 
 use eyre::{eyre, Result};
+use unicode_properties::UnicodeEmoji;
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeliveryKind, DeskMark};
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
@@ -15,6 +17,9 @@ use super::store::{BossStore, Notice, NoticeKind, NoticeState};
 /// The most characters a reaction's emoji takes: one emoji, however many
 /// code points make it.
 const REACTION_CHARS: usize = 16;
+
+/// What encloses a digit, `#` or `*` as a keycap emoji.
+const KEYCAP: char = '\u{20E3}';
 
 /// How far back the person's words a running turn was given are looked for.
 const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
@@ -81,14 +86,18 @@ fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
     }
 }
 
-/// Whether `text` is one emoji, as a reaction is: no letters, digits,
-/// spaces or other plain text.
+/// Whether `text` is one emoji, as a reaction is: one character as it is
+/// shown, made only of emoji and the parts that join them (a skin tone, a
+/// joiner, a keycap), with no letters and something beyond plain text.
 pub(crate) fn is_emoji(text: &str) -> bool {
-    !text.is_empty()
-        && text.chars().count() <= REACTION_CHARS
+    text.chars().count() <= REACTION_CHARS
+        && text.graphemes(true).count() == 1
         && text
             .chars()
-            .all(|c| !c.is_ascii() && !c.is_whitespace() && !c.is_alphanumeric())
+            .all(|c| c.is_emoji_char_or_emoji_component() && !c.is_alphabetic())
+        && text
+            .chars()
+            .any(|c| (c.is_emoji_char() && !c.is_ascii()) || c == KEYCAP)
 }
 
 /// Keeps `emoji`, the boss's reaction, on the person's message conversation

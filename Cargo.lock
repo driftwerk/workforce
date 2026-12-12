@@ -12213,6 +12213,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
+ "unicode-properties",
+ "unicode-segmentation",
  "url",
  "uuid",
  "vellev-client",

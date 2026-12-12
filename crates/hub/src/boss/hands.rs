@@ -119,8 +119,9 @@ impl HubHands {
 
 /// Compacts `c`, its session `found` with the service it is of, once it
 /// has grown past [`IDLE_SHARE`] of its model's window, under a claim of its
-/// own: a turn that comes meanwhile runs at once, and the compaction,
-/// finding the session moved on, gives way.
+/// own and on its person's plan, as their turns are: a turn that comes
+/// meanwhile runs at once, and the compaction, finding the session moved
+/// on, gives way.
 pub(crate) async fn compact_idle(found: Result<(Arc<AgentService>, Session)>, c: &Conversation) {
     if let Err(e) = compacted(found, c).await {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "an idle boss conversation couldn't be compacted");
@@ -139,13 +140,18 @@ async fn compacted(found: Result<(Arc<AgentService>, Session)>, c: &Conversation
     if !session.needs_compaction(&config, reserved) {
         return Ok(());
     }
+    if crate::shutdown::in_progress() {
+        return Ok(());
+    }
     let key = conversation::compaction_key(c.id);
     let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &key)? else {
         return Ok(());
     };
-    Compactor::of(&service)
-        .compact(&session.id, config, Some(model), reserved)
-        .await;
+    crate::user_config::billed_to(
+        c.key.person.parse().ok(),
+        Compactor::of(&service).compact(&session.id, config, Some(model), reserved),
+    )
+    .await;
     Ok(())
 }
 
