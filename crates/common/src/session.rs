@@ -2164,21 +2164,6 @@ impl Session {
         self.compaction_pressure_tokens(reserved) > config.trigger_threshold()
     }
 
-    /// Whether a turn compacts this session, before its call or after it:
-    /// past the threshold, and never one compacted while idle
-    /// ([`Session::compacts_when_idle`]), whose person's turn never waits on
-    /// a compaction. A prompt that outgrew its window meanwhile is trimmed by
-    /// the runner as the call overflows.
-    pub fn compacts_on_turn(&self, config: &CompactionConfig, reserved: ReservedContext) -> bool {
-        !self.compacts_when_idle() && self.needs_compaction(config, reserved)
-    }
-
-    /// Whether this session is compacted between its turns, never on one:
-    /// a boss's conversation, whose runner compacts it once it goes idle.
-    pub fn compacts_when_idle(&self) -> bool {
-        self.is_boss_conversation()
-    }
-
     /// Check whether compaction is urgently needed (near the hard context limit).
     /// When true, compaction must run synchronously before the LLM call.
     pub fn needs_urgent_compaction(
@@ -10682,29 +10667,6 @@ mod tests {
             response_reservation_tokens: 8_192,
         };
         assert!(session.needs_compaction(&config, reserved));
-    }
-
-    #[test]
-    fn a_boss_conversation_is_never_compacted_on_a_turn() {
-        let config = config_with_max(100_000);
-        let boss = |tokens: u32| {
-            let mut session = session_with_message_tokens(tokens);
-            session.metadata = serde_json::json!({ (BOSS_KEY): { "runtime": "conversation" } });
-            session
-        };
-        let reserved = ReservedContext::default();
-
-        assert!(session_with_message_tokens(90_000).compacts_on_turn(&config, reserved));
-        assert!(!session_with_message_tokens(1).compacts_on_turn(&config, reserved));
-        for tokens in [90_000, 101_000] {
-            assert!(boss(tokens).needs_compaction(&config, reserved));
-            assert!(
-                !boss(tokens).compacts_on_turn(&config, reserved),
-                "left for when it is idle at {tokens}"
-            );
-        }
-        assert!(boss(1).compacts_when_idle());
-        assert!(!session_with_message_tokens(1).compacts_when_idle());
     }
 
     #[test]

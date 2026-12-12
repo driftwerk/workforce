@@ -715,8 +715,14 @@ impl CrewHub {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reaction wasn't kept");
                 "Not reacted: Desk couldn't keep it just now; try again in a moment.".to_string()
             })?;
-        let Some((row, new)) = reacted else {
-            return Err("Not reacted: the person wrote nothing in this turn to react to.".into());
+        let (row, new) = match reacted {
+            crate::boss::dm::Reacted::Kept(row, new) => (row, new),
+            crate::boss::dm::Reacted::NothingGiven => {
+                return Err("Not reacted: the person wrote nothing in this turn to react to.".into())
+            }
+            crate::boss::dm::Reacted::InSlack => {
+                return Err("Not reacted: they wrote in Slack, which shows no reaction; answer them with crew.tell_person.".into())
+            }
         };
         if new {
             let target =

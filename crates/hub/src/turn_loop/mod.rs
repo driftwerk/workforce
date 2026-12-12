@@ -3876,7 +3876,11 @@ pub(crate) async fn process_admitted(
     let reserved = runner
         .reserved_context_for(&resolved_model)
         .with_prompt_tokens(estimate_tokens(&turn_prompt.turn_context));
-    let needs_compaction = session.compacts_on_turn(&model_aware_config, reserved);
+    // A boss conversation's round never waits on a compaction: its runner
+    // compacts it while idle, and a prompt past its window is trimmed as the
+    // call overflows.
+    let needs_compaction =
+        !crate::boss::hands::in_round() && session.needs_compaction(&model_aware_config, reserved);
     let needs_urgent = session.needs_urgent_compaction(&model_aware_config, reserved);
 
     if needs_compaction {
@@ -5491,7 +5495,11 @@ pub(crate) async fn stream_admitted(
     let reserved = runner
         .reserved_context_for(&resolved_model)
         .with_prompt_tokens(estimate_tokens(&turn_prompt.turn_context));
-    let needs_compaction = session.compacts_on_turn(&model_aware_config, reserved);
+    // A boss conversation's round never waits on a compaction: its runner
+    // compacts it while idle, and a prompt past its window is trimmed as the
+    // call overflows.
+    let needs_compaction =
+        !crate::boss::hands::in_round() && session.needs_compaction(&model_aware_config, reserved);
     let needs_urgent = session.needs_urgent_compaction(&model_aware_config, reserved);
     let deferred_compaction = needs_compaction && !needs_urgent;
 

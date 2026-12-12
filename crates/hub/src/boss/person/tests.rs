@@ -167,20 +167,20 @@ async fn a_message_sent_mid_turn_is_kept_once_beside_the_turns_reply() {
     .await;
 }
 
-#[tokio::test]
-async fn a_reaction_is_kept_once_on_the_row_of_the_words_its_turn_was_given() {
-    let sessions = InMemorySessionStore::new();
-    let (bosses, c) = dm(&sessions).await;
-    let store = bosses.store.as_ref();
-    let react = || crate::boss::dm::react(store, &sessions, c.id, "👍");
-    assert!(
-        react().await.unwrap().is_none(),
-        "nothing given to react to"
-    );
-
-    take(&bosses, &sessions, &c, words("m-1", "ok thanks"))
+/// What becomes of a 👍 the running turn of `c` reacts with.
+async fn reacted(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+) -> crate::boss::dm::Reacted {
+    crate::boss::dm::react(bosses.store.as_ref(), sessions, c.id, "👍")
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// Gives the turn of `c` everything pending.
+async fn give_pending(bosses: &Bosses, c: &Conversation) {
+    let store = bosses.store.as_ref();
     let given: Vec<i64> = store
         .pending(c.id, 10)
         .await
@@ -189,12 +189,29 @@ async fn a_reaction_is_kept_once_on_the_row_of_the_words_its_turn_was_given() {
         .map(|n| n.seq)
         .collect();
     store.give(c.id, &given, "t1").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reaction_is_kept_once_on_the_row_of_the_words_its_turn_was_given() {
+    use crate::boss::dm::Reacted;
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    assert!(
+        matches!(reacted(&bosses, &sessions, &c).await, Reacted::NothingGiven),
+        "nothing given to react to"
+    );
+
+    take(&bosses, &sessions, &c, words("m-1", "ok thanks"))
+        .await
+        .unwrap();
+    give_pending(&bosses, &c).await;
     take(&bosses, &sessions, &c, words("m-2", "one more thing"))
         .await
         .unwrap();
 
-    let (row, new) = react().await.unwrap().unwrap();
-    assert!(new);
+    let Reacted::Kept(row, true) = reacted(&bosses, &sessions, &c).await else {
+        panic!("a new reaction kept");
+    };
     assert_eq!(row.content, "👍");
     assert_eq!(
         row.desk.as_ref().unwrap().reacts_to.as_deref(),
@@ -207,7 +224,38 @@ async fn a_reaction_is_kept_once_on_the_row_of_the_words_its_turn_was_given() {
         .unwrap()
         .is_some());
 
-    let (again, new) = react().await.unwrap().unwrap();
-    assert!(!new);
+    let Reacted::Kept(again, false) = reacted(&bosses, &sessions, &c).await else {
+        panic!("kept once");
+    };
     assert_eq!(again.id, row.id, "kept once");
+}
+
+#[tokio::test]
+async fn words_written_in_slack_are_never_reacted_to() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    take(
+        &bosses,
+        &sessions,
+        &c,
+        Words {
+            via: Via::Slack,
+            ..words("1733990400.000100", "ok thanks")
+        },
+    )
+    .await
+    .unwrap();
+    give_pending(&bosses, &c).await;
+
+    assert!(matches!(
+        reacted(&bosses, &sessions, &c).await,
+        crate::boss::dm::Reacted::InSlack
+    ));
+    assert!(!sessions
+        .get(&c.id.to_string())
+        .unwrap()
+        .unwrap()
+        .messages
+        .iter()
+        .any(|m| m.desk.as_ref().is_some_and(|d| d.reacts_to.is_some())));
 }

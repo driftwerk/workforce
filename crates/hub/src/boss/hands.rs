@@ -117,6 +117,19 @@ impl HubHands {
     }
 }
 
+tokio::task_local! {
+    /// Set over a turn a conversation's runner runs.
+    static ROUND: ();
+}
+
+/// Whether the turn in scope is one a boss conversation's runner runs: its
+/// session is compacted while idle ([`compact_idle`]), never on the turn,
+/// so the person's next word never waits on it. A classic turn in the same
+/// DM, once its boss runs classic again, compacts as any other.
+pub(crate) fn in_round() -> bool {
+    ROUND.try_with(|_| ()).is_ok()
+}
+
 /// Compacts `c`, its session `found` with the service it is of, once it
 /// has grown past [`IDLE_SHARE`] of its model's window, under a claim of its
 /// own and on its person's plan, as their turns are: a turn that comes
@@ -405,7 +418,7 @@ impl Turns {
             seat.free_within,
             crate::shutdown::begun(),
             || {
-                let turn = attempt(self, service, &seat, c, &sid, input);
+                let turn = ROUND.scope((), attempt(self, service, &seat, c, &sid, input));
                 let origin = seat.origin.map(str::to_string);
                 work_use::within(work.clone(), async move {
                     match origin {

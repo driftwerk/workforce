@@ -100,15 +100,26 @@ pub(crate) fn is_emoji(text: &str) -> bool {
             .any(|c| (c.is_emoji_char() && !c.is_ascii()) || c == KEYCAP)
 }
 
+/// What became of a boss's reaction.
+#[derive(Debug)]
+pub(crate) enum Reacted {
+    /// Kept as its row in the DM, and whether it was new there.
+    Kept(Box<SessionMessage>, bool),
+    /// The running turn was given none of the person's words.
+    NothingGiven,
+    /// The words were written in Slack, which shows no reaction of the
+    /// boss's: they are answered in words.
+    InSlack,
+}
+
 /// Keeps `emoji`, the boss's reaction, on the person's message conversation
-/// `conversation`'s running turn was given last, in its DM: the reaction's
-/// row, and whether it was new there. `None` when the turn was given none.
+/// `conversation`'s running turn was given last, in its DM.
 pub(crate) async fn react(
     store: &dyn BossStore,
     sessions: &dyn SessionStore,
     conversation: Uuid,
     emoji: &str,
-) -> Result<Option<(SessionMessage, bool)>> {
+) -> Result<Reacted> {
     let since = store.now().await? - GIVEN_WITHIN;
     let given = store
         .person_words(conversation, since)
@@ -116,15 +127,20 @@ pub(crate) async fn react(
         .into_iter()
         .filter(|n| n.notice.kind == NoticeKind::Person && n.state == NoticeState::Given)
         .max_by_key(|n| n.seq);
-    let Some((_, id)) = given
-        .as_ref()
-        .and_then(|n| Via::of_dedupe(&n.notice.dedupe))
-    else {
-        return Ok(None);
-    };
-    let reaction = reaction(conversation, &row_id(conversation, id), emoji);
-    let new = keep_once(sessions, conversation, &reaction)?;
-    Ok(Some((reaction, new)))
+    Ok(
+        match given
+            .as_ref()
+            .and_then(|n| Via::of_dedupe(&n.notice.dedupe))
+        {
+            None => Reacted::NothingGiven,
+            Some((Via::Slack, _)) => Reacted::InSlack,
+            Some((Via::Desk, id)) => {
+                let reaction = reaction(conversation, &row_id(conversation, id), emoji);
+                let new = keep_once(sessions, conversation, &reaction)?;
+                Reacted::Kept(Box::new(reaction), new)
+            }
+        },
+    )
 }
 
 /// The row of `emoji`, a reaction on the DM's message `on` in conversation
