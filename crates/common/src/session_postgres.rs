@@ -3080,6 +3080,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_compaction_carried_onto_what_was_appended_is_kept() {
+        with_store(|store| async move {
+            crate::session::assert_compaction_carries_contract(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_stale_save_keeps_the_name_and_model_changed_since() {
         with_store(|store| async move {
             crate::session::assert_stale_save_keeps_name_and_model_contract(store.as_ref());

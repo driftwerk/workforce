@@ -528,7 +528,8 @@ async fn a_watch_is_for_one_of_its_own_work_items_and_at_most_fifty_are_open() {
         start(json!({ "minutes": 5, "note": "n", "item_id": other.id }))
             .await
             .unwrap_err()
-            .contains("work items")
+            .contains("is on your work list"),
+        "another conversation's item is never named"
     );
     let started = start(json!({ "minutes": 5, "note": "n", "item_id": mine.id }))
         .await

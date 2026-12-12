@@ -11,7 +11,7 @@ use crate::agent_turn::tests::{claude_first, hub, Hub as Claude, ALICE};
 use crate::agent_turn::AgentTurnRig;
 use crate::boss::store::{Holder, ItemKind, Transcript};
 use crate::boss::transcript::KeptTranscripts;
-use crate::boss::work::WHOLE;
+use crate::boss::work::INDEX;
 use crate::hub_core::subscriptions::CliKind;
 
 /// A boss's conversation with Alice on Claude Code, one turn in, kept in
@@ -132,7 +132,7 @@ async fn a_home_that_lost_the_transcript_is_given_it_back_and_the_turn_resumes_i
         let restored = std::fs::read(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
         assert_eq!(restored, body);
-        assert!(!call.text().contains(WHOLE), "it holds its list");
+        assert!(!call.text().contains(INDEX), "it holds its list");
     })
     .await;
 }
@@ -155,11 +155,11 @@ async fn a_damaged_copy_starts_a_fresh_transcript_given_what_it_is_owed_in_that_
             calls[1].flag("--resume"),
             Some(slot.id.to_string().as_str())
         );
-        assert!(!calls[1].text().contains(WHOLE));
+        assert!(!calls[1].text().contains(INDEX));
         assert!(!calls[2].has("--resume"));
         let fresh = calls[2].text();
         assert!(
-            fresh.contains(WHOLE) && fresh.contains("Ticket B"),
+            fresh.contains(INDEX) && fresh.contains("Ticket B"),
             "{fresh}"
         );
     })

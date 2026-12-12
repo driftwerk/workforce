@@ -138,10 +138,14 @@ mod tests {
             notice(2, NoticeKind::WatchEnd, "PR #618 is green.", 1),
             notice(3, NoticeKind::Person, "Leave the export alone.", 0),
         ];
-        let said = round(Some("[Your work list, whole]"), &batch, chrono_tz::UTC);
+        let said = round(
+            Some("[Your work list's open items]"),
+            &batch,
+            chrono_tz::UTC,
+        );
         assert!(said.starts_with(CHECK_IN), "{said}");
         let (list, notices) = (
-            said.find("[Your work list, whole]").unwrap(),
+            said.find("[Your work list's open items]").unwrap(),
             said.find(HEAD).unwrap(),
         );
         assert!(list < notices, "the list comes before the notices");

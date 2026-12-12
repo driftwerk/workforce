@@ -33,6 +33,9 @@ const DUE_PER_SWEEP: usize = 100;
 /// between tries.
 pub(crate) const SAY_FAILING_AT: i32 = 3;
 const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
+/// How much of each open watch's note is given again; crew.watches reads
+/// it whole.
+const NOTE_SHOWN: usize = 300;
 
 /// The hub's side of a conversation's turns: who its boss is now, the
 /// claim that keeps its turns one at a time across the fleet, and the
@@ -341,7 +344,7 @@ impl Runner {
         let mark = self.hands.context(c).await?;
         let owed = c.reseed || self.hands.kept_context(c).await?.as_ref() != Some(&mark);
         let regiven = match owed {
-            true => Some(owed_whole(store, c.id, self.hands.timezone()).await?),
+            true => Some(owed_again(store, c.id, self.hands.timezone()).await?),
             false => None,
         };
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
@@ -486,10 +489,10 @@ impl Runner {
     }
 }
 
-/// What is owed whole to a round of `conversation` when its context
-/// started over: the work list and the open watches, their times read in
-/// `tz`.
-pub(crate) async fn owed_whole(
+/// What is owed again to a round of `conversation` when its context
+/// started over: the index of its work list and its open watches, their
+/// times read in `tz`.
+pub(crate) async fn owed_again(
     store: &dyn BossStore,
     conversation: Uuid,
     tz: Tz,
@@ -506,7 +509,7 @@ pub(crate) async fn owed_whole(
                     super::watch::what(w),
                     w.id,
                     w.expires_at.with_timezone(&tz).format("%Y-%m-%d %H:%M"),
-                    w.note
+                    work::clip(&w.note, NOTE_SHOWN)
                 )
             })
             .collect::<Vec<_>>()

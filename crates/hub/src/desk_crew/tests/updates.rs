@@ -1113,3 +1113,31 @@ async fn an_update_reads_the_decisions_only_once_those_timed_before_it_are_writt
     })
     .await;
 }
+
+/// A look a test waits for while the loop's own look holds the boss's
+/// update waits its turn, rather than returning with nothing begun: what
+/// a session does after it is news, never before the gathering began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_waited_for_waits_its_turn_behind_the_loops_own() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        crew.updating.lock().insert("desk".to_string());
+        let look = tokio::spawn({
+            let crew = Arc::clone(&crew);
+            async move { crew.look_at_updates().await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!look.is_finished(), "it waits for the loop's look");
+        crew.updating.lock().remove("desk");
+        look.await.unwrap();
+        let looked = chrono::Utc::now();
+        let state = d
+            .store()
+            .update_state("desk", looked + chrono::Duration::days(1))
+            .await
+            .unwrap();
+        assert!(state.since <= looked, "{} > {looked}", state.since);
+    })
+    .await;
+}

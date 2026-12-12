@@ -99,12 +99,12 @@ pub(super) async fn a_goal_is_kept_to_its_end(store: Arc<dyn BossStore>) {
     let (ok, said) = call(
         &store,
         &c,
-        json!({ "action": "update", "id": a.id.to_string(), "state": "doing", "holder": format!("session:{session}"), "pr": "driftwerk/workforce#10" }),
+        json!({ "action": "update", "id": handle(a.id), "state": "doing", "holder": format!("session:{session}"), "pr": "driftwerk/workforce#10" }),
     )
     .await;
     assert!(
         ok && said.contains(&format!("held by session {session}")),
-        "{said}"
+        "an item is named by its handle: {said}"
     );
 
     let (ok, said) = call(&store, &c, json!({ "action": "list" })).await;
@@ -166,6 +166,25 @@ pub(super) async fn a_goal_is_kept_to_its_end(store: Arc<dyn BossStore>) {
     assert!(
         ok && said.contains("“A” [done]") && said.contains("shown by: PR #10 merged"),
         "a goal's closed task shows beside the rest: {said}"
+    );
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "list", "id": handle(goal.id) }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    let at = |t: &str| said.find(t).unwrap_or_else(|| panic!("{t}: {said}"));
+    assert!(
+        at("- “Ship A, B and C in order”") < at("Merge each when green.")
+            && at("Merge each when green.") < at("  - “A” [done]")
+            && at("  - “A” [done]") < at("  - “B” [open]"),
+        "the goal read whole by its handle, with its closed task: {said}"
+    );
+    let (ok, said) = call(&store, &c, json!({ "action": "list", "id": handle(b.id) })).await;
+    assert!(
+        ok && said.contains("“B” [open]") && !said.contains("“A”") && !said.contains("“Ship"),
+        "one item, without the rest: {said}"
     );
 
     let (ok, said) = call(
@@ -247,7 +266,7 @@ pub(super) async fn what_is_refused_is_said(store: Arc<dyn BossStore>) {
             json!({ "action": "update", "id": goal.id.to_string() }),
             "Say what changes",
         ),
-        (json!({ "action": "update", "id": "seven" }), "is an id"),
+        (json!({ "action": "update", "id": "seven" }), "its handle"),
         (
             json!({ "action": "update", "id": goal.id.to_string(), "parent": task.id.to_string() }),
             "under itself",
@@ -516,7 +535,7 @@ async fn told_due(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
         .told
 }
 
-pub(super) async fn the_list_is_given_again_whole(store: Arc<dyn BossStore>) {
+pub(super) async fn the_list_is_given_again_as_an_index(store: Arc<dyn BossStore>) {
     let c = conversation(store.as_ref()).await;
     let (ok, _) = call(&store, &c, json!({ "action": "add", "kind": "goal", "title": "G", "tasks": [{ "title": "A" }, { "title": "B" }] })).await;
     assert!(ok);
@@ -537,22 +556,20 @@ pub(super) async fn the_list_is_given_again_whole(store: Arc<dyn BossStore>) {
     )
     .await;
 
-    assert_eq!(
-        regive(store.as_ref(), &c).await.unwrap(),
-        None,
-        "nothing owed"
-    );
-    store.set_reseed(c.id, true).await.unwrap();
-    let c = store.conversation(c.id).await.unwrap().unwrap();
-    let block = regive(store.as_ref(), &c).await.unwrap().expect("owed");
-    assert!(block.starts_with("[Your work list, whole"), "{block}");
-    for shown in ["“G” [open] goal", "“A” [done] task", "“B” [open] task"] {
-        assert!(block.contains(shown), "{shown}: {block}");
+    let block = regiven(&store.items(c.id, false).await.unwrap());
+    assert!(block.starts_with(INDEX), "{block}");
+    let goal = titled(store.as_ref(), &c, "G").await;
+    let b = titled(store.as_ref(), &c, "B").await;
+    for shown in [
+        format!("- {} [open] G · you · 1 closed", handle(goal.id)),
+        format!("  - {} [open] B · you", handle(b.id)),
+        "1 closed item under no open item".to_string(),
+    ] {
+        assert!(block.contains(&shown), "{shown}: {block}");
     }
-    assert!(!block.contains("Gone"), "{block}");
     assert!(
-        store.conversation(c.id).await.unwrap().unwrap().reseed,
-        "owed until the round that carries it is kept"
+        !block.contains(&handle(a.id)) && !block.contains("Gone") && !block.contains("[done]"),
+        "never a closed item: {block}"
     );
 }
 
@@ -566,7 +583,7 @@ fn a_tree_keeps_its_order_and_an_orphan_stands_at_the_top() {
         ..item(c, "first", Some(goal.id), 0)
     };
     let orphan = item(c, "orphan", Some(Uuid::new_v4()), 0);
-    let shown = render(&[goal.clone(), first, second, orphan]);
+    let shown = render(&[goal.clone(), first, second, orphan], SHOWN_MAX).join("\n");
     let lines: Vec<&str> = shown.lines().collect();
     assert!(lines[0].starts_with("- “goal”"), "{shown}");
     assert!(lines[1].starts_with("  - “first”"), "{shown}");
@@ -602,7 +619,7 @@ fn an_open_goal_shows_only_its_latest_closed_items() {
         state: ItemState::Done,
         ..item(c, "long", None, 0)
     };
-    assert!(render(&[long]).chars().count() < 3 * SHOWN_MAX);
+    assert!(render(&[long], SHOWN_MAX).concat().chars().count() < 3 * SHOWN_MAX);
 }
 
 #[test]
@@ -763,7 +780,7 @@ mod memory {
         a_goal_is_kept_to_its_end,
         what_is_refused_is_said,
         a_due_item_comes_back_once,
-        the_list_is_given_again_whole
+        the_list_is_given_again_as_an_index
     );
 }
 
@@ -791,7 +808,7 @@ mod postgres {
             a_goal_is_kept_to_its_end(Arc::clone(&store)).await;
             what_is_refused_is_said(Arc::clone(&store)).await;
             a_due_item_comes_back_once(Arc::clone(&store)).await;
-            the_list_is_given_again_whole(store).await;
+            the_list_is_given_again_as_an_index(store).await;
             reached.store(true, Ordering::SeqCst);
         })
         .await;
@@ -939,11 +956,9 @@ mod postgres {
             assert!(!items.iter().any(|i| i.title == "Not this boss's"));
             let c = store.conversation(c.id).await.unwrap().unwrap();
             assert!(c.reseed, "the list is owed whole to its first turn");
-            assert!(regive(&store, &c)
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("Make the suite green"));
+            assert!(
+                regiven(&store.items(c.id, false).await.unwrap()).contains("Make the suite green")
+            );
 
             store.set_reseed(c.id, false).await.unwrap();
             assert_eq!(import(&store, &c, &classic).await.unwrap(), 0, "once");
@@ -1000,4 +1015,198 @@ mod postgres {
         assert_eq!(one[0].detail, "Rebase\nthen push");
         assert_ne!(work_of(Uuid::new_v4(), &classic, now)[0].id, one[0].id);
     }
+}
+
+/// Kingsley's list on 12 Dec: 25 goals of 14 tasks each, half of them
+/// closed, so 200 open and 175 closed; every text at its limit when
+/// `at_limits`.
+fn sized_list(at_limits: bool) -> Vec<WorkItem> {
+    let c = Uuid::new_v4();
+    let now = Utc::now().trunc_subsecs(6);
+    let said = |typical: &str, max: usize| match at_limits {
+        true => "w".repeat(max),
+        false => typical.to_string(),
+    };
+    (0..25)
+        .flat_map(|g| {
+            let goal = WorkItem {
+                kind: ItemKind::Goal,
+                title: said(
+                    &format!("Ship the export pipeline rework, phase {g}, and its docs"),
+                    TITLE_MAX,
+                ),
+                detail: said(
+                    "Kingsley asked for it in order, merged when green, one ticket at a time.",
+                    TEXT_MAX,
+                ),
+                state: ItemState::Doing,
+                ..item(c, "", None, g)
+            };
+            let tasks = (0..14).map(move |t| {
+                let closed = t < 7;
+                WorkItem {
+                    title: said(
+                        &format!(
+                            "DW-{} make the export write its rows in batches of {t}",
+                            900 + g * 14 + t
+                        ),
+                        TITLE_MAX,
+                    ),
+                    detail: said(
+                        "The session holds the branch; CI runs the full suite; Kingsley reviews.",
+                        TEXT_MAX,
+                    ),
+                    state: match closed {
+                        true => ItemState::Done,
+                        false => ItemState::Waiting,
+                    },
+                    holder: match (at_limits, t % 3) {
+                        (true, _) => Holder::Outside("o".repeat(REF_MAX)),
+                        (false, 0) => Holder::Session(Uuid::new_v4()),
+                        (false, 1) => Holder::Person,
+                        _ => Holder::Boss,
+                    },
+                    ticket: Some(said(&format!("DW-{}", 900 + g * 14 + t), REF_MAX)),
+                    pr: Some(said(&format!("driftwerk/workforce#{}", 600 + t), REF_MAX)),
+                    waits_on: (!closed)
+                        .then(|| said("CI on the PR, then Kingsley's word", WAITS_MAX)),
+                    evidence: closed
+                        .then(|| said("driftwerk/workforce#612 merged, CI green", TEXT_MAX)),
+                    done_at: closed.then_some(now),
+                    ..item(c, "", Some(goal.id), t)
+                }
+            });
+            std::iter::once(goal.clone())
+                .chain(tasks)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn a_full_list_is_given_again_as_a_bounded_index_of_its_open_items() {
+    for at_limits in [false, true] {
+        let items = sized_list(at_limits);
+        let given = regiven(&items);
+        let tokens = workforce_common::session::estimate_tokens(&given);
+        assert!(
+            given.chars().count() <= INDEX_CHARS && tokens <= 8_000,
+            "{} characters, {tokens} tokens",
+            given.chars().count()
+        );
+        assert!(given.starts_with(INDEX) && given.contains(INDEX_READS));
+        assert!(
+            items
+                .iter()
+                .filter(|i| !i.state.is_open())
+                .all(|i| !given.contains(&handle(i.id))),
+            "never a closed item"
+        );
+        let shown: Vec<&WorkItem> = items
+            .iter()
+            .filter(|i| given.contains(&format!("- {} [", handle(i.id))))
+            .collect();
+        assert!(
+            shown
+                .iter()
+                .all(|i| resolved(&items, &handle(i.id)) == Ok(i.id)),
+            "each handle shown names its item"
+        );
+        assert_eq!(shown.len(), 200, "every open item");
+        assert_eq!(given.matches(" · 7 closed").count(), 25, "{given}");
+        assert!(!given.contains("not shown"));
+        assert_eq!(regiven(&items), given, "the same every time");
+    }
+}
+
+#[test]
+fn an_index_past_its_bounds_is_cut_in_its_order_and_says_how_many_more() {
+    let c = Uuid::new_v4();
+    let many: Vec<WorkItem> = (0..OPEN_MAX as i32 + 50)
+        .map(|n| item(c, &"w".repeat(TITLE_MAX), None, n))
+        .collect();
+    let given = regiven(&many);
+    assert!(given.chars().count() <= INDEX_CHARS);
+    assert!(given.contains(&handle(many[0].id)) && !given.contains(&handle(many[OPEN_MAX].id)));
+    assert!(
+        given.contains("50 more open items not shown: crew.work list reads them."),
+        "{given}"
+    );
+    let entries = || ["one", "two", "three"].map(String::from).to_vec();
+    assert_eq!(
+        cut(entries(), 2, 100),
+        (vec!["one".into(), "two".into()], 1)
+    );
+    assert_eq!(
+        cut(entries(), 9, 8),
+        (vec!["one".into(), "two".into()], 1),
+        "each with its newline"
+    );
+    assert_eq!(cut(entries(), 9, 3), (Vec::<String>::new(), 3));
+}
+
+#[test]
+fn an_index_line_is_one_line_with_its_title_and_holder_cut() {
+    let c = Uuid::new_v4();
+    let long = WorkItem {
+        title: format!("{}\n{}", "t".repeat(100), "u".repeat(99)),
+        holder: Holder::Outside("o".repeat(REF_MAX)),
+        ..item(c, "", None, 0)
+    };
+    let line = indexed(1, &long, Some(3));
+    assert!(!line.contains('\n'), "{line}");
+    assert_eq!(
+        line,
+        format!(
+            "  - {} [open] {}… · {}… · 3 closed",
+            handle(long.id),
+            "t".repeat(INDEX_TITLE - 1),
+            "o".repeat(INDEX_WHO - 1)
+        )
+    );
+    assert!(regiven(&[]).contains("Nothing is open on it."));
+}
+
+#[test]
+fn a_handle_names_the_one_item_whose_id_it_starts() {
+    let c = Uuid::new_v4();
+    let at = |n: u128| WorkItem {
+        id: Uuid::from_u128(n),
+        ..item(c, &format!("item {n}"), None, 0)
+    };
+    let (one, two, three) = (
+        at(0xabcd_0001 << 96),
+        at(0xabcd_0002 << 96),
+        at(0xabcd_0002 << 96 | 1),
+    );
+    let items = [one.clone(), two.clone(), three.clone()];
+    assert_eq!(resolved(&items, &handle(one.id)), Ok(one.id));
+    assert_eq!(resolved(&items, "ABCD0001"), Ok(one.id), "in either case");
+    assert_eq!(resolved(&items, &three.id.to_string()), Ok(three.id));
+    let shared = resolved(&items, &handle(two.id)).unwrap_err();
+    assert!(
+        shared.contains(&two.id.to_string()) && shared.contains(&three.id.to_string()),
+        "{shared}"
+    );
+    assert!(resolved(&items, "ffffffff")
+        .unwrap_err()
+        .contains("No item ffffffff"));
+    assert!(
+        resolved(&items, "abcd").unwrap_err().contains("its handle"),
+        "never less than a handle"
+    );
+    assert!(resolved(&items, "").is_err());
+    assert!(
+        resolved(&items, &one.id.to_string().to_uppercase()) == Ok(one.id),
+        "a whole id in any case"
+    );
+    let crowd: Vec<WorkItem> = (0..AMBIGUOUS_SHOWN as u128 + 5)
+        .map(|n| at(0xabcd_0003 << 96 | n))
+        .collect();
+    let said = resolved(&crowd, &handle(crowd[0].id)).unwrap_err();
+    assert!(
+        said.contains(&format!("{} items", crowd.len()))
+            && said.matches("“item ").count() == AMBIGUOUS_SHOWN,
+        "{said}"
+    );
 }

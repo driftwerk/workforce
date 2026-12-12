@@ -879,11 +879,23 @@ impl CrewHub {
     /// Looks at every boss's update once: sends one written but not yet
     /// gone, starts gathering on news, and sends what is due.
     /// Every boss's update, one after another, waited for: as the loop
-    /// looks, in tests ([`Self::look_at_updates_apart`]).
+    /// looks, in tests ([`Self::look_at_updates_apart`]). A look the loop
+    /// is making holds it back until it can make its own, so what it
+    /// begins has begun once it returns.
     #[cfg(test)]
     pub(crate) async fn look_at_updates(&self) {
         for (service, o) in self.overseers() {
-            self.look_at_update(&service, &o).await;
+            for tried in 0.. {
+                if self.look_at_update(&service, &o).await {
+                    break;
+                }
+                assert!(
+                    tried < 400,
+                    "{} never had a look of its own",
+                    service.agent_id
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
         }
     }
 
@@ -893,16 +905,20 @@ impl CrewHub {
     fn look_at_updates_apart(&self) {
         for (service, o) in self.overseers() {
             let crew = self.me();
-            tokio::spawn(async move { crew.look_at_update(&service, &o).await });
+            tokio::spawn(async move {
+                crew.look_at_update(&service, &o).await;
+            });
         }
     }
 
-    async fn look_at_update(&self, service: &Arc<AgentService>, o: &Oversight) {
+    /// Looks at `service`'s update; false, with nothing done, while
+    /// another look holds it.
+    async fn look_at_update(&self, service: &Arc<AgentService>, o: &Oversight) -> bool {
         let boss = service.agent_id.to_string();
         // One look at a boss's update at a time: a wake-up's check-in may
         // be writing it.
         let Some(_one) = Updating::begin(&self.updating, &boss) else {
-            return;
+            return false;
         };
         // What the person settled in a session themselves is no longer
         // theirs to answer here.
@@ -910,6 +926,7 @@ impl CrewHub {
         if let Err(e) = self.update_of(service, o).await {
             tracing::warn!(agent = %service.agent_id, error = %format!("{e:#}"), "a boss's update failed");
         }
+        true
     }
 
     async fn update_of(&self, service: &Arc<AgentService>, o: &Oversight) -> eyre::Result<()> {
