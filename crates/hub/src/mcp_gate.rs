@@ -731,6 +731,7 @@ impl GatedExecutor {
                             options: workforce_agent::tools::dispatch::options_for_tool(
                                 tools,
                                 name,
+                                input,
                                 held_prompt(
                                     asked.allow_save_allow,
                                     asked.holds,
@@ -951,7 +952,8 @@ impl GatedExecutor {
                 turn.writer.clone(),
             ),
         };
-        let options = workforce_agent::tools::dispatch::options_for_tool(tools, name, options);
+        let options =
+            workforce_agent::tools::dispatch::options_for_tool(tools, name, input, options);
         let reason = asked.reason;
         // With nobody to ask, the model is told why the call needed a
         // person, so it can say so: its guard's reason when that held it.

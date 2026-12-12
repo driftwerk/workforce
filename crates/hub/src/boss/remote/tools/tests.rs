@@ -114,3 +114,93 @@ fn an_engine_not_reached_is_said_in_plain_words() {
     );
     assert!(unreached("devbox", Unreached::Late).starts_with("devbox didn't answer in time"));
 }
+
+fn tool(name: &'static str) -> RemoteTool {
+    RemoteTool {
+        name,
+        state: Weak::new(),
+        store: Arc::new(crate::boss::store::MemoryBossStore::default()),
+        key: super::super::key_of(Uuid::nil(), "allan", "k"),
+        person: Uuid::nil(),
+        group: "Acme".into(),
+        engines: Vec::new(),
+    }
+}
+
+/// With nobody there, exactly the calls a classic boss's wake turn held
+/// wait for the person, as the registry offers them: starting a session,
+/// and resuming or restarting one; nothing else, and nothing at all with
+/// someone there.
+#[test]
+fn a_turn_with_nobody_there_holds_exactly_what_a_classic_wake_turn_held() {
+    use workforce_agent::runner::CURRENT_AUTOMATED_ORIGIN;
+    use workforce_agent::tools::dispatch::options_for_tool;
+    use workforce_agent::tools::registry::ToolRegistry;
+    let calls = [
+        ("crew.start", json!({"on": "devbox", "folder": "/w"}), true),
+        ("crew.control", json!({"action": "resume"}), true),
+        ("crew.control", json!({"action": "restart"}), true),
+        ("crew.control", json!({"action": "stop"}), false),
+        ("crew.control", json!({"action": "interrupt"}), false),
+        ("crew.control", json!({"action": "release"}), false),
+        ("crew.decide", json!({"decision": "allow"}), false),
+        ("crew.send", json!({"message": "hi"}), false),
+        ("crew.sessions", json!({}), false),
+    ];
+    let registry = ToolRegistry::new();
+    for name in NAMES.into_iter().filter(|n| *n != work::NAME) {
+        registry.register(Arc::new(tool(name)));
+    }
+    let asks = |name: &str, input: &Value| {
+        !options_for_tool(
+            &registry,
+            name,
+            input,
+            workforce_core::policy::PermissionPromptOptions::ask(true),
+        )
+        .allow_always
+    };
+    for (name, input, held) in &calls {
+        let away = CURRENT_AUTOMATED_ORIGIN.sync_scope(
+            crate::boss_links::wake::ORIGIN.to_string(),
+            || {
+                (
+                    registry.get(name).unwrap().approval_requirement_for(input),
+                    asks(name, input),
+                )
+            },
+        );
+        assert_eq!(away.0.is_some(), *held, "{name} {input}");
+        assert_eq!(away.1, *held, "{name} {input}");
+        assert_eq!(
+            registry.get(name).unwrap().approval_requirement_for(input),
+            None,
+            "someone there: {name} {input}"
+        );
+    }
+    let said = CURRENT_AUTOMATED_ORIGIN
+        .sync_scope(crate::boss_links::wake::ORIGIN.to_string(), || {
+            tool("crew.control").held(&json!({"action": "resume"}))
+        });
+    assert!(
+        said.unwrap().contains("resume a session from Acme's"),
+        "said in plain words"
+    );
+}
+
+#[test]
+fn a_remote_boss_waits_on_a_time_alone() {
+    let watch = input_schema("crew.watch", &[]);
+    for local in WATCH_LOCAL_ONLY {
+        assert!(watch["properties"].get(local).is_none(), "{local}");
+    }
+    assert!(watch["properties"].get("minutes").is_some());
+    let pr = json!({"repo": "driftwerk/workforce", "number": 642, "note": "n"});
+    let run = json!({"repo": "driftwerk/workforce", "run_id": 7, "note": "n"});
+    let branch = json!({"repo": "driftwerk/workforce", "branch": "b", "note": "n"});
+    for input in [&pr, &run, &branch] {
+        assert!(time_only("crew.watch", input).is_err(), "{input}");
+    }
+    assert!(time_only("crew.watch", &json!({"minutes": 30, "note": "n"})).is_ok());
+    assert!(time_only("crew.watches", &json!({"end": "w"})).is_ok());
+}

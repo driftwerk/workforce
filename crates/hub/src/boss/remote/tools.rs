@@ -14,7 +14,6 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_agent::runner::CURRENT_SESSION_ID;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 
 use crate::boss::store::{BossStore, Conversation};
@@ -50,6 +49,19 @@ const PICKS: [&str; 3] = ["action", "decision", "kind"];
 /// session handed between engines.
 const LOCAL_ONLY: [&str; 7] = [
     "agent_id", "logins", "ticket", "from", "take_on", "to", "account",
+];
+
+/// The fields of a local boss's waits a boss of a Desk elsewhere isn't
+/// offered: a wait on GitHub, read on this hub as the person, is past what
+/// the group's engines show it ([`time_only`]), and a session it is for is
+/// an engine's, not this hub's.
+const WATCH_LOCAL_ONLY: [&str; 6] = [
+    "repo",
+    "number",
+    "until_merged",
+    "run_id",
+    "branch",
+    "session_id",
 ];
 
 /// The tools of the boss `conversation` is, for `person`, its turns run on
@@ -154,6 +166,7 @@ impl RemoteTool {
                 }
             }
             Call::Own(tool, input) => {
+                time_only(tool, &input)?;
                 crate::boss::watch::tool(
                     self.store.as_ref(),
                     &self.key.agent,
@@ -258,15 +271,9 @@ impl RemoteTool {
     /// The conversation whose turn this is, when it is this boss's over
     /// this group.
     async fn conversation(&self) -> Result<Conversation, String> {
-        let session = CURRENT_SESSION_ID
-            .try_with(|s| s.parse::<Uuid>().ok())
-            .ok()
-            .flatten();
-        let found = match session {
-            Some(id) => self.store.conversation(id).await.map_err(unread)?,
-            None => None,
-        };
-        found
+        crate::boss::this_turns(self.store.as_ref())
+            .await
+            .map_err(unread)?
             .filter(|c| c.key == self.key)
             .ok_or_else(|| "Nothing was done: this turn isn't one of your conversation's.".into())
     }
@@ -276,19 +283,42 @@ impl RemoteTool {
             .unwrap_or_else(|| "The person you work for".into())
     }
 
-    /// What a turn with nobody there asks the person before it runs: a
-    /// start, as a classic boss's wake turn does.
-    fn held(&self) -> Option<String> {
+    /// What a turn with nobody there asks the person before `input` runs:
+    /// exactly the calls a classic boss's wake turn asks of them, those that
+    /// start work ([`classic::WAKE_HELD`]).
+    fn held(&self, input: &Value) -> Option<String> {
         let unattended = workforce_agent::runner::CURRENT_AUTOMATED_ORIGIN
             .try_with(|o| o == crate::boss_links::wake::ORIGIN)
             .unwrap_or(false);
-        (unattended && self.name == "crew.start").then(|| {
+        let starting = match call_of(self.name, input) {
+            Ok(Call::Act(call, _)) if classic::WAKE_HELD.contains(&call) => Some(call),
+            _ => None,
+        };
+        starting.filter(|_| unattended).map(|call| {
             format!(
-                "{} wants to start a session from {}'s boss conversation while you're away: it \
-                 starts work, so it runs only if you allow it, this once.",
-                self.key.agent, self.group
+                "{} wants to {} from {}'s boss conversation while you're away: it starts work, \
+                 so it runs only if you allow it, this once.",
+                self.key.agent,
+                plainly(call),
+                self.group
             )
         })
+    }
+}
+
+/// Refuses a wait `tool` would start on anything but a time: GitHub is read
+/// for a wait as the person on this hub, where a classic boss of a Desk
+/// elsewhere never reads it.
+fn time_only(tool: &str, input: &Value) -> Result<(), String> {
+    use crate::boss::{store::WatchKind, watch};
+    match tool == watch::WATCH && watch::asked(input).is_ok_and(|a| a.kind != WatchKind::Time) {
+        true => Err(
+            "Nothing was done: a boss of a Desk elsewhere waits only on a time \
+                     (minutes); the group's engines tell it how their sessions' pull requests \
+                     and runs go."
+                .into(),
+        ),
+        false => Ok(()),
     }
 }
 
@@ -321,6 +351,11 @@ fn input_schema(name: &str, engines: &[String]) -> Value {
     if let Some(props) = s["properties"].as_object_mut() {
         for key in LOCAL_ONLY {
             props.remove(key);
+        }
+        if name == "crew.watch" {
+            for key in WATCH_LOCAL_ONLY {
+                props.remove(key);
+            }
         }
         for key in ["session_id", "subject_id"] {
             if props.contains_key(key) {
@@ -364,7 +399,7 @@ fn describe(name: &str) -> &'static str {
         "crew.send" => "Send a session (session_id: <engine>/<id>) a short message: a check-in, a hint, a correction; with reply_to (a question's message id), your answer to what it asked you. The result says where it stands.",
         "crew.control" => "Act on a session (session_id: <engine>/<id>): stop, interrupt, resume, restart (prompt optional) or release (let the person run it). Its engine decides whether you may.",
         "crew.decide" => "Answer a session's permission request (session_id: <engine>/<id>, approval_id from crew.sessions): allow or deny, with reason. Its engine decides whether you may.",
-        "crew.watch" => "Your background waits: start one on a pull request, a run, a branch or a time (with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
+        "crew.watch" => "Your background waits: start one on a time (minutes from now, with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
         "crew.ask_person" => "Give a question a session asked you to the person (on: the engine it is on; message_id: the question's): say why in reason, offer answers in options, and draft one in draft if you can. For what only they can decide.",
         "crew.tell_person" => "Tell the person something in your conversation with them, in your own words (text): what finished, what you decided, what waits on them.",
         _ => "",
@@ -385,12 +420,8 @@ impl Tool for RemoteTool {
         input_schema(self.name, &self.engines)
     }
 
-    fn approval_requirement(&self) -> Option<String> {
-        self.held()
-    }
-
-    fn approval_notice(&self) -> Option<String> {
-        self.held()
+    fn approval_requirement_for(&self, input: &Value) -> Option<String> {
+        self.held(input)
     }
 
     async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {

@@ -308,12 +308,12 @@ pub(crate) async fn run(
     more: u64,
 ) -> Result<(), String> {
     let (person, agent, group_key) = key;
-    super::links::still_bossed(state, *person, agent, group_key)?;
     // One that runs as one conversation hears of its groups by their
     // notices, never by a wake.
     if super::links::takes_notices(state, agent) {
         return Ok(());
     }
+    super::links::still_bossed(state, *person, agent, group_key)?;
     let person = person.to_string();
     let service = state
         .registry

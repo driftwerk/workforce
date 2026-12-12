@@ -40,11 +40,11 @@
 //! true`): its engine then sends `notice` frames for it instead of `event`
 //! ones, each kept in the conversation's inbox and acked (`notice_ack`) once
 //! kept ([`crate::boss::remote::intake`]). A boss switched either way since
-//! closes the socket at the next ping, for its engine to connect again as
-//! the boss runs now.
+//! closes the socket at its link's next frame, or the next ping, for its
+//! engine to connect again as the boss runs now.
 //!
-//! **Across replicas:** each link a socket proves is held on the link bus
-//! ([`super::route`]) for as long as the socket carries it: a crew call
+//! **Across replicas:** each such link a socket proves is held on the link
+//! bus ([`super::route`]) for as long as the socket carries it: a crew call
 //! from a turn on any replica reaches it there ([`Uplinks::reach`]), and a
 //! link proved on another replica is taken from this one.
 //!
@@ -203,6 +203,9 @@ pub struct Uplinks {
     deciding: parking_lot::Mutex<HashMap<Uuid, Arc<tokio::sync::Semaphore>>>,
     /// Where calls for links held on other replicas go ([`super::route`]).
     bus: std::sync::OnceLock<Arc<dyn LinkBus>>,
+    /// Each boss's `[oversight]` as last read: whether it runs as one
+    /// conversation ([`super::links::converses`]).
+    pub(crate) oversight: crate::desk_crew::OversightReads,
     #[cfg(test)]
     pub(crate) hub: parking_lot::Mutex<Option<String>>,
 }
@@ -596,10 +599,20 @@ impl Uplinks {
         self.bus().ask(&call, within).await
     }
 
-    /// Holds each of `links`, on `socket`, on the link bus: calls for them
-    /// from other replicas reach it, and any other holder lets them go.
+    /// Holds each of `links` on `socket` whose boss runs as one conversation
+    /// on the link bus: calls for them from other replicas reach it, and any
+    /// other holder lets them go. A classic boss's links are reached on
+    /// their own socket alone, as ever.
     async fn hold(state: &Arc<GatewayState>, socket: &Arc<Socket>, links: &HashSet<Uuid>) {
-        for &link in links {
+        let noticing: Vec<Uuid> = {
+            let on = socket.links.lock();
+            links
+                .iter()
+                .copied()
+                .filter(|l| on.get(l).is_some_and(|l| l.notices))
+                .collect()
+        };
+        for link in noticing {
             let holder = Arc::new(SocketHolder {
                 state: Arc::downgrade(state),
                 socket: Arc::downgrade(socket),
@@ -758,6 +771,23 @@ impl Holder for SocketHolder {
             );
         }
     }
+}
+
+/// Whether `link`'s boss, on `socket`, was switched between classic and one
+/// conversation since `ready` told its engine which it runs as.
+fn switched(state: &GatewayState, socket: &Socket, link: Uuid) -> bool {
+    let said = socket
+        .links
+        .lock()
+        .get(&link)
+        .map(|l| (l.notices, l.agent_id.clone()));
+    said.is_some_and(|(notices, agent)| notices != super::links::takes_notices(state, &agent))
+}
+
+/// What closes a socket one of whose bosses was [`switched`], for its
+/// engine to connect again as that boss runs now.
+fn switched_frame() -> Value {
+    json!({"type": "error", "why": "A boss on this uplink changed how it runs: connect again."})
 }
 
 fn call_frame(socket: &Socket, call_id: Uuid, link_id: Uuid, tool: &str, input: &Value) -> Value {
@@ -1024,12 +1054,13 @@ async fn run(
     #[cfg(feature = "postgres")]
     let (notices_in, keeping) = {
         let (tx, rx) = mpsc::channel(crate::boss::remote::intake::ACK_MOST);
-        let s = Arc::clone(&socket);
-        let keeping = tokio::spawn(crate::boss::remote::intake::take(
-            Arc::clone(&state),
-            rx,
-            move |v| s.notify(v),
-        ));
+        let (state, s) = (Arc::clone(&state), Arc::clone(&socket));
+        let keeping = tokio::spawn(async move {
+            crate::boss::remote::intake::take(state, rx, |v| s.notify(v)).await;
+            // An ack it couldn't send: its engine connects again, and sends
+            // again what it is still owed.
+            s.close();
+        });
         (tx, tokio_util::task::AbortOnDropHandle::new(keeping))
     };
     // Each link's group conversation, and its thread in the person's Slack
@@ -1109,13 +1140,14 @@ async fn run(
                             bad += 1;
                             continue;
                         };
-                        let noticing = match socket.links.lock().get(&link) {
-                            Some(l) => l.notices,
-                            None => {
-                                bad += 1;
-                                continue;
-                            }
+                        let Some(noticing) = socket.links.lock().get(&link).map(|l| l.notices) else {
+                            bad += 1;
+                            continue;
                         };
+                        if switched(&state, &socket, link) {
+                            socket.notify(switched_frame());
+                            break;
+                        }
                         // Its boss hears of it by notices, never a wake.
                         if noticing {
                             continue;
@@ -1152,6 +1184,10 @@ async fn run(
                         };
                         if !socket.links.lock().get(&link).is_some_and(|l| l.notices) {
                             continue;
+                        }
+                        if switched(&state, &socket, link) {
+                            socket.notify(switched_frame());
+                            break;
                         }
                         if past_share(&mut noticed, link, NOTICES_PER_MINUTE) {
                             continue;
@@ -1279,12 +1315,9 @@ async fn run(
                 if socket.links.lock().is_empty() {
                     break;
                 }
-                let switched = socket.links.lock().values().any(|l| {
-                    l.notices != super::links::takes_notices(&state, &l.agent_id)
-                });
-                if switched {
-                    socket.notify(json!({"type": "error",
-                        "why": "A boss on this uplink changed how it runs: connect again."}));
+                let links: Vec<Uuid> = socket.links.lock().keys().copied().collect();
+                if links.into_iter().any(|l| switched(&state, &socket, l)) {
+                    socket.notify(switched_frame());
                     break;
                 }
                 if !socket.notify(json!({"type": "ping"})) {

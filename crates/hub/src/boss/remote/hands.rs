@@ -66,11 +66,18 @@ impl RemoteHands {
     }
 
     /// Readies or hands back `c`, a group's boss conversation here, as its
-    /// boss runs it now.
-    async fn ready_one(&self, c: &Conversation, service: &AgentService) -> Result<()> {
+    /// boss's config says it runs now. Only that config hands it back:
+    /// whatever else keeps its turns from running now (a link lapsed, the
+    /// person's record unread) leaves what waits for it as it is.
+    async fn ready_one(
+        &self,
+        state: &GatewayState,
+        c: &Conversation,
+        service: &AgentService,
+    ) -> Result<()> {
         let store = self.bosses.store.as_ref();
         let config_paused = c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config);
-        if !self.conversing(c) {
+        if !super::converses(state, service) {
             if !config_paused {
                 conversation::switched_off(&self.bosses, c, false).await?;
             }
@@ -115,10 +122,10 @@ impl Hands for RemoteHands {
                 }
             };
             for c in theirs.iter().filter(|c| !conversation::set_aside(c)) {
-                let Some((_, service, _)) = self.boss(c) else {
+                let Some((state, service, _)) = self.boss(c) else {
                     continue;
                 };
-                if let Err(e) = self.ready_one(c, &service).await {
+                if let Err(e) = self.ready_one(&state, c, &service).await {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a group's boss conversation couldn't be readied");
                 }
             }
@@ -136,7 +143,7 @@ impl Hands for RemoteHands {
         let Ok(person) = c.key.person.parse::<Uuid>() else {
             return false;
         };
-        super::converses(&service)
+        super::converses(&state, &service)
             && crate::boss_links::links::still_bossed(&state, person, &c.key.agent, &c.key.scope)
                 .is_ok()
     }

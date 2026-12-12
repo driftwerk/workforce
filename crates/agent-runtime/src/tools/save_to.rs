@@ -458,6 +458,10 @@ impl<T: Tool> Tool for SavesOutput<T> {
         self.inner.approval_requirement()
     }
 
+    fn approval_requirement_for(&self, input: &Value) -> Option<String> {
+        self.inner.approval_requirement_for(input)
+    }
+
     fn approval_notice(&self) -> Option<String> {
         self.inner.approval_notice()
     }

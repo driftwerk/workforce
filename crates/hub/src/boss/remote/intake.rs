@@ -134,8 +134,8 @@ pub struct Arrived {
 
 /// Keeps what arrives on one socket in the order it came, and answers each
 /// link with what it kept and what it refused through `ack`, until the
-/// socket ends. What can't be kept now goes unacked, for its engine to send
-/// again.
+/// socket ends or an ack can't be sent. What can't be kept now goes unacked,
+/// for its engine to send again.
 pub async fn take(
     state: Arc<GatewayState>,
     mut arrived: tokio::sync::mpsc::Receiver<Arrived>,

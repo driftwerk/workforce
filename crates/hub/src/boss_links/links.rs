@@ -398,12 +398,17 @@ pub fn group_links(
 /// conversation, so its links' engines send notices: its config says so
 /// and this hub keeps conversations.
 pub(crate) fn takes_notices(state: &GatewayState, agent: &str) -> bool {
-    state.boss.is_some() && state.registry.get(agent).is_some_and(|s| converses(&s))
+    state.boss.is_some()
+        && state
+            .registry
+            .get(agent)
+            .is_some_and(|s| converses(state, &s))
 }
 
-/// Whether `service`'s config says it runs as one conversation.
-pub(crate) fn converses(service: &crate::serve::AgentService) -> bool {
-    crate::sessions_only::oversight_of(&service.workspace).runtime
+/// Whether `service`'s config says it runs as one conversation, as last
+/// read: a config caught half-written never switches it.
+pub(crate) fn converses(state: &GatewayState, service: &crate::serve::AgentService) -> bool {
+    state.uplinks.oversight.of(service).runtime
         == workforce_common::oversight::Runtime::Conversation
 }
 

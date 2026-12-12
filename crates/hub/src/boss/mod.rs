@@ -39,6 +39,18 @@ pub use bus::BossBus;
 pub use store::BossStore;
 use workforce_core::scope::Scope;
 
+/// The conversation of `store`'s whose turn this is, by the turn's session.
+pub(crate) async fn this_turns(store: &dyn BossStore) -> eyre::Result<Option<store::Conversation>> {
+    let session = workforce_agent::runner::CURRENT_SESSION_ID
+        .try_with(|s| s.parse::<uuid::Uuid>().ok())
+        .ok()
+        .flatten();
+    match session {
+        Some(id) => store.conversation(id).await,
+        None => Ok(None),
+    }
+}
+
 /// A hub's boss conversations: where they are kept, and the bus that wakes
 /// them.
 #[derive(Clone)]

@@ -300,6 +300,7 @@ impl ChatSession {
                     &self.tools,
                     policy_response,
                     &tool_name,
+                    input,
                 );
 
                 if let Some(GateOutcome::Blocked {

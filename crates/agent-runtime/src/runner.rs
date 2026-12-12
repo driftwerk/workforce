@@ -6402,6 +6402,7 @@ impl AgentRunner {
                         let prompt_options = crate::tools::dispatch::options_for_tool(
                             &self.tools,
                             &tool_name,
+                            &input,
                             prompt_options,
                         );
                         let agent_id_str = self.config.agent_id.to_string();
