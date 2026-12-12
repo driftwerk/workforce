@@ -1,0 +1,41 @@
+name: Start NATS
+description: >-
+  A NATS server for a job's tests, on the runner's network as
+  127.0.0.1:4222, with JetStream and the limits Driftwerk's prod server runs
+  with (infra configs/prod/nats.conf). Its monitoring port, 127.0.0.1:8222,
+  is how a job can tell from the server that its tests reached it.
+inputs:
+  name:
+    description: The container's name.
+    required: true
+  image:
+    description: The NATS image, as prod runs it.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        conf="$RUNNER_TEMP/$NAME.conf"
+        cat > "$conf" <<'EOF'
+        listen: 127.0.0.1:4222
+        http: 127.0.0.1:8222
+        jetstream {
+            store_dir: /data/jetstream
+            max_mem: 256MB
+            max_file: 4GB
+        }
+        max_payload: 8MB
+        EOF
+        docker run -d --name "$NAME" --network host \
+          -v "$conf:/etc/nats/nats.conf:ro" \
+          "$IMAGE" --config /etc/nats/nats.conf
+        for _ in $(seq 1 60); do
+          curl -fsS 'http://127.0.0.1:8222/healthz?js-enabled-only=true' && ready=1 && break
+          sleep 1
+        done
+        if [ "${ready:-}" != 1 ]; then docker logs "$NAME" | tail -n 50; exit 1; fi
