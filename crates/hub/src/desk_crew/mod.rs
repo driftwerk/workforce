@@ -1079,7 +1079,7 @@ impl CrewHub {
         ));
         if let Some(bosses) = crew.state.boss.clone() {
             let hands = crate::boss::hands::HubHands::new(&crew, bosses.clone());
-            crate::boss::runner::Runner::new(Arc::new(hands), bosses).spawn(cancel.clone());
+            crate::boss::runner::Runner::new(Arc::new(hands), bosses, cancel.clone()).spawn();
         }
         tokio::spawn(line::line_loop(Arc::clone(&crew), cancel));
         crew

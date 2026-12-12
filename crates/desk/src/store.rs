@@ -290,6 +290,11 @@ pub(crate) async fn forget_in(
     .await?;
     tx.execute("DELETE FROM charges WHERE session = ANY($1)", &[&ids])
         .await?;
+    tx.execute(
+        "DELETE FROM session_said_done WHERE session_id = ANY($1)",
+        &[&ids],
+    )
+    .await?;
     Ok(tx
         .execute("DELETE FROM sessions WHERE id = ANY($1)", &[&ids])
         .await?)
@@ -626,6 +631,12 @@ pub(crate) mod tests {
                 "stopped it",
             );
             store.add_event(&stopped).await.unwrap();
+            for r in [&gone, &kept] {
+                store
+                    .said_done_put(r.id, "desk", "merged", r.updated_at)
+                    .await
+                    .unwrap();
+            }
 
             assert_eq!(
                 store
@@ -654,6 +665,8 @@ pub(crate) mod tests {
                 .filter_map(|e| e.subject.map(|s| s.name))
                 .collect();
             assert_eq!(about, ["kept"], "what Activity says of them goes with them");
+            assert_eq!(store.said_done_of(gone.id).await.unwrap(), None);
+            assert!(store.said_done_of(kept.id).await.unwrap().is_some());
         })
         .await;
     }

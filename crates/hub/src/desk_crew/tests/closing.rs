@@ -1330,11 +1330,15 @@ async fn a_session_judged_done_closes_after_a_restart_and_never_one_the_person_t
             .then_some(())
         })
         .await;
-        assert_eq!(
-            d.store().said_done_of(done.id).await.unwrap(),
-            None,
-            "forgotten once closed"
-        );
+        eventually("forgotten once closed", async || {
+            d.store()
+                .said_done_of(done.id)
+                .await
+                .unwrap()
+                .is_none()
+                .then_some(())
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_ne!(
             state(&d, typed.id),
