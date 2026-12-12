@@ -2935,8 +2935,10 @@ async fn compacted_by_compactor(interrupting: bool) -> (Session, usize) {
                 .sum()
         })
     }
-    let sessions: std::sync::Arc<dyn workforce_common::session::SessionStore> =
-        std::sync::Arc::new(workforce_common::session::InMemorySessionStore::new());
+    let stored = tempfile::tempdir().unwrap();
+    let sessions: std::sync::Arc<dyn workforce_common::session::SessionStore> = std::sync::Arc::new(
+        workforce_common::session::JsonlSessionStore::new(stored.path()).unwrap(),
+    );
     let mut session = Session::new("web", "u", "allan");
     for i in 0..40 {
         session.add_user_message(&format!("Step {i}: {}", "word ".repeat(400)), None);
