@@ -153,6 +153,15 @@ pub fn boss_kicks() -> String {
     "workforce.hub.boss.kick.>".to_string()
 }
 
+/// Subject a boss link's crew calls reach the instance holding its
+/// engine's uplink on (request/reply), and an instance that takes the link
+/// tells the one it took it from: only the holder subscribes, so no
+/// responders means the engine isn't connected. Outside every stream, as
+/// [`turn_control`] is.
+pub fn boss_link(link: &str) -> String {
+    format!("workforce.hub.boss.link.{link}")
+}
+
 // ── Voice subjects ──────────────────────────────────────────────────
 
 /// Subject for voice announcements (request/reply pattern). Every hub
@@ -217,6 +226,14 @@ mod tests {
         assert_eq!(subject, "workforce.hub.boss.kick.7f3a");
         assert_outside_every_stream(&subject);
         assert!(subject.starts_with(boss_kicks().trim_end_matches('>')));
+    }
+
+    #[test]
+    fn a_boss_link_is_outside_every_stream_and_apart_from_kicks() {
+        let subject = boss_link("7f3a");
+        assert_eq!(subject, "workforce.hub.boss.link.7f3a");
+        assert_outside_every_stream(&subject);
+        assert!(!subject.starts_with(boss_kicks().trim_end_matches('>')));
     }
 
     #[test]

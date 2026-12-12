@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 
 use super::*;
 use crate::boss::store::{ItemKind, ItemState, MemoryBossStore, NoticeState, WorkItem};
+use workforce_agent::runner::CURRENT_SESSION_ID;
 
 fn at(minutes: i64) -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap() + chrono::Duration::minutes(minutes)

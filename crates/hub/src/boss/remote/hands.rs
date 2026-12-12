@@ -1,0 +1,221 @@
+//! The turns of a group's boss conversation for a Desk elsewhere, on
+//! whichever replica takes them: its session is the group's boss
+//! conversation, nobody is there as it runs, and what it says to the person
+//! is posted where their Desk shows that conversation.
+
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono_tz::Tz;
+use eyre::{eyre, Result};
+use serde_json::Value;
+use uuid::Uuid;
+use workforce_common::session::Session;
+use workforce_common::work_use::Work;
+
+use crate::boss::hands::{self, Seat, Turns};
+use crate::boss::limit::Round;
+use crate::boss::runner::{Ended, Hands};
+use crate::boss::store::{Conversation, Notice, PauseWhy};
+use crate::boss::{conversation, Bosses};
+use crate::boss_links::conversation::{group_name, BossConversation};
+use crate::gateway::GatewayState;
+use crate::serve::AgentService;
+
+/// How long a turn waits for the conversation's session to be free of
+/// another.
+const FREE_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// How often every group's conversation is readied as its boss runs now: a
+/// turn is never run for a boss that no longer converses whatever this
+/// says, so it only keeps the books.
+const READY_EVERY: Duration = Duration::from_secs(5 * 60);
+
+pub(crate) struct RemoteHands {
+    state: Weak<GatewayState>,
+    bosses: Bosses,
+    turns: Turns,
+    readied: parking_lot::Mutex<Option<Instant>>,
+}
+
+impl RemoteHands {
+    pub(crate) fn new(state: &Arc<GatewayState>, bosses: Bosses) -> Self {
+        Self {
+            state: Arc::downgrade(state),
+            turns: Turns::new(bosses.clone()),
+            bosses,
+            readied: parking_lot::Mutex::default(),
+        }
+    }
+
+    /// `c`'s boss and session, when `c` is a group's boss conversation of
+    /// its boss and person, over its own group.
+    fn boss(&self, c: &Conversation) -> Option<(Arc<GatewayState>, Arc<AgentService>, Session)> {
+        let state = self.state.upgrade()?;
+        let service = state.registry.get(&c.key.agent)?;
+        let session = service.sessions.get(&c.id.to_string()).ok().flatten()?;
+        BossConversation::of(&session, &c.key.agent, &c.key.person)
+            .filter(|b| b.group_key == c.key.scope)?;
+        Some((state, service, session))
+    }
+
+    fn session(&self, c: &Conversation) -> Result<(Arc<AgentService>, Session)> {
+        self.boss(c)
+            .map(|(_, service, session)| (service, session))
+            .ok_or_else(|| eyre!("the group's boss conversation {} is gone", c.id))
+    }
+
+    /// Readies or hands back `c`, a group's boss conversation here, as its
+    /// boss's config says it runs now. Only that config hands it back:
+    /// whatever else keeps its turns from running now (a link lapsed, the
+    /// person's record unread) leaves what waits for it as it is.
+    async fn ready_one(
+        &self,
+        state: &GatewayState,
+        c: &Conversation,
+        service: &AgentService,
+    ) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        let config_paused = c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config);
+        if !super::converses(state, service) {
+            if !config_paused {
+                conversation::switched_off(&self.bosses, c, false).await?;
+            }
+            return Ok(());
+        }
+        hands::keep_transcripts(service, &self.bosses, chrono_tz::UTC);
+        if c.imported_at.is_none() {
+            store.mark_imported(c.id).await?;
+        }
+        if config_paused {
+            store.resume(c.id, &[PauseWhy::Config]).await?;
+            self.bosses.bus.kick(c.id).await;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Hands for RemoteHands {
+    async fn ready(&self) {
+        {
+            let mut readied = self.readied.lock();
+            if readied.is_some_and(|at| at.elapsed() < READY_EVERY) {
+                return;
+            }
+            *readied = Some(Instant::now());
+        }
+        let store = self.bosses.store.as_ref();
+        let people = match store.people().await {
+            Ok(people) => people,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "the groups' boss conversations couldn't be read");
+                return;
+            }
+        };
+        for (person, _) in people {
+            let theirs = match store.of_person(&person).await {
+                Ok(theirs) => theirs,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "a person's boss conversations couldn't be read");
+                    continue;
+                }
+            };
+            for c in theirs.iter().filter(|c| !conversation::set_aside(c)) {
+                let Some((state, service, _)) = self.boss(c) else {
+                    continue;
+                };
+                if let Err(e) = self.ready_one(&state, c, &service).await {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a group's boss conversation couldn't be readied");
+                }
+            }
+        }
+    }
+
+    async fn look(&self) {}
+
+    /// Its boss runs as one conversation, and still bosses the group for
+    /// its person, with a live link of theirs.
+    fn conversing(&self, c: &Conversation) -> bool {
+        let Some((state, service, _)) = self.boss(c) else {
+            return false;
+        };
+        let Ok(person) = c.key.person.parse::<Uuid>() else {
+            return false;
+        };
+        super::converses(&state, &service)
+            && crate::boss_links::links::still_bossed(&state, person, &c.key.agent, &c.key.scope)
+                .is_ok()
+    }
+
+    fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {
+        hands::claim(&self.session(c)?.0, c)
+    }
+
+    async fn context(&self, c: &Conversation) -> Result<Value> {
+        Ok(hands::context_mark(&self.session(c)?.1))
+    }
+
+    async fn kept_context(&self, c: &Conversation) -> Result<Option<Value>> {
+        Ok(hands::kept_context(&self.session(c)?.1))
+    }
+
+    async fn keep_context(&self, c: &Conversation, mark: &Value) -> Result<()> {
+        hands::keep_context(&self.session(c)?.0, c, mark)
+    }
+
+    async fn before_round(&self, c: &Conversation) -> Result<Round> {
+        Ok(match self.boss(c) {
+            Some((_, service, _)) => Round::Run(Work::coordination(
+                &c.key.agent,
+                &c.key.person,
+                &crate::desk_crew::name_of(&service),
+            )),
+            None => Round::Held,
+        })
+    }
+
+    async fn lifted(&self) -> Vec<Uuid> {
+        Vec::new()
+    }
+
+    async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()> {
+        crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
+    }
+
+    async fn run(&self, c: &Conversation, input: &str, work: Work) -> Ended {
+        let Some((state, service, session)) = self.boss(c) else {
+            return Ended::Failed(format!("the group's boss conversation {} is gone", c.id));
+        };
+        let seat = Seat {
+            channel: session.channel.clone(),
+            desk: None,
+            system: super::system(&group_name(&session)),
+            trust: None,
+            origin: Some(crate::boss_links::wake::ORIGIN),
+            broadcast: state.broadcast_tx.clone(),
+            free_within: FREE_WITHIN,
+        };
+        self.turns.run(&service, c, input, work, seat).await
+    }
+
+    async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool {
+        match self.session(c) {
+            Ok((service, _)) => self.turns.follow_up(&service, c, text, external_id).await,
+            Err(_) => false,
+        }
+    }
+
+    async fn say(&self, c: &Conversation, text: String) {
+        let Ok((service, _)) = self.session(c) else {
+            return;
+        };
+        if let Err(e) = super::post(&service, c, &text).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
+        }
+    }
+
+    fn timezone(&self) -> Tz {
+        chrono_tz::UTC
+    }
+}

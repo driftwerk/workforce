@@ -802,7 +802,9 @@ async fn what_a_goals_boss_was_told_is_told_once_across_a_restart() {
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = mantis(chrono::Utc::now(), 22, "diverged").await;
         let stop = CancellationToken::new();
-        let (overseer, _, d, llm) = boss_until(&base, pool, &checking(20), &gh, stop.clone()).await;
+        // Wide enough that the restart is over long before the next spell,
+        // rightly said again at two windows, falls due.
+        let (overseer, _, d, llm) = boss_until(&base, pool, &checking(60), &gh, stop.clone()).await;
         let (id, _) = goal_running(&d, &base, fast_ci(false)).await;
         eventually("its first spell said", async || {
             (asked_with(&llm, &[STALLED, CI]).await > 0).then_some(())

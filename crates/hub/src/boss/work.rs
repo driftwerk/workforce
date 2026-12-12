@@ -14,7 +14,6 @@ use eyre::Result;
 use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_agent::runner::CURRENT_SESSION_ID;
 use workforce_agent::security::external_content::wrap_own_content;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 use workforce_core::text_enum;
@@ -868,14 +867,9 @@ impl WorkTool {
 
     /// The conversation whose turn this is, when it is this agent's.
     async fn conversation(&self) -> Result<Conversation, String> {
-        let session = CURRENT_SESSION_ID
-            .try_with(|s| s.parse::<Uuid>().ok())
-            .ok()
-            .flatten();
-        let found = match session {
-            Some(id) => self.store.conversation(id).await.map_err(unread)?,
-            None => None,
-        };
+        let found = super::this_turns(self.store.as_ref())
+            .await
+            .map_err(unread)?;
         found.filter(|c| c.key.agent == self.agent).ok_or_else(|| {
             "Your work list is kept in your boss conversation, and this turn isn't one of it."
                 .into()

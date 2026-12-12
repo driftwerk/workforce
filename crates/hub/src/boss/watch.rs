@@ -20,7 +20,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_agent::runner::{CURRENT_SESSION_ID, CURRENT_USER_ID};
+use workforce_agent::runner::CURRENT_USER_ID;
 use workforce_agent::security::external_content::wrap_external_content;
 use workforce_desk::store::DeskStore;
 
@@ -625,14 +625,7 @@ fn internal(e: eyre::Report) -> String {
 
 /// The conversation this turn of `boss` runs in.
 async fn current(store: &dyn BossStore, boss: &str) -> Result<Conversation, String> {
-    let id = CURRENT_SESSION_ID
-        .try_with(|s| s.parse::<Uuid>().ok())
-        .ok()
-        .flatten();
-    let found = match id {
-        Some(id) => store.conversation(id).await.map_err(internal)?,
-        None => None,
-    };
+    let found = super::this_turns(store).await.map_err(internal)?;
     found.filter(|c| c.key.agent == boss).ok_or_else(|| {
         "This turn isn't in your conversation, so there's nowhere to tell you when a wait ends."
             .into()
