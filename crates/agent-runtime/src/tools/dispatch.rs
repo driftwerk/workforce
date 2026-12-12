@@ -161,7 +161,7 @@ fn gate_with(
     let response = policy.evaluate(&request);
     let response = apply_capability_gate(gates, response, tool_name, input);
     let response = apply_cascade_gate(gates, response, tool_name);
-    let response = apply_tool_requirement(tools, response, tool_name);
+    let response = apply_tool_requirement(tools, response, tool_name, input);
     let effect = surface_effect_of(tools, tool_name, input);
     let to = effect.as_ref().and_then(SurfaceEffect::destination);
     let mut held = None;
@@ -520,19 +520,21 @@ pub fn with_notice(tools: &ToolRegistry, tool_name: &str, reason: String) -> Str
     }
 }
 
-/// The answers a prompt for `tool_name` offers: `options`, but only Allow
-/// once and Deny (once or always) when the tool demands approval itself
-/// ([`Tool::approval_requirement`](crate::tools::Tool::approval_requirement)).
-/// Such a tool asks again on every call, so an "always", a session or a
-/// folder answer would promise what it can't keep.
+/// The answers a prompt for `tool_name` with `input` offers: `options`, but
+/// only Allow once and Deny (once or always) when the tool demands approval
+/// of this call itself
+/// ([`Tool::approval_requirement_for`](crate::tools::Tool::approval_requirement_for)).
+/// Such a tool asks again on every such call, so an "always", a session or
+/// a folder answer would promise what it can't keep.
 pub fn options_for_tool(
     tools: &ToolRegistry,
     tool_name: &str,
+    input: &Value,
     mut options: workforce_core::policy::PermissionPromptOptions,
 ) -> workforce_core::policy::PermissionPromptOptions {
     if tools
         .get(tool_name)
-        .is_some_and(|tool| tool.approval_requirement().is_some())
+        .is_some_and(|tool| tool.approval_requirement_for(input).is_some())
     {
         options.allow_always = false;
         options.allow_session = false;
@@ -542,18 +544,20 @@ pub fn options_for_tool(
     options
 }
 
-/// Apply the requirement the live registered tool declares, re-read on every
-/// call so an uninstall or a rebuild that drops the gate takes effect at once.
-/// Runs last in [`gate_tool_call`], and unconditionally: a system job with no
-/// user in scope is gated exactly like a member's turn.
+/// Apply the requirement the live registered tool declares for the call
+/// with `input`, re-read on every call so an uninstall or a rebuild that
+/// drops the gate takes effect at once. Runs last in [`gate_tool_call`], and
+/// unconditionally: a system job with no user in scope is gated exactly like
+/// a member's turn.
 pub fn apply_tool_requirement(
     tools: &ToolRegistry,
     response: PolicyResponse,
     tool_name: &str,
+    input: &Value,
 ) -> PolicyResponse {
     let Some(requirement) = tools
         .get(tool_name)
-        .and_then(|tool| tool.approval_requirement())
+        .and_then(|tool| tool.approval_requirement_for(input))
     else {
         return response;
     };
@@ -1493,10 +1497,15 @@ mod tests {
             allow_in_folder: Some("~/dev/acme-web".into()),
             ..workforce_core::policy::PermissionPromptOptions::ask(true)
         };
-        let gated = options_for_tool(&tools, "record-keeper.apply_change", wide.clone());
+        let gated = options_for_tool(
+            &tools,
+            "record-keeper.apply_change",
+            &Value::Null,
+            wide.clone(),
+        );
         assert!(gated.allow_once && gated.deny_once);
         assert!(!gated.allow_always && !gated.allow_session && gated.allow_in_folder.is_none());
-        let other = options_for_tool(&tools, "echo", wide.clone());
+        let other = options_for_tool(&tools, "echo", &Value::Null, wide.clone());
         assert!(other.allow_always && other.allow_session && other.allow_in_folder.is_some());
         // And whatever policy says, the call asks, with no "always".
         let calls = Arc::new(Calls::default());
@@ -1517,6 +1526,64 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A tool that holds only its `resume` calls behind a human decision.
+    struct HoldsResume;
+
+    #[async_trait::async_trait]
+    impl Tool for HoldsResume {
+        fn name(&self) -> &str {
+            "crew.control"
+        }
+        fn description(&self) -> &str {
+            "act on a session"
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn approval_requirement_for(&self, input: &Value) -> Option<String> {
+            (input["action"] == "resume").then(|| "resuming starts work".to_string())
+        }
+        async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
+            Ok(ToolResult::success(input, 1))
+        }
+    }
+
+    /// A tool that holds some of its calls holds those alone, as the
+    /// registry and a content guard wrap it: the rest run as policy says,
+    /// with every answer offered.
+    #[test]
+    fn a_tool_holds_the_calls_it_names_and_no_other() {
+        let tools = ToolRegistry::new();
+        let guard = Arc::new(crate::security::monitor::ContentGuard::new(
+            crate::security::monitor::ContentScope::default(),
+        ));
+        tools.register(crate::security::guarded_tool::GuardedTool::wrap(
+            Arc::new(HoldsResume),
+            Some(&guard),
+            None,
+        ));
+        let (resume, stop) = (
+            serde_json::json!({"action": "resume"}),
+            serde_json::json!({"action": "stop"}),
+        );
+        let wide = workforce_core::policy::PermissionPromptOptions::ask(true);
+        assert!(!options_for_tool(&tools, "crew.control", &resume, wide.clone()).allow_always);
+        assert!(options_for_tool(&tools, "crew.control", &stop, wide).allow_always);
+        let calls = Arc::new(Calls::default());
+        let g = gates(&calls, None, CascadeState::Allow);
+        let gate = |input: &Value| {
+            as_user(|| gate_tool_call(&g, &permissive_policy(), &tools, "crew.control", input))
+        };
+        assert!(matches!(
+            gate(&resume),
+            GateOutcome::RequireApproval {
+                allow_save_allow: false,
+                ..
+            }
+        ));
+        assert!(matches!(gate(&stop), GateOutcome::Execute { .. }));
     }
 
     /// A tool whose prompt always says who is asking, whatever else does.

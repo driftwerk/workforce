@@ -269,6 +269,14 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// [`Tool::approval_requirement`] for THIS call, with `input`: for a
+    /// tool that holds some of its calls for a human and not others. A
+    /// wrapper forwards it as it forwards the requirement. Defaults to the
+    /// tool's requirement for every call.
+    fn approval_requirement_for(&self, _input: &serde_json::Value) -> Option<String> {
+        self.approval_requirement()
+    }
+
     /// What a prompt for a call of this tool always says, whoever asks: the
     /// gate puts it before the reason policy, the computer gate or any other
     /// gate gives, so no other wording replaces it. `None`, the default,

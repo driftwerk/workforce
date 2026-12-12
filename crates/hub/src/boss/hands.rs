@@ -1,6 +1,7 @@
-//! A boss conversation's turns on this hub: its Desk DM session, run on the
-//! boss agent's own route (Claude Code, Codex or a runner model) as the
-//! person's own turns there are.
+//! A boss conversation's turns on this hub, run on the boss agent's own
+//! route (Claude Code, Codex or a runner model) as the person's own turns
+//! there are: [`HubHands`] for one on this hub's Desk, in its DM, and the
+//! [`Turns`] every conversation's turns share, wherever it is had.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
@@ -48,17 +49,15 @@ const IDLE_SHARE: f32 = 0.6;
 pub(crate) struct HubHands {
     crew: Weak<CrewHub>,
     bosses: Bosses,
-    /// The conversations whose own turn is live here now: what a kick
-    /// brings goes into it, never into a turn of the person's.
-    live: Arc<Mutex<HashSet<Uuid>>>,
+    turns: Turns,
 }
 
 impl HubHands {
     pub(crate) fn new(crew: &Arc<CrewHub>, bosses: Bosses) -> Self {
         Self {
             crew: Arc::downgrade(crew),
+            turns: Turns::new(bosses.clone()),
             bosses,
-            live: Arc::default(),
         }
     }
 
@@ -70,12 +69,7 @@ impl HubHands {
         service: &Arc<AgentService>,
         o: &Oversight,
     ) -> Result<Option<Conversation>> {
-        if let Some(rig) = service.turn_rig.get::<AgentTurnRig>() {
-            rig.keep_transcripts_with(Arc::new(KeptTranscripts {
-                store: Arc::clone(&self.bosses.store),
-                tz: crew.desk().timezone(),
-            }));
-        }
+        keep_transcripts(service, &self.bosses, crew.desk().timezone());
         let Some(c) = conversation::ensure(crew, &self.bosses, service, o).await? else {
             return Ok(None);
         };
@@ -84,10 +78,16 @@ impl HubHands {
     }
 
     /// Hands back every conversation of `person`'s its boss no longer runs:
-    /// it runs classic now, oversees another scope, or nothing.
+    /// it runs classic now, oversees another scope, or nothing. One a boss
+    /// here has with them for a Desk elsewhere isn't this Desk's to hand
+    /// back.
     async fn hand_back_others(&self, crew: &CrewHub, person: &str) -> Result<()> {
         for c in self.bosses.store.of_person(person).await? {
-            if self.conversing(&c) {
+            if self.conversing(&c)
+                || crew
+                    .service(&c.key.agent)
+                    .is_some_and(|s| super::remote::is_remote(&s, &c))
+            {
                 continue;
             }
             let left = crew.overseer_named(&c.key.agent).is_some_and(|(_, o)| {
@@ -105,31 +105,6 @@ impl HubHands {
         Some((crew, service, o))
     }
 
-    /// Compacts `c` once it has grown past [`IDLE_SHARE`] of its model's
-    /// window, under a claim of its own: a turn that comes meanwhile runs at
-    /// once, and the compaction, finding the session moved on, gives way.
-    async fn compacted(&self, c: &Conversation) -> Result<()> {
-        let (service, session) = self.session(c)?;
-        let model = service.resolve_model(&session, None, None);
-        let config = service.compaction_config_for(&model).await;
-        let config = CompactionConfig {
-            compaction_threshold: config.compaction_threshold.min(IDLE_SHARE),
-            ..config
-        };
-        let reserved = ReservedContext::default();
-        if !session.needs_compaction(&config, reserved) {
-            return Ok(());
-        }
-        let key = conversation::compaction_key(c.id);
-        let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &key)? else {
-            return Ok(());
-        };
-        Compactor::of(&service)
-            .compact(&session.id, config, Some(model), reserved)
-            .await;
-        Ok(())
-    }
-
     fn session(&self, c: &Conversation) -> Result<(Arc<AgentService>, Session)> {
         let (_, service, _) = self
             .boss(c)
@@ -142,11 +117,54 @@ impl HubHands {
     }
 }
 
+/// Compacts `c`, its session `found` with the service it is of, once it
+/// has grown past [`IDLE_SHARE`] of its model's window, under a claim of its
+/// own: a turn that comes meanwhile runs at once, and the compaction,
+/// finding the session moved on, gives way.
+pub(crate) async fn compact_idle(found: Result<(Arc<AgentService>, Session)>, c: &Conversation) {
+    if let Err(e) = compacted(found, c).await {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "an idle boss conversation couldn't be compacted");
+    }
+}
+
+async fn compacted(found: Result<(Arc<AgentService>, Session)>, c: &Conversation) -> Result<()> {
+    let (service, session) = found?;
+    let model = service.resolve_model(&session, None, None);
+    let config = service.compaction_config_for(&model).await;
+    let config = CompactionConfig {
+        compaction_threshold: config.compaction_threshold.min(IDLE_SHARE),
+        ..config
+    };
+    let reserved = ReservedContext::default();
+    if !session.needs_compaction(&config, reserved) {
+        return Ok(());
+    }
+    let key = conversation::compaction_key(c.id);
+    let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &key)? else {
+        return Ok(());
+    };
+    Compactor::of(&service)
+        .compact(&session.id, config, Some(model), reserved)
+        .await;
+    Ok(())
+}
+
+/// Keeps the transcripts of `service`'s conversations in `bosses`' store
+/// from now on, their times read in `tz`.
+pub(crate) fn keep_transcripts(service: &AgentService, bosses: &Bosses, tz: Tz) {
+    if let Some(rig) = service.turn_rig.get::<AgentTurnRig>() {
+        rig.keep_transcripts_with(Arc::new(KeptTranscripts {
+            store: Arc::clone(&bosses.store),
+            tz,
+        }));
+    }
+}
+
 /// Where `session`'s context stands: each CLI transcript it has and how
 /// many times that compacted, else the summaries a runner compacted into
 /// it. A CLI's turns read its own transcript, never the session's, so what
 /// the hub compacted there starts no context over.
-fn context_mark(session: &Session) -> Value {
+pub(crate) fn context_mark(session: &Session) -> Value {
     let slot = |cli: CliKind| {
         session
             .engine_slot(cli.slot_key())
@@ -207,10 +225,7 @@ impl Hands for HubHands {
         let (_, service, _) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
-        Ok(
-            SessionTurnClaim::try_acquire(&service.sessions, &conversation::claim_key(c.id))?
-                .map(|claim| Box::new(claim) as Box<dyn Send + Sync>),
-        )
+        claim(&service, c)
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {
@@ -218,16 +233,11 @@ impl Hands for HubHands {
     }
 
     async fn kept_context(&self, c: &Conversation) -> Result<Option<Value>> {
-        Ok(self.session(c)?.1.metadata.get(CONTEXT_KEY).cloned())
+        Ok(kept_context(&self.session(c)?.1))
     }
 
     async fn keep_context(&self, c: &Conversation, mark: &Value) -> Result<()> {
-        let (service, _) = self.session(c)?;
-        service.sessions.merge_metadata(
-            &c.id.to_string(),
-            serde_json::Map::from_iter([(CONTEXT_KEY.to_string(), mark.clone())]),
-            &[],
-        )
+        keep_context(&self.session(c)?.0, c, mark)
     }
 
     async fn before_round(&self, c: &Conversation) -> Result<Round> {
@@ -266,43 +276,34 @@ impl Hands for HubHands {
         let Some((crew, service, o)) = self.boss(c) else {
             return Ended::Failed(format!("the boss {} is gone", c.key.agent));
         };
-        let sid = c.id.to_string();
-        match crate::live_turns::when_free(
-            &service,
-            || Some(sid.clone()),
-            crew.timing().free_within,
-            crate::shutdown::begun(),
-            || {
-                work_use::within(
-                    work.clone(),
-                    attempt(self, &crew, &service, &o, c, &sid, input),
-                )
-            },
-        )
-        .await
-        {
-            Ok(ended) => ended,
-            Err(e) if held(&e) || e.downcast_ref::<Unfreed>().is_some() => Ended::Unrun,
-            Err(_) if crate::shutdown::in_progress() => Ended::Cut,
-            Err(e) => Ended::Failed(format!("{e:#}")),
-        }
+        let seat = Seat {
+            channel: DESK_CHANNEL.to_string(),
+            desk: Some(DeskScope {
+                target: DeskTarget::of_turn(
+                    &DeskPlace::Dm { thread: None },
+                    DESK_CHANNEL,
+                    None,
+                    false,
+                ),
+                owner: c.key.person.clone(),
+                attended: true,
+                relayed: true,
+                relayed_by: None,
+            }),
+            system: super::prompt::system(&o),
+            trust: Some(TrustLevel::Paired),
+            origin: None,
+            broadcast: crew.broadcast_tx(),
+            free_within: crew.timing().free_within,
+        };
+        self.turns.run(&service, c, input, work, seat).await
     }
 
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool {
-        let Some((_, service, _)) = self.boss(c).filter(|_| self.live.lock().contains(&c.id))
-        else {
-            return false;
-        };
-        let message = InjectedMessage::UserMessage {
-            text,
-            user: c.key.person.clone(),
-            external_id: Some(external_id),
-        };
-        service
-            .live_turns
-            .apply(&c.id.to_string(), Control::Inject(message))
-            .await
-            == Applied::Injected
+        match self.boss(c) {
+            Some((_, service, _)) => self.turns.follow_up(&service, c, text, external_id).await,
+            None => false,
+        }
     }
 
     async fn say(&self, c: &Conversation, text: String) {
@@ -315,15 +316,133 @@ impl Hands for HubHands {
     }
 
     async fn compact(&self, c: &Conversation) {
-        if let Err(e) = self.compacted(c).await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "an idle boss conversation couldn't be compacted");
-        }
+        compact_idle(self.session(c), c).await;
     }
 
     fn timezone(&self) -> Tz {
         self.crew
             .upgrade()
             .map_or(chrono_tz::UTC, |crew| crew.desk().timezone())
+    }
+}
+
+/// The claim on `c`'s turns, among `service`'s sessions; `None` while
+/// another holds it.
+pub(crate) fn claim(
+    service: &AgentService,
+    c: &Conversation,
+) -> Result<Option<Box<dyn Send + Sync>>> {
+    Ok(
+        SessionTurnClaim::try_acquire(&service.sessions, &conversation::claim_key(c.id))?
+            .map(|claim| Box::new(claim) as Box<dyn Send + Sync>),
+    )
+}
+
+/// Where `session`'s context stood when its last kept turn ended.
+pub(crate) fn kept_context(session: &Session) -> Option<Value> {
+    session.metadata.get(CONTEXT_KEY).cloned()
+}
+
+/// Keeps `mark` as where `c`'s context stands now.
+pub(crate) fn keep_context(service: &AgentService, c: &Conversation, mark: &Value) -> Result<()> {
+    service.sessions.merge_metadata(
+        &c.id.to_string(),
+        serde_json::Map::from_iter([(CONTEXT_KEY.to_string(), mark.clone())]),
+        &[],
+    )
+}
+
+/// Where a conversation's turns run and how they are shown.
+pub(crate) struct Seat {
+    /// The channel of its session.
+    pub channel: String,
+    /// The Desk its turns are had on, when on this hub's own.
+    pub desk: Option<DeskScope>,
+    pub system: String,
+    pub trust: Option<TrustLevel>,
+    /// The automated origin its turns run under, when nobody is there.
+    pub origin: Option<&'static str>,
+    pub broadcast: tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>,
+    /// How long a turn waits for its session to be free of another.
+    pub free_within: std::time::Duration,
+}
+
+/// The turns of conversations on this hub: which run here now, so what a
+/// kick brings goes into its own turn, never into a turn of the person's.
+pub(crate) struct Turns {
+    bosses: Bosses,
+    live: Arc<Mutex<HashSet<Uuid>>>,
+}
+
+impl Turns {
+    pub(crate) fn new(bosses: Bosses) -> Self {
+        Self {
+            bosses,
+            live: Arc::default(),
+        }
+    }
+
+    /// Runs a turn of `c`, `service`'s, on `input` within `work`, as `seat`
+    /// says.
+    pub(crate) async fn run(
+        &self,
+        service: &Arc<AgentService>,
+        c: &Conversation,
+        input: &str,
+        work: Work,
+        seat: Seat,
+    ) -> Ended {
+        let sid = c.id.to_string();
+        match crate::live_turns::when_free(
+            service,
+            || Some(sid.clone()),
+            seat.free_within,
+            crate::shutdown::begun(),
+            || {
+                let turn = attempt(self, service, &seat, c, &sid, input);
+                let origin = seat.origin.map(str::to_string);
+                work_use::within(work.clone(), async move {
+                    match origin {
+                        Some(origin) => {
+                            workforce_agent::runner::CURRENT_AUTOMATED_ORIGIN
+                                .scope(origin, turn)
+                                .await
+                        }
+                        None => turn.await,
+                    }
+                })
+            },
+        )
+        .await
+        {
+            Ok(ended) => ended,
+            Err(e) if held(&e) || e.downcast_ref::<Unfreed>().is_some() => Ended::Unrun,
+            Err(_) if crate::shutdown::in_progress() => Ended::Cut,
+            Err(e) => Ended::Failed(format!("{e:#}")),
+        }
+    }
+
+    /// Gives `text` to `c`'s own turn live here, as `external_id`.
+    pub(crate) async fn follow_up(
+        &self,
+        service: &AgentService,
+        c: &Conversation,
+        text: String,
+        external_id: String,
+    ) -> bool {
+        if !self.live.lock().contains(&c.id) {
+            return false;
+        }
+        let message = InjectedMessage::UserMessage {
+            text,
+            user: c.key.person.clone(),
+            external_id: Some(external_id),
+        };
+        service
+            .live_turns
+            .apply(&c.id.to_string(), Control::Inject(message))
+            .await
+            == Applied::Injected
     }
 }
 
@@ -343,14 +462,13 @@ impl Drop for Own {
     }
 }
 
-/// One turn of `c` on `input` in its session, its progress shown in the DM
-/// as the person's own turns' is. Unrun when `c` was paused before it went
+/// One turn of `c` on `input` in its session, its progress shown where its
+/// person sees the conversation. Unrun when `c` was paused before it went
 /// live: a stop made since finds it live, to cut it, or this sees it.
 async fn attempt(
-    hands: &HubHands,
-    crew: &CrewHub,
+    turns: &Turns,
     service: &Arc<AgentService>,
-    o: &Oversight,
+    seat: &Seat,
     c: &Conversation,
     sid: &str,
     input: &str,
@@ -358,7 +476,7 @@ async fn attempt(
     let (mut live, inbox) = service
         .begin_live_turn(sid, SelfServe::answerable_if(false), None)
         .await?;
-    if hands
+    if turns
         .bosses
         .store
         .conversation(c.id)
@@ -367,27 +485,19 @@ async fn attempt(
     {
         return Ok(Ended::Unrun);
     }
-    let ours = Own::mark(&hands.live, c.id);
+    let ours = Own::mark(&turns.live, c.id);
     let person = c.key.person.as_str();
-    let scope = DeskScope {
-        target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
-        owner: person.to_string(),
-        attended: true,
-        relayed: true,
-        relayed_by: None,
-    };
-    let system = super::prompt::system(o);
     let progress = Box::pin(workforce_agent::runner::with_desk(
-        Some(scope),
+        seat.desk.clone(),
         service.process_message_with_progress(
-            DESK_CHANNEL,
+            &seat.channel,
             person,
             None,
             input,
             None,
             Some(sid),
             None,
-            Some(&system),
+            Some(&seat.system),
             None,
             None,
             Some(inbox),
@@ -400,7 +510,7 @@ async fn attempt(
             None,
             None,
             None,
-            Some(TrustLevel::Paired),
+            seat.trust,
             Some(live.cancel_token()),
             None,
             None,
@@ -408,7 +518,7 @@ async fn attempt(
     ))
     .await?;
     let session_id = progress.session_id.clone();
-    let shown = Shown::of(crew, service, &session_id);
+    let shown = Shown::of(&seat.broadcast, service, &session_id);
     shown.say(&session_id, ChatProgress::Typing).await;
     let forward = shown.forward(service, &session_id);
     let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
@@ -458,13 +568,17 @@ enum Shown {
 }
 
 impl Shown {
-    fn of(crew: &CrewHub, service: &AgentService, sid: &str) -> Self {
+    fn of(
+        broadcast: &tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>,
+        service: &AgentService,
+        sid: &str,
+    ) -> Self {
         match service.nats() {
             Some(nats) => Self::Bus {
                 nats,
                 subject: workforce_nats::subjects::agent_progress(service.agent_id.as_str(), sid),
             },
-            None => Self::Here(crew.broadcast_tx()),
+            None => Self::Here(broadcast.clone()),
         }
     }
 

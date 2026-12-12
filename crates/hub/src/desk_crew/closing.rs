@@ -720,9 +720,6 @@ impl CrewHub {
                     Ok(done) => {
                         tracing::info!(session = %v.id, %boss, %done, "a boss closed a finished session");
                         self.closing.lock().said_done.remove(&v.id);
-                        if let Err(e) = self.desk.store().said_done_forget(v.id).await {
-                            tracing::debug!(session = %v.id, error = %format!("{e:#}"), "a closed session's word stays kept");
-                        }
                     }
                     Err(refused) => {
                         tracing::info!(session = %v.id, %boss, %refused, "a finished session couldn't be closed");

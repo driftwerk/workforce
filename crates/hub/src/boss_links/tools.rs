@@ -86,7 +86,7 @@ const NAME_SESSION: &str = "Name the session as <engine>/<id>, as crew.overview'
 /// The schema of the boss tool `name`: the local crew's, with sessions named
 /// `<engine>/<id>`, an `on` where no session says the engine, and no
 /// `agent_id` (a boss runs its group's sessions).
-fn schema(name: &str, engines: &[String]) -> Value {
+pub(crate) fn schema(name: &str, engines: &[String]) -> Value {
     let mut s = crate::desk_crew::crew_schema(name, workforce_desk::engine::startable);
     let session = json!({ "type": "string", "description": "A session as crew.overview's answers name it: <engine>/<id>" });
     if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
@@ -153,6 +153,41 @@ pub fn describe(name: &str) -> &'static str {
     }
 }
 
+/// Which of the group's engines the call `name` with `input` is for, with
+/// `input` made as that engine takes it: its session's id alone, and
+/// nothing the model wrote naming a link or another agent. `None` when it
+/// is for every engine.
+pub(crate) fn aim(name: &str, input: &mut Value) -> Result<Option<String>, String> {
+    let obj = input
+        .as_object_mut()
+        .ok_or_else(|| "The input must be an object.".to_string())?;
+    for key in ["link_id", "linkId", "agent_id"] {
+        obj.remove(key);
+    }
+    Ok(match reach(name) {
+        Reach::All if obj.get("subject_id").is_some_and(Value::is_string) => {
+            Some(engine_of(obj, "subject_id")?)
+        }
+        Reach::All => None,
+        Reach::Session => Some(engine_of(obj, "session_id")?),
+        Reach::On => Some(
+            obj.remove("on")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .ok_or("Say which engine in on, as crew.overview names it.")?,
+        ),
+    })
+}
+
+/// The engine of the session `obj[key]` names as `<engine>/<id>`, left as
+/// its id alone.
+fn engine_of(obj: &mut serde_json::Map<String, Value>, key: &str) -> Result<String, String> {
+    let named = obj.get(key).and_then(Value::as_str).ok_or(NAME_SESSION)?;
+    let (engine, id) = split_session(named).ok_or(NAME_SESSION)?;
+    let (engine, id) = (engine.to_string(), id.to_string());
+    obj.insert(key.into(), json!(id));
+    Ok(engine)
+}
+
 /// The boss tools a wake turn asks the person before using: those that
 /// start work rather than steer what runs.
 pub(crate) const WAKE_HELD: [&str; 3] = ["crew.start_session", "crew.resume", "crew.restart"];
@@ -217,41 +252,8 @@ impl BossTool {
     }
 
     async fn run(&self, state: &GatewayState, mut input: Value) -> Result<Value, String> {
-        let Some(obj) = input.as_object_mut() else {
-            return Err("The input must be an object.".into());
-        };
-        // Nothing the model writes names a link or another agent.
-        for key in ["link_id", "linkId", "agent_id"] {
-            obj.remove(key);
-        }
         let links = self.links(state);
-        // Which engine, and the input it is sent.
-        let engine = match reach(self.name) {
-            Reach::All => match obj.get("subject_id").and_then(Value::as_str) {
-                Some(named) => {
-                    let (engine, id) = split_session(named).ok_or(NAME_SESSION)?;
-                    let (engine, id) = (engine.to_string(), id.to_string());
-                    obj.insert("subject_id".into(), json!(id));
-                    Some(engine)
-                }
-                None => None,
-            },
-            Reach::Session => {
-                let named = obj
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .ok_or(NAME_SESSION)?;
-                let (engine, id) = split_session(named).ok_or(NAME_SESSION)?;
-                let (engine, id) = (engine.to_string(), id.to_string());
-                obj.insert("session_id".into(), json!(id));
-                Some(engine)
-            }
-            Reach::On => Some(
-                obj.remove("on")
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .ok_or("Say which engine in on, as crew.overview names it.")?,
-            ),
-        };
+        let engine = aim(self.name, &mut input)?;
         let Some(engine) = engine else {
             let asks = links.iter().map(|(id, engine)| {
                 let input = input.clone();
@@ -356,6 +358,26 @@ pub fn for_turn_on(
         .and_then(|p| BossConversation::of(session, service.agent_id.as_str(), p))
         .zip(person.and_then(|p| p.parse::<Uuid>().ok()));
     if let (Some(state), Some((conversation, person))) = (state, bound) {
+        // One that runs as one conversation has its own tools, reaching
+        // the group's engines from any replica.
+        #[cfg(feature = "postgres")]
+        if let Some(bosses) = state
+            .boss
+            .as_ref()
+            .filter(|_| super::links::takes_notices(state, &conversation.agent))
+        {
+            let tools = crate::boss::remote::tools::for_conversation(
+                state,
+                &bosses.store,
+                &conversation,
+                person,
+                &group,
+            );
+            for tool in tools {
+                registry.register(tool);
+            }
+            return Arc::new(registry);
+        }
         let links = state
             .uplinks
             .links_for(&conversation.group_key, person, &conversation.agent);
@@ -427,20 +449,36 @@ pub(crate) fn context_block_on(
     let conversation = BossConversation::of(session, service.agent_id.as_str(), person)?;
     let plain = |s: &str| -> String { s.chars().filter(|c| !c.is_control()).take(80).collect() };
     let group = super::conversation::group_name(session);
-    let engines: Vec<String> = state
-        .zip(person.parse::<Uuid>().ok())
-        .map(|(state, p)| {
-            state
+    let bound = state.zip(person.parse::<Uuid>().ok());
+    // One that runs as one conversation reaches each engine wherever its
+    // uplink is: it is told the group's engines, and crew.sessions says
+    // which are connected.
+    let conversing =
+        bound.is_some_and(|(state, _)| super::links::takes_notices(state, &conversation.agent));
+    let mut engines: Vec<String> = bound
+        .map(|(state, p)| match conversing {
+            true => {
+                super::links::group_links(state, p, &conversation.agent, &conversation.group_key)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|l| plain(&l.engine_name))
+                    .collect()
+            }
+            false => state
                 .uplinks
                 .links_for(&conversation.group_key, p, &conversation.agent)
                 .into_iter()
                 .map(|(_, e)| plain(&e))
-                .collect()
+                .collect(),
         })
         .unwrap_or_default();
-    let connected = match engines.is_empty() {
-        true => "none of its engines is connected now".to_string(),
-        false => format!("connected now: {}", engines.join(", ")),
+    engines.sort();
+    engines.dedup();
+    let connected = match (engines.is_empty(), conversing) {
+        (true, true) => "it has no live link now".to_string(),
+        (true, false) => "none of its engines is connected now".to_string(),
+        (false, true) => format!("its engines: {}", engines.join(", ")),
+        (false, false) => format!("connected now: {}", engines.join(", ")),
     };
     Some(format!(
         "[DESK BOSS CONTEXT]\nYou are the boss of the Desk group \"{group}\" for the person you're talking with ({connected}). \

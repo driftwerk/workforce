@@ -108,6 +108,8 @@ pub(crate) struct Runner {
     due_failing: Mutex<HashSet<Uuid>>,
     /// The conversations this replica compacts now.
     compacting: Mutex<HashSet<Uuid>>,
+    /// Its hub stopping: no turn begins once it is.
+    cancel: CancellationToken,
 }
 
 /// A conversation this replica compacts, for as long as it does.
@@ -128,20 +130,24 @@ struct Gives {
 }
 
 impl Runner {
-    pub(crate) fn new(hands: Arc<dyn Hands>, bosses: Bosses) -> Arc<Self> {
+    pub(crate) fn new(
+        hands: Arc<dyn Hands>,
+        bosses: Bosses,
+        cancel: CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(Self {
             hands,
             bosses,
             running: Mutex::default(),
             due_failing: Mutex::default(),
             compacting: Mutex::default(),
+            cancel,
         })
     }
 
-    /// Runs the kicks and the sweep until `cancel`.
-    pub(crate) fn spawn(self: &Arc<Self>, cancel: CancellationToken) {
+    /// Runs the kicks and the sweep until it is cancelled.
+    pub(crate) fn spawn(self: &Arc<Self>) {
         let kicks = Arc::clone(self);
-        let until = cancel.clone();
         tokio::spawn(async move {
             let mut stream = match kicks.bosses.bus.kicks().await {
                 Ok(stream) => stream,
@@ -152,7 +158,8 @@ impl Runner {
             };
             loop {
                 tokio::select! {
-                    () = until.cancelled() => return,
+                    biased;
+                    () = kicks.cancel.cancelled() => return,
                     kick = stream.next() => match kick {
                         Some(id) => kicks.wake(id),
                         None => {
@@ -169,7 +176,8 @@ impl Runner {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    () = cancel.cancelled() => return,
+                    biased;
+                    () = sweeper.cancel.cancelled() => return,
                     _ = tick.tick() => {}
                 }
                 if let Err(e) = sweeper.sweep().await {
@@ -228,8 +236,11 @@ impl Runner {
         });
     }
 
-    /// [`Self::wake`], to its end.
+    /// [`Self::wake`], to its end: nothing once the runner is cancelled.
     pub(crate) async fn woken(self: &Arc<Self>, conversation: Uuid) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
         let running = self.running.lock().get(&conversation).cloned();
         match running {
             Some(gives) => self.follow_up(conversation, &gives).await,
@@ -307,6 +318,9 @@ impl Runner {
             if pending.is_empty() {
                 self.compact_idle(c);
                 return Ok(true);
+            }
+            if self.cancel.is_cancelled() {
+                return Ok(false);
             }
             if !self.turn(&c, &pending, gives, work).await? {
                 return Ok(false);

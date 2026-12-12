@@ -238,10 +238,8 @@ pub struct CrewHub {
     listed: Mutex<HashMap<String, Vec<workforce_desk::crew::MentionedApproval>>>,
     /// When the overseer messaged other agents since the person last spoke.
     sent: Mutex<Vec<DateTime<Utc>>>,
-    /// Each agent's `[oversight]`, by the config.toml mtime it was read at.
-    read: Mutex<HashMap<String, (Option<SystemTime>, Oversight)>>,
-    /// The config.toml mtime each agent's couldn't be read at, said once.
-    unread: Mutex<HashMap<String, Option<SystemTime>>>,
+    /// Each agent's `[oversight]` as last read.
+    reads: OversightReads,
     /// The real money each overseer acting fully has spent today, in
     /// dollars, by agent, as last read ([`Self::read_spent_today`]): what
     /// keys paid for, never the person's plans. Act fully holds only under
@@ -581,7 +579,7 @@ pub(crate) async fn room_turn_refused(
 /// tools and summaries at once, and Desk knows its scope as it is now.
 pub(crate) fn config_saved(service: &AgentService) {
     if let Some(crew) = for_service(service) {
-        crew.read.lock().remove(service.agent_id.as_str());
+        crew.reads.forget(service.agent_id.as_str());
         crew.overseers();
         crew.poke.notify_one();
     }
@@ -865,6 +863,52 @@ fn mtime(workspace: &Path) -> Option<SystemTime> {
         .ok()
 }
 
+/// Each agent's `[oversight]`, by the config.toml mtime it was read at: one
+/// that can't be read (empty, half-written, invalid) is never kept, and
+/// what was last read stands until it can be.
+#[derive(Default)]
+pub(crate) struct OversightReads {
+    read: Mutex<HashMap<String, (Option<SystemTime>, Oversight)>>,
+    /// The config.toml mtime each agent's couldn't be read at, said once.
+    unread: Mutex<HashMap<String, Option<SystemTime>>>,
+}
+
+impl OversightReads {
+    /// `service`'s `[oversight]` as its config.toml says now; off when there
+    /// is none.
+    pub(crate) fn of(&self, service: &AgentService) -> Oversight {
+        let at = mtime(&service.workspace);
+        let id = service.agent_id.as_str().to_string();
+        let kept = self.read.lock().get(&id).cloned();
+        if let Some((_, o)) = kept.as_ref().filter(|(seen, _)| *seen == at) {
+            return o.clone();
+        }
+        match oversight_in(&service.workspace) {
+            Ok(o) => {
+                self.unread.lock().remove(&id);
+                self.read.lock().insert(id, (at, o.clone()));
+                o
+            }
+            Err(why) => {
+                if self.unread.lock().insert(id.clone(), at) != Some(at) {
+                    tracing::warn!(agent = %id, %why, "an agent's config.toml can't be read; its oversight stays as last read");
+                }
+                kept.map(|(_, o)| o).unwrap_or_default()
+            }
+        }
+    }
+
+    /// Reads `agent`'s again next time.
+    pub(crate) fn forget(&self, agent: &str) {
+        self.read.lock().remove(agent);
+    }
+
+    /// Reads every agent's again next time.
+    pub(crate) fn forget_all(&self) {
+        self.read.lock().clear();
+    }
+}
+
 impl CrewHub {
     /// Starts the crew for the hub `state` serves: the overseer's tools and
     /// summaries kept in step with its config, and the watcher that wakes it.
@@ -901,8 +945,7 @@ impl CrewHub {
             dm_turns: Mutex::default(),
             listed: Mutex::default(),
             sent: Mutex::default(),
-            read: Mutex::default(),
-            unread: Mutex::default(),
+            reads: OversightReads::default(),
             spent_today: Mutex::default(),
             #[cfg(test)]
             spent_pinned: Mutex::default(),
@@ -1036,7 +1079,7 @@ impl CrewHub {
         ));
         if let Some(bosses) = crew.state.boss.clone() {
             let hands = crate::boss::hands::HubHands::new(&crew, bosses.clone());
-            crate::boss::runner::Runner::new(Arc::new(hands), bosses).spawn(cancel.clone());
+            crate::boss::runner::Runner::new(Arc::new(hands), bosses, cancel.clone()).spawn();
         }
         tokio::spawn(line::line_loop(Arc::clone(&crew), cancel));
         crew
@@ -1068,29 +1111,15 @@ impl CrewHub {
         self.state.registry.all_services()
     }
 
-    /// `service`'s `[oversight]` as its config.toml says now; off when there
-    /// is none. One that can't be read (empty, half-written, invalid) is
-    /// never kept: what was last read stands until it can be.
+    /// The hub's agent `agent`, while it serves.
+    pub(crate) fn service(&self, agent: &str) -> Option<Arc<AgentService>> {
+        self.state.registry.get(agent)
+    }
+
+    /// `service`'s `[oversight]` as its config.toml says now
+    /// ([`OversightReads::of`]).
     pub(crate) fn oversight_of(&self, service: &AgentService) -> Oversight {
-        let at = mtime(&service.workspace);
-        let id = service.agent_id.as_str().to_string();
-        let kept = self.read.lock().get(&id).cloned();
-        if let Some((_, o)) = kept.as_ref().filter(|(seen, _)| *seen == at) {
-            return o.clone();
-        }
-        match oversight_in(&service.workspace) {
-            Ok(o) => {
-                self.unread.lock().remove(&id);
-                self.read.lock().insert(id, (at, o.clone()));
-                o
-            }
-            Err(why) => {
-                if self.unread.lock().insert(id.clone(), at) != Some(at) {
-                    tracing::warn!(agent = %id, %why, "an agent's config.toml can't be read; its oversight stays as last read");
-                }
-                kept.map(|(_, o)| o).unwrap_or_default()
-            }
-        }
+        self.reads.of(service)
     }
 
     /// The overseers and their settings, one per scope, as their configs

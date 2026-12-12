@@ -475,7 +475,7 @@ impl CrewHub {
             }
         }
         if switched {
-            self.read.lock().clear();
+            self.reads.forget_all();
         }
         let current = self.overseers();
         // Act fully holds only under its budget: today's spend, read now,

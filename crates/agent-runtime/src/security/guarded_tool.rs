@@ -85,6 +85,10 @@ impl Tool for GuardedTool {
         self.inner.approval_requirement()
     }
 
+    fn approval_requirement_for(&self, input: &Value) -> Option<String> {
+        self.inner.approval_requirement_for(input)
+    }
+
     crate::delegate_call_facts!(inner);
 
     fn definition(&self) -> ToolDefinition {
