@@ -92,7 +92,7 @@ impl BossTool {
             Call::Sessions { logins } => crew.crew_sessions(&self.agent, &self.scope, logins).await,
             Call::Tell(text) => {
                 let c = self.conversation().await?;
-                crew.tell_person(&b, &c.key.person, &text).await
+                crew.tell_person(&b, &c, &text).await
             }
             Call::Act(tool, input) => {
                 // Read first: the person's words given after this are newer

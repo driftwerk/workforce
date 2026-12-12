@@ -2367,6 +2367,7 @@ mod inside;
 mod closing;
 mod conversing;
 mod conversing_machines;
+mod conversing_slack;
 
 mod decisions;
 mod directives;

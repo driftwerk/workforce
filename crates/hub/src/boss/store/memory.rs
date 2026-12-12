@@ -10,7 +10,7 @@ use workforce_common::session::reassigned_channel;
 
 use super::{
     owned_by, BossStore, Conversation, NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause,
-    PauseWhy, Pausing, Tally, Transcript, Watch, WorkItem,
+    PauseWhy, Pausing, SlackThread, Tally, Transcript, Watch, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -29,6 +29,7 @@ struct Rows {
     watches: BTreeMap<Uuid, Watch>,
     items: BTreeMap<Uuid, WorkItem>,
     transcripts: HashMap<(Uuid, CliKind), Transcript>,
+    slack_threads: HashMap<Uuid, SlackThread>,
     /// Who stopped all their conversations, and when.
     stops: HashMap<String, DateTime<Utc>>,
 }
@@ -148,6 +149,7 @@ impl Rows {
         self.watches.retain(|_, w| w.conversation != id);
         self.items.retain(|_, i| i.conversation != id);
         self.transcripts.retain(|(c, _), _| *c != id);
+        self.slack_threads.remove(&id);
     }
 }
 
@@ -814,5 +816,83 @@ impl BossStore for MemoryBossStore {
             .transcripts
             .get(&(conversation, engine))
             .cloned())
+    }
+
+    async fn slack_thread(&self, conversation: Uuid) -> Result<Option<SlackThread>> {
+        Ok(self.rows.lock().slack_threads.get(&conversation).cloned())
+    }
+
+    async fn slack_thread_at(
+        &self,
+        workspace: &str,
+        channel: &str,
+        ts: &str,
+    ) -> Result<Option<SlackThread>> {
+        Ok(self
+            .rows
+            .lock()
+            .slack_threads
+            .values()
+            .find(|t| {
+                t.workspace == workspace && t.channel == channel && t.ts.as_deref() == Some(ts)
+            })
+            .cloned())
+    }
+
+    async fn claim_slack_thread(
+        &self,
+        conversation: Uuid,
+        workspace: &str,
+        channel: &str,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let mut rows = self.rows.lock();
+        rows.conversation(conversation)?;
+        let free = rows
+            .slack_threads
+            .get(&conversation)
+            .is_none_or(|t| t.ts.is_none() && t.claimed_at < lapsed_before);
+        let claimed_at = Utc::now();
+        Ok(free.then(|| {
+            rows.slack_threads.insert(
+                conversation,
+                SlackThread {
+                    conversation,
+                    workspace: workspace.into(),
+                    channel: channel.into(),
+                    ts: None,
+                    claimed_at,
+                },
+            );
+            claimed_at
+        }))
+    }
+
+    async fn open_slack_thread(
+        &self,
+        conversation: Uuid,
+        claimed_at: DateTime<Utc>,
+        ts: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .slack_threads
+            .get_mut(&conversation)
+            .filter(|t| t.claimed_at == claimed_at && t.ts.is_none())
+            .map(|t| t.ts = Some(ts.into()))
+            .is_some())
+    }
+
+    async fn drop_slack_thread(&self, thread: &SlackThread) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let held = rows
+            .slack_threads
+            .get(&thread.conversation)
+            .is_some_and(|t| t.claimed_at == thread.claimed_at && t.ts == thread.ts);
+        if held {
+            rows.slack_threads.remove(&thread.conversation);
+        }
+        Ok(held)
     }
 }

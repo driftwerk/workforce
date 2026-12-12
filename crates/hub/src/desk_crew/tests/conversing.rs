@@ -684,7 +684,7 @@ async fn an_answer_goes_to_no_conversation_when_two_people_have_one_with_the_bos
 /// boss's conversation, once: the same message sent again lifts nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
-    use crate::boss::person::{given, Words};
+    use crate::boss::person::{given, Via, Words};
     use crate::boss::store::PauseWhy;
 
     with_stores(|pool, store| async move {
@@ -722,6 +722,7 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     shown: "Go on.",
                     mark: turn.turn.mark(),
                     trust: None,
+                    via: Via::Desk,
                 },
                 false,
             )

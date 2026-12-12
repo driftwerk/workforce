@@ -26,9 +26,9 @@ use super::read_only::read_only_in;
 use super::refusal::{Refusal, Refused};
 use super::tools::{Bound, CrewTool, Prepared};
 use super::CrewHub;
-use crate::boss::newer_word;
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
+use crate::boss::{newer_word, slack};
 
 pub(crate) use route::{route, schema, Call};
 
@@ -669,25 +669,27 @@ impl CrewHub {
         self.record(&mut d).await;
     }
 
-    /// Posts `text` to `owner`, the person of the boss `b`'s conversation,
-    /// in its Desk DM, in its own words.
+    /// Posts `text` to the person of `c`, the boss `b`'s conversation, in
+    /// its own words: in its Desk DM, then in its Slack thread when they have
+    /// it there.
     pub(crate) async fn tell_person(
         &self,
         b: &Bound,
-        owner: &str,
+        c: &Conversation,
         text: &str,
     ) -> Result<Value, String> {
         let delivery = crate::desk_surface::Delivery::text(
             workforce_common::channels::desk::DeliveryKind::Update,
             text,
         );
-        self.deliver_with_extras(&b.service, owner, delivery, &Default::default())
+        self.deliver_with_extras(&b.service, &c.key.person, delivery, &Default::default())
             .await
             .map_err(|e| {
                 tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
                 "Not told: Desk couldn't post it just now; try again in a moment.".to_string()
             })?;
-        Ok(json!("Told the person."))
+        let slack = slack::post(self, c, slack::Post::Text(text)).await;
+        Ok(json!(slack::said_with("Told the person.", slack)))
     }
 
     /// The person accepted (and it was done) or dismissed `s`, a card a

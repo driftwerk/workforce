@@ -33,6 +33,7 @@ fn words<'a>(id: &str, text: &'a str) -> Words<'a> {
             ..DeskMark::default()
         },
         trust: None,
+        via: Via::Desk,
     }
 }
 

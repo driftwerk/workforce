@@ -639,10 +639,15 @@ impl CrewHub {
         match opened {
             Opened::New(i) => {
                 self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
-                Ok(json!(format!(
-                    "Asked: it is with the person now, as item {}.",
-                    i.id
-                )))
+                let asked = format!("Asked: it is with the person now, as item {}.", i.id);
+                let slack = match classic {
+                    true => None,
+                    false => {
+                        crate::boss::slack::post_as(self, boss, crate::boss::slack::Post::Card(&i))
+                            .await
+                    }
+                };
+                Ok(json!(crate::boss::slack::said_with(&asked, slack)))
             }
             Opened::Again(i) => Ok(json!(format!(
                 "You already asked this at {} (item {}), so nothing new was said; it is updated.",
@@ -1390,6 +1395,13 @@ impl CrewHub {
         }
     }
 
+    /// Whether the boss `boss` acts at Act fully now.
+    pub(crate) fn acts_fully(&self, boss: &str) -> bool {
+        self.overseer_named(boss).is_some_and(|(_, o)| {
+            self.level_now(boss, &o).0 == workforce_common::oversight::Level::Full
+        })
+    }
+
     /// Posts `text` about item `i` in `boss`'s DM, with its buttons (or the
     /// request's, `approvals`), and keeps its extras: at once, never held
     /// for a check-in. While the person types to the boss it goes once they
@@ -1405,9 +1417,7 @@ impl CrewHub {
     ) -> bool {
         // At Act fully the boss recommends nothing, and offers answers only
         // where it said why it couldn't decide.
-        let full = self.overseer_named(boss).is_some_and(|(_, o)| {
-            self.level_now(boss, &o).0 == workforce_common::oversight::Level::Full
-        });
+        let full = self.acts_fully(boss);
         let extras = Extras {
             item: Some(i.mention_at(full)),
             approvals,
@@ -2481,7 +2491,7 @@ pub(super) fn persons_own(key: &str) -> bool {
 
 /// Whether the person's `answer` to `item` is for its boss: not a session's
 /// wait or question it goes to, nor a preference it keeps or forgets.
-fn goes_to_boss(item: &OpenItem, answer: &str) -> bool {
+pub(crate) fn goes_to_boss(item: &OpenItem, answer: &str) -> bool {
     !waiting::is_waiting(&item.dedupe_key)
         && item.line_message.is_none()
         && super::preferences::overrule_of(item, answer).is_none()

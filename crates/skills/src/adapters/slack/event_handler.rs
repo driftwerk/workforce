@@ -168,12 +168,17 @@ pub enum SlackAction {
         old_text: String,
         new_text: String,
         message_ts: String,
+        /// The thread it is in, when it is a thread's.
+        thread_ts: Option<String>,
     },
     /// A message was deleted.
     MessageDeleted {
         workspace_id: String,
         channel: String,
         deleted_ts: String,
+        /// Who had sent it, and the thread it was in, when Slack says.
+        user: Option<String>,
+        thread_ts: Option<String>,
     },
     /// A user joined a channel.
     MemberJoinedChannel {
@@ -746,6 +751,7 @@ impl SlackEventHandler {
         let new_text = new_msg.text.unwrap_or_default();
         let old_text = old_msg.text.unwrap_or_default();
         let message_ts = new_msg.ts.unwrap_or_default();
+        let thread_ts = new_msg.thread_ts;
 
         // Skip if the text didn't actually change
         if new_text == old_text {
@@ -759,6 +765,7 @@ impl SlackEventHandler {
             old_text,
             new_text,
             message_ts,
+            thread_ts,
         }
     }
 
@@ -772,10 +779,13 @@ impl SlackEventHandler {
             None => return SlackAction::Ignore,
         };
 
+        let was = event.previous_message;
         SlackAction::MessageDeleted {
             workspace_id: self.workspace_id.clone(),
             channel,
             deleted_ts,
+            user: was.as_ref().and_then(|m| m.user.clone()),
+            thread_ts: was.and_then(|m| m.thread_ts),
         }
     }
 

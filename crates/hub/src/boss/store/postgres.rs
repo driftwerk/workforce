@@ -13,7 +13,8 @@ use workforce_postgres::{
 
 use super::{
     owned_by, BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
-    NoticeState, Opened, Pause, PauseWhy, Pausing, Tally, Transcript, Watch, WatchKind, WorkItem,
+    NoticeState, Opened, Pause, PauseWhy, Pausing, SlackThread, Tally, Transcript, Watch,
+    WatchKind, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -297,6 +298,16 @@ fn transcript_of(row: &Row) -> Result<Transcript> {
         size: row.try_get("size")?,
         turn: row.try_get("turn")?,
         kept_at: row.try_get("kept_at")?,
+    })
+}
+
+fn slack_thread_of(row: &Row) -> Result<SlackThread> {
+    Ok(SlackThread {
+        conversation: row.try_get("conversation")?,
+        workspace: row.try_get("workspace")?,
+        channel: row.try_get("channel")?,
+        ts: row.try_get("ts")?,
+        claimed_at: row.try_get("claimed_at")?,
     })
 }
 
@@ -1146,5 +1157,78 @@ impl BossStore for PostgresBossStore {
             transcript_of,
         )
         .await
+    }
+
+    async fn slack_thread(&self, conversation: Uuid) -> Result<Option<SlackThread>> {
+        self.first(
+            "SELECT * FROM slack_threads WHERE conversation = $1",
+            &[&conversation],
+            slack_thread_of,
+        )
+        .await
+    }
+
+    async fn slack_thread_at(
+        &self,
+        workspace: &str,
+        channel: &str,
+        ts: &str,
+    ) -> Result<Option<SlackThread>> {
+        self.first(
+            "SELECT * FROM slack_threads WHERE workspace = $1 AND channel = $2 AND ts = $3",
+            &[&workspace, &channel, &ts],
+            slack_thread_of,
+        )
+        .await
+    }
+
+    async fn claim_slack_thread(
+        &self,
+        conversation: Uuid,
+        workspace: &str,
+        channel: &str,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "INSERT INTO slack_threads (conversation, workspace, channel) VALUES ($1, $2, $3) \
+                 ON CONFLICT (conversation) DO UPDATE SET workspace = EXCLUDED.workspace, \
+                     channel = EXCLUDED.channel, claimed_at = now() \
+                 WHERE slack_threads.ts IS NULL AND slack_threads.claimed_at < $4 \
+                 RETURNING claimed_at",
+                &[&conversation, &workspace, &channel, &lapsed_before],
+            )
+            .await?
+            .map(|row| row.get(0)))
+    }
+
+    async fn open_slack_thread(
+        &self,
+        conversation: Uuid,
+        claimed_at: DateTime<Utc>,
+        ts: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE slack_threads SET ts = $3, opened_at = now() \
+                 WHERE conversation = $1 AND claimed_at = $2 AND ts IS NULL",
+                &[&conversation, &claimed_at, &ts],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn drop_slack_thread(&self, thread: &SlackThread) -> Result<bool> {
+        Ok(self
+            .changed(
+                "DELETE FROM slack_threads \
+                 WHERE conversation = $1 AND claimed_at = $2 AND ts IS NOT DISTINCT FROM $3",
+                &[&thread.conversation, &thread.claimed_at, &thread.ts],
+            )
+            .await?
+            == 1)
     }
 }
