@@ -20,6 +20,7 @@ use super::served::ServedStatus;
 use super::tools::Bound;
 use super::watcher::reported;
 use super::CrewHub;
+use crate::boss::store::Conversation;
 
 pub const MACHINES: &str = "crew.machines";
 pub const FOLDERS: &str = "crew.machine_folders";
@@ -108,6 +109,19 @@ fn path_of(input: &Value, required: bool) -> Result<Option<String>, String> {
         _ if required => Err("Say the path, like ~/projects/acme.".into()),
         _ => Ok(None),
     }
+}
+
+/// `input` to `crew.machine_run`, as the boss `agent` runs it: its own
+/// check, never another boss's it names, without the preference it cites.
+pub(crate) fn own_check(input: &Value, agent: &str) -> Value {
+    let mut kept = input.clone();
+    if let Some(o) = kept.as_object_mut() {
+        for f in super::preferences::ACT_FIELDS {
+            o.remove(f);
+        }
+        o.insert("agent_id".into(), json!(agent));
+    }
+    kept
 }
 
 pub(crate) fn machine_of(input: &Value) -> Result<&str, String> {
@@ -246,12 +260,13 @@ impl CrewHub {
     /// it cites allows it. What the judge there won't allow becomes a
     /// suggestion. Every run is in Activity, with its reason.
     /// `crew.machine_run` for the boss `b`: gated as its level says, or as
-    /// `decided` already, for a boss that runs as one conversation.
+    /// `decided` already, for a boss that runs as one conversation, whose
+    /// card is shown in it.
     pub(super) async fn machine_run_tool(
         &self,
         b: &Bound,
         input: &Value,
-        decided: Option<super::actions::Gate>,
+        decided: Option<(super::actions::Gate, &Conversation)>,
     ) -> Result<Value, String> {
         use super::actions::{Action, Gate};
         let reason = input
@@ -260,14 +275,7 @@ impl CrewHub {
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .ok_or("Give the reason: the person reads it in Activity.")?;
-        let mut kept = input.clone();
-        if let Some(o) = kept.as_object_mut() {
-            for f in super::preferences::ACT_FIELDS {
-                o.remove(f);
-            }
-            // Its own check, never another boss's it names.
-            o.insert("agent_id".into(), json!(b.service.agent_id.as_str()));
-        }
+        let kept = own_check(input, b.service.agent_id.as_str());
         let action = Action::parse(RUN, &kept)?;
         let applied = self.applied_preference(b, input).await?;
         let reason = match &applied {
@@ -278,15 +286,24 @@ impl CrewHub {
         let mut by = self.by_boss(&b.service, &reason);
         by.preference = applied.as_ref().map(|a| a.id);
         let (kept, action) = (&kept, &action);
-        let suggest = |why: String, by: super::By| async move {
-            let s = self.suggest(RUN, kept, action, &by).await?;
-            Ok::<Value, String>(json!({
-                "suggested": s.text,
-                "suggestion_id": s.id,
-                "note": format!("Not run: {why}. The person sees it as a suggestion beside your message and can run it or dismiss it; mention it briefly."),
-            }))
+        let (gate, conversation) = match decided {
+            Some((gate, c)) => (gate, Some(c)),
+            None => (self.gate(action, o), None),
         };
-        match decided.unwrap_or_else(|| self.gate(action, o)) {
+        let suggest = |why: String, by: super::By| async move {
+            let s = self
+                .suggest_for(RUN, kept, action, &by, conversation.map(|c| c.id))
+                .await?;
+            match conversation {
+                Some(c) => self.carded(b, c, &s, &why).await,
+                None => Ok(json!({
+                    "suggested": s.text,
+                    "suggestion_id": s.id,
+                    "note": format!("Not run: {why}. The person sees it as a suggestion beside your message and can run it or dismiss it; mention it briefly."),
+                })),
+            }
+        };
+        match gate {
             Gate::No(why) => Err(why.into_owned()),
             Gate::Refuse => {
                 Err("You only watch: tell the person what you would check instead.".into())

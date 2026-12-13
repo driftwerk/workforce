@@ -364,6 +364,12 @@ async fn at_suggest_a_machine_call_is_a_card_here_and_accepting_it_relays_it_as_
             card.text,
             format!("Tell {}: Rebase on main.", devbox.named())
         );
+        let [row] = b.rows_carrying(&card.id).await.try_into().unwrap();
+        assert_eq!(
+            row.desk.and_then(|d| d.delivery),
+            Some(workforce_common::channels::desk::DeliveryKind::Question),
+            "its own row in the DM, never a notice"
+        );
         b.crew.accept(&card).await.unwrap();
         let [nudge] = devbox.sent("crew.nudge").try_into().unwrap();
         assert_eq!(nudge.input["session_id"], json!(devbox.vel9.to_string()));

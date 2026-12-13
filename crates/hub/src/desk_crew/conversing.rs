@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget, DESK_CHANNEL};
 use workforce_common::oversight::{Level, Runtime, Scope};
-use workforce_desk::crew::By;
+use workforce_desk::crew::{By, Extras, MentionedSuggestion, Suggestion};
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
 use workforce_desk::line::{Delivery, LineMessage, Wait};
 use workforce_desk::model::Origin;
@@ -157,7 +157,10 @@ impl CrewHub {
         if let Some(acting) = acting {
             let rules = match tool {
                 super::machines::RUN => {
-                    let action = Action::parse(tool, input)?;
+                    let action = Action::parse(
+                        tool,
+                        &super::machines::own_check(input, b.service.agent_id.as_str()),
+                    )?;
                     Some(self.gate(&action, &b.oversight))
                 }
                 _ => None,
@@ -418,7 +421,7 @@ impl CrewHub {
             Allowed::Refuse(why) => Err(Refused::other(why.into_owned())),
             Allowed::Suggest(why) => {
                 return self
-                    .suggest_weighed(b, &w, &why, c.id)
+                    .suggest_weighed(b, &w, &why, c)
                     .await
                     .unwrap_or_else(|| {
                         Err(format!(
@@ -438,7 +441,7 @@ impl CrewHub {
                         &words.iter().collect::<Vec<_>>(),
                     ),
                 )),
-                Ok(None) => self.run_weighed(b, &w).await.and_then(|out| match out {
+                Ok(None) => self.run_weighed(b, &w, c).await.and_then(|out| match out {
                     Outcome::Done(v) => Ok(v),
                     Outcome::Line {
                         session,
@@ -467,11 +470,12 @@ impl CrewHub {
         limits.start_refused(c).await
     }
 
-    /// Does `w` for the boss `b`.
+    /// Does `w` for the boss `b` of conversation `c`.
     pub(crate) async fn run_weighed(
         self: &Arc<Self>,
         b: &Bound,
         w: &Weighed,
+        c: &Conversation,
     ) -> Result<Outcome, Refused> {
         let agent = b.service.agent_id.as_str();
         match &w.doing {
@@ -521,24 +525,25 @@ impl CrewHub {
                 }
             }
             Doing::Tool { tool, input } => self
-                .tool_weighed(tool, b, input, Gate::Run)
+                .tool_weighed(tool, b, input, Gate::Run, c)
                 .await
                 .map(Outcome::Done)
                 .map_err(Refused::other),
         }
     }
 
-    /// The crew tool `tool`'s own code, with `input`, for the boss `b`,
-    /// gated as `gate` says.
+    /// The crew tool `tool`'s own code, with `input`, for the boss `b` of
+    /// conversation `c`, gated as `gate` says.
     async fn tool_weighed(
         &self,
         tool: &str,
         b: &Bound,
         input: &Value,
         gate: Gate,
+        c: &Conversation,
     ) -> Result<Value, String> {
         match tool {
-            super::machines::RUN => self.machine_run_tool(b, input, Some(gate)).await,
+            super::machines::RUN => self.machine_run_tool(b, input, Some((gate, c))).await,
             super::machines::MAKE_FOLDER => self.machine_tool(tool, b, input).await,
             _ => self.plan_tool(tool, b, input).await,
         }
@@ -577,14 +582,14 @@ impl CrewHub {
     }
 
     /// A card for the person of what `w` would do, made by the boss `b` of
-    /// conversation `conversation`, `why` it is theirs: its answer comes
-    /// back to that conversation. None when `w` can't be a card.
+    /// conversation `c`, `why` it is theirs: its answer comes back to that
+    /// conversation. None when `w` can't be a card.
     pub(crate) async fn suggest_weighed(
         &self,
         b: &Bound,
         w: &Weighed,
         why: &str,
-        conversation: Uuid,
+        c: &Conversation,
     ) -> Option<Result<Value, String>> {
         let (tool, prepared) = match &w.doing {
             Doing::Here { tool, prepared, .. } => (tool, prepared),
@@ -593,7 +598,7 @@ impl CrewHub {
                 input,
             } => {
                 return Some(
-                    self.tool_weighed(tool, b, input, Gate::Suggest(why.to_string().into()))
+                    self.tool_weighed(tool, b, input, Gate::Suggest(why.to_string().into()), c)
                         .await,
                 )
             }
@@ -604,7 +609,7 @@ impl CrewHub {
                 input,
             } => {
                 return Some(
-                    self.machine_card(b, tool, machine, grant, input, why, conversation)
+                    self.machine_card(b, tool, machine, grant, input, why, c)
                         .await,
                 )
             }
@@ -612,30 +617,59 @@ impl CrewHub {
         };
         let by = self.conversing_by(b, prepared);
         let made = self
-            .suggest_for(
-                tool,
-                &prepared.input,
-                &prepared.action,
-                &by,
-                Some(conversation),
-            )
+            .suggest_for(tool, &prepared.input, &prepared.action, &by, Some(c.id))
             .await;
         Some(match made {
             Ok(s) => {
                 let level = self.conversing_level(b);
                 self.record_drafted(&prepared.action, &by, &s.text, why, level)
                     .await;
-                Ok(json!({
-                    "suggested": s.text,
-                    "card": s.id,
-                    "said": format!(
-                        "Suggested to the person (card {}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here.",
-                        s.id
-                    ),
-                }))
+                self.carded(b, c, &s, why).await
             }
             Err(e) => Err(e),
         })
+    }
+
+    /// Shows `s`, the card the boss `b` made in its conversation `c` as
+    /// `why` leaves it to the person, in a row of its own in their DM with
+    /// its buttons: what needs them, never a notice, kept under an id of the
+    /// card's own. What the boss is told of it.
+    pub(crate) async fn carded(
+        &self,
+        b: &Bound,
+        c: &Conversation,
+        s: &Suggestion,
+        why: &str,
+    ) -> Result<Value, String> {
+        let extras = Extras {
+            suggestions: vec![MentionedSuggestion {
+                id: s.id.clone(),
+                text: s.text.clone(),
+                state: s.state,
+            }],
+            ..Default::default()
+        };
+        let delivery = crate::desk_surface::Delivery::text(
+            DeliveryKind::Question,
+            format!("Suggested: {}", s.text),
+        );
+        self.deliver_with_extras_as(&b.service, &c.key.person, delivery, &extras, card_row(c.id, &s.id))
+            .await
+            .map_err(|e| {
+                tracing::warn!(card = %s.id, error = %format!("{e:#}"), "a boss's card wasn't shown to the person");
+                format!(
+                    "Not shown: Desk couldn't put card {} before the person just now; tell them what you'd do.",
+                    s.id
+                )
+            })?;
+        Ok(json!({
+            "suggested": s.text,
+            "card": s.id,
+            "said": format!(
+                "Suggested to the person (card {}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here.",
+                s.id
+            ),
+        }))
     }
 
     /// Records that the boss `b` didn't do `w`, and why.
@@ -902,6 +936,12 @@ fn about(action: &Action) -> Vec<String> {
         _ => None,
     };
     session.into_iter().chain(ticket).chain(handed).collect()
+}
+
+/// The DM row of the card `card` a boss made in conversation
+/// `conversation`: one per card.
+pub(crate) fn card_row(conversation: Uuid, card: &str) -> Uuid {
+    Uuid::new_v5(&conversation, format!("card:{card}").as_bytes())
 }
 
 /// A line message's delivery, in the words the boss reads (§5.2).

@@ -565,7 +565,7 @@ async fn attempt(
     let session_id = progress.session_id.clone();
     let shown = Shown::of(&seat.broadcast, service, &session_id);
     shown.say(&session_id, ChatProgress::Typing).await;
-    let forward = shown.forward(service, &session_id);
+    let forward = shown.forward(&session_id);
     let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
     let ended = match &conducted.ending {
         Ending::Finished(Ok(result)) => Ended::Kept {
@@ -643,19 +643,15 @@ impl Shown {
     /// What passes the turn's progress on, as [`Self::say`] does.
     fn forward(
         &self,
-        service: &AgentService,
         sid: &str,
     ) -> impl FnOnce(tokio::sync::mpsc::Receiver<ProgressEvent>) -> BoxFuture<'static, ()> {
         let (shown, sid) = (self.clone(), sid.to_string());
-        let mentions = matches!(shown, Self::Here(_))
-            .then(|| crate::gateway::mentions_for(service, &sid))
-            .flatten();
         move |rx| match shown {
             Self::Bus { nats, subject } => {
                 crate::chat_worker::forward_progress(rx, nats, subject, true).boxed()
             }
             Self::Here(tx) => {
-                crate::gateway::forward_local_progress(rx, tx, sid, false, mentions, None).boxed()
+                crate::gateway::forward_local_progress(rx, tx, sid, false, None, None).boxed()
             }
         }
     }
