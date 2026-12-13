@@ -258,7 +258,9 @@ async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
 }
 
 /// Puts the card `id`, saying `text`, that the engine of `live` made for
-/// the person of `c` before them: whether it is there now.
+/// the person of `c` before them, once the cadence they gave its boss lets
+/// what needs them through: whether it is there now. One held is left
+/// unacked, for its engine to send again.
 async fn shown(
     state: &GatewayState,
     live: &LiveLink,
@@ -274,8 +276,18 @@ async fn shown(
         id: id.to_string(),
         text: crate::redact::hide_secrets(text),
     };
-    match super::card(&service, c, card).await {
-        Ok(()) => true,
+    let held = workforce_desk::update_cadence::held_until(
+        &state.uplinks.oversight.of(&service).updates.cadence,
+        Utc::now(),
+        &service.config.user_timezone(),
+    )
+    .is_some();
+    match super::card(&service, c, card, held).await {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::info!(%link, card = id, "the person's cadence holds an engine's card: it is sent again");
+            false
+        }
         Err(e) => {
             tracing::warn!(%link, card = id, error = %format!("{e:#}"), "an engine's card wasn't put before the person: it is sent again");
             false

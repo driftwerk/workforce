@@ -609,6 +609,7 @@ async fn a_remote_call_left_to_the_person_is_one_card_sent_up_and_its_answer_tol
         let id = r.body["card"].as_str().unwrap().to_string();
         let card = d.store().suggestion(&id).await.unwrap().unwrap();
         assert_eq!(card.action["link"], json!(link), "its answer goes back on its link");
+        assert_eq!(card.action["shown"], json!(card.text));
         let [sent]: [workforce_desk::boss_outbox::Owed; 1] =
             owed(&d, link).await.try_into().unwrap();
         assert_eq!(
@@ -661,6 +662,44 @@ async fn a_remote_call_left_to_the_person_is_one_card_sent_up_and_its_answer_tol
         let line = d.line_thread(mine.id, None, None).await.unwrap();
         assert!(!line.iter().any(|m| m.text.contains("Squash")), "{line:?}");
 
+        // A request whose words the grant hides: its card is shown to the
+        // boss, and its answer told, without them.
+        let r = allans(
+            &crew,
+            "crew.approve",
+            link,
+            uuid::Uuid::new_v4(),
+            json!({"session_id": mine.id, "approval_id": uuid::Uuid::new_v4(),
+                   "reason": "It waits on you."}),
+        )
+        .await;
+        let hidden = "Allow acme-api's request";
+        assert_eq!(r.body["suggested"], json!(hidden), "{:?}", r.body);
+        let request = d
+            .store()
+            .suggestion(r.body["card"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(request.text, hidden, "the person reads it whole");
+        let request = Suggestion {
+            state: SuggestionState::Dismissed,
+            ..request
+        };
+        d.store().put_suggestion(&request).await.unwrap();
+        crew.card_answered(&request).await;
+        let up = owed(&d, link).await;
+        let sent = |dedupe: String| {
+            let id = uuid::Uuid::new_v5(&link, dedupe.as_bytes());
+            up.iter().find(|o| o.id == id).unwrap().text.clone()
+        };
+        assert_eq!(sent(format!("card:{}", request.id)), hidden);
+        let answered = sent(format!("suggestion:{}:dismissed", request.id));
+        assert!(
+            answered.contains(hidden) && !answered.contains(&request.text),
+            "{answered}"
+        );
+
         let owed = owed(&d, link).await;
         let answer = |card: &str, state: &str| {
             let id = uuid::Uuid::new_v5(&link, format!("suggestion:{card}:{state}").as_bytes());
@@ -703,7 +742,7 @@ async fn a_remote_call_left_to_the_person_is_one_card_sent_up_and_its_answer_tol
             "{:?}",
             r.body
         );
-        assert_eq!(d.store().suggestions(10).await.unwrap().len(), 2);
+        assert_eq!(d.store().suggestions(10).await.unwrap().len(), 3);
     })
     .await;
 }

@@ -3260,14 +3260,20 @@ mod uplink_tests {
     /// a moment later than it was.
     #[cfg(feature = "postgres")]
     fn runs_as(hub: &Hub, runtime: &str) {
-        let allan = hub.fx.state.registry.get("allan").unwrap();
-        let config = allan
-            .workspace
-            .join(workforce_common::config_files::WORKSPACE_CONFIG);
         let body = match runtime {
             "" => String::new(),
             r => format!("[desk_boss]\naccept = true\n\n[oversight]\nruntime = \"{r}\"\n"),
         };
+        configured(hub, &body);
+    }
+
+    /// Writes `allan`'s config as `body`, as a moment later than it was.
+    #[cfg(feature = "postgres")]
+    fn configured(hub: &Hub, body: &str) {
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let config = allan
+            .workspace
+            .join(workforce_common::config_files::WORKSPACE_CONFIG);
         std::fs::write(&config, body).unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
         std::fs::File::options()
@@ -3490,6 +3496,54 @@ mod uplink_tests {
         named["about"] = json!("session:7c0a8f9e-4f6b-4a35-9d3a-0d2f6b1e2a11");
         send(&mut s, named).await;
         assert_eq!(next(&mut s).await.unwrap()["refused"][0]["id"], json!(bad));
+    }
+
+    /// A card that comes while the person's cadence holds what needs them
+    /// isn't put before them nor acked, so its engine sends it again; once
+    /// the cadence lets it through, it is.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn an_engines_card_waits_out_the_persons_cadence() {
+        let (hub, mut s, acme, _, sam) = conversing().await;
+        let link = acme.link.link_id;
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
+        let card = "01KC2M7Q4ZJ8V3N5T6W9X0Y1CD";
+        let frame = |id: Uuid, about: &str| {
+            json!({"type": "notice", "linkId": link, "id": id, "kind": "card",
+                   "about": about, "at": chrono::Utc::now().to_rfc3339(),
+                   "text": "Tell acme-api: Rebase on main."})
+        };
+        let rows = async || {
+            let Some(c) = bosses.store.find(&key).await.unwrap() else {
+                return 0;
+            };
+            let row = crate::desk_crew::conversing::cards::card_row(c.id, card).to_string();
+            let allan = hub.fx.state.registry.get("allan").unwrap();
+            allan
+                .sessions
+                .get(&c.id.to_string())
+                .unwrap()
+                .map_or(0, |s| s.messages.iter().filter(|m| m.id == row).count())
+        };
+
+        configured(
+            &hub,
+            "[desk_boss]\naccept = true\n\n[oversight]\nruntime = \"conversation\"\nupdates = { needs_you = \"roundup\", roundup = \"30m\" }\n",
+        );
+        let (held, refused) = (Uuid::new_v4(), Uuid::new_v4());
+        send(&mut s, frame(held, &format!("card:{card}"))).await;
+        send(&mut s, frame(refused, "card:")).await;
+        let ack = next(&mut s).await.unwrap();
+        assert_eq!(ack["ids"], json!([]), "{ack}");
+        assert_eq!(ack["refused"][0]["id"], json!(refused), "{ack}");
+        assert_eq!(rows().await, 0);
+
+        runs_as(&hub, "conversation");
+        let again = Uuid::new_v4();
+        send(&mut s, frame(again, &format!("card:{card}"))).await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([again]));
+        assert_eq!(rows().await, 1);
     }
 
     #[cfg(feature = "postgres")]

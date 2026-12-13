@@ -89,8 +89,8 @@ impl<'a> HeldFiles<'a> {
 /// without a caption is one, with no text. The text is what the live channel
 /// sends: secret markers as previews, credentials redacted; its attachments
 /// are the files its mark names and, for a person's, those their message
-/// holds that it doesn't; the card its mark carries is what it mentions to
-/// act on until [`with_extras`] reads more.
+/// holds that it doesn't; the card an agent's mark carries is what it
+/// mentions to act on until [`with_extras`] reads more.
 /// A person's message is theirs until [`with_authors`] says otherwise.
 fn said(
     entry: &TranscriptEntry,
@@ -135,10 +135,8 @@ fn said(
     if trimmed.is_empty() && attachments.is_empty() {
         return None;
     }
-    let desk = mark
-        .as_mut()
-        .and_then(|mark| mark.card.take())
-        .map(Into::into);
+    let card = mark.as_mut().and_then(|mark| mark.card.take());
+    let desk = card.filter(|_| from == Author::Agent).map(Into::into);
     Some(Said {
         id: entry.id.clone(),
         from,

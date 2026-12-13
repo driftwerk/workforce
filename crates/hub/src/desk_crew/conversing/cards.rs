@@ -35,16 +35,20 @@ pub(crate) fn card_row(conversation: Uuid, card: &str) -> Uuid {
     Uuid::new_v5(&conversation, format!("card:{card}").as_bytes())
 }
 
-/// The key a card made by a boss on another hub keeps its link under.
+/// The keys a card made by a boss on another hub keeps its link and the
+/// words its boss was shown under.
 const LINK: &str = "link";
+const SHOWN: &str = "shown";
 
 /// Where a card's answer goes back to its boss.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MadeIn {
     /// The boss's conversation here.
     Conversation(Uuid),
-    /// The link a boss on another hub made it on, whose outbox tells it.
-    Link(Uuid),
+    /// The link a boss on another hub made it on, whose outbox tells it,
+    /// and the card as its grant let that boss read it: its answer quotes
+    /// only that.
+    Link { link: Uuid, shown: String },
 }
 
 impl MadeIn {
@@ -52,7 +56,10 @@ impl MadeIn {
     pub(crate) fn keep(self, action: &mut Value) {
         match self {
             Self::Conversation(c) => action[crate::boss::tools::CONVERSATION] = json!(c),
-            Self::Link(l) => action[LINK] = json!(l),
+            Self::Link { link, shown } => {
+                action[LINK] = json!(link);
+                action[SHOWN] = json!(shown);
+            }
         }
     }
 }
@@ -63,7 +70,12 @@ pub(crate) fn made_in(s: &Suggestion) -> Option<MadeIn> {
     let kept = |key: &str| s.action[key].as_str().and_then(|v| v.parse().ok());
     kept(crate::boss::tools::CONVERSATION)
         .map(MadeIn::Conversation)
-        .or_else(|| kept(LINK).map(MadeIn::Link))
+        .or_else(|| {
+            Some(MadeIn::Link {
+                link: kept(LINK)?,
+                shown: s.action[SHOWN].as_str()?.to_string(),
+            })
+        })
 }
 
 /// What the boss is told of its card `id`, saying `text`, put before the

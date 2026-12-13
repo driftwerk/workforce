@@ -757,15 +757,19 @@ impl CrewHub {
                 .map(|id| format!("session:{id}"))
         });
         let dedupe = format!("suggestion:{}:{state}", s.id);
-        let text = format!(
-            "The person {said}: {}",
-            crate::boss::notices::quoted_own(&s.text, "your card")
-        );
+        let told = |card: &str| {
+            format!(
+                "The person {said}: {}",
+                crate::boss::notices::quoted_own(card, "your card")
+            )
+        };
         match made_in {
             MadeIn::Conversation(c) => {
-                self.notice(c, about, dedupe, text).await;
+                self.notice(c, about, dedupe, told(&s.text)).await;
             }
-            MadeIn::Link(link) => self.notice_link(link, about, dedupe, text).await,
+            MadeIn::Link { link, shown } => {
+                self.notice_link(link, about, dedupe, told(&shown)).await
+            }
         }
     }
 

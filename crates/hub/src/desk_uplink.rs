@@ -45,8 +45,7 @@
 //!   of `turn_end`, `asked`, `failed`, `delivery`, `person_elsewhere`,
 //!   `request`, or `card`: a card the boss made for the person here, which
 //!   its hub shows them, sent only where `ready`'s `features` has `cards`;
-//!   `about` `session:<id>`, `card:<id>` for a card, or
-//!   null; `text` at most
+//!   `about` `session:<id>`, `card:<id>` for a card, or null; `text` at most
 //!   [`NOTICE_MAX`](crate::boss::notices::remote::NOTICE_MAX) characters,
 //!   fenced, never more than the grant shows;
 //! - the hub answers `{"type": "notice_ack", "linkId", "ids": [...],

@@ -154,8 +154,14 @@ pub(crate) async fn post(
 /// Puts `card`, one an engine of the group made for the person of `c` on
 /// the boss's call, before them in its group's boss conversation, where
 /// their Desk draws its buttons: in a row of its own, once however often
-/// it comes.
-pub(crate) async fn card(service: &AgentService, c: &Conversation, card: DeskCard) -> Result<()> {
+/// it comes, and not while `held` (their cadence holds what needs them).
+/// Whether it is there now.
+pub(crate) async fn card(
+    service: &AgentService,
+    c: &Conversation,
+    card: DeskCard,
+    held: bool,
+) -> Result<bool> {
     let target = target(c);
     let row = card_row(c.id, &card.id);
     if has_row(
@@ -164,12 +170,15 @@ pub(crate) async fn card(service: &AgentService, c: &Conversation, card: DeskCar
         &c.key.person,
         row,
     ) {
-        return Ok(());
+        return Ok(true);
+    }
+    if held {
+        return Ok(false);
     }
     let delivery = crate::desk_surface::Delivery::card(card);
     crate::desk_surface::deliver_as(service, &c.key.person, &target, delivery, row.to_string())
         .await?;
-    Ok(())
+    Ok(true)
 }
 
 /// What every turn of the boss of the group `group` is told, the same each

@@ -1280,9 +1280,10 @@ impl CrewHub {
         }
         // A session it may never start here isn't the person's to start
         // for it either.
-        if matches!(action, Action::StartSession { .. }) {
-            self.served_launch(&action, g)?;
-        }
+        let launch = match &action {
+            Action::StartSession { .. } => Some(self.served_launch(&action, g)?),
+            _ => None,
+        };
         // What it says to a session carries in what its carrier says its
         // turn had read.
         let by = By {
@@ -1331,10 +1332,10 @@ impl CrewHub {
             }
             Gate::Suggest(why) => Ok(self.served_suggestion(&left, &why).await),
             Gate::Run => {
-                let done = match &action {
+                let done = match launch {
                     // Recorded as any order (its goal, its declared job),
                     // with the session it started.
-                    Action::StartSession { .. } => {
+                    Some(launch) => {
                         let reserved =
                             match Box::pin(self.assign_before(&action, &by, &order)).await? {
                                 super::assignments::Before::Send(r) => Some(r),
@@ -1344,14 +1345,14 @@ impl CrewHub {
                                 }
                             };
                         let who = by.clone();
-                        let started = self.served_start(&action, g, o, boss, by).await;
+                        let started = self.served_start(launch, g, o, boss, by).await;
                         if let Some(r) = &reserved {
                             let id = started.as_ref().ok().map(|(_, id)| *id);
                             Box::pin(self.assign_after(r, &who, None, id, started.is_ok())).await;
                         }
                         started?.0
                     }
-                    _ => Box::pin(self.perform_with(&action, by, &order)).await?,
+                    None => Box::pin(self.perform_with(&action, by, &order)).await?,
                 };
                 Ok((ServedStatus::Ok, json!({ "done": done })))
             }
@@ -1396,11 +1397,10 @@ impl CrewHub {
     /// boss here, and this is their own computer, whose Desk answers the
     /// card.
     fn card_link(&self, link: Option<&str>) -> Option<Linked> {
-        let link = link?.parse().ok()?;
-        match self.desk.on_machine() {
-            true => None,
-            false => remote::link(self, link).filter(Linked::takes_cards),
+        if self.desk.on_machine() {
+            return None;
         }
+        remote::link(self, link?.parse().ok()?).filter(Linked::takes_cards)
     }
 
     /// Makes the card of `left` on `l` for its boss's hub to put before the
@@ -1419,7 +1419,10 @@ impl CrewHub {
                 left.input,
                 left.action,
                 left.by,
-                Some(MadeIn::Link(l.id())),
+                Some(MadeIn::Link {
+                    link: l.id(),
+                    shown: shown.to_string(),
+                }),
             )
             .await
             .ok()?;
@@ -1501,13 +1504,12 @@ impl CrewHub {
         })
     }
 
-    /// Starts the session `action` asks for, for the served boss, as
-    /// [`Self::served_launch`] checks it: in that engine's own mode, with
-    /// nothing of the person's (no approvals said for it, no environment,
-    /// no account, no worktree), in the grant's group.
+    /// Starts `launch` for the served boss of `g`: in its engine's own
+    /// mode, with nothing of the person's (no approvals said for it, no
+    /// environment, no account, no worktree), in the grant's group.
     async fn served_start(
         &self,
-        action: &Action,
+        launch: Launch<'_>,
         g: &Grant,
         o: &Oversight,
         boss: &str,
@@ -1520,7 +1522,7 @@ impl CrewHub {
             engine,
             model,
             view,
-        } = self.served_launch(action, g)?;
+        } = launch;
         let party = Party::manager(boss, &boss_name(g));
         let _one = self.starting.lock().await;
         self.slot_free(&party, o, &by)?;
