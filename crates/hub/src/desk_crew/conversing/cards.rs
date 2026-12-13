@@ -168,7 +168,8 @@ impl CrewHub {
             id: s.id.clone(),
             text: s.text.clone(),
         });
-        let target = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        let target =
+            DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
         let posted = crate::desk_surface::deliver_as(
             service,
             &c.key.person,
