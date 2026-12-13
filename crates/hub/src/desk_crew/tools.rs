@@ -1262,7 +1262,7 @@ impl CrewTool {
                     super::served::ServedStatus::Ok => Ok(json!({ "done": said })),
                     super::served::ServedStatus::Suggested => Ok(json!({
                         "suggested": said,
-                        "note": format!("Not done: {machine} keeps it for the person to decide."),
+                        "note": format!("Not done: {machine} leaves it to the person there, and nothing was put before them: tell them what you'd do."),
                     })),
                 }
             }

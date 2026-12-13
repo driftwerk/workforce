@@ -3590,7 +3590,9 @@ impl CrewHub {
             .unwrap_or_else(|| "The person you work for".into())
     }
 
-    /// The suggestion `action` becomes, recorded and announced.
+    /// The suggestion `action` becomes, recorded and announced: for a boss
+    /// that runs as one conversation, made in it and posted in the DM as
+    /// its own cards are.
     pub(crate) async fn suggest(
         &self,
         tool: &str,
@@ -3598,7 +3600,18 @@ impl CrewHub {
         action: &Action,
         by: &By,
     ) -> Result<crew::Suggestion, String> {
-        self.suggest_for(tool, input, action, by, None).await
+        let conversing = self.conversing_boss(&by.party.id).await.map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "a boss's conversation wasn't read: its suggestion isn't made");
+            "The suggestion could not be made: its boss's conversation couldn't be read.".to_string()
+        })?;
+        let Some((service, c)) = conversing else {
+            return self.suggest_for(tool, input, action, by, None).await;
+        };
+        let s = self
+            .suggest_for(tool, input, action, by, Some(c.id))
+            .await?;
+        self.post_card(&service, &c, &s).await;
+        Ok(s)
     }
 
     /// [`Self::suggest`], made by a boss in its conversation

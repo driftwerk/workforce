@@ -295,7 +295,7 @@ impl CrewHub {
                 .suggest_for(RUN, kept, action, &by, conversation.map(|c| c.id))
                 .await?;
             match conversation {
-                Some(c) => self.carded(b, c, &s, &why).await,
+                Some(c) => Ok(self.carded(&b.service, c, &s, &why).await),
                 None => Ok(json!({
                     "suggested": s.text,
                     "suggestion_id": s.id,

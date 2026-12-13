@@ -365,6 +365,10 @@ impl CrewHub {
                 return;
             }
         };
+        // A boss that runs as one conversation had it posted as it was made.
+        if !self.runs_classic(&agent) {
+            return;
+        }
         let extras = workforce_desk::crew::Extras {
             suggestions: vec![workforce_desk::crew::MentionedSuggestion {
                 id: suggestion.id.clone(),

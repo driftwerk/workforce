@@ -125,9 +125,10 @@ impl CrewHub {
     /// the message that holds it: none for a boss that runs as one
     /// conversation, whose cards have rows of their own.
     pub(super) async fn keep_extras(&self, agent_id: &str, sid: &str, answer: &str) {
-        let extras = match self.runs_classic(agent_id) {
-            true => self.extras_for(agent_id, sid, answer).await,
-            false => Extras::default(),
+        let extras = if self.runs_classic(agent_id) {
+            self.extras_for(agent_id, sid, answer).await
+        } else {
+            Extras::default()
         };
         self.listed.lock().remove(sid);
         if extras.is_empty() {

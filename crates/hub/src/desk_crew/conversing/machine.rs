@@ -139,7 +139,7 @@ impl CrewHub {
         by.suggestion_id = Some(card.id.clone());
         self.desk
             .note(by.event(Kind::Suggested, None, format!("suggested: {}", card.text)));
-        self.carded(b, c, &card, why).await
+        Ok(self.carded(&b.service, c, &card, why).await)
     }
 
     /// Does what the person accepted on `s`, when it is a machine call's

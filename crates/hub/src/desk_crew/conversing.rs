@@ -7,6 +7,7 @@
 //! back, the person's parallel limit, budget, Stop and the loop guard on
 //! agents' hops.
 
+pub(super) mod cards;
 mod machine;
 mod route;
 
@@ -16,7 +17,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget, DESK_CHANNEL};
 use workforce_common::oversight::{Level, Runtime, Scope};
-use workforce_desk::crew::{By, Extras, MentionedSuggestion, Suggestion};
+use workforce_desk::crew::By;
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
 use workforce_desk::line::{Delivery, LineMessage, Wait};
 use workforce_desk::model::Origin;
@@ -520,7 +521,7 @@ impl CrewHub {
                         super::relay::older(machine, tool, &answer).unwrap_or(said)
                     ))),
                     super::served::ServedStatus::Suggested => Err(Refused::other(format!(
-                        "Not sent: {machine}'s grant leaves this to the person there, so it went to them as a suggestion, not to the session. Tell the person, or ask them to widen what {machine} lets you do. {said}"
+                        "Not sent: {machine}'s grant leaves this to the person there, so nothing went to the session and no card to them. Tell the person, or ask them to widen what {machine} lets you do. {said}"
                     ))),
                 }
             }
@@ -624,52 +625,10 @@ impl CrewHub {
                 let level = self.conversing_level(b);
                 self.record_drafted(&prepared.action, &by, &s.text, why, level)
                     .await;
-                self.carded(b, c, &s, why).await
+                Ok(self.carded(&b.service, c, &s, why).await)
             }
             Err(e) => Err(e),
         })
-    }
-
-    /// Shows `s`, the card the boss `b` made in its conversation `c` as
-    /// `why` leaves it to the person, in a row of its own in their DM with
-    /// its buttons: what needs them, never a notice, kept under an id of the
-    /// card's own. What the boss is told of it.
-    pub(crate) async fn carded(
-        &self,
-        b: &Bound,
-        c: &Conversation,
-        s: &Suggestion,
-        why: &str,
-    ) -> Result<Value, String> {
-        let extras = Extras {
-            suggestions: vec![MentionedSuggestion {
-                id: s.id.clone(),
-                text: s.text.clone(),
-                state: s.state,
-            }],
-            ..Default::default()
-        };
-        let delivery = crate::desk_surface::Delivery::text(
-            DeliveryKind::Question,
-            format!("Suggested: {}", s.text),
-        );
-        self.deliver_with_extras_as(&b.service, &c.key.person, delivery, &extras, card_row(c.id, &s.id))
-            .await
-            .map_err(|e| {
-                tracing::warn!(card = %s.id, error = %format!("{e:#}"), "a boss's card wasn't shown to the person");
-                format!(
-                    "Not shown: Desk couldn't put card {} before the person just now; tell them what you'd do.",
-                    s.id
-                )
-            })?;
-        Ok(json!({
-            "suggested": s.text,
-            "card": s.id,
-            "said": format!(
-                "Suggested to the person (card {}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here.",
-                s.id
-            ),
-        }))
     }
 
     /// Records that the boss `b` didn't do `w`, and why.
@@ -775,10 +734,7 @@ impl CrewHub {
     /// boss made in its conversation: told there.
     pub(crate) async fn card_answered(&self, s: &workforce_desk::crew::Suggestion) {
         use workforce_desk::crew::SuggestionState;
-        let Some(conversation) = s.action[crate::boss::tools::CONVERSATION]
-            .as_str()
-            .and_then(|c| c.parse::<Uuid>().ok())
-        else {
+        let Some(conversation) = cards::made_in(s) else {
             return;
         };
         let (state, said) = match s.state {
@@ -936,12 +892,6 @@ fn about(action: &Action) -> Vec<String> {
         _ => None,
     };
     session.into_iter().chain(ticket).chain(handed).collect()
-}
-
-/// The DM row of the card `card` a boss made in conversation
-/// `conversation`: one per card.
-pub(crate) fn card_row(conversation: Uuid, card: &str) -> Uuid {
-    Uuid::new_v5(&conversation, format!("card:{card}").as_bytes())
 }
 
 /// A line message's delivery, in the words the boss reads (§5.2).

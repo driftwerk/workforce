@@ -1827,6 +1827,8 @@ pub(super) async fn updates_loop(crew: Arc<CrewHub>, cancel: CancellationToken) 
             _ = every.tick() => {
                 // Held needs-you a restart left: theirs by now.
                 crew.post_due_cards().await;
+                // A conversation boss's cards a failed post or a restart left out.
+                crew.post_unshown_cards().await;
                 // A boss newly at Act fully asks the person's directives.
                 crew.look_at_directives().await;
                 crew.look_at_updates_apart();
