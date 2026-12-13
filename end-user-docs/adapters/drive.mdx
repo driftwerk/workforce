@@ -147,13 +147,13 @@ No parameters.
 
 ## Multi‑account support
 
-If you have connected multiple Google accounts via `google.setup`, you can specify which account to use with the `account` parameter on any tool. Omit it to use the default workspace.
+If you have connected multiple Google accounts via `google.setup`, you can specify which account to use with the `workspace` parameter on any tool (`account` is still read as `workspace`). Omit it to use your default account. Call `google.workspaces` to see the accounts you can use.
 
 Example:
 
 ```json
 {
-  "account": "work",
+  "workspace": "work",
   "file_id": "abc123"
 }
 ```
