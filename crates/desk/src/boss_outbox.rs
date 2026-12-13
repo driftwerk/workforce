@@ -29,6 +29,11 @@ pub const OWED_MOST: i64 = 1_000;
 pub const RESEND_FIRST: Duration = Duration::seconds(30);
 pub const RESEND_MOST: Duration = Duration::minutes(30);
 
+/// The kind of what is kept for a link's boss that is no notice for it: a
+/// card it made for the person, which its hub puts before them. It is
+/// about `card:<the card's id here>`.
+pub const CARD: &str = "card";
+
 /// A notice for the boss of `link`, as it is recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outgoing {

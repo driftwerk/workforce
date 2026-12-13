@@ -13,8 +13,8 @@
 use chrono::Utc;
 use uuid::Uuid;
 use workforce_desk::boss_notice::{Happened, Noticed, SessionChange};
-use workforce_desk::boss_outbox::{Outgoing, Owed};
-use workforce_desk::crew::ItemQuestion;
+use workforce_desk::boss_outbox::{Outgoing, Owed, CARD};
+use workforce_desk::crew::{ItemQuestion, Suggestion};
 use workforce_desk::grant::{Grant, Sees};
 use workforce_desk::line::LineMessage;
 use workforce_desk::model::{PendingApproval, SessionView};
@@ -34,7 +34,7 @@ pub const NOTICE_MAX: usize = 32_000;
 
 /// A link whose boss's hub takes notices, and the grant that serves its
 /// boss here now.
-pub(super) struct Linked {
+pub(crate) struct Linked {
     link: Uuid,
     /// Its boss, as Desk's rows name it (`<hub>/<agent>`).
     party: String,
@@ -58,6 +58,54 @@ pub(super) fn linked(crew: &CrewHub) -> Vec<Linked> {
             })
         })
         .collect()
+}
+
+impl Linked {
+    pub(crate) fn id(&self) -> Uuid {
+        self.link
+    }
+}
+
+/// The link `link`, while its boss's hub takes notices for it and its
+/// group's grant serves that boss here.
+pub(crate) fn link(crew: &CrewHub, link: Uuid) -> Option<Linked> {
+    linked(crew).into_iter().find(|l| l.link == link)
+}
+
+/// The card `s` the boss of `l` made for the person here, as it goes up
+/// for its hub to put before them.
+pub(crate) fn card(l: &Linked, s: &Suggestion) -> Outgoing {
+    let kept = format!("{CARD}:{}", s.id);
+    hidden(Outgoing {
+        link: l.link,
+        kind: CARD.into(),
+        about: Some(kept.clone()),
+        dedupe: kept,
+        text: s.text.clone(),
+        sees: l.grant.sees,
+        at: s.at,
+    })
+}
+
+/// The person's doing elsewhere, `text`, for the boss of `l`: kept once by
+/// `dedupe`.
+pub(crate) fn person_elsewhere(
+    l: &Linked,
+    about: Option<String>,
+    dedupe: String,
+    text: String,
+) -> Outgoing {
+    leaving(
+        l.link,
+        l.grant.sees,
+        Draft {
+            kind: NoticeKind::PersonElsewhere,
+            about,
+            dedupe,
+            text,
+            at: Utc::now(),
+        },
+    )
 }
 
 /// What `noticed` tells the boss of `l`, as it is kept to send up.
@@ -216,17 +264,26 @@ pub(crate) fn still_ours(crew: &CrewHub, g: &Grant, o: &Owed) -> bool {
     sees::still_shown(o.sees, g.sees) && session.unwrap_or(true)
 }
 
-/// `d`, for the boss of `link` under `sees`, as it may leave this engine:
-/// every secret hidden whole, at most [`NOTICE_MAX`] characters.
+/// `d`, for the boss of `link` under `sees`, as it may leave this engine
+/// ([`hidden`]).
 fn leaving(link: Uuid, sees: Sees, d: Draft) -> Outgoing {
-    Outgoing {
+    hidden(Outgoing {
         link,
         kind: d.kind.as_str().into(),
         about: d.about,
         dedupe: d.dedupe,
-        text: sees::capped(&hide_secrets(&d.text), NOTICE_MAX),
+        text: d.text,
         sees,
         at: d.at,
+    })
+}
+
+/// `o` as it may leave this engine: every secret hidden whole, at most
+/// [`NOTICE_MAX`] characters.
+fn hidden(o: Outgoing) -> Outgoing {
+    Outgoing {
+        text: sees::capped(&hide_secrets(&o.text), NOTICE_MAX),
+        ..o
     }
 }
 

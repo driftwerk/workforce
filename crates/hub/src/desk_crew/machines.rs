@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use workforce_common::oversight::Level;
 use workforce_desk::crew::{self, Kind, MachineRefused, Party};
 
+use super::conversing::cards::MadeIn;
 use super::relay::machine_ok;
 use super::served::ServedStatus;
 use super::tools::Bound;
@@ -292,7 +293,13 @@ impl CrewHub {
         };
         let suggest = |why: String, by: super::By| async move {
             let s = self
-                .suggest_for(RUN, kept, action, &by, conversation.map(|c| c.id))
+                .suggest_for(
+                    RUN,
+                    kept,
+                    action,
+                    &by,
+                    conversation.map(|c| MadeIn::Conversation(c.id)),
+                )
                 .await?;
             match conversation {
                 Some(c) => Ok(self.carded(&b.service, c, &s, &why).await),

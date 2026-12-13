@@ -3414,6 +3414,77 @@ mod uplink_tests {
         assert_eq!(next(&mut s).await.unwrap()["ids"], json!([third]));
     }
 
+    /// A card an engine made for the person on the boss's call is put
+    /// before them in the group's boss conversation, in one row of its own
+    /// however often it comes, with its buttons where their Desk reads it;
+    /// the boss isn't given it.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn an_engines_card_is_one_row_in_the_boss_conversation_and_never_a_notice() {
+        use workforce_desk::crew::{MentionedSuggestion, SuggestionState};
+        let (hub, mut s, acme, _, sam) = conversing().await;
+        let link = acme.link.link_id;
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
+        let card = "01KC2M7Q4ZJ8V3N5T6W9X0Y1AB";
+        let words = "Tell acme-api: Rebase on main.";
+        let frame = |id: Uuid| {
+            json!({"type": "notice", "linkId": link, "id": id, "kind": "card",
+                   "about": format!("card:{card}"),
+                   "at": chrono::Utc::now().to_rfc3339(), "text": words})
+        };
+
+        // Sent, sent again, and kept again under another id: acked each
+        // time, one row.
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [first, first, second] {
+            send(&mut s, frame(id)).await;
+            assert_eq!(next(&mut s).await.unwrap()["ids"], json!([id]));
+        }
+        let c = bosses.store.find(&key).await.unwrap().unwrap();
+        assert!(
+            bosses.store.pending(c.id, 100).await.unwrap().is_empty(),
+            "the boss isn't given it"
+        );
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let row = crate::desk_crew::conversing::cards::card_row(c.id, card).to_string();
+        let session = allan.sessions.get(&c.id.to_string()).unwrap().unwrap();
+        let rows: Vec<_> = session.messages.iter().filter(|m| m.id == row).collect();
+        assert_eq!(rows.len(), 1, "{:?}", session.messages);
+        assert_eq!(
+            rows[0].desk.as_ref().and_then(|d| d.delivery),
+            Some(workforce_common::channels::desk::DeliveryKind::Question)
+        );
+
+        // Their Desk reads it with the card's buttons.
+        let page = crate::desk_conversations::page(
+            allan.sessions.as_ref(),
+            &workforce_desk::Speaker::agent("allan", "Allan"),
+            &sam.to_string(),
+            &super::super::conversation::boss_channel(&acme.link.group_key),
+            workforce_desk::Cursor::Newest,
+            50,
+        )
+        .unwrap();
+        let shown = page.messages.iter().find(|m| m.id == row).unwrap();
+        assert_eq!(shown.text, format!("Suggested: {words}"));
+        assert_eq!(
+            shown.desk.as_ref().map(|d| d.suggestions.clone()),
+            Some(vec![MentionedSuggestion {
+                id: card.into(),
+                text: words.into(),
+                state: SuggestionState::Open,
+            }])
+        );
+
+        // One that names no card of the engine's is refused.
+        let bad = Uuid::new_v4();
+        let mut named = frame(bad);
+        named["about"] = json!("session:7c0a8f9e-4f6b-4a35-9d3a-0d2f6b1e2a11");
+        send(&mut s, named).await;
+        assert_eq!(next(&mut s).await.unwrap()["refused"][0]["id"], json!(bad));
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn a_classic_boss_hears_by_events_and_its_notices_are_let_be() {

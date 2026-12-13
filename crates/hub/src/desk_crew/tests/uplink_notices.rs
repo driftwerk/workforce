@@ -484,3 +484,161 @@ async fn a_classic_link_beside_a_conversing_one_still_hears_events() {
     })
     .await;
 }
+
+/// Allan's call `input` to nudge a session of Acme's, on `link` as its
+/// call `id`.
+async fn nudge(
+    crew: &Arc<CrewHub>,
+    link: uuid::Uuid,
+    id: uuid::Uuid,
+    input: Value,
+) -> crate::desk_crew::served::Served {
+    use crate::desk_crew::served::{ServedCall, SERVED_UNSAID};
+    crew.serve_crew(
+        ServedCall {
+            tool: "crew.nudge".into(),
+            input,
+            boss: workforce_desk::grant::BossRef::Remote {
+                hub: "driftwerk".into(),
+                agent: "allan".into(),
+            },
+            link_id: Some(link.to_string()),
+            call_id: Some(id.to_string()),
+            ceiling: None,
+            outside: Some(SERVED_UNSAID.to_string()),
+        },
+        "acme",
+    )
+    .await
+}
+
+/// A call a conversing remote boss's grant leaves to the person is one card
+/// here, kept with its link and sent up for its hub to put before them, the
+/// boss told so; "Do it" does it as the person's own and "Dismiss" doesn't,
+/// and each answer goes up to the boss as the person's doing. A call on a
+/// link whose hub shows no cards makes none, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_call_left_to_the_person_is_one_card_sent_up_and_its_answer_told_back() {
+    use crate::desk_crew::served::ServedStatus;
+    use workforce_desk::crew::Suggestion;
+
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let state = with_vault(dir.path());
+        let d = desk(pool, dir.path()).await;
+        let crew = CrewHub::start(
+            Arc::clone(&state),
+            d.clone(),
+            FAST,
+            CancellationToken::new(),
+        );
+        let mine = new_session(&d, dir.path(), "acme-api").await;
+        let item = workforce_desk::session_item(mine.id);
+        d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        grant(&d, "acme", 1, "status", &[mine.id]).await;
+        let link = uuid::Uuid::new_v4();
+        hold(&state, "acme", link).await;
+        let hub = BossHub::start(json!([{"linkId": link, "notices": true}])).await;
+        let vault = state.vault.as_ref().unwrap();
+        let (u, held) = (uplink(&state, &crew, &hub), desk_uplink::held_links(vault));
+        let socket = tokio::spawn(async move { u.connect_once(BOSS_HUB, &held, None).await });
+        eventually("the link kept as taking notices", async || {
+            desk_uplink::held_links(vault)
+                .iter()
+                .any(|l| l.link_id == link && l.notices)
+                .then_some(())
+        })
+        .await;
+        hub.down.send(json!({"close": true})).unwrap();
+        socket.await.unwrap();
+        let told = |message: &str| {
+            json!({"session_id": mine.id, "message": message, "reason": "It is behind main."})
+        };
+
+        // Allan doesn't run it, so telling it is the person's: one card.
+        let first = uuid::Uuid::new_v4();
+        let r = nudge(&crew, link, first, told("Rebase on main.")).await;
+        assert_eq!(r.status, ServedStatus::Suggested, "{:?}", r.body);
+        let said = r.body["said"].as_str().unwrap();
+        assert!(said.starts_with("Suggested to the person (card "), "{said}");
+        let id = r.body["card"].as_str().unwrap().to_string();
+        let card = d.store().suggestion(&id).await.unwrap().unwrap();
+        assert_eq!(card.action["link"], json!(link), "its answer goes back on its link");
+        let [sent]: [workforce_desk::boss_outbox::Owed; 1] =
+            owed(&d, link).await.try_into().unwrap();
+        assert_eq!(
+            (sent.kind.as_str(), sent.about.clone(), sent.text.as_str()),
+            ("card", Some(format!("card:{id}")), card.text.as_str())
+        );
+
+        // The same call sent again makes no second card.
+        let again = nudge(&crew, link, first, told("Rebase on main.")).await;
+        assert_eq!(again.status, ServedStatus::Suggested, "{:?}", again.body);
+        assert_eq!(d.store().suggestions(10).await.unwrap().len(), 1);
+        assert_eq!(owed(&d, link).await.len(), 1);
+
+        // "Do it": done as the person's own, and told back.
+        crew.accept(&card).await.unwrap();
+        let line = d.line_thread(mine.id, None, None).await.unwrap();
+        assert!(
+            line.iter()
+                .any(|m| m.text.contains("Rebase on main.") && m.from.kind == PartyKind::You),
+            "{line:?}"
+        );
+        let done = Suggestion {
+            state: SuggestionState::Done,
+            ..card
+        };
+        d.store().put_suggestion(&done).await.unwrap();
+        crew.card_answered(&done).await;
+
+        // "Dismiss": nothing done, and told back.
+        let r = nudge(&crew, link, uuid::Uuid::new_v4(), told("Squash your commits.")).await;
+        let other = d
+            .store()
+            .suggestion(r.body["card"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let dismissed = Suggestion {
+            state: SuggestionState::Dismissed,
+            ..other
+        };
+        d.store().put_suggestion(&dismissed).await.unwrap();
+        crew.card_answered(&dismissed).await;
+        let line = d.line_thread(mine.id, None, None).await.unwrap();
+        assert!(!line.iter().any(|m| m.text.contains("Squash")), "{line:?}");
+
+        let owed = owed(&d, link).await;
+        let answer = |card: &str, state: &str| {
+            let id = uuid::Uuid::new_v5(&link, format!("suggestion:{card}:{state}").as_bytes());
+            owed.iter().find(|o| o.id == id).cloned().unwrap()
+        };
+        let (accepted, dropped) = (answer(&done.id, "accepted"), answer(&dismissed.id, "dismissed"));
+        for (o, words) in [
+            (&accepted, "accepted your card, and it was done"),
+            (&dropped, "dismissed your card; nothing was done"),
+        ] {
+            assert_eq!(o.kind, "person_elsewhere");
+            assert_eq!(o.about, Some(format!("session:{}", mine.id)));
+            assert!(o.text.contains(words), "{}", o.text);
+        }
+
+        // A link whose hub shows no cards: none, and the boss is told so.
+        let r = nudge(&crew, uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), told("Pull first.")).await;
+        assert_eq!(r.status, ServedStatus::Suggested, "{:?}", r.body);
+        assert!(r.body["card"].is_null(), "{:?}", r.body);
+        assert!(
+            r.body["note"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing was put before the person"),
+            "{:?}",
+            r.body
+        );
+        assert_eq!(d.store().suggestions(10).await.unwrap().len(), 2);
+    })
+    .await;
+}

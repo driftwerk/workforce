@@ -3,16 +3,19 @@
 //! ([`card_row`]), and its answer told back in the conversation. The cards
 //! Desk's own looks make in its name go the same way ([`CrewHub::suggest`]);
 //! one a failed post or a restart left out is posted by the next look
-//! ([`CrewHub::post_unshown_cards`]).
+//! ([`CrewHub::post_unshown_cards`]). A boss on another hub's card is kept
+//! here by the link it came on, and shown in its group's boss conversation
+//! there ([`crate::boss::remote::card`]).
 
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_common::channels::desk::DeliveryKind;
+use workforce_common::channels::desk::DeskCard;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Oversight, Runtime};
+use workforce_common::session::SessionStore;
 use workforce_desk::crew::{Extras, MentionedSuggestion, Suggestion, SuggestionState};
 
 use super::super::CrewHub;
@@ -32,11 +35,60 @@ pub(crate) fn card_row(conversation: Uuid, card: &str) -> Uuid {
     Uuid::new_v5(&conversation, format!("card:{card}").as_bytes())
 }
 
-/// The conversation a card was made in, when a boss made it in one.
-pub(super) fn made_in(s: &Suggestion) -> Option<Uuid> {
-    s.action[crate::boss::tools::CONVERSATION]
-        .as_str()
-        .and_then(|c| c.parse().ok())
+/// The key a card made by a boss on another hub keeps its link under.
+const LINK: &str = "link";
+
+/// Where a card's answer goes back to its boss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MadeIn {
+    /// The boss's conversation here.
+    Conversation(Uuid),
+    /// The link a boss on another hub made it on, whose outbox tells it.
+    Link(Uuid),
+}
+
+impl MadeIn {
+    /// Keeps it on `action`, a card's.
+    pub(crate) fn keep(self, action: &mut Value) {
+        match self {
+            Self::Conversation(c) => action[crate::boss::tools::CONVERSATION] = json!(c),
+            Self::Link(l) => action[LINK] = json!(l),
+        }
+    }
+}
+
+/// Where a card was made, when a boss made it in its conversation or on a
+/// link.
+pub(crate) fn made_in(s: &Suggestion) -> Option<MadeIn> {
+    let kept = |key: &str| s.action[key].as_str().and_then(|v| v.parse().ok());
+    kept(crate::boss::tools::CONVERSATION)
+        .map(MadeIn::Conversation)
+        .or_else(|| kept(LINK).map(MadeIn::Link))
+}
+
+/// What the boss is told of `s`, its card put before the person as `why`
+/// leaves it to them.
+pub(crate) fn said(s: &Suggestion, why: &str) -> Value {
+    json!({
+        "suggested": s.text,
+        "card": s.id,
+        "said": format!(
+            "Suggested to the person (card {}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here.",
+            s.id
+        ),
+    })
+}
+
+/// Whether `person`'s conversation on `channel` in `sessions` has the row
+/// `row`.
+pub(crate) fn has_row(sessions: &dyn SessionStore, channel: &str, person: &str, row: Uuid) -> bool {
+    let row = row.to_string();
+    sessions
+        .find(channel, person)
+        .ok()
+        .flatten()
+        .and_then(|head| sessions.get(&head.id).ok().flatten())
+        .is_some_and(|c| c.messages.iter().any(|m| m.id == row))
 }
 
 impl CrewHub {
@@ -81,14 +133,7 @@ impl CrewHub {
         why: &str,
     ) -> Value {
         self.post_card(service, c, s).await;
-        json!({
-            "suggested": s.text,
-            "card": s.id,
-            "said": format!(
-                "Suggested to the person (card {}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here.",
-                s.id
-            ),
-        })
+        said(s, why)
     }
 
     /// Puts `s` in the DM of `c`'s person with `service`, unless its row is
@@ -96,7 +141,9 @@ impl CrewHub {
     /// cadence holds, or not posted, is left to the next look.
     pub(crate) async fn post_card(&self, service: &AgentService, c: &Conversation, s: &Suggestion) {
         let row = card_row(c.id, &s.id);
-        if self.card_held(service) || self.card_posted(service, c, row) {
+        if self.card_held(service)
+            || has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row)
+        {
             return;
         }
         let extras = Extras {
@@ -107,10 +154,10 @@ impl CrewHub {
             }],
             ..Default::default()
         };
-        let delivery = crate::desk_surface::Delivery::text(
-            DeliveryKind::Question,
-            format!("Suggested: {}", s.text),
-        );
+        let delivery = crate::desk_surface::Delivery::card(DeskCard {
+            id: s.id.clone(),
+            text: s.text.clone(),
+        });
         if let Err(e) = self
             .deliver_with_extras_as(service, &c.key.person, delivery, &extras, row)
             .await
@@ -131,18 +178,6 @@ impl CrewHub {
                 )
                 .is_some()
             })
-    }
-
-    /// Whether the DM of `c`'s person with `service` has the row `row`.
-    fn card_posted(&self, service: &AgentService, c: &Conversation, row: Uuid) -> bool {
-        let row = row.to_string();
-        service
-            .sessions
-            .find(DESK_CHANNEL, &c.key.person)
-            .ok()
-            .flatten()
-            .and_then(|head| service.sessions.get(&head.id).ok().flatten())
-            .is_some_and(|dm| dm.messages.iter().any(|m| m.id == row))
     }
 
     /// Posts each open card a conversation boss made in its conversation
@@ -175,7 +210,7 @@ impl CrewHub {
             for s in made.iter().filter(|s| {
                 s.state == SuggestionState::Open
                     && s.at <= now - UNSHOWN_AFTER
-                    && made_in(s) == Some(c.id)
+                    && made_in(s) == Some(MadeIn::Conversation(c.id))
             }) {
                 self.post_card(&service, &c, s).await;
             }

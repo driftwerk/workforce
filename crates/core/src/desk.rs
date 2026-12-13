@@ -764,6 +764,18 @@ pub struct DeskMark {
     /// person and its working note share it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<String>,
+    /// The card a boss made for the person that the message puts before
+    /// them, its buttons with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<DeskCard>,
+}
+
+/// A boss's card for the person: a suggestion kept on their own Desk, by
+/// its id there, and what it would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskCard {
+    pub id: String,
+    pub text: String,
 }
 
 impl DeskMark {

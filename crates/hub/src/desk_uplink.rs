@@ -43,7 +43,9 @@
 //! - `{"type": "notice", "linkId", "id", "kind", "about", "at", "text"}`:
 //!   `id` is the same for one notice however often it is sent; `kind` one
 //!   of `turn_end`, `asked`, `failed`, `delivery`, `person_elsewhere`,
-//!   `request`; `about` `session:<id>` or null; `text` at most
+//!   `request`, or `card`: a card the boss made for the person here, which
+//!   its hub shows them; `about` `session:<id>`, `card:<id>` for a card, or
+//!   null; `text` at most
 //!   [`NOTICE_MAX`](crate::boss::notices::remote::NOTICE_MAX) characters,
 //!   fenced, never more than the grant shows;
 //! - the hub answers `{"type": "notice_ack", "linkId", "ids": [...],
@@ -1156,17 +1158,9 @@ async fn send_events(
             }
         };
         for (link, asked, n) in kept {
-            match crew.desk().store().outbox_put(&n).await {
-                Ok(new) => {
-                    if new {
-                        crew.outboxed().send_modify(|n| *n += 1);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(link = %link, error = format!("{e:#}"), "a request for a boss on another hub wasn't kept: it is looked at again");
-                    if let Some(o) = offered.get_mut(&link) {
-                        o.retain(|(id, _), _| *id != asked);
-                    }
+            if !crew.outbox(&n).await {
+                if let Some(o) = offered.get_mut(&link) {
+                    o.retain(|(id, _), _| *id != asked);
                 }
             }
         }

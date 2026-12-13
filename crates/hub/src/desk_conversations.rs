@@ -89,7 +89,8 @@ impl<'a> HeldFiles<'a> {
 /// without a caption is one, with no text. The text is what the live channel
 /// sends: secret markers as previews, credentials redacted; its attachments
 /// are the files its mark names and, for a person's, those their message
-/// holds that it doesn't.
+/// holds that it doesn't; the card its mark carries is what it mentions to
+/// act on until [`with_extras`] reads more.
 /// A person's message is theirs until [`with_authors`] says otherwise.
 fn said(
     entry: &TranscriptEntry,
@@ -134,13 +135,17 @@ fn said(
     if trimmed.is_empty() && attachments.is_empty() {
         return None;
     }
+    let desk = mark
+        .as_mut()
+        .and_then(|mark| mark.card.take())
+        .map(Into::into);
     Some(Said {
         id: entry.id.clone(),
         from,
         author,
         text: shown(&entry.content),
         at: entry.timestamp,
-        desk: None,
+        desk,
         mark,
         attachments,
         client_id: entry.external_id.clone(),
@@ -578,10 +583,11 @@ pub(crate) async fn with_extras(desk: &workforce_desk::Desk, page: &mut Page) {
         .map(|m| m.id.clone())
         .collect();
     match desk.store().extras(&ids).await {
-        Ok(mut extras) => page
-            .messages
-            .iter_mut()
-            .for_each(|m| m.desk = extras.remove(&m.id)),
+        Ok(mut extras) => page.messages.iter_mut().for_each(|m| {
+            if let Some(kept) = extras.remove(&m.id) {
+                m.desk = Some(kept);
+            }
+        }),
         Err(e) => tracing::warn!(error = %e, "reading the extras of a DM failed"),
     }
 }

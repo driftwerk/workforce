@@ -685,6 +685,21 @@ impl Extras {
     }
 }
 
+/// The card a message puts before the person, open as the message says:
+/// what came of it is read where it is kept, on their own Desk.
+impl From<workforce_core::desk::DeskCard> for Extras {
+    fn from(card: workforce_core::desk::DeskCard) -> Self {
+        Self {
+            suggestions: vec![MentionedSuggestion {
+                id: card.id,
+                text: card.text,
+                state: SuggestionState::Open,
+            }],
+            ..Self::default()
+        }
+    }
+}
+
 /// A plan, as a card in its boss's DM names it: Desk reads the plan, and
 /// says when a newer revision has come since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

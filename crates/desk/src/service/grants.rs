@@ -182,12 +182,18 @@ impl Desk {
         })
     }
 
+    /// Whether this is a machine's engine, as its helper said, not the
+    /// person's own computer.
+    pub fn on_machine(&self) -> bool {
+        self.0.opts.bosses.machine
+    }
+
     /// Whether this machine's sessions' groups come from its grants: on a
     /// machine (as its helper said) once it was first granted any.
     pub fn stamps_from_grants(&self) -> bool {
         let run = self.0.grants.lock();
         // One whose grants couldn't be read is taken to have some.
-        self.0.opts.bosses.machine && (run.since.is_some() || !run.loaded)
+        self.on_machine() && (run.since.is_some() || !run.loaded)
     }
 
     /// Why the sidebar can't be changed here, when it can't: on a machine
