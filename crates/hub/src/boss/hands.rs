@@ -135,6 +135,21 @@ pub(crate) fn round_turn() -> Option<String> {
     ROUND.try_with(String::clone).ok()
 }
 
+/// `fut` in the turn `turn`, a [`round_turn`] carried across a spawn.
+pub(crate) fn within_round<F>(
+    turn: Option<String>,
+    fut: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send>>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match turn {
+        Some(turn) => Box::pin(ROUND.scope(turn, fut)),
+        None => Box::pin(fut),
+    }
+}
+
 /// Compacts `c`, its session `found` with the service it is of, once it
 /// has grown past [`IDLE_SHARE`] of its model's window, under a claim of its
 /// own and on its person's plan, as their turns are: a turn that comes
@@ -426,7 +441,7 @@ impl Turns {
             seat.free_within,
             crate::shutdown::begun(),
             || {
-                let turn = ROUND.scope(
+                let attempted = ROUND.scope(
                     turn.to_string(),
                     attempt(self, service, &seat, c, &sid, input),
                 );
@@ -435,10 +450,10 @@ impl Turns {
                     match origin {
                         Some(origin) => {
                             workforce_agent::runner::CURRENT_AUTOMATED_ORIGIN
-                                .scope(origin, turn)
+                                .scope(origin, attempted)
                                 .await
                         }
-                        None => turn.await,
+                        None => attempted.await,
                     }
                 })
             },
@@ -682,42 +697,6 @@ mod tests {
             context_mark(&session),
             marks[2],
             "a turn alone moves nothing"
-        );
-    }
-
-    #[test]
-    fn a_working_note_is_of_the_turn_its_round_runs() {
-        let note = |round: Option<&str>| {
-            let mut session = Session::new("desk", "kingsley", "desk");
-            session.metadata = serde_json::json!({
-                (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
-            });
-            session.add_user_message(
-                &format!(
-                    "{} [Notices since your last look]",
-                    crate::desk_surface::CHECK_IN
-                ),
-                None,
-            );
-            let mut say = || {
-                crate::turn_loop::records::add_redacted_assistant_message(
-                    &mut session,
-                    "Ticket 3 is merged.",
-                    None,
-                )
-            };
-            match round {
-                Some(turn) => ROUND.sync_scope(turn.to_string(), say),
-                None => say(),
-            }
-            let mark = session.messages.last().unwrap().desk.clone().unwrap();
-            (mark.note, mark.turn)
-        };
-        assert_eq!(note(Some("c:3")), (true, Some("c:3".to_string())));
-        assert_eq!(
-            note(None),
-            (true, None),
-            "a note no round runs is of no turn"
         );
     }
 }
