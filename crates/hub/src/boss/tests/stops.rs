@@ -104,7 +104,9 @@ async fn a_turn_its_runner_began_before_the_stop_never_goes_live_after_it() {
         stop_all(&hub.crew, &hub.bosses, None, PERSON, true)
             .await
             .unwrap();
-        let ended = hands.run(&c, "Deploy the export.", work).await;
+        let ended = hands
+            .run(&c, "Deploy the export.", &c.latest_turn(), work)
+            .await;
 
         assert_eq!(ended, Ended::Unrun, "what it was given waits");
         assert!(

@@ -555,7 +555,9 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
             panic!("nothing holds it");
         };
         let mut frames = crew.broadcast_tx().subscribe();
-        let ended = hands.run(&c, "Tell them it's done.", work).await;
+        let ended = hands
+            .run(&c, "Tell them it's done.", &c.latest_turn(), work)
+            .await;
 
         assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
         let sid = c.id.to_string();
@@ -582,6 +584,7 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
             .and_then(|m| m.desk)
             .expect("told in its DM");
         assert!(told.told, "marked as the boss's own words to the person");
+        assert_eq!(told.turn, Some(c.latest_turn()), "of the turn that told it");
         assert_eq!(
             told.delivery,
             Some(workforce_common::channels::desk::DeliveryKind::Update)

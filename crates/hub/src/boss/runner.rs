@@ -67,8 +67,8 @@ pub(crate) trait Hands: Send + Sync {
     async fn lifted(&self) -> Vec<Uuid>;
     /// Shows `given`, notices of `c` a round gave it, in its DM.
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()>;
-    /// Runs a turn of `c` on `input`, within `work`.
-    async fn run(&self, c: &Conversation, input: &str, work: Work) -> Ended;
+    /// Runs `turn`, a turn of `c`, on `input` within `work`.
+    async fn run(&self, c: &Conversation, input: &str, turn: &str, work: Work) -> Ended;
     /// Gives `text` to `c`'s own turn running here, known as `external_id`
     /// once taken; whether it went in.
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
@@ -365,7 +365,7 @@ impl Runner {
             follow_ups: Vec::new(),
         };
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
-        let ended = self.hands.run(c, &input, work).await;
+        let ended = self.hands.run(c, &input, &turn, work).await;
         let gives = std::mem::take(&mut *gives.lock().await);
         for id in std::iter::once(&turn).chain(&gives.follow_ups) {
             match &ended {

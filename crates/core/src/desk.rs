@@ -760,6 +760,10 @@ pub struct DeskMark {
     /// its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reacts_to: Option<String>,
+    /// The turn of a boss's conversation that said it: its words to the
+    /// person and its working note share it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
 }
 
 impl DeskMark {
@@ -1934,12 +1938,12 @@ mod tests {
         let told = DeskMark {
             delivery: Some(DeliveryKind::Update),
             told: true,
+            turn: Some("c:3".into()),
             ..DeskMark::default()
         };
-        assert_eq!(
-            serde_json::to_value(&told).unwrap(),
-            json!({"delivery": "update", "told": true})
-        );
+        let written = json!({"delivery": "update", "told": true, "turn": "c:3"});
+        assert_eq!(serde_json::to_value(&told).unwrap(), written);
+        assert_eq!(serde_json::from_value::<DeskMark>(written).unwrap(), told);
         let notice = DeskMark {
             delivery: Some(DeliveryKind::Notice),
             noticed: true,

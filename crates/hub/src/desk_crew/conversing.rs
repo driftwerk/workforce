@@ -681,13 +681,7 @@ impl CrewHub {
         c: &Conversation,
         text: &str,
     ) -> Result<Value, String> {
-        let delivery = crate::desk_surface::Delivery {
-            told: true,
-            ..crate::desk_surface::Delivery::text(
-                workforce_common::channels::desk::DeliveryKind::Update,
-                text,
-            )
-        };
+        let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()));
         self.deliver_with_extras(&b.service, &c.key.person, delivery, &Default::default())
             .await
             .map_err(|e| {

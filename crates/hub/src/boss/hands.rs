@@ -118,8 +118,8 @@ impl HubHands {
 }
 
 tokio::task_local! {
-    /// Set over a turn a conversation's runner runs.
-    static ROUND: ();
+    /// Set over a turn a conversation's runner runs, to the turn's id.
+    static ROUND: String;
 }
 
 /// Whether the turn in scope is one a boss conversation's runner runs: its
@@ -127,7 +127,12 @@ tokio::task_local! {
 /// so the person's next word never waits on it. A classic turn in the same
 /// DM, once its boss runs classic again, compacts as any other.
 pub(crate) fn in_round() -> bool {
-    ROUND.try_with(|_| ()).is_ok()
+    round_turn().is_some()
+}
+
+/// The id of the turn in scope, when a boss conversation's runner runs it.
+pub(crate) fn round_turn() -> Option<String> {
+    ROUND.try_with(String::clone).ok()
 }
 
 /// Compacts `c`, its session `found` with the service it is of, once it
@@ -293,7 +298,7 @@ impl Hands for HubHands {
         super::dm::show(service.sessions.as_ref(), c.id, given)
     }
 
-    async fn run(&self, c: &Conversation, input: &str, work: Work) -> Ended {
+    async fn run(&self, c: &Conversation, input: &str, turn: &str, work: Work) -> Ended {
         let Some((crew, service, o)) = self.boss(c) else {
             return Ended::Failed(format!("the boss {} is gone", c.key.agent));
         };
@@ -317,7 +322,7 @@ impl Hands for HubHands {
             broadcast: crew.broadcast_tx(),
             free_within: crew.timing().free_within,
         };
-        self.turns.run(&service, c, input, work, seat).await
+        self.turns.run(&service, c, input, turn, work, seat).await
     }
 
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool {
@@ -403,13 +408,14 @@ impl Turns {
         }
     }
 
-    /// Runs a turn of `c`, `service`'s, on `input` within `work`, as `seat`
-    /// says.
+    /// Runs `turn`, a turn of `c`, `service`'s, on `input` within `work`, as
+    /// `seat` says.
     pub(crate) async fn run(
         &self,
         service: &Arc<AgentService>,
         c: &Conversation,
         input: &str,
+        turn: &str,
         work: Work,
         seat: Seat,
     ) -> Ended {
@@ -420,7 +426,10 @@ impl Turns {
             seat.free_within,
             crate::shutdown::begun(),
             || {
-                let turn = ROUND.scope((), attempt(self, service, &seat, c, &sid, input));
+                let turn = ROUND.scope(
+                    turn.to_string(),
+                    attempt(self, service, &seat, c, &sid, input),
+                );
                 let origin = seat.origin.map(str::to_string);
                 work_use::within(work.clone(), async move {
                     match origin {
@@ -673,6 +682,42 @@ mod tests {
             context_mark(&session),
             marks[2],
             "a turn alone moves nothing"
+        );
+    }
+
+    #[test]
+    fn a_working_note_is_of_the_turn_its_round_runs() {
+        let note = |round: Option<&str>| {
+            let mut session = Session::new("desk", "kingsley", "desk");
+            session.metadata = serde_json::json!({
+                (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+            });
+            session.add_user_message(
+                &format!(
+                    "{} [Notices since your last look]",
+                    crate::desk_surface::CHECK_IN
+                ),
+                None,
+            );
+            let mut say = || {
+                crate::turn_loop::records::add_redacted_assistant_message(
+                    &mut session,
+                    "Ticket 3 is merged.",
+                    None,
+                )
+            };
+            match round {
+                Some(turn) => ROUND.sync_scope(turn.to_string(), say),
+                None => say(),
+            }
+            let mark = session.messages.last().unwrap().desk.clone().unwrap();
+            (mark.note, mark.turn)
+        };
+        assert_eq!(note(Some("c:3")), (true, Some("c:3".to_string())));
+        assert_eq!(
+            note(None),
+            (true, None),
+            "a note no round runs is of no turn"
         );
     }
 }

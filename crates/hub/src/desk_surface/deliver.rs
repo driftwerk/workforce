@@ -50,6 +50,9 @@ pub(crate) struct Delivery {
     pub request_id: Option<String>,
     /// A boss's own words to the person ([`DeskMark::told`]).
     pub told: bool,
+    /// The turn of the boss's conversation that told them
+    /// ([`DeskMark::turn`]).
+    pub turn: Option<String>,
 }
 
 impl Delivery {
@@ -60,6 +63,17 @@ impl Delivery {
             files: Vec::new(),
             request_id: None,
             told: false,
+            turn: None,
+        }
+    }
+
+    /// `text`, a boss's own words to the person, told in its conversation's
+    /// turn `turn`.
+    pub(crate) fn told(text: impl Into<String>, turn: Option<String>) -> Self {
+        Self {
+            told: true,
+            turn,
+            ..Self::text(DeliveryKind::Update, text)
         }
     }
 }
@@ -175,6 +189,7 @@ pub(crate) async fn deliver_as<'a>(
             request_id: delivery.request_id,
             files: delivery.files,
             told: delivery.told,
+            turn: delivery.turn,
             ..target.place.mark()
         }),
     };
