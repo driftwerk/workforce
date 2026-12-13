@@ -66,15 +66,14 @@ pub(crate) fn made_in(s: &Suggestion) -> Option<MadeIn> {
         .or_else(|| kept(LINK).map(MadeIn::Link))
 }
 
-/// What the boss is told of `s`, its card put before the person as `why`
-/// leaves it to them.
-pub(crate) fn said(s: &Suggestion, why: &str) -> Value {
+/// What the boss is told of its card `id`, saying `text`, put before the
+/// person as `why` leaves it to them.
+pub(crate) fn said(id: &str, text: &str, why: &str) -> Value {
     json!({
-        "suggested": s.text,
-        "card": s.id,
+        "suggested": text,
+        "card": id,
         "said": format!(
-            "Suggested to the person (card {}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here.",
-            s.id
+            "Suggested to the person (card {id}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here."
         ),
     })
 }
@@ -133,7 +132,7 @@ impl CrewHub {
         why: &str,
     ) -> Value {
         self.post_card(service, c, s).await;
-        said(s, why)
+        said(&s.id, &s.text, why)
     }
 
     /// Puts `s` in the DM of `c`'s person with `service`, unless its row is

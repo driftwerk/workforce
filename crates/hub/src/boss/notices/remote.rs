@@ -10,11 +10,11 @@
 //! person's. Every secret is hidden whole and the text capped before it is
 //! kept, so nothing past that leaves this engine.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_desk::boss_notice::{Happened, Noticed, SessionChange};
 use workforce_desk::boss_outbox::{Outgoing, Owed, CARD};
-use workforce_desk::crew::{ItemQuestion, Suggestion};
+use workforce_desk::crew::ItemQuestion;
 use workforce_desk::grant::{Grant, Sees};
 use workforce_desk::line::LineMessage;
 use workforce_desk::model::{PendingApproval, SessionView};
@@ -39,6 +39,8 @@ pub(crate) struct Linked {
     /// Its boss, as Desk's rows name it (`<hub>/<agent>`).
     party: String,
     grant: Grant,
+    /// Its boss's hub puts the cards its boss makes here before the person.
+    cards: bool,
 }
 
 /// The links this engine holds whose boss's hub takes notices for them,
@@ -55,6 +57,7 @@ pub(super) fn linked(crew: &CrewHub) -> Vec<Linked> {
                 link: l.link_id,
                 party: boss.party_id(),
                 grant,
+                cards: l.cards,
             })
         })
         .collect()
@@ -64,6 +67,12 @@ impl Linked {
     pub(crate) fn id(&self) -> Uuid {
         self.link
     }
+
+    /// Whether its boss's hub puts the cards its boss makes here before the
+    /// person.
+    pub(crate) fn takes_cards(&self) -> bool {
+        self.cards
+    }
 }
 
 /// The link `link`, while its boss's hub takes notices for it and its
@@ -72,18 +81,18 @@ pub(crate) fn link(crew: &CrewHub, link: Uuid) -> Option<Linked> {
     linked(crew).into_iter().find(|l| l.link == link)
 }
 
-/// The card `s` the boss of `l` made for the person here, as it goes up
-/// for its hub to put before them.
-pub(crate) fn card(l: &Linked, s: &Suggestion) -> Outgoing {
-    let kept = format!("{CARD}:{}", s.id);
+/// The card `id` the boss of `l` made for the person here at `at`, as it
+/// goes up for its hub to put before them, saying `text`.
+pub(crate) fn card(l: &Linked, id: &str, text: &str, at: DateTime<Utc>) -> Outgoing {
+    let kept = format!("{CARD}:{id}");
     hidden(Outgoing {
         link: l.link,
         kind: CARD.into(),
         about: Some(kept.clone()),
         dedupe: kept,
-        text: s.text.clone(),
+        text: text.to_string(),
         sees: l.grant.sees,
-        at: s.at,
+        at,
     })
 }
 

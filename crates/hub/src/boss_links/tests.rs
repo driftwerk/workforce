@@ -3422,7 +3422,14 @@ mod uplink_tests {
     #[tokio::test]
     async fn an_engines_card_is_one_row_in_the_boss_conversation_and_never_a_notice() {
         use workforce_desk::crew::{MentionedSuggestion, SuggestionState};
-        let (hub, mut s, acme, _, sam) = conversing().await;
+        let (hub, mut s, acme, ready, sam) = conversing().await;
+        assert!(
+            ready["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("cards")),
+            "{ready}"
+        );
         let link = acme.link.link_id;
         let bosses = hub.fx.state.boss.clone().unwrap();
         let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);

@@ -1278,6 +1278,11 @@ impl CrewHub {
         if let Some(why) = self.left_alone(&action) {
             return Err(why);
         }
+        // A session it may never start here isn't the person's to start
+        // for it either.
+        if matches!(action, Action::StartSession { .. }) {
+            self.served_launch(&action, g)?;
+        }
         // What it says to a session carries in what its carrier says its
         // turn had read.
         let by = By {
@@ -1289,6 +1294,7 @@ impl CrewHub {
             input: &kept,
             action: &action,
             by: &by,
+            grant: g,
             link,
         };
         // What no boss does, at every level, before the level is looked at.
@@ -1356,33 +1362,57 @@ impl CrewHub {
     /// them where the link it came on carries one ([`Self::card_link`]),
     /// else words for its boss alone.
     async fn served_suggestion(&self, left: &Left<'_>, why: &str) -> (ServedStatus, Value) {
+        let shown = self.described_to(left.action, left.grant);
         let carded = match self.card_link(left.link) {
-            Some(l) => self.served_card(&l, left, why).await,
+            Some(l) => self.served_card(&l, left, &shown, why).await,
             None => None,
         };
         (
             ServedStatus::Suggested,
             carded.unwrap_or_else(|| json!({
-                "suggested": self.describe(left.action),
+                "suggested": shown,
                 "note": format!("Not done: {why}. Nothing was put before the person: tell them what you'd do, and they decide."),
             })),
         )
     }
 
+    /// `action` in plain words as the boss served from `g` may read them:
+    /// a session's request in its own words only where `g` shows a
+    /// session's questions.
+    fn described_to(&self, action: &Action, g: &Grant) -> String {
+        match action {
+            Action::Approve { session, .. } if !sees::shows(g.sees, Part::Question) => {
+                format!("Allow {}'s request", self.session_name(*session))
+            }
+            Action::Deny { session, .. } if !sees::shows(g.sees, Part::Question) => {
+                format!("Deny {}'s request", self.session_name(*session))
+            }
+            _ => self.describe(action),
+        }
+    }
+
     /// The link `link` names, when a card made on it reaches the person:
-    /// its boss's hub shows them its cards, the grant serves that boss
-    /// here, and this is their own computer, whose Desk answers the card.
+    /// its boss's hub puts its cards before them, the grant serves that
+    /// boss here, and this is their own computer, whose Desk answers the
+    /// card.
     fn card_link(&self, link: Option<&str>) -> Option<Linked> {
         let link = link?.parse().ok()?;
         match self.desk.on_machine() {
             true => None,
-            false => remote::link(self, link),
+            false => remote::link(self, link).filter(Linked::takes_cards),
         }
     }
 
     /// Makes the card of `left` on `l` for its boss's hub to put before the
-    /// person: what the boss is told, or none when it couldn't be made.
-    async fn served_card(&self, l: &Linked, left: &Left<'_>, why: &str) -> Option<Value> {
+    /// person, said there as `shown`: what the boss is told, or none when it
+    /// couldn't be made.
+    async fn served_card(
+        &self,
+        l: &Linked,
+        left: &Left<'_>,
+        shown: &str,
+        why: &str,
+    ) -> Option<Value> {
         let s = self
             .suggest_for(
                 left.tool,
@@ -1393,8 +1423,8 @@ impl CrewHub {
             )
             .await
             .ok()?;
-        if self.outbox(&remote::card(l, &s)).await {
-            return Some(cards::said(&s, why));
+        if self.outbox(&remote::card(l, &s.id, shown, s.at)).await {
+            return Some(cards::said(&s.id, shown, why));
         }
         // Never shown, so never left open.
         let withdrawn = Suggestion {
@@ -1407,19 +1437,11 @@ impl CrewHub {
         None
     }
 
-    /// Starts the session `action` asks for, for the served boss: only in a
-    /// folder the grant names, only on an engine whose every call Desk
-    /// checks (and refuses when it can't), in that engine's own mode, with
-    /// nothing of the person's (no approvals said for it, no environment,
-    /// no account, no worktree), in the grant's group.
-    async fn served_start(
-        &self,
-        action: &Action,
-        g: &Grant,
-        o: &Oversight,
-        boss: &str,
-        by: By,
-    ) -> Result<(String, Uuid), String> {
+    /// The session `action` asks a served boss of `g` to start, as it may
+    /// here, or why not: only in a folder the grant names, only on an
+    /// engine whose every call Desk checks (and refuses when it can't),
+    /// never in a worktree, and with nothing that reads as an option.
+    fn served_launch<'a>(&self, action: &'a Action, g: &Grant) -> Result<Launch<'a>, String> {
         let Action::StartSession {
             folder,
             goal,
@@ -1433,7 +1455,6 @@ impl CrewHub {
         else {
             return Err("That isn't a session to start.".into());
         };
-        // What becomes its launch says nothing that reads as an option.
         if goal.trim_start().starts_with('-')
             || name
                 .as_deref()
@@ -1447,16 +1468,19 @@ impl CrewHub {
                     .into(),
             );
         }
-        let Some(folder) = folder_inside(folder, &g.folders) else {
+        let Some(inside) = folder_inside(folder, &g.folders) else {
             return Err(format!(
                 "{folder} isn't one of {}'s folders here: start it in one of those.",
                 g.name
             ));
         };
-        // Started where it was checked, as the disk spells it.
-        let folder = &folder.to_string_lossy().into_owned();
         let engine = engine.unwrap_or(Engine::Claude);
-        if let Some(m) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        let model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        if let Some(m) = &model {
             if !workforce_desk::engine::model_ok(engine, m) {
                 return Err(format!("\"{m}\" isn't a model {} takes.", engine.title()));
             }
@@ -1467,16 +1491,48 @@ impl CrewHub {
                 engine.title()
             ));
         }
-        let view = self.startable(engine, *view)?;
+        Ok(Launch {
+            folder: inside.to_string_lossy().into_owned(),
+            goal,
+            name: name.as_deref(),
+            engine,
+            model,
+            view: self.startable(engine, *view)?,
+        })
+    }
+
+    /// Starts the session `action` asks for, for the served boss, as
+    /// [`Self::served_launch`] checks it: in that engine's own mode, with
+    /// nothing of the person's (no approvals said for it, no environment,
+    /// no account, no worktree), in the grant's group.
+    async fn served_start(
+        &self,
+        action: &Action,
+        g: &Grant,
+        o: &Oversight,
+        boss: &str,
+        by: By,
+    ) -> Result<(String, Uuid), String> {
+        let Launch {
+            folder,
+            goal,
+            name,
+            engine,
+            model,
+            view,
+        } = self.served_launch(action, g)?;
         let party = Party::manager(boss, &boss_name(g));
         let _one = self.starting.lock().await;
         self.slot_free(&party, o, &by)?;
-        let label = name.clone().unwrap_or_else(|| {
-            std::path::Path::new(folder)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "session".into())
-        });
+        let label = name.map_or_else(
+            || {
+                std::path::Path::new(&folder)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "session".into())
+            },
+            str::to_string,
+        );
         let v = self
             .desk
             .create_for(
@@ -1486,20 +1542,14 @@ impl CrewHub {
                     engine,
                     view: Some(view),
                     name: label,
-                    cwd: folder.clone(),
-                    goal: goal.clone(),
+                    cwd: folder,
+                    goal: goal.to_string(),
                     worktree: None,
-                    prompt: Some(goal.clone()),
+                    prompt: Some(goal.to_string()),
                     approvals: None,
                     approve_for_me: false,
                     fast: false,
-                    // Only what the person asked for: a served boss's
-                    // default is its engine's own.
-                    model: model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|m| !m.is_empty())
-                        .map(str::to_string),
+                    model,
                     account: None,
                     env: Default::default(),
                     group: (g.group != workforce_desk::UNGROUPED).then(|| g.group.clone()),
@@ -1523,13 +1573,29 @@ impl CrewHub {
     }
 }
 
+/// A session a served boss may start here, as [`CrewHub::served_launch`]
+/// checked it.
+struct Launch<'a> {
+    /// Where it starts, as the disk spells it.
+    folder: String,
+    goal: &'a str,
+    name: Option<&'a str>,
+    engine: Engine,
+    /// Only what the person asked for: a served boss's default is its
+    /// engine's own.
+    model: Option<String>,
+    view: workforce_desk::engine::View,
+}
+
 /// A call its boss's grant leaves to the person: the tool and input it
-/// came as, what it would do, who would do it, and the link it came on.
+/// came as, what it would do, who would do it, the grant it came under and
+/// the link it came on.
 struct Left<'a> {
     tool: &'a str,
     input: &'a Value,
     action: &'a Action,
     by: &'a By,
+    grant: &'a Grant,
     link: Option<&'a str>,
 }
 

@@ -44,7 +44,8 @@
 //!   `id` is the same for one notice however often it is sent; `kind` one
 //!   of `turn_end`, `asked`, `failed`, `delivery`, `person_elsewhere`,
 //!   `request`, or `card`: a card the boss made for the person here, which
-//!   its hub shows them; `about` `session:<id>`, `card:<id>` for a card, or
+//!   its hub shows them, sent only where `ready`'s `features` has `cards`;
+//!   `about` `session:<id>`, `card:<id>` for a card, or
 //!   null; `text` at most
 //!   [`NOTICE_MAX`](crate::boss::notices::remote::NOTICE_MAX) characters,
 //!   fenced, never more than the grant shows;
@@ -133,6 +134,11 @@ pub struct HeldLink {
     /// said: its boss runs as one conversation there.
     #[serde(default)]
     pub notices: bool,
+    /// Its boss's hub puts before the person the cards its boss makes here,
+    /// as its last `ready` said (`features` has `cards`): only with
+    /// `notices`, which carry them.
+    #[serde(default)]
+    pub cards: bool,
 }
 
 impl std::fmt::Debug for HeldLink {
@@ -179,17 +185,27 @@ pub fn noticing(vault: &Vault, now: DateTime<Utc>) -> Vec<HeldLink> {
 }
 
 /// Keeps, for each held link of `links`, whether its hub takes notices for
-/// it, as `noticing` says: only where that changed.
-fn remember_notices(vault: &Vault, links: &BTreeMap<Uuid, &HeldLink>, noticing: &HashSet<Uuid>) {
+/// it, as `noticing` says, and its boss's cards with them where `cards`:
+/// only where that changed.
+fn remember_notices(
+    vault: &Vault,
+    links: &BTreeMap<Uuid, &HeldLink>,
+    noticing: &HashSet<Uuid>,
+    cards: bool,
+) {
     held_links(vault)
         .into_iter()
         .filter(|l| links.contains_key(&l.link_id))
-        .filter(|l| l.notices != noticing.contains(&l.link_id))
-        .for_each(|l| {
+        .filter_map(|l| {
+            let notices = noticing.contains(&l.link_id);
             let changed = HeldLink {
-                notices: !l.notices,
-                ..l
+                notices,
+                cards: notices && cards,
+                ..l.clone()
             };
+            (changed.notices != l.notices || changed.cards != l.cards).then_some(changed)
+        })
+        .for_each(|changed| {
             if let Err(e) = keep(vault, &changed) {
                 tracing::warn!(link = %changed.link_id, error = %e, "whether a boss link takes notices wasn't kept");
             }
@@ -401,9 +417,10 @@ async fn put_link(
     if !token_ok {
         return bad("that isn't a boss link token");
     }
-    let notices = held_links(vault)
+    let (notices, cards) = held_links(vault)
         .iter()
-        .any(|l| l.link_id == p.link_id && l.notices);
+        .find(|l| l.link_id == p.link_id)
+        .map_or((false, false), |l| (l.notices, l.cards));
     let link = HeldLink {
         group,
         hub: p.hub,
@@ -416,6 +433,7 @@ async fn put_link(
         agent_id: p.agent_id,
         revoked: false,
         notices,
+        cards,
     };
     match keep(vault, &link) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -791,7 +809,10 @@ impl Uplink {
             .filter_map(|l| l["linkId"].as_str()?.parse().ok())
             .filter(|id| accepted.contains_key(id))
             .collect();
-        remember_notices(vault, &accepted, &noticing);
+        let cards_taken = ready["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|x| x == "cards"));
+        remember_notices(vault, &accepted, &noticing, cards_taken);
         // What it asks open goes up again with the first look, and what
         // happened in each group while it was away now.
         let _ = sink
