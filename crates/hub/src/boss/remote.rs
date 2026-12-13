@@ -12,6 +12,9 @@
 //!   any replica to the one holding each engine's uplink
 //!   ([`crate::boss_links::route`]); every call decided by the engine under
 //!   its grant, as a classic remote boss's is.
+//! - **Its cards.** A call an engine leaves to the person is a card kept
+//!   there, which the engine sends up to be put before them here
+//!   ([`card`]); their answer comes back as a notice.
 
 pub(crate) mod hands;
 pub mod intake;
@@ -25,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 use eyre::{eyre, Result};
 use serde_json::json;
 use uuid::Uuid;
-use workforce_common::channels::desk::{DeskPlace, DeskTarget};
+use workforce_common::channels::desk::{DeskCard, DeskPlace, DeskTarget};
 use workforce_common::session::{Session, BOSS_KEY};
 use workforce_identity::remote_mcp_token::DeskLink;
 
@@ -33,6 +36,7 @@ use super::store::Conversation;
 use super::{BossKey, Bosses};
 use crate::boss_links::conversation::{boss_channel, is_desk_boss_channel, BossConversation};
 pub(crate) use crate::boss_links::links::{converses, takes_notices};
+use crate::desk_crew::conversing::cards::{card_row, has_row};
 use crate::gateway::GatewayState;
 use crate::serve::AgentService;
 
@@ -122,6 +126,17 @@ pub(crate) async fn ensure(
     Ok(c)
 }
 
+/// Where the person of `c` reads it: its group's boss conversation, as
+/// their Desk shows it.
+fn target(c: &Conversation) -> DeskTarget {
+    DeskTarget {
+        place: DeskPlace::Dm { thread: None },
+        channel: boss_channel(&c.key.scope),
+        device: None,
+        spoken: false,
+    }
+}
+
 /// Posts `text`, the boss's own words, to the person of `c` in its group's
 /// boss conversation, where their Desk shows it, and to their devices: told
 /// in its turn `turn`, when a turn told it.
@@ -131,15 +146,39 @@ pub(crate) async fn post(
     text: &str,
     turn: Option<String>,
 ) -> Result<()> {
-    let target = DeskTarget {
-        place: DeskPlace::Dm { thread: None },
-        channel: boss_channel(&c.key.scope),
-        device: None,
-        spoken: false,
-    };
     let delivery = crate::desk_surface::Delivery::told(text, turn);
-    crate::desk_surface::deliver(service, &c.key.person, &target, delivery).await?;
+    crate::desk_surface::deliver(service, &c.key.person, &target(c), delivery).await?;
     Ok(())
+}
+
+/// Puts `card`, one an engine of the group made for the person of `c` on
+/// the boss's call, before them in its group's boss conversation, where
+/// their Desk draws its buttons: in a row of its own, once however often
+/// it comes, and not while `held` (their cadence holds what needs them).
+/// Whether it is there now.
+pub(crate) async fn card(
+    service: &AgentService,
+    c: &Conversation,
+    card: DeskCard,
+    held: bool,
+) -> Result<bool> {
+    let target = target(c);
+    let row = card_row(c.id, &card.id);
+    if has_row(
+        service.sessions.as_ref(),
+        &target.channel,
+        &c.key.person,
+        row,
+    ) {
+        return Ok(true);
+    }
+    if held {
+        return Ok(false);
+    }
+    let delivery = crate::desk_surface::Delivery::card(card);
+    crate::desk_surface::deliver_as(service, &c.key.person, &target, delivery, row.to_string())
+        .await?;
+    Ok(true)
 }
 
 /// What every turn of the boss of the group `group` is told, the same each

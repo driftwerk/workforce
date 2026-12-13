@@ -1168,6 +1168,23 @@ impl CrewHub {
         &self.outboxed
     }
 
+    /// Keeps `n` for the uplink of its link to send, waking the uplinks
+    /// when it is new: whether it is kept.
+    pub(crate) async fn outbox(&self, n: &workforce_desk::boss_outbox::Outgoing) -> bool {
+        match self.desk.store().outbox_put(n).await {
+            Ok(new) => {
+                if new {
+                    self.outboxed.send_modify(|n| *n += 1);
+                }
+                true
+            }
+            Err(e) => {
+                tracing::warn!(link = %n.link, kind = %n.kind, error = format!("{e:#}"), "what a boss on another hub is owed wasn't kept");
+                false
+            }
+        }
+    }
+
     /// Where this hub keeps the conversations of its bosses that run as
     /// one, and the bus that wakes them.
     pub(crate) fn bosses(&self) -> Option<&crate::boss::Bosses> {

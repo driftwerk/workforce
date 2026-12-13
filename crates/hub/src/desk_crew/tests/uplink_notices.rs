@@ -12,9 +12,9 @@ use crate::desk_uplink::{self, Ended, Uplink};
 const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB";
 const SAID: &str = "only-a-boss-seeing-replies-reads-this";
 
-/// A boss hub that readies `links` as said: every frame the engine sends is
-/// kept in `got`, and each sent on `down` goes to the engine;
-/// `{"close": true}` closes the socket.
+/// A boss hub that readies `links` as said, offering `features`: every
+/// frame the engine sends is kept in `got`, and each sent on `down` goes to
+/// the engine; `{"close": true}` closes the socket.
 struct BossHub {
     addr: std::net::SocketAddr,
     got: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -22,7 +22,7 @@ struct BossHub {
 }
 
 impl BossHub {
-    async fn start(links: Value) -> Self {
+    async fn start(links: Value, features: Value) -> Self {
         let got = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let (down, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
@@ -31,7 +31,12 @@ impl BossHub {
             axum::Router::new().route(
                 "/ws/desk-boss",
                 axum::routing::get(move |ws: axum::extract::WebSocketUpgrade| {
-                    let (got, rx, links) = (Arc::clone(&got), Arc::clone(&rx), links.clone());
+                    let (got, rx, links, features) = (
+                        Arc::clone(&got),
+                        Arc::clone(&rx),
+                        links.clone(),
+                        features.clone(),
+                    );
                     async move {
                         ws.on_upgrade(move |mut s| async move {
                             use axum::extract::ws::Message as M;
@@ -45,7 +50,7 @@ impl BossHub {
                                 return;
                             };
                             let ready = json!({"type": "ready", "refused": [],
-                                               "links": links});
+                                               "links": links, "features": features});
                             let _ = s.send(M::Text(ready.to_string().into())).await;
                             let mut rx = rx.lock().await;
                             loop {
@@ -216,7 +221,7 @@ async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_
         .await;
         assert!(owed(&d, link).await.is_empty());
 
-        let hub = BossHub::start(json!([{"linkId": link, "notices": true}])).await;
+        let hub = BossHub::start(json!([{"linkId": link, "notices": true}]), json!([])).await;
         let uplink = uplink(&state, &crew, &hub);
         let connect = || {
             let (u, held) = (uplink.clone(), desk_uplink::held_links(vault));
@@ -432,8 +437,10 @@ async fn a_classic_link_beside_a_conversing_one_still_hears_events() {
         hold(&state, "acme", conversing).await;
         hold(&state, "globex", classic).await;
 
-        let hub = BossHub::start(json!([{"linkId": conversing, "notices": true},
-                                        {"linkId": classic}]))
+        let hub = BossHub::start(
+            json!([{"linkId": conversing, "notices": true}, {"linkId": classic}]),
+            json!([]),
+        )
         .await;
         let vault = state.vault.as_ref().unwrap();
         let (u, held) = (uplink(&state, &crew, &hub), desk_uplink::held_links(vault));
@@ -481,6 +488,280 @@ async fn a_classic_link_beside_a_conversing_one_still_hears_events() {
             "{got:?}"
         );
         socket.abort();
+    })
+    .await;
+}
+
+/// Allan's call of `tool` with `input` to Acme's grant, on `link` as its
+/// call `id`.
+async fn allans(
+    crew: &Arc<CrewHub>,
+    tool: &str,
+    link: uuid::Uuid,
+    id: uuid::Uuid,
+    input: Value,
+) -> crate::desk_crew::served::Served {
+    use crate::desk_crew::served::{ServedCall, SERVED_UNSAID};
+    crew.serve_crew(
+        ServedCall {
+            tool: tool.into(),
+            input,
+            boss: workforce_desk::grant::BossRef::Remote {
+                hub: "driftwerk".into(),
+                agent: "allan".into(),
+            },
+            link_id: Some(link.to_string()),
+            call_id: Some(id.to_string()),
+            ceiling: None,
+            outside: Some(SERVED_UNSAID.to_string()),
+        },
+        "acme",
+    )
+    .await
+}
+
+/// Connects `state`'s engine once to a boss hub that readies `link` as
+/// taking notices and offers `features`, until the engine keeps what it
+/// said.
+async fn ready_once(
+    state: &Arc<GatewayState>,
+    crew: &Arc<CrewHub>,
+    link: uuid::Uuid,
+    features: Value,
+) {
+    let cards = features.to_string().contains("cards");
+    let hub = BossHub::start(json!([{"linkId": link, "notices": true}]), features).await;
+    let vault = state.vault.as_ref().unwrap();
+    let (u, held) = (uplink(state, crew, &hub), desk_uplink::held_links(vault));
+    let socket = tokio::spawn(async move { u.connect_once(BOSS_HUB, &held, None).await });
+    eventually("the link kept as the hub said", async || {
+        desk_uplink::held_links(vault)
+            .iter()
+            .any(|l| l.link_id == link && l.notices && l.cards == cards)
+            .then_some(())
+    })
+    .await;
+    hub.down.send(json!({"close": true})).unwrap();
+    socket.await.unwrap();
+}
+
+/// A call a conversing remote boss's grant leaves to the person is one card
+/// here, kept with its link and sent up for its hub to put before them, the
+/// boss told so; "Do it" does it as the person's own and "Dismiss" doesn't,
+/// and each answer goes up to the boss as the person's doing. A hub that
+/// doesn't put cards before the person, or a link that takes no notices, is
+/// sent none and the boss is told nothing was; a session the grant could
+/// never start is refused, never a card.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_call_left_to_the_person_is_one_card_sent_up_and_its_answer_told_back() {
+    use crate::desk_crew::served::ServedStatus;
+    use workforce_desk::crew::Suggestion;
+
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let state = with_vault(dir.path());
+        let d = desk(pool, dir.path()).await;
+        let crew = CrewHub::start(
+            Arc::clone(&state),
+            d.clone(),
+            FAST,
+            CancellationToken::new(),
+        );
+        let mine = new_session(&d, dir.path(), "acme-api").await;
+        let item = workforce_desk::session_item(mine.id);
+        d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        grant(&d, "acme", 1, "status", &[mine.id]).await;
+        let link = uuid::Uuid::new_v4();
+        hold(&state, "acme", link).await;
+        let told = |message: &str| {
+            json!({"session_id": mine.id, "message": message, "reason": "It is behind main."})
+        };
+        let nothing_put = |r: &crate::desk_crew::served::Served| {
+            assert_eq!(r.status, ServedStatus::Suggested, "{:?}", r.body);
+            assert!(r.body["card"].is_null(), "{:?}", r.body);
+            assert!(
+                r.body["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Nothing was put before the person"),
+                "{:?}",
+                r.body
+            );
+        };
+
+        // Its hub takes notices but puts no cards before the person: none.
+        ready_once(&state, &crew, link, json!(["asks", "decide"])).await;
+        let r = allans(&crew, "crew.nudge", link, uuid::Uuid::new_v4(), told("Pull first.")).await;
+        nothing_put(&r);
+        assert!(d.store().suggestions(10).await.unwrap().is_empty());
+        assert!(owed(&d, link).await.is_empty());
+
+        // It does: Allan doesn't run the session, so telling it is the
+        // person's, one card.
+        ready_once(&state, &crew, link, json!(["asks", "decide", "cards"])).await;
+        let first = uuid::Uuid::new_v4();
+        let r = allans(&crew, "crew.nudge", link, first, told("Rebase on main.")).await;
+        assert_eq!(r.status, ServedStatus::Suggested, "{:?}", r.body);
+        let said = r.body["said"].as_str().unwrap();
+        assert!(said.starts_with("Suggested to the person (card "), "{said}");
+        let id = r.body["card"].as_str().unwrap().to_string();
+        let card = d.store().suggestion(&id).await.unwrap().unwrap();
+        assert_eq!(card.action["link"], json!(link), "its answer goes back on its link");
+        assert_eq!(card.action["shown"], json!(card.text));
+        let [sent]: [workforce_desk::boss_outbox::Owed; 1] =
+            owed(&d, link).await.try_into().unwrap();
+        assert_eq!(
+            (sent.kind.as_str(), sent.about.clone(), sent.text.as_str()),
+            ("card", Some(format!("card:{id}")), card.text.as_str())
+        );
+
+        // The same call sent again makes no second card.
+        let again = allans(&crew, "crew.nudge", link, first, told("Rebase on main.")).await;
+        assert_eq!(again.status, ServedStatus::Suggested, "{:?}", again.body);
+        assert_eq!(d.store().suggestions(10).await.unwrap().len(), 1);
+        assert_eq!(owed(&d, link).await.len(), 1);
+
+        // "Do it": done as the person's own, and told back.
+        crew.accept(&card).await.unwrap();
+        let line = d.line_thread(mine.id, None, None).await.unwrap();
+        assert!(
+            line.iter()
+                .any(|m| m.text.contains("Rebase on main.") && m.from.kind == PartyKind::You),
+            "{line:?}"
+        );
+        let done = Suggestion {
+            state: SuggestionState::Done,
+            ..card
+        };
+        d.store().put_suggestion(&done).await.unwrap();
+        crew.card_answered(&done).await;
+
+        // "Dismiss": nothing done, and told back.
+        let r = allans(
+            &crew,
+            "crew.nudge",
+            link,
+            uuid::Uuid::new_v4(),
+            told("Squash your commits."),
+        )
+        .await;
+        let other = d
+            .store()
+            .suggestion(r.body["card"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let dismissed = Suggestion {
+            state: SuggestionState::Dismissed,
+            ..other
+        };
+        d.store().put_suggestion(&dismissed).await.unwrap();
+        crew.card_answered(&dismissed).await;
+        let line = d.line_thread(mine.id, None, None).await.unwrap();
+        assert!(!line.iter().any(|m| m.text.contains("Squash")), "{line:?}");
+
+        // A request whose words the grant hides: its card is shown to the
+        // boss, and its answer told, without them.
+        let r = allans(
+            &crew,
+            "crew.approve",
+            link,
+            uuid::Uuid::new_v4(),
+            json!({"session_id": mine.id, "approval_id": uuid::Uuid::new_v4(),
+                   "reason": "It waits on you."}),
+        )
+        .await;
+        let hidden = "Allow acme-api's request";
+        assert_eq!(r.body["suggested"], json!(hidden), "{:?}", r.body);
+        let request = d
+            .store()
+            .suggestion(r.body["card"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(request.text, hidden, "the person reads it whole");
+        let request = Suggestion {
+            state: SuggestionState::Dismissed,
+            ..request
+        };
+        d.store().put_suggestion(&request).await.unwrap();
+        crew.card_answered(&request).await;
+        let up = owed(&d, link).await;
+        let sent = |dedupe: String| {
+            let id = uuid::Uuid::new_v5(&link, dedupe.as_bytes());
+            up.iter().find(|o| o.id == id).unwrap().text.clone()
+        };
+        assert_eq!(sent(format!("card:{}", request.id)), hidden);
+        let answered = sent(format!("suggestion:{}:dismissed", request.id));
+        assert!(
+            answered.contains(hidden) && !answered.contains(&request.text),
+            "{answered}"
+        );
+
+        let owed = owed(&d, link).await;
+        let answer = |card: &str, state: &str| {
+            let id = uuid::Uuid::new_v5(&link, format!("suggestion:{card}:{state}").as_bytes());
+            owed.iter().find(|o| o.id == id).cloned().unwrap()
+        };
+        let (accepted, dropped) = (answer(&done.id, "accepted"), answer(&dismissed.id, "dismissed"));
+        for (o, words) in [
+            (&accepted, "accepted your card, and it was done"),
+            (&dropped, "dismissed your card; nothing was done"),
+        ] {
+            assert_eq!(o.kind, "person_elsewhere");
+            assert_eq!(o.about, Some(format!("session:{}", mine.id)));
+            assert!(o.text.contains(words), "{}", o.text);
+        }
+
+        // One its hub refuses, or that is let go unsent, never reached the
+        // person: it is withdrawn.
+        let r = allans(
+            &crew,
+            "crew.nudge",
+            link,
+            uuid::Uuid::new_v4(),
+            told("Drop the stash."),
+        )
+        .await;
+        let unshown = r.body["card"].as_str().unwrap().to_string();
+        let frame = uuid::Uuid::new_v5(&link, format!("card:{unshown}").as_bytes());
+        let dropped = d.store().outbox_drop(link, &[frame]).await.unwrap();
+        crew.withdraw_dropped(&dropped).await;
+        assert_eq!(
+            d.store().suggestion(&unshown).await.unwrap().unwrap().state,
+            SuggestionState::Dismissed
+        );
+
+        // A link that takes no notices: none.
+        let r = allans(
+            &crew,
+            "crew.nudge",
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            told("Pull first."),
+        )
+        .await;
+        nothing_put(&r);
+
+        // A session outside the grant's folders is never offered.
+        let r = allans(
+            &crew,
+            "crew.start_session",
+            link,
+            uuid::Uuid::new_v4(),
+            json!({"folder": dir.path().to_string_lossy(), "goal": "Fix the date picker",
+                   "reason": "Next up."}),
+        )
+        .await;
+        assert_eq!(r.status, ServedStatus::Refused, "{:?}", r.body);
+        assert!(
+            r.body["error"].as_str().unwrap().contains("isn't one of acme's folders"),
+            "{:?}",
+            r.body
+        );
+        assert_eq!(d.store().suggestions(10).await.unwrap().len(), 4);
     })
     .await;
 }

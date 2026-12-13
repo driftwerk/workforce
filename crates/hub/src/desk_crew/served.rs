@@ -44,8 +44,10 @@ use workforce_desk::model::{Engine, NewSession};
 use workforce_desk::sees::{self, Part};
 
 use super::actions::{Action, Gate, Target};
+use super::conversing::cards::{self, MadeIn};
 use super::watcher::reported;
 use super::CrewHub;
+use crate::boss::notices::remote::{self, Linked};
 
 /// The reading tools served.
 pub const SERVED_READ: [&str; 4] = [
@@ -613,16 +615,13 @@ impl CrewHub {
                 .await
                 .map(|v| (ServedStatus::Ok, v))
         } else {
-            // A call the home relayed is kept as an assignment at the
-            // home; one of a boss served from its own hub, here.
-            let relayed = call.link_id.as_deref() == Some(super::relay::RELAY_LINK);
             self.served_act(
                 tool,
                 &call.input,
                 &grant,
                 &o,
                 &boss,
-                relayed,
+                call.link_id.as_deref(),
                 call.outside.clone(),
             )
             .await
@@ -1201,11 +1200,13 @@ impl CrewHub {
         g: &Grant,
         o: &Oversight,
         boss: &str,
-        relayed: bool,
+        link: Option<&str>,
         outside: Option<String>,
     ) -> Result<(ServedStatus, Value), String> {
         let mut order = super::assignments::Order::of(input);
-        order.unrecorded = relayed;
+        // A call the home relayed is kept as an assignment at the home; one
+        // of a boss served from its own hub, here.
+        order.unrecorded = link == Some(super::relay::RELAY_LINK);
         let reason = input["reason"]
             .as_str()
             .map(str::trim)
@@ -1277,18 +1278,40 @@ impl CrewHub {
         if let Some(why) = self.left_alone(&action) {
             return Err(why);
         }
+        // A session it may never start here isn't the person's to start
+        // for it either.
+        let launch = match &action {
+            Action::StartSession { .. } => Some(self.served_launch(&action, g)?),
+            _ => None,
+        };
+        // What it says to a session carries in what its carrier says its
+        // turn had read.
+        let by = By {
+            outside,
+            ..By::manager(boss, &boss_name(g), reason)
+        };
+        let left = Left {
+            tool,
+            input: &kept,
+            action: &action,
+            by: &by,
+            grant: g,
+            link,
+        };
         // What no boss does, at every level, before the level is looked at.
         if let Some(n) = self.never_said(&action) {
             if o.level == Level::Watch {
                 return Err("You only watch: tell the person what you would do instead.".into());
             }
-            return Ok(self.served_suggestion(
-                &action,
-                &format!(
-                    "it {}; that is always the person's, at every level",
-                    n.why()
-                ),
-            ));
+            return Ok(self
+                .served_suggestion(
+                    &left,
+                    &format!(
+                        "it {}; that is always the person's, at every level",
+                        n.why()
+                    ),
+                )
+                .await);
         }
         // A boss on another hub acts only on the sessions it runs; on any
         // other, what it would do is the person's.
@@ -1297,29 +1320,22 @@ impl CrewHub {
                 if o.level == Level::Watch {
                     return Err("You only watch: tell the person what you would do instead.".into());
                 }
-                return Ok(self.served_suggestion(
-                    &action,
-                    "you don't run this session; the person decides it",
-                ));
+                return Ok(self
+                    .served_suggestion(&left, "you don't run this session; the person decides it")
+                    .await);
             }
         }
-        // What it says to a session carries in what its carrier says its
-        // turn had read.
-        let by = By {
-            outside,
-            ..By::manager(boss, &boss_name(g), reason)
-        };
         match self.gate_as(&action, o, Some(boss), true) {
             Gate::No(why) => Err(why.into_owned()),
             Gate::Refuse => {
                 Err("You only watch the crew: tell the person what you would do instead.".into())
             }
-            Gate::Suggest(why) => Ok(self.served_suggestion(&action, &why)),
+            Gate::Suggest(why) => Ok(self.served_suggestion(&left, &why).await),
             Gate::Run => {
-                let done = match &action {
+                let done = match launch {
                     // Recorded as any order (its goal, its declared job),
                     // with the session it started.
-                    Action::StartSession { .. } => {
+                    Some(launch) => {
                         let reserved =
                             match Box::pin(self.assign_before(&action, &by, &order)).await? {
                                 super::assignments::Before::Send(r) => Some(r),
@@ -1329,43 +1345,99 @@ impl CrewHub {
                                 }
                             };
                         let who = by.clone();
-                        let started = self.served_start(&action, g, o, boss, by).await;
+                        let started = self.served_start(launch, g, o, boss, by).await;
                         if let Some(r) = &reserved {
                             let id = started.as_ref().ok().map(|(_, id)| *id);
                             Box::pin(self.assign_after(r, &who, None, id, started.is_ok())).await;
                         }
                         started?.0
                     }
-                    _ => Box::pin(self.perform_with(&action, by, &order)).await?,
+                    None => Box::pin(self.perform_with(&action, by, &order)).await?,
                 };
                 Ok((ServedStatus::Ok, json!({ "done": done })))
             }
         }
     }
 
-    fn served_suggestion(&self, action: &Action, why: &str) -> (ServedStatus, Value) {
+    /// What a call left to the person, `why`, comes to: a card put before
+    /// them where the link it came on carries one ([`Self::card_link`]),
+    /// else words for its boss alone.
+    async fn served_suggestion(&self, left: &Left<'_>, why: &str) -> (ServedStatus, Value) {
+        let shown = self.described_to(left.action, left.grant);
+        let carded = match self.card_link(left.link) {
+            Some(l) => self.served_card(&l, left, &shown, why).await,
+            None => None,
+        };
         (
             ServedStatus::Suggested,
-            json!({
-                "suggested": self.describe(action),
+            carded.unwrap_or_else(|| json!({
+                "suggested": shown,
                 "note": format!("Not done: {why}. Nothing was put before the person: tell them what you'd do, and they decide."),
-            }),
+            })),
         )
     }
 
-    /// Starts the session `action` asks for, for the served boss: only in a
-    /// folder the grant names, only on an engine whose every call Desk
-    /// checks (and refuses when it can't), in that engine's own mode, with
-    /// nothing of the person's (no approvals said for it, no environment,
-    /// no account, no worktree), in the grant's group.
-    async fn served_start(
+    /// `action` in plain words as the boss served from `g` may read them:
+    /// a session's request in its own words only where `g` shows a
+    /// session's questions.
+    fn described_to(&self, action: &Action, g: &Grant) -> String {
+        match action {
+            Action::Approve { session, .. } if !sees::shows(g.sees, Part::Question) => {
+                format!("Allow {}'s request", self.session_name(*session))
+            }
+            Action::Deny { session, .. } if !sees::shows(g.sees, Part::Question) => {
+                format!("Deny {}'s request", self.session_name(*session))
+            }
+            _ => self.describe(action),
+        }
+    }
+
+    /// The link `link` names, when a card made on it reaches the person:
+    /// its boss's hub puts its cards before them, the grant serves that
+    /// boss here, and this is their own computer, whose Desk answers the
+    /// card.
+    fn card_link(&self, link: Option<&str>) -> Option<Linked> {
+        if self.desk.on_machine() {
+            return None;
+        }
+        remote::link(self, link?.parse().ok()?).filter(Linked::takes_cards)
+    }
+
+    /// Makes the card of `left` on `l` for its boss's hub to put before the
+    /// person, said there as `shown`: what the boss is told, or none when it
+    /// couldn't be made.
+    async fn served_card(
         &self,
-        action: &Action,
-        g: &Grant,
-        o: &Oversight,
-        boss: &str,
-        by: By,
-    ) -> Result<(String, Uuid), String> {
+        l: &Linked,
+        left: &Left<'_>,
+        shown: &str,
+        why: &str,
+    ) -> Option<Value> {
+        let s = self
+            .suggest_for(
+                left.tool,
+                left.input,
+                left.action,
+                left.by,
+                Some(MadeIn::Link {
+                    link: l.id(),
+                    shown: shown.to_string(),
+                }),
+            )
+            .await
+            .ok()?;
+        if self.outbox(&remote::card(l, &s.id, shown, s.at)).await {
+            return Some(cards::said(&s.id, shown, why));
+        }
+        self.withdraw_card(s).await;
+        None
+    }
+
+    /// The session `action` asks a served boss of `g` to start, as it may
+    /// here, or why not: only in a folder the grant names, only on an
+    /// engine whose every call Desk checks (and refuses when it can't),
+    /// never in a worktree, and with nothing that reads as an option.
+    fn served_launch<'a>(&self, action: &'a Action, g: &Grant) -> Result<Launch<'a>, String> {
         let Action::StartSession {
             folder,
             goal,
@@ -1379,7 +1451,6 @@ impl CrewHub {
         else {
             return Err("That isn't a session to start.".into());
         };
-        // What becomes its launch says nothing that reads as an option.
         if goal.trim_start().starts_with('-')
             || name
                 .as_deref()
@@ -1393,16 +1464,19 @@ impl CrewHub {
                     .into(),
             );
         }
-        let Some(folder) = folder_inside(folder, &g.folders) else {
+        let Some(inside) = folder_inside(folder, &g.folders) else {
             return Err(format!(
                 "{folder} isn't one of {}'s folders here: start it in one of those.",
                 g.name
             ));
         };
-        // Started where it was checked, as the disk spells it.
-        let folder = &folder.to_string_lossy().into_owned();
         let engine = engine.unwrap_or(Engine::Claude);
-        if let Some(m) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        let model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        if let Some(m) = &model {
             if !workforce_desk::engine::model_ok(engine, m) {
                 return Err(format!("\"{m}\" isn't a model {} takes.", engine.title()));
             }
@@ -1413,16 +1487,47 @@ impl CrewHub {
                 engine.title()
             ));
         }
-        let view = self.startable(engine, *view)?;
+        Ok(Launch {
+            folder: inside.to_string_lossy().into_owned(),
+            goal,
+            name: name.as_deref(),
+            engine,
+            model,
+            view: self.startable(engine, *view)?,
+        })
+    }
+
+    /// Starts `launch` for the served boss of `g`: in its engine's own
+    /// mode, with nothing of the person's (no approvals said for it, no
+    /// environment, no account, no worktree), in the grant's group.
+    async fn served_start(
+        &self,
+        launch: Launch<'_>,
+        g: &Grant,
+        o: &Oversight,
+        boss: &str,
+        by: By,
+    ) -> Result<(String, Uuid), String> {
+        let Launch {
+            folder,
+            goal,
+            name,
+            engine,
+            model,
+            view,
+        } = launch;
         let party = Party::manager(boss, &boss_name(g));
         let _one = self.starting.lock().await;
         self.slot_free(&party, o, &by)?;
-        let label = name.clone().unwrap_or_else(|| {
-            std::path::Path::new(folder)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "session".into())
-        });
+        let label = name.map_or_else(
+            || {
+                std::path::Path::new(&folder)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "session".into())
+            },
+            str::to_string,
+        );
         let v = self
             .desk
             .create_for(
@@ -1432,20 +1537,14 @@ impl CrewHub {
                     engine,
                     view: Some(view),
                     name: label,
-                    cwd: folder.clone(),
-                    goal: goal.clone(),
+                    cwd: folder,
+                    goal: goal.to_string(),
                     worktree: None,
-                    prompt: Some(goal.clone()),
+                    prompt: Some(goal.to_string()),
                     approvals: None,
                     approve_for_me: false,
                     fast: false,
-                    // Only what the person asked for: a served boss's
-                    // default is its engine's own.
-                    model: model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|m| !m.is_empty())
-                        .map(str::to_string),
+                    model,
                     account: None,
                     env: Default::default(),
                     group: (g.group != workforce_desk::UNGROUPED).then(|| g.group.clone()),
@@ -1467,6 +1566,32 @@ impl CrewHub {
             v.id,
         ))
     }
+}
+
+/// A session a served boss may start here, as [`CrewHub::served_launch`]
+/// checked it.
+struct Launch<'a> {
+    /// Where it starts, as the disk spells it.
+    folder: String,
+    goal: &'a str,
+    name: Option<&'a str>,
+    engine: Engine,
+    /// Only what the person asked for: a served boss's default is its
+    /// engine's own.
+    model: Option<String>,
+    view: workforce_desk::engine::View,
+}
+
+/// A call its boss's grant leaves to the person: the tool and input it
+/// came as, what it would do, who would do it, the grant it came under and
+/// the link it came on.
+struct Left<'a> {
+    tool: &'a str,
+    input: &'a Value,
+    action: &'a Action,
+    by: &'a By,
+    grant: &'a Grant,
+    link: Option<&'a str>,
 }
 
 /// What a served boss is called here: its agent, of its hub.

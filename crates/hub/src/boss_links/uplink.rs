@@ -52,6 +52,11 @@
 //! request at Act fully for the link's boss to decide on its own model,
 //! answered by `decided` (`decideId`, `text`, or `error` and its `code`); see
 //! [`super::decide`]. `ready` says `"decide"` among its `features`.
+//!
+//! A `notice` of kind `card` from a link that takes notices is a card the
+//! engine made for the person on its boss's call, put before them in the
+//! conversation ([`crate::boss::remote::card`]); `ready` says `"cards"`
+//! among its `features`, and an engine sends none to a hub that doesn't.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1437,7 +1442,7 @@ fn handshake(
             .collect()
     };
     let ready = json!({"type": "ready", "links": links, "refused": refused,
-                       "engine": hello.engine.name, "features": ["asks", "decide"]});
+                       "engine": hello.engine.name, "features": ["asks", "decide", "cards"]});
     let _ = socket.tx.try_send(Message::Text(ready.to_string().into()));
     Ok(accepted)
 }

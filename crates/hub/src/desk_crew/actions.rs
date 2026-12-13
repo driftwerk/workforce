@@ -19,6 +19,7 @@ use workforce_desk::model::{Engine, NewSession, Origin, SessionState, SessionVie
 use workforce_desk::scope::Seen;
 use workforce_desk::{AssignTo, ChargedTo, Move, NewSessionFor, Speaker};
 
+use super::conversing::cards::MadeIn;
 use super::decisions::Done;
 use super::read_only::read_only_in;
 use super::refusal::{Refusal, Refused};
@@ -3608,29 +3609,29 @@ impl CrewHub {
             return self.suggest_for(tool, input, action, by, None).await;
         };
         let s = self
-            .suggest_for(tool, input, action, by, Some(c.id))
+            .suggest_for(tool, input, action, by, Some(MadeIn::Conversation(c.id)))
             .await?;
         self.post_card(&service, &c, &s).await;
         Ok(s)
     }
 
-    /// [`Self::suggest`], made by a boss in its conversation
-    /// `conversation`, whose answer is told back there.
+    /// [`Self::suggest`], made by a boss where `made_in` says, whose answer
+    /// is told back there.
     pub(crate) async fn suggest_for(
         &self,
         tool: &str,
         input: &Value,
         action: &Action,
         by: &By,
-        conversation: Option<Uuid>,
+        made_in: Option<MadeIn>,
     ) -> Result<crew::Suggestion, String> {
         let mut input = input.clone();
         if let Some(o) = input.as_object_mut() {
             o.remove("reason");
         }
         let mut kept = json!({ "tool": tool, "input": input });
-        if let Some(c) = conversation {
-            kept[crate::boss::tools::CONVERSATION] = json!(c);
+        if let Some(m) = made_in {
+            m.keep(&mut kept);
         }
         let suggestion = crew::Suggestion {
             id: crew::new_id(),

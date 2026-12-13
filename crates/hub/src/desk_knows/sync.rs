@@ -371,7 +371,7 @@ impl KnowsSync {
             }
         }
         // A machine's Desk has no boss of the person's: it takes nothing.
-        if self.desk.knows_on_machine() {
+        if self.desk.on_machine() {
             return;
         }
         for kept in &rules {
@@ -762,7 +762,7 @@ impl KnowsSync {
             .map_err(|e| Failed::Retry(e.to_string()))?;
         // A machine's engine leaves how the agent hears of the work to the
         // Mac's: two engines would otherwise say it in turn.
-        let digest = (!self.desk.knows_on_machine()).then(|| rule.digest.as_str());
+        let digest = (!self.desk.on_machine()).then(|| rule.digest.as_str());
         let told =
             digest.is_none() || self.spent.lock().get(agent).and_then(|s| s.digest) == digest;
         if pending.is_empty() && told {

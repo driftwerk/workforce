@@ -7,7 +7,7 @@
 //! back, the person's parallel limit, budget, Stop and the loop guard on
 //! agents' hops.
 
-pub(super) mod cards;
+pub(crate) mod cards;
 mod machine;
 mod route;
 
@@ -22,6 +22,7 @@ use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
 use workforce_desk::line::{Delivery, LineMessage, Wait};
 use workforce_desk::model::Origin;
 
+use self::cards::MadeIn;
 use super::actions::{Action, Gate, Handout, Target};
 use super::assignments::Order;
 use super::read_only::read_only_in;
@@ -618,7 +619,13 @@ impl CrewHub {
         };
         let by = self.conversing_by(b, prepared);
         let made = self
-            .suggest_for(tool, &prepared.input, &prepared.action, &by, Some(c.id))
+            .suggest_for(
+                tool,
+                &prepared.input,
+                &prepared.action,
+                &by,
+                Some(MadeIn::Conversation(c.id)),
+            )
             .await;
         Some(match made {
             Ok(s) => {
@@ -731,10 +738,11 @@ impl CrewHub {
     }
 
     /// The person accepted (and it was done) or dismissed `s`, a card a
-    /// boss made in its conversation: told there.
+    /// boss made in its conversation, or on its link from another hub:
+    /// told there.
     pub(crate) async fn card_answered(&self, s: &workforce_desk::crew::Suggestion) {
         use workforce_desk::crew::SuggestionState;
-        let Some(conversation) = cards::made_in(s) else {
+        let Some(made_in) = cards::made_in(s) else {
             return;
         };
         let (state, said) = match s.state {
@@ -748,16 +756,33 @@ impl CrewHub {
                 .and_then(|a| Self::session_of(&a))
                 .map(|id| format!("session:{id}"))
         });
-        self.notice(
-            conversation,
-            about,
-            format!("suggestion:{}:{state}", s.id),
+        let dedupe = format!("suggestion:{}:{state}", s.id);
+        let told = |card: &str| {
             format!(
                 "The person {said}: {}",
-                crate::boss::notices::quoted_own(&s.text, "your card")
-            ),
-        )
-        .await;
+                crate::boss::notices::quoted_own(card, "your card")
+            )
+        };
+        match made_in {
+            MadeIn::Conversation(c) => {
+                self.notice(c, about, dedupe, told(&s.text)).await;
+            }
+            MadeIn::Link { link, shown } => {
+                self.notice_link(link, about, dedupe, told(&shown)).await
+            }
+        }
+    }
+
+    /// Keeps the person's doing elsewhere for the boss on another hub that
+    /// `link` serves, while its grant serves it here, for the link's uplink
+    /// to send.
+    async fn notice_link(&self, link: Uuid, about: Option<String>, dedupe: String, text: String) {
+        let Some(l) = crate::boss::notices::remote::link(self, link) else {
+            tracing::info!(%link, "the person answered a card of a boss this engine no longer serves on that link: it isn't told");
+            return;
+        };
+        let n = crate::boss::notices::remote::person_elsewhere(&l, about, dedupe, text);
+        self.outbox(&n).await;
     }
 
     /// Tells the conversation of the boss `agent`, when it runs as one, of

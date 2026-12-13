@@ -8,7 +8,7 @@
 
 use uuid::Uuid;
 use workforce_common::channels::desk::{
-    DeliveryKind, DeskDelivered, DeskFile, DeskMark, DeskPlace, DeskTarget, DESK_CHANNEL,
+    DeliveryKind, DeskCard, DeskDelivered, DeskFile, DeskMark, DeskPlace, DeskTarget, DESK_CHANNEL,
 };
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
@@ -53,6 +53,8 @@ pub(crate) struct Delivery {
     /// The turn of the boss's conversation that told them
     /// ([`DeskMark::turn`]).
     pub turn: Option<String>,
+    /// The card it puts before the person ([`DeskMark::card`]).
+    pub card: Option<DeskCard>,
 }
 
 impl Delivery {
@@ -64,6 +66,16 @@ impl Delivery {
             request_id: None,
             told: false,
             turn: None,
+            card: None,
+        }
+    }
+
+    /// `card`, a boss's card for the person: what waits on them.
+    pub(crate) fn card(card: DeskCard) -> Self {
+        let text = format!("Suggested: {}", card.text);
+        Self {
+            card: Some(card),
+            ..Self::text(DeliveryKind::Question, text)
         }
     }
 
@@ -194,6 +206,7 @@ pub(crate) async fn deliver_as<'a>(
             files: delivery.files,
             told: delivery.told,
             turn: delivery.turn,
+            card: delivery.card,
             ..target.place.mark()
         }),
     };

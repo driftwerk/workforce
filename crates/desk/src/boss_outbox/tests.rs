@@ -134,12 +134,25 @@ async fn a_notice_dropped_is_never_sent() {
         let (a, b) = (notice(link, "a"), notice(link, "b"));
         store.outbox_put(&a).await.unwrap();
         store.outbox_put(&b).await.unwrap();
-        assert_eq!(
-            store.outbox_drop(Uuid::new_v4(), &[a.id()]).await.unwrap(),
-            0
-        );
-        assert_eq!(store.outbox_drop(link, &[a.id()]).await.unwrap(), 1);
+        assert!(store
+            .outbox_drop(Uuid::new_v4(), &[a.id()])
+            .await
+            .unwrap()
+            .is_empty());
+        let dropped = store.outbox_drop(link, &[a.id()]).await.unwrap();
+        assert_eq!(dropped.iter().map(|o| o.id).collect::<Vec<_>>(), [a.id()]);
+        assert_eq!(dropped[0].card(), None);
         assert_eq!(ids(&store, link, Utc::now()).await, [b.id()]);
+
+        let card = Outgoing {
+            kind: CARD.into(),
+            about: Some("card:01KC2M7Q4ZJ8V3N5T6W9X0Y1AB".into()),
+            dedupe: "card:01KC2M7Q4ZJ8V3N5T6W9X0Y1AB".into(),
+            ..notice(link, "c")
+        };
+        store.outbox_put(&card).await.unwrap();
+        let dropped = store.outbox_drop(link, &[card.id()]).await.unwrap();
+        assert_eq!(dropped[0].card(), Some("01KC2M7Q4ZJ8V3N5T6W9X0Y1AB"));
     })
     .await;
 }

@@ -6,7 +6,10 @@
 //! What an engine may send is its own business, decided there by its
 //! grant's Sees; what it can't do here is name another link, another
 //! person, or the person's own words: only the six kinds an engine reports
-//! are taken, and every text is fenced again as the engine's.
+//! are taken, and every text is fenced again as the engine's. Besides
+//! them, a card the engine made for the person on the boss's call is put
+//! before them in the conversation ([`super::card`]), and never given to
+//! the boss.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,9 +17,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
+use workforce_common::channels::desk::DeskCard;
+use workforce_desk::boss_outbox::CARD;
 
 use super::ensure;
-use crate::boss::store::{NewNotice, NoticeKind};
+use crate::boss::store::{Conversation, NewNotice, NoticeKind};
 use crate::boss_links::auth::LiveLink;
 use crate::gateway::GatewayState;
 
@@ -50,12 +55,25 @@ pub enum Read {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
     pub id: Uuid,
-    pub kind: NoticeKind,
-    /// The session of the engine's it is about.
-    pub session: Option<Uuid>,
+    pub brought: Brought,
     pub at: DateTime<Utc>,
     pub text: String,
 }
+
+/// What a `notice` frame brings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Brought {
+    /// A notice for the boss, about the session of the engine's it names.
+    Notice {
+        kind: NoticeKind,
+        session: Option<Uuid>,
+    },
+    /// A card for the person, by its id on the engine.
+    Card(String),
+}
+
+/// The most characters a card's id on its engine may hold.
+const CARD_ID_MAX: usize = 64;
 
 /// `frame`, a `notice` frame, read at `now`: a time ahead of it is taken as
 /// now.
@@ -63,25 +81,9 @@ pub fn read(frame: &Value, now: DateTime<Utc>) -> Read {
     let Some(id) = frame["id"].as_str().and_then(|i| i.parse::<Uuid>().ok()) else {
         return Read::Unread;
     };
-    let Some(kind) = frame["kind"]
-        .as_str()
-        .and_then(|k| NoticeKind::parse(k).ok())
-        .filter(|k| KINDS.contains(k))
-    else {
-        return Read::Refused(id, "not a kind of notice this hub takes from an engine");
-    };
-    let session = match &frame["about"] {
-        Value::Null => None,
-        about => match about
-            .as_str()
-            .and_then(|a| a.strip_prefix("session:"))
-            .and_then(|s| s.parse::<Uuid>().ok())
-        {
-            Some(s) => Some(s),
-            None => {
-                return Read::Refused(id, "what it is about isn't one of the engine's sessions")
-            }
-        },
+    let brought = match brought(frame) {
+        Ok(b) => b,
+        Err(why) => return Read::Refused(id, why),
     };
     let Some(at) = frame["at"]
         .as_str()
@@ -97,8 +99,7 @@ pub fn read(frame: &Value, now: DateTime<Utc>) -> Read {
     }
     Read::Taken(Sent {
         id,
-        kind,
-        session,
+        brought,
         at: at.with_timezone(&Utc).min(now),
         text: text
             .chars()
@@ -107,16 +108,56 @@ pub fn read(frame: &Value, now: DateTime<Utc>) -> Read {
     })
 }
 
-/// `sent`, from the link `live`, as its conversation `conversation` keeps
-/// it: about the session as the boss names it (`<engine>/<id>`), its text
-/// fenced as the engine's, every secret in it hidden.
-pub fn notice(conversation: Uuid, live: &LiveLink, sent: &Sent) -> NewNotice {
+/// What `frame` brings, by its kind and what it is about, or why it is
+/// none this hub takes.
+fn brought(frame: &Value) -> Result<Brought, &'static str> {
+    let about = &frame["about"];
+    if frame["kind"] == CARD {
+        return about
+            .as_str()
+            .and_then(|a| a.strip_prefix("card:"))
+            .filter(|c| {
+                (1..=CARD_ID_MAX).contains(&c.len())
+                    && c.chars().all(|ch| ch.is_ascii_alphanumeric())
+            })
+            .map(|c| Brought::Card(c.to_string()))
+            .ok_or("what it is about isn't one of the engine's cards");
+    }
+    let kind = frame["kind"]
+        .as_str()
+        .and_then(|k| NoticeKind::parse(k).ok())
+        .filter(|k| KINDS.contains(k))
+        .ok_or("not a kind of notice this hub takes from an engine")?;
+    let session = match about {
+        Value::Null => None,
+        about => Some(
+            about
+                .as_str()
+                .and_then(|a| a.strip_prefix("session:"))
+                .and_then(|s| s.parse::<Uuid>().ok())
+                .ok_or("what it is about isn't one of the engine's sessions")?,
+        ),
+    };
+    Ok(Brought::Notice { kind, session })
+}
+
+/// The notice of `kind` about `session` that `sent` brings, from the link
+/// `live`, as its conversation `conversation` keeps it: about the session
+/// as the boss names it (`<engine>/<id>`), its text fenced as the
+/// engine's, every secret in it hidden.
+pub fn notice(
+    conversation: Uuid,
+    live: &LiveLink,
+    sent: &Sent,
+    kind: NoticeKind,
+    session: Option<Uuid>,
+) -> NewNotice {
     let engine = &live.link.engine_name;
     NewNotice {
         conversation,
-        kind: sent.kind,
+        kind,
         source: format!("link:{}", live.link.link_id),
-        about: sent.session.map(|s| format!("session:{engine}/{s}")),
+        about: session.map(|s| format!("session:{engine}/{s}")),
         dedupe: format!("link:{}:{}", live.link.link_id, sent.id),
         text: crate::desk_crew::reported(
             &crate::redact::hide_secrets(&sent.text),
@@ -177,7 +218,8 @@ pub async fn take(
 }
 
 /// Keeps `sent` from the link `live` in its boss's conversation, waking it
-/// when it is new: whether it is kept now, new or already.
+/// when it is new, or puts the card it brings before the person there:
+/// whether it is kept now, new or already.
 async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
     let link = live.link.link_id;
     let Some(bosses) = state.boss.as_ref() else {
@@ -193,7 +235,15 @@ async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
             return false;
         }
     };
-    match bosses.store.record(&notice(c.id, live, sent)).await {
+    let (kind, session) = match &sent.brought {
+        Brought::Notice { kind, session } => (*kind, *session),
+        Brought::Card(id) => return shown(state, live, &c, id, sent).await,
+    };
+    match bosses
+        .store
+        .record(&notice(c.id, live, sent, kind, session))
+        .await
+    {
         Ok(new) => {
             if new.is_some() {
                 bosses.bus.kick(c.id).await;
@@ -202,6 +252,43 @@ async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
         }
         Err(e) => {
             tracing::warn!(%link, error = %format!("{e:#}"), "an engine's notice wasn't kept: it is sent again");
+            false
+        }
+    }
+}
+
+/// Puts the card `id` that `sent` brings, which the engine of `live` made
+/// for the person of `c`, before them once the cadence they gave its boss
+/// lets it through: whether it is there now. One held is left
+/// unacked, for its engine to send again.
+async fn shown(
+    state: &GatewayState,
+    live: &LiveLink,
+    c: &Conversation,
+    id: &str,
+    sent: &Sent,
+) -> bool {
+    let link = live.link.link_id;
+    let Some(service) = state.registry.get(&live.link.agent_id) else {
+        return false;
+    };
+    let card = DeskCard {
+        id: id.to_string(),
+        text: crate::redact::hide_secrets(&sent.text),
+    };
+    let held = crate::desk_crew::conversing::cards::held(
+        &state.uplinks.oversight.of(&service).updates.cadence,
+        sent.at,
+        &service.config.user_timezone(),
+    );
+    match super::card(&service, c, card, held).await {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::info!(%link, card = id, "the person's cadence holds an engine's card: it is sent again");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(%link, card = id, error = %format!("{e:#}"), "an engine's card wasn't put before the person: it is sent again");
             false
         }
     }

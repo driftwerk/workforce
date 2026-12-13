@@ -3260,14 +3260,20 @@ mod uplink_tests {
     /// a moment later than it was.
     #[cfg(feature = "postgres")]
     fn runs_as(hub: &Hub, runtime: &str) {
-        let allan = hub.fx.state.registry.get("allan").unwrap();
-        let config = allan
-            .workspace
-            .join(workforce_common::config_files::WORKSPACE_CONFIG);
         let body = match runtime {
             "" => String::new(),
             r => format!("[desk_boss]\naccept = true\n\n[oversight]\nruntime = \"{r}\"\n"),
         };
+        configured(hub, &body);
+    }
+
+    /// Writes `allan`'s config as `body`, as a moment later than it was.
+    #[cfg(feature = "postgres")]
+    fn configured(hub: &Hub, body: &str) {
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let config = allan
+            .workspace
+            .join(workforce_common::config_files::WORKSPACE_CONFIG);
         std::fs::write(&config, body).unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
         std::fs::File::options()
@@ -3412,6 +3418,133 @@ mod uplink_tests {
         let third = Uuid::new_v4();
         send(&mut s, notice(link, third, "failed", "acme-db failed")).await;
         assert_eq!(next(&mut s).await.unwrap()["ids"], json!([third]));
+    }
+
+    /// A card an engine made for the person on the boss's call is put
+    /// before them in the group's boss conversation, in one row of its own
+    /// however often it comes, with its buttons where their Desk reads it;
+    /// the boss isn't given it.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn an_engines_card_is_one_row_in_the_boss_conversation_and_never_a_notice() {
+        use workforce_desk::crew::{MentionedSuggestion, SuggestionState};
+        let (hub, mut s, acme, ready, sam) = conversing().await;
+        assert!(
+            ready["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("cards")),
+            "{ready}"
+        );
+        let link = acme.link.link_id;
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
+        let card = "01KC2M7Q4ZJ8V3N5T6W9X0Y1AB";
+        let words = "Tell acme-api: Rebase on main.";
+        let frame = |id: Uuid| {
+            json!({"type": "notice", "linkId": link, "id": id, "kind": "card",
+                   "about": format!("card:{card}"),
+                   "at": chrono::Utc::now().to_rfc3339(), "text": words})
+        };
+
+        // Sent, sent again, and kept again under another id: acked each
+        // time, one row.
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [first, first, second] {
+            send(&mut s, frame(id)).await;
+            assert_eq!(next(&mut s).await.unwrap()["ids"], json!([id]));
+        }
+        let c = bosses.store.find(&key).await.unwrap().unwrap();
+        assert!(
+            bosses.store.pending(c.id, 100).await.unwrap().is_empty(),
+            "the boss isn't given it"
+        );
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let row = crate::desk_crew::conversing::cards::card_row(c.id, card).to_string();
+        let session = allan.sessions.get(&c.id.to_string()).unwrap().unwrap();
+        let rows: Vec<_> = session.messages.iter().filter(|m| m.id == row).collect();
+        assert_eq!(rows.len(), 1, "{:?}", session.messages);
+        assert_eq!(
+            rows[0].desk.as_ref().and_then(|d| d.delivery),
+            Some(workforce_common::channels::desk::DeliveryKind::Question)
+        );
+
+        // Their Desk reads it with the card's buttons.
+        let page = crate::desk_conversations::page(
+            allan.sessions.as_ref(),
+            &workforce_desk::Speaker::agent("allan", "Allan"),
+            &sam.to_string(),
+            &super::super::conversation::boss_channel(&acme.link.group_key),
+            workforce_desk::Cursor::Newest,
+            50,
+        )
+        .unwrap();
+        let shown = page.messages.iter().find(|m| m.id == row).unwrap();
+        assert_eq!(shown.text, format!("Suggested: {words}"));
+        assert_eq!(
+            shown.desk.as_ref().map(|d| d.suggestions.clone()),
+            Some(vec![MentionedSuggestion {
+                id: card.into(),
+                text: words.into(),
+                state: SuggestionState::Open,
+            }])
+        );
+
+        // One that names no card of the engine's is refused.
+        let bad = Uuid::new_v4();
+        let mut named = frame(bad);
+        named["about"] = json!("session:7c0a8f9e-4f6b-4a35-9d3a-0d2f6b1e2a11");
+        send(&mut s, named).await;
+        assert_eq!(next(&mut s).await.unwrap()["refused"][0]["id"], json!(bad));
+    }
+
+    /// A card made while the person's cadence holds what needs them isn't
+    /// put before them nor acked, so its engine sends it again; one made
+    /// before the roundup that has come since is.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn an_engines_card_waits_out_the_persons_cadence() {
+        let (hub, mut s, acme, _, sam) = conversing().await;
+        let link = acme.link.link_id;
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
+        let card = "01KC2M7Q4ZJ8V3N5T6W9X0Y1CD";
+        let frame = |id: Uuid, about: &str, at: chrono::DateTime<chrono::Utc>| {
+            json!({"type": "notice", "linkId": link, "id": id, "kind": "card",
+                   "about": about, "at": at.to_rfc3339(),
+                   "text": "Tell acme-api: Rebase on main."})
+        };
+        let now = chrono::Utc::now();
+        let rows = async || {
+            let Some(c) = bosses.store.find(&key).await.unwrap() else {
+                return 0;
+            };
+            let row = crate::desk_crew::conversing::cards::card_row(c.id, card).to_string();
+            let allan = hub.fx.state.registry.get("allan").unwrap();
+            allan
+                .sessions
+                .get(&c.id.to_string())
+                .unwrap()
+                .map_or(0, |s| s.messages.iter().filter(|m| m.id == row).count())
+        };
+
+        configured(
+            &hub,
+            "[desk_boss]\naccept = true\n\n[oversight]\nruntime = \"conversation\"\nupdates = { needs_you = \"roundup\", roundup = \"30m\" }\n",
+        );
+        let (held, refused) = (Uuid::new_v4(), Uuid::new_v4());
+        send(&mut s, frame(held, &format!("card:{card}"), now)).await;
+        send(&mut s, frame(refused, "card:", now)).await;
+        let ack = next(&mut s).await.unwrap();
+        assert_eq!(ack["ids"], json!([]), "{ack}");
+        assert_eq!(ack["refused"][0]["id"], json!(refused), "{ack}");
+        assert_eq!(rows().await, 0);
+
+        let earlier = Uuid::new_v4();
+        let made = now - chrono::Duration::hours(2);
+        send(&mut s, frame(earlier, &format!("card:{card}"), made)).await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([earlier]));
+        assert_eq!(rows().await, 1);
     }
 
     #[cfg(feature = "postgres")]
