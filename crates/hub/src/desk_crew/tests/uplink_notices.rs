@@ -715,6 +715,25 @@ async fn a_remote_call_left_to_the_person_is_one_card_sent_up_and_its_answer_tol
             assert!(o.text.contains(words), "{}", o.text);
         }
 
+        // One its hub refuses, or that is let go unsent, never reached the
+        // person: it is withdrawn.
+        let r = allans(
+            &crew,
+            "crew.nudge",
+            link,
+            uuid::Uuid::new_v4(),
+            told("Drop the stash."),
+        )
+        .await;
+        let unshown = r.body["card"].as_str().unwrap().to_string();
+        let frame = uuid::Uuid::new_v5(&link, format!("card:{unshown}").as_bytes());
+        let dropped = d.store().outbox_drop(link, &[frame]).await.unwrap();
+        crew.withdraw_dropped(&dropped).await;
+        assert_eq!(
+            d.store().suggestion(&unshown).await.unwrap().unwrap().state,
+            SuggestionState::Dismissed
+        );
+
         // A link that takes no notices: none.
         let r = allans(
             &crew,
@@ -742,7 +761,7 @@ async fn a_remote_call_left_to_the_person_is_one_card_sent_up_and_its_answer_tol
             "{:?}",
             r.body
         );
-        assert_eq!(d.store().suggestions(10).await.unwrap().len(), 3);
+        assert_eq!(d.store().suggestions(10).await.unwrap().len(), 4);
     })
     .await;
 }

@@ -237,7 +237,7 @@ async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
     };
     let (kind, session) = match &sent.brought {
         Brought::Notice { kind, session } => (*kind, *session),
-        Brought::Card(id) => return shown(state, live, &c, id, &sent.text).await,
+        Brought::Card(id) => return shown(state, live, &c, id, sent).await,
     };
     match bosses
         .store
@@ -257,16 +257,16 @@ async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
     }
 }
 
-/// Puts the card `id`, saying `text`, that the engine of `live` made for
-/// the person of `c` before them, once the cadence they gave its boss lets
-/// what needs them through: whether it is there now. One held is left
+/// Puts the card `id` that `sent` brings, which the engine of `live` made
+/// for the person of `c`, before them once the cadence they gave its boss
+/// lets it through: whether it is there now. One held is left
 /// unacked, for its engine to send again.
 async fn shown(
     state: &GatewayState,
     live: &LiveLink,
     c: &Conversation,
     id: &str,
-    text: &str,
+    sent: &Sent,
 ) -> bool {
     let link = live.link.link_id;
     let Some(service) = state.registry.get(&live.link.agent_id) else {
@@ -274,14 +274,13 @@ async fn shown(
     };
     let card = DeskCard {
         id: id.to_string(),
-        text: crate::redact::hide_secrets(text),
+        text: crate::redact::hide_secrets(&sent.text),
     };
-    let held = workforce_desk::update_cadence::held_until(
+    let held = crate::desk_crew::conversing::cards::held(
         &state.uplinks.oversight.of(&service).updates.cadence,
-        Utc::now(),
+        sent.at,
         &service.config.user_timezone(),
-    )
-    .is_some();
+    );
     match super::card(&service, c, card, held).await {
         Ok(true) => true,
         Ok(false) => {

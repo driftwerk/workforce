@@ -69,6 +69,15 @@ pub struct Owed {
     pub tries: i32,
 }
 
+impl Owed {
+    /// The id here of the card it is, when it is one.
+    pub fn card(&self) -> Option<&str> {
+        (self.kind == CARD)
+            .then(|| self.about.as_deref()?.strip_prefix("card:"))
+            .flatten()
+    }
+}
+
 /// What a prune let go: acked notices, and ones no hub acked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pruned {
@@ -182,15 +191,19 @@ impl DeskStore {
             .await?)
     }
 
-    /// Lets go of `ids` of `link`, never to be sent: how many were owed.
-    pub async fn outbox_drop(&self, link: Uuid, ids: &[Uuid]) -> Result<u64> {
+    /// Lets go of `ids` of `link`, never to be sent: those that were owed.
+    pub async fn outbox_drop(&self, link: Uuid, ids: &[Uuid]) -> Result<Vec<Owed>> {
         let client = self.pool().get().await?;
-        Ok(client
-            .execute(
-                "DELETE FROM boss_outbox WHERE link = $1 AND id = ANY($2) AND acked_at IS NULL",
+        client
+            .query(
+                "DELETE FROM boss_outbox WHERE link = $1 AND id = ANY($2) AND acked_at IS NULL \
+                 RETURNING seq, id, link, kind, about, text, sees, at, tries",
                 &[&link, &ids],
             )
-            .await?)
+            .await?
+            .iter()
+            .map(owed)
+            .collect()
     }
 
     /// Lets go, at `now`, of what is past its keeping: every notice of a

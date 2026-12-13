@@ -156,9 +156,11 @@ impl Boss {
         let extras = self.d.store().extras(&ids).await.unwrap();
         rows.into_iter()
             .filter(|m| {
-                extras
-                    .get(&m.id)
-                    .is_some_and(|e| e.suggestions.iter().any(|s| s.id == card))
+                let marked = m.desk.as_ref().and_then(|d| d.card.as_ref());
+                marked.is_some_and(|c| c.id == card)
+                    || extras
+                        .get(&m.id)
+                        .is_some_and(|e| e.suggestions.iter().any(|s| s.id == card))
             })
             .collect()
     }

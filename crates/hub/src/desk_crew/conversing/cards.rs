@@ -9,14 +9,15 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_common::channels::desk::DeskCard;
+use workforce_common::channels::desk::{DeskCard, DeskPlace, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{Oversight, Runtime};
+use workforce_common::oversight::{Cadence, Oversight, Runtime};
 use workforce_common::session::SessionStore;
-use workforce_desk::crew::{Extras, MentionedSuggestion, Suggestion, SuggestionState};
+use workforce_desk::boss_outbox::Owed;
+use workforce_desk::crew::{Suggestion, SuggestionState};
 
 use super::super::CrewHub;
 use crate::boss::store::Conversation;
@@ -76,6 +77,12 @@ pub(crate) fn made_in(s: &Suggestion) -> Option<MadeIn> {
                 shown: s.action[SHOWN].as_str()?.to_string(),
             })
         })
+}
+
+/// Whether the person's cadence `c`, in `tz`, still holds a card made at
+/// `made`: until the roundup, or the end of the quiet hours, after it.
+pub(crate) fn held<Tz: TimeZone>(c: &Cadence, made: DateTime<Utc>, tz: &Tz) -> bool {
+    workforce_desk::update_cadence::held_until(c, made, tz).is_some_and(|until| until > Utc::now())
 }
 
 /// What the boss is told of its card `id`, saying `text`, put before the
@@ -152,43 +159,60 @@ impl CrewHub {
     /// cadence holds, or not posted, is left to the next look.
     pub(crate) async fn post_card(&self, service: &AgentService, c: &Conversation, s: &Suggestion) {
         let row = card_row(c.id, &s.id);
-        if self.card_held(service)
+        if self.card_held(service, s.at)
             || has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row)
         {
             return;
         }
-        let extras = Extras {
-            suggestions: vec![MentionedSuggestion {
-                id: s.id.clone(),
-                text: s.text.clone(),
-                state: s.state,
-            }],
-            ..Default::default()
-        };
         let delivery = crate::desk_surface::Delivery::card(DeskCard {
             id: s.id.clone(),
             text: s.text.clone(),
         });
-        if let Err(e) = self
-            .deliver_with_extras_as(service, &c.key.person, delivery, &extras, row)
-            .await
-        {
+        let target = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        let posted = crate::desk_surface::deliver_as(
+            service,
+            &c.key.person,
+            &target,
+            delivery,
+            row.to_string(),
+        )
+        .await;
+        if let Err(e) = posted {
             tracing::warn!(card = %s.id, error = %format!("{e:#}"), "a boss's card wasn't put before the person: the next look posts it");
         }
     }
 
-    /// Whether the person's cadence holds what needs them from `service`
-    /// now: their quiet hours, or what waits for the roundup.
-    fn card_held(&self, service: &AgentService) -> bool {
+    /// Whether the person's cadence for `service` still holds its card
+    /// made at `made` ([`held`]).
+    fn card_held(&self, service: &AgentService, made: DateTime<Utc>) -> bool {
         self.overseer_named(service.agent_id.as_str())
-            .is_some_and(|(_, o)| {
-                workforce_desk::update_cadence::held_until(
-                    &o.updates.cadence,
-                    Utc::now(),
-                    &self.desk.timezone(),
-                )
-                .is_some()
-            })
+            .is_some_and(|(_, o)| held(&o.updates.cadence, made, &self.desk.timezone()))
+    }
+
+    /// Withdraws `s`, a card that never reached the person: never left
+    /// open.
+    pub(crate) async fn withdraw_card(&self, s: Suggestion) {
+        let withdrawn = Suggestion {
+            state: SuggestionState::Dismissed,
+            ..s
+        };
+        if let Err(e) = self.desk.store().put_suggestion(&withdrawn).await {
+            tracing::warn!(card = %withdrawn.id, error = %e, "a card that never reached the person wasn't withdrawn");
+        }
+    }
+
+    /// Withdraws each card among `dropped`, let go unsent or refused, that
+    /// is still open: its boss's hub never put it before the person.
+    pub(crate) async fn withdraw_dropped(&self, dropped: &[Owed]) {
+        for id in dropped.iter().filter_map(Owed::card) {
+            match self.desk.store().suggestion(id).await {
+                Ok(Some(s)) if s.state == SuggestionState::Open => self.withdraw_card(s).await,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(card = id, error = %e, "a card its boss's hub never showed wasn't read to withdraw it")
+                }
+            }
+        }
     }
 
     /// Posts each open card a conversation boss made in its conversation
@@ -226,5 +250,31 @@ impl CrewHub {
                 self.post_card(&service, &c, s).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use workforce_common::oversight::{RoundupEvery, Route};
+
+    use super::*;
+
+    #[test]
+    fn a_card_is_held_only_until_the_roundup_or_quiet_hours_after_it_was_made() {
+        let now = Utc::now();
+        let roundup = Cadence {
+            needs_you: Route::Roundup,
+            roundup: RoundupEvery::Minutes(30),
+            quiet_hours: None,
+            ..Cadence::default()
+        };
+        assert!(held(&roundup, now, &chrono_tz::UTC));
+        assert!(!held(&roundup, now - Duration::hours(2), &chrono_tz::UTC));
+        let at_once = Cadence {
+            needs_you: Route::RightAway,
+            quiet_hours: None,
+            ..Cadence::default()
+        };
+        assert!(!held(&at_once, now, &chrono_tz::UTC));
     }
 }

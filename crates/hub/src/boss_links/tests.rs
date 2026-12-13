@@ -3498,9 +3498,9 @@ mod uplink_tests {
         assert_eq!(next(&mut s).await.unwrap()["refused"][0]["id"], json!(bad));
     }
 
-    /// A card that comes while the person's cadence holds what needs them
-    /// isn't put before them nor acked, so its engine sends it again; once
-    /// the cadence lets it through, it is.
+    /// A card made while the person's cadence holds what needs them isn't
+    /// put before them nor acked, so its engine sends it again; one made
+    /// before the roundup that has come since is.
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn an_engines_card_waits_out_the_persons_cadence() {
@@ -3509,11 +3509,12 @@ mod uplink_tests {
         let bosses = hub.fx.state.boss.clone().unwrap();
         let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
         let card = "01KC2M7Q4ZJ8V3N5T6W9X0Y1CD";
-        let frame = |id: Uuid, about: &str| {
+        let frame = |id: Uuid, about: &str, at: chrono::DateTime<chrono::Utc>| {
             json!({"type": "notice", "linkId": link, "id": id, "kind": "card",
-                   "about": about, "at": chrono::Utc::now().to_rfc3339(),
+                   "about": about, "at": at.to_rfc3339(),
                    "text": "Tell acme-api: Rebase on main."})
         };
+        let now = chrono::Utc::now();
         let rows = async || {
             let Some(c) = bosses.store.find(&key).await.unwrap() else {
                 return 0;
@@ -3532,17 +3533,17 @@ mod uplink_tests {
             "[desk_boss]\naccept = true\n\n[oversight]\nruntime = \"conversation\"\nupdates = { needs_you = \"roundup\", roundup = \"30m\" }\n",
         );
         let (held, refused) = (Uuid::new_v4(), Uuid::new_v4());
-        send(&mut s, frame(held, &format!("card:{card}"))).await;
-        send(&mut s, frame(refused, "card:")).await;
+        send(&mut s, frame(held, &format!("card:{card}"), now)).await;
+        send(&mut s, frame(refused, "card:", now)).await;
         let ack = next(&mut s).await.unwrap();
         assert_eq!(ack["ids"], json!([]), "{ack}");
         assert_eq!(ack["refused"][0]["id"], json!(refused), "{ack}");
         assert_eq!(rows().await, 0);
 
-        runs_as(&hub, "conversation");
-        let again = Uuid::new_v4();
-        send(&mut s, frame(again, &format!("card:{card}"))).await;
-        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([again]));
+        let earlier = Uuid::new_v4();
+        let made = now - chrono::Duration::hours(2);
+        send(&mut s, frame(earlier, &format!("card:{card}"), made)).await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([earlier]));
         assert_eq!(rows().await, 1);
     }
 

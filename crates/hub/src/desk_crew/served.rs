@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::oversight::{Act, Full, Level, Oversight, Scope, TakeOn};
 use workforce_desk::charge::Wheel;
-use workforce_desk::crew::{By, ItemKind, Party, Suggestion, SuggestionState};
+use workforce_desk::crew::{By, ItemKind, Party};
 use workforce_desk::grant::{self, BossRef, Grant};
 use workforce_desk::grant_store::{Begun, CallRow};
 use workforce_desk::model::{Engine, NewSession};
@@ -1429,14 +1429,7 @@ impl CrewHub {
         if self.outbox(&remote::card(l, &s.id, shown, s.at)).await {
             return Some(cards::said(&s.id, shown, why));
         }
-        // Never shown, so never left open.
-        let withdrawn = Suggestion {
-            state: SuggestionState::Dismissed,
-            ..s
-        };
-        if let Err(e) = self.desk.store().put_suggestion(&withdrawn).await {
-            tracing::warn!(card = %withdrawn.id, error = %e, "a card that couldn't go to its boss's hub wasn't withdrawn");
-        }
+        self.withdraw_card(s).await;
         None
     }
 

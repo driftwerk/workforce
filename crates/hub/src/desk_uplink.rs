@@ -1378,8 +1378,9 @@ async fn send_owed(
     if !unshown.is_empty() {
         let ids: Vec<Uuid> = unshown.iter().map(|o| o.id).collect();
         match store.outbox_drop(link, &ids).await {
-            Ok(n) => {
-                tracing::info!(target: "sentinel.audit", link = %link, n, "notices a boss's grant no longer shows were let go unsent")
+            Ok(dropped) => {
+                tracing::info!(target: "sentinel.audit", link = %link, n = dropped.len(), "notices a boss's grant no longer shows were let go unsent");
+                crew.withdraw_dropped(&dropped).await;
             }
             Err(e) => {
                 tracing::warn!(link = %link, error = format!("{e:#}"), "notices a boss's grant no longer shows weren't let go; they stay unsent")
@@ -1441,8 +1442,11 @@ async fn acked(crew: Arc<CrewHub>, link: Uuid, frame: Value) {
     }
     let refused: Vec<Uuid> = refused.into_iter().map(|(id, _)| id).collect();
     if !refused.is_empty() {
-        if let Err(e) = store.outbox_drop(link, &refused).await {
-            tracing::warn!(link = %link, error = format!("{e:#}"), "notices a boss hub refused weren't let go");
+        match store.outbox_drop(link, &refused).await {
+            Ok(dropped) => crew.withdraw_dropped(&dropped).await,
+            Err(e) => {
+                tracing::warn!(link = %link, error = format!("{e:#}"), "notices a boss hub refused weren't let go")
+            }
         }
     }
 }
