@@ -555,7 +555,8 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
             panic!("nothing holds it");
         };
         let mut frames = crew.broadcast_tx().subscribe();
-        let ended = hands.run(&c, "Tell them it's done.", work).await;
+        let round = format!("{} Tell them it's done.", crate::desk_surface::CHECK_IN);
+        let ended = hands.run(&c, &round, &c.latest_turn(), work).await;
 
         assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
         let sid = c.id.to_string();
@@ -571,17 +572,20 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
             (Some("typing"), Some("turn_end")),
             "its DM is working from the turn's start to its end: {shown:?}"
         );
-        let told = overseer
-            .sessions
-            .get(&sid)
-            .unwrap()
-            .unwrap()
-            .messages
-            .into_iter()
+        let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
+        let told = messages
+            .iter()
             .find(|m| m.content == "The build is green.")
-            .and_then(|m| m.desk)
+            .and_then(|m| m.desk.clone())
             .expect("told in its DM");
         assert!(told.told, "marked as the boss's own words to the person");
+        assert_eq!(told.turn, Some(c.latest_turn()), "of the turn that told it");
+        let note = messages
+            .last()
+            .and_then(|m| m.desk.clone())
+            .expect("its closing words kept");
+        assert!(note.note, "its closing words are a working note");
+        assert_eq!(note.turn, told.turn, "of the turn that told them");
         assert_eq!(
             told.delivery,
             Some(workforce_common::channels::desk::DeliveryKind::Update)

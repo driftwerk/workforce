@@ -118,8 +118,8 @@ impl HubHands {
 }
 
 tokio::task_local! {
-    /// Set over a turn a conversation's runner runs.
-    static ROUND: ();
+    /// Set over a turn a conversation's runner runs, to the turn's id.
+    static ROUND: String;
 }
 
 /// Whether the turn in scope is one a boss conversation's runner runs: its
@@ -127,7 +127,27 @@ tokio::task_local! {
 /// so the person's next word never waits on it. A classic turn in the same
 /// DM, once its boss runs classic again, compacts as any other.
 pub(crate) fn in_round() -> bool {
-    ROUND.try_with(|_| ()).is_ok()
+    round_turn().is_some()
+}
+
+/// The id of the turn in scope, when a boss conversation's runner runs it.
+pub(crate) fn round_turn() -> Option<String> {
+    ROUND.try_with(String::clone).ok()
+}
+
+/// `fut` in the turn `turn`, a [`round_turn`] carried across a spawn.
+pub(crate) fn within_round<F>(
+    turn: Option<String>,
+    fut: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send>>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match turn {
+        Some(turn) => Box::pin(ROUND.scope(turn, fut)),
+        None => Box::pin(fut),
+    }
 }
 
 /// Compacts `c`, its session `found` with the service it is of, once it
@@ -293,7 +313,7 @@ impl Hands for HubHands {
         super::dm::show(service.sessions.as_ref(), c.id, given)
     }
 
-    async fn run(&self, c: &Conversation, input: &str, work: Work) -> Ended {
+    async fn run(&self, c: &Conversation, input: &str, turn: &str, work: Work) -> Ended {
         let Some((crew, service, o)) = self.boss(c) else {
             return Ended::Failed(format!("the boss {} is gone", c.key.agent));
         };
@@ -317,7 +337,7 @@ impl Hands for HubHands {
             broadcast: crew.broadcast_tx(),
             free_within: crew.timing().free_within,
         };
-        self.turns.run(&service, c, input, work, seat).await
+        self.turns.run(&service, c, input, turn, work, seat).await
     }
 
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool {
@@ -403,13 +423,14 @@ impl Turns {
         }
     }
 
-    /// Runs a turn of `c`, `service`'s, on `input` within `work`, as `seat`
-    /// says.
+    /// Runs `turn`, a turn of `c`, `service`'s, on `input` within `work`, as
+    /// `seat` says.
     pub(crate) async fn run(
         &self,
         service: &Arc<AgentService>,
         c: &Conversation,
         input: &str,
+        turn: &str,
         work: Work,
         seat: Seat,
     ) -> Ended {
@@ -420,16 +441,19 @@ impl Turns {
             seat.free_within,
             crate::shutdown::begun(),
             || {
-                let turn = ROUND.scope((), attempt(self, service, &seat, c, &sid, input));
+                let attempted = ROUND.scope(
+                    turn.to_string(),
+                    attempt(self, service, &seat, c, &sid, input),
+                );
                 let origin = seat.origin.map(str::to_string);
                 work_use::within(work.clone(), async move {
                     match origin {
                         Some(origin) => {
                             workforce_agent::runner::CURRENT_AUTOMATED_ORIGIN
-                                .scope(origin, turn)
+                                .scope(origin, attempted)
                                 .await
                         }
-                        None => turn.await,
+                        None => attempted.await,
                     }
                 })
             },

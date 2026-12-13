@@ -68,9 +68,7 @@ pub async fn check(
         return Ok(Some(held));
     };
     let seqs: Vec<i64> = held.iter().map(|n| n.seq).collect();
-    store
-        .give(conversation, &seqs, &turn_id(conversation, c.turns))
-        .await?;
+    store.give(conversation, &seqs, &c.latest_turn()).await?;
     Ok(Some(held))
 }
 

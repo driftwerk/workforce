@@ -176,7 +176,7 @@ impl Hands for RemoteHands {
         crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
     }
 
-    async fn run(&self, c: &Conversation, input: &str, work: Work) -> Ended {
+    async fn run(&self, c: &Conversation, input: &str, turn: &str, work: Work) -> Ended {
         let Some((state, service, session)) = self.boss(c) else {
             return Ended::Failed(format!("the group's boss conversation {} is gone", c.id));
         };
@@ -189,7 +189,7 @@ impl Hands for RemoteHands {
             broadcast: state.broadcast_tx.clone(),
             free_within: FREE_WITHIN,
         };
-        self.turns.run(&service, c, input, work, seat).await
+        self.turns.run(&service, c, input, turn, work, seat).await
     }
 
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool {
@@ -203,7 +203,7 @@ impl Hands for RemoteHands {
         let Ok((service, _)) = self.session(c) else {
             return;
         };
-        if let Err(e) = super::post(&service, c, &text).await {
+        if let Err(e) = super::post(&service, c, &text, None).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
         }
     }

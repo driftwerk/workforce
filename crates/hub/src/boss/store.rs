@@ -126,6 +126,13 @@ pub struct Conversation {
     pub imported_at: Option<DateTime<Utc>>,
 }
 
+impl Conversation {
+    /// The id of its latest turn: the one running, while one runs.
+    pub fn latest_turn(&self) -> String {
+        super::newer_word::turn_id(self.id, self.turns)
+    }
+}
+
 /// What a conversation holds now: the notices it hasn't been given, those
 /// a turn has in hand (while any has, a turn runs), and what it owes and
 /// waits on.

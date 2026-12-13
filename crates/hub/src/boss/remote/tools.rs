@@ -183,7 +183,7 @@ impl RemoteTool {
                     .registry
                     .get(&self.key.agent)
                     .ok_or("Not told: this boss isn't serving now.")?;
-                super::post(&service, &c, &text).await.map_err(|e| {
+                super::post(&service, &c, &text, Some(c.latest_turn())).await.map_err(|e| {
                     tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
                     "Not told: it couldn't be posted just now; try again in a moment.".to_string()
                 })?;

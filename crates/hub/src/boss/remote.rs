@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 use eyre::{eyre, Result};
 use serde_json::json;
 use uuid::Uuid;
-use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
+use workforce_common::channels::desk::{DeskPlace, DeskTarget};
 use workforce_common::session::{Session, BOSS_KEY};
 use workforce_identity::remote_mcp_token::DeskLink;
 
@@ -123,18 +123,21 @@ pub(crate) async fn ensure(
 }
 
 /// Posts `text`, the boss's own words, to the person of `c` in its group's
-/// boss conversation, where their Desk shows it, and to their devices.
-pub(crate) async fn post(service: &AgentService, c: &Conversation, text: &str) -> Result<()> {
+/// boss conversation, where their Desk shows it, and to their devices: told
+/// in its turn `turn`, when a turn told it.
+pub(crate) async fn post(
+    service: &AgentService,
+    c: &Conversation,
+    text: &str,
+    turn: Option<String>,
+) -> Result<()> {
     let target = DeskTarget {
         place: DeskPlace::Dm { thread: None },
         channel: boss_channel(&c.key.scope),
         device: None,
         spoken: false,
     };
-    let delivery = crate::desk_surface::Delivery {
-        told: true,
-        ..crate::desk_surface::Delivery::text(DeliveryKind::Update, text)
-    };
+    let delivery = crate::desk_surface::Delivery::told(text, turn);
     crate::desk_surface::deliver(service, &c.key.person, &target, delivery).await?;
     Ok(())
 }

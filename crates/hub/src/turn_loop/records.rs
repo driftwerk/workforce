@@ -230,6 +230,7 @@ pub(crate) fn add_redacted_assistant_message(
     let mark = match desk.is_none() && answers_boss_round(session) {
         true => Some(workforce_common::channels::desk::DeskMark {
             note: true,
+            turn: crate::boss::hands::round_turn(),
             ..mark.unwrap_or_default()
         }),
         false => mark,
