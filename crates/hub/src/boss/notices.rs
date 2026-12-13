@@ -36,7 +36,7 @@ use workforce_desk::model::{PendingApproval, SessionView};
 
 use super::bus::BossBus;
 use super::store::postgres::record_in;
-use super::store::{NewNotice, NoticeKind};
+use super::store::{Conversation, NewNotice, NoticeKind};
 use super::{BossStore, Bosses};
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
@@ -90,11 +90,11 @@ pub(crate) async fn conversation_of(
     crew: &CrewHub,
     service: &AgentService,
     o: &Oversight,
-) -> Result<Option<Uuid>> {
+) -> Result<Option<Conversation>> {
     let Some(key) = super::conversation::key_of(crew, service, o) else {
         return Ok(None);
     };
-    Ok(store.find(&key).await?.map(|c| c.id))
+    store.find(&key).await
 }
 
 impl DeskNotices {
@@ -113,10 +113,10 @@ impl DeskNotices {
         let mut listeners = Vec::new();
         for (service, o) in crew.conversing() {
             match conversation_of(self.store.as_ref(), crew, &service, &o).await {
-                Ok(Some(conversation)) => listeners.push(Listener {
+                Ok(Some(c)) => listeners.push(Listener {
                     agent: service.agent_id.as_str().to_string(),
                     oversight: o,
-                    conversation,
+                    conversation: c.id,
                 }),
                 Ok(None) => {}
                 Err(e) => tracing::warn!(

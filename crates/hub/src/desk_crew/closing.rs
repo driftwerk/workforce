@@ -756,18 +756,22 @@ impl CrewHub {
                 let input = json!({ "session_id": v.id.to_string() });
                 match self.suggest(TOOL, &input, &action, &by).await {
                     Ok(s) => {
-                        self.quiet_made
-                            .lock()
-                            .entry(boss.to_string())
-                            .or_default()
-                            .push((
-                                Utc::now(),
-                                MentionedSuggestion {
-                                    id: s.id.clone(),
-                                    text: s.text.clone(),
-                                    state: s.state,
-                                },
-                            ));
+                        // A classic boss's update carries it; one that runs
+                        // as one conversation had it posted as it was made.
+                        if self.runs_classic(boss) {
+                            self.quiet_made
+                                .lock()
+                                .entry(boss.to_string())
+                                .or_default()
+                                .push((
+                                    Utc::now(),
+                                    MentionedSuggestion {
+                                        id: s.id.clone(),
+                                        text: s.text.clone(),
+                                        state: s.state,
+                                    },
+                                ));
+                        }
                         self.note_once(
                             boss,
                             v.id,
@@ -1241,8 +1245,10 @@ impl CrewHub {
 
     /// Notes `s` for `boss`'s next update, once for `session` and `what`.
     fn note_once(&self, boss: &str, session: Uuid, what: &str, kind: ClosedKind, s: ClosedSession) {
+        let classic = self.runs_classic(boss);
         let mut c = self.closing.lock();
-        if !c.told.insert((session, what.to_string())) {
+        // Only a classic boss's updates say its closing notes.
+        if !c.told.insert((session, what.to_string())) || !classic {
             return;
         }
         c.notes

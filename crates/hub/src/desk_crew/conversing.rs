@@ -7,6 +7,7 @@
 //! back, the person's parallel limit, budget, Stop and the loop guard on
 //! agents' hops.
 
+pub(super) mod cards;
 mod machine;
 mod route;
 
@@ -157,7 +158,10 @@ impl CrewHub {
         if let Some(acting) = acting {
             let rules = match tool {
                 super::machines::RUN => {
-                    let action = Action::parse(tool, input)?;
+                    let action = Action::parse(
+                        tool,
+                        &super::machines::own_check(input, b.service.agent_id.as_str()),
+                    )?;
                     Some(self.gate(&action, &b.oversight))
                 }
                 _ => None,
@@ -418,7 +422,7 @@ impl CrewHub {
             Allowed::Refuse(why) => Err(Refused::other(why.into_owned())),
             Allowed::Suggest(why) => {
                 return self
-                    .suggest_weighed(b, &w, &why, c.id)
+                    .suggest_weighed(b, &w, &why, c)
                     .await
                     .unwrap_or_else(|| {
                         Err(format!(
@@ -438,7 +442,7 @@ impl CrewHub {
                         &words.iter().collect::<Vec<_>>(),
                     ),
                 )),
-                Ok(None) => self.run_weighed(b, &w).await.and_then(|out| match out {
+                Ok(None) => self.run_weighed(b, &w, c).await.and_then(|out| match out {
                     Outcome::Done(v) => Ok(v),
                     Outcome::Line {
                         session,
@@ -467,11 +471,12 @@ impl CrewHub {
         limits.start_refused(c).await
     }
 
-    /// Does `w` for the boss `b`.
+    /// Does `w` for the boss `b` of conversation `c`.
     pub(crate) async fn run_weighed(
         self: &Arc<Self>,
         b: &Bound,
         w: &Weighed,
+        c: &Conversation,
     ) -> Result<Outcome, Refused> {
         let agent = b.service.agent_id.as_str();
         match &w.doing {
@@ -516,29 +521,30 @@ impl CrewHub {
                         super::relay::older(machine, tool, &answer).unwrap_or(said)
                     ))),
                     super::served::ServedStatus::Suggested => Err(Refused::other(format!(
-                        "Not sent: {machine}'s grant leaves this to the person there, so it went to them as a suggestion, not to the session. Tell the person, or ask them to widen what {machine} lets you do. {said}"
+                        "Not sent: {machine}'s grant leaves this to the person there, so nothing went to the session and no card to them. Tell the person, or ask them to widen what {machine} lets you do. {said}"
                     ))),
                 }
             }
             Doing::Tool { tool, input } => self
-                .tool_weighed(tool, b, input, Gate::Run)
+                .tool_weighed(tool, b, input, Gate::Run, c)
                 .await
                 .map(Outcome::Done)
                 .map_err(Refused::other),
         }
     }
 
-    /// The crew tool `tool`'s own code, with `input`, for the boss `b`,
-    /// gated as `gate` says.
+    /// The crew tool `tool`'s own code, with `input`, for the boss `b` of
+    /// conversation `c`, gated as `gate` says.
     async fn tool_weighed(
         &self,
         tool: &str,
         b: &Bound,
         input: &Value,
         gate: Gate,
+        c: &Conversation,
     ) -> Result<Value, String> {
         match tool {
-            super::machines::RUN => self.machine_run_tool(b, input, Some(gate)).await,
+            super::machines::RUN => self.machine_run_tool(b, input, Some((gate, c))).await,
             super::machines::MAKE_FOLDER => self.machine_tool(tool, b, input).await,
             _ => self.plan_tool(tool, b, input).await,
         }
@@ -577,14 +583,14 @@ impl CrewHub {
     }
 
     /// A card for the person of what `w` would do, made by the boss `b` of
-    /// conversation `conversation`, `why` it is theirs: its answer comes
-    /// back to that conversation. None when `w` can't be a card.
+    /// conversation `c`, `why` it is theirs: its answer comes back to that
+    /// conversation. None when `w` can't be a card.
     pub(crate) async fn suggest_weighed(
         &self,
         b: &Bound,
         w: &Weighed,
         why: &str,
-        conversation: Uuid,
+        c: &Conversation,
     ) -> Option<Result<Value, String>> {
         let (tool, prepared) = match &w.doing {
             Doing::Here { tool, prepared, .. } => (tool, prepared),
@@ -593,7 +599,7 @@ impl CrewHub {
                 input,
             } => {
                 return Some(
-                    self.tool_weighed(tool, b, input, Gate::Suggest(why.to_string().into()))
+                    self.tool_weighed(tool, b, input, Gate::Suggest(why.to_string().into()), c)
                         .await,
                 )
             }
@@ -604,7 +610,7 @@ impl CrewHub {
                 input,
             } => {
                 return Some(
-                    self.machine_card(b, tool, machine, grant, input, why, conversation)
+                    self.machine_card(b, tool, machine, grant, input, why, c)
                         .await,
                 )
             }
@@ -612,27 +618,14 @@ impl CrewHub {
         };
         let by = self.conversing_by(b, prepared);
         let made = self
-            .suggest_for(
-                tool,
-                &prepared.input,
-                &prepared.action,
-                &by,
-                Some(conversation),
-            )
+            .suggest_for(tool, &prepared.input, &prepared.action, &by, Some(c.id))
             .await;
         Some(match made {
             Ok(s) => {
                 let level = self.conversing_level(b);
                 self.record_drafted(&prepared.action, &by, &s.text, why, level)
                     .await;
-                Ok(json!({
-                    "suggested": s.text,
-                    "card": s.id,
-                    "said": format!(
-                        "Suggested to the person (card {}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here.",
-                        s.id
-                    ),
-                }))
+                Ok(self.carded(&b.service, c, &s, why).await)
             }
             Err(e) => Err(e),
         })
@@ -741,10 +734,7 @@ impl CrewHub {
     /// boss made in its conversation: told there.
     pub(crate) async fn card_answered(&self, s: &workforce_desk::crew::Suggestion) {
         use workforce_desk::crew::SuggestionState;
-        let Some(conversation) = s.action[crate::boss::tools::CONVERSATION]
-            .as_str()
-            .and_then(|c| c.parse::<Uuid>().ok())
-        else {
+        let Some(conversation) = cards::made_in(s) else {
             return;
         };
         let (state, said) = match s.state {

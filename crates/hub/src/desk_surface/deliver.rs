@@ -124,7 +124,8 @@ const HEAD_ATTEMPTS: usize = 3;
 
 /// Save `message` in the conversation whose head `head` reads. One saved as
 /// a rollover sealed that session is saved again in its successor, where the
-/// conversation goes on and is read from. Returns the session it landed in.
+/// conversation goes on and is read from. One already there by its id is
+/// kept once. Returns the session it landed in.
 pub(crate) fn save_on_head(
     sessions: &dyn SessionStore,
     head: impl Fn() -> eyre::Result<Session>,
@@ -132,6 +133,9 @@ pub(crate) fn save_on_head(
 ) -> eyre::Result<String> {
     for _ in 0..HEAD_ATTEMPTS {
         let mut session = head()?;
+        if session.messages.iter().any(|m| m.id == message.id) {
+            return Ok(session.id);
+        }
         session.total_tokens += u64::from(message.tokens);
         session.push_message(message.clone());
         sessions.save(&session)?;

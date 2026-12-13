@@ -1348,7 +1348,7 @@ impl CrewHub {
             ServedStatus::Suggested,
             json!({
                 "suggested": self.describe(action),
-                "note": format!("Not done: {why}. It goes to the person to decide."),
+                "note": format!("Not done: {why}. Nothing was put before the person: tell them what you'd do, and they decide."),
             }),
         )
     }

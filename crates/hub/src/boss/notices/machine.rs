@@ -283,8 +283,9 @@ pub(crate) async fn record(
     let Some(bosses) = crew.bosses().filter(|_| !heard.is_empty()) else {
         return Ok(Vec::new());
     };
-    let Some(conversation) =
-        super::conversation_of(bosses.store.as_ref(), crew, service, o).await?
+    let Some(conversation) = super::conversation_of(bosses.store.as_ref(), crew, service, o)
+        .await?
+        .map(|c| c.id)
     else {
         return Ok(Vec::new());
     };

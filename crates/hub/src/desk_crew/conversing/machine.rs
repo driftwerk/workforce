@@ -6,13 +6,13 @@
 //! and what the machine doesn't do fails the accept in words.
 
 use serde_json::{json, Value};
-use uuid::Uuid;
 use workforce_common::oversight::{Act, Level, TakeOn};
 use workforce_desk::crew::{self, Kind, Suggestion, SuggestionState};
 
 use super::super::served::{Ceiling, ServedStatus};
 use super::super::tools::Bound;
 use super::super::CrewHub;
+use crate::boss::store::Conversation;
 
 /// The key a machine's card keeps the machine its call goes to under.
 const MACHINE: &str = "machine";
@@ -94,7 +94,7 @@ fn accepted(act: Act, take_on: TakeOn) -> Ceiling {
 
 impl CrewHub {
     /// A card for the person of `tool` with `input` to `machine`'s session
-    /// under `grant`, made by the boss `b` of `conversation`, `why` it is
+    /// under `grant`, made by the boss `b` of conversation `c`, `why` it is
     /// theirs: its answer comes back to that conversation.
     pub(super) async fn machine_card(
         &self,
@@ -104,7 +104,7 @@ impl CrewHub {
         grant: &str,
         input: &Value,
         why: &str,
-        conversation: Uuid,
+        c: &Conversation,
     ) -> Result<Value, String> {
         let mut kept = input.clone();
         kept["session_id"] = json!(format!(
@@ -116,7 +116,7 @@ impl CrewHub {
             "input": kept,
             MACHINE: machine,
             "grant": grant,
-            crate::boss::tools::CONVERSATION: conversation,
+            crate::boss::tools::CONVERSATION: c.id,
         });
         let text = Carded::of(&action).map_or_else(
             || format!("{} on {machine}", on_machine(tool)),
@@ -139,14 +139,7 @@ impl CrewHub {
         by.suggestion_id = Some(card.id.clone());
         self.desk
             .note(by.event(Kind::Suggested, None, format!("suggested: {}", card.text)));
-        Ok(json!({
-            "suggested": card.text,
-            "card": card.id,
-            "said": format!(
-                "Suggested to the person (card {}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here.",
-                card.id
-            ),
-        }))
+        Ok(self.carded(&b.service, c, &card, why).await)
     }
 
     /// Does what the person accepted on `s`, when it is a machine call's
@@ -200,6 +193,8 @@ impl CrewHub {
 
 #[cfg(test)]
 mod tests {
+    use uuid::Uuid;
+
     use super::*;
 
     #[test]

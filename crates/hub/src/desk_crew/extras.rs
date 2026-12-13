@@ -29,7 +29,20 @@ impl CrewHub {
         delivery: Delivery,
         extras: &Extras,
     ) -> eyre::Result<Delivered> {
-        let id = uuid::Uuid::new_v4().to_string();
+        self.deliver_with_extras_as(service, owner, delivery, extras, uuid::Uuid::new_v4())
+            .await
+    }
+
+    /// [`Self::deliver_with_extras`], the message saved as `id`.
+    pub(crate) async fn deliver_with_extras_as(
+        &self,
+        service: &AgentService,
+        owner: &str,
+        delivery: Delivery,
+        extras: &Extras,
+        id: uuid::Uuid,
+    ) -> eyre::Result<Delivered> {
+        let id = id.to_string();
         self.keep_extras_of(&id, service.agent_id.as_str(), extras)
             .await;
         let target =
@@ -109,9 +122,14 @@ impl CrewHub {
     }
 
     /// Keeps the extras of the overseer's answer just saved in `sid`, by
-    /// the message that holds it.
+    /// the message that holds it: none for a boss that runs as one
+    /// conversation, whose cards have rows of their own.
     pub(super) async fn keep_extras(&self, agent_id: &str, sid: &str, answer: &str) {
-        let extras = self.extras_for(agent_id, sid, answer).await;
+        let extras = if self.runs_classic(agent_id) {
+            self.extras_for(agent_id, sid, answer).await
+        } else {
+            Extras::default()
+        };
         self.listed.lock().remove(sid);
         if extras.is_empty() {
             return;
@@ -151,6 +169,11 @@ impl CrewHub {
 pub(crate) fn mentions_for(service: &AgentService, sid: &str) -> Option<Mentions> {
     let crew = super::for_service(service)?;
     crew.overseer_named(service.agent_id.as_str())?;
+    // A boss that runs as one conversation shows each card in a row of
+    // its own ([`CrewHub::carded`]).
+    if !crew.runs_classic(service.agent_id.as_str()) {
+        return None;
+    }
     let session = service.sessions.get(sid).ok().flatten()?;
     if session.channel != DESK_CHANNEL {
         return None;

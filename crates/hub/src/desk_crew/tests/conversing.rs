@@ -9,14 +9,20 @@ use std::sync::Mutex;
 use chrono::Utc;
 use uuid::Uuid;
 
+use workforce_desk::crew::Suggestion;
 use workforce_desk::decision::DecisionKind;
 use workforce_desk::line::Delivery;
 use workforce_postgres::PostgresPool;
+
+use workforce_common::channels::desk::DeliveryKind;
+use workforce_common::session::SessionMessage;
 
 use super::*;
 use crate::boss::store::postgres::PostgresBossStore;
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::boss::{BossKey, BossStore};
+use crate::desk_crew::actions::Action;
+use crate::desk_crew::conversing::cards::card_row;
 
 /// A Desk pool and a boss store beside it, on one test database.
 pub(super) async fn with_stores<F, Fut>(test: F)
@@ -135,6 +141,34 @@ impl Boss {
             .into_iter()
             .map(|n| n.notice)
             .collect()
+    }
+
+    /// The rows of the person's DM whose buttons carry the card `card`.
+    pub(super) async fn rows_carrying(&self, card: &str) -> Vec<SessionMessage> {
+        let sessions = &self.overseer.sessions;
+        let rows = sessions
+            .find(DESK_CHANNEL, PERSON)
+            .unwrap()
+            .and_then(|head| sessions.get(&head.id).unwrap())
+            .map(|s| s.messages)
+            .unwrap_or_default();
+        let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+        let extras = self.d.store().extras(&ids).await.unwrap();
+        rows.into_iter()
+            .filter(|m| {
+                extras
+                    .get(&m.id)
+                    .is_some_and(|e| e.suggestions.iter().any(|s| s.id == card))
+            })
+            .collect()
+    }
+
+    /// The person's DM with the boss, as Desk opens it: whose Desk it is.
+    pub(super) fn open_dm(&self) {
+        self.overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, self.overseer.agent_id.as_str())
+            .unwrap();
     }
 
     pub(super) async fn decisions(&self) -> Vec<workforce_desk::decision::BossDecision> {
@@ -369,6 +403,247 @@ async fn at_act_it_stops_a_session_it_runs_and_cards_one_it_doesnt() {
             1,
             "its card is drafted as a decision"
         );
+    })
+    .await;
+}
+
+/// A card is a row of its own in the person's DM, its buttons with it:
+/// what needs them, never a notice, kept under the card's own id, and on
+/// no other row once the turn's answer is kept or streamed.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_session_it_didnt_start_is_one_card_row_in_the_dm_and_on_no_other() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let theirs = new_session(&b.d, dir.path(), "acme-api").await;
+        let carded = b
+            .call(
+                "crew.control",
+                json!({ "action": "close", "session_id": theirs.id, "reason": "Its ticket is done." }),
+            )
+            .await
+            .unwrap();
+        let card = carded["card"].as_str().unwrap();
+        let [row]: [SessionMessage; 1] = b.rows_carrying(card).await.try_into().unwrap();
+        assert_eq!(row.id, card_row(b.conversation, card).to_string());
+        let mark = row.desk.unwrap();
+        assert_eq!(mark.delivery, Some(DeliveryKind::Question));
+        assert!(!mark.noticed && !mark.told, "never a notice: {mark:?}");
+
+        let answer = "I've suggested closing acme-api.";
+        let dm = b
+            .crew
+            .deliver_with_extras(
+                &b.overseer,
+                PERSON,
+                crate::desk_surface::Delivery::told(answer, None),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        b.crew
+            .keep_extras(b.overseer.agent_id.as_str(), &dm.session_id, answer)
+            .await;
+        assert_eq!(b.rows_carrying(card).await.len(), 1, "on no other row");
+        assert!(
+            crate::desk_crew::mentions_for(&b.overseer, &dm.session_id).is_none(),
+            "nor on the live answer"
+        );
+    })
+    .await;
+}
+
+/// A check on a machine its level leaves to the person is a card in a row
+/// of its own, its answer coming back to the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_on_a_machine_left_to_the_person_is_one_card_row_in_the_dm() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let oversight = format!(
+            "{}[oversight.work]\nstyle = \"direct\"\n",
+            conversing("act", "hand_out_work = false")
+        );
+        let b = Boss::new(dir.path(), pool, store, &oversight).await;
+        let carded = b
+            .call(
+                "crew.machines",
+                json!({ "action": "run", "machine": "devbox", "command": "git status",
+                        "reason": "Is its tree clean?" }),
+            )
+            .await
+            .unwrap();
+        let card = carded["card"].as_str().unwrap();
+        let [row]: [SessionMessage; 1] = b.rows_carrying(card).await.try_into().unwrap();
+        assert_eq!(
+            row.desk.and_then(|d| d.delivery),
+            Some(DeliveryKind::Question)
+        );
+        let kept = b.d.store().suggestion(card).await.unwrap().unwrap();
+        assert_eq!(
+            kept.action[crate::boss::tools::CONVERSATION],
+            json!(b.conversation),
+            "its answer comes back to the conversation"
+        );
+    })
+    .await;
+}
+
+/// A card for the person to have `session` run its tests, as `crew` makes
+/// it in the name of the boss `boss`.
+async fn tests_card(crew: &CrewHub, boss: &AgentService, session: Uuid) -> Suggestion {
+    let input = json!({ "session_id": session.to_string(), "message": "Run the tests.", "reason": "The ticket says so." });
+    let action = Action::parse("crew.nudge", &input).unwrap();
+    crew.suggest(
+        "crew.nudge",
+        &input,
+        &action,
+        &crew.by_boss(boss, "The ticket says so."),
+    )
+    .await
+    .unwrap()
+}
+
+/// A card Desk's own looks make in its name is a row of its own in the
+/// DM, as the boss's own are, made in its conversation: "Do it" does it,
+/// and the person's answer is told there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_desks_looks_make_for_it_is_its_own_row_and_its_answer_comes_back() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(
+            dir.path(),
+            pool,
+            store,
+            &conversing("suggest", "nudge = true"),
+        )
+        .await;
+        b.open_dm();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let mut card = tests_card(&b.crew, &b.overseer, s.id).await;
+        assert_eq!(
+            card.action[crate::boss::tools::CONVERSATION],
+            json!(b.conversation)
+        );
+        let [row]: [SessionMessage; 1] = b.rows_carrying(&card.id).await.try_into().unwrap();
+        assert_eq!(row.id, card_row(b.conversation, &card.id).to_string());
+        assert_eq!(
+            row.desk.and_then(|d| d.delivery),
+            Some(DeliveryKind::Question)
+        );
+
+        b.crew.accept(&card).await.unwrap();
+        let line = b.d.line_thread(s.id, None, None).await.unwrap();
+        assert!(
+            line.iter().any(|m| m.text.contains("Run the tests.")),
+            "done as the person's own"
+        );
+        card.state = SuggestionState::Done;
+        b.crew.card_answered(&card).await;
+        let [told]: [NewNotice; 1] = b
+            .notices()
+            .await
+            .into_iter()
+            .filter(|n| n.kind == NoticeKind::PersonElsewhere)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(told.text.contains("accepted your card"), "{}", told.text);
+    })
+    .await;
+}
+
+/// A card whose post a failure or a restart cut short is posted by the
+/// next look a minute on, once; one just made is left to its own post.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_left_out_of_the_dm_is_posted_once_by_the_next_look() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("suggest", "nudge = true")).await;
+        let card = |id: &str, ago: i64| Suggestion {
+            id: id.into(),
+            at: Utc::now() - chrono::Duration::minutes(ago),
+            text: "Close acme-web".into(),
+            action: json!({ "tool": "crew.close", "input": {}, crate::boss::tools::CONVERSATION: b.conversation }),
+            state: SuggestionState::Open,
+            subject: None,
+            agent_id: b.overseer.agent_id.as_str().into(),
+        };
+        b.open_dm();
+        let (left, fresh) = (card("left-out", 2), card("just-made", 0));
+        for c in [&left, &fresh] {
+            b.d.store().put_suggestion(c).await.unwrap();
+        }
+        b.crew.post_unshown_cards().await;
+        b.crew.post_unshown_cards().await;
+        assert_eq!(b.rows_carrying(&left.id).await.len(), 1);
+        assert!(b.rows_carrying(&fresh.id).await.is_empty());
+
+        // The same row put again, as by a second replica's look, is kept once.
+        let row = card_row(b.conversation, &left.id);
+        let delivery = crate::desk_surface::Delivery::text(
+            DeliveryKind::Question,
+            "Suggested: Close acme-web",
+        );
+        b.crew
+            .deliver_with_extras_as(&b.overseer, PERSON, delivery, &Default::default(), row)
+            .await
+            .unwrap();
+        let sessions = &b.overseer.sessions;
+        let dm = sessions.find(DESK_CHANNEL, PERSON).unwrap().unwrap();
+        let rows = sessions.get(&dm.id).unwrap().unwrap().messages;
+        let row = row.to_string();
+        assert_eq!(rows.iter().filter(|m| m.id == row).count(), 1);
+    })
+    .await;
+}
+
+/// A classic boss's answer still carries the cards it made in its turn,
+/// and they have no row of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classic_bosss_answer_still_carries_its_cards() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"suggest\"\n",
+            &[],
+        )
+        .await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let card = tests_card(&crew, &overseer, s.id).await;
+        assert!(card.action[crate::boss::tools::CONVERSATION].is_null());
+        let answer = "I've suggested running the tests.";
+        let dm = crew
+            .deliver_with_extras(
+                &overseer,
+                PERSON,
+                crate::desk_surface::Delivery::told(answer, None),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        crew.keep_extras(overseer.agent_id.as_str(), &dm.session_id, answer)
+            .await;
+        let rows = overseer
+            .sessions
+            .get(&dm.session_id)
+            .unwrap()
+            .unwrap()
+            .messages;
+        let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+        let extras = d.store().extras(&ids).await.unwrap();
+        let carrying: Vec<&String> = ids
+            .iter()
+            .filter(|id| {
+                extras
+                    .get(*id)
+                    .is_some_and(|e| e.suggestions.iter().any(|m| m.id == card.id))
+            })
+            .collect();
+        assert_eq!(carrying, [&dm.message_id], "on its answer alone");
+        assert!(crate::desk_crew::mentions_for(&overseer, &dm.session_id).is_some());
     })
     .await;
 }
