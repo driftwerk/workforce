@@ -145,11 +145,11 @@ impl Boss {
 
     /// The rows of the person's DM whose buttons carry the card `card`.
     pub(super) async fn rows_carrying(&self, card: &str) -> Vec<SessionMessage> {
-        let rows = self
-            .overseer
-            .sessions
+        let sessions = &self.overseer.sessions;
+        let rows = sessions
             .find(DESK_CHANNEL, PERSON)
             .unwrap()
+            .and_then(|head| sessions.get(&head.id).unwrap())
             .map(|s| s.messages)
             .unwrap_or_default();
         let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
@@ -577,6 +577,22 @@ async fn a_card_left_out_of_the_dm_is_posted_once_by_the_next_look() {
         b.crew.post_unshown_cards().await;
         assert_eq!(b.rows_carrying(&left.id).await.len(), 1);
         assert!(b.rows_carrying(&fresh.id).await.is_empty());
+
+        // The same row put again, as by a second replica's look, is kept once.
+        let row = card_row(b.conversation, &left.id);
+        let delivery = crate::desk_surface::Delivery::text(
+            DeliveryKind::Question,
+            "Suggested: Close acme-web",
+        );
+        b.crew
+            .deliver_with_extras_as(&b.overseer, PERSON, delivery, &Default::default(), row)
+            .await
+            .unwrap();
+        let sessions = &b.overseer.sessions;
+        let dm = sessions.find(DESK_CHANNEL, PERSON).unwrap().unwrap();
+        let rows = sessions.get(&dm.id).unwrap().unwrap().messages;
+        let row = row.to_string();
+        assert_eq!(rows.iter().filter(|m| m.id == row).count(), 1);
     })
     .await;
 }

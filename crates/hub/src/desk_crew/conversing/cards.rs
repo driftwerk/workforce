@@ -19,8 +19,9 @@ use super::super::CrewHub;
 use crate::boss::store::Conversation;
 use crate::serve::AgentService;
 
-/// How far back a look finds cards left out of the DM.
-const UNSHOWN_KEPT: Duration = Duration::days(1);
+/// How far back a look finds cards left out of the DM: past the longest
+/// the person's cadence holds one.
+const UNSHOWN_KEPT: Duration = Duration::days(2);
 
 /// How long a card is left to its own post before a look posts it.
 const UNSHOWN_AFTER: Duration = Duration::minutes(1);
@@ -91,11 +92,11 @@ impl CrewHub {
     }
 
     /// Puts `s` in the DM of `c`'s person with `service`, unless its row is
-    /// there already: what needs them, never a notice. One not posted is
-    /// left to the next look.
+    /// there already: what needs them, never a notice. One the person's
+    /// cadence holds, or not posted, is left to the next look.
     pub(crate) async fn post_card(&self, service: &AgentService, c: &Conversation, s: &Suggestion) {
         let row = card_row(c.id, &s.id);
-        if self.card_posted(service, c, row) {
+        if self.card_held(service) || self.card_posted(service, c, row) {
             return;
         }
         let extras = Extras {
@@ -118,6 +119,20 @@ impl CrewHub {
         }
     }
 
+    /// Whether the person's cadence holds what needs them from `service`
+    /// now: their quiet hours, or what waits for the roundup.
+    fn card_held(&self, service: &AgentService) -> bool {
+        self.overseer_named(service.agent_id.as_str())
+            .is_some_and(|(_, o)| {
+                workforce_desk::update_cadence::held_until(
+                    &o.updates.cadence,
+                    Utc::now(),
+                    &self.desk.timezone(),
+                )
+                .is_some()
+            })
+    }
+
     /// Whether the DM of `c`'s person with `service` has the row `row`.
     fn card_posted(&self, service: &AgentService, c: &Conversation, row: Uuid) -> bool {
         let row = row.to_string();
@@ -126,12 +141,13 @@ impl CrewHub {
             .find(DESK_CHANNEL, &c.key.person)
             .ok()
             .flatten()
+            .and_then(|head| service.sessions.get(&head.id).ok().flatten())
             .is_some_and(|dm| dm.messages.iter().any(|m| m.id == row))
     }
 
     /// Posts each open card a conversation boss made in its conversation
-    /// that isn't in the DM a minute on: its post failed, or a restart cut
-    /// it short.
+    /// that isn't in the DM a minute on: its post failed, the person's
+    /// cadence held it, or a restart cut it short.
     pub(in crate::desk_crew) async fn post_unshown_cards(&self) {
         let now = Utc::now();
         for (service, o) in self.conversing() {
