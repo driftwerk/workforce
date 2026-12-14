@@ -703,6 +703,7 @@ impl Shown {
         let (shown, sid, since) = (self.clone(), sid.to_string(), chrono::Utc::now());
         tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             let mut beat = tokio::time::interval(ALIVE);
+            beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 beat.tick().await;
                 shown.say(&sid, ChatProgress::Alive { since }).await;

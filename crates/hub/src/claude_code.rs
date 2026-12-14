@@ -3385,7 +3385,7 @@ impl TurnStream {
         match field("/type") {
             Some("message_start") => {
                 let call = field("/message/id").map(str::to_string);
-                self.closed()
+                self.abandoned()
                     .into_iter()
                     .chain(self.called(call, round))
                     .collect()
@@ -3413,6 +3413,14 @@ impl TurnStream {
     /// The end of the text block streaming, if one is.
     fn closed(&mut self) -> Option<ProgressEvent> {
         std::mem::take(&mut self.writing).then_some(ProgressEvent::StreamEnd)
+    }
+
+    /// The text block a call left streaming when the next began, if one
+    /// was: the CLI retries a call cut part-way, so what it wrote is void.
+    fn abandoned(&mut self) -> Option<ProgressEvent> {
+        std::mem::take(&mut self.writing).then_some(ProgressEvent::StreamDiscard {
+            reason: workforce_agent::runner::StreamDiscardReason::Interrupted,
+        })
     }
 
     /// An assistant event: its call, and its text unless that streamed.
@@ -6387,6 +6395,7 @@ mod turn_stream_tests {
                 ProgressEvent::StreamDelta { text } => format!("+{text}"),
                 ProgressEvent::StreamEnd => "end".into(),
                 ProgressEvent::Thinking => "thinking".into(),
+                ProgressEvent::StreamDiscard { reason } => format!("discard {}", reason.as_str()),
                 other => format!("{other:?}"),
             })
             .collect()
@@ -6446,6 +6455,43 @@ mod turn_stream_tests {
                 "call 2",
                 "start",
                 "+Done.",
+                "end",
+            ]
+        );
+    }
+
+    /// A call cut part-way through its text is retried as another: what it
+    /// wrote is discarded, and the retry's text streams anew.
+    #[test]
+    fn a_call_cut_while_it_writes_discards_its_text_for_the_retry() {
+        let call = |id: &str| partial(json!({ "type": "message_start", "message": { "id": id } }));
+        let text = |t: &str| {
+            partial(
+                json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": t } }),
+            )
+        };
+        let begun = partial(
+            json!({ "type": "content_block_start", "content_block": { "type": "text", "text": "" } }),
+        );
+        let events = [
+            call("msg_1"),
+            begun.clone(),
+            text("Here th"),
+            call("msg_2"),
+            begun,
+            text("Here they are."),
+            partial(json!({ "type": "content_block_stop" })),
+        ];
+        assert_eq!(
+            said(&turn_of(&events)),
+            [
+                "call 1",
+                "start",
+                "+Here th",
+                "discard interrupted",
+                "call 2",
+                "start",
+                "+Here they are.",
                 "end",
             ]
         );

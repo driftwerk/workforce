@@ -1,8 +1,9 @@
 //! How a boss conversation's turn ends toward the person (DW-868): a turn
 //! given the person's own words answers them, whatever else it did. Its
-//! closing words are a working note once it has told them; else they are its
-//! answer to them. A turn that worked on after it last spoke to them and
-//! closed with nothing to say left them unanswered, which its runner sees to.
+//! closing words are a working note once it has told them, or when they
+//! say again a word it told them; else they are its answer to them. A turn
+//! that worked on after it last spoke to them and closed with nothing to say
+//! left them unanswered, which its runner sees to.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -13,8 +14,10 @@ use workforce_common::session::{MessageRole, Session};
 
 use super::store::{Notice, NoticeKind};
 
+/// The tool that tells the person a word.
+const TELL: &str = "crew.tell_person";
 /// The tools whose call speaks to the person: a word, a card, a reaction.
-const SPEAKS: [&str; 3] = ["crew.tell_person", "crew.ask_person", "crew.react"];
+const SPEAKS: [&str; 3] = [TELL, "crew.ask_person", "crew.react"];
 /// The tools that keep the boss's own books, which a turn may call after it
 /// has spoken without leaving the person anything more to hear.
 const KEEPS: [&str; 2] = [super::work::NAME, "crew.watch"];
@@ -71,15 +74,24 @@ impl BossTurn {
 
     /// How the turn that left `result` closed toward the person.
     pub(crate) fn closing(&self, result: &RunResult) -> Closing {
-        match (
-            self.heard_person(result) && !spoke_last(&result.tool_invocations),
-            result.response.trim().is_empty(),
-        ) {
-            (false, _) => Closing::Note,
-            (true, false) => Closing::Told,
-            (true, true) => Closing::Unsaid,
+        let calls = &result.tool_invocations;
+        let said = result.response.trim();
+        match (self.heard_person(result), last_turn(calls), said.is_empty()) {
+            (false, ..) | (true, Some(Last::Spoke), _) | (true, None, true) => Closing::Note,
+            (true, _, false) if told_already(calls, said) => Closing::Note,
+            (true, _, false) => Closing::Told,
+            (true, Some(Last::Worked), true) => Closing::Unsaid,
         }
     }
+}
+
+/// What a turn last turned to, its own books aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// The person, in a call that went through.
+    Spoke,
+    /// Its work, or a word to the person that didn't go through.
+    Worked,
 }
 
 /// How a turn closed toward the person.
@@ -147,14 +159,34 @@ fn carries_person(given: &[Notice]) -> bool {
     given.iter().any(|n| n.notice.kind == NoticeKind::Person)
 }
 
-/// Whether the person was the last the turn turned to: no work of it came
-/// after its last call that spoke to them, and that call went through.
-fn spoke_last(calls: &[ToolInvocation]) -> bool {
+/// What the turn that made `calls` last turned to, when it called anything
+/// but its books.
+fn last_turn(calls: &[ToolInvocation]) -> Option<Last> {
     calls
         .iter()
         .rev()
         .find(|call| !KEEPS.contains(&call.tool_name.as_str()))
-        .is_some_and(|call| call.success && SPEAKS.contains(&call.tool_name.as_str()))
+        .map(
+            |call| match call.success && SPEAKS.contains(&call.tool_name.as_str()) {
+                true => Last::Spoke,
+                false => Last::Worked,
+            },
+        )
+}
+
+/// Whether `said` is a word `calls` told the person already, said again.
+fn told_already(calls: &[ToolInvocation], said: &str) -> bool {
+    let said = words(said);
+    calls
+        .iter()
+        .filter(|call| call.success && call.tool_name == TELL)
+        .filter_map(|call| call.input.get("text").and_then(|text| text.as_str()))
+        .any(|told| words(told) == said)
+}
+
+/// `text`'s words, single-spaced.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Keeps the closing words of the turn in scope that `result` left, just
@@ -211,7 +243,7 @@ mod tests {
     fn call(tool: &str, success: bool) -> ToolInvocation {
         ToolInvocation {
             tool_name: tool.into(),
-            input: serde_json::Value::Null,
+            input: serde_json::json!({ "text": "On it: grouping the board." }),
             output: serde_json::Value::Null,
             success,
             policy_decision: "allow".into(),
@@ -293,6 +325,42 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_did_nothing_and_said_nothing_chose_to_leave_it_there() {
+        let thanked = BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]);
+        assert_eq!(thanked.closing(&result("", &[], &[])), Closing::Note);
+        assert_eq!(
+            thanked.closing(&result("", &[("crew.work", true)], &[])),
+            Closing::Note,
+            "its books alone are no work for them"
+        );
+        assert_eq!(
+            thanked.closing(&result("You're welcome.", &[], &[])),
+            Closing::Told,
+            "words it closed on with nothing done are its answer"
+        );
+    }
+
+    #[test]
+    fn closing_words_that_say_again_what_it_told_them_are_a_note() {
+        let asked = BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]);
+        let worked_on = [("crew.tell_person", true), ("linear.issue_list", true)];
+        assert_eq!(
+            asked.closing(&result(" On it:\ngrouping  the board. ", &worked_on, &[])),
+            Closing::Note,
+            "never told twice"
+        );
+        assert_eq!(
+            asked.closing(&result(
+                "On it: grouping the board. 3 themes.",
+                &worked_on,
+                &[]
+            )),
+            Closing::Told,
+            "more than it told them is an answer"
+        );
+    }
+
+    #[test]
     fn a_turn_of_crew_notices_alone_closes_on_a_note_until_it_takes_the_person_s_follow_up() {
         let round = BossTurn::new("c:2".into(), &[notice(NoticeKind::TurnEnd)]);
         assert_eq!(
@@ -301,13 +369,14 @@ mod tests {
         );
         round.followed_up("boss:c:2:1", &[notice(NoticeKind::TurnEnd)]);
         round.followed_up("boss:c:2:2", &[notice(NoticeKind::Person)]);
+        let merged = [("crew.github", true)];
         assert_eq!(
-            round.closing(&result("", &[], &["boss:c:2:1"])),
+            round.closing(&result("", &merged, &["boss:c:2:1"])),
             Closing::Note,
             "a follow-up of the crew's alone"
         );
         assert_eq!(
-            round.closing(&result("", &[], &["boss:c:2:1", "boss:c:2:2"])),
+            round.closing(&result("", &merged, &["boss:c:2:1", "boss:c:2:2"])),
             Closing::Unsaid
         );
     }

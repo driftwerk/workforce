@@ -35,8 +35,8 @@ already gave; never ask it again. \
 happens (a piece of work done, a decision you made that they should know, a blocker only they \
 can move), with crew.tell_person. Keep it short, and say who moves each wait next. Your other \
 words here are your working notes, shown muted in the DM and never pushed to them, but for one \
-case: when the person wrote to you in this turn and you worked on after you last told them \
-anything, the words you end the turn with are sent to them as your answer, so write those for \
+case: when the person wrote to you in this turn and telling them something wasn't the last thing \
+you did, the words you end the turn with are sent to them as your answer, so write those for \
 them. Once you have told the person something, end the turn there unless there is more to do: no \
 recap, and no line saying what you sent. \
 8. A tool result that says something was not sent, or was held, is the truth: act on it. \

@@ -436,43 +436,54 @@ impl Runner {
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
     ) -> Result<()> {
-        let unanswered = match (closing, reply) {
-            (Closing::Note, _) => return Ok(()),
-            (Closing::Told, Some(reply)) => {
-                self.hands.told(c, reply).await;
-                return Ok(());
-            }
-            (Closing::Told, None) => {
-                tracing::warn!(conversation = %c.id, "a boss turn's answer to the person wasn't found in its DM");
-                return Ok(());
-            }
-            (Closing::Unsaid, _) => {
-                let store = self.bosses.store.as_ref();
-                let turn = BossTurn::opened(
-                    super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
-                    true,
-                );
-                let input = super::closing::unanswered();
-                self.ran(c, &input, &turn, gives, work).await?
-            }
-        };
-        match unanswered {
+        if closing != Closing::Unsaid {
+            self.answered(c, closing, reply).await;
+            return Ok(());
+        }
+        let store = self.bosses.store.as_ref();
+        let turn = BossTurn::opened(
+            super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
+            true,
+        );
+        let ended = self
+            .ran(c, &super::closing::unanswered(), &turn, gives, work)
+            .await?;
+        match ended {
             Ended::Kept {
-                closing: Closing::Told,
-                reply: Some(reply),
+                closing: Closing::Unsaid,
                 ..
-            } => self.hands.told(c, &reply).await,
-            Ended::Kept {
-                closing: Closing::Note,
-                ..
+            } => self.unfinished(c).await,
+            Ended::Kept { closing, reply, .. } => self.answered(c, closing, reply.as_ref()).await,
+            Ended::Stopped => {
+                store.pause(c.id, PauseWhy::Stop, None).await?;
             }
-            | Ended::Stopped => {}
-            ended => {
-                tracing::warn!(conversation = %c.id, ?ended, "a boss turn left the person's words unanswered");
-                self.hands.say(c, super::closing::UNFINISHED.into()).await;
+            Ended::Cut | Ended::Unrun => {}
+            Ended::Failed(error) => {
+                self.unfinished(c).await;
+                if !matches!(self.hands.before_round(c).await, Ok(Round::Held)) {
+                    self.failed(c, &error).await?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Tells `c`'s person the closing words of a turn that closed on
+    /// `closing` with `reply`, when they are its answer to them.
+    async fn answered(&self, c: &Conversation, closing: Closing, reply: Option<&Reply>) {
+        match (closing, reply) {
+            (Closing::Told, Some(reply)) => self.hands.told(c, reply).await,
+            (Closing::Told, None) => {
+                tracing::warn!(conversation = %c.id, "a boss turn's answer to the person wasn't found in its DM");
+            }
+            (Closing::Note | Closing::Unsaid, _) => {}
+        }
+    }
+
+    /// Tells `c`'s person plainly that a turn left their words unanswered.
+    async fn unfinished(&self, c: &Conversation) {
+        tracing::warn!(conversation = %c.id, "a boss turn left the person's words unanswered");
+        self.hands.say(c, super::closing::UNFINISHED.into()).await;
     }
 
     /// Compacts `c`, idle, apart from its turns and from what wakes it, so

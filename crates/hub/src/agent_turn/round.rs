@@ -222,7 +222,10 @@ impl Round<'_> {
         let mut seen = watcher.await.unwrap_or_default();
         seen.answered = answered.into_iter().map(|(_, message)| message).collect();
         seen.stopped = stopped;
-        if stalled && !self.turn.cancel.is_cancelled() {
+        let finished = outcome
+            .as_ref()
+            .is_ok_and(|result| result.completion.is_usable());
+        if stalled && !finished && !self.turn.cancel.is_cancelled() {
             let cut = stalled_round(outcome.unwrap_or_default());
             return Ok((RoundEnd::Finished(Box::new(cut)), seen));
         }

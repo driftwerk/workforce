@@ -937,7 +937,10 @@ pub(super) async fn a_turn_that_left_the_person_unanswered_is_given_one_more_to_
 pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish(
     store: Arc<dyn BossStore>,
 ) {
-    for second in [Turn::Unsaid, Turn::Failed, Turn::Unrun] {
+    for (second, paused) in [
+        (Turn::Unsaid, None),
+        (Turn::Failed, Some(PauseWhy::Failing)),
+    ] {
         let fleet = Fleet::default();
         let fake = Fake::new(&fleet, true, [Turn::Unsaid, second]);
         let r = runner(&store, &fake);
@@ -948,21 +951,40 @@ pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_fin
         assert_eq!(fake.inputs().len(), 2, "one more turn, never a loop");
         assert_eq!(fake.said.lock().clone(), [crate::boss::closing::UNFINISHED]);
         assert!(fake.told.lock().is_empty());
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause.map(|p| p.why), paused, "failing as any failed turn");
     }
+}
 
-    let fleet = Fleet::default();
-    let fake = Fake::new(&fleet, true, [Turn::Unsaid, Turn::Stopped]);
-    let r = runner(&store, &fake);
-    let c = conversation(store.as_ref()).await;
-    notice(store.as_ref(), &c, "Categorise the todo tickets.").await;
-    r.woken(c.id).await.unwrap();
-    assert!(fake.said.lock().is_empty(), "the person stopped it");
+pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more(
+    store: Arc<dyn BossStore>,
+) {
+    for (second, paused) in [
+        (Turn::Stopped, Some(PauseWhy::Stop)),
+        (Turn::Cut, None),
+        (Turn::Unrun, None),
+        (Turn::Kept, None),
+    ] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, [Turn::Unsaid, second]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        notice(store.as_ref(), &c, "Categorise the todo tickets.").await;
+        r.woken(c.id).await.unwrap();
+
+        assert_eq!(fake.inputs().len(), 2, "one more turn, never a loop");
+        assert!(fake.said.lock().is_empty(), "{:?}", fake.said.lock());
+        assert!(fake.told.lock().is_empty());
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause.map(|p| p.why), paused);
+    }
 }
 
 contract!(
     a_turn_s_closing_words_that_answer_the_person_are_told_them,
     a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,
     a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish,
+    an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more,
     an_idle_conversation_compacts_apart_from_the_turns_that_come_meanwhile,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
