@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget, DESK_CHANNEL};
+use workforce_common::channels::desk::DeliveryKind;
 use workforce_common::oversight::{Level, Runtime, Scope};
 use workforce_desk::crew::By;
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
@@ -700,12 +700,17 @@ impl CrewHub {
             None => "Told the person.",
         };
         let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()));
-        crate::desk_surface::deliver(&b.service, &c.key.person, &in_dm(thread), delivery)
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
-                UNTOLD.to_string()
-            })?;
+        crate::desk_surface::deliver(
+            &b.service,
+            &c.key.person,
+            &person::told_target(thread),
+            delivery,
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
+            UNTOLD.to_string()
+        })?;
         let slack = slack::post(self, c, slack::Post::Text(text)).await;
         Ok(json!(slack::said_with(done, slack)))
     }
@@ -744,7 +749,7 @@ impl CrewHub {
                 crate::desk_surface::signal(
                     (&b.service).into(),
                     &c.key.person,
-                    &in_dm(thread),
+                    &person::told_target(thread),
                     &delivered,
                     DeliveryKind::Update,
                 )
@@ -990,12 +995,6 @@ pub(crate) fn delivered(
             false => queued("is mid-turn; it gets this when this turn ends (or now, if you send it urgent)"),
         },
     }
-}
-
-/// Where a boss's words to its person go in Desk: their DM, or its
-/// `thread`.
-fn in_dm(thread: Option<String>) -> DeskTarget {
-    DeskTarget::of_turn(&DeskPlace::Dm { thread }, DESK_CHANNEL, None, false)
 }
 
 #[cfg(test)]
