@@ -1078,7 +1078,16 @@ impl CrewHub {
             return true;
         }
         let by = self.by_at_level(self.by_boss(service, "Its review is done."), o);
-        match self.perform(&Action::Close { session: r.id }, by).await {
+        match self
+            .perform(
+                &Action::Close {
+                    session: r.id,
+                    asked: false,
+                },
+                by,
+            )
+            .await
+        {
             Ok(_) => true,
             Err(why) => {
                 self.kept_open(

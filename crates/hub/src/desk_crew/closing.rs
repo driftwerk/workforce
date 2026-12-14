@@ -707,7 +707,10 @@ impl CrewHub {
             );
             return;
         }
-        let action = Action::Close { session: v.id };
+        let action = Action::Close {
+            session: v.id,
+            asked: false,
+        };
         let by = By::manager(boss, &name_of(service), &why.why());
         match what {
             Do::Close => {
@@ -1014,7 +1017,16 @@ impl CrewHub {
                 false => "Its ticket is done.",
             };
             let by = By::manager(boss, &name_of(service), why);
-            match self.perform(&Action::Close { session: id }, by).await {
+            match self
+                .perform(
+                    &Action::Close {
+                        session: id,
+                        asked: false,
+                    },
+                    by,
+                )
+                .await
+            {
                 Ok(done) => {
                     tracing::info!(session = %id, %boss, %done, "the plan watch closed a session")
                 }

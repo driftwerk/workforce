@@ -145,10 +145,15 @@ impl Charge {
         self.released_by == Some(ReleasedBy::Person)
     }
 
-    /// Whether its boss may still end it: it runs it, or let it go as done.
+    /// Whether its boss still has it: it runs it, or let it go as done.
+    pub fn kept_by_boss(&self) -> bool {
+        self.live() || self.released_by == Some(ReleasedBy::Done)
+    }
+
+    /// Whether its boss may still end it: one it started or was handed,
+    /// that it still has.
     pub fn closable_by_boss(&self) -> bool {
-        matches!(self.how, How::Started | How::Handed)
-            && (self.live() || self.released_by == Some(ReleasedBy::Done))
+        matches!(self.how, How::Started | How::Handed) && self.kept_by_boss()
     }
 }
 

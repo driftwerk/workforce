@@ -37,6 +37,14 @@ pub(crate) fn may_end(by: Option<&By>, charge: Option<&Charge>) -> bool {
     }
 }
 
+/// Whether `by` may end a session the person asked it to: the person, or
+/// any boss, whoever runs it. Their ask is their authority: only what
+/// [`Desk::end`](super::Desk::end) itself refuses (a session in a terminal,
+/// or running in another) stays open.
+pub(crate) fn may_end_asked(by: Option<&By>) -> bool {
+    by.is_some_and(|by| matches!(by.party.kind, PartyKind::You | PartyKind::Manager))
+}
+
 /// The state a session finished for `why` is recorded in.
 pub(crate) fn closed(why: Finish) -> SessionState {
     match why {
@@ -168,6 +176,21 @@ mod tests {
         };
         assert!(!may_end(Some(&agent), Some(&charged(How::Started))));
         assert!(!may_end(None, None), "nothing ends one by itself");
+    }
+
+    #[test]
+    fn the_person_or_any_boss_ends_a_session_the_person_asked_ended() {
+        use super::may_end_asked;
+        use crate::crew::{By, Party};
+        assert!(may_end_asked(Some(&By::you())));
+        assert!(may_end_asked(Some(&By::manager("sarah", "Sarah", "asked"))));
+        let agent = By {
+            party: Party::agent("scout", "Scout"),
+            ..By::you()
+        };
+        assert!(!may_end_asked(Some(&agent)));
+        assert!(!may_end_asked(Some(&By::desk("swept"))));
+        assert!(!may_end_asked(None));
     }
 
     #[test]

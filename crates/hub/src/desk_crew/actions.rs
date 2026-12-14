@@ -83,9 +83,12 @@ pub(crate) enum Action {
     /// conversation and folder kept, so its Undo brings it back. The boss's
     /// closer does it ([`super::closing`]), the boss itself when the person
     /// asks it to close what is finished (`crew.close_session`), or the
-    /// person accepting its suggestion.
+    /// person accepting its suggestion. `asked`: the person asked the boss
+    /// for it, so it closes whatever only the boss's own judgement would
+    /// hold it for, and whoever runs it ([`super::close_asked`]).
     Close {
         session: Uuid,
+        asked: bool,
     },
     /// End the turn it is on (Esc in its terminal); it runs on.
     Interrupt {
@@ -260,6 +263,9 @@ struct Input {
     reason: Option<String>,
     /// `crew.release`: the session's work is finished.
     done: Option<bool>,
+    /// `crew.close_session`: the person asked for it.
+    #[serde(default)]
+    person_asked: bool,
     #[serde(default)]
     options: Vec<String>,
     draft: Option<String>,
@@ -474,6 +480,7 @@ impl Action {
             },
             super::closing::TOOL => Self::Close {
                 session: session()?,
+                asked: i.person_asked,
             },
             "crew.interrupt" => Self::Interrupt {
                 session: session()?,
@@ -901,7 +908,11 @@ impl CrewHub {
     /// person took back from it: only the person closes it (Desk refuses
     /// anyone else), so it is theirs to approve, never run.
     fn close_not_its(&self, action: &Action, o: &Oversight, boss: Option<&str>) -> Option<Gate> {
-        let Action::Close { session } = action else {
+        let Action::Close {
+            session,
+            asked: false,
+        } = action
+        else {
             return None;
         };
         let by = By::manager(boss.unwrap_or_default(), "", "");
@@ -1275,7 +1286,7 @@ impl CrewHub {
             | Action::Approve { session: s, .. }
             | Action::Deny { session: s, .. }
             | Action::Stop { session: s }
-            | Action::Close { session: s }
+            | Action::Close { session: s, .. }
             | Action::Interrupt { session: s }
             | Action::Resume { session: s, .. }
             | Action::Restart { session: s, .. }
@@ -1522,12 +1533,15 @@ impl CrewHub {
             .then_some(READ_NOT_DENIED)
     }
 
+    /// Why no boss acts on the session `action` is on: the person took it
+    /// back. Their own ask to close it is theirs to make all the same.
     pub(crate) fn left_alone(&self, action: &Action) -> Option<String> {
         let session = match action {
             Action::AssignTicket {
                 to: Handout::Session(s),
                 ..
             } => Some(*s),
+            Action::Close { asked: true, .. } => None,
             _ => Self::session_of(action),
         }?;
         self.taken_back(session)
@@ -1593,7 +1607,7 @@ impl CrewHub {
             | Action::Approve { session: s, .. }
             | Action::Deny { session: s, .. }
             | Action::Stop { session: s }
-            | Action::Close { session: s }
+            | Action::Close { session: s, .. }
             | Action::Interrupt { session: s }
             | Action::Resume { session: s, .. }
             | Action::Restart { session: s, .. }
@@ -1659,7 +1673,7 @@ impl CrewHub {
                 format!("Deny {}: {}", self.session_name(*session), request(session))
             }
             Action::Stop { session } => format!("Stop {}", self.session_name(*session)),
-            Action::Close { session } => format!(
+            Action::Close { session, .. } => format!(
                 "Close and remove {}: its work is done (its conversation stays on this Mac)",
                 self.session_name(*session)
             ),
@@ -2442,26 +2456,32 @@ impl CrewHub {
                 let v = d.stop(*session, Some(by)).map_err(plain)?;
                 Ok(format!("stopped {}", v.label()))
             }
-            Action::Close { session } => {
-                // The shell a tracked session runs in is the person's.
+            Action::Close { session, asked } => {
                 let was = d.view(*session).map_err(plain)?;
-                if was.terminal_id.is_some() {
-                    return Err("That session runs in the person's own Desk terminal, so it can't be closed from here.".into());
-                }
                 let boss = by.party.kind == crew::PartyKind::Manager;
-                if boss && !d.may_end(*session, Some(&by)) {
-                    return Err(format!("Only the person closes {NOT_ITS}."));
-                }
-                // The person asked: it closes, once its turn is over, and
-                // what held it open goes with it.
-                let asked = (boss && order.person_asked).then(|| by.party.id.clone());
-                match (boss, order.person_asked) {
-                    (true, true) if super::close_asked::mid_turn(was.state) => {
+                let asked = *asked && boss;
+                if asked {
+                    // Only what would cut off the person where they are.
+                    if let Some(why) = super::close_asked::kept_open(&was) {
+                        return Err(why.into());
+                    }
+                    if super::close_asked::mid_turn(was.state) {
                         return apart(|| self.close_after_turn(&was, &by)).await;
                     }
-                    // A boss's own: only what is at rest, nobody's now and
-                    // has nothing to lose.
-                    (true, false) => {
+                    if let Err(why) = apart(|| self.cancel_to_close(&was, &by)).await {
+                        tracing::info!(session = %was.id, %why, "a request wasn't cancelled before a close the person asked for; it ends with its session");
+                    }
+                } else {
+                    // The shell a tracked session runs in is the person's.
+                    if was.terminal_id.is_some() {
+                        return Err("That session runs in the person's own Desk terminal, so it can't be closed from here.".into());
+                    }
+                    // A boss's own: only one it may end, at rest, nobody's
+                    // now and with nothing to lose.
+                    if boss {
+                        if !d.may_end(*session, Some(&by)) {
+                            return Err(format!("Only the person closes {NOT_ITS}."));
+                        }
                         if let Some(why) = apart(|| self.close_held(&was, &by.party.id)).await {
                             return Err(match order.conversing {
                                 true => format!("{why} {ASK_IT_CLOSED}"),
@@ -2470,16 +2490,19 @@ impl CrewHub {
                         }
                         apart(|| self.cancel_to_close(&was, &by)).await?;
                     }
-                    _ => {}
                 }
                 // The person's yes to a suggestion made a while ago, or their
                 // ask: what has changed since is closed as they said, but
                 // removed only when it still has nothing to lose.
-                let removable = (boss && asked.is_none())
-                    || apart(|| super::closing::nothing_to_lose(&was)).await;
+                let removable =
+                    (boss && !asked) || apart(|| super::closing::nothing_to_lose(&was)).await;
                 done.resumable = was.cli_session_id.is_some();
                 let name = was.label().to_string();
-                match apart(|| d.end(*session, Some(by))).await {
+                let ended = match asked {
+                    true => apart(|| d.end_asked(*session, by)).await,
+                    false => apart(|| d.end(*session, Some(by))).await,
+                };
+                match ended {
                     Ok(_) => {}
                     // Still stopping: it closes once it has.
                     Err(workforce_desk::DeskError::Conflict(why))
@@ -2500,8 +2523,8 @@ impl CrewHub {
                     }
                     Err(e) => return Err(plain(e)),
                 }
-                if let Some(boss) = &asked {
-                    apart(|| self.clear_for_close(&was, boss)).await;
+                if asked {
+                    apart(|| self.clear_for_close(&was)).await;
                 }
                 if !removable {
                     return Ok(format!(

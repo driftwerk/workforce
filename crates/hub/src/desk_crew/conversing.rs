@@ -320,8 +320,10 @@ impl CrewHub {
             },
             Action::StartSession { .. } | Action::TakeOn { .. } => Acting::Start { from: false },
             Action::Handoff { .. } => Acting::Start { from: true },
+            // The person's ask to close one is theirs, whoever runs it.
+            Action::Close { asked: true, .. } => Acting::Control(Control::End { charge: true }),
             Action::Stop { session }
-            | Action::Close { session }
+            | Action::Close { session, .. }
             | Action::Release { session, .. } => Acting::Control(Control::End {
                 charge: self.runs(*session, agent),
             }),
@@ -477,23 +479,24 @@ impl CrewHub {
         b: &Bound,
         input: &Value,
     ) -> Result<Value, String> {
-        let named: Option<Vec<String>> = input["session_ids"].as_array().map(|ids| {
-            ids.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-                .collect()
-        });
+        let named: Vec<String> = input["session_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
         let person_asked = input["person_asked"].as_bool().unwrap_or(false);
-        let sessions = match named {
-            Some(ids) => ids,
-            None if person_asked => self
+        let sessions = match (named.is_empty(), person_asked) {
+            (false, _) => named,
+            (true, true) => self
                 .finished_sessions(b.service.agent_id.as_str())
                 .iter()
                 .map(Uuid::to_string)
                 .collect(),
-            None => {
+            (true, false) => {
                 return Err("Say which session to close (session_id, or session_ids for several), or set person_asked when the person asked you to clean up.".into())
             }
         };

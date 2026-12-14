@@ -6,34 +6,45 @@
 //! it by hand.
 //!
 //! - Asked by the person, a session closes whatever its own close would
-//!   wait for, and what it waited on them for closes with it.
-//! - Mid-turn, it closes by itself once the turn ends.
+//!   wait for, and whoever runs it, and what it waited on them for closes
+//!   with it; work in its folder keeps it among the closed sessions.
+//! - Mid-turn, it closes by itself once the turn ends, unless the person
+//!   typed into it since.
 //! - With no names, a cleanup closes every session the boss runs whose
 //!   turn is over, and says what became of each.
-//! - The boss settles a question the person answered anywhere.
+//! - The boss settles a question the person answered anywhere, and the
+//!   session no longer shows waiting on them.
 
 use super::conversing::{conversing, with_stores, Boss};
 use super::*;
 use uuid::Uuid;
 use workforce_desk::charge::How;
-use workforce_desk::crew::Party;
+use workforce_desk::crew::{Party, Suggestion, SuggestionState};
 use workforce_desk::hold_store::{Hold, Until};
 use workforce_desk::model::{SessionState, SessionView};
 use workforce_desk::open_item::{NewItem, OpenKind};
 
-/// A session in `dir` the boss started, its turn just ended.
+/// A session the boss started, its turn just ended.
 async fn rested(b: &Boss, base: &Path, name: &str) -> SessionView {
-    let s = new_session(&b.d, base, name).await;
+    rested_in(b, base, base, name, Some(How::Started)).await
+}
+
+/// A session in `cwd` the boss came to run `how` (none: it never ran it),
+/// its turn just ended.
+async fn rested_in(b: &Boss, base: &Path, cwd: &Path, name: &str, how: Option<How>) -> SessionView {
+    let s = new_session(&b.d, cwd, name).await;
     let url = hook_url(base, s.id).await;
     hook(
         &url,
         json!({"hook_event_name": "SessionStart", "session_id": format!("cc-{name}")}),
     )
     .await;
-    let boss = Party::manager("desk", &super::super::name_of(&b.overseer));
-    b.d.take_on(s.id, &boss, How::Started, &Default::default(), &By::you())
-        .await
-        .unwrap();
+    if let Some(how) = how {
+        let boss = Party::manager("desk", &super::super::name_of(&b.overseer));
+        b.d.take_on(s.id, &boss, how, &Default::default(), &By::you())
+            .await
+            .unwrap();
+    }
     hook(
         &url,
         json!({"hook_event_name": "Stop", "last_assistant_message": "Shipped it."}),
@@ -239,6 +250,9 @@ async fn a_cleanup_the_person_asked_for_closes_every_session_whose_turn_is_over(
         let busy = rested(&b, &base, "busy").await;
         working(&b, &base, &busy).await;
         let theirs = new_session(&b.d, &base, "theirs").await;
+        asked_of_person(&b.d, &api).await;
+        b.crew.show_asks().await;
+        assert!(b.d.view(api.id).unwrap().waits_on_you.is_some());
 
         let unasked = b
             .call(
@@ -275,6 +289,8 @@ async fn the_boss_settles_a_question_the_person_answered_elsewhere() {
         let b = boss(&base, pool, store).await;
         let s = rested(&b, &base, "metrics").await;
         let question = asked_of_person(&b.d, &s).await;
+        b.crew.show_asks().await;
+        assert!(b.d.view(s.id).unwrap().waits_on_you.is_some());
 
         let open = b
             .call("crew.ask_person", json!({ "action": "open" }))
@@ -295,6 +311,106 @@ async fn the_boss_settles_a_question_the_person_answered_elsewhere() {
         assert!(settled.is_ok(), "{settled:?}");
         let still = b.d.store().items_not_closed(Some("desk")).await.unwrap();
         assert!(!still.iter().any(|i| i.id == question.id), "{still:?}");
+        assert_eq!(
+            b.d.view(s.id).unwrap().waits_on_you,
+            None,
+            "no longer waiting on them"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asked_by_the_person_a_session_the_boss_took_on_or_never_ran_closes() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let taken = rested_in(&b, &base, &base, "taken", Some(How::Taken)).await;
+        let theirs = rested_in(&b, &base, &base, "theirs", None).await;
+
+        for s in [&taken, &theirs] {
+            let asked = b.call("crew.control", close(s, true)).await;
+            assert!(asked.is_ok(), "{}: {asked:?}", s.name);
+            closed(&b.d, s.id).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asked_by_the_person_a_session_with_work_in_its_folder_stays_among_the_closed() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let dirty = base.join("web-dirty");
+        super::act_fully::repo(&dirty, "git@github.com:acme/web.git");
+        let s = rested_in(&b, &base, &dirty, "web", Some(How::Started)).await;
+        std::fs::write(dirty.join("half-done.ts"), "export {};\n").unwrap();
+
+        let r = b.call("crew.control", close(&s, true)).await.unwrap();
+        assert!(r.to_string().contains("stays among the closed"), "{r}");
+        assert_eq!(b.d.view(s.id).unwrap().state, SessionState::Closed);
+        assert!(dirty.join("half-done.ts").exists());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_to_close_a_session_the_person_asked_closed_is_withdrawn() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let s = rested(&b, &base, "metrics").await;
+        let card = Suggestion {
+            id: "close-metrics".into(),
+            at: chrono::Utc::now(),
+            text: "Close metrics".into(),
+            action: json!({ "tool": super::super::closing::TOOL, "input": { "session_id": s.id.to_string() } }),
+            state: SuggestionState::Open,
+            subject: None,
+            agent_id: b.overseer.agent_id.as_str().into(),
+        };
+        b.d.store().put_suggestion(&card).await.unwrap();
+
+        b.call("crew.control", close(&s, true)).await.unwrap();
+        closed(&b.d, s.id).await;
+        let now = b.d.store().suggestion(&card.id).await.unwrap().unwrap();
+        assert_eq!(now.state, SuggestionState::Dismissed);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_waiting_on_a_turn_is_taken_back_by_the_person_typing_into_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let s = rested(&b, &base, "metrics").await;
+        working(&b, &base, &s).await;
+
+        let r = b.call("crew.control", close(&s, true)).await.unwrap();
+        assert!(r.to_string().contains("as soon as that turn ends"), "{r}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.d.person_typing(s.id).unwrap();
+        hook(
+            &hook_url(&base, s.id).await,
+            json!({"hook_event_name": "Stop", "last_assistant_message": "Checked."}),
+        )
+        .await;
+        eventually("the close to be dropped", async || {
+            b.d.store()
+                .close_asked_all()
+                .await
+                .unwrap()
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+        assert!(is_open(&b.d, s.id));
     })
     .await;
 }
