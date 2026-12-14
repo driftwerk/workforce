@@ -803,9 +803,8 @@ fn stderr_indicates_session_not_found(stderr: &str) -> bool {
 #[derive(Default)]
 struct StreamCapture {
     shape: ProgressShape,
-    /// The model call the last assistant event belonged to: the CLI splits
-    /// one call's content blocks into an event each.
-    last_call: Option<String>,
+    /// Where a contained round's stream stands, as an agent turn reports it.
+    turn: TurnStream,
     /// The last result the CLI reported.
     result: Option<serde_json::Value>,
     /// Each result's turn, in order: a CLI whose stdin is held reports one
@@ -877,13 +876,14 @@ impl StreamGrammar for StreamCapture {
         log_stream_event(event);
         let anew = self.shape == ProgressShape::Turn
             && self.between_turns
-            && event.get("type").and_then(|t| t.as_str()) == Some("assistant");
+            && matches!(
+                event.get("type").and_then(|t| t.as_str()),
+                Some("assistant" | "stream_event")
+            );
         self.keep(event);
         let progress = match self.shape {
             ProgressShape::Coding => progress_events_of(event, &mut self.progress_round),
-            ProgressShape::Turn => {
-                turn_progress_of(event, &mut self.progress_round, &mut self.last_call)
-            }
+            ProgressShape::Turn => self.turn.progress(event, &mut self.progress_round),
         };
         anew.then_some(ProgressEvent::StreamDiscard {
             reason: workforce_agent::runner::StreamDiscardReason::Superseded,
@@ -975,6 +975,7 @@ impl StreamCapture {
                 self.between_turns = true;
                 self.result = Some(event.clone());
             }
+            Some("stream_event") => self.between_turns = false,
             Some("system")
                 if event.get("subtype").and_then(|s| s.as_str()) == Some("compact_boundary") =>
             {
@@ -1954,7 +1955,8 @@ pub(crate) fn command(
             .arg("--system-prompt-file")
             .arg(&contained.system_prompt_file)
             .arg("--input-format")
-            .arg("stream-json");
+            .arg("stream-json")
+            .arg("--include-partial-messages");
     }
     // Relocates per-machine sections (cwd, env, git status) into the first
     // user message — no feature loss, and improves cross-call prompt-cache
@@ -3338,40 +3340,110 @@ fn progress_events_of(event: &serde_json::Value, round: &mut u32) -> Vec<Progres
     }
 }
 
-/// A contained round's event as an agent turn's progress: each model call
-/// (`last_call` is the one the previous event belonged to), then its text
-/// blocks as streamed segments. The message the CLI makes of an API error is
-/// no model output and is not shown.
-fn turn_progress_of(
-    event: &serde_json::Value,
-    round: &mut u32,
-    last_call: &mut Option<String>,
-) -> Vec<ProgressEvent> {
-    if event.get("type").and_then(|t| t.as_str()) != Some("assistant") || reports_api_error(event) {
-        return Vec::new();
+/// Where a contained round's stream stands, as an agent turn reports it:
+/// each model call, then its text as it is written, and the rest of what it
+/// writes as the beats of a turn still getting somewhere. A call whose text
+/// never streamed has it said whole from its assistant events. The message
+/// the CLI makes of an API error is no model output and is not shown.
+#[derive(Default)]
+struct TurnStream {
+    /// The model call the last event belonged to: the CLI splits one call's
+    /// content blocks into an event each.
+    call: Option<String>,
+    /// The call whose text streamed as it was written.
+    streamed: Option<String>,
+    /// A text block is streaming.
+    writing: bool,
+}
+
+impl TurnStream {
+    /// What `event` says of the turn, its model calls counted in `round`.
+    fn progress(&mut self, event: &serde_json::Value, round: &mut u32) -> Vec<ProgressEvent> {
+        match event.get("type").and_then(|t| t.as_str()) {
+            Some("stream_event") => event
+                .get("event")
+                .map(|partial| self.partial(partial, round))
+                .unwrap_or_default(),
+            Some("assistant") if !reports_api_error(event) => self.whole(event, round),
+            _ => Vec::new(),
+        }
     }
-    let call = event
-        .pointer("/message/id")
-        .and_then(|id| id.as_str())
-        .map(str::to_string);
-    let new_call = call.is_none() || call != *last_call;
-    *last_call = call;
-    if new_call {
-        *round += 1;
+
+    /// `call` begun, once however many events name it.
+    fn called(&mut self, call: Option<String>, round: &mut u32) -> Option<ProgressEvent> {
+        let new = call.is_none() || call != self.call;
+        self.call = call;
+        new.then(|| {
+            *round += 1;
+            ProgressEvent::LlmCall { round: *round }
+        })
     }
-    let texts = event
-        .pointer("/message/content")
-        .and_then(|c| c.as_array())
-        .into_iter()
-        .flatten()
-        .filter(|block| block.get("type").and_then(|t| t.as_str()) == Some("text"))
-        .filter_map(|block| block.get("text").and_then(|t| t.as_str()))
-        .filter(|text| !text.is_empty());
-    new_call
-        .then_some(ProgressEvent::LlmCall { round: *round })
-        .into_iter()
-        .chain(texts.flat_map(segment))
-        .collect()
+
+    /// One of a call's stream events, as the CLI passes it on.
+    fn partial(&mut self, event: &serde_json::Value, round: &mut u32) -> Vec<ProgressEvent> {
+        let field = |pointer: &str| event.pointer(pointer).and_then(|v| v.as_str());
+        match field("/type") {
+            Some("message_start") => {
+                let call = field("/message/id").map(str::to_string);
+                self.abandoned()
+                    .into_iter()
+                    .chain(self.called(call, round))
+                    .collect()
+            }
+            Some("content_block_start") if field("/content_block/type") == Some("text") => {
+                self.writing = true;
+                self.streamed.clone_from(&self.call);
+                vec![ProgressEvent::StreamStart]
+            }
+            Some("content_block_delta") => match field("/delta/type") {
+                Some("text_delta") if self.writing => field("/delta/text")
+                    .filter(|text| !text.is_empty())
+                    .map(|text| ProgressEvent::StreamDelta {
+                        text: text.to_string(),
+                    })
+                    .into_iter()
+                    .collect(),
+                _ => vec![ProgressEvent::Thinking],
+            },
+            Some("content_block_stop") => self.closed().into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The end of the text block streaming, if one is.
+    fn closed(&mut self) -> Option<ProgressEvent> {
+        std::mem::take(&mut self.writing).then_some(ProgressEvent::StreamEnd)
+    }
+
+    /// The text block a call left streaming when the next began, if one
+    /// was: the CLI retries a call cut part-way, so what it wrote is void.
+    fn abandoned(&mut self) -> Option<ProgressEvent> {
+        std::mem::take(&mut self.writing).then_some(ProgressEvent::StreamDiscard {
+            reason: workforce_agent::runner::StreamDiscardReason::Interrupted,
+        })
+    }
+
+    /// An assistant event: its call, and its text unless that streamed.
+    fn whole(&mut self, event: &serde_json::Value, round: &mut u32) -> Vec<ProgressEvent> {
+        let call = event
+            .pointer("/message/id")
+            .and_then(|id| id.as_str())
+            .map(str::to_string);
+        let streamed = call.is_some() && call == self.streamed;
+        let texts = event
+            .pointer("/message/content")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|_| !streamed)
+            .filter(|block| block.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(|t| t.as_str()))
+            .filter(|text| !text.is_empty());
+        self.called(call, round)
+            .into_iter()
+            .chain(texts.flat_map(segment))
+            .collect()
+    }
 }
 
 /// `text` as a closed stream segment, the way an agent turn reports what its
@@ -6294,6 +6366,146 @@ mod session_feed_tests {
             answered.as_slice(),
             [ProgressEvent::Session(SessionEvent::Ended { id, ok: true })] if id == "t1"
         ));
+    }
+}
+
+#[cfg(test)]
+mod turn_stream_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn turn_of(events: &[serde_json::Value]) -> Vec<ProgressEvent> {
+        let mut capture = StreamCapture {
+            shape: ProgressShape::Turn,
+            ..StreamCapture::default()
+        };
+        events.iter().flat_map(|e| capture.record(e)).collect()
+    }
+
+    fn partial(event: serde_json::Value) -> serde_json::Value {
+        json!({ "type": "stream_event", "event": event })
+    }
+
+    fn said(events: &[ProgressEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|e| match e {
+                ProgressEvent::LlmCall { round } => format!("call {round}"),
+                ProgressEvent::StreamStart => "start".into(),
+                ProgressEvent::StreamDelta { text } => format!("+{text}"),
+                ProgressEvent::StreamEnd => "end".into(),
+                ProgressEvent::Thinking => "thinking".into(),
+                ProgressEvent::StreamDiscard { reason } => format!("discard {}", reason.as_str()),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A call streams its text as written, and beats while it thinks or
+    /// writes a tool's input; the whole message that follows says nothing
+    /// again, and the next call is counted once.
+    #[test]
+    fn a_contained_round_streams_its_text_as_written_and_beats_while_it_thinks() {
+        let call = |id: &str| partial(json!({ "type": "message_start", "message": { "id": id } }));
+        let events = [
+            call("msg_1"),
+            partial(
+                json!({ "type": "content_block_start", "content_block": { "type": "thinking" } }),
+            ),
+            partial(
+                json!({ "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "…" } }),
+            ),
+            partial(json!({ "type": "content_block_stop" })),
+            partial(
+                json!({ "type": "content_block_start", "content_block": { "type": "text", "text": "" } }),
+            ),
+            partial(
+                json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "Here " } }),
+            ),
+            partial(
+                json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "they are." } }),
+            ),
+            partial(json!({ "type": "content_block_stop" })),
+            partial(
+                json!({ "type": "content_block_start", "content_block": { "type": "tool_use" } }),
+            ),
+            partial(
+                json!({ "type": "content_block_delta", "delta": { "type": "input_json_delta", "partial_json": "{" } }),
+            ),
+            partial(json!({ "type": "content_block_stop" })),
+            json!({ "type": "assistant", "message": { "id": "msg_1", "content": [
+                { "type": "text", "text": "Here they are." },
+                { "type": "tool_use", "id": "t1", "name": "mcp__hub__data_query", "input": {} },
+            ]}}),
+            call("msg_2"),
+            json!({ "type": "assistant", "message": { "id": "msg_2", "content": [
+                { "type": "text", "text": "Done." },
+            ]}}),
+        ];
+        assert_eq!(
+            said(&turn_of(&events)),
+            [
+                "call 1",
+                "thinking",
+                "start",
+                "+Here ",
+                "+they are.",
+                "end",
+                "thinking",
+                "call 2",
+                "start",
+                "+Done.",
+                "end",
+            ]
+        );
+    }
+
+    /// A call cut part-way through its text is retried as another: what it
+    /// wrote is discarded, and the retry's text streams anew.
+    #[test]
+    fn a_call_cut_while_it_writes_discards_its_text_for_the_retry() {
+        let call = |id: &str| partial(json!({ "type": "message_start", "message": { "id": id } }));
+        let text = |t: &str| {
+            partial(
+                json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": t } }),
+            )
+        };
+        let begun = partial(
+            json!({ "type": "content_block_start", "content_block": { "type": "text", "text": "" } }),
+        );
+        let events = [
+            call("msg_1"),
+            begun.clone(),
+            text("Here th"),
+            call("msg_2"),
+            begun,
+            text("Here they are."),
+            partial(json!({ "type": "content_block_stop" })),
+        ];
+        assert_eq!(
+            said(&turn_of(&events)),
+            [
+                "call 1",
+                "start",
+                "+Here th",
+                "discard interrupted",
+                "call 2",
+                "start",
+                "+Here they are.",
+                "end",
+            ]
+        );
+    }
+
+    /// A CLI that streams nothing partial reports each call's text whole,
+    /// as it always did.
+    #[test]
+    fn whole_messages_alone_report_each_call_and_its_text_once() {
+        let message = |id: &str, text: &str| json!({ "type": "assistant", "message": { "id": id, "content": [{ "type": "text", "text": text }] } });
+        assert_eq!(
+            said(&turn_of(&[message("a", "One."), message("b", "Two.")])),
+            ["call 1", "start", "+One.", "end", "call 2", "start", "+Two.", "end"]
+        );
     }
 }
 

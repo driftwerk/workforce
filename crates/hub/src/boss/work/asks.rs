@@ -127,15 +127,27 @@ pub const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 /// What shows an ask done that the boss answered in its turn.
 const ANSWERED: &str = "You told the person it was done, in the turn you were given it.";
 
+/// The turns whose given words `c`'s running turn answers: those the turn
+/// in scope answers ([`crate::boss::closing::BossTurn::answering`]), else
+/// `c`'s latest.
+fn answering(c: &Conversation) -> Vec<String> {
+    crate::boss::hands::boss_turn().map_or_else(
+        || vec![c.latest_turn()],
+        |turn| turn.answering().map(str::to_string).collect(),
+    )
+}
+
 /// Closes as answered the asks of the person's words given to `c`'s
-/// running turn that the boss holds, now it has told the person it is done
-/// with them; their handles.
+/// running turn, or to the turn it was given to answer, that the boss
+/// holds, now it has told the person it is done with them; their handles.
 async fn told(store: &dyn BossStore, c: &Conversation) -> Result<Vec<String>> {
-    let turn = c.latest_turn();
+    let turns = answering(c);
     let of_turn = |given: &str| {
-        given
-            .strip_prefix(turn.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        turns.iter().any(|turn| {
+            given
+                .strip_prefix(turn.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        })
     };
     let now = store.now().await?;
     let mut closed = Vec::new();

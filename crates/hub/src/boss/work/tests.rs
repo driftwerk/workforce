@@ -838,6 +838,47 @@ async fn told_carried(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
         .told
 }
 
+/// The turn given to answer the person's words a turn heard and left
+/// unanswered closes their asks when it says it is done, though the words
+/// were given to the turn before it.
+pub(super) async fn the_turn_answering_for_an_unanswered_one_closes_its_asks(
+    store: Arc<dyn BossStore>,
+) {
+    use crate::boss::closing::BossTurn;
+    use crate::boss::newer_word::turn_id;
+    let c = conversation(store.as_ref()).await;
+    let first = turn_id(c.id, store.begin_turn(c.id).await.unwrap());
+    let ask = asked(store.as_ref(), &c, "m1", "is the release out?").await;
+    let given: Vec<i64> = store
+        .person_words(c.id, Utc::now() - Duration::hours(1))
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.seq)
+        .collect();
+    store.give(c.id, &given, &first).await.unwrap();
+    let again = turn_id(c.id, store.begin_turn(c.id).await.unwrap());
+    let c = store.conversation(c.id).await.unwrap().unwrap();
+    assert_eq!(
+        asks::told_with(store.as_ref(), &c, "Told the person.".into(), true).await,
+        "Told the person.",
+        "a turn of its own answers only its own"
+    );
+
+    let unanswered = BossTurn::opened(first, true);
+    let (in_turn, of) = (Arc::clone(&store), c.clone());
+    let said = crate::boss::hands::within_boss_turn(
+        Some(BossTurn::answering_for(again, &unanswered)),
+        async move { asks::told_with(in_turn.as_ref(), &of, "Told the person.".into(), true).await },
+    )
+    .await;
+    assert!(said.contains(&handle(ask.id)), "{said}");
+    assert_eq!(
+        store.item(ask.id).await.unwrap().unwrap().state,
+        ItemState::Done
+    );
+}
+
 /// The 11 Dec shape: the classic boss's 375 open items brought over, past
 /// what a list keeps of the boss's own.
 pub(super) async fn a_full_imported_list_never_blocks_an_ask(store: Arc<dyn BossStore>) {
@@ -1257,6 +1298,7 @@ mod memory {
         the_list_is_given_again_as_an_index,
         an_ask_left_open_comes_back_until_the_person_is_told,
         an_ask_is_closed_only_when_the_boss_says_it_is_done,
+        the_turn_answering_for_an_unanswered_one_closes_its_asks,
         a_full_imported_list_never_blocks_an_ask
     );
 }
@@ -1288,6 +1330,7 @@ mod postgres {
             the_list_is_given_again_as_an_index(Arc::clone(&store)).await;
             an_ask_left_open_comes_back_until_the_person_is_told(Arc::clone(&store)).await;
             an_ask_is_closed_only_when_the_boss_says_it_is_done(Arc::clone(&store)).await;
+            the_turn_answering_for_an_unanswered_one_closes_its_asks(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);
         })

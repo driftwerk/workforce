@@ -1495,6 +1495,9 @@ pub struct ToolInvocation {
 pub enum ProgressEvent {
     /// Agent is calling the LLM (round number).
     LlmCall { round: u32 },
+    /// The model is thinking: a beat of its stream that shows nothing, but
+    /// says the turn is still getting somewhere.
+    Thinking,
     /// A tool execution is starting.
     ToolStart {
         name: String,
@@ -11317,6 +11320,7 @@ mod tests {
             .iter()
             .map(|e| match e {
                 ProgressEvent::LlmCall { .. } => "llm_call",
+                ProgressEvent::Thinking => "thinking",
                 ProgressEvent::StreamStart => "stream_start",
                 ProgressEvent::StreamDelta { .. } => "stream_delta",
                 ProgressEvent::Speech { .. } => "speech",

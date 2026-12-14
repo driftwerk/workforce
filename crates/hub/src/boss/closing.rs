@@ -1,0 +1,439 @@
+//! How a boss conversation's turn ends toward the person (DW-868): a turn
+//! given the person's own words answers them, whatever else it did. Its
+//! closing words are a working note once it has told them, or when they
+//! say again a word it told them; else they are its answer to them. A turn
+//! that worked on after it last spoke to them and closed with nothing to say
+//! left them unanswered, which its runner sees to.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use workforce_agent::runner::{RunResult, ToolInvocation};
+use workforce_common::session::{MessageRole, Session};
+
+use super::store::{Notice, NoticeKind};
+
+/// The tool that tells the person a word.
+const TELL: &str = "crew.tell_person";
+/// The tools whose call speaks to the person: a word, a card, a reaction.
+const SPEAKS: [&str; 3] = [TELL, "crew.ask_person", "crew.react"];
+/// The tools that keep the boss's own books, which a turn may call after it
+/// has spoken without leaving the person anything more to hear.
+const KEEPS: [&str; 2] = [super::work::NAME, "crew.watch"];
+
+/// A turn of a boss's conversation: its id, and whether it was given the
+/// person's own words, at its start or in a follow-up it took.
+#[derive(Debug)]
+pub(crate) struct BossTurn {
+    id: String,
+    opened_on_person: bool,
+    /// The turn it was given to answer the person's words of, which that
+    /// one left unanswered.
+    answers: Option<String>,
+    /// The external ids of the follow-ups given to it that carry them.
+    person_follow_ups: Mutex<HashSet<String>>,
+}
+
+impl BossTurn {
+    /// Turn `id`, begun on `given`.
+    pub(crate) fn new(id: String, given: &[Notice]) -> Arc<Self> {
+        Self::opened(id, carries_person(given))
+    }
+
+    /// Turn `id`, begun on the person's words when `on_person`.
+    pub(crate) fn opened(id: String, on_person: bool) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            opened_on_person: on_person,
+            answers: None,
+            person_follow_ups: Mutex::default(),
+        })
+    }
+
+    /// Turn `id`, given to answer the person's words `unanswered` heard and
+    /// closed on without a word to them.
+    pub(crate) fn answering_for(id: String, unanswered: &Self) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            opened_on_person: true,
+            answers: Some(unanswered.id.clone()),
+            person_follow_ups: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The turns whose given words it answers: its own, and those of the
+    /// turn it was given to answer for.
+    pub(crate) fn answering(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id.as_str()).chain(self.answers.as_deref())
+    }
+
+    /// `given`, given to the turn as the follow-up known as `external_id`.
+    pub(crate) fn followed_up(&self, external_id: &str, given: &[Notice]) {
+        if carries_person(given) {
+            self.person_follow_ups
+                .lock()
+                .insert(external_id.to_string());
+        }
+    }
+
+    /// Whether the turn that left `result` heard the person's own words.
+    fn heard_person(&self, result: &RunResult) -> bool {
+        self.opened_on_person || {
+            let follow_ups = self.person_follow_ups.lock();
+            result
+                .injected_user_messages
+                .iter()
+                .filter_map(|m| m.external_id.as_deref())
+                .any(|id| follow_ups.contains(id))
+        }
+    }
+
+    /// How the turn that left `result` closed toward the person.
+    pub(crate) fn closing(&self, result: &RunResult) -> Closing {
+        let calls = &result.tool_invocations;
+        let said = result.response.trim();
+        match (self.heard_person(result), last_turn(calls), said.is_empty()) {
+            (false, ..) | (true, Some(Last::Spoke), _) | (true, None, true) => Closing::Note,
+            (true, _, false) if told_already(calls, said) => Closing::Note,
+            (true, _, false) => Closing::Told,
+            (true, Some(Last::Worked), true) => Closing::Unsaid,
+        }
+    }
+}
+
+/// What a turn last turned to, its own books aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// The person, in a call that went through.
+    Spoke,
+    /// Its work, or a word to the person that didn't go through.
+    Worked,
+}
+
+/// How a turn closed toward the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closing {
+    /// Its closing words are a working note: it had nothing of theirs to
+    /// answer, or it answered them already.
+    Note,
+    /// Its closing words answer the person, and are told them.
+    Told,
+    /// It heard the person and closed without a word to them.
+    Unsaid,
+}
+
+/// A turn's closing words, as its DM keeps them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reply {
+    pub id: String,
+    pub text: String,
+}
+
+impl Reply {
+    /// The closing words turn `turn` kept in `session`: its own row, never
+    /// one it delivered there on the way (a word told, a card), and only
+    /// when it said something.
+    pub(crate) fn of(session: &Session, turn: &str) -> Option<Self> {
+        session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == MessageRole::Assistant
+                    && !m.content.trim().is_empty()
+                    && m.desk.as_ref().is_some_and(|mark| {
+                        mark.delivery.is_none() && mark.turn.as_deref() == Some(turn)
+                    })
+            })
+            .map(|m| Self {
+                id: m.id.clone(),
+                text: m.content.clone(),
+            })
+    }
+}
+
+/// What a turn is given when the one before it heard the person and closed
+/// without a word to them.
+pub(crate) fn unanswered() -> String {
+    format!(
+        "{}
+
+[Unanswered] Your last turn worked on what the person wrote but ended without \
+         telling them anything after that work. Tell them now with crew.tell_person what you \
+         found or did, and what is still to do.",
+        crate::desk_surface::CHECK_IN
+    )
+}
+
+/// What the person is told when a turn left their words unanswered and the
+/// one given to answer them didn't either.
+pub(crate) const UNFINISHED: &str = "I didn't finish answering you: I worked on it but stopped \
+     before telling you what I found. It's still on my work list, so I'll come back to it.";
+
+/// Whether `given` carries the person's own words.
+fn carries_person(given: &[Notice]) -> bool {
+    given.iter().any(|n| n.notice.kind == NoticeKind::Person)
+}
+
+/// What the turn that made `calls` last turned to, when it called anything
+/// but its books.
+fn last_turn(calls: &[ToolInvocation]) -> Option<Last> {
+    calls
+        .iter()
+        .rev()
+        .find(|call| !KEEPS.contains(&call.tool_name.as_str()))
+        .map(
+            |call| match call.success && SPEAKS.contains(&call.tool_name.as_str()) {
+                true => Last::Spoke,
+                false => Last::Worked,
+            },
+        )
+}
+
+/// Whether `said` is a word `calls` told the person already, said again.
+fn told_already(calls: &[ToolInvocation], said: &str) -> bool {
+    let said = words(said);
+    calls
+        .iter()
+        .filter(|call| call.success && call.tool_name == TELL)
+        .filter_map(|call| call.input.get("text").and_then(|text| text.as_str()))
+        .any(|told| words(told) == said)
+}
+
+/// `text`'s words, single-spaced.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Keeps the closing words of the turn in scope that `result` left, just
+/// saved last in `session` as a working note, as its told answer instead
+/// when they answer the person: one row, never a note beside it.
+pub(crate) fn keep(session: &mut Session, result: &RunResult) {
+    let told = super::hands::boss_turn().is_some_and(|turn| turn.closing(result) == Closing::Told);
+    let mark = session
+        .messages
+        .last_mut()
+        .filter(|m| told && m.role == MessageRole::Assistant)
+        .and_then(|m| m.desk.as_mut())
+        .filter(|mark| mark.note);
+    if let Some(mark) = mark {
+        mark.note = false;
+        mark.told = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workforce_agent::runner::InjectedUserMessage;
+    use workforce_common::channels::desk::DeskMark;
+
+    use uuid::Uuid;
+
+    use crate::boss::store::{NewNotice, NoticeState};
+
+    fn notice(kind: NoticeKind) -> Notice {
+        Notice {
+            seq: 1,
+            notice: NewNotice {
+                conversation: Uuid::nil(),
+                kind,
+                source: "desk".into(),
+                about: None,
+                dedupe: "a".into(),
+                text: "can you summarise the board?".into(),
+                at: chrono::Utc::now(),
+            },
+            recorded_at: chrono::Utc::now(),
+            state: NoticeState::Pending,
+            given_turn: None,
+            given_at: None,
+            gives: 0,
+            done_at: None,
+            note: None,
+            waited_at: None,
+            wait_claimed_at: None,
+        }
+    }
+
+    fn call(tool: &str, success: bool) -> ToolInvocation {
+        ToolInvocation {
+            tool_name: tool.into(),
+            input: serde_json::json!({ "text": "On it: grouping the board." }),
+            output: serde_json::Value::Null,
+            success,
+            policy_decision: "allow".into(),
+            duration_ms: 1,
+            denial_reason: None,
+            error: None,
+        }
+    }
+
+    fn result(response: &str, calls: &[(&str, bool)], took: &[&str]) -> RunResult {
+        RunResult {
+            response: response.into(),
+            total_usage: Default::default(),
+            rounds: 1,
+            tool_invocations: calls.iter().map(|(t, ok)| call(t, *ok)).collect(),
+            round_details: Vec::new(),
+            duration_ms: 0,
+            model: String::new(),
+            model_switches: Vec::new(),
+            budget_capped: false,
+            hit_round_cap: false,
+            injected_user_messages: took
+                .iter()
+                .map(|id| InjectedUserMessage {
+                    user: "kingsley".into(),
+                    text: "and the epics?".into(),
+                    external_id: Some((*id).into()),
+                })
+                .collect(),
+            gate_notice: None,
+            guard: None,
+        }
+    }
+
+    #[test]
+    fn a_turn_the_person_spoke_in_answers_them_whatever_it_told_them_on_the_way() {
+        let asked = BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]);
+        let worked_on = [
+            ("crew.tell_person", true),
+            ("linear.issue_list", true),
+            ("data.query", true),
+        ];
+        assert_eq!(
+            asked.closing(&result(
+                "Here are the 136 tickets by theme…",
+                &worked_on,
+                &[]
+            )),
+            Closing::Told,
+            "progress told on the way is no answer"
+        );
+        assert_eq!(
+            asked.closing(&result("  ", &worked_on, &[])),
+            Closing::Unsaid
+        );
+        assert_eq!(
+            asked.closing(&result(
+                "Grouped and told.",
+                &[
+                    ("data.query", true),
+                    ("crew.tell_person", true),
+                    ("crew.work", true),
+                    ("crew.watch", true),
+                ],
+                &[],
+            )),
+            Closing::Note,
+            "its books kept after it answered leave nothing unsaid"
+        );
+        assert_eq!(
+            asked.closing(&result("", &[("crew.react", true)], &[])),
+            Closing::Note
+        );
+        assert_eq!(
+            asked.closing(&result("", &[("crew.tell_person", false)], &[])),
+            Closing::Unsaid,
+            "a word that wasn't told answers nothing"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_did_nothing_and_said_nothing_chose_to_leave_it_there() {
+        let thanked = BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]);
+        assert_eq!(thanked.closing(&result("", &[], &[])), Closing::Note);
+        assert_eq!(
+            thanked.closing(&result("", &[("crew.work", true)], &[])),
+            Closing::Note,
+            "its books alone are no work for them"
+        );
+        assert_eq!(
+            thanked.closing(&result("You're welcome.", &[], &[])),
+            Closing::Told,
+            "words it closed on with nothing done are its answer"
+        );
+    }
+
+    #[test]
+    fn closing_words_that_say_again_what_it_told_them_are_a_note() {
+        let asked = BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]);
+        let worked_on = [("crew.tell_person", true), ("linear.issue_list", true)];
+        assert_eq!(
+            asked.closing(&result(" On it:\ngrouping  the board. ", &worked_on, &[])),
+            Closing::Note,
+            "never told twice"
+        );
+        assert_eq!(
+            asked.closing(&result(
+                "On it: grouping the board. 3 themes.",
+                &worked_on,
+                &[]
+            )),
+            Closing::Told,
+            "more than it told them is an answer"
+        );
+    }
+
+    #[test]
+    fn a_turn_of_crew_notices_alone_closes_on_a_note_until_it_takes_the_person_s_follow_up() {
+        let round = BossTurn::new("c:2".into(), &[notice(NoticeKind::TurnEnd)]);
+        assert_eq!(
+            round.closing(&result("Merged #618.", &[("crew.github", true)], &[])),
+            Closing::Note
+        );
+        round.followed_up("boss:c:2:1", &[notice(NoticeKind::TurnEnd)]);
+        round.followed_up("boss:c:2:2", &[notice(NoticeKind::Person)]);
+        let merged = [("crew.github", true)];
+        assert_eq!(
+            round.closing(&result("", &merged, &["boss:c:2:1"])),
+            Closing::Note,
+            "a follow-up of the crew's alone"
+        );
+        assert_eq!(
+            round.closing(&result("", &merged, &["boss:c:2:1", "boss:c:2:2"])),
+            Closing::Unsaid
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_words_that_answer_are_kept_told_never_as_a_note_beside_them() {
+        let noted = || {
+            let mut session = Session::new("desk", "kingsley", "desk");
+            session.add_assistant_message("Here is the summary.", 4);
+            session.messages.last_mut().unwrap().desk = Some(DeskMark {
+                note: true,
+                turn: Some("c:1".into()),
+                ..DeskMark::default()
+            });
+            session
+        };
+        let kept = |turn: Option<Arc<BossTurn>>| {
+            let mut session = noted();
+            async move {
+                let answered = result("Here is the summary.", &[("data.query", true)], &[]);
+                crate::boss::hands::within_boss_turn(turn, async move {
+                    keep(&mut session, &answered);
+                    session.messages.last().unwrap().desk.clone().unwrap()
+                })
+                .await
+            }
+        };
+
+        let told = kept(Some(BossTurn::opened("c:1".into(), true))).await;
+        assert!(told.told && !told.note, "{told:?}");
+        let crew_only = kept(Some(BossTurn::opened("c:1".into(), false))).await;
+        assert!(crew_only.note && !crew_only.told, "{crew_only:?}");
+        let outside = kept(None).await;
+        assert!(
+            outside.note && !outside.told,
+            "no boss turn in scope: {outside:?}"
+        );
+    }
+}

@@ -1122,7 +1122,9 @@ async fn a_look_waited_for_waits_its_turn_behind_the_loops_own() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (_overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
-        crew.updating.lock().insert("desk".to_string());
+        while !crew.updating.lock().insert("desk".to_string()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let look = tokio::spawn({
             let crew = Arc::clone(&crew);
             async move { crew.look_at_updates().await }
