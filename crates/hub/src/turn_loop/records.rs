@@ -227,10 +227,12 @@ pub(crate) fn add_redacted_assistant_message(
     let masked = workforce_common::redact::redact_secrets(response);
     let tokens = estimate_tokens(&masked);
     let (id, mark) = reply_slot(desk, &session.channel);
-    let mark = match desk.is_none() && answers_boss_round(session) {
+    let round = desk.is_none() && answers_boss_round(session);
+    let turn = round.then(crate::boss::hands::boss_turn).flatten();
+    let mark = match round {
         true => Some(workforce_common::channels::desk::DeskMark {
             note: true,
-            turn: crate::boss::hands::round_turn(),
+            turn: turn.map(|turn| turn.id().to_string()),
             ..mark.unwrap_or_default()
         }),
         false => mark,
@@ -402,6 +404,7 @@ pub(crate) fn settle_served(
         && result.tool_invocations.is_empty();
     if !nothing_to_read {
         add_redacted_assistant_message(session, &result.response, desk);
+        crate::boss::closing::keep(session, result);
     }
     if desk.is_some() {
         carry_turn(session, &result.tool_invocations);

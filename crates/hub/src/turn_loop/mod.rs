@@ -5764,7 +5764,7 @@ pub(crate) async fn stream_admitted(
     // The background work the turn is for, so its calls are counted toward it.
     let work_for_task = workforce_common::work_use::current();
     // The boss conversation's turn it runs, which its working note is of.
-    let round_for_task = crate::boss::hands::round_turn();
+    let round_for_task = crate::boss::hands::boss_turn();
     // The turn's environment scope (session `cmd: env use` override, else
     // the global default) expanded into the three task-locals the tool
     // filter + skill/MCP guards read. NOT propagated into `run_isolated`
@@ -5827,7 +5827,7 @@ pub(crate) async fn stream_admitted(
     let keepers_for_task = workforce_agent::runner::guard_keepers();
     // The turn's own bank flag: its runs mark it, and what keeps the turn
     // after them asks it.
-    let handle = tokio::spawn(crate::boss::hands::within_round(round_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
+    let handle = tokio::spawn(crate::boss::hands::within_boss_turn(round_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
         billing_identity_for_task.unwrap_or_default(),
         CURRENT_VOICE_CHANNEL.scope(
         voice_channel_for_task,

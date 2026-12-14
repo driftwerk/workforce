@@ -174,7 +174,8 @@ impl ProgressFold {
             | ProgressEvent::SlowModelFailover { .. }
             | ProgressEvent::SlowModelRetry { .. }
             | ProgressEvent::ApprovalRequired { .. } => self.heard(now),
-            ProgressEvent::StreamDelta { .. }
+            ProgressEvent::Thinking
+            | ProgressEvent::StreamDelta { .. }
             | ProgressEvent::StreamDiscard { .. }
             | ProgressEvent::Speech { .. }
             | ProgressEvent::Response { .. }

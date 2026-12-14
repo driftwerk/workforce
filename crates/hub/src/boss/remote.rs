@@ -128,7 +128,7 @@ pub(crate) async fn ensure(
 
 /// Where the person of `c` reads it: its group's boss conversation, as
 /// their Desk shows it.
-fn target(c: &Conversation) -> DeskTarget {
+pub(crate) fn target(c: &Conversation) -> DeskTarget {
     DeskTarget {
         place: DeskPlace::Dm { thread: None },
         channel: boss_channel(&c.key.scope),

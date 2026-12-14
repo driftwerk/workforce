@@ -19,6 +19,7 @@ use uuid::Uuid;
 use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
+use super::closing::{BossTurn, Closing, Reply};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, PauseWhy};
 use super::{work, Bosses};
@@ -68,12 +69,15 @@ pub(crate) trait Hands: Send + Sync {
     /// Shows `given`, notices of `c` a round gave it, in its DM.
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()>;
     /// Runs `turn`, a turn of `c`, on `input` within `work`.
-    async fn run(&self, c: &Conversation, input: &str, turn: &str, work: Work) -> Ended;
+    async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended;
     /// Gives `text` to `c`'s own turn running here, known as `external_id`
     /// once taken; whether it went in.
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
     /// Tells `c`'s person `text`.
     async fn say(&self, c: &Conversation, text: String);
+    /// Tells `c`'s person `reply`, a turn's closing words kept in its DM as
+    /// its answer to them, wherever they hear the boss.
+    async fn told(&self, c: &Conversation, reply: &Reply);
     /// Compacts `c`'s context ahead of its next turn, now that it is idle,
     /// when it has grown enough to: apart from its turns, which run
     /// meanwhile as ever.
@@ -85,9 +89,12 @@ pub(crate) trait Hands: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ended {
     /// Answered: what it was given is done but the follow-ups it never
-    /// took, by their external ids.
+    /// took, by their external ids; how it closed toward the person, and its
+    /// closing words as its DM keeps them.
     Kept {
         took: HashSet<String>,
+        closing: Closing,
+        reply: Option<Reply>,
     },
     /// The person stopped it: the conversation pauses, its notices wait.
     Stopped,
@@ -124,11 +131,11 @@ impl Drop for Compacting {
     }
 }
 
-/// What a running turn was given: its id once it has one, and the ids its
-/// follow-ups were given under.
+/// What a running turn was given: the turn once it has begun, and the ids
+/// its follow-ups were given under.
 #[derive(Default)]
 struct Gives {
-    turn: Option<String>,
+    turn: Option<Arc<BossTurn>>,
     follow_ups: Vec<String>,
 }
 
@@ -360,26 +367,13 @@ impl Runner {
             .await?;
             return Ok(false);
         }
-        *gives.lock().await = Gives {
-            turn: Some(turn.clone()),
-            follow_ups: Vec::new(),
-        };
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
-        let ended = self.hands.run(c, &input, &turn, work).await;
-        let gives = std::mem::take(&mut *gives.lock().await);
-        for id in std::iter::once(&turn).chain(&gives.follow_ups) {
-            match &ended {
-                Ended::Kept { took } if id == &turn || took.contains(&given_as(id)) => {
-                    store.settle(c.id, id).await?
-                }
-                Ended::Kept { .. } | Ended::Unrun => store.withdraw(c.id, id).await?,
-                Ended::Stopped | Ended::Cut | Ended::Failed(_) => {
-                    store.release(c.id, Some(id)).await?
-                }
-            };
-        }
+        let turn = BossTurn::new(turn, &batch);
+        let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         match &ended {
-            Ended::Kept { .. } => {
+            Ended::Kept { closing, reply, .. } => {
+                self.closed(c, *closing, reply.as_ref(), gives, work)
+                    .await?;
                 let after = self.hands.context(c).await?;
                 self.hands.keep_context(c, &after).await?;
                 store.set_reseed(c.id, after != mark).await?;
@@ -397,6 +391,99 @@ impl Runner {
             Ended::Failed(error) => self.failed(c, error).await?,
         }
         Ok(matches!(ended, Ended::Kept { .. }))
+    }
+
+    /// Runs `turn` of `c` on `input` within `work`, given what comes for `c`
+    /// meanwhile, and settles what it was given as it ended.
+    async fn ran(
+        &self,
+        c: &Conversation,
+        input: &str,
+        turn: &Arc<BossTurn>,
+        gives: &tokio::sync::Mutex<Gives>,
+        work: Work,
+    ) -> Result<Ended> {
+        let store = self.bosses.store.as_ref();
+        *gives.lock().await = Gives {
+            turn: Some(Arc::clone(turn)),
+            follow_ups: Vec::new(),
+        };
+        let ended = self.hands.run(c, input, turn, work).await;
+        let gives = std::mem::take(&mut *gives.lock().await);
+        for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
+            match &ended {
+                Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
+                    store.settle(c.id, id).await?
+                }
+                Ended::Kept { .. } | Ended::Unrun => store.withdraw(c.id, id).await?,
+                Ended::Stopped | Ended::Cut | Ended::Failed(_) => {
+                    store.release(c.id, Some(id)).await?
+                }
+            };
+        }
+        Ok(ended)
+    }
+
+    /// Sees that a kept turn of `c` that heard the person answered them, as
+    /// it `closing` closed: its closing words are told them; a turn closed
+    /// without a word to them is given one more, to tell them; and when
+    /// that one doesn't either, they are told plainly it didn't finish.
+    async fn closed(
+        &self,
+        c: &Conversation,
+        closing: Closing,
+        reply: Option<&Reply>,
+        gives: &tokio::sync::Mutex<Gives>,
+        work: Work,
+    ) -> Result<()> {
+        if closing != Closing::Unsaid {
+            self.answered(c, closing, reply).await;
+            return Ok(());
+        }
+        let store = self.bosses.store.as_ref();
+        let turn = BossTurn::opened(
+            super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
+            true,
+        );
+        let ended = self
+            .ran(c, &super::closing::unanswered(), &turn, gives, work)
+            .await?;
+        match ended {
+            Ended::Kept {
+                closing: Closing::Unsaid,
+                ..
+            } => self.unfinished(c).await,
+            Ended::Kept { closing, reply, .. } => self.answered(c, closing, reply.as_ref()).await,
+            Ended::Stopped => {
+                store.pause(c.id, PauseWhy::Stop, None).await?;
+            }
+            Ended::Cut | Ended::Unrun => {}
+            Ended::Failed(error) => {
+                self.unfinished(c).await;
+                if !matches!(self.hands.before_round(c).await, Ok(Round::Held)) {
+                    self.failed(c, &error).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells `c`'s person the closing words of a turn that closed on
+    /// `closing` with `reply`, when they are its answer to them.
+    async fn answered(&self, c: &Conversation, closing: Closing, reply: Option<&Reply>) {
+        match (closing, reply) {
+            (Closing::Told, Some(reply)) => self.hands.told(c, reply).await,
+            (Closing::Told, None) => {
+                tracing::warn!(conversation = %c.id, "a boss turn's answer to the person wasn't found in its DM");
+            }
+            (Closing::Note | Closing::Unsaid, _) => {}
+        }
+    }
+
+    /// Tells `c`'s person plainly that a turn left their words unanswered.
+    async fn unfinished(&self, c: &Conversation) {
+        tracing::warn!(conversation = %c.id, "a boss turn left the person's words unanswered");
+        self.hands.say(c, super::closing::UNFINISHED.into()).await;
     }
 
     /// Compacts `c`, idle, apart from its turns and from what wakes it, so
@@ -468,16 +555,18 @@ impl Runner {
         let Some(turn) = gives.turn.clone() else {
             return Ok(());
         };
+        let turn_id = turn.id();
         let Some(c) = store.conversation(id).await? else {
             return Ok(());
         };
         let pending = store.pending(id, ROUND_NOTICES).await?;
-        let give = format!("{turn}:{}", gives.follow_ups.len() + 1);
+        let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
         let batch = self.give(id, &pending, &give).await?;
         if batch.is_empty() {
             return Ok(());
         }
         self.shown(&c, &batch, &give).await?;
+        turn.followed_up(&given_as(&give), &batch);
         let text = round(None, &batch, self.hands.timezone());
         match self.hands.follow_up(&c, text, given_as(&give)).await {
             true => gives.follow_ups.push(give),
