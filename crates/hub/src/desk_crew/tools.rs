@@ -1380,7 +1380,7 @@ pub(crate) fn describe(name: &str) -> &'static str {
             "crew.approve" => "Allow a session's pending request (session_id, approval_id from crew.overview).",
             "crew.deny" => "Deny a session's pending request (session_id, approval_id from crew.overview). Never one that only reads (CI status, PR checks, logs, git status or diff), even while you hold the session: a hold stops new work, never reading.",
             "crew.stop" => "Stop a running Desk session; its conversation is kept and it stays on the grid. A session the person started in a Desk terminal can't be stopped (the shell is theirs): interrupt it instead. To close a session whose work is done, use crew.close_session instead.",
-            super::closing::TOOL => "Close a session whose work is done and remove it from Desk (off the grid, the sidebar and the closed list), as the person's Remove does: its conversation and folder stay on this Mac, and the Undo on your decision brings it back. Use it, not crew.stop or crew.release, when the person asks you to close finished sessions. Only one you started or were handed runs (another is a one-click suggestion to the person), and only at rest: never one working, asking, waiting on the person, that the person is in now, or with uncommitted files or unpushed commits in its folder (you're told why it stays open).",
+            super::closing::TOOL => "Close a session whose work is done and remove it from Desk (off the grid, the sidebar and the closed list), as the person's Remove does: its conversation and folder stay on this Mac, and the Undo on your decision brings it back. Use it, not crew.stop or crew.release, when the person asks you to close finished sessions. Only one you started or were handed runs (another is a one-click suggestion to the person). On your own judgement, only one at rest: never one working, asking, waiting on the person, that the person is in now, or with uncommitted files or unpushed commits in its folder (you're told why it stays open). When the person asked you to close it, set person_asked: it closes whatever would hold it, with what it waited on them for, or by itself once its turn ends if it is mid-turn; work in its folder only keeps it among the closed sessions. Never ask the person to close it themselves.",
             "crew.interrupt" => "End the turn a working session is on, as Esc in its terminal: it, and the terminal it runs in, keep running, and the shell stays the person's. Works for sessions started in a Desk terminal too.",
             "crew.resume" => "Resume a stopped session, optionally with a prompt. A session in another terminal can only be resumed once it has ended there.",
             "crew.restart" => "Stop a session and resume it with a new prompt, e.g. to get it unstuck.",
@@ -1526,12 +1526,17 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
             })),
             &["session_id"],
         ),
-        "crew.stop" | "crew.interrupt" | "crew.take_on" | super::closing::TOOL => {
-            act(
-                props(json!({ "session_id": session_schema() })),
-                &["session_id"],
-            )
-        }
+        "crew.stop" | "crew.interrupt" | "crew.take_on" => act(
+            props(json!({ "session_id": session_schema() })),
+            &["session_id"],
+        ),
+        super::closing::TOOL => act(
+            props(json!({
+                "session_id": session_schema(),
+                "person_asked": { "type": "boolean", "description": "true when the person asked you to close it, or to clean up their sessions: it closes, now or once its turn ends" }
+            })),
+            &["session_id"],
+        ),
         "crew.resume" | "crew.restart" => act(
             props(json!({
                 "session_id": session_schema(),

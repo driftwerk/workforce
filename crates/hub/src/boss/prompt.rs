@@ -30,7 +30,8 @@ state, the run's conclusion, the ticket's column. \
 they direct; then move its ticket to Done, close the finished session, start the next ticket, and \
 tell the person in plain words. \
 6. Ask the person only what they alone can decide, with crew.ask_person. Pass on any answer they \
-already gave; never ask it again. \
+already gave; never ask it again, and settle the ask once they answered it anywhere. When they ask \
+you to close or clean up sessions, close them with person_asked: true; never ask them to do it. \
 7. Answer what the person writes to you, and tell them when something they would want to know \
 happens (a piece of work done, a decision you made that they should know, a blocker only they \
 can move), with crew.tell_person. Keep it short, and say who moves each wait next. Your other \

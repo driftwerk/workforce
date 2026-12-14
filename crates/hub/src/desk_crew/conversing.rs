@@ -400,6 +400,9 @@ impl CrewHub {
         tool: &'static str,
         input: &Value,
     ) -> Result<Value, String> {
+        if route::cleans_up(tool, input) {
+            return self.clean_up(store, c, since, b, input).await;
+        }
         let level = self.conversing_level(b);
         let w = match self.weigh(b, level, tool, input).await {
             Ok(w) => w,
@@ -460,6 +463,61 @@ impl CrewHub {
             self.record_refused(b, &w, refused).await;
         }
         done.map_err(String::from)
+    }
+
+    /// Closes several sessions at once for the boss `b`: those `input`
+    /// names in `session_ids`, or, when the person asked and none are
+    /// named, every one it runs whose turn is over. Each is closed as one
+    /// close is; the answer says what became of each.
+    async fn clean_up(
+        self: &Arc<Self>,
+        store: &dyn BossStore,
+        c: &Conversation,
+        since: chrono::DateTime<chrono::Utc>,
+        b: &Bound,
+        input: &Value,
+    ) -> Result<Value, String> {
+        let named: Option<Vec<String>> = input["session_ids"].as_array().map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect()
+        });
+        let person_asked = input["person_asked"].as_bool().unwrap_or(false);
+        let sessions = match named {
+            Some(ids) => ids,
+            None if person_asked => self
+                .finished_sessions(b.service.agent_id.as_str())
+                .iter()
+                .map(Uuid::to_string)
+                .collect(),
+            None => {
+                return Err("Say which session to close (session_id, or session_ids for several), or set person_asked when the person asked you to clean up.".into())
+            }
+        };
+        if sessions.is_empty() {
+            return Ok(json!(
+                "Nothing to close: no session you run has its turn over."
+            ));
+        }
+        let mut done = Vec::new();
+        let mut not_done = Vec::new();
+        for id in sessions {
+            let mut one = input.clone();
+            if let Some(o) = one.as_object_mut() {
+                o.remove("session_ids");
+                o.insert("session_id".into(), json!(id));
+            }
+            match Box::pin(self.act_conversing(store, c, since, b, super::closing::TOOL, &one))
+                .await
+            {
+                Ok(said) => done.push(said),
+                Err(why) => not_done.push(json!({ "session_id": id, "why": why })),
+            }
+        }
+        Ok(json!({ "done": done, "not_done": not_done }))
     }
 
     /// Why `tool` with `input` may not run for `c`'s boss now: it starts a

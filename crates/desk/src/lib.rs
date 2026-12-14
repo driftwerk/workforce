@@ -34,6 +34,7 @@ pub mod charge;
 mod charge_api;
 pub mod charge_store;
 mod claude;
+pub mod close_asked_store;
 mod codex;
 mod codex_session;
 pub mod computer;

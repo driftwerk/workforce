@@ -191,6 +191,48 @@ fn each_tool_takes_its_crew_calls_fields_and_the_word_that_picks_one() {
     for f in ["cant_decide", "plan_id", "proposal"] {
         assert!(ask["properties"].get(f).is_none(), "ask_person: {f}");
     }
+    for f in ["action", "item_id", "answer", "why"] {
+        assert!(ask["properties"].get(f).is_some(), "ask_person: {f}");
+    }
+    for f in ["session_ids", "person_asked"] {
+        assert!(control["properties"].get(f).is_some(), "control: {f}");
+    }
+}
+
+#[test]
+fn the_boss_asks_lists_and_settles_what_it_asked_the_person() {
+    let question = json!({ "text": "Which key?" });
+    assert_eq!(
+        route("crew.ask_person", &question),
+        Ok(Call::Own(items::ASK, question.clone()))
+    );
+    for (action, call) in [
+        ("ask", items::ASK),
+        ("open", items::OPEN),
+        ("settle", items::CLOSE),
+    ] {
+        let input = json!({ "action": action });
+        assert_eq!(
+            route("crew.ask_person", &input),
+            Ok(Call::Own(call, input.clone())),
+            "{action}"
+        );
+    }
+    assert!(route("crew.ask_person", &json!({ "action": "forget" })).is_err());
+}
+
+#[test]
+fn a_close_with_no_one_session_named_cleans_up() {
+    let one = json!({ "action": "close", "session_id": "s1" });
+    assert!(!cleans_up(closing::TOOL, &one));
+    for several in [
+        json!({ "action": "close", "session_ids": ["s1", "s2"] }),
+        json!({ "action": "close", "person_asked": true }),
+        json!({ "action": "close", "session_id": " " }),
+    ] {
+        assert!(cleans_up(closing::TOOL, &several), "{several}");
+    }
+    assert!(!cleans_up("crew.stop", &json!({ "action": "stop" })));
 }
 
 #[test]

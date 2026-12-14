@@ -2400,6 +2400,7 @@ mod terminal_asks;
 mod idle;
 mod inside;
 
+mod close_asked;
 mod closing;
 mod conversing;
 mod conversing_machines;

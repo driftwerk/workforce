@@ -733,6 +733,10 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
 const NOT_ITS: &str =
     "a session you didn't start or weren't handed, or that is no longer yours to run";
 
+/// What a boss's own close held open is told: the person's ask closes it.
+const ASK_IT_CLOSED: &str =
+    "If the person asked you to close it, close it with person_asked: true, and it closes.";
+
 /// How long a boss's resume or restart is waited for: its turn goes on
 /// past it, never held for the whole of a tool call's time.
 const STARTS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
@@ -2444,21 +2448,34 @@ impl CrewHub {
                 if was.terminal_id.is_some() {
                     return Err("That session runs in the person's own Desk terminal, so it can't be closed from here.".into());
                 }
-                // A boss's, however it came: only what is at rest, nobody's
-                // now and has nothing to lose.
-                if by.party.kind == crew::PartyKind::Manager {
-                    if !d.may_end(*session, Some(&by)) {
-                        return Err(format!("Only the person closes {NOT_ITS}."));
-                    }
-                    if let Some(why) = apart(|| self.close_held(&was, &by.party.id)).await {
-                        return Err(why);
-                    }
-                    apart(|| self.cancel_to_close(&was, &by)).await?;
+                let boss = by.party.kind == crew::PartyKind::Manager;
+                if boss && !d.may_end(*session, Some(&by)) {
+                    return Err(format!("Only the person closes {NOT_ITS}."));
                 }
-                // The person's yes to a suggestion made a while ago: what has
-                // changed since is closed as they said, but removed only
-                // when it still has nothing to lose.
-                let removable = by.party.kind == crew::PartyKind::Manager
+                // The person asked: it closes, once its turn is over, and
+                // what held it open goes with it.
+                let asked = (boss && order.person_asked).then(|| by.party.id.clone());
+                match (boss, order.person_asked) {
+                    (true, true) if super::close_asked::mid_turn(was.state) => {
+                        return apart(|| self.close_after_turn(&was, &by)).await;
+                    }
+                    // A boss's own: only what is at rest, nobody's now and
+                    // has nothing to lose.
+                    (true, false) => {
+                        if let Some(why) = apart(|| self.close_held(&was, &by.party.id)).await {
+                            return Err(match order.conversing {
+                                true => format!("{why} {ASK_IT_CLOSED}"),
+                                false => why,
+                            });
+                        }
+                        apart(|| self.cancel_to_close(&was, &by)).await?;
+                    }
+                    _ => {}
+                }
+                // The person's yes to a suggestion made a while ago, or their
+                // ask: what has changed since is closed as they said, but
+                // removed only when it still has nothing to lose.
+                let removable = (boss && asked.is_none())
                     || apart(|| super::closing::nothing_to_lose(&was)).await;
                 done.resumable = was.cli_session_id.is_some();
                 let name = was.label().to_string();
@@ -2482,6 +2499,9 @@ impl CrewHub {
                         }
                     }
                     Err(e) => return Err(plain(e)),
+                }
+                if let Some(boss) = &asked {
+                    apart(|| self.clear_for_close(&was, boss)).await;
                 }
                 if !removable {
                     return Ok(format!(

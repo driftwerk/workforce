@@ -185,6 +185,9 @@ pub(crate) struct Order {
     /// A request allowed with this allows what is like it for the rest of
     /// its session, where its engine offers that.
     pub always: bool,
+    /// The person asked for it in their own words: a close goes ahead
+    /// whatever only the closer's own judgement would hold it for.
+    pub person_asked: bool,
 }
 
 impl Order {
@@ -201,6 +204,7 @@ impl Order {
             job: Declared::of(&input["job"]),
             irreversible: input["irreversible"].as_bool().unwrap_or(false),
             urgent: input["urgent"].as_bool().unwrap_or(false),
+            person_asked: input["person_asked"].as_bool().unwrap_or(false),
             replaces: text("replaces"),
             held_elsewhere: input
                 .get(HELD_JOBS)
