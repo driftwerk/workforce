@@ -10,10 +10,11 @@ use std::sync::Arc;
 use eyre::Result;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskMark, DeskPlace, DeskTurnContext};
+use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{SessionMessage, SessionStore};
 use workforce_common::trust::TrustLevel;
 
-use super::store::{Conversation, NewNotice, NoticeKind};
+use super::store::{BossStore, Conversation, NewNotice, NoticeKind};
 use super::{conversation, notices, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
@@ -33,42 +34,66 @@ pub(crate) const UNKEPT: &str = "That wasn't kept just now: send it again.";
 
 /// Where the person said their words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Via {
+pub(crate) enum Via<'a> {
     /// Their DM with the boss in Desk.
     Desk,
+    /// A thread in that DM, on the DM's message of this id: the boss
+    /// answers them there.
+    Thread(&'a str),
     /// The boss's Slack thread with them ([`super::slack`]).
     Slack,
 }
 
-impl Via {
+impl<'a> Via<'a> {
+    /// Where in Desk words sent to `place` were said: the DM, or a thread
+    /// in it.
+    pub(crate) fn desk(place: &'a DeskPlace) -> Self {
+        match place {
+            DeskPlace::Dm {
+                thread: Some(parent),
+            } => Self::Thread(parent),
+            _ => Self::Desk,
+        }
+    }
+
     /// Where their notice comes from ([`NewNotice::source`]).
     pub(super) fn source(self) -> &'static str {
         match self {
-            Self::Desk => "desk",
+            Self::Desk | Self::Thread(_) => "desk",
             Self::Slack => "slack",
         }
     }
 
-    /// Their notice's key, by the id the place they said them in gives them.
+    /// Their notice's key, by the id the place they said them in gives them,
+    /// and the thread they are in.
     pub(super) fn dedupe(self, id: &str) -> String {
         match self {
             Self::Desk => format!("dm:{id}"),
+            Self::Thread(parent) => format!("thread:{parent}:{id}"),
             Self::Slack => format!("slack:{id}"),
         }
     }
 
     /// The place and own id of the person's words whose notice is keyed
     /// `dedupe` ([`Via::dedupe`]).
-    pub(super) fn of_dedupe(dedupe: &str) -> Option<(Self, &str)> {
-        [Self::Desk, Self::Slack]
-            .into_iter()
-            .find_map(|via| dedupe.strip_prefix(&*via.dedupe("")).map(|id| (via, id)))
+    pub(crate) fn of_dedupe(dedupe: &'a str) -> Option<(Self, &'a str)> {
+        match dedupe.split_once(':')? {
+            ("dm", id) => Some((Self::Desk, id)),
+            ("thread", rest) => rest
+                .split_once(':')
+                .map(|(parent, id)| (Self::Thread(parent), id)),
+            ("slack", id) => Some((Self::Slack, id)),
+            _ => None,
+        }
     }
 
     /// Who the boss reads they are from.
     fn from(self) -> &'static str {
         match self {
             Self::Desk => "the person",
+            Self::Thread(_) => {
+                "the person, in a thread of your DM, where crew.tell_person answers them"
+            }
             Self::Slack => "the person, in Slack",
         }
     }
@@ -86,16 +111,17 @@ pub(crate) struct Words<'a> {
     /// Its place in the DM, and who said it.
     pub mark: DeskMark,
     pub trust: Option<TrustLevel>,
-    pub via: Via,
+    pub via: Via<'a>,
 }
 
-/// Gives the person's DM message to the conversation `session_id` is, when
-/// the boss of `service` runs that DM as one now and `owner` is its person:
-/// the DM of a boss of this hub's Desk, or the boss conversation of their
-/// Desk group elsewhere that a boss here runs. `None` when it isn't such a
-/// DM, or the message is a command or another agent's hand-off, so it runs
-/// as any turn does. Else what the person is answered with when it couldn't
-/// be given.
+/// Gives the person's DM message to the conversation `session_id` is, or
+/// whose DM holds the message the thread `session_id` is on, when the boss
+/// of `service` runs that DM as one now and `owner` is its person: the DM
+/// of a boss of this hub's Desk, or the boss conversation of their Desk
+/// group elsewhere that a boss here runs. `None` when it isn't such a DM,
+/// or the message is a command or another agent's hand-off, so it runs as
+/// any turn does. Else what the person is answered with when it couldn't be
+/// given.
 pub(crate) async fn given(
     state: &GatewayState,
     service: &Arc<AgentService>,
@@ -105,8 +131,7 @@ pub(crate) async fn given(
     words: Words<'_>,
     files: bool,
 ) -> Option<Result<(), String>> {
-    let to_dm = matches!(desk.turn.place, DeskPlace::Dm { thread: None });
-    if !to_dm
+    if !matches!(desk.turn.place, DeskPlace::Dm { .. })
         || desk.turn.is_hand_off()
         || crate::commands::command_of(words.shown, files).is_some()
     {
@@ -118,13 +143,24 @@ pub(crate) async fn given(
         .and_then(|crew| crew.bosses())
         .or(state.boss.as_ref())?
         .clone();
-    let id = session_id.parse::<Uuid>().ok()?;
+    let dm = match words.via {
+        Via::Thread(_) => service
+            .sessions
+            .find(DESK_CHANNEL, owner)
+            .inspect_err(|e| {
+                tracing::warn!(session = session_id, error = %format!("{e:#}"), "the DM of the person's thread couldn't be read");
+            })
+            .ok()??
+            .id,
+        _ => session_id.to_string(),
+    };
+    let id = dm.parse::<Uuid>().ok()?;
     let found = match bosses.store.conversation(id).await {
         Ok(found) => found,
         Err(e) => {
             let boss_dm = service
                 .sessions
-                .get(session_id)
+                .get(&dm)
                 .ok()
                 .flatten()
                 .is_some_and(|s| s.is_boss_conversation());
@@ -142,11 +178,40 @@ pub(crate) async fn given(
     if here.is_none() && !super::remote::conversing(state, service, &c) {
         return None;
     }
+    let started = desk.turn.thread_started();
+    if let (Via::Thread(parent), None) = (words.via, &started) {
+        match crate::desk_conversations::parent_in_dm(service.sessions.as_ref(), &dm, owner, parent)
+        {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                tracing::warn!(session = session_id, error = %format!("{e:#}"), "the message the person's thread is on couldn't be read");
+                return Some(Err(UNKEPT.into()));
+            }
+        }
+    }
     if files {
         return Some(Err(NO_FILES.into()));
     }
     if desk.turn.edit.is_some() {
         return Some(Err(NO_EDITS.into()));
+    }
+    if let Some(parent) = started {
+        let kept = crate::desk_conversations::keep_thread_parent(
+            service.sessions.as_ref(),
+            &c.key.agent,
+            owner,
+            &parent,
+            words.shown,
+            DeskMark {
+                noticed: true,
+                ..crate::desk_conversations::parent_mark(Vec::new())
+            },
+        );
+        if let Err(e) = kept {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the message starting the person's thread wasn't kept in their DM");
+            return Some(Err(UNKEPT.into()));
+        }
     }
     Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
 }
@@ -194,7 +259,8 @@ pub(crate) async fn take(
     words: Words<'_>,
 ) -> Result<bool> {
     let noticed = bosses.store.record(&notice(c.id, &words)).await?.is_some();
-    let shown = super::dm::keep_once(sessions, c.id, &row(c.id, words))?;
+    let via = words.via;
+    let shown = super::dm::keep_once_where(sessions, c, via, &row(c.id, words))?.1;
     let new = noticed || shown;
     match new {
         true => conversation::person_spoke(bosses, c).await?,
@@ -220,6 +286,21 @@ fn row(conversation: Uuid, words: Words<'_>) -> SessionMessage {
 /// `conversation`.
 pub(super) fn row_id(conversation: Uuid, id: &str) -> String {
     Uuid::new_v5(&conversation, id.as_bytes()).to_string()
+}
+
+/// The thread of its DM conversation `conversation`'s running turn answers
+/// in: the one the person's words it was given last were said in, if they
+/// were said in one.
+pub(crate) async fn answering_in(
+    store: &dyn BossStore,
+    conversation: Uuid,
+) -> Result<Option<String>> {
+    Ok(super::dm::last_given(store, conversation)
+        .await?
+        .and_then(|n| match Via::of_dedupe(&n.notice.dedupe) {
+            Some((Via::Thread(parent), _)) => Some(parent.to_string()),
+            _ => None,
+        }))
 }
 
 /// The `person` notice of `words` in conversation `conversation`, their

@@ -636,7 +636,7 @@ pub(crate) fn forget_parent(owner: &str, message: &str) {
 }
 
 /// Whether `parent` is a message of the DM whose head is `dm`.
-fn parent_in_dm(
+pub(crate) fn parent_in_dm(
     store: &dyn SessionStore,
     dm: &str,
     owner: &str,
@@ -740,6 +740,8 @@ fn threads_of(
 
 /// Appends the person's reply in a thread to their DM, in its transcript and
 /// its context, marked as the thread's and as a copy. No turn runs for it.
+/// In a boss's conversation it is shown alone: the reply reaches the boss
+/// from its thread.
 /// Refused when the DM has no such message to be a thread of, or can't be
 /// written.
 fn copy_to_dm(
@@ -788,6 +790,7 @@ fn copy_to_dm(
             speaker: Some(workforce_core::desk::DeskSpeaker::Person),
             thread_of: Some(copy.thread_of),
             thread_copy: true,
+            noticed: head.is_boss_conversation(),
             ..Default::default()
         }),
     };
@@ -818,6 +821,31 @@ pub(crate) fn start_thread(
     text: &str,
     files: Vec<workforce_core::desk::DeskFile>,
 ) -> eyre::Result<()> {
+    keep_thread_parent(store, agent_id, owner, parent, text, parent_mark(files))
+}
+
+/// The mark of the person's message that starts the thread on itself,
+/// carrying `files`.
+pub(crate) fn parent_mark(
+    files: Vec<workforce_core::desk::DeskFile>,
+) -> workforce_core::desk::DeskMark {
+    workforce_core::desk::DeskMark {
+        speaker: Some(workforce_core::desk::DeskSpeaker::Person),
+        files,
+        starts_thread: true,
+        ..Default::default()
+    }
+}
+
+/// [`start_thread`], the parent marked `mark`.
+pub(crate) fn keep_thread_parent(
+    store: &dyn SessionStore,
+    agent_id: &str,
+    owner: &str,
+    parent: &str,
+    text: &str,
+    mark: workforce_core::desk::DeskMark,
+) -> eyre::Result<()> {
     if let Some(head) = store.find(DESK_CHANNEL, owner)? {
         if crate::desk_surface::message_in_chain(store, &head.id, parent)?.is_some() {
             return Ok(());
@@ -835,12 +863,7 @@ pub(crate) fn start_thread(
         attachments: None,
         trust_level: None,
         actor: None,
-        desk: Some(workforce_core::desk::DeskMark {
-            speaker: Some(workforce_core::desk::DeskSpeaker::Person),
-            files,
-            starts_thread: true,
-            ..Default::default()
-        }),
+        desk: Some(mark),
     };
     let session_id = crate::desk_surface::save_on_head(
         store,
@@ -1317,6 +1340,48 @@ mod tests {
             );
             assert!(refused.is_err(), "{thread_of}");
         }
+    }
+
+    /// A boss reads the person's reply in a thread from the thread, so the
+    /// copy in its conversation's DM is shown there and never read again.
+    #[test]
+    fn a_reply_copied_to_a_bosss_conversation_is_shown_alone() {
+        let store = InMemorySessionStore::new();
+        let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+        dm.add_user_message("what shall we ship?", None);
+        let parent = dm.messages[0].id.clone();
+        store.save(&dm).unwrap();
+        let copy = || CopyToChat {
+            text: "the first one".into(),
+            thread_of: parent.clone(),
+        };
+        let replayed = |id: &str| {
+            store
+                .get(&dm.id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .is_replayed()
+        };
+
+        let ordinary = copy_to_dm(&store, "scout", ME, copy()).unwrap();
+        assert!(replayed(&ordinary.id), "an ordinary DM's agent reads it");
+
+        store
+            .merge_metadata(
+                &dm.id,
+                serde_json::Map::from_iter([(
+                    workforce_common::session::BOSS_KEY.to_string(),
+                    serde_json::json!({ "agent": "scout", "person": ME, "scope": "main" }),
+                )]),
+                &[],
+            )
+            .unwrap();
+        let bossed = copy_to_dm(&store, "scout", ME, copy()).unwrap();
+        assert!(!replayed(&bossed.id), "the boss has it from its thread");
     }
 
     #[test]

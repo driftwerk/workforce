@@ -8,11 +8,13 @@ use eyre::{eyre, Result};
 use unicode_properties::UnicodeEmoji;
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
-use workforce_common::channels::desk::{DeliveryKind, DeskMark};
-use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
+use workforce_common::channels::desk::{dm_thread_channel, DeliveryKind, DeskMark};
+use workforce_common::session::{
+    estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
+};
 
 use super::person::{row_id, Via};
-use super::store::{BossStore, Notice, NoticeKind, NoticeState};
+use super::store::{BossStore, Conversation, Notice, NoticeKind, NoticeState};
 
 /// The most characters a reaction's emoji takes: one emoji, however many
 /// code points make it.
@@ -37,10 +39,41 @@ pub(crate) fn keep_once(
             .get(&sid)?
             .ok_or_else(|| eyre!("the boss conversation's session {sid} is gone"))
     };
+    keep_once_on(sessions, head, message).map(|(_, new)| new)
+}
+
+/// [`keep_once`] where the person said what `message` is about, `via`, in
+/// `c`'s Desk DM: in the thread on its message, made when it has none yet,
+/// for words said in one, else in the DM. The session it is kept in, and
+/// whether its head was without it.
+pub(crate) fn keep_once_where(
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    via: Via<'_>,
+    message: &SessionMessage,
+) -> Result<(String, bool)> {
+    match via {
+        Via::Thread(parent) => keep_once_on(
+            sessions,
+            || sessions.get_or_create(&dm_thread_channel(parent), &c.key.person, &c.key.agent),
+            message,
+        ),
+        Via::Desk | Via::Slack => {
+            keep_once(sessions, c.id, message).map(|new| (c.id.to_string(), new))
+        }
+    }
+}
+
+/// [`keep_once`] in the conversation whose head `head` reads.
+fn keep_once_on(
+    sessions: &dyn SessionStore,
+    head: impl Fn() -> Result<Session>,
+    message: &SessionMessage,
+) -> Result<(String, bool)> {
     let current = head()?;
     let new = !current.messages.iter().any(|m| m.id == message.id);
     let kept = match new {
-        true => crate::desk_surface::save_on_head(sessions, head, message)?,
+        true => crate::desk_surface::save_on_head(sessions, &head, message)?,
         false => current.id,
     };
     if sessions.read_archive_message(&kept, &message.id)?.is_none() {
@@ -48,7 +81,7 @@ pub(crate) fn keep_once(
             tracing::warn!(session = %kept, error = %e, "archiving a row of a boss's conversation");
         }
     }
-    Ok(new)
+    Ok((kept, new))
 }
 
 /// Shows `given`, notices of conversation `conversation` a round gave it,
@@ -103,8 +136,14 @@ pub(crate) fn is_emoji(text: &str) -> bool {
 /// What became of a boss's reaction.
 #[derive(Debug)]
 pub(crate) enum Reacted {
-    /// Kept as its row in the DM, and whether it was new there.
-    Kept(Box<SessionMessage>, bool),
+    /// Kept as its row where the words were said, in the DM or a thread of
+    /// it: in the session `session`, and whether it was new there.
+    Kept {
+        row: Box<SessionMessage>,
+        new: bool,
+        session: String,
+        thread: Option<String>,
+    },
     /// The running turn was given none of the person's words.
     NothingGiven,
     /// The words were written in Slack, which shows no reaction of the
@@ -112,35 +151,50 @@ pub(crate) enum Reacted {
     InSlack,
 }
 
-/// Keeps `emoji`, the boss's reaction, on the person's message conversation
-/// `conversation`'s running turn was given last, in its DM.
-pub(crate) async fn react(
+/// The person's words conversation `conversation`'s running turn was given
+/// last.
+pub(crate) async fn last_given(
     store: &dyn BossStore,
-    sessions: &dyn SessionStore,
     conversation: Uuid,
-    emoji: &str,
-) -> Result<Reacted> {
+) -> Result<Option<Notice>> {
     let since = store.now().await? - GIVEN_WITHIN;
-    let given = store
+    Ok(store
         .person_words(conversation, since)
         .await?
         .into_iter()
         .filter(|n| n.notice.kind == NoticeKind::Person && n.state == NoticeState::Given)
-        .max_by_key(|n| n.seq);
-    Ok(
-        match given
-            .as_ref()
-            .and_then(|n| Via::of_dedupe(&n.notice.dedupe))
-        {
-            None => Reacted::NothingGiven,
-            Some((Via::Slack, _)) => Reacted::InSlack,
-            Some((Via::Desk, id)) => {
-                let reaction = reaction(conversation, &row_id(conversation, id), emoji);
-                let new = keep_once(sessions, conversation, &reaction)?;
-                Reacted::Kept(Box::new(reaction), new)
-            }
+        .max_by_key(|n| n.seq))
+}
+
+/// Keeps `emoji`, the boss's reaction, on the person's message `c`'s
+/// running turn was given last, where they wrote it in its DM.
+pub(crate) async fn react(
+    store: &dyn BossStore,
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    emoji: &str,
+) -> Result<Reacted> {
+    let given = last_given(store, c.id).await?;
+    let Some((via, id)) = given
+        .as_ref()
+        .and_then(|n| Via::of_dedupe(&n.notice.dedupe))
+    else {
+        return Ok(Reacted::NothingGiven);
+    };
+    if via == Via::Slack {
+        return Ok(Reacted::InSlack);
+    }
+    let reaction = reaction(c.id, &row_id(c.id, id), emoji);
+    let (session, new) = keep_once_where(sessions, c, via, &reaction)?;
+    Ok(Reacted::Kept {
+        row: Box::new(reaction),
+        new,
+        session,
+        thread: match via {
+            Via::Thread(parent) => Some(parent.to_string()),
+            Via::Desk | Via::Slack => None,
         },
-    )
+    })
 }
 
 /// The row of `emoji`, a reaction on the DM's message `on` in conversation
