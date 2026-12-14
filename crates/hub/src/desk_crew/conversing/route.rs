@@ -145,7 +145,7 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
         ],
         "crew.send" => vec!["crew.nudge"],
         "crew.tickets" => vec![tickets::READ, find::NAME],
-        "crew.ask_person" => vec![items::ASK],
+        "crew.ask_person" => vec![items::ASK, items::OPEN, items::CLOSE],
         "crew.preferences" => vec![
             preferences::PREFER,
             preferences::PREFERENCES,
@@ -167,6 +167,12 @@ fn with(input: &Value, key: &str, value: Value) -> Value {
         o.insert(key.into(), value);
     }
     out
+}
+
+/// Whether `tool`'s `input` closes several sessions at once: named in
+/// `session_ids`, or none named, every one whose turn is over.
+pub(crate) fn cleans_up(tool: &str, input: &Value) -> bool {
+    tool == closing::TOOL && text(input, "session_id").is_none()
 }
 
 /// What the conversing boss's tool `tool` makes of `input`.
@@ -231,7 +237,12 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             Some(_) => Call::Read(tickets::READ, input.clone()),
             None => Call::Read(find::NAME, input.clone()),
         },
-        "crew.ask_person" => Call::Own(items::ASK, input.clone()),
+        "crew.ask_person" => match text(input, "action") {
+            None | Some("ask") => Call::Own(items::ASK, input.clone()),
+            Some("open") => Call::Own(items::OPEN, input.clone()),
+            Some("settle") => Call::Own(items::CLOSE, input.clone()),
+            Some(_) => return Err("Say action: ask, open or settle.".into()),
+        },
         "crew.tell_person" => Call::Tell {
             text: text(input, "text")
                 .ok_or("Say what to tell the person, in text.")?
@@ -385,6 +396,17 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
         )
     };
     match tool {
+        "crew.control" => vec![
+            picked(&CONTROL, "what to do"),
+            (
+                "session_ids",
+                json!({ "type": "array", "items": { "type": "string" }, "description": "close: several sessions at once. With neither this nor session_id, and person_asked, every session you run whose turn is over" }),
+            ),
+        ],
+        "crew.ask_person" => vec![(
+            "action",
+            json!({ "type": "string", "enum": ["ask", "open", "settle"], "description": "ask (default) puts a question to the person; open lists what you asked that is still open, with item ids; settle closes one (item_id) once they answered it anywhere (answer, in their words) or it no longer applies (why)" }),
+        )],
         "crew.sessions" => vec![(
             "logins",
             json!({ "type": "boolean", "description": "Also the person's logins (engine accounts), each with what runs on it" }),

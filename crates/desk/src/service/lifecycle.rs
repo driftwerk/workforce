@@ -816,9 +816,29 @@ impl Desk {
     /// the sessions Desk shows and its history stays, resumable. One in
     /// another terminal or in one of Desk's ends there.
     pub async fn end(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
+        self.end_as(id, by, false).await
+    }
+
+    /// Ends a session the person asked `by` to end ([`Self::end`]): any boss
+    /// may, whoever runs it ([`super::finish::may_end_asked`]).
+    pub async fn end_asked(&self, id: Uuid, by: By) -> Result<SessionView, DeskError> {
+        self.end_as(id, Some(by), true).await
+    }
+
+    async fn end_as(
+        &self,
+        id: Uuid,
+        by: Option<By>,
+        asked: bool,
+    ) -> Result<SessionView, DeskError> {
         let r = self.load(id).await?;
-        // Only its finish closes it: the person's, or its own boss's.
-        if !self.may_end(id, by.as_ref()) {
+        // Only its finish closes it: the person's, its own boss's, or a
+        // boss's the person asked.
+        let may = match asked {
+            true => super::finish::may_end_asked(by.as_ref()),
+            false => self.may_end(id, by.as_ref()),
+        };
+        if !may {
             return Err(DeskError::Conflict(
                 "only the person, or the boss that started it or was handed it, closes a session"
                     .into(),

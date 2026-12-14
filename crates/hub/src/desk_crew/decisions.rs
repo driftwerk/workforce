@@ -135,7 +135,7 @@ pub(crate) fn undo_of(action: &Action, done: &Done, before: &Before) -> (Undo, O
         ),
         // Reopened by resuming it; one with no conversation has nothing
         // to resume.
-        Action::Close { session } => {
+        Action::Close { session, .. } => {
             let plan = UndoPlan::Reopen {
                 session: *session,
                 name: before.name.clone().unwrap_or_default(),
@@ -360,7 +360,7 @@ impl CrewHub {
                     _ => Before::default(),
                 }
             }
-            Action::Close { session } => Before {
+            Action::Close { session, .. } => Before {
                 name: self.desk.view(*session).ok().map(|v| v.label().to_string()),
                 ..Before::default()
             },
@@ -1073,7 +1073,10 @@ mod tests {
         // A closed session is reopened by resuming it, named as it was;
         // one with no conversation has nothing to resume, and is still
         // known as closed.
-        let close = Action::Close { session: s };
+        let close = Action::Close {
+            session: s,
+            asked: false,
+        };
         let named = Before {
             name: Some("web".into()),
             ..Before::default()

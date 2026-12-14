@@ -35,8 +35,9 @@
 //!   update says them in one line ([`workforce_desk::update::closed_line`]).
 //! - **Asked.** The person asking it to close what is finished, the boss
 //!   closes and removes with `crew.close_session` ([`TOOL`]): at Act fully
-//!   one it may end runs, anything else is a suggestion, and every close
-//!   of a boss's, swept or asked, is held by [`CrewHub::close_held`].
+//!   one it may end runs, anything else is a suggestion. Every close of a
+//!   boss's own is held by [`CrewHub::close_held`]; one the person asked
+//!   for (`person_asked`) goes ahead ([`super::close_asked`]).
 //! - **At start.** The first look is as soon as Desk knows whose sessions
 //!   are whose, so what was left finished is closed as the hub starts.
 
@@ -141,7 +142,7 @@ impl StartedFor {
         self.pr().number.unsigned_abs()
     }
 
-    fn review(&self) -> Option<&ReviewLink> {
+    pub(super) fn review(&self) -> Option<&ReviewLink> {
         match self {
             Self::Review(l) => Some(l),
             Self::Work(_) => None,
@@ -239,6 +240,9 @@ pub(crate) struct Closing {
     /// How long a session rests before a word kept from before the hub
     /// started again closes it: a test's own; [`HANDS_OFF_HOURS`] else.
     restart_rest: Option<chrono::Duration>,
+    /// The sessions a close the person asked for waits on the turn of, as
+    /// this hub last read them ([`super::close_asked`]).
+    pub(super) asked: HashSet<Uuid>,
 }
 
 /// What the boss does with a finished session, by how it came to run it
@@ -703,7 +707,10 @@ impl CrewHub {
             );
             return;
         }
-        let action = Action::Close { session: v.id };
+        let action = Action::Close {
+            session: v.id,
+            asked: false,
+        };
         let by = By::manager(boss, &name_of(service), &why.why());
         match what {
             Do::Close => {
@@ -1010,7 +1017,16 @@ impl CrewHub {
                 false => "Its ticket is done.",
             };
             let by = By::manager(boss, &name_of(service), why);
-            match self.perform(&Action::Close { session: id }, by).await {
+            match self
+                .perform(
+                    &Action::Close {
+                        session: id,
+                        asked: false,
+                    },
+                    by,
+                )
+                .await
+            {
                 Ok(done) => {
                     tracing::info!(session = %id, %boss, %done, "the plan watch closed a session")
                 }

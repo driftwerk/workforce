@@ -382,6 +382,28 @@ impl DeskStore {
             .collect()
     }
 
+    /// Dismisses every open card to use `tool` on `session`: what it
+    /// suggested was done another way. Those it dismissed.
+    pub async fn suggestions_of_session_dismiss(
+        &self,
+        tool: &str,
+        session: uuid::Uuid,
+    ) -> Result<Vec<Suggestion>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "UPDATE suggestions SET state = 'dismissed', updated_at = now() \
+                 WHERE state = 'open' AND action ->> 'tool' = $1 \
+                 AND action -> 'input' ->> 'session_id' = $2 RETURNING *",
+                &[&tool, &session.to_string()],
+            )
+            .await
+            .context("dismissing a session's cards")?
+            .iter()
+            .map(suggestion)
+            .collect()
+    }
+
     pub async fn suggestion(&self, id: &str) -> Result<Option<Suggestion>> {
         let client = self.pool().get().await?;
         client

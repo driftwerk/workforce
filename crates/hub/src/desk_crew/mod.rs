@@ -35,6 +35,7 @@ mod backoff;
 mod board;
 mod cadence_tool;
 mod checkpoint;
+mod close_asked;
 mod closing;
 pub(crate) mod context;
 pub(crate) mod conversing;
@@ -1070,6 +1071,10 @@ impl CrewHub {
         tokio::spawn(logins::logins_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(watches::watch_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(closing::closing_loop(Arc::clone(&crew), cancel.clone()));
+        tokio::spawn(close_asked::close_asked_loop(
+            Arc::clone(&crew),
+            cancel.clone(),
+        ));
         tokio::spawn(plan::plan_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(items::items_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(updates::updates_loop(Arc::clone(&crew), cancel.clone()));

@@ -320,8 +320,10 @@ impl CrewHub {
             },
             Action::StartSession { .. } | Action::TakeOn { .. } => Acting::Start { from: false },
             Action::Handoff { .. } => Acting::Start { from: true },
+            // The person's ask to close one is theirs, whoever runs it.
+            Action::Close { asked: true, .. } => Acting::Control(Control::End { charge: true }),
             Action::Stop { session }
-            | Action::Close { session }
+            | Action::Close { session, .. }
             | Action::Release { session, .. } => Acting::Control(Control::End {
                 charge: self.runs(*session, agent),
             }),
@@ -400,6 +402,9 @@ impl CrewHub {
         tool: &'static str,
         input: &Value,
     ) -> Result<Value, String> {
+        if route::cleans_up(tool, input) {
+            return self.clean_up(store, c, since, b, input).await;
+        }
         let level = self.conversing_level(b);
         let w = match self.weigh(b, level, tool, input).await {
             Ok(w) => w,
@@ -460,6 +465,65 @@ impl CrewHub {
             self.record_refused(b, &w, refused).await;
         }
         done.map_err(String::from)
+    }
+
+    /// Closes several sessions at once for the boss `b`: those `input`
+    /// names in `session_ids`, or, when the person asked and none are
+    /// named, every one it still has ([`CrewHub::cleanup_of`]). Each is
+    /// closed as one close is; the answer says what became of each, and
+    /// which it left open and why.
+    async fn clean_up(
+        self: &Arc<Self>,
+        store: &dyn BossStore,
+        c: &Conversation,
+        since: chrono::DateTime<chrono::Utc>,
+        b: &Bound,
+        input: &Value,
+    ) -> Result<Value, String> {
+        let named: Vec<String> = input["session_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        let person_asked = input["person_asked"].as_bool().unwrap_or(false);
+        let (close, left) = match (named.is_empty(), person_asked) {
+            (false, _) => (named, Vec::new()),
+            (true, true) => {
+                let cleanup = self.cleanup_of(b.service.agent_id.as_str());
+                let close = cleanup.close.iter().map(Uuid::to_string).collect();
+                (close, cleanup.left)
+            }
+            (true, false) => {
+                return Err("Say which session to close (session_id, or session_ids for several), or set person_asked when the person asked you to clean up.".into())
+            }
+        };
+        let left_open: Vec<Value> = left
+            .iter()
+            .map(|(id, why)| json!({ "session_id": id.to_string(), "name": self.session_name(*id), "why": why }))
+            .collect();
+        if close.is_empty() && left_open.is_empty() {
+            return Ok(json!("Nothing to close: you have no session open."));
+        }
+        let mut done = Vec::new();
+        let mut not_done = Vec::new();
+        for id in close {
+            let mut one = input.clone();
+            if let Some(o) = one.as_object_mut() {
+                o.remove("session_ids");
+                o.insert("session_id".into(), json!(id));
+            }
+            match Box::pin(self.act_conversing(store, c, since, b, super::closing::TOOL, &one))
+                .await
+            {
+                Ok(said) => done.push(said),
+                Err(why) => not_done.push(json!({ "session_id": id, "why": why })),
+            }
+        }
+        Ok(json!({ "done": done, "not_done": not_done, "left_open": left_open }))
     }
 
     /// Why `tool` with `input` may not run for `c`'s boss now: it starts a
