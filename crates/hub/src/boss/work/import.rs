@@ -19,12 +19,13 @@ use workforce_desk::{Desk, PlanDetail};
 use super::{beyond_title, blank, clip, first_line, TEXT_MAX, WAITS_MAX};
 use crate::boss::store::{BossStore, Conversation, Holder, ItemKind, ItemState, WorkItem};
 
-/// What a classic boss still owes.
+/// What a classic boss still owes, and the sessions Desk has open.
 #[derive(Debug, Clone, Default)]
 pub struct Classic {
     pub open: Vec<OpenItem>,
     pub plans: Vec<PlanDetail>,
     pub assignments: Vec<Assignment>,
+    pub sessions: HashSet<Uuid>,
 }
 
 impl Classic {
@@ -48,6 +49,7 @@ impl Classic {
             open: store.items_not_closed(Some(agent)).await?,
             plans: futures::future::try_join_all(plans.iter().map(|p| desk.plan(p.id))).await?,
             assignments: store.assignments_live_of(agent).await?,
+            sessions: desk.list().into_iter().map(|v| v.id).collect(),
         })
     }
 }
@@ -244,14 +246,17 @@ fn of_plan(conversation: Uuid, plan: &PlanDetail, now: DateTime<Utc>) -> Vec<Wor
 }
 
 /// An order a session holds, under the person's order it serves, or else
-/// under the task its session holds.
+/// under the task its session holds; closed upstream when its session on
+/// this Desk, one of `sessions`, was closed.
 fn of_assignment(
     conversation: Uuid,
     a: &Assignment,
     parents: &HashMap<String, Uuid>,
     held: &HashMap<Uuid, Uuid>,
+    sessions: &HashSet<Uuid>,
     now: DateTime<Utc>,
 ) -> WorkItem {
+    let closed = a.machine.is_none() && !sessions.contains(&a.session);
     let base = item(
         conversation,
         format!("assignment:{}", a.id),
@@ -275,12 +280,16 @@ fn of_assignment(
             a.machine.as_ref().map(|m| format!("On the machine {m}.")),
         ]),
         state: match a.state {
+            _ if closed => ItemState::Dropped,
             AssignmentState::Held => ItemState::Waiting,
             _ => ItemState::Doing,
         },
         holder: Holder::Session(a.session),
-        waits_on: (a.state == AssignmentState::Held)
+        waits_on: (a.state == AssignmentState::Held && !closed)
             .then(|| "its session's old holder to stand down".to_string()),
+        evidence: closed
+            .then(|| "Closed upstream: its session was closed before this list began.".into()),
+        done_at: closed.then_some(now),
         ..base
     }
 }
@@ -314,7 +323,7 @@ pub fn work_of(conversation: Uuid, classic: &Classic, now: DateTime<Utc>) -> Vec
     let orders = classic
         .assignments
         .iter()
-        .map(|a| of_assignment(conversation, a, &parents, &held, now))
+        .map(|a| of_assignment(conversation, a, &parents, &held, &classic.sessions, now))
         .collect::<Vec<_>>();
     let mut top = 0..;
     owed.into_iter()

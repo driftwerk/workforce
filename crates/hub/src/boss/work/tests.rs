@@ -689,6 +689,93 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
     }
 }
 
+/// The common path: the person asks, the boss answers them in the turn it
+/// is given their words, and that turn is kept. Nothing comes back.
+pub(super) async fn an_ask_answered_in_its_turn_is_closed_by_the_answer(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let begun = store.begin_turn(c.id).await.unwrap();
+    let turn = crate::boss::newer_word::turn_id(c.id, begun);
+    for (id, words, give) in [
+        ("m1", "is the metabase work finished now?", turn.clone()),
+        ("m2", "and the release?", format!("{turn}:1")),
+        ("m3", "start the Backlog sweep", turn.clone()),
+        ("m4", "from an earlier turn", format!("{turn}0")),
+    ] {
+        let seq = store
+            .record(&NewNotice {
+                conversation: c.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: format!("dm:{id}"),
+                text: words.into(),
+                at: Utc::now().trunc_subsecs(6),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        store.give(c.id, &[seq], &give).await.unwrap();
+    }
+    let given: Vec<Notice> = store
+        .person_words(c.id, Utc::now() - Duration::hours(1))
+        .await
+        .unwrap();
+    asks::track(store.as_ref(), &given).await.unwrap();
+    let ask = |id: &str| asks::ask_id(c.id, &format!("dm:{id}"));
+    let sweep = store.item(ask("m3")).await.unwrap().unwrap();
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Doing,
+            ..sweep
+        })
+        .await
+        .unwrap();
+
+    let c = store.conversation(c.id).await.unwrap().unwrap();
+    let said = asks::told_with(store.as_ref(), &c, "Told the person.".into()).await;
+    assert!(
+        said.starts_with("Told the person. Closed as answered: ask ")
+            && said.contains(&handle(ask("m1")))
+            && said.contains(&handle(ask("m2")))
+            && said.contains("update it to doing"),
+        "{said}"
+    );
+    for (id, state) in [
+        ("m1", ItemState::Done),
+        ("m2", ItemState::Done),
+        ("m3", ItemState::Doing),
+        ("m4", ItemState::Open),
+    ] {
+        assert_eq!(
+            store.item(ask(id)).await.unwrap().unwrap().state,
+            state,
+            "{id}: answered in its turn, taken on, or of another turn"
+        );
+    }
+    assert_eq!(
+        asks::told_with(store.as_ref(), &c, "Told the person.".into()).await,
+        "Told the person.",
+        "closed once"
+    );
+    assert!(asks::after_turn(store.as_ref(), &c)
+        .await
+        .unwrap()
+        .is_empty());
+    for (id, owed) in [("m1", false), ("m2", false), ("m3", true)] {
+        assert_eq!(
+            store
+                .item(ask(id))
+                .await
+                .unwrap()
+                .unwrap()
+                .carry_at
+                .is_some(),
+            owed,
+            "{id}: only what the boss took on comes back"
+        );
+    }
+}
+
 /// The asks one sweep brings back, skipping nothing.
 async fn told_carried(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
     asks::tell_carried(store.as_ref(), 10, &HashSet::new())
@@ -835,6 +922,10 @@ fn what_came_from_classic_and_went_untouched_is_archived_with_why() {
         state: ItemState::Done,
         ..imported("done already", None, 30)
     };
+    let checked_later = WorkItem {
+        due_at: Some(now + Duration::days(1)),
+        ..imported("a check to come", None, 30)
+    };
     let items = [
         old_goal.clone(),
         old_task.clone(),
@@ -844,6 +935,7 @@ fn what_came_from_classic_and_went_untouched_is_archived_with_why() {
         touched,
         ask,
         done,
+        checked_later,
     ];
 
     let archived = stale::archived(&items, Some(at(1)), now);
@@ -1083,6 +1175,7 @@ mod memory {
         a_due_item_comes_back_once,
         the_list_is_given_again_as_an_index,
         an_ask_left_open_comes_back_until_the_person_is_told,
+        an_ask_answered_in_its_turn_is_closed_by_the_answer,
         a_full_imported_list_never_blocks_an_ask
     );
 }
@@ -1113,6 +1206,7 @@ mod postgres {
             a_due_item_comes_back_once(Arc::clone(&store)).await;
             the_list_is_given_again_as_an_index(Arc::clone(&store)).await;
             an_ask_left_open_comes_back_until_the_person_is_told(Arc::clone(&store)).await;
+            an_ask_answered_in_its_turn_is_closed_by_the_answer(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);
         })
@@ -1255,8 +1349,26 @@ mod postgres {
                 .all(|t| t.ticket.is_some() && t.kind == ItemKind::Task));
             let order = by("Rebase onto main");
             assert_eq!(
-                (order.state, &order.holder),
-                (ItemState::Doing, &Holder::Session(session))
+                (order.state, &order.holder, order.evidence.as_deref()),
+                (
+                    ItemState::Dropped,
+                    &Holder::Session(session),
+                    Some("Closed upstream: its session was closed before this list began.")
+                ),
+                "its session isn't open on Desk"
+            );
+            let open = Classic {
+                sessions: HashSet::from([session]),
+                ..classic.clone()
+            };
+            let held = work_of(c.id, &open, Utc::now())
+                .into_iter()
+                .find(|i| i.title == "Rebase onto main")
+                .unwrap();
+            assert_eq!(
+                (held.state, held.evidence),
+                (ItemState::Doing, None),
+                "an order whose session is open is still owed"
             );
             assert!(!items.iter().any(|i| i.title == "Not this boss's"));
             let c = store.conversation(c.id).await.unwrap().unwrap();

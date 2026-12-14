@@ -13,6 +13,7 @@ use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, Se
 
 use super::person::{row_id, Via};
 use super::store::{BossStore, Notice, NoticeKind, NoticeState};
+use super::work::asks::GIVEN_WITHIN;
 
 /// The most characters a reaction's emoji takes: one emoji, however many
 /// code points make it.
@@ -20,9 +21,6 @@ const REACTION_CHARS: usize = 16;
 
 /// What encloses a digit, `#` or `*` as a keycap emoji.
 const KEYCAP: char = '\u{20E3}';
-
-/// How far back the person's words a running turn was given are looked for.
-const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 
 /// Keeps `message` in the DM of conversation `conversation`, its head and
 /// its archive, unless there already: whether its head was without it.

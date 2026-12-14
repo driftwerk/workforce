@@ -14,7 +14,8 @@ use workforce_agent::security::external_content::unfenced;
 
 use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, TEXT_MAX};
 use crate::boss::store::{
-    BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind, WorkItem,
+    BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
+    NoticeState, WorkItem,
 };
 
 /// What an ask's `source` starts with, before its notice's key.
@@ -89,17 +90,80 @@ pub async fn answered(
         .await?
         .filter(|i| i.conversation == conversation && i.state.is_open());
     if let Some(ask) = open {
-        let now = store.now().await?;
-        store
-            .save_item(&WorkItem {
-                state: ItemState::Done,
-                evidence: Some(evidence.into()),
-                done_at: Some(now),
-                ..ask
-            })
-            .await?;
+        close(store, ask, evidence, store.now().await?).await?;
     }
     Ok(())
+}
+
+/// Saves `ask` done at `now`, shown by `evidence`.
+async fn close(
+    store: &dyn BossStore,
+    ask: WorkItem,
+    evidence: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            evidence: Some(evidence.into()),
+            done_at: Some(now),
+            ..ask
+        })
+        .await?;
+    Ok(())
+}
+
+/// How far back the person's words a running turn was given are looked for.
+pub const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
+/// What shows an ask done that the boss answered in its turn.
+const ANSWERED: &str = "You answered it: you told the person in the turn you were given it.";
+
+/// Closes as answered the asks of the person's words given to `c`'s
+/// running turn that are still open, untaken, now the boss has told the
+/// person something in it; their handles.
+pub async fn told(store: &dyn BossStore, c: &Conversation) -> Result<Vec<String>> {
+    let turn = c.latest_turn();
+    let of_turn = |given: &str| {
+        given
+            .strip_prefix(turn.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+    };
+    let now = store.now().await?;
+    let mut closed = Vec::new();
+    for n in store
+        .person_words(c.id, now - GIVEN_WITHIN)
+        .await?
+        .iter()
+        .filter(|n| n.notice.kind == NoticeKind::Person)
+        .filter(|n| n.state == NoticeState::Given && n.given_turn.as_deref().is_some_and(of_turn))
+    {
+        let open = store
+            .item(ask_id(c.id, &n.notice.dedupe))
+            .await?
+            .filter(|i| i.conversation == c.id && i.state == ItemState::Open);
+        if let Some(ask) = open {
+            closed.push(handle(ask.id));
+            close(store, ask, ANSWERED, now).await?;
+        }
+    }
+    Ok(closed)
+}
+
+/// `said`, what a post of the boss's to the person of `c` is answered
+/// with, and the asks it closed as answered ([`told`]).
+pub async fn told_with(store: &dyn BossStore, c: &Conversation, said: String) -> String {
+    match told(store, c).await {
+        Ok(closed) if !closed.is_empty() => format!(
+            "{said} Closed as answered: ask {}. If the work goes on past this turn, update it \
+             to doing with crew.work now, or hold it with what it waits on.",
+            closed.join(", ")
+        ),
+        Ok(_) => said,
+        Err(e) => {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a boss answered couldn't be closed");
+            said
+        }
+    }
 }
 
 /// Whether `item` is an ask the boss holds open with nothing it waits on:

@@ -38,7 +38,12 @@ pub fn archived(
 ) -> Vec<WorkItem> {
     let stale: HashSet<Uuid> = items
         .iter()
-        .filter(|i| i.state.is_open() && imported(i) && touched(i, imported_at) < now - STALE)
+        .filter(|i| {
+            i.state.is_open()
+                && imported(i)
+                && i.due_at.is_none_or(|due| due <= now)
+                && touched(i, imported_at) < now - STALE
+        })
         .map(|i| i.id)
         .collect();
     items
