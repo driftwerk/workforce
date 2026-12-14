@@ -52,6 +52,9 @@ struct Fake {
     followed: Mutex<Vec<String>>,
     said: Mutex<Vec<String>>,
     told: Mutex<Vec<String>>,
+    /// The threads of the DM what was said, and told, went to.
+    said_in: Mutex<Vec<Option<String>>>,
+    told_in: Mutex<Vec<Option<String>>>,
     context: Mutex<Value>,
     kept: Mutex<Option<Value>>,
     held: Mutex<bool>,
@@ -87,6 +90,8 @@ impl Fake {
             followed: Mutex::default(),
             said: Mutex::default(),
             told: Mutex::default(),
+            said_in: Mutex::default(),
+            told_in: Mutex::default(),
             context: Mutex::new(json!({ "transcript": 1, "compactions": 0 })),
             kept: Mutex::default(),
             held: Mutex::new(false),
@@ -212,6 +217,7 @@ impl Hands for Fake {
                 Some(Reply {
                     id: format!("reply-{}", turn.id()),
                     text: "Here they are, by theme.".into(),
+                    thread: turn.thread(),
                 }),
             ),
             Turn::Unsaid => kept(Closing::Unsaid, None),
@@ -242,12 +248,14 @@ impl Hands for Fake {
         self.mid_run
     }
 
-    async fn say(&self, _: &Conversation, text: String) {
+    async fn say(&self, _: &Conversation, text: String, thread: Option<String>) {
         self.said.lock().push(text);
+        self.said_in.lock().push(thread);
     }
 
     async fn told(&self, _: &Conversation, reply: &Reply) {
         self.told.lock().push(reply.id.clone());
+        self.told_in.lock().push(reply.thread.clone());
     }
 
     async fn compact(&self, _: &Conversation) {
@@ -821,15 +829,15 @@ fn the_wait_doubles_to_its_most() {
     assert_eq!(backoff(30), MOST_BACKOFF);
 }
 
-/// The person's words to `c` in their DM, keyed `id` there.
-async fn person(store: &dyn BossStore, c: &Conversation, id: &str, words: &str) {
+/// The person's words to `c`, their notice keyed `dedupe`.
+async fn person(store: &dyn BossStore, c: &Conversation, dedupe: &str, words: &str) {
     store
         .record(&NewNotice {
             conversation: c.id,
             kind: NoticeKind::Person,
             source: "desk".into(),
             about: None,
-            dedupe: format!("dm:{id}"),
+            dedupe: dedupe.into(),
             text: words.into(),
             at: Utc::now(),
         })
@@ -867,7 +875,7 @@ pub(super) async fn an_ask_that_spans_turns_is_finished_without_the_person_repea
     person(
         store.as_ref(),
         &c,
-        "m1",
+        "dm:m1",
         "clean up the Todo board: close duplicates and stale ones",
     )
     .await;
@@ -914,39 +922,49 @@ pub(super) async fn an_ask_that_spans_turns_is_finished_without_the_person_repea
 }
 
 /// An ask the boss keeps leaving open is brought back its most times, and
-/// then the person is told, once, that it stalled.
+/// then the person is told, once, that it stalled: in the thread of the DM
+/// they asked it in, if they did.
 pub(super) async fn an_ask_the_boss_keeps_leaving_is_said_to_the_person_once(
     store: Arc<dyn BossStore>,
 ) {
-    let fleet = Fleet::default();
-    let fake = Fake::new(&fleet, true, []);
-    let r = runner(&store, &fake);
-    let c = conversation(store.as_ref()).await;
-    person(store.as_ref(), &c, "m1", "sweep the Backlog").await;
-    r.woken(c.id).await.unwrap();
-    let id = work::asks::ask_id(c.id, "dm:m1");
-    for time in 1..=work::asks::CARRIES_MAX {
-        time_comes(store.as_ref(), &c, "dm:m1").await;
+    for (dedupe, thread) in [("dm:m1", None), ("thread:p-1:m1", Some("p-1"))] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, []);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, dedupe, "sweep the Backlog").await;
+        r.woken(c.id).await.unwrap();
+        let id = work::asks::ask_id(c.id, dedupe);
+        for time in 1..=work::asks::CARRIES_MAX {
+            time_comes(store.as_ref(), &c, dedupe).await;
+            r.swept(Duration::ZERO).await.unwrap();
+            until(|| async {
+                let ask = store.item(id).await.unwrap().unwrap();
+                fake.inputs().len() == time as usize + 1
+                    && (ask.carry_at.is_some()
+                        || !ask.state.is_open()
+                        || ask.holder != Holder::Boss)
+            })
+            .await;
+        }
+        let ask = store.item(id).await.unwrap().unwrap();
+        assert_eq!(
+            (ask.state, ask.holder, ask.carries),
+            (ItemState::Waiting, Holder::Person, 0)
+        );
+        let said = fake.said.lock().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("“sweep the Backlog”"), "{said:?}");
+        assert_eq!(
+            *fake.said_in.lock(),
+            [thread.map(str::to_string)],
+            "told where they asked it: {dedupe}"
+        );
         r.swept(Duration::ZERO).await.unwrap();
-        until(|| async {
-            let ask = store.item(id).await.unwrap().unwrap();
-            fake.inputs().len() == time as usize + 1
-                && (ask.carry_at.is_some() || !ask.state.is_open() || ask.holder != Holder::Boss)
-        })
-        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.inputs().len(), work::asks::CARRIES_MAX as usize + 1);
+        assert_eq!(fake.said.lock().len(), 1, "told once");
     }
-    let ask = store.item(id).await.unwrap().unwrap();
-    assert_eq!(
-        (ask.state, ask.holder, ask.carries),
-        (ItemState::Waiting, Holder::Person, 0)
-    );
-    let said = fake.said.lock().clone();
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("“sweep the Backlog”"), "{said:?}");
-    r.swept(Duration::ZERO).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(fake.inputs().len(), work::asks::CARRIES_MAX as usize + 1);
-    assert_eq!(fake.said.lock().len(), 1, "told once");
 }
 
 macro_rules! contract {
@@ -1084,6 +1102,35 @@ pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_fin
     }
 }
 
+/// Words the person wrote in a thread of the DM are answered there: the
+/// closing words of the turn given them, the turn given to answer them
+/// when that one said nothing, and that it didn't finish.
+pub(super) async fn what_answers_words_written_in_a_thread_goes_to_that_thread(
+    store: Arc<dyn BossStore>,
+) {
+    let thread = Some("p-1".to_string());
+    for (script, told, said) in [
+        (vec![Turn::Told], vec![thread.clone()], vec![]),
+        (vec![Turn::Unsaid, Turn::Told], vec![thread.clone()], vec![]),
+        (
+            vec![Turn::Unsaid, Turn::Unsaid],
+            vec![],
+            vec![thread.clone()],
+        ),
+    ] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, script);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, "dm:m0", "Categorise the todo tickets.").await;
+        person(store.as_ref(), &c, "thread:p-1:m1", "Only the open ones.").await;
+        r.woken(c.id).await.unwrap();
+
+        assert_eq!(*fake.told_in.lock(), told);
+        assert_eq!(*fake.said_in.lock(), said);
+    }
+}
+
 pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more(
     store: Arc<dyn BossStore>,
 ) {
@@ -1097,7 +1144,7 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
         let fake = Fake::new(&fleet, true, [Turn::Unsaid, second]);
         let r = runner(&store, &fake);
         let c = conversation(store.as_ref()).await;
-        person(store.as_ref(), &c, "m1", "Categorise the todo tickets.").await;
+        person(store.as_ref(), &c, "dm:m1", "Categorise the todo tickets.").await;
         r.woken(c.id).await.unwrap();
 
         assert_eq!(fake.inputs().len(), 2, "one more turn, never a loop");
@@ -1123,6 +1170,7 @@ contract!(
     a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,
     a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish,
     an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more,
+    what_answers_words_written_in_a_thread_goes_to_that_thread,
     an_idle_conversation_compacts_apart_from_the_turns_that_come_meanwhile,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,

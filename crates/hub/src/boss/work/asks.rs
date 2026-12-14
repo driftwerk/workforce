@@ -12,9 +12,10 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use eyre::Result;
 use uuid::Uuid;
-use workforce_agent::security::external_content::unfenced;
+use workforce_agent::security::external_content::{unfenced, unfenced_from_last};
 
 use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, TEXT_MAX};
+use crate::boss::person::{self, Via};
 use crate::boss::store::{
     BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
     NoticeState, WorkItem,
@@ -42,6 +43,21 @@ pub fn is_ask(item: &WorkItem) -> bool {
         .is_some_and(|s| s.starts_with(SOURCE))
 }
 
+/// The thread of the person's DM the words of `ask` were said in, if any:
+/// where what is said of it goes.
+pub fn thread(ask: &WorkItem) -> Option<String> {
+    ask.source
+        .as_deref()
+        .and_then(|s| s.strip_prefix(SOURCE))
+        .and_then(person::thread_of)
+}
+
+/// The person's own words of `text`, their notice's: the message of the DM
+/// their thread is on, quoted before them, left out.
+fn words_of(text: &str) -> String {
+    unfenced_from_last(text).unwrap_or_else(|| unfenced(text))
+}
+
 /// The handle of the ask of `n`, when it is the person's words.
 pub fn ask_handle(n: &Notice) -> Option<String> {
     (n.notice.kind == NoticeKind::Person)
@@ -51,7 +67,7 @@ pub fn ask_handle(n: &Notice) -> Option<String> {
 /// The ask of `n`, when it is the person's words, made at `now`: open, the
 /// boss's, titled by their first line with all of them in its detail.
 fn ask_of(n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> {
-    let words = (n.notice.kind == NoticeKind::Person).then(|| unfenced(&n.notice.text))?;
+    let words = (n.notice.kind == NoticeKind::Person).then(|| words_of(&n.notice.text))?;
     let dedupe = &n.notice.dedupe;
     Some(WorkItem {
         kind: ItemKind::Ask,
@@ -139,8 +155,10 @@ fn answering(c: &Conversation) -> Vec<String> {
 
 /// Closes as answered the asks of the person's words given to `c`'s
 /// running turn, or to the turn it was given to answer, that the boss
-/// holds, now it has told the person it is done with them; their handles.
-async fn told(store: &dyn BossStore, c: &Conversation) -> Result<Vec<String>> {
+/// holds, said where it named `place` ([`Via::said_in`]) or anywhere when it
+/// named none, now it has told the person there it is done with them; their
+/// handles.
+async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> Result<Vec<String>> {
     let turns = answering(c);
     let of_turn = |given: &str| {
         turns.iter().any(|turn| {
@@ -157,6 +175,11 @@ async fn told(store: &dyn BossStore, c: &Conversation) -> Result<Vec<String>> {
         .iter()
         .filter(|n| n.notice.kind == NoticeKind::Person)
         .filter(|n| n.state == NoticeState::Given && n.given_turn.as_deref().is_some_and(of_turn))
+        .filter(|n| {
+            place.is_none_or(|place| {
+                Via::of_dedupe(&n.notice.dedupe).is_some_and(|(via, _)| via.said_in(place))
+            })
+        })
     {
         let open = store
             .item(ask_id(c.id, &n.notice.dedupe))
@@ -170,19 +193,20 @@ async fn told(store: &dyn BossStore, c: &Conversation) -> Result<Vec<String>> {
     Ok(closed)
 }
 
-/// `said`, what a post of the boss's to the person of `c` is answered
-/// with, and the asks it closed as answered ([`told`]) when it said it is
-/// `done` with them: a post of progress closes none.
+/// `said`, what a post of the boss's to the person of `c` where it named
+/// `place` is answered with, and the asks it closed as answered ([`told`])
+/// when it said it is `done` with them: a post of progress closes none.
 pub async fn told_with(
     store: &dyn BossStore,
     c: &Conversation,
     said: String,
     done: bool,
+    place: Option<&str>,
 ) -> String {
     if !done {
         return said;
     }
-    match told(store, c).await {
+    match told(store, c, place).await {
         Ok(closed) if !closed.is_empty() => {
             format!("{said} Closed as answered: ask {}.", closed.join(", "))
         }

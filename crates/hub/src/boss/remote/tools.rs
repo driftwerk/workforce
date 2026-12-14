@@ -46,9 +46,9 @@ const PICKS: [&str; 3] = ["action", "decision", "kind"];
 
 /// The fields of a local boss's tools that reach what a Desk elsewhere
 /// keeps for itself: another agent, the person's logins, tickets, a
-/// session handed between engines.
-const LOCAL_ONLY: [&str; 7] = [
-    "agent_id", "logins", "ticket", "from", "take_on", "to", "account",
+/// session handed between engines, a thread of its DM.
+const LOCAL_ONLY: [&str; 8] = [
+    "agent_id", "logins", "ticket", "from", "take_on", "to", "account", "thread",
 ];
 
 /// The fields of a local boss's waits a boss of a Desk elsewhere isn't
@@ -114,7 +114,7 @@ fn served(call: &Call) -> bool {
     match call {
         Call::Read(c, _) => SERVED_READ.contains(c),
         Call::Act(c, _) => SERVED_ACT.contains(c),
-        Call::Sessions { .. } | Call::Own(..) | Call::Tell { .. } | Call::React(_) => true,
+        Call::Sessions { .. } | Call::Own(..) | Call::Tell { .. } | Call::React { .. } => true,
     }
 }
 
@@ -177,7 +177,7 @@ impl RemoteTool {
                 )
                 .await
             }
-            Call::Tell { text, done } => {
+            Call::Tell { text, done, .. } => {
                 let c = self.conversation().await?;
                 let service = state
                     .registry
@@ -192,12 +192,13 @@ impl RemoteTool {
                         self.store.as_ref(),
                         &c,
                         "Told the person.".into(),
-                        done
+                        done,
+                        None
                     )
                     .await
                 ))
             }
-            Call::React(_) => {
+            Call::React { .. } => {
                 Err("Not reacted: a Desk elsewhere shows no reaction; say it with crew.tell_person if it needs saying.".into())
             }
         }
@@ -458,7 +459,7 @@ impl Tool for RemoteTool {
         match call_of(self.name, input).ok()? {
             Call::Read(..) | Call::Sessions { .. } => Some(Reach::Reads),
             Call::Own(..) => Some(Reach::Stays),
-            Call::Act(..) | Call::Tell { .. } | Call::React(_) => None,
+            Call::Act(..) | Call::Tell { .. } | Call::React { .. } => None,
         }
     }
 }
