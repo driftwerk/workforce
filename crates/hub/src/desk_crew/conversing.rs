@@ -469,8 +469,9 @@ impl CrewHub {
 
     /// Closes several sessions at once for the boss `b`: those `input`
     /// names in `session_ids`, or, when the person asked and none are
-    /// named, every one it runs whose turn is over. Each is closed as one
-    /// close is; the answer says what became of each.
+    /// named, every one it still has ([`CrewHub::cleanup_of`]). Each is
+    /// closed as one close is; the answer says what became of each, and
+    /// which it left open and why.
     async fn clean_up(
         self: &Arc<Self>,
         store: &dyn BossStore,
@@ -489,25 +490,27 @@ impl CrewHub {
             .map(str::to_string)
             .collect();
         let person_asked = input["person_asked"].as_bool().unwrap_or(false);
-        let sessions = match (named.is_empty(), person_asked) {
-            (false, _) => named,
-            (true, true) => self
-                .finished_sessions(b.service.agent_id.as_str())
-                .iter()
-                .map(Uuid::to_string)
-                .collect(),
+        let (close, left) = match (named.is_empty(), person_asked) {
+            (false, _) => (named, Vec::new()),
+            (true, true) => {
+                let cleanup = self.cleanup_of(b.service.agent_id.as_str());
+                let close = cleanup.close.iter().map(Uuid::to_string).collect();
+                (close, cleanup.left)
+            }
             (true, false) => {
                 return Err("Say which session to close (session_id, or session_ids for several), or set person_asked when the person asked you to clean up.".into())
             }
         };
-        if sessions.is_empty() {
-            return Ok(json!(
-                "Nothing to close: no session you run has its turn over."
-            ));
+        let left_open: Vec<Value> = left
+            .iter()
+            .map(|(id, why)| json!({ "session_id": id.to_string(), "name": self.session_name(*id), "why": why }))
+            .collect();
+        if close.is_empty() && left_open.is_empty() {
+            return Ok(json!("Nothing to close: you have no session open."));
         }
         let mut done = Vec::new();
         let mut not_done = Vec::new();
-        for id in sessions {
+        for id in close {
             let mut one = input.clone();
             if let Some(o) = one.as_object_mut() {
                 o.remove("session_ids");
@@ -520,7 +523,7 @@ impl CrewHub {
                 Err(why) => not_done.push(json!({ "session_id": id, "why": why })),
             }
         }
-        Ok(json!({ "done": done, "not_done": not_done }))
+        Ok(json!({ "done": done, "not_done": not_done, "left_open": left_open }))
     }
 
     /// Why `tool` with `input` may not run for `c`'s boss now: it starts a

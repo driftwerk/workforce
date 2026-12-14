@@ -31,16 +31,23 @@ impl CloseAsked {
 }
 
 impl DeskStore {
-    /// Keeps that `boss` closes `session` once its turn ends, for `why`:
-    /// the newest ask replaces the one kept.
-    pub async fn close_asked_put(&self, session: Uuid, boss: &str, why: &str) -> Result<()> {
+    /// Keeps that `boss` closes `session` once its turn ends, for `why`,
+    /// asked `at` (the hub's clock, as the person's input is told by): the
+    /// newest ask replaces the one kept.
+    pub async fn close_asked_put(
+        &self,
+        session: Uuid,
+        boss: &str,
+        why: &str,
+        at: DateTime<Utc>,
+    ) -> Result<()> {
         let client = self.pool().get().await?;
         client
             .execute(
-                "INSERT INTO session_close_asked (session_id, boss, why) VALUES ($1, $2, $3) \
-                 ON CONFLICT (session_id) DO UPDATE \
-                 SET boss = EXCLUDED.boss, why = EXCLUDED.why, asked_at = now()",
-                &[&session, &boss, &why],
+                "INSERT INTO session_close_asked (session_id, boss, why, asked_at) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (session_id) DO UPDATE \
+                 SET boss = EXCLUDED.boss, why = EXCLUDED.why, asked_at = EXCLUDED.asked_at",
+                &[&session, &boss, &why, &at],
             )
             .await?;
         Ok(())
@@ -90,8 +97,14 @@ mod tests {
             let store = DeskStore::with_pool(pool).await.unwrap();
             let s = Uuid::new_v4();
             assert!(store.close_asked_all().await.unwrap().is_empty());
-            store.close_asked_put(s, "desk", "clean up").await.unwrap();
-            store.close_asked_put(s, "desk", "close it").await.unwrap();
+            store
+                .close_asked_put(s, "desk", "clean up", Utc::now())
+                .await
+                .unwrap();
+            store
+                .close_asked_put(s, "desk", "close it", Utc::now())
+                .await
+                .unwrap();
             let all = store.close_asked_all().await.unwrap();
             assert_eq!(all.len(), 1);
             assert_eq!(all[0].why, "close it");

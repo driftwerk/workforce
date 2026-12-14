@@ -21,6 +21,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use chrono::Utc;
+
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -32,7 +34,7 @@ use workforce_desk::open_item::{ClosedBy, OpenKind};
 use super::actions::Action;
 use super::assignments::Order;
 use super::items::persons_own;
-use super::{name_of, CrewHub};
+use super::CrewHub;
 
 /// Why what a session waited on the person for closes with it.
 const CLOSED_WITH_IT: &str = "Its session was closed, as the person asked.";
@@ -53,15 +55,28 @@ pub(super) fn kept_open(v: &SessionView) -> Option<&'static str> {
     )
 }
 
-/// Whether `v` is one a cleanup with no names closes: in Desk, its turn
-/// over and asking nothing of its own.
-fn finished(v: &SessionView) -> bool {
-    v.origin == Origin::Desk
-        && v.terminal_id.is_none()
-        && v.asked.is_none()
-        && v.pending.is_none()
-        && !v.state.busy()
-        && !matches!(v.state, SessionState::Asking | SessionState::Closed)
+/// How long a close kept for a turn's end waits before it is dropped: no
+/// turn runs that long.
+const KEPT_FOR: chrono::Duration = chrono::Duration::days(1);
+
+/// Why a cleanup with no names leaves `v` open, if it does: it could cut
+/// off the person, or it asks something only they can answer. One
+/// mid-turn closes once its turn ends.
+fn left_by_cleanup(v: &SessionView) -> Option<&'static str> {
+    kept_open(v).or_else(|| {
+        (v.asked.is_some()
+            || v.pending.is_some()
+            || matches!(v.state, SessionState::Asking | SessionState::Blocked))
+        .then_some("It asks something only the person can answer; it stays open for them.")
+    })
+}
+
+/// What a cleanup the person asked for with no names does: the sessions
+/// it closes, and those it leaves open, each with why.
+#[derive(Debug, Default)]
+pub(crate) struct Cleanup {
+    pub(crate) close: Vec<Uuid>,
+    pub(crate) left: Vec<(Uuid, &'static str)>,
 }
 
 /// Closes what waits for its turn to end, as each turn ends, and looks
@@ -154,7 +169,7 @@ impl CrewHub {
         let why = by.reason.as_deref().unwrap_or("The person asked.");
         self.desk
             .store()
-            .close_asked_put(v.id, &by.party.id, why)
+            .close_asked_put(v.id, &by.party.id, why, Utc::now())
             .await
             .map_err(|e| {
                 tracing::warn!(session = %v.id, error = %format!("{e:#}"), "a close for after a turn wasn't kept");
@@ -189,21 +204,18 @@ impl CrewHub {
     }
 
     /// Closes `asked`'s session as the person asked, once its turn has
-    /// ended: left for later while this hub doesn't know the session or
-    /// its boss, then taken once, whichever hub gets it; dropped when it is
-    /// closed already or the person typed into it since asking. A close
-    /// refused then is told to its boss, to tell the person.
-    async fn close_when_turn_ended(&self, asked: CloseAsked) {
+    /// ended: left for later while this hub doesn't know the session, then
+    /// taken once, whichever hub gets it; dropped when it is closed already
+    /// or the person typed into it since asking. A close refused then, or
+    /// one whose turn never ended within [`KEPT_FOR`], is told to its boss,
+    /// to tell the person.
+    pub(super) async fn close_when_turn_ended(&self, asked: CloseAsked) {
         let session = asked.session;
-        let Ok(v) = self.desk.view(session) else {
-            return;
-        };
-        if mid_turn(v.state) {
+        let view = self.desk.view(session).ok();
+        let lapsed = Utc::now() - asked.asked_at > KEPT_FOR;
+        if !lapsed && view.as_ref().is_none_or(|v| mid_turn(v.state)) {
             return;
         }
-        let Some((service, _)) = self.overseer_named(&asked.boss) else {
-            return;
-        };
         match self.desk.store().close_asked_take(session).await {
             Ok(Some(_)) => {}
             Ok(None) => return,
@@ -213,7 +225,21 @@ impl CrewHub {
             }
         }
         self.closing.lock().asked.remove(&session);
-        if v.state == SessionState::Closed {
+        let Some(v) = view.filter(|v| v.state != SessionState::Closed) else {
+            return;
+        };
+        if lapsed {
+            tracing::info!(%session, boss = %asked.boss, "a close kept for a turn's end lapsed");
+            self.wake_on(
+                &asked.boss,
+                session,
+                format!(
+                    "{} didn't close as the person asked: its turn hadn't ended a day on. Tell the person in plain words, and close it once it is at rest.",
+                    v.label()
+                ),
+                format!("close-asked:{session}"),
+                "a close the person asked for",
+            );
             return;
         }
         if self
@@ -224,7 +250,7 @@ impl CrewHub {
             tracing::info!(%session, boss = %asked.boss, "the person typed into a session after asking it closed; it stays open");
             return;
         }
-        let by = By::manager(&asked.boss, &name_of(&service), &asked.why);
+        let by = By::manager(&asked.boss, &self.boss_name_of(&asked.boss), &asked.why);
         let close = Action::Close {
             session,
             asked: true,
@@ -249,20 +275,26 @@ impl CrewHub {
         }
     }
 
-    /// The sessions `boss` has that have finished their turn: what a
-    /// cleanup the person asked for with no names closes.
-    pub(crate) fn finished_sessions(&self, boss: &str) -> Vec<Uuid> {
+    /// What a cleanup the person asked `boss` for with no names does: every
+    /// session it still has, however it came to run it, closed but for what
+    /// [`left_by_cleanup`] leaves open.
+    pub(crate) fn cleanup_of(&self, boss: &str) -> Cleanup {
         self.desk
             .list()
             .into_iter()
-            .filter(finished)
+            .filter(|v| v.state != SessionState::Closed)
             .filter(|v| {
                 self.desk
                     .charge_of(v.id)
                     .is_some_and(|c| c.boss == boss && c.kept_by_boss())
             })
-            .map(|v| v.id)
-            .collect()
+            .fold(Cleanup::default(), |mut c, v| {
+                match left_by_cleanup(&v) {
+                    Some(why) => c.left.push((v.id, why)),
+                    None => c.close.push(v.id),
+                }
+                c
+            })
     }
 }
 

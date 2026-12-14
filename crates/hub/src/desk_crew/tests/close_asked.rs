@@ -10,8 +10,9 @@
 //!   with it; work in its folder keeps it among the closed sessions.
 //! - Mid-turn, it closes by itself once the turn ends, unless the person
 //!   typed into it since.
-//! - With no names, a cleanup closes every session the boss runs whose
-//!   turn is over, and says what became of each.
+//! - With no names, a cleanup closes every session the boss still has,
+//!   those mid-turn once their turn ends, and says what became of each
+//!   and what it left open.
 //! - The boss settles a question the person answered anywhere, and the
 //!   session no longer shows waiting on them.
 
@@ -270,12 +271,17 @@ async fn a_cleanup_the_person_asked_for_closes_every_session_whose_turn_is_over(
             )
             .await
             .unwrap();
-        assert_eq!(r["done"].as_array().map(Vec::len), Some(2), "{r}");
+        assert_eq!(r["done"].as_array().map(Vec::len), Some(3), "{r}");
         assert_eq!(r["not_done"].as_array().map(Vec::len), Some(0), "{r}");
         for s in [&web, &api] {
             closed(&b.d, s.id).await;
         }
         assert_eq!(b.d.view(busy.id).unwrap().state, SessionState::Working);
+        let kept = b.d.store().close_asked_all().await.unwrap();
+        assert_eq!(
+            kept.iter().map(|k| k.session).collect::<Vec<_>>(),
+            [busy.id]
+        );
         assert!(is_open(&b.d, theirs.id));
     })
     .await;
@@ -411,6 +417,48 @@ async fn a_close_waiting_on_a_turn_is_taken_back_by_the_person_typing_into_it() 
         })
         .await;
         assert!(is_open(&b.d, s.id));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_kept_for_a_boss_no_longer_served_still_closes_once_its_turn_ended() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let s = rested(&b, &base, "metrics").await;
+        b.d.store()
+            .close_asked_put(s.id, "gone", "The person asked.", chrono::Utc::now())
+            .await
+            .unwrap();
+        let kept = b.d.store().close_asked_all().await.unwrap().remove(0);
+
+        b.crew.close_when_turn_ended(kept).await;
+        closed(&b.d, s.id).await;
+        assert!(b.d.store().close_asked_all().await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_whose_turn_never_ended_within_a_day_lapses_and_the_session_stays() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let s = rested(&b, &base, "metrics").await;
+        working(&b, &base, &s).await;
+        let long_ago = chrono::Utc::now() - chrono::Duration::days(2);
+        b.d.store()
+            .close_asked_put(s.id, "desk", "The person asked.", long_ago)
+            .await
+            .unwrap();
+        let kept = b.d.store().close_asked_all().await.unwrap().remove(0);
+
+        b.crew.close_when_turn_ended(kept).await;
+        assert!(b.d.store().close_asked_all().await.unwrap().is_empty());
+        assert_eq!(b.d.view(s.id).unwrap().state, SessionState::Working);
     })
     .await;
 }
