@@ -23,10 +23,12 @@ pub(crate) enum Call {
     /// The sessions in scope, and the person's logins when asked.
     Sessions { logins: bool },
     /// Words of the boss's own for the person, in the thread of its DM
-    /// named, or the DM ([`crate::boss::person::DM`]).
+    /// named, or the DM ([`crate::boss::person::DM`]), and whether they
+    /// finish what the person asked there in the turn.
     Tell {
         text: String,
         thread: Option<String>,
+        done: bool,
     },
     /// The boss's reaction, an emoji, on the person's message, in the
     /// thread of its DM named, or the DM.
@@ -235,6 +237,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 .ok_or("Say what to tell the person, in text.")?
                 .to_string(),
             thread: text(input, "thread").map(str::to_string),
+            done: input["done"].as_bool().unwrap_or(false),
         },
         "crew.react" => Call::React {
             emoji: text(input, "emoji")
@@ -430,6 +433,10 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "string", "description": "What to tell them, in your own words" }),
             ),
             answered_in(),
+            (
+                "done",
+                json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn, where it is told: their asks given in it there close as answered. Leave it out while the work goes on" }),
+            ),
         ],
         "crew.react" => vec![
             (

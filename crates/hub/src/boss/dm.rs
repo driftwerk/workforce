@@ -15,6 +15,7 @@ use workforce_common::session::{
 
 use super::person::{row_id, Via};
 use super::store::{BossStore, Conversation, Notice, NoticeKind, NoticeState};
+use super::work::asks::GIVEN_WITHIN;
 
 /// The most characters a reaction's emoji takes: one emoji, however many
 /// code points make it.
@@ -22,9 +23,6 @@ const REACTION_CHARS: usize = 16;
 
 /// What encloses a digit, `#` or `*` as a keycap emoji.
 const KEYCAP: char = '\u{20E3}';
-
-/// How far back the person's words a running turn was given are looked for.
-const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 
 /// Keeps `message` in the DM of conversation `conversation`, its head and
 /// its archive, unless there already: whether its head was without it.
@@ -176,7 +174,8 @@ pub(crate) async fn last_given(
 /// Keeps `emoji`, the boss's reaction, on the person's message `c`'s
 /// running turn was given last where `place` names, or anywhere: in its DM,
 /// or the thread of it they wrote it in. A message that started its thread
-/// is shown in the DM, so it is reacted to there.
+/// is shown in the DM, so it is reacted to there. The reaction is the whole
+/// answer to it, so its ask is done.
 pub(crate) async fn react(
     store: &dyn BossStore,
     sessions: &dyn SessionStore,
@@ -184,11 +183,11 @@ pub(crate) async fn react(
     emoji: &str,
     place: Option<&str>,
 ) -> Result<Reacted> {
-    let given = last_given(store, c.id, place).await?;
-    let Some((via, id)) = given
-        .as_ref()
-        .and_then(|n| Via::of_dedupe(&n.notice.dedupe))
-    else {
+    let Some(given) = last_given(store, c.id, place).await? else {
+        return Ok(Reacted::NothingGiven);
+    };
+    let dedupe = &given.notice.dedupe;
+    let Some((via, id)) = Via::of_dedupe(dedupe) else {
         return Ok(Reacted::NothingGiven);
     };
     let (via, on) = match via {
@@ -198,6 +197,13 @@ pub(crate) async fn react(
     };
     let reaction = reaction(c.id, &on, emoji);
     let (session, new) = keep_once_where(sessions, c, via, &reaction)?;
+    super::work::asks::answered(
+        store,
+        c.id,
+        dedupe,
+        &format!("Reacted {emoji}: it needed no answer."),
+    )
+    .await?;
     Ok(Reacted::Kept {
         row: Box::new(reaction),
         new,

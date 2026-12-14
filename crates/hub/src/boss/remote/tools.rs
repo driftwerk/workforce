@@ -177,7 +177,7 @@ impl RemoteTool {
                 )
                 .await
             }
-            Call::Tell { text, .. } => {
+            Call::Tell { text, done, .. } => {
                 let c = self.conversation().await?;
                 let service = state
                     .registry
@@ -187,7 +187,16 @@ impl RemoteTool {
                     tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
                     "Not told: it couldn't be posted just now; try again in a moment.".to_string()
                 })?;
-                Ok(json!("Told the person."))
+                Ok(json!(
+                    crate::boss::work::asks::told_with(
+                        self.store.as_ref(),
+                        &c,
+                        "Told the person.".into(),
+                        done,
+                        None
+                    )
+                    .await
+                ))
             }
             Call::React { .. } => {
                 Err("Not reacted: a Desk elsewhere shows no reaction; say it with crew.tell_person if it needs saying.".into())

@@ -675,13 +675,16 @@ impl CrewHub {
     /// Posts `text` to the person of `c`, the boss `b`'s conversation, in
     /// its own words: in its Desk DM, or the thread of it `place` names, by
     /// default the one the person's words this turn answers were said in
-    /// last; then in its Slack thread when they have it there.
+    /// last; then in its Slack thread when they have it there. The asks given
+    /// this turn where it is told are closed as answered when `done` says it
+    /// finishes them.
     pub(crate) async fn tell_person(
         &self,
         b: &Bound,
         c: &Conversation,
         text: &str,
         place: Option<&str>,
+        done: bool,
     ) -> Result<Value, String> {
         const UNTOLD: &str = "Not told: Desk couldn't post it just now; try again in a moment.";
         let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
@@ -697,7 +700,7 @@ impl CrewHub {
         let thread = given
             .as_ref()
             .and_then(|n| person::thread_of(&n.notice.dedupe));
-        let done = match thread {
+        let told = match thread {
             Some(_) => "Told the person, in their thread.",
             None => "Told the person.",
         };
@@ -705,7 +708,7 @@ impl CrewHub {
         crate::desk_surface::deliver(
             &b.service,
             &c.key.person,
-            &person::told_target(thread),
+            &person::told_target(thread.clone()),
             delivery,
         )
         .await
@@ -714,7 +717,18 @@ impl CrewHub {
             UNTOLD.to_string()
         })?;
         let slack = slack::post(self, c, slack::Post::Text(text)).await;
-        Ok(json!(slack::said_with(done, slack)))
+        let said = slack::said_with(told, slack);
+        let answered = thread.as_deref().unwrap_or(person::DM);
+        Ok(json!(
+            crate::boss::work::asks::told_with(
+                bosses.store.as_ref(),
+                c,
+                said,
+                done,
+                Some(answered)
+            )
+            .await
+        ))
     }
 
     /// Reacts with `emoji` on the person's message the boss `b`'s

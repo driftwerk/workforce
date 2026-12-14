@@ -201,17 +201,22 @@ async fn answering(
         .map(|n| thread_of(&n.notice.dedupe))
 }
 
-/// Gives the turn of `c` everything pending.
+/// Gives the running turn of `c` everything pending, the person's words
+/// among it on the work list as asks first, as a round does.
 async fn give_pending(bosses: &Bosses, c: &Conversation) {
     let store = bosses.store.as_ref();
-    let given: Vec<i64> = store
-        .pending(c.id, 10)
+    let pending = store.pending(c.id, 10).await.unwrap();
+    crate::boss::work::asks::track(store, &pending)
         .await
-        .unwrap()
-        .iter()
-        .map(|n| n.seq)
-        .collect();
-    store.give(c.id, &given, "t1").await.unwrap();
+        .unwrap();
+    let given: Vec<i64> = pending.iter().map(|n| n.seq).collect();
+    store.give(c.id, &given, &c.latest_turn()).await.unwrap();
+}
+
+/// The ask of the person's words keyed `dedupe` in `c`.
+async fn ask(bosses: &Bosses, c: &Conversation, dedupe: &str) -> crate::boss::store::WorkItem {
+    let id = crate::boss::work::asks::ask_id(c.id, dedupe);
+    bosses.store.item(id).await.unwrap().expect("an ask")
 }
 
 #[tokio::test]
@@ -540,4 +545,61 @@ async fn a_reaction_on_a_message_that_started_its_thread_is_kept_in_the_dm() {
         reacted_in(&bosses, &sessions, &c, Some("elsewhere")).await,
         Reacted::NothingGiven
     ));
+    let answered = ask(&bosses, &c, &format!("thread:{started}:{started}")).await;
+    assert_eq!(
+        answered.state,
+        crate::boss::store::ItemState::Done,
+        "the reaction answers it: {answered:?}"
+    );
+}
+
+/// What the person writes in a thread of the DM is an ask of their own
+/// words, not of the message the thread is on, told of in that thread;
+/// saying it is done there closes it, and an ask of words said in the DM
+/// that turn stays open until answered where it was said.
+#[tokio::test]
+async fn words_written_in_a_thread_are_an_ask_answered_where_they_were_said() {
+    use crate::boss::store::ItemState;
+    use crate::boss::work::asks;
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    let store = bosses.store.as_ref();
+    let mut head = sessions.get(&c.id.to_string()).unwrap().unwrap();
+    let parent = head.add_assistant_message("Ticket 3 is merged.\nShall I deploy it?", 0);
+    head.messages[0].desk = Some(DeskMark {
+        told: true,
+        ..DeskMark::default()
+    });
+    sessions.save(&head).unwrap();
+    take(
+        &bosses,
+        &sessions,
+        &c,
+        in_thread(&parent, "m-1", "Yes, deploy it."),
+    )
+    .await
+    .unwrap();
+    take(&bosses, &sessions, &c, words("m-2", "And tidy the board."))
+        .await
+        .unwrap();
+    give_pending(&bosses, &c).await;
+    let in_thread = format!("thread:{parent}:m-1");
+
+    let asked = ask(&bosses, &c, &in_thread).await;
+    assert_eq!(asked.title, "Yes, deploy it.", "{asked:?}");
+    assert_eq!(asked.detail, "");
+    assert_eq!(asks::thread(&asked), Some(parent.clone()));
+    assert_eq!(asks::thread(&ask(&bosses, &c, "dm:m-2").await), None);
+
+    let said = asks::told_with(store, &c, "Told the person.".into(), true, Some(&parent)).await;
+    assert!(said.contains("Closed as answered"), "{said}");
+    assert_eq!(ask(&bosses, &c, &in_thread).await.state, ItemState::Done);
+    assert_eq!(
+        ask(&bosses, &c, "dm:m-2").await.state,
+        ItemState::Open,
+        "said in the DM, not where it was told"
+    );
+
+    asks::told_with(store, &c, "Told the person.".into(), true, Some(DM)).await;
+    assert_eq!(ask(&bosses, &c, "dm:m-2").await.state, ItemState::Done);
 }
