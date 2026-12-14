@@ -14,6 +14,7 @@ use uuid::Uuid;
 use workforce_common::session::Session;
 use workforce_common::work_use::Work;
 
+use crate::boss::closing::{BossTurn, Reply};
 use crate::boss::hands::{self, Seat, Turns};
 use crate::boss::limit::Round;
 use crate::boss::runner::{Ended, Hands};
@@ -176,7 +177,7 @@ impl Hands for RemoteHands {
         crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
     }
 
-    async fn run(&self, c: &Conversation, input: &str, turn: &str, work: Work) -> Ended {
+    async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
         let Some((state, service, session)) = self.boss(c) else {
             return Ended::Failed(format!("the group's boss conversation {} is gone", c.id));
         };
@@ -205,6 +206,12 @@ impl Hands for RemoteHands {
         };
         if let Err(e) = super::post(&service, c, &text, None).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
+        }
+    }
+
+    async fn told(&self, c: &Conversation, reply: &Reply) {
+        if let Ok((service, _)) = self.session(c) {
+            hands::tell(&service, c, &super::target(c), reply).await;
         }
     }
 

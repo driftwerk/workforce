@@ -23,6 +23,7 @@ use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
 use workforce_nats::chat::ChatProgress;
 
+use super::closing::{BossTurn, Reply};
 use super::limit::Round;
 use super::runner::{Ended, Hands};
 use super::store::{Conversation, Notice};
@@ -45,6 +46,9 @@ const CONTEXT_KEY: &str = "boss_context";
 /// compacted ahead of its next turn: well below where a turn would compact,
 /// so a round of notices never carries it there.
 const IDLE_SHARE: f32 = 0.6;
+
+/// How often a running turn says it still runs.
+const ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub(crate) struct HubHands {
     crew: Weak<CrewHub>,
@@ -118,8 +122,8 @@ impl HubHands {
 }
 
 tokio::task_local! {
-    /// Set over a turn a conversation's runner runs, to the turn's id.
-    static ROUND: String;
+    /// Set over a turn a conversation's runner runs.
+    static BOSS_TURN: Arc<BossTurn>;
 }
 
 /// Whether the turn in scope is one a boss conversation's runner runs: its
@@ -127,17 +131,17 @@ tokio::task_local! {
 /// so the person's next word never waits on it. A classic turn in the same
 /// DM, once its boss runs classic again, compacts as any other.
 pub(crate) fn in_round() -> bool {
-    round_turn().is_some()
+    boss_turn().is_some()
 }
 
-/// The id of the turn in scope, when a boss conversation's runner runs it.
-pub(crate) fn round_turn() -> Option<String> {
-    ROUND.try_with(String::clone).ok()
+/// The turn in scope, when a boss conversation's runner runs it.
+pub(crate) fn boss_turn() -> Option<Arc<BossTurn>> {
+    BOSS_TURN.try_with(Arc::clone).ok()
 }
 
-/// `fut` in the turn `turn`, a [`round_turn`] carried across a spawn.
-pub(crate) fn within_round<F>(
-    turn: Option<String>,
+/// `fut` in the turn `turn`, a [`boss_turn`] carried across a spawn.
+pub(crate) fn within_boss_turn<F>(
+    turn: Option<Arc<BossTurn>>,
     fut: F,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send>>
 where
@@ -145,7 +149,7 @@ where
     F::Output: Send + 'static,
 {
     match turn {
-        Some(turn) => Box::pin(ROUND.scope(turn, fut)),
+        Some(turn) => Box::pin(BOSS_TURN.scope(turn, fut)),
         None => Box::pin(fut),
     }
 }
@@ -313,7 +317,7 @@ impl Hands for HubHands {
         super::dm::show(service.sessions.as_ref(), c.id, given)
     }
 
-    async fn run(&self, c: &Conversation, input: &str, turn: &str, work: Work) -> Ended {
+    async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
         let Some((crew, service, o)) = self.boss(c) else {
             return Ended::Failed(format!("the boss {} is gone", c.key.agent));
         };
@@ -353,6 +357,20 @@ impl Hands for HubHands {
         };
         if let Err(e) = crate::desk_surface::notice(&service, &c.key.person, text).await {
             tracing::warn!(error = %e, "the boss's word in its DM couldn't be posted");
+        }
+    }
+
+    async fn told(&self, c: &Conversation, reply: &Reply) {
+        let Some((crew, service, _)) = self.boss(c) else {
+            return;
+        };
+        let target =
+            DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        tell(&service, c, &target, reply).await;
+        if let Some(Err(why)) =
+            super::slack::post(&crew, c, super::slack::Post::Text(&reply.text)).await
+        {
+            tracing::warn!(conversation = %c.id, why, "a boss's answer didn't reach its Slack thread");
         }
     }
 
@@ -430,7 +448,7 @@ impl Turns {
         service: &Arc<AgentService>,
         c: &Conversation,
         input: &str,
-        turn: &str,
+        turn: &Arc<BossTurn>,
         work: Work,
         seat: Seat,
     ) -> Ended {
@@ -441,9 +459,9 @@ impl Turns {
             seat.free_within,
             crate::shutdown::begun(),
             || {
-                let attempted = ROUND.scope(
-                    turn.to_string(),
-                    attempt(self, service, &seat, c, &sid, input),
+                let attempted = BOSS_TURN.scope(
+                    Arc::clone(turn),
+                    attempt(self, service, &seat, c, &sid, input, turn),
                 );
                 let origin = seat.origin.map(str::to_string);
                 work_use::within(work.clone(), async move {
@@ -517,6 +535,7 @@ async fn attempt(
     c: &Conversation,
     sid: &str,
     input: &str,
+    turn: &BossTurn,
 ) -> Result<Ended> {
     let (mut live, inbox) = service
         .begin_live_turn(sid, SelfServe::answerable_if(false), None)
@@ -565,8 +584,11 @@ async fn attempt(
     let session_id = progress.session_id.clone();
     let shown = Shown::of(&seat.broadcast, service, &session_id);
     shown.say(&session_id, ChatProgress::Typing).await;
+    let alive = shown.alive(&session_id);
     let forward = shown.forward(&session_id);
     let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
+    alive.abort();
+    let _ = alive.await;
     let ended = match &conducted.ending {
         Ending::Finished(Ok(result)) => Ended::Kept {
             took: result
@@ -574,6 +596,13 @@ async fn attempt(
                 .iter()
                 .filter_map(|m| m.external_id.clone())
                 .collect(),
+            closing: turn.closing(result),
+            reply: service
+                .sessions
+                .get(&session_id)
+                .ok()
+                .flatten()
+                .and_then(|session| Reply::of(&session, turn.id())),
         },
         _ if crate::shutdown::in_progress() => Ended::Cut,
         Ending::Finished(Err(e)) => Ended::Failed(format!("{e:#}")),
@@ -583,7 +612,10 @@ async fn attempt(
     drop(ours);
     let end = ChatProgress::TurnEnd(TurnEnd {
         turn_ref: None,
-        reply_id: None,
+        reply_id: match &ended {
+            Ended::Kept { reply, .. } => reply.as_ref().map(|reply| reply.id.clone()),
+            _ => None,
+        },
         command: false,
     });
     // A turn that failed is said in words by the runner, once it keeps
@@ -597,6 +629,30 @@ async fn attempt(
     }
     drop(live);
     Ok(ended)
+}
+
+/// Tells whoever watches `c`'s conversation at `target`, and the person's
+/// Desk hub links on every replica, that `reply`, kept in it already, is a
+/// word to them.
+pub(crate) async fn tell(
+    service: &AgentService,
+    c: &Conversation,
+    target: &DeskTarget,
+    reply: &Reply,
+) {
+    crate::desk_surface::announce(
+        service.into(),
+        &c.key.person,
+        target,
+        &crate::desk_surface::Delivered {
+            session_id: c.id.to_string(),
+            message_id: reply.id.clone(),
+        },
+        &reply.text,
+        workforce_common::channels::desk::DeliveryKind::Update,
+        &[],
+    )
+    .await;
 }
 
 /// Where a boss's turn shows in its DM, from its start to its end, so Desk
@@ -638,6 +694,20 @@ impl Shown {
                 }
             }
         }
+    }
+
+    /// Says every [`ALIVE`] that the turn begun now still runs, until
+    /// dropped: Desk shows it working from that alone, between its answers
+    /// and through its longest calls.
+    fn alive(&self, sid: &str) -> tokio_util::task::AbortOnDropHandle<()> {
+        let (shown, sid, since) = (self.clone(), sid.to_string(), chrono::Utc::now());
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut beat = tokio::time::interval(ALIVE);
+            loop {
+                beat.tick().await;
+                shown.say(&sid, ChatProgress::Alive { since }).await;
+            }
+        }))
     }
 
     /// What passes the turn's progress on, as [`Self::say`] does.

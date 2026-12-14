@@ -833,7 +833,8 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         };
         let mut frames = crew.broadcast_tx().subscribe();
         let round = format!("{} Tell them it's done.", crate::desk_surface::CHECK_IN);
-        let ended = hands.run(&c, &round, &c.latest_turn(), work).await;
+        let turn = crate::boss::closing::BossTurn::opened(c.latest_turn(), false);
+        let ended = hands.run(&c, &round, &turn, work).await;
 
         assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
         let sid = c.id.to_string();
@@ -881,6 +882,88 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         assert!(!sent
             .iter()
             .any(|b| b.contains("isn't one of your conversation's")));
+    })
+    .await;
+}
+
+/// A turn given the person's words that closes without telling them keeps
+/// its closing words as its answer, told, never as a working note beside
+/// it, and ends naming them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_heard_the_person_keeps_its_closing_words_as_its_answer() {
+    use crate::boss::closing::{BossTurn, Closing};
+    use crate::boss::runner::{Ended, Hands as _};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "nudge = true"),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let hands = crate::boss::hands::HubHands::new(
+            &crew,
+            crate::boss::Bosses::local(Arc::clone(&store)),
+        );
+        hands.ready().await;
+        let c = store
+            .find(&BossKey::main("desk", PERSON))
+            .await
+            .unwrap()
+            .expect("made when readied");
+        answers_once(
+            &llm,
+            "Categorise the todo tickets.",
+            true,
+            json!({ "role": "assistant", "content": "Grouped by theme: 3 billing, 2 auth." }),
+            "stop",
+        )
+        .await;
+        let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+        let mut frames = crew.broadcast_tx().subscribe();
+        let round = format!(
+            "{} the person wrote to you:\nCategorise the todo tickets.",
+            crate::desk_surface::CHECK_IN
+        );
+        let turn = BossTurn::opened(c.latest_turn(), true);
+        let ended = hands.run(&c, &round, &turn, work).await;
+
+        let Ended::Kept {
+            closing: Closing::Told,
+            reply: Some(reply),
+            ..
+        } = ended
+        else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(reply.text, "Grouped by theme: 3 billing, 2 auth.");
+        let sid = c.id.to_string();
+        let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
+        let kept: Vec<_> = messages
+            .iter()
+            .filter(|m| m.content == reply.text)
+            .collect();
+        assert_eq!(kept.len(), 1, "one row, never a note beside it");
+        assert_eq!(kept[0].id, reply.id);
+        let mark = kept[0].desk.clone().expect("marked");
+        assert!(mark.told && !mark.note, "{mark:?}");
+        assert_eq!(mark.turn, Some(c.latest_turn()));
+        let end = std::iter::from_fn(|| frames.try_recv().ok())
+            .filter(|f| f.session_id == sid)
+            .last()
+            .expect("its frames");
+        assert_eq!(
+            (end.msg_type.as_str(), end.id.as_deref()),
+            ("turn_end", Some(reply.id.as_str()))
+        );
     })
     .await;
 }

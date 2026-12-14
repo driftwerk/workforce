@@ -15,6 +15,10 @@ use workforce_common::work_use::WorkClass;
 #[derive(Clone)]
 enum Turn {
     Kept,
+    /// Kept, its closing words its answer to the person.
+    Told,
+    /// Kept, having heard the person and said nothing to them.
+    Unsaid,
     /// Kept, the engine having compacted its context on the way.
     Compacted,
     /// Kept, taking none of what it was given mid-run.
@@ -47,6 +51,7 @@ struct Fake {
     follow_ups: Mutex<Vec<String>>,
     followed: Mutex<Vec<String>>,
     said: Mutex<Vec<String>>,
+    told: Mutex<Vec<String>>,
     context: Mutex<Value>,
     kept: Mutex<Option<Value>>,
     held: Mutex<bool>,
@@ -81,6 +86,7 @@ impl Fake {
             follow_ups: Mutex::default(),
             followed: Mutex::default(),
             said: Mutex::default(),
+            told: Mutex::default(),
             context: Mutex::new(json!({ "transcript": 1, "compactions": 0 })),
             kept: Mutex::default(),
             held: Mutex::new(false),
@@ -186,7 +192,7 @@ impl Hands for Fake {
         Ok(())
     }
 
-    async fn run(&self, _: &Conversation, input: &str, _: &str, work: Work) -> Ended {
+    async fn run(&self, _: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
         self.works.lock().push(work);
         self.inputs.lock().push(input.to_string());
         let gate = self.gate.notified();
@@ -194,20 +200,31 @@ impl Hands for Fake {
         if *self.held.lock() {
             gate.await;
         }
+        let kept = |closing, reply| Ended::Kept {
+            took: self.follow_ups.lock().drain(..).collect(),
+            closing,
+            reply,
+        };
         match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
-            Turn::Kept => Ended::Kept {
-                took: self.follow_ups.lock().drain(..).collect(),
-            },
+            Turn::Kept => kept(Closing::Note, None),
+            Turn::Told => kept(
+                Closing::Told,
+                Some(Reply {
+                    id: format!("reply-{}", turn.id()),
+                    text: "Here they are, by theme.".into(),
+                }),
+            ),
+            Turn::Unsaid => kept(Closing::Unsaid, None),
             Turn::Compacted => {
                 self.context.lock()["compactions"] = json!(1);
-                Ended::Kept {
-                    took: self.follow_ups.lock().drain(..).collect(),
-                }
+                kept(Closing::Note, None)
             }
             Turn::TookNothing => {
                 self.follow_ups.lock().clear();
                 Ended::Kept {
                     took: HashSet::new(),
+                    closing: Closing::Note,
+                    reply: None,
                 }
             }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
@@ -227,6 +244,10 @@ impl Hands for Fake {
 
     async fn say(&self, _: &Conversation, text: String) {
         self.said.lock().push(text);
+    }
+
+    async fn told(&self, _: &Conversation, reply: &Reply) {
+        self.told.lock().push(reply.id.clone());
     }
 
     async fn compact(&self, _: &Conversation) {
@@ -868,7 +889,80 @@ pub(super) async fn an_idle_conversation_compacts_apart_from_the_turns_that_come
     assert!(!fleet.lock().contains(&c.id), "no turn's claim held");
 }
 
+pub(super) async fn a_turn_s_closing_words_that_answer_the_person_are_told_them(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Told]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+
+    assert_eq!(fake.inputs().len(), 1, "no turn more");
+    assert_eq!(fake.told.lock().clone(), [format!("reply-{}:1", c.id)]);
+    assert!(fake.said.lock().is_empty());
+}
+
+pub(super) async fn a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Unsaid, Turn::Told]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Categorise the todo tickets.").await;
+    r.woken(c.id).await.unwrap();
+
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    assert!(
+        inputs[1].starts_with(crate::desk_surface::CHECK_IN),
+        "{}",
+        inputs[1]
+    );
+    assert!(inputs[1].contains("[Unanswered]"), "{}", inputs[1]);
+    assert_eq!(
+        fake.told.lock().clone(),
+        [format!("reply-{}:2", c.id)],
+        "told under the turn that answered"
+    );
+    assert!(fake.said.lock().is_empty());
+    assert!(
+        store.pending(c.id, 10).await.unwrap().is_empty(),
+        "nothing given again"
+    );
+}
+
+pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish(
+    store: Arc<dyn BossStore>,
+) {
+    for second in [Turn::Unsaid, Turn::Failed, Turn::Unrun] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, [Turn::Unsaid, second]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        notice(store.as_ref(), &c, "Categorise the todo tickets.").await;
+        r.woken(c.id).await.unwrap();
+
+        assert_eq!(fake.inputs().len(), 2, "one more turn, never a loop");
+        assert_eq!(fake.said.lock().clone(), [crate::boss::closing::UNFINISHED]);
+        assert!(fake.told.lock().is_empty());
+    }
+
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Unsaid, Turn::Stopped]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Categorise the todo tickets.").await;
+    r.woken(c.id).await.unwrap();
+    assert!(fake.said.lock().is_empty(), "the person stopped it");
+}
+
 contract!(
+    a_turn_s_closing_words_that_answer_the_person_are_told_them,
+    a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,
+    a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish,
     an_idle_conversation_compacts_apart_from_the_turns_that_come_meanwhile,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,

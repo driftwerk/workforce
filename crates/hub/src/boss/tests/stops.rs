@@ -105,7 +105,12 @@ async fn a_turn_its_runner_began_before_the_stop_never_goes_live_after_it() {
             .await
             .unwrap();
         let ended = hands
-            .run(&c, "Deploy the export.", &c.latest_turn(), work)
+            .run(
+                &c,
+                "Deploy the export.",
+                &crate::boss::closing::BossTurn::opened(c.latest_turn(), false),
+                work,
+            )
             .await;
 
         assert_eq!(ended, Ended::Unrun, "what it was given waits");
