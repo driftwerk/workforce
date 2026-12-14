@@ -210,6 +210,11 @@ pub enum ChatProgress {
     File(workforce_core::desk::DeskFile),
     /// The Desk turn ended; its closing events have all gone out.
     TurnEnd(workforce_core::desk::TurnEnd),
+    /// A turn begun at `since` still runs: said on a beat while it does,
+    /// between its answers too, so Desk shows it working until it ends.
+    Alive {
+        since: chrono::DateTime<chrono::Utc>,
+    },
 }
 
 fn default_prompt_options() -> workforce_core::policy::PermissionPromptOptions {

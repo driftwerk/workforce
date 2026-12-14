@@ -106,6 +106,9 @@ pub struct BroadcastMessage {
     /// shows this there, and is not sent it.
     #[serde(skip_serializing)]
     pub check_in: bool,
+    /// On a `turn_alive`, when the turn still running began.
+    #[serde(skip_serializing)]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// The frame that closes a Desk turn's frames.
@@ -113,6 +116,9 @@ pub const TURN_END: &str = "turn_end";
 
 /// The frame a Desk that connects mid-turn is sent the turn's state in.
 pub const TURN_SNAPSHOT: &str = "turn_snapshot";
+
+/// The frame saying a turn begun at its `since` still runs.
+pub const TURN_ALIVE: &str = "turn_alive";
 
 /// The frame a live Desk turn's card comes in, whenever it changes.
 pub const TURN_PROGRESS: &str = "turn_progress";
@@ -161,6 +167,7 @@ impl BroadcastMessage {
             command: false,
             progress: None,
             check_in: false,
+            since: None,
         }
     }
 
@@ -235,6 +242,7 @@ impl BroadcastMessage {
             command: false,
             progress: None,
             check_in: false,
+            since: None,
         }
     }
 
@@ -272,6 +280,14 @@ impl BroadcastMessage {
             ..Self::silent(session_id, TURN_SNAPSHOT, String::new())
         }
         .stamped(Some(&stamp))
+    }
+
+    /// Build the frame saying `session_id`'s turn begun at `since` still runs.
+    pub fn turn_alive(session_id: impl Into<String>, since: chrono::DateTime<chrono::Utc>) -> Self {
+        Self {
+            since: Some(since),
+            ..Self::silent(session_id, TURN_ALIVE, String::new())
+        }
     }
 
     /// Build the frame carrying a live Desk turn's card to `session_id`'s

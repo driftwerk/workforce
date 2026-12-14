@@ -14,8 +14,8 @@ use uuid::Uuid;
 use workforce_agent::llm::anthropic::CACHE_BREAK_MARKER;
 use workforce_agent::llm::types::{ContentBlock, ImageSource, TokenUsage};
 use workforce_agent::runner::{
-    note_served, scope_turn, InjectedMessage, InjectedUserMessage, ProgressEvent, RunResult,
-    StreamDiscardReason, ToolInvocation, SELF_SERVE_APPROVAL_TIMEOUT,
+    current_progress_tx, note_served, scope_turn, InjectedMessage, InjectedUserMessage,
+    ProgressEvent, RunResult, StreamDiscardReason, ToolInvocation, SELF_SERVE_APPROVAL_TIMEOUT,
 };
 use workforce_agent::tools::approval::TurnApprovals;
 use workforce_agent::turn_journal::TurnJournal;
@@ -24,6 +24,7 @@ use workforce_common::subscription::Served;
 
 use super::conversation::{answered, opening, Conversation, Transcript};
 use super::kept::{transcript_file, Kept, TranscriptKeeper};
+use super::pulse::Pulse;
 use super::round::{continued, drain, Round, RoundEnd, RoundInput};
 use super::{model_id, spec, tools_model, CliKind, Oversight, RouteMiss, ANSWER_RESERVE};
 use crate::claude_code::{ClaudeCodeResult, Completion};
@@ -640,7 +641,14 @@ impl AgentTurnRig {
         let deadline = started + turn.timeout;
         let (ledger, mut inbox) = TurnApprovals::split(inbox, turn.self_serve);
         let _ledger_end = ledger.clone().map(TurnApprovals::end_on_drop);
-        let tools = scope_turn(turn.progress.clone(), ledger, async {
+        let pulse = Pulse::default();
+        let heard = turn
+            .progress
+            .clone()
+            .or_else(current_progress_tx)
+            .map(|sink| pulse.tap(Some(sink)));
+        let watched = heard.is_some().then_some(&pulse);
+        let tools = scope_turn(heard, ledger, async {
             RoundTools::bind(
                 service,
                 &turn.principal,
@@ -728,6 +736,7 @@ impl AgentTurnRig {
                 sandbox,
                 instructions,
                 tools: tools.as_ref(),
+                pulse: watched,
                 transcript: &transcript,
                 pinned_effort: conversation.and_then(|c| c.session.claude_chat_effort()),
                 data_dir: &self.data_dir,
