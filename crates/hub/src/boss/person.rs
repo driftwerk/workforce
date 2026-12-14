@@ -14,7 +14,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{MessageRole, SessionMessage, SessionStore, TranscriptEntry};
 use workforce_common::trust::TrustLevel;
 
-use super::store::{Conversation, NewNotice, Notice, NoticeKind};
+use super::store::{Conversation, NewNotice, NoticeKind};
 use super::{conversation, notices, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
@@ -331,10 +331,10 @@ pub(super) fn row_id(conversation: Uuid, id: &str) -> String {
     Uuid::new_v5(&conversation, id.as_bytes()).to_string()
 }
 
-/// The thread of the DM the person's words notice `n` holds were said in,
-/// if any.
-pub(crate) fn thread_of(n: &Notice) -> Option<String> {
-    Via::of_dedupe(&n.notice.dedupe)
+/// The thread of the DM the person's words whose notice is keyed `dedupe`
+/// were said in, if any.
+pub(crate) fn thread_of(dedupe: &str) -> Option<String> {
+    Via::of_dedupe(dedupe)
         .and_then(|(via, _)| via.thread())
         .map(str::to_string)
 }

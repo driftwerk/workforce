@@ -52,6 +52,9 @@ struct Fake {
     followed: Mutex<Vec<String>>,
     said: Mutex<Vec<String>>,
     told: Mutex<Vec<String>>,
+    /// The threads of the DM what was said, and told, went to.
+    said_in: Mutex<Vec<Option<String>>>,
+    told_in: Mutex<Vec<Option<String>>>,
     context: Mutex<Value>,
     kept: Mutex<Option<Value>>,
     held: Mutex<bool>,
@@ -87,6 +90,8 @@ impl Fake {
             followed: Mutex::default(),
             said: Mutex::default(),
             told: Mutex::default(),
+            said_in: Mutex::default(),
+            told_in: Mutex::default(),
             context: Mutex::new(json!({ "transcript": 1, "compactions": 0 })),
             kept: Mutex::default(),
             held: Mutex::new(false),
@@ -212,6 +217,7 @@ impl Hands for Fake {
                 Some(Reply {
                     id: format!("reply-{}", turn.id()),
                     text: "Here they are, by theme.".into(),
+                    thread: turn.thread(),
                 }),
             ),
             Turn::Unsaid => kept(Closing::Unsaid, None),
@@ -242,12 +248,14 @@ impl Hands for Fake {
         self.mid_run
     }
 
-    async fn say(&self, _: &Conversation, text: String) {
+    async fn say(&self, _: &Conversation, text: String, thread: Option<String>) {
         self.said.lock().push(text);
+        self.said_in.lock().push(thread);
     }
 
     async fn told(&self, _: &Conversation, reply: &Reply) {
         self.told.lock().push(reply.id.clone());
+        self.told_in.lock().push(reply.thread.clone());
     }
 
     async fn compact(&self, _: &Conversation) {
@@ -956,6 +964,52 @@ pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_fin
     }
 }
 
+/// The person's words to `c`, their notice keyed `dedupe`.
+async fn person(store: &dyn BossStore, c: &Conversation, dedupe: &str, words: &str) {
+    store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: dedupe.into(),
+            text: words.into(),
+            at: Utc::now(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Words the person wrote in a thread of the DM are answered there: the
+/// closing words of the turn given them, the turn given to answer them
+/// when that one said nothing, and that it didn't finish.
+pub(super) async fn what_answers_words_written_in_a_thread_goes_to_that_thread(
+    store: Arc<dyn BossStore>,
+) {
+    let thread = Some("p-1".to_string());
+    for (script, told, said) in [
+        (vec![Turn::Told], vec![thread.clone()], vec![]),
+        (vec![Turn::Unsaid, Turn::Told], vec![thread.clone()], vec![]),
+        (
+            vec![Turn::Unsaid, Turn::Unsaid],
+            vec![],
+            vec![thread.clone()],
+        ),
+    ] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, script);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, "dm:m0", "Categorise the todo tickets.").await;
+        person(store.as_ref(), &c, "thread:p-1:m1", "Only the open ones.").await;
+        r.woken(c.id).await.unwrap();
+
+        assert_eq!(*fake.told_in.lock(), told);
+        assert_eq!(*fake.said_in.lock(), said);
+    }
+}
+
 pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more(
     store: Arc<dyn BossStore>,
 ) {
@@ -985,6 +1039,7 @@ contract!(
     a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,
     a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish,
     an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more,
+    what_answers_words_written_in_a_thread_goes_to_that_thread,
     an_idle_conversation_compacts_apart_from_the_turns_that_come_meanwhile,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,

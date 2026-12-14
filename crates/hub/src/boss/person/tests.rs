@@ -198,7 +198,7 @@ async fn answering(
     crate::boss::dm::last_given(bosses.store.as_ref(), c.id, place)
         .await
         .unwrap()
-        .map(|n| thread_of(&n))
+        .map(|n| thread_of(&n.notice.dedupe))
 }
 
 /// Gives the turn of `c` everything pending.

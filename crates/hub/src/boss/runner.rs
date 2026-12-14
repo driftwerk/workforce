@@ -73,8 +73,9 @@ pub(crate) trait Hands: Send + Sync {
     /// Gives `text` to `c`'s own turn running here, known as `external_id`
     /// once taken; whether it went in.
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
-    /// Tells `c`'s person `text`.
-    async fn say(&self, c: &Conversation, text: String);
+    /// Tells `c`'s person `text`, in the thread of its DM `thread` names,
+    /// or the DM.
+    async fn say(&self, c: &Conversation, text: String, thread: Option<String>);
     /// Tells `c`'s person `reply`, a turn's closing words kept in its DM as
     /// its answer to them, wherever they hear the boss.
     async fn told(&self, c: &Conversation, reply: &Reply);
@@ -372,13 +373,15 @@ impl Runner {
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         match &ended {
             Ended::Kept { closing, reply, .. } => {
-                self.closed(c, *closing, reply.as_ref(), gives, work)
+                self.closed(c, &turn, *closing, reply.as_ref(), gives, work)
                     .await?;
                 let after = self.hands.context(c).await?;
                 self.hands.keep_context(c, &after).await?;
                 store.set_reseed(c.id, after != mark).await?;
                 if store.succeeded(c.id).await? >= SAY_FAILING_AT {
-                    self.hands.say(c, "Back: I'm running again.".into()).await;
+                    self.hands
+                        .say(c, "Back: I'm running again.".into(), None)
+                        .await;
                 }
             }
             Ended::Stopped => {
@@ -431,6 +434,7 @@ impl Runner {
     async fn closed(
         &self,
         c: &Conversation,
+        turn: &BossTurn,
         closing: Closing,
         reply: Option<&Reply>,
         gives: &tokio::sync::Mutex<Gives>,
@@ -441,25 +445,25 @@ impl Runner {
             return Ok(());
         }
         let store = self.bosses.store.as_ref();
-        let turn = BossTurn::opened(
+        let again = BossTurn::answering_for(
             super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
-            true,
+            turn,
         );
         let ended = self
-            .ran(c, &super::closing::unanswered(), &turn, gives, work)
+            .ran(c, &super::closing::unanswered(), &again, gives, work)
             .await?;
         match ended {
             Ended::Kept {
                 closing: Closing::Unsaid,
                 ..
-            } => self.unfinished(c).await,
+            } => self.unfinished(c, &again).await,
             Ended::Kept { closing, reply, .. } => self.answered(c, closing, reply.as_ref()).await,
             Ended::Stopped => {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
             }
             Ended::Cut | Ended::Unrun => {}
             Ended::Failed(error) => {
-                self.unfinished(c).await;
+                self.unfinished(c, &again).await;
                 if !matches!(self.hands.before_round(c).await, Ok(Round::Held)) {
                     self.failed(c, &error).await?;
                 }
@@ -480,10 +484,13 @@ impl Runner {
         }
     }
 
-    /// Tells `c`'s person plainly that a turn left their words unanswered.
-    async fn unfinished(&self, c: &Conversation) {
+    /// Tells `c`'s person plainly, where `turn` answers them, that it left
+    /// their words unanswered.
+    async fn unfinished(&self, c: &Conversation, turn: &BossTurn) {
         tracing::warn!(conversation = %c.id, "a boss turn left the person's words unanswered");
-        self.hands.say(c, super::closing::UNFINISHED.into()).await;
+        self.hands
+            .say(c, super::closing::UNFINISHED.into(), turn.thread())
+            .await;
     }
 
     /// Compacts `c`, idle, apart from its turns and from what wakes it, so
@@ -510,7 +517,7 @@ impl Runner {
                 "{}. I'll keep trying; Resume tries again now.",
                 super::state::failing(failures)
             );
-            self.hands.say(c, said).await;
+            self.hands.say(c, said, None).await;
         }
         Ok(())
     }

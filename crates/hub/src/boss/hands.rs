@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::runner::{InjectedMessage, ProgressEvent};
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, TurnEnd};
+use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskScope, DeskTarget, TurnEnd};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
 use workforce_common::session::{CompactionConfig, ReservedContext, Session};
@@ -351,11 +351,24 @@ impl Hands for HubHands {
         }
     }
 
-    async fn say(&self, c: &Conversation, text: String) {
+    async fn say(&self, c: &Conversation, text: String, thread: Option<String>) {
         let Some((_, service, _)) = self.boss(c) else {
             return;
         };
-        if let Err(e) = crate::desk_surface::notice(&service, &c.key.person, text).await {
+        let said = match thread {
+            None => crate::desk_surface::notice(&service, &c.key.person, text)
+                .await
+                .map(drop),
+            Some(_) => crate::desk_surface::deliver(
+                &service,
+                &c.key.person,
+                &super::person::told_target(thread),
+                crate::desk_surface::Delivery::text(DeliveryKind::Notice, text),
+            )
+            .await
+            .map(drop),
+        };
+        if let Err(e) = said {
             tracing::warn!(error = %e, "the boss's word in its DM couldn't be posted");
         }
     }
@@ -364,9 +377,23 @@ impl Hands for HubHands {
         let Some((crew, service, _)) = self.boss(c) else {
             return;
         };
-        let target =
-            DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
-        tell(&service, c, &target, reply).await;
+        match &reply.thread {
+            None => {
+                let target =
+                    DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+                tell(&service, c, &target, reply).await;
+            }
+            Some(thread) => {
+                let delivery =
+                    crate::desk_surface::Delivery::told(&reply.text, Some(c.latest_turn()));
+                let target = super::person::told_target(Some(thread.clone()));
+                if let Err(e) =
+                    crate::desk_surface::deliver(&service, &c.key.person, &target, delivery).await
+                {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's answer didn't reach the person's thread");
+                }
+            }
+        }
         if let Some(Err(why)) =
             super::slack::post(&crew, c, super::slack::Post::Text(&reply.text)).await
         {
@@ -602,7 +629,7 @@ async fn attempt(
                 .get(&session_id)
                 .ok()
                 .flatten()
-                .and_then(|session| Reply::of(&session, turn.id())),
+                .and_then(|session| Reply::of(&session, turn)),
         },
         _ if crate::shutdown::in_progress() => Ended::Cut,
         Ending::Finished(Err(e)) => Ended::Failed(format!("{e:#}")),

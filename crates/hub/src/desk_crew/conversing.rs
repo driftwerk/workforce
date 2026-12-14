@@ -694,7 +694,9 @@ impl CrewHub {
         if let (None, Some(named)) = (&given, place.filter(|p| *p != person::DM)) {
             return Err(format!("Not told: {}", person::unwritten(named)));
         }
-        let thread = given.as_ref().and_then(person::thread_of);
+        let thread = given
+            .as_ref()
+            .and_then(|n| person::thread_of(&n.notice.dedupe));
         let done = match thread {
             Some(_) => "Told the person, in their thread.",
             None => "Told the person.",
