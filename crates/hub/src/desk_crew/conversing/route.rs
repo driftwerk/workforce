@@ -22,10 +22,18 @@ pub(crate) enum Call {
     Act(&'static str, Value),
     /// The sessions in scope, and the person's logins when asked.
     Sessions { logins: bool },
-    /// Words of the boss's own for the person.
-    Tell(String),
-    /// The boss's reaction, an emoji, on the person's message.
-    React(String),
+    /// Words of the boss's own for the person, in the thread of its DM
+    /// named, or the DM ([`crate::boss::person::DM`]).
+    Tell {
+        text: String,
+        thread: Option<String>,
+    },
+    /// The boss's reaction, an emoji, on the person's message, in the
+    /// thread of its DM named, or the DM.
+    React {
+        emoji: String,
+        thread: Option<String>,
+    },
 }
 
 /// A tool, the word in its input that picks the crew call, and the crew
@@ -222,17 +230,19 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             None => Call::Read(find::NAME, input.clone()),
         },
         "crew.ask_person" => Call::Own(items::ASK, input.clone()),
-        "crew.tell_person" => Call::Tell(
-            text(input, "text")
+        "crew.tell_person" => Call::Tell {
+            text: text(input, "text")
                 .ok_or("Say what to tell the person, in text.")?
                 .to_string(),
-        ),
-        "crew.react" => Call::React(
-            text(input, "emoji")
+            thread: text(input, "thread").map(str::to_string),
+        },
+        "crew.react" => Call::React {
+            emoji: text(input, "emoji")
                 .filter(|e| crate::boss::dm::is_emoji(e))
                 .ok_or("Say one emoji to react with, like 👍.")?
                 .to_string(),
-        ),
+            thread: text(input, "thread").map(str::to_string),
+        },
         "crew.preferences" => preference_call(input)?,
         _ => return Err(format!("{tool} isn't one of your tools.")),
     })
@@ -353,6 +363,15 @@ fn classic_only(tool: &str) -> &'static [&'static str] {
     }
 }
 
+/// Where the boss's words to the person go: the thread their words came
+/// from, or the DM.
+fn answered_in() -> (&'static str, Value) {
+    (
+        "thread",
+        json!({ "type": "string", "description": "Where to answer: a thread their words this turn came from, by the id their words name, or dm. By default, where they wrote last" }),
+    )
+}
+
 /// The fields `tool` takes of its own, beyond its crew calls'.
 fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
     let picked = |r: &Routes, about: &str| {
@@ -405,14 +424,20 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "string", "description": "end: the watch, by its id from list" }),
             ),
         ],
-        "crew.tell_person" => vec![(
-            "text",
-            json!({ "type": "string", "description": "What to tell them, in your own words" }),
-        )],
-        "crew.react" => vec![(
-            "emoji",
-            json!({ "type": "string", "description": "One emoji, like 👍" }),
-        )],
+        "crew.tell_person" => vec![
+            (
+                "text",
+                json!({ "type": "string", "description": "What to tell them, in your own words" }),
+            ),
+            answered_in(),
+        ],
+        "crew.react" => vec![
+            (
+                "emoji",
+                json!({ "type": "string", "description": "One emoji, like 👍" }),
+            ),
+            answered_in(),
+        ],
         "crew.preferences" => vec![(
             "of",
             json!({ "type": "string", "enum": ["preferences", "directives", "updates"], "description": "preferences (default), directives, or how and when you update them" }),

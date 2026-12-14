@@ -14,7 +14,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{SessionMessage, SessionStore};
 use workforce_common::trust::TrustLevel;
 
-use super::store::{BossStore, Conversation, NewNotice, NoticeKind};
+use super::store::{Conversation, NewNotice, Notice, NoticeKind};
 use super::{conversation, notices, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
@@ -87,17 +87,44 @@ impl<'a> Via<'a> {
         }
     }
 
-    /// Who the boss reads they are from.
-    fn from(self) -> &'static str {
+    /// The thread of the DM they were said in, if any.
+    pub(crate) fn thread(self) -> Option<&'a str> {
         match self {
-            Self::Desk => "the person",
-            Self::Thread(_) => {
-                "the person, in a thread of your DM, where crew.tell_person answers them"
-            }
-            Self::Slack => "the person, in Slack",
+            Self::Thread(parent) => Some(parent),
+            Self::Desk | Self::Slack => None,
+        }
+    }
+
+    /// Whether they were said where the boss names `place`: a thread of the
+    /// DM by its id, or the DM ([`DM`]), whose Slack thread is another view
+    /// of it.
+    pub(crate) fn said_in(self, place: &str) -> bool {
+        self.thread().map_or(place == DM, |parent| parent == place)
+    }
+
+    /// Who the boss reads they are from.
+    fn from(self) -> String {
+        match self {
+            Self::Desk => "the person".into(),
+            Self::Thread(parent) => format!("the person, in thread {parent} of your DM"),
+            Self::Slack => "the person, in Slack".into(),
         }
     }
 }
+
+/// What a boss names its DM by where it may name one of its threads.
+pub(crate) const DM: &str = "dm";
+
+/// What a boss is told when `place`, where it would answer the person, is
+/// no thread their words this turn came from.
+pub(crate) fn unwritten(place: &str) -> String {
+    format!("they wrote nothing in thread {place} this turn: name the thread their words came from, or {DM}.")
+}
+
+/// What a reply in a thread on a message no longer in the boss's DM is
+/// answered with.
+pub(crate) const NO_PARENT: &str =
+    "That thread's message is no longer in your conversation with your boss, so it wasn't sent: write in the conversation instead.";
 
 /// The person's message to the boss, as Desk or Slack sent it.
 #[derive(Debug, Clone)]
@@ -183,7 +210,7 @@ pub(crate) async fn given(
         match crate::desk_conversations::parent_in_dm(service.sessions.as_ref(), &dm, owner, parent)
         {
             Ok(true) => {}
-            Ok(false) => return None,
+            Ok(false) => return Some(Err(NO_PARENT.into())),
             Err(e) => {
                 tracing::warn!(session = session_id, error = %format!("{e:#}"), "the message the person's thread is on couldn't be read");
                 return Some(Err(UNKEPT.into()));
@@ -258,7 +285,18 @@ pub(crate) async fn take(
     c: &Conversation,
     words: Words<'_>,
 ) -> Result<bool> {
-    let noticed = bosses.store.record(&notice(c.id, &words)).await?.is_some();
+    let on = match words.via {
+        Via::Thread(parent) if parent != words.id => {
+            crate::desk_surface::message_in_chain(sessions, &c.id.to_string(), parent)?
+                .map(|(_, entry)| entry.content)
+        }
+        _ => None,
+    };
+    let noticed = bosses
+        .store
+        .record(&notice(c.id, &words, on.as_deref()))
+        .await?
+        .is_some();
     let via = words.via;
     let shown = super::dm::keep_once_where(sessions, c, via, &row(c.id, words))?.1;
     let new = noticed || shown;
@@ -288,34 +326,42 @@ pub(super) fn row_id(conversation: Uuid, id: &str) -> String {
     Uuid::new_v5(&conversation, id.as_bytes()).to_string()
 }
 
-/// The thread of its DM conversation `conversation`'s running turn answers
-/// in: the one the person's words it was given last were said in, if they
-/// were said in one.
-pub(crate) async fn answering_in(
-    store: &dyn BossStore,
-    conversation: Uuid,
-) -> Result<Option<String>> {
-    Ok(super::dm::last_given(store, conversation)
-        .await?
-        .and_then(|n| match Via::of_dedupe(&n.notice.dedupe) {
-            Some((Via::Thread(parent), _)) => Some(parent.to_string()),
-            _ => None,
-        }))
+/// The thread of the DM the person's words notice `n` holds were said in,
+/// if any.
+pub(crate) fn thread_of(n: &Notice) -> Option<String> {
+    Via::of_dedupe(&n.notice.dedupe)
+        .and_then(|(via, _)| via.thread())
+        .map(str::to_string)
 }
 
 /// The `person` notice of `words` in conversation `conversation`, their
-/// words fenced as theirs.
-fn notice(conversation: Uuid, words: &Words<'_>) -> NewNotice {
+/// words fenced as theirs, after the message of the DM their thread is
+/// `on`, when they wrote in one on another message.
+fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice {
+    let said = notices::quoted_own(words.text, &words.via.from());
     NewNotice {
         conversation,
         kind: NoticeKind::Person,
         source: words.via.source().into(),
         about: None,
         dedupe: words.via.dedupe(&words.id),
-        text: notices::quoted_own(words.text, words.via.from()),
+        text: match on {
+            Some(on) => format!(
+                "{}\n{said}",
+                crate::desk_crew::own(
+                    &super::work::clip(on, ON_SHOWN),
+                    "the message of your DM that thread is on"
+                )
+            ),
+            None => said,
+        },
         at: chrono::Utc::now(),
     }
 }
+
+/// The most characters of the message a thread is on its replies' notices
+/// quote.
+const ON_SHOWN: usize = 300;
 
 #[cfg(test)]
 mod tests;

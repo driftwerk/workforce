@@ -123,13 +123,29 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
     );
     assert_eq!(
         route("crew.tell_person", &json!({ "text": " done " })),
-        Ok(Call::Tell("done".into()))
+        Ok(Call::Tell {
+            text: "done".into(),
+            thread: None
+        })
+    );
+    assert_eq!(
+        route(
+            "crew.tell_person",
+            &json!({ "text": "done", "thread": " t-1 " })
+        ),
+        Ok(Call::Tell {
+            text: "done".into(),
+            thread: Some("t-1".into())
+        })
     );
     for emoji in ["👍", "🙏🏽", "👨‍👩‍👧", "✅", "❤️", "🇬🇧", "1️⃣", "🏴󠁧󠁢󠁳󠁣󠁴󠁿"]
     {
         assert_eq!(
             route("crew.react", &json!({ "emoji": emoji })),
-            Ok(Call::React(emoji.into())),
+            Ok(Call::React {
+                emoji: emoji.into(),
+                thread: None
+            }),
             "{emoji}"
         );
     }

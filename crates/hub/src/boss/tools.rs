@@ -91,13 +91,13 @@ impl BossTool {
                 crew.crew_call(&self.agent, &self.scope, tool, input).await
             }
             Call::Sessions { logins } => crew.crew_sessions(&self.agent, &self.scope, logins).await,
-            Call::Tell(text) => {
+            Call::Tell { text, thread } => {
                 let c = self.conversation().await?;
-                crew.tell_person(&b, &c, &text).await
+                crew.tell_person(&b, &c, &text, thread.as_deref()).await
             }
-            Call::React(emoji) => {
+            Call::React { emoji, thread } => {
                 let c = self.conversation().await?;
-                crew.react(&b, &c, &emoji).await
+                crew.react(&b, &c, &emoji, thread.as_deref()).await
             }
             Call::Act(tool, input) => {
                 // Read first: the person's words given after this are newer
@@ -173,7 +173,7 @@ impl Tool for BossTool {
         match route(self.name, input).ok()? {
             Call::Read(..) | Call::Sessions { .. } => Some(Reach::Reads),
             Call::Own(..) => Some(Reach::Stays),
-            Call::Act(..) | Call::Tell(_) | Call::React(_) => None,
+            Call::Act(..) | Call::Tell { .. } | Call::React { .. } => None,
         }
     }
 }
@@ -191,7 +191,7 @@ fn describe(name: &str) -> &'static str {
         "crew.ticket_edit" => "Change the person's boards: create, edit, move, assign (to a session, an agent or a new session), comment, link or delete a ticket, or create_board. Each with reason.",
         "crew.watch" => "Your background waits: start one on a pull request, a run, a branch or a time (with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
         "crew.ask_person" => "Ask the person something as a card in Desk, with options: their answer comes back to you as a notice. For what only they can decide.",
-        "crew.tell_person" => "Tell the person something in your Desk conversation with them, in your own words (text): what finished, what you decided, what waits on them. Words they wrote in a thread are answered in that thread.",
+        "crew.tell_person" => "Tell the person something in your Desk conversation with them, in your own words (text): what finished, what you decided, what waits on them. Words they wrote in a thread of it are answered there.",
         "crew.react" => "React with one emoji (like 👍) on what the person wrote in this turn: the whole answer to words that need none (thanks, ok, got it), with nothing else said.",
         "crew.github" => "Read GitHub as the person: kind pr (a pull request: state, checks, reviews), run (a workflow run) or branch. It only reads.",
         "crew.machines" => "The person's machines: list them, folders (what is on one, or a repository's checkouts), make_folder, or run a short read-only check (command). Making and running are weighed as acting.",

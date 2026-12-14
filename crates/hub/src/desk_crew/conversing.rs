@@ -31,7 +31,7 @@ use super::tools::{Bound, CrewTool, Prepared};
 use super::CrewHub;
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
-use crate::boss::{newer_word, slack};
+use crate::boss::{newer_word, person, slack};
 
 pub(crate) use route::{plainly, route, schema, Call};
 
@@ -673,30 +673,34 @@ impl CrewHub {
     }
 
     /// Posts `text` to the person of `c`, the boss `b`'s conversation, in
-    /// its own words: in its Desk DM, or in the thread of it the person's
-    /// words this turn answers were said in, then in its Slack thread when
-    /// they have it there.
+    /// its own words: in its Desk DM, or the thread of it `place` names, by
+    /// default the one the person's words this turn answers were said in
+    /// last; then in its Slack thread when they have it there.
     pub(crate) async fn tell_person(
         &self,
         b: &Bound,
         c: &Conversation,
         text: &str,
+        place: Option<&str>,
     ) -> Result<Value, String> {
         const UNTOLD: &str = "Not told: Desk couldn't post it just now; try again in a moment.";
         let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
-        let thread = crate::boss::person::answering_in(bosses.store.as_ref(), c.id)
+        let given = crate::boss::dm::last_given(bosses.store.as_ref(), c.id, place)
             .await
             .map_err(|e| {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "where a boss answers the person couldn't be read");
                 UNTOLD.to_string()
             })?;
+        if let (None, Some(named)) = (&given, place.filter(|p| *p != person::DM)) {
+            return Err(format!("Not told: {}", person::unwritten(named)));
+        }
+        let thread = given.as_ref().and_then(person::thread_of);
         let done = match thread {
             Some(_) => "Told the person, in their thread.",
             None => "Told the person.",
         };
-        let target = DeskTarget::of_turn(&DeskPlace::Dm { thread }, DESK_CHANNEL, None, false);
         let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()));
-        crate::desk_surface::deliver(&b.service, &c.key.person, &target, delivery)
+        crate::desk_surface::deliver(&b.service, &c.key.person, &in_dm(thread), delivery)
             .await
             .map_err(|e| {
                 tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
@@ -707,18 +711,20 @@ impl CrewHub {
     }
 
     /// Reacts with `emoji` on the person's message the boss `b`'s
-    /// conversation `c` was given in this turn, where they wrote it in its
-    /// Desk DM: the answer to words that need none in return.
+    /// conversation `c` was given in this turn, where `place` names or last,
+    /// where they wrote it in its Desk DM: the answer to words that need
+    /// none in return.
     pub(crate) async fn react(
         &self,
         b: &Bound,
         c: &Conversation,
         emoji: &str,
+        place: Option<&str>,
     ) -> Result<Value, String> {
         use crate::boss::dm::Reacted;
         let bosses = self.bosses().ok_or("Not reacted: Desk is not running.")?;
         let sessions = b.service.sessions.as_ref();
-        let reacted = crate::boss::dm::react(bosses.store.as_ref(), sessions, c, emoji)
+        let reacted = crate::boss::dm::react(bosses.store.as_ref(), sessions, c, emoji, place)
             .await
             .map_err(|e| {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reaction wasn't kept");
@@ -731,8 +737,6 @@ impl CrewHub {
                 session,
                 thread,
             } => {
-                let target =
-                    DeskTarget::of_turn(&DeskPlace::Dm { thread }, DESK_CHANNEL, None, false);
                 let delivered = crate::desk_surface::Delivered {
                     session_id: session,
                     message_id: row.id,
@@ -740,7 +744,7 @@ impl CrewHub {
                 crate::desk_surface::signal(
                     (&b.service).into(),
                     &c.key.person,
-                    &target,
+                    &in_dm(thread),
                     &delivered,
                     DeliveryKind::Update,
                 )
@@ -748,7 +752,10 @@ impl CrewHub {
             }
             Reacted::Kept { new: false, .. } => {}
             Reacted::NothingGiven => {
-                return Err("Not reacted: the person wrote nothing in this turn to react to.".into())
+                return Err(match place.filter(|p| *p != person::DM) {
+                    Some(named) => format!("Not reacted: {}", person::unwritten(named)),
+                    None => "Not reacted: the person wrote nothing in this turn to react to.".into(),
+                })
             }
             Reacted::InSlack => {
                 return Err("Not reacted: they wrote in Slack, which shows no reaction; answer them with crew.tell_person.".into())
@@ -983,6 +990,12 @@ pub(crate) fn delivered(
             false => queued("is mid-turn; it gets this when this turn ends (or now, if you send it urgent)"),
         },
     }
+}
+
+/// Where a boss's words to its person go in Desk: their DM, or its
+/// `thread`.
+fn in_dm(thread: Option<String>) -> DeskTarget {
+    DeskTarget::of_turn(&DeskPlace::Dm { thread }, DESK_CHANNEL, None, false)
 }
 
 #[cfg(test)]

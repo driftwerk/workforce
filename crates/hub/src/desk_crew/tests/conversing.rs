@@ -1034,6 +1034,136 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
     .await;
 }
 
+/// With "Always reply in a thread", the person's message starts the thread
+/// on itself: kept in the DM as its parent, out of the model's history, it
+/// is the conversation's once, answered in its thread; a reply in a thread
+/// on a message no longer in the DM is refused, never run on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_there() {
+    use crate::boss::runner::Hands as _;
+    use workforce_common::channels::desk::{dm_thread_channel, DeskTurn, DeskTurnContext};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "hand_out_work = true"),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let hands = crate::boss::hands::HubHands::new(&crew, crew.bosses().unwrap().clone());
+        hands.ready().await;
+        let c = store
+            .find(&BossKey::main("desk", PERSON))
+            .await
+            .unwrap()
+            .expect("made when readied");
+        let asked = "What's left on the release?";
+        calls_tool_once(
+            &llm,
+            asked,
+            "crew_tell_person",
+            json!({ "text": "Two tickets: the login fix and the docs." }),
+        )
+        .await;
+        let give = |parent: Uuid, message: Uuid, starts_thread: bool| {
+            let channel = dm_thread_channel(&parent.to_string());
+            let thread = overseer
+                .sessions
+                .get_or_create(&channel, PERSON, "desk")
+                .unwrap();
+            let turn = DeskTurn {
+                message: Some(message),
+                starts_thread,
+                ..DeskTurn::legacy(&channel).unwrap()
+            };
+            let context = DeskTurnContext::new(turn, &channel, None, false, None, "r-1".into());
+            let (crew, overseer) = (&crew, &overseer);
+            async move {
+                let words = crate::boss::person::Words {
+                    id: message.to_string(),
+                    text: asked,
+                    shown: asked,
+                    mark: context.turn.mark(),
+                    trust: None,
+                    via: crate::boss::person::Via::desk(&context.turn.place),
+                };
+                crate::boss::person::given(
+                    &crew.state,
+                    overseer,
+                    &thread.id,
+                    PERSON,
+                    &context,
+                    words,
+                    false,
+                )
+                .await
+            }
+        };
+
+        let started = Uuid::new_v4();
+        assert_eq!(give(started, started, true).await, Some(Ok(())));
+        assert_eq!(
+            give(started, started, true).await,
+            Some(Ok(())),
+            "sent again"
+        );
+
+        let parent = started.to_string();
+        let in_dm = overseer.sessions.get(&c.id.to_string()).unwrap().unwrap();
+        let kept: Vec<_> = in_dm.messages.iter().filter(|m| m.id == parent).collect();
+        assert_eq!(kept.len(), 1, "kept once in the DM, as the thread's parent");
+        let mark = kept[0].desk.as_ref().unwrap();
+        assert!(mark.starts_thread && !kept[0].is_replayed(), "{mark:?}");
+        let channel = dm_thread_channel(&parent);
+        let notices = store
+            .person_words(c.id, chrono::Utc::now() - chrono::Duration::days(1))
+            .await
+            .unwrap();
+        assert_eq!(notices.len(), 1, "given once: {notices:?}");
+        let answered = eventually("its answer in the thread", async || {
+            overseer
+                .sessions
+                .find(&channel, PERSON)
+                .unwrap()
+                .map(|s| s.messages)
+                .filter(|m| {
+                    m.iter()
+                        .any(|m| m.content == "Two tickets: the login fix and the docs.")
+                })
+        })
+        .await;
+        assert_eq!(
+            answered
+                .iter()
+                .filter(|m| m.external_id.as_deref() == Some(parent.as_str()))
+                .count(),
+            1,
+            "its row in the thread, which Desk shows in the DM alone"
+        );
+
+        assert_eq!(
+            give(Uuid::new_v4(), Uuid::new_v4(), false).await,
+            Some(Err(crate::boss::person::NO_PARENT.to_string())),
+            "a thread on no message of the DM"
+        );
+        assert_eq!(
+            store
+                .person_words(c.id, chrono::Utc::now() - chrono::Duration::days(1))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    })
+    .await;
+}
+
 /// The item id in what `crew.ask_person` said.
 fn item_of(said: &Value) -> Uuid {
     let said = said.as_str().unwrap();

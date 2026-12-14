@@ -152,10 +152,12 @@ pub(crate) enum Reacted {
 }
 
 /// The person's words conversation `conversation`'s running turn was given
-/// last.
+/// last where the boss names `place` ([`Via::said_in`]), or anywhere when
+/// it names none.
 pub(crate) async fn last_given(
     store: &dyn BossStore,
     conversation: Uuid,
+    place: Option<&str>,
 ) -> Result<Option<Notice>> {
     let since = store.now().await? - GIVEN_WITHIN;
     Ok(store
@@ -163,37 +165,44 @@ pub(crate) async fn last_given(
         .await?
         .into_iter()
         .filter(|n| n.notice.kind == NoticeKind::Person && n.state == NoticeState::Given)
+        .filter(|n| {
+            place.is_none_or(|place| {
+                Via::of_dedupe(&n.notice.dedupe).is_some_and(|(via, _)| via.said_in(place))
+            })
+        })
         .max_by_key(|n| n.seq))
 }
 
 /// Keeps `emoji`, the boss's reaction, on the person's message `c`'s
-/// running turn was given last, where they wrote it in its DM.
+/// running turn was given last where `place` names, or anywhere: in its DM,
+/// or the thread of it they wrote it in. A message that started its thread
+/// is shown in the DM, so it is reacted to there.
 pub(crate) async fn react(
     store: &dyn BossStore,
     sessions: &dyn SessionStore,
     c: &Conversation,
     emoji: &str,
+    place: Option<&str>,
 ) -> Result<Reacted> {
-    let given = last_given(store, c.id).await?;
+    let given = last_given(store, c.id, place).await?;
     let Some((via, id)) = given
         .as_ref()
         .and_then(|n| Via::of_dedupe(&n.notice.dedupe))
     else {
         return Ok(Reacted::NothingGiven);
     };
-    if via == Via::Slack {
-        return Ok(Reacted::InSlack);
-    }
-    let reaction = reaction(c.id, &row_id(c.id, id), emoji);
+    let (via, on) = match via {
+        Via::Slack => return Ok(Reacted::InSlack),
+        Via::Thread(parent) if parent == id => (Via::Desk, parent.to_string()),
+        Via::Thread(_) | Via::Desk => (via, row_id(c.id, id)),
+    };
+    let reaction = reaction(c.id, &on, emoji);
     let (session, new) = keep_once_where(sessions, c, via, &reaction)?;
     Ok(Reacted::Kept {
         row: Box::new(reaction),
         new,
         session,
-        thread: match via {
-            Via::Thread(parent) => Some(parent.to_string()),
-            Via::Desk | Via::Slack => None,
-        },
+        thread: via.thread().map(str::to_string),
     })
 }
 

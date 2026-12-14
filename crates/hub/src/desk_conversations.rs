@@ -706,7 +706,13 @@ fn threads_of(
             workforce_desk::conversations::PAGE_MAX,
         )?;
         let working = running(&head.id);
-        let Some(last) = page.messages.last() else {
+        // A boss's reaction is on a reply, never one.
+        let replies: Vec<_> = page
+            .messages
+            .iter()
+            .filter(|m| m.mark.as_ref().is_none_or(|d| d.reacts_to.is_none()))
+            .collect();
+        let Some(last) = replies.last() else {
             // A thread its parent started shows no replies until its first
             // turn answers; it is listed while that turn runs.
             if working {
@@ -721,14 +727,14 @@ fn threads_of(
             continue;
         };
         let mut authors = Vec::new();
-        for said in &page.messages {
+        for said in &replies {
             if !authors.contains(&said.from) {
                 authors.push(said.from);
             }
         }
         threads.push(Thread {
             parent: parent.to_string(),
-            replies: page.messages.len(),
+            replies: replies.len(),
             last_at: last.at,
             authors,
             working,
@@ -1255,8 +1261,16 @@ mod tests {
         store.append_to_archive(&dm.id, &dm.messages[0]).unwrap();
         let channel = workforce_core::desk::dm_thread_channel(&parent);
         let mut thread = store.get_or_create(&channel, ME, "scout").unwrap();
-        thread.add_user_message("the first one", None);
+        let reply = thread.add_user_message("the first one", None);
         thread.add_assistant_message("done", 1);
+        thread.messages.push(SessionMessage {
+            role: MessageRole::Assistant,
+            desk: Some(workforce_core::desk::DeskMark {
+                reacts_to: Some(reply),
+                ..Default::default()
+            }),
+            ..SessionMessage::user("👍", None, None, None)
+        });
         store.save(&thread).unwrap();
         for m in &thread.messages {
             store.append_to_archive(&thread.id, m).unwrap();
@@ -1283,7 +1297,8 @@ mod tests {
         let one = &listed.threads[0];
         assert_eq!(
             (one.parent.as_str(), one.replies, one.working),
-            (parent.as_str(), 2, true)
+            (parent.as_str(), 2, true),
+            "a reaction is no reply"
         );
         assert_eq!(one.authors, [Author::User, Author::Agent]);
         assert!(!threads_of(&store, &scout(), ME, |_| false).unwrap().threads[0].working);
@@ -1312,7 +1327,7 @@ mod tests {
         assert!(head.messages.iter().any(|m| m.id == copied.id));
         // The thread's own conversation is untouched.
         let own = page(&store, &scout(), ME, &channel, Cursor::Newest, 10).unwrap();
-        assert_eq!(own.messages.len(), 2);
+        assert_eq!(own.messages.len(), 3);
 
         // A parent found once is remembered, until it is deleted.
         let remembered = || {
