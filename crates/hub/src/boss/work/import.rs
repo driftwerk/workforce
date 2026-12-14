@@ -16,15 +16,16 @@ use workforce_desk::open_item::{OpenItem, OpenKind, OpenState};
 use workforce_desk::plan::PlanState;
 use workforce_desk::{Desk, PlanDetail};
 
-use super::{blank, clip, TEXT_MAX, TITLE_MAX, WAITS_MAX};
+use super::{beyond_title, blank, clip, first_line, TEXT_MAX, WAITS_MAX};
 use crate::boss::store::{BossStore, Conversation, Holder, ItemKind, ItemState, WorkItem};
 
-/// What a classic boss still owes.
+/// What a classic boss still owes, and the sessions Desk has open.
 #[derive(Debug, Clone, Default)]
 pub struct Classic {
     pub open: Vec<OpenItem>,
     pub plans: Vec<PlanDetail>,
     pub assignments: Vec<Assignment>,
+    pub sessions: HashSet<Uuid>,
 }
 
 impl Classic {
@@ -48,25 +49,9 @@ impl Classic {
             open: store.items_not_closed(Some(agent)).await?,
             plans: futures::future::try_join_all(plans.iter().map(|p| desk.plan(p.id))).await?,
             assignments: store.assignments_live_of(agent).await?,
+            sessions: desk.list().into_iter().map(|v| v.id).collect(),
         })
     }
-}
-
-/// A title from `text`: its first line with words on it.
-fn first_line(text: &str) -> String {
-    clip(
-        text.lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("(no words)"),
-        TITLE_MAX,
-    )
-}
-
-/// `text` whole, when its title doesn't say all of it.
-fn beyond_title(text: &str) -> Option<String> {
-    (text.trim().lines().count() > 1 || text.trim().chars().count() > TITLE_MAX)
-        .then(|| text.to_string())
 }
 
 fn detail(parts: impl IntoIterator<Item = Option<String>>) -> String {
@@ -261,14 +246,17 @@ fn of_plan(conversation: Uuid, plan: &PlanDetail, now: DateTime<Utc>) -> Vec<Wor
 }
 
 /// An order a session holds, under the person's order it serves, or else
-/// under the task its session holds.
+/// under the task its session holds; closed upstream when its session on
+/// this Desk, one of `sessions`, was closed.
 fn of_assignment(
     conversation: Uuid,
     a: &Assignment,
     parents: &HashMap<String, Uuid>,
     held: &HashMap<Uuid, Uuid>,
+    sessions: &HashSet<Uuid>,
     now: DateTime<Utc>,
 ) -> WorkItem {
+    let closed = a.machine.is_none() && !sessions.contains(&a.session);
     let base = item(
         conversation,
         format!("assignment:{}", a.id),
@@ -292,12 +280,16 @@ fn of_assignment(
             a.machine.as_ref().map(|m| format!("On the machine {m}.")),
         ]),
         state: match a.state {
+            _ if closed => ItemState::Dropped,
             AssignmentState::Held => ItemState::Waiting,
             _ => ItemState::Doing,
         },
         holder: Holder::Session(a.session),
-        waits_on: (a.state == AssignmentState::Held)
+        waits_on: (a.state == AssignmentState::Held && !closed)
             .then(|| "its session's old holder to stand down".to_string()),
+        evidence: closed
+            .then(|| "Closed upstream: its session was closed before this list began.".into()),
+        done_at: closed.then_some(now),
         ..base
     }
 }
@@ -331,7 +323,7 @@ pub fn work_of(conversation: Uuid, classic: &Classic, now: DateTime<Utc>) -> Vec
     let orders = classic
         .assignments
         .iter()
-        .map(|a| of_assignment(conversation, a, &parents, &held, now))
+        .map(|a| of_assignment(conversation, a, &parents, &held, &classic.sessions, now))
         .collect::<Vec<_>>();
     let mut top = 0..;
     owed.into_iter()
@@ -347,8 +339,9 @@ pub fn work_of(conversation: Uuid, classic: &Classic, now: DateTime<Utc>) -> Vec
 }
 
 /// Brings `classic` onto `conversation`'s work list, unless it was
-/// imported already, and owes the list whole to its next round when it
-/// brought anything; how many items it brought. Marking the conversation
+/// imported already, what went stale archived as it comes, and owes the
+/// list whole to its next round when it brought anything; how many items
+/// it brought. Marking the conversation
 /// imported is its creator's, once everything classic is brought over.
 pub async fn import(
     store: &dyn BossStore,
@@ -369,16 +362,20 @@ pub async fn import(
         .into_iter()
         .filter(|i| i.source.as_ref().is_none_or(|s| !kept.contains(s)))
         .collect();
+    let archived: HashMap<Uuid, WorkItem> = super::stale::archived(&new, Some(now), now)
+        .into_iter()
+        .map(|i| (i.id, i))
+        .collect();
     for item in &new {
-        store.add_item(item).await?;
+        store
+            .add_item(archived.get(&item.id).unwrap_or(item))
+            .await?;
     }
-    let open = new.iter().filter(|i| i.state.is_open()).count();
-    if open > super::OPEN_MAX {
-        tracing::warn!(
+    if !archived.is_empty() {
+        tracing::info!(
             conversation = %conversation.id,
-            open,
-            most = super::OPEN_MAX,
-            "more open items were brought from classic than a work list takes; the boss can add no more until some close"
+            archived = archived.len(),
+            "stale items from classic were archived as they were brought over"
         );
     }
     if !new.is_empty() {

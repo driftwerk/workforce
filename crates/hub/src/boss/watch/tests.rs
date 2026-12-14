@@ -514,6 +514,8 @@ async fn a_watch_is_for_one_of_its_own_work_items_and_at_most_fifty_are_open() {
         due_told_at: None,
         evidence: None,
         source: None,
+        carries: 0,
+        carry_at: None,
         created_at: now,
         updated_at: now,
         done_at: None,

@@ -7,7 +7,7 @@ use workforce_agent::runner::CURRENT_SESSION_ID;
 use workforce_agent::tools::{Tool, ToolResult};
 
 use super::*;
-use crate::boss::store::{MemoryBossStore, NoticeState};
+use crate::boss::store::{MemoryBossStore, Notice, NoticeState, PauseWhy};
 use crate::boss::BossKey;
 
 async fn conversation(store: &dyn BossStore) -> Conversation {
@@ -527,6 +527,417 @@ pub(super) async fn a_due_item_comes_back_once(store: Arc<dyn BossStore>) {
     );
 }
 
+/// The person's words to `c`, as their DM gives them, given to a turn.
+async fn asked(store: &dyn BossStore, c: &Conversation, id: &str, words: &str) -> WorkItem {
+    let seq = store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("dm:{id}"),
+            text: words.into(),
+            at: Utc::now().trunc_subsecs(6),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let given = store.pending(c.id, 40).await.unwrap();
+    let given: Vec<Notice> = given.into_iter().filter(|n| n.seq == seq).collect();
+    asks::track(store, &given).await.unwrap();
+    asks::track(store, &given).await.unwrap();
+    store
+        .item(asks::ask_id(c.id, &format!("dm:{id}")))
+        .await
+        .unwrap()
+        .expect("their words are an ask on the list")
+}
+
+/// The 14 Dec shape: the person asks for a clean-up and the boss's turn
+/// ends with it open and nothing it waits on.
+pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
+    store: Arc<dyn BossStore>,
+) {
+    let c = conversation(store.as_ref()).await;
+    let ask = asked(
+        store.as_ref(),
+        &c,
+        "m1",
+        "ok cancel ACM-464\nand close duplicates and stale ones after checking",
+    )
+    .await;
+    assert_eq!(
+        (ask.kind, ask.state, &ask.holder, ask.title.as_str()),
+        (
+            ItemKind::Ask,
+            ItemState::Open,
+            &Holder::Boss,
+            "ok cancel ACM-464"
+        )
+    );
+    assert!(ask.detail.contains("close duplicates"), "{}", ask.detail);
+    assert_eq!(
+        store.items(c.id, false).await.unwrap().len(),
+        1,
+        "one ask however often its words are given"
+    );
+
+    let mut times_back = 0;
+    loop {
+        let stuck = asks::after_turn(store.as_ref(), &c).await.unwrap();
+        let ask = store.item(ask.id).await.unwrap().unwrap();
+        if times_back == asks::CARRIES_MAX {
+            assert_eq!(stuck.len(), 1);
+            assert_eq!(
+                (ask.state, &ask.holder, ask.carry_at),
+                (ItemState::Waiting, &Holder::Person, None)
+            );
+            assert!(asks::stuck(&ask).contains("“ok cancel ACM-464”"));
+            break;
+        }
+        assert!(stuck.is_empty());
+        let owed = ask.carry_at.expect("owed back to the boss");
+        let wait = owed - store.now().await.unwrap();
+        assert!(
+            wait > Duration::minutes(4_i64.pow(times_back as u32)) - Duration::seconds(5),
+            "further apart each time: {wait}"
+        );
+        assert!(
+            asks::after_turn(store.as_ref(), &c)
+                .await
+                .unwrap()
+                .is_empty()
+                && store.item(ask.id).await.unwrap().unwrap().carry_at == Some(owed),
+            "a turn that ends meanwhile leaves its time as it is"
+        );
+        store.fire_carry(ask.id, owed, None).await.unwrap();
+        store
+            .carry(ask.id, Utc::now().trunc_subsecs(6) - Duration::seconds(1))
+            .await
+            .unwrap();
+        let (one, two) = tokio::join!(told_carried(&store), told_carried(&store));
+        let told: Vec<(Uuid, i64)> = one.into_iter().chain(two).collect();
+        assert_eq!(told.len(), 1, "once, however many sweep: {told:?}");
+        times_back += 1;
+        let back = store.pending(c.id, 40).await.unwrap();
+        let back = back.last().unwrap();
+        assert_eq!(
+            (back.notice.kind, back.notice.about.clone()),
+            (NoticeKind::CarryOn, Some(format!("item:{}", ask.id)))
+        );
+        assert!(
+            back.notice.text.contains("ok cancel ACM-464")
+                && back.notice.text.contains("close duplicates")
+                && back.notice.text.contains(&format!("Time {times_back} of")),
+            "{}",
+            back.notice.text
+        );
+    }
+    assert!(
+        asks::after_turn(store.as_ref(), &c)
+            .await
+            .unwrap()
+            .is_empty(),
+        "told once: it waits on the person now"
+    );
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": handle(ask.id), "state": "doing", "holder": "boss", "waits_on": null }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    assert!(
+        asks::after_turn(store.as_ref(), &c)
+            .await
+            .unwrap()
+            .is_empty(),
+        "taken back by the boss, it is never said stuck again at once"
+    );
+    let afresh = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(afresh.carries, 0);
+    let owed = afresh.carry_at.expect("it comes back afresh");
+    assert!(owed - store.now().await.unwrap() <= Duration::minutes(1));
+    store.fire_carry(ask.id, owed, None).await.unwrap();
+
+    store
+        .carry(ask.id, Utc::now().trunc_subsecs(6) - Duration::seconds(1))
+        .await
+        .unwrap();
+    store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
+    assert!(
+        told_carried(&store).await.is_empty(),
+        "a paused conversation is carried nothing"
+    );
+    store.resume(c.id, &[PauseWhy::Stop]).await.unwrap();
+    assert_eq!(
+        told_carried(&store).await.len(),
+        1,
+        "it comes back once the pause is lifted"
+    );
+
+    let thanks = asked(store.as_ref(), &c, "m2", "thanks").await;
+    store
+        .carry(
+            thanks.id,
+            Utc::now().trunc_subsecs(6) - Duration::seconds(1),
+        )
+        .await
+        .unwrap();
+    asks::answered(store.as_ref(), c.id, "dm:m2", "Reacted 👍")
+        .await
+        .unwrap();
+    assert!(
+        told_carried(&store).await.is_empty(),
+        "an ask answered before its time is let be"
+    );
+    let thanks = store.item(thanks.id).await.unwrap().unwrap();
+    assert_eq!(
+        (thanks.state, thanks.carries, thanks.carry_at),
+        (ItemState::Done, 0, None)
+    );
+
+    for (id, held) in [
+        (
+            "m3",
+            json!({ "state": "waiting", "waits_on": "ACM-10's review" }),
+        ),
+        (
+            "m4",
+            json!({ "holder": format!("session:{}", Uuid::new_v4()) }),
+        ),
+    ] {
+        let ask = asked(store.as_ref(), &c, id, "fix it").await;
+        let mut input = json!({ "action": "update", "id": handle(ask.id) });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(held.as_object().unwrap().clone());
+        let (ok, said) = call(&store, &c, input).await;
+        assert!(ok, "{said}");
+        asks::after_turn(store.as_ref(), &c).await.unwrap();
+        assert_eq!(
+            store.item(ask.id).await.unwrap().unwrap().carry_at,
+            None,
+            "an ask with what it waits on said never comes back"
+        );
+    }
+}
+
+/// The 14 Dec shape: the boss tells the person its progress and its turn
+/// ends. Only its saying it is done closes their asks.
+pub(super) async fn an_ask_is_closed_only_when_the_boss_says_it_is_done(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let begun = store.begin_turn(c.id).await.unwrap();
+    let turn = crate::boss::newer_word::turn_id(c.id, begun);
+    for (id, words, give) in [
+        ("m1", "is the reporting work finished now?", turn.clone()),
+        ("m2", "and the release?", format!("{turn}:1")),
+        ("m3", "start the Backlog sweep", turn.clone()),
+        ("m4", "from an earlier turn", format!("{turn}0")),
+        ("m5", "review the pull request", turn.clone()),
+    ] {
+        let seq = store
+            .record(&NewNotice {
+                conversation: c.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: format!("dm:{id}"),
+                text: words.into(),
+                at: Utc::now().trunc_subsecs(6),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        store.give(c.id, &[seq], &give).await.unwrap();
+    }
+    let given: Vec<Notice> = store
+        .person_words(c.id, Utc::now() - Duration::hours(1))
+        .await
+        .unwrap();
+    asks::track(store.as_ref(), &given).await.unwrap();
+    let ask = |id: &str| asks::ask_id(c.id, &format!("dm:{id}"));
+    let sweep = store.item(ask("m3")).await.unwrap().unwrap();
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Doing,
+            ..sweep
+        })
+        .await
+        .unwrap();
+    let review = store.item(ask("m5")).await.unwrap().unwrap();
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Doing,
+            holder: Holder::Session(Uuid::new_v4()),
+            ..review
+        })
+        .await
+        .unwrap();
+
+    let c = store.conversation(c.id).await.unwrap().unwrap();
+    assert_eq!(
+        asks::told_with(store.as_ref(), &c, "Told the person.".into(), false).await,
+        "Told the person.",
+        "progress closes nothing"
+    );
+    assert!(asks::after_turn(store.as_ref(), &c)
+        .await
+        .unwrap()
+        .is_empty());
+    for (id, owed) in [
+        ("m1", true),
+        ("m2", true),
+        ("m3", true),
+        ("m4", true),
+        ("m5", false),
+    ] {
+        let item = store.item(ask(id)).await.unwrap().unwrap();
+        assert!(item.state.is_open(), "{id}");
+        assert_eq!(
+            item.carry_at.is_some(),
+            owed,
+            "{id}: left open after progress, it comes back unless a session holds it"
+        );
+    }
+
+    let said = asks::told_with(store.as_ref(), &c, "Told the person.".into(), true).await;
+    assert!(
+        said.starts_with("Told the person. Closed as answered: ask ")
+            && [ask("m1"), ask("m2"), ask("m3")]
+                .iter()
+                .all(|id| said.contains(&handle(*id))),
+        "{said}"
+    );
+    for (id, state) in [
+        ("m1", ItemState::Done),
+        ("m2", ItemState::Done),
+        ("m3", ItemState::Done),
+        ("m4", ItemState::Open),
+        ("m5", ItemState::Doing),
+    ] {
+        assert_eq!(
+            store.item(ask(id)).await.unwrap().unwrap().state,
+            state,
+            "{id}: of this turn and held by the boss, of another turn, or a session's"
+        );
+    }
+    assert_eq!(
+        asks::told_with(store.as_ref(), &c, "Told the person.".into(), true).await,
+        "Told the person.",
+        "closed once"
+    );
+}
+
+/// The asks one sweep brings back, skipping nothing.
+async fn told_carried(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
+    asks::tell_carried(store.as_ref(), 10, &HashSet::new())
+        .await
+        .unwrap()
+        .told
+}
+
+/// The turn given to answer the person's words a turn heard and left
+/// unanswered closes their asks when it says it is done, though the words
+/// were given to the turn before it.
+pub(super) async fn the_turn_answering_for_an_unanswered_one_closes_its_asks(
+    store: Arc<dyn BossStore>,
+) {
+    use crate::boss::closing::BossTurn;
+    use crate::boss::newer_word::turn_id;
+    let c = conversation(store.as_ref()).await;
+    let first = turn_id(c.id, store.begin_turn(c.id).await.unwrap());
+    let ask = asked(store.as_ref(), &c, "m1", "is the release out?").await;
+    let given: Vec<i64> = store
+        .person_words(c.id, Utc::now() - Duration::hours(1))
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.seq)
+        .collect();
+    store.give(c.id, &given, &first).await.unwrap();
+    let again = turn_id(c.id, store.begin_turn(c.id).await.unwrap());
+    let c = store.conversation(c.id).await.unwrap().unwrap();
+    assert_eq!(
+        asks::told_with(store.as_ref(), &c, "Told the person.".into(), true).await,
+        "Told the person.",
+        "a turn of its own answers only its own"
+    );
+
+    let unanswered = BossTurn::opened(first, true);
+    let (in_turn, of) = (Arc::clone(&store), c.clone());
+    let said = crate::boss::hands::within_boss_turn(
+        Some(BossTurn::answering_for(again, &unanswered)),
+        async move { asks::told_with(in_turn.as_ref(), &of, "Told the person.".into(), true).await },
+    )
+    .await;
+    assert!(said.contains(&handle(ask.id)), "{said}");
+    assert_eq!(
+        store.item(ask.id).await.unwrap().unwrap().state,
+        ItemState::Done
+    );
+}
+
+/// The 11 Dec shape: the classic boss's 375 open items brought over, past
+/// what a list keeps of the boss's own.
+pub(super) async fn a_full_imported_list_never_blocks_an_ask(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    for n in 0..OPEN_MAX + 175 {
+        store
+            .add_item(&WorkItem {
+                source: Some(format!("open_item:{n}")),
+                ..item(c.id, &format!("classic {n}"), None, n as i32)
+            })
+            .await
+            .unwrap();
+    }
+    let ask = asked(store.as_ref(), &c, "m1", "clean up the Todo board").await;
+    assert!(ask.state.is_open(), "the person's ask is kept");
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "kind": "goal", "title": "Sweep the board", "parent": handle(ask.id), "tasks": [{ "title": "Duplicates" }] }),
+    )
+    .await;
+    assert!(ok && !said.contains("Space is short"), "{said}");
+
+    for n in 2..SPACE_SHORT {
+        store
+            .add_item(&item(c.id, &format!("own {n}"), None, n as i32))
+            .await
+            .unwrap();
+    }
+    let (ok, said) = call(&store, &c, json!({ "action": "add", "title": "one more" })).await;
+    assert!(
+        ok && said.contains(&format!(
+            "Space is short: {} of the {OPEN_MAX}",
+            SPACE_SHORT + 1
+        )),
+        "{said}"
+    );
+    assert!(
+        regiven(&store.items(c.id, false).await.unwrap()).contains("Space is short"),
+        "the index says it too"
+    );
+    for n in SPACE_SHORT + 1..OPEN_MAX {
+        store
+            .add_item(&item(c.id, &format!("own {n}"), None, n as i32))
+            .await
+            .unwrap();
+    }
+    let (ok, said) = call(&store, &c, json!({ "action": "add", "title": "past it" })).await;
+    assert!(
+        !ok && said.contains("at most 200") && said.contains("asks are kept"),
+        "{said}"
+    );
+    let later = asked(store.as_ref(), &c, "m2", "and the Backlog too").await;
+    assert!(
+        later.state.is_open(),
+        "an ask is kept however full the list"
+    );
+}
+
 /// The due notices one sweep records, skipping nothing.
 async fn told_due(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
     tell_due(store.as_ref(), 10, &HashSet::new())
@@ -570,6 +981,110 @@ pub(super) async fn the_list_is_given_again_as_an_index(store: Arc<dyn BossStore
     assert!(
         !block.contains(&handle(a.id)) && !block.contains("Gone") && !block.contains("[done]"),
         "never a closed item: {block}"
+    );
+}
+
+#[test]
+fn what_came_from_classic_and_went_untouched_is_archived_with_why() {
+    let now = Utc::now().trunc_subsecs(6);
+    let c = Uuid::new_v4();
+    let at = |days: i64| now - Duration::days(days);
+    let classic =
+        |source: &str, kind: ItemKind, holder: Holder, parent: Option<Uuid>, created: i64| {
+            WorkItem {
+                kind,
+                holder,
+                state: ItemState::Waiting,
+                source: Some(source.into()),
+                created_at: at(created),
+                updated_at: at(1),
+                ..item(c, source, parent, 0)
+            }
+        };
+    let question = |name: &str, created: i64| {
+        classic(
+            &format!("open_item:{name}"),
+            ItemKind::Ask,
+            Holder::Person,
+            None,
+            created,
+        )
+    };
+    let old_question = question("old question", 30);
+    let fresh_question = question("fresh question", 2);
+    let held_up = question("a question with work under it", 30);
+    let own_under = WorkItem {
+        created_at: at(30),
+        ..item(c, "the boss's own", Some(held_up.id), 1)
+    };
+    let touched = WorkItem {
+        updated_at: now - Duration::hours(1),
+        ..question("touched since", 30)
+    };
+    let done = WorkItem {
+        state: ItemState::Done,
+        ..question("done already", 30)
+    };
+    let checked_later = WorkItem {
+        due_at: Some(now + Duration::days(1)),
+        ..question("a check to come", 30)
+    };
+    let order = classic("open_item:order", ItemKind::Promise, Holder::Boss, None, 30);
+    let plan = classic("plan:1", ItemKind::Goal, Holder::Boss, None, 30);
+    let ticket = classic("ticket:1", ItemKind::Task, Holder::Boss, Some(plan.id), 30);
+    let ask = WorkItem {
+        source: Some("asked:dm:1".into()),
+        kind: ItemKind::Ask,
+        created_at: at(30),
+        updated_at: at(30),
+        ..item(c, "an old ask", None, 0)
+    };
+    let items = [
+        old_question,
+        fresh_question,
+        held_up,
+        own_under,
+        touched,
+        done,
+        checked_later,
+        order,
+        plan,
+        ticket,
+        ask,
+    ];
+
+    let archived = stale::archived(&items, Some(at(1)), now);
+    let sources: Vec<&str> = archived
+        .iter()
+        .filter_map(|i| i.source.as_deref())
+        .collect();
+    assert_eq!(sources, ["open_item:old question"]);
+    assert!(archived.iter().all(|i| {
+        i.state == ItemState::Dropped
+            && i.done_at == Some(now)
+            && i.evidence.as_deref().is_some_and(|e| {
+                e.starts_with("Archived: brought from the classic boss and untouched since")
+            })
+    }));
+
+    let long_after = stale::archived(&items, Some(at(1)), now + Duration::days(7));
+    let long_after: Vec<&str> = long_after
+        .iter()
+        .filter_map(|i| i.source.as_deref())
+        .collect();
+    assert!(
+        long_after.contains(&"open_item:touched since"),
+        "a touched item goes stale from its last touch: {long_after:?}"
+    );
+    for kept in ["open_item:order", "plan:1", "ticket:1", "asked:dm:1"] {
+        assert!(
+            !long_after.contains(&kept),
+            "{kept}: what the person asked for is never archived"
+        );
+    }
+    assert!(
+        stale::archived(&items, None, now).is_empty(),
+        "with no import time, an item's own last change is its touch"
     );
 }
 
@@ -780,7 +1295,11 @@ mod memory {
         a_goal_is_kept_to_its_end,
         what_is_refused_is_said,
         a_due_item_comes_back_once,
-        the_list_is_given_again_as_an_index
+        the_list_is_given_again_as_an_index,
+        an_ask_left_open_comes_back_until_the_person_is_told,
+        an_ask_is_closed_only_when_the_boss_says_it_is_done,
+        the_turn_answering_for_an_unanswered_one_closes_its_asks,
+        a_full_imported_list_never_blocks_an_ask
     );
 }
 
@@ -808,7 +1327,11 @@ mod postgres {
             a_goal_is_kept_to_its_end(Arc::clone(&store)).await;
             what_is_refused_is_said(Arc::clone(&store)).await;
             a_due_item_comes_back_once(Arc::clone(&store)).await;
-            the_list_is_given_again_as_an_index(store).await;
+            the_list_is_given_again_as_an_index(Arc::clone(&store)).await;
+            an_ask_left_open_comes_back_until_the_person_is_told(Arc::clone(&store)).await;
+            an_ask_is_closed_only_when_the_boss_says_it_is_done(Arc::clone(&store)).await;
+            the_turn_answering_for_an_unanswered_one_closes_its_asks(Arc::clone(&store)).await;
+            a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);
         })
         .await;
@@ -950,8 +1473,26 @@ mod postgres {
                 .all(|t| t.ticket.is_some() && t.kind == ItemKind::Task));
             let order = by("Rebase onto main");
             assert_eq!(
-                (order.state, &order.holder),
-                (ItemState::Doing, &Holder::Session(session))
+                (order.state, &order.holder, order.evidence.as_deref()),
+                (
+                    ItemState::Dropped,
+                    &Holder::Session(session),
+                    Some("Closed upstream: its session was closed before this list began.")
+                ),
+                "its session isn't open on Desk"
+            );
+            let open = Classic {
+                sessions: HashSet::from([session]),
+                ..classic.clone()
+            };
+            let held = work_of(c.id, &open, Utc::now())
+                .into_iter()
+                .find(|i| i.title == "Rebase onto main")
+                .unwrap();
+            assert_eq!(
+                (held.state, held.evidence),
+                (ItemState::Doing, None),
+                "an order whose session is open is still owed"
             );
             assert!(!items.iter().any(|i| i.title == "Not this boss's"));
             let c = store.conversation(c.id).await.unwrap().unwrap();

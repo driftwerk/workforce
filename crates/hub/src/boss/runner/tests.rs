@@ -7,7 +7,7 @@ use super::*;
 use crate::boss::bus::LocalBus;
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
-use crate::boss::store::{MemoryBossStore, NewNotice, NoticeKind};
+use crate::boss::store::{Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem};
 use crate::boss::{BossKey, BossStore};
 use workforce_common::work_use::WorkClass;
 
@@ -821,6 +821,134 @@ fn the_wait_doubles_to_its_most() {
     assert_eq!(backoff(30), MOST_BACKOFF);
 }
 
+/// The person's words to `c` in their DM, keyed `id` there.
+async fn person(store: &dyn BossStore, c: &Conversation, id: &str, words: &str) {
+    store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("dm:{id}"),
+            text: words.into(),
+            at: Utc::now(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Makes `c`'s ask of the person's words `dedupe` owed back to the boss
+/// now, as its time having come.
+async fn time_comes(store: &dyn BossStore, c: &Conversation, dedupe: &str) {
+    let ask = store
+        .item(work::asks::ask_id(c.id, dedupe))
+        .await
+        .unwrap()
+        .unwrap();
+    let owed = ask.carry_at.expect("owed back to the boss");
+    store.fire_carry(ask.id, owed, None).await.unwrap();
+    store
+        .carry(ask.id, Utc::now() - chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+}
+
+/// The 14 Dec shape: the person asks for a clean-up, and the boss's turn
+/// ends with it half done. It comes back to the boss, with the person's
+/// words, until it is done, and they never write it again.
+pub(super) async fn an_ask_that_spans_turns_is_finished_without_the_person_repeating_it(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(
+        store.as_ref(),
+        &c,
+        "m1",
+        "clean up the Todo board: close duplicates and stale ones",
+    )
+    .await;
+    r.woken(c.id).await.unwrap();
+    let id = work::asks::ask_id(c.id, "dm:m1");
+    assert!(
+        fake.inputs()[0].contains(&format!(
+            "(On your work list as ask {}.)",
+            &id.to_string()[..8]
+        )),
+        "{}",
+        fake.inputs()[0]
+    );
+
+    time_comes(store.as_ref(), &c, "dm:m1").await;
+    fake.hold();
+    let began = fake.began.notified();
+    r.swept(Duration::ZERO).await.unwrap();
+    began.await;
+    let second = fake.inputs()[1].clone();
+    assert!(
+        second.contains("carry_on") && second.contains("close duplicates and stale ones"),
+        "the boss is given the ask back with their words: {second}"
+    );
+    let ask = store.item(id).await.unwrap().unwrap();
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            evidence: Some("3 duplicates and 2 stale tickets closed".into()),
+            done_at: Some(Utc::now()),
+            ..ask
+        })
+        .await
+        .unwrap();
+    fake.open();
+    until(|| async { store.pending(c.id, 1).await.unwrap().is_empty() && fleet.lock().is_empty() })
+        .await;
+
+    r.swept(Duration::ZERO).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fake.inputs().len(), 2, "done, it never comes back");
+    assert_eq!(store.item(id).await.unwrap().unwrap().carry_at, None);
+    assert!(fake.said.lock().is_empty(), "nothing to tell the person");
+}
+
+/// An ask the boss keeps leaving open is brought back its most times, and
+/// then the person is told, once, that it stalled.
+pub(super) async fn an_ask_the_boss_keeps_leaving_is_said_to_the_person_once(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, "m1", "sweep the Backlog").await;
+    r.woken(c.id).await.unwrap();
+    let id = work::asks::ask_id(c.id, "dm:m1");
+    for time in 1..=work::asks::CARRIES_MAX {
+        time_comes(store.as_ref(), &c, "dm:m1").await;
+        r.swept(Duration::ZERO).await.unwrap();
+        until(|| async {
+            let ask = store.item(id).await.unwrap().unwrap();
+            fake.inputs().len() == time as usize + 1
+                && (ask.carry_at.is_some() || !ask.state.is_open() || ask.holder != Holder::Boss)
+        })
+        .await;
+    }
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!(
+        (ask.state, ask.holder, ask.carries),
+        (ItemState::Waiting, Holder::Person, 0)
+    );
+    let said = fake.said.lock().clone();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("“sweep the Backlog”"), "{said:?}");
+    r.swept(Duration::ZERO).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fake.inputs().len(), work::asks::CARRIES_MAX as usize + 1);
+    assert_eq!(fake.said.lock().len(), 1, "told once");
+}
+
 macro_rules! contract {
     ($($name:ident),+ $(,)?) => {
         mod memory {
@@ -969,7 +1097,7 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
         let fake = Fake::new(&fleet, true, [Turn::Unsaid, second]);
         let r = runner(&store, &fake);
         let c = conversation(store.as_ref()).await;
-        notice(store.as_ref(), &c, "Categorise the todo tickets.").await;
+        person(store.as_ref(), &c, "m1", "Categorise the todo tickets.").await;
         r.woken(c.id).await.unwrap();
 
         assert_eq!(fake.inputs().len(), 2, "one more turn, never a loop");
@@ -977,6 +1105,16 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
         assert!(fake.told.lock().is_empty());
         let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
         assert_eq!(pause.map(|p| p.why), paused);
+        let ask = store
+            .item(work::asks::ask_id(c.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ask.carry_at.is_some(),
+            paused.is_none(),
+            "stopped, it waits on the person rather than coming back"
+        );
     }
 }
 
@@ -1001,4 +1139,6 @@ contract!(
     at_the_limit_a_conversing_boss_keeps_coordinating,
     a_spent_plan_pauses_its_turns_and_is_back_once_at_the_reset,
     a_round_its_limits_cant_weigh_fails_as_a_turn_does,
+    an_ask_that_spans_turns_is_finished_without_the_person_repeating_it,
+    an_ask_the_boss_keeps_leaving_is_said_to_the_person_once,
 );

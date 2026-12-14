@@ -95,6 +95,8 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         due_told_at: None,
         evidence: None,
         source: None,
+        carries: 0,
+        carry_at: None,
         created_at: now,
         updated_at: now,
         done_at: None,
@@ -759,6 +761,96 @@ pub(super) async fn work(store: &dyn BossStore) {
     );
 }
 
+pub(super) async fn carries(store: &dyn BossStore) {
+    let c = conversation(store, &unique("kingsley"), "main").await.id;
+    let ask = store
+        .add_item(&item(c, "Clean up the board", 0))
+        .await
+        .unwrap();
+    let past = exact(Utc::now() - minutes(1));
+    assert!(store.carry(ask.id, past).await.unwrap());
+    assert!(
+        !store.carry(ask.id, exact(Utc::now())).await.unwrap(),
+        "owed once until taken"
+    );
+    let later = store.add_item(&item(c, "Later", 1)).await.unwrap();
+    store
+        .carry(later.id, exact(Utc::now() + minutes(30)))
+        .await
+        .unwrap();
+    let owed = store.carried_items(10).await.unwrap();
+    assert!(owed
+        .iter()
+        .any(|i| i.id == ask.id && i.carry_at == Some(past)));
+    assert!(!owed.iter().any(|i| i.id == later.id), "not yet");
+
+    let back = notice(c, NoticeKind::CarryOn, "carry-1");
+    let seq = store.fire_carry(ask.id, past, Some(&back)).await.unwrap();
+    assert!(seq.is_some());
+    assert_eq!(
+        store.fire_carry(ask.id, past, Some(&back)).await.unwrap(),
+        None,
+        "taken once"
+    );
+    let kept = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!((kept.carries, kept.carry_at), (1, None));
+    assert_eq!(store.pending(c, 10).await.unwrap()[0].seq, seq.unwrap());
+
+    store
+        .save_item(&WorkItem {
+            title: "Clean up the whole board".into(),
+            ..kept.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.item(ask.id).await.unwrap().unwrap().carries,
+        1,
+        "the boss's edits never touch how often it came back"
+    );
+
+    assert!(store.carry(ask.id, past).await.unwrap());
+    assert_eq!(store.fire_carry(ask.id, past, None).await.unwrap(), None);
+    let let_be = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (let_be.carries, let_be.carry_at),
+        (1, None),
+        "let be without a notice, it isn't counted"
+    );
+
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..let_be
+        })
+        .await
+        .unwrap();
+    assert!(
+        !store.carry(ask.id, past).await.unwrap(),
+        "a closed item never comes back"
+    );
+    let elsewhere = conversation(store, &unique("sam"), "main").await.id;
+    let later_at = store
+        .item(later.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .carry_at
+        .unwrap();
+    assert!(
+        store
+            .fire_carry(
+                later.id,
+                later_at,
+                Some(&notice(elsewhere, NoticeKind::CarryOn, "x"))
+            )
+            .await
+            .is_err(),
+        "a notice is its item's conversation's"
+    );
+    assert!(store.pending(elsewhere, 10).await.unwrap().is_empty());
+}
+
 pub(super) async fn transcripts(store: &dyn BossStore) {
     let c = conversation(store, &unique("kingsley"), "main").await.id;
     assert!(store
@@ -1335,6 +1427,7 @@ mod memory {
         asks,
         watches,
         work,
+        carries,
         transcripts,
         people,
         tally,
@@ -1423,6 +1516,7 @@ mod postgres {
         asks,
         watches,
         work,
+        carries,
         transcripts,
         people,
         tally,

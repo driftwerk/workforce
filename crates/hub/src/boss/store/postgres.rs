@@ -283,6 +283,8 @@ fn item_of(row: &Row) -> Result<WorkItem> {
         due_told_at: row.try_get("due_told_at")?,
         evidence: row.try_get("evidence")?,
         source: row.try_get("source")?,
+        carries: row.try_get("carries")?,
+        carry_at: row.try_get("carry_at")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         done_at: row.try_get("done_at")?,
@@ -1156,6 +1158,67 @@ impl BossStore for PostgresBossStore {
             return Err(eyre!("work item {id}'s notice is for another conversation"));
         }
         let seq = record_in(&*tx, notice).await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        self.changed(
+            &format!(
+                "UPDATE work_items SET carry_at = $2 \
+                 WHERE id = $1 AND carry_at IS NULL AND {OPEN_ITEM}"
+            ),
+            &[&id, &at],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
+    async fn uncarry(&self, id: Uuid) -> Result<()> {
+        self.changed(
+            "UPDATE work_items SET carries = 0, carry_at = NULL WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
+        self.many(
+            "SELECT w.* FROM work_items w JOIN conversations c ON c.id = w.conversation \
+             WHERE w.carry_at <= now() AND c.paused_why IS NULL \
+             ORDER BY w.carry_at, w.id LIMIT $1",
+            &[&self::limit(limit)],
+            item_of,
+        )
+        .await
+    }
+
+    async fn fire_carry(
+        &self,
+        id: Uuid,
+        carry_at: DateTime<Utc>,
+        notice: Option<&NewNotice>,
+    ) -> Result<Option<i64>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let Some(taken) = tx
+            .query_opt(
+                "UPDATE work_items SET carry_at = NULL, carries = carries + $3 \
+                 WHERE id = $1 AND carry_at = $2 RETURNING conversation",
+                &[&id, &carry_at, &i32::from(notice.is_some())],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let seq = match notice {
+            Some(notice) if taken.try_get::<_, Uuid>(0)? != notice.conversation => {
+                return Err(eyre!("work item {id}'s notice is for another conversation"))
+            }
+            Some(notice) => record_in(&*tx, notice).await?,
+            None => None,
+        };
         tx.commit().await?;
         Ok(seq)
     }

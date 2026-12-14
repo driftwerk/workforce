@@ -23,8 +23,10 @@ use super::store::{
     BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, NoticeKind, WorkItem,
 };
 
+pub mod asks;
 #[cfg(feature = "postgres")]
 pub(crate) mod import;
+mod stale;
 #[cfg(test)]
 mod tests;
 
@@ -37,8 +39,11 @@ pub const INDEX: &str = "[Your work list's open items by handle, as you keep it 
 /// How the index tells the boss to read an item whole.
 const INDEX_READS: &str = "crew.work list with an item's handle as id reads it whole, with everything under it, closed items too; update, done and drop take its handle as well.";
 
-/// The most items a conversation keeps open: a runaway stop.
+/// The most items the boss itself keeps open: a runaway stop. The person's
+/// asks and what came from the classic boss take none of it.
 pub const OPEN_MAX: usize = 200;
+/// From how many of [`OPEN_MAX`] the boss is told its space is short.
+const SPACE_SHORT: usize = OPEN_MAX * 9 / 10;
 /// The most characters the index of the list given again takes, all told,
 /// and the most a list read takes.
 const INDEX_CHARS: usize = 32_000;
@@ -68,7 +73,7 @@ const CLOSED_SHOWN: usize = 5;
 /// a session holds is shown past it, so the session's tile says so.
 pub const FLOOR_MAX: usize = 250;
 
-const DESCRIPTION: &str = "Your work list: what you owe the person, who holds each piece and what it waits on. It outlives your turns, restarts and compaction, an index of its open items by handle is given back to you after a compaction, and the person sees it on the Floor. Keep it as you decide, not afterwards. add an item (a goal with its tasks in order, a task, an ask of the person, a promise you made), update what changes (its state, holder, ticket, PR, watch, what it waits on, when it is due), done with evidence (the merged PR, the green run, the ticket's column) once you have checked it, drop what is no longer owed, list to read it, or one item whole with everything under it by its handle. Name an item by its handle or its id. due_at brings the item back to you as a notice at that time.";
+const DESCRIPTION: &str = "Your work list: what you owe the person, who holds each piece and what it waits on. Each thing the person writes to you is on it already as an ask, named by its handle where you are given their words. It stays open until you close it (done here, or done: true with crew.tell_person); when the work goes on, hold it with what it waits on; an ask left open with nothing it waits on comes back to you to carry on. It outlives your turns, restarts and compaction, an index of its open items by handle is given back to you after a compaction, and the person sees it on the Floor. Keep it as you decide, not afterwards. add an item (a goal with its tasks in order, a task, an ask, a promise you made), update what changes (its state, holder, ticket, PR, watch, what it waits on, when it is due), done with evidence (the merged PR, the green run, the ticket's column) once you have checked it, drop what is no longer owed, list to read it, or one item whole with everything under it by its handle. Name an item by its handle or its id. due_at brings the item back to you as a notice at that time.";
 
 text_enum!(Act {
     Add => "add",
@@ -307,6 +312,23 @@ pub(super) fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// A title from `text`: its first line with words on it.
+fn first_line(text: &str) -> String {
+    clip(
+        text.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("(no words)"),
+        TITLE_MAX,
+    )
+}
+
+/// `text` whole, when its title doesn't say all of it.
+fn beyond_title(text: &str) -> Option<String> {
+    (text.trim().lines().count() > 1 || text.trim().chars().count() > TITLE_MAX)
+        .then(|| text.to_string())
+}
+
 /// A new open task of the boss's, made at `created_at`.
 pub(crate) fn blank(
     id: Uuid,
@@ -332,6 +354,8 @@ pub(crate) fn blank(
         due_told_at: None,
         evidence: None,
         source: None,
+        carries: 0,
+        carry_at: None,
         created_at,
         updated_at: now,
         done_at: None,
@@ -340,6 +364,35 @@ pub(crate) fn blank(
 
 fn open_count(items: &[WorkItem]) -> usize {
     items.iter().filter(|i| i.state.is_open()).count()
+}
+
+/// How many of `items` the boss itself added are open: what [`OPEN_MAX`]
+/// bounds.
+fn own_open(items: &[WorkItem]) -> usize {
+    items
+        .iter()
+        .filter(|i| i.state.is_open() && i.source.is_none())
+        .count()
+}
+
+/// What the boss is told when its own open items fill [`OPEN_MAX`].
+fn full(own: usize) -> String {
+    format!(
+        "{own} items you added are open, and a list keeps at most {OPEN_MAX} of them: close or \
+         drop what is finished first (crew.work list shows them). The person's asks are kept \
+         however full it is."
+    )
+}
+
+/// What the boss is told when `own` of its own open items leave little
+/// space, if they do.
+fn space(own: usize) -> Option<String> {
+    (own >= SPACE_SHORT).then(|| {
+        format!(
+            "Space is short: {own} of the {OPEN_MAX} places for items you add are taken. Close \
+             or drop what is finished; the person's asks are kept however full it is."
+        )
+    })
 }
 
 fn holder_words(holder: &Holder) -> String {
@@ -654,6 +707,7 @@ pub fn regiven(items: &[WorkItem]) -> String {
                 counted(closed_elsewhere, "closed item")
             )
         }))
+        .chain(space(own_open(items)))
         .collect::<Vec<_>>()
         .join("\n");
     format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
@@ -864,11 +918,9 @@ fn change(
                     item.state.as_str()
                 ));
             }
-            let open = open_count(items);
-            if reopens && open >= OPEN_MAX {
-                return Err(format!(
-                    "{open} items are open, the most a list keeps: close some first."
-                ));
+            let own = own_open(items);
+            if reopens && item.source.is_none() && own >= OPEN_MAX {
+                return Err(full(own));
             }
             let updated = fields.onto(item.clone());
             if reopens || updated.parent != item.parent {
@@ -1024,14 +1076,13 @@ fn add(
             .collect::<Result<_, String>>()?,
         _ => return Err("tasks are a goal's, as a list of items in order.".into()),
     };
-    let open = open_count(items);
-    if open + 1 + tasks.len() > OPEN_MAX {
-        return Err(format!(
-            "{open} items are open; a list keeps at most {OPEN_MAX}: close some first."
-        ));
+    let own = own_open(items);
+    if own + 1 + tasks.len() > OPEN_MAX {
+        return Err(full(own));
     }
     let said = std::iter::once(format!("Added: {}", line(&item)))
         .chain(tasks.iter().map(|t| format!("  - {}", line(t))))
+        .chain(space(own + 1 + tasks.len()))
         .collect::<Vec<_>>()
         .join("\n");
     Ok(Change {
@@ -1122,7 +1173,7 @@ impl Tool for WorkTool {
 
     fn input_schema(&self) -> Value {
         let item = json!({
-            "kind": { "type": "string", "enum": ["goal", "task", "ask", "promise"], "description": "add: task unless said" },
+            "kind": { "type": "string", "enum": ["goal", "task", "ask", "promise"], "description": "add: task unless said; an ask is one of the person's to you, or yours of them" },
             "title": { "type": "string", "description": "What it is, in a few words" },
             "detail": { "type": "string" },
             "parent": { "type": ["string", "null"], "description": "The item it is under, by handle or id: a goal's task" },

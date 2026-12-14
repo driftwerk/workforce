@@ -28,7 +28,7 @@ use super::{work, Bosses};
 /// long a notice waits before the sweep takes it.
 pub(crate) const SWEEP: Duration = Duration::from_secs(30);
 const WAITING: Duration = Duration::from_secs(10);
-/// Due items told per sweep.
+/// Due items, and asks owed back, told per sweep.
 const DUE_PER_SWEEP: usize = 100;
 /// Failed turns in a row before the person is told, and the longest wait
 /// between tries.
@@ -114,8 +114,9 @@ pub(crate) struct Runner {
     /// The conversations this replica runs turns of now, and what the turn
     /// running was given.
     running: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<Gives>>>>,
-    /// Due items whose notice failed to record of late, tried after the rest.
-    due_failing: Mutex<HashSet<Uuid>>,
+    /// Work items whose due or carry-on notice failed to record of late,
+    /// tried after the rest.
+    items_failing: Mutex<HashSet<Uuid>>,
     /// The conversations this replica compacts now.
     compacting: Mutex<HashSet<Uuid>>,
     /// Its hub stopping: no turn begins once it is.
@@ -149,7 +150,7 @@ impl Runner {
             hands,
             bosses,
             running: Mutex::default(),
-            due_failing: Mutex::default(),
+            items_failing: Mutex::default(),
             compacting: Mutex::default(),
             cancel,
         })
@@ -199,8 +200,8 @@ impl Runner {
 
     /// Readies every conversing boss's conversation; looks for what the hub
     /// sees it owed; lifts the pauses whose time came; records the due
-    /// items' notices; and wakes every conversation with notices waiting,
-    /// or held by a turn that was lost.
+    /// items' notices and the asks' owed back to carry on; and wakes every
+    /// conversation with notices waiting, or held by a turn that was lost.
     pub(crate) async fn sweep(self: &Arc<Self>) -> Result<()> {
         self.swept(WAITING).await
     }
@@ -223,10 +224,11 @@ impl Runner {
         for id in self.hands.lifted().await {
             self.wake(id);
         }
-        let skipping = self.due_failing.lock().clone();
+        let skipping = self.items_failing.lock().clone();
         let due = work::tell_due(store, DUE_PER_SWEEP, &skipping).await?;
-        *self.due_failing.lock() = due.failed.into_iter().collect();
-        for (conversation, _) in due.told {
+        let carried = work::asks::tell_carried(store, DUE_PER_SWEEP, &skipping).await?;
+        *self.items_failing.lock() = due.failed.into_iter().chain(carried.failed).collect();
+        for (conversation, _) in due.told.into_iter().chain(carried.told) {
             self.wake(conversation);
         }
         for c in store.waiting(waiting).await? {
@@ -372,13 +374,17 @@ impl Runner {
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         match &ended {
             Ended::Kept { closing, reply, .. } => {
-                self.closed(c, *closing, reply.as_ref(), gives, work)
+                let stopped = self
+                    .closed(c, &turn, *closing, reply.as_ref(), gives, work)
                     .await?;
                 let after = self.hands.context(c).await?;
                 self.hands.keep_context(c, &after).await?;
                 store.set_reseed(c.id, after != mark).await?;
                 if store.succeeded(c.id).await? >= SAY_FAILING_AT {
                     self.hands.say(c, "Back: I'm running again.".into()).await;
+                }
+                if !stopped {
+                    self.carry_on(c).await;
                 }
             }
             Ended::Stopped => {
@@ -428,25 +434,27 @@ impl Runner {
     /// it `closing` closed: its closing words are told them; a turn closed
     /// without a word to them is given one more, to tell them; and when
     /// that one doesn't either, they are told plainly it didn't finish.
+    /// Whether the person stopped that one.
     async fn closed(
         &self,
         c: &Conversation,
+        turn: &BossTurn,
         closing: Closing,
         reply: Option<&Reply>,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if closing != Closing::Unsaid {
             self.answered(c, closing, reply).await;
-            return Ok(());
+            return Ok(false);
         }
         let store = self.bosses.store.as_ref();
-        let turn = BossTurn::opened(
+        let again = BossTurn::answering_for(
             super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
-            true,
+            turn,
         );
         let ended = self
-            .ran(c, &super::closing::unanswered(), &turn, gives, work)
+            .ran(c, &super::closing::unanswered(), &again, gives, work)
             .await?;
         match ended {
             Ended::Kept {
@@ -456,6 +464,7 @@ impl Runner {
             Ended::Kept { closing, reply, .. } => self.answered(c, closing, reply.as_ref()).await,
             Ended::Stopped => {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
+                return Ok(true);
             }
             Ended::Cut | Ended::Unrun => {}
             Ended::Failed(error) => {
@@ -465,7 +474,7 @@ impl Runner {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Tells `c`'s person the closing words of a turn that closed on
@@ -484,6 +493,22 @@ impl Runner {
     async fn unfinished(&self, c: &Conversation) {
         tracing::warn!(conversation = %c.id, "a boss turn left the person's words unanswered");
         self.hands.say(c, super::closing::UNFINISHED.into()).await;
+    }
+
+    /// Leaves `c`'s work list owing what its kept turn left undone
+    /// ([`work::asks::after_turn`]), and tells the person of each ask the
+    /// boss stalled on.
+    async fn carry_on(&self, c: &Conversation) {
+        match work::asks::after_turn(self.bosses.store.as_ref(), c).await {
+            Ok(stuck) => {
+                for ask in &stuck {
+                    self.hands.say(c, work::asks::stuck(ask)).await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what a boss turn left owing couldn't be kept");
+            }
+        }
     }
 
     /// Compacts `c`, idle, apart from its turns and from what wakes it, so
@@ -515,13 +540,13 @@ impl Runner {
         Ok(())
     }
 
-    /// Gives as many of `pending` as one round holds to `give`; those it
+    /// Gives as many of `pending` as one round holds to `give`, the
+    /// person's words among them on the work list as asks first; those it
     /// gave, oldest first.
     async fn give(&self, id: Uuid, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
-        let seqs: Vec<i64> = pending[..next_batch(pending)]
-            .iter()
-            .map(|n| n.seq)
-            .collect();
+        let batch = &pending[..next_batch(pending)];
+        work::asks::track(self.bosses.store.as_ref(), batch).await?;
+        let seqs: Vec<i64> = batch.iter().map(|n| n.seq).collect();
         let given: HashSet<i64> = self
             .bosses
             .store

@@ -28,6 +28,9 @@ const KEEPS: [&str; 2] = [super::work::NAME, "crew.watch"];
 pub(crate) struct BossTurn {
     id: String,
     opened_on_person: bool,
+    /// The turn it was given to answer the person's words of, which that
+    /// one left unanswered.
+    answers: Option<String>,
     /// The external ids of the follow-ups given to it that carry them.
     person_follow_ups: Mutex<HashSet<String>>,
 }
@@ -43,12 +46,30 @@ impl BossTurn {
         Arc::new(Self {
             id,
             opened_on_person: on_person,
+            answers: None,
+            person_follow_ups: Mutex::default(),
+        })
+    }
+
+    /// Turn `id`, given to answer the person's words `unanswered` heard and
+    /// closed on without a word to them.
+    pub(crate) fn answering_for(id: String, unanswered: &Self) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            opened_on_person: true,
+            answers: Some(unanswered.id.clone()),
             person_follow_ups: Mutex::default(),
         })
     }
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The turns whose given words it answers: its own, and those of the
+    /// turn it was given to answer for.
+    pub(crate) fn answering(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id.as_str()).chain(self.answers.as_deref())
     }
 
     /// `given`, given to the turn as the follow-up known as `external_id`.
@@ -152,7 +173,7 @@ pub(crate) fn unanswered() -> String {
 /// What the person is told when a turn left their words unanswered and the
 /// one given to answer them didn't either.
 pub(crate) const UNFINISHED: &str = "I didn't finish answering you: I worked on it but stopped \
-     before telling you what I found. Ask again and I'll pick it up from there.";
+     before telling you what I found. It's still on my work list, so I'll come back to it.";
 
 /// Whether `given` carries the person's own words.
 fn carries_person(given: &[Notice]) -> bool {
