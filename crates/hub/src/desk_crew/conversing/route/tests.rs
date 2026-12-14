@@ -122,22 +122,21 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         Ok(Call::Sessions { logins: true })
     );
     assert_eq!(
-        route(
-            "crew.tell_person",
-            &json!({ "text": " grouping them now " })
-        ),
+        route("crew.tell_person", &json!({ "text": " done " })),
         Ok(Call::Tell {
-            text: "grouping them now".into(),
+            text: "done".into(),
+            thread: None,
             done: false
         })
     );
     assert_eq!(
         route(
             "crew.tell_person",
-            &json!({ "text": "All 12 closed.", "done": true })
+            &json!({ "text": "All 12 closed.", "thread": " t-1 ", "done": true })
         ),
         Ok(Call::Tell {
             text: "All 12 closed.".into(),
+            thread: Some("t-1".into()),
             done: true
         })
     );
@@ -145,7 +144,10 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
     {
         assert_eq!(
             route("crew.react", &json!({ "emoji": emoji })),
-            Ok(Call::React(emoji.into())),
+            Ok(Call::React {
+                emoji: emoji.into(),
+                thread: None
+            }),
             "{emoji}"
         );
     }

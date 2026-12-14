@@ -3246,7 +3246,7 @@ async fn handle_ws(
                                     shown: &raw_content,
                                     mark: d.turn.mark(),
                                     trust: gateway_trust,
-                                    via: crate::boss::person::Via::Desk,
+                                    via: crate::boss::person::Via::desk(&d.turn.place),
                                 };
                                 let given = crate::boss::person::given(
                                     &state,

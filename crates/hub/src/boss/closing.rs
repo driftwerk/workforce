@@ -33,12 +33,17 @@ pub(crate) struct BossTurn {
     answers: Option<String>,
     /// The external ids of the follow-ups given to it that carry them.
     person_follow_ups: Mutex<HashSet<String>>,
+    /// The thread of the person's DM their words it was given last were
+    /// said in, where what it answers them goes.
+    thread: Mutex<Option<String>>,
 }
 
 impl BossTurn {
     /// Turn `id`, begun on `given`.
     pub(crate) fn new(id: String, given: &[Notice]) -> Arc<Self> {
-        Self::opened(id, carries_person(given))
+        let turn = Self::opened(id, carries_person(given));
+        turn.heard_in(given);
+        turn
     }
 
     /// Turn `id`, begun on the person's words when `on_person`.
@@ -48,22 +53,29 @@ impl BossTurn {
             opened_on_person: on_person,
             answers: None,
             person_follow_ups: Mutex::default(),
+            thread: Mutex::default(),
         })
     }
 
     /// Turn `id`, given to answer the person's words `unanswered` heard and
-    /// closed on without a word to them.
+    /// closed on without a word to them, where that one would have.
     pub(crate) fn answering_for(id: String, unanswered: &Self) -> Arc<Self> {
         Arc::new(Self {
             id,
             opened_on_person: true,
             answers: Some(unanswered.id.clone()),
             person_follow_ups: Mutex::default(),
+            thread: Mutex::new(unanswered.thread()),
         })
     }
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The thread of the person's DM it answers them in, if any.
+    pub(crate) fn thread(&self) -> Option<String> {
+        self.thread.lock().clone()
     }
 
     /// The turns whose given words it answers: its own, and those of the
@@ -78,6 +90,19 @@ impl BossTurn {
             self.person_follow_ups
                 .lock()
                 .insert(external_id.to_string());
+        }
+        self.heard_in(given);
+    }
+
+    /// Answers the person where the last of their words in `given` were
+    /// said, when it carries any.
+    fn heard_in(&self, given: &[Notice]) {
+        if let Some(last) = given
+            .iter()
+            .rev()
+            .find(|n| n.notice.kind == NoticeKind::Person)
+        {
+            *self.thread.lock() = super::person::thread_of(&last.notice.dedupe);
         }
     }
 
@@ -127,18 +152,20 @@ pub(crate) enum Closing {
     Unsaid,
 }
 
-/// A turn's closing words, as its DM keeps them.
+/// A turn's closing words, as its DM keeps them, and the thread of the DM
+/// they answer the person in, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reply {
     pub id: String,
     pub text: String,
+    pub thread: Option<String>,
 }
 
 impl Reply {
     /// The closing words turn `turn` kept in `session`: its own row, never
     /// one it delivered there on the way (a word told, a card), and only
     /// when it said something.
-    pub(crate) fn of(session: &Session, turn: &str) -> Option<Self> {
+    pub(crate) fn of(session: &Session, turn: &BossTurn) -> Option<Self> {
         session
             .messages
             .iter()
@@ -147,12 +174,13 @@ impl Reply {
                 m.role == MessageRole::Assistant
                     && !m.content.trim().is_empty()
                     && m.desk.as_ref().is_some_and(|mark| {
-                        mark.delivery.is_none() && mark.turn.as_deref() == Some(turn)
+                        mark.delivery.is_none() && mark.turn.as_deref() == Some(turn.id())
                     })
             })
             .map(|m| Self {
                 id: m.id.clone(),
                 text: m.content.clone(),
+                thread: turn.thread(),
             })
     }
 }
@@ -212,9 +240,11 @@ fn words(text: &str) -> String {
 
 /// Keeps the closing words of the turn in scope that `result` left, just
 /// saved last in `session` as a working note, as its told answer instead
-/// when they answer the person: one row, never a note beside it.
+/// when they answer the person: one row, never a note beside it. Words
+/// answering them in a thread of the DM stay a note here, told in it.
 pub(crate) fn keep(session: &mut Session, result: &RunResult) {
-    let told = super::hands::boss_turn().is_some_and(|turn| turn.closing(result) == Closing::Told);
+    let told = super::hands::boss_turn()
+        .is_some_and(|turn| turn.closing(result) == Closing::Told && turn.thread().is_none());
     let mark = session
         .messages
         .last_mut()
@@ -435,5 +465,26 @@ mod tests {
             outside.note && !outside.told,
             "no boss turn in scope: {outside:?}"
         );
+        let said_in = |dedupe: &str| Notice {
+            notice: NewNotice {
+                dedupe: dedupe.into(),
+                ..notice(NoticeKind::Person).notice
+            },
+            ..notice(NoticeKind::Person)
+        };
+        let threaded = BossTurn::new("c:1".into(), &[said_in("dm:m0"), said_in("thread:p-1:m1")]);
+        assert_eq!(threaded.thread().as_deref(), Some("p-1"));
+        let in_thread = kept(Some(Arc::clone(&threaded))).await;
+        assert!(
+            in_thread.note && !in_thread.told,
+            "told in their thread, a note in the DM: {in_thread:?}"
+        );
+        threaded.followed_up("f-1", &[said_in("dm:m2")]);
+        assert_eq!(threaded.thread(), None, "they wrote in the DM last");
+        let again = BossTurn::answering_for(
+            "c:2".into(),
+            &BossTurn::new("c:1".into(), &[said_in("thread:p-1:m1")]),
+        );
+        assert_eq!(again.thread().as_deref(), Some("p-1"));
     }
 }

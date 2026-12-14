@@ -636,7 +636,7 @@ pub(crate) fn forget_parent(owner: &str, message: &str) {
 }
 
 /// Whether `parent` is a message of the DM whose head is `dm`.
-fn parent_in_dm(
+pub(crate) fn parent_in_dm(
     store: &dyn SessionStore,
     dm: &str,
     owner: &str,
@@ -706,7 +706,13 @@ fn threads_of(
             workforce_desk::conversations::PAGE_MAX,
         )?;
         let working = running(&head.id);
-        let Some(last) = page.messages.last() else {
+        // A boss's reaction is on a reply, never one.
+        let replies: Vec<_> = page
+            .messages
+            .iter()
+            .filter(|m| m.mark.as_ref().is_none_or(|d| d.reacts_to.is_none()))
+            .collect();
+        let Some(last) = replies.last() else {
             // A thread its parent started shows no replies until its first
             // turn answers; it is listed while that turn runs.
             if working {
@@ -721,14 +727,14 @@ fn threads_of(
             continue;
         };
         let mut authors = Vec::new();
-        for said in &page.messages {
+        for said in &replies {
             if !authors.contains(&said.from) {
                 authors.push(said.from);
             }
         }
         threads.push(Thread {
             parent: parent.to_string(),
-            replies: page.messages.len(),
+            replies: replies.len(),
             last_at: last.at,
             authors,
             working,
@@ -740,6 +746,8 @@ fn threads_of(
 
 /// Appends the person's reply in a thread to their DM, in its transcript and
 /// its context, marked as the thread's and as a copy. No turn runs for it.
+/// In a boss's conversation it is shown alone: the reply reaches the boss
+/// from its thread.
 /// Refused when the DM has no such message to be a thread of, or can't be
 /// written.
 fn copy_to_dm(
@@ -788,6 +796,7 @@ fn copy_to_dm(
             speaker: Some(workforce_core::desk::DeskSpeaker::Person),
             thread_of: Some(copy.thread_of),
             thread_copy: true,
+            noticed: head.is_boss_conversation(),
             ..Default::default()
         }),
     };
@@ -818,6 +827,31 @@ pub(crate) fn start_thread(
     text: &str,
     files: Vec<workforce_core::desk::DeskFile>,
 ) -> eyre::Result<()> {
+    keep_thread_parent(store, agent_id, owner, parent, text, parent_mark(files))
+}
+
+/// The mark of the person's message that starts the thread on itself,
+/// carrying `files`.
+pub(crate) fn parent_mark(
+    files: Vec<workforce_core::desk::DeskFile>,
+) -> workforce_core::desk::DeskMark {
+    workforce_core::desk::DeskMark {
+        speaker: Some(workforce_core::desk::DeskSpeaker::Person),
+        files,
+        starts_thread: true,
+        ..Default::default()
+    }
+}
+
+/// [`start_thread`], the parent marked `mark`.
+pub(crate) fn keep_thread_parent(
+    store: &dyn SessionStore,
+    agent_id: &str,
+    owner: &str,
+    parent: &str,
+    text: &str,
+    mark: workforce_core::desk::DeskMark,
+) -> eyre::Result<()> {
     if let Some(head) = store.find(DESK_CHANNEL, owner)? {
         if crate::desk_surface::message_in_chain(store, &head.id, parent)?.is_some() {
             return Ok(());
@@ -835,12 +869,7 @@ pub(crate) fn start_thread(
         attachments: None,
         trust_level: None,
         actor: None,
-        desk: Some(workforce_core::desk::DeskMark {
-            speaker: Some(workforce_core::desk::DeskSpeaker::Person),
-            files,
-            starts_thread: true,
-            ..Default::default()
-        }),
+        desk: Some(mark),
     };
     let session_id = crate::desk_surface::save_on_head(
         store,
@@ -1232,8 +1261,16 @@ mod tests {
         store.append_to_archive(&dm.id, &dm.messages[0]).unwrap();
         let channel = workforce_core::desk::dm_thread_channel(&parent);
         let mut thread = store.get_or_create(&channel, ME, "scout").unwrap();
-        thread.add_user_message("the first one", None);
+        let reply = thread.add_user_message("the first one", None);
         thread.add_assistant_message("done", 1);
+        thread.messages.push(SessionMessage {
+            role: MessageRole::Assistant,
+            desk: Some(workforce_core::desk::DeskMark {
+                reacts_to: Some(reply),
+                ..Default::default()
+            }),
+            ..SessionMessage::user("👍", None, None, None)
+        });
         store.save(&thread).unwrap();
         for m in &thread.messages {
             store.append_to_archive(&thread.id, m).unwrap();
@@ -1260,7 +1297,8 @@ mod tests {
         let one = &listed.threads[0];
         assert_eq!(
             (one.parent.as_str(), one.replies, one.working),
-            (parent.as_str(), 2, true)
+            (parent.as_str(), 2, true),
+            "a reaction is no reply"
         );
         assert_eq!(one.authors, [Author::User, Author::Agent]);
         assert!(!threads_of(&store, &scout(), ME, |_| false).unwrap().threads[0].working);
@@ -1289,7 +1327,7 @@ mod tests {
         assert!(head.messages.iter().any(|m| m.id == copied.id));
         // The thread's own conversation is untouched.
         let own = page(&store, &scout(), ME, &channel, Cursor::Newest, 10).unwrap();
-        assert_eq!(own.messages.len(), 2);
+        assert_eq!(own.messages.len(), 3);
 
         // A parent found once is remembered, until it is deleted.
         let remembered = || {
@@ -1317,6 +1355,48 @@ mod tests {
             );
             assert!(refused.is_err(), "{thread_of}");
         }
+    }
+
+    /// A boss reads the person's reply in a thread from the thread, so the
+    /// copy in its conversation's DM is shown there and never read again.
+    #[test]
+    fn a_reply_copied_to_a_bosss_conversation_is_shown_alone() {
+        let store = InMemorySessionStore::new();
+        let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+        dm.add_user_message("what shall we ship?", None);
+        let parent = dm.messages[0].id.clone();
+        store.save(&dm).unwrap();
+        let copy = || CopyToChat {
+            text: "the first one".into(),
+            thread_of: parent.clone(),
+        };
+        let replayed = |id: &str| {
+            store
+                .get(&dm.id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .is_replayed()
+        };
+
+        let ordinary = copy_to_dm(&store, "scout", ME, copy()).unwrap();
+        assert!(replayed(&ordinary.id), "an ordinary DM's agent reads it");
+
+        store
+            .merge_metadata(
+                &dm.id,
+                serde_json::Map::from_iter([(
+                    workforce_common::session::BOSS_KEY.to_string(),
+                    serde_json::json!({ "agent": "scout", "person": ME, "scope": "main" }),
+                )]),
+                &[],
+            )
+            .unwrap();
+        let bossed = copy_to_dm(&store, "scout", ME, copy()).unwrap();
+        assert!(!replayed(&bossed.id), "the boss has it from its thread");
     }
 
     #[test]

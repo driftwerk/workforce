@@ -778,7 +778,7 @@ pub(super) async fn an_ask_is_closed_only_when_the_boss_says_it_is_done(store: A
 
     let c = store.conversation(c.id).await.unwrap().unwrap();
     assert_eq!(
-        asks::told_with(store.as_ref(), &c, "Told the person.".into(), false).await,
+        asks::told_with(store.as_ref(), &c, "Told the person.".into(), false, None).await,
         "Told the person.",
         "progress closes nothing"
     );
@@ -802,7 +802,7 @@ pub(super) async fn an_ask_is_closed_only_when_the_boss_says_it_is_done(store: A
         );
     }
 
-    let said = asks::told_with(store.as_ref(), &c, "Told the person.".into(), true).await;
+    let said = asks::told_with(store.as_ref(), &c, "Told the person.".into(), true, None).await;
     assert!(
         said.starts_with("Told the person. Closed as answered: ask ")
             && [ask("m1"), ask("m2"), ask("m3")]
@@ -824,7 +824,7 @@ pub(super) async fn an_ask_is_closed_only_when_the_boss_says_it_is_done(store: A
         );
     }
     assert_eq!(
-        asks::told_with(store.as_ref(), &c, "Told the person.".into(), true).await,
+        asks::told_with(store.as_ref(), &c, "Told the person.".into(), true, None).await,
         "Told the person.",
         "closed once"
     );
@@ -860,7 +860,7 @@ pub(super) async fn the_turn_answering_for_an_unanswered_one_closes_its_asks(
     let again = turn_id(c.id, store.begin_turn(c.id).await.unwrap());
     let c = store.conversation(c.id).await.unwrap().unwrap();
     assert_eq!(
-        asks::told_with(store.as_ref(), &c, "Told the person.".into(), true).await,
+        asks::told_with(store.as_ref(), &c, "Told the person.".into(), true, None).await,
         "Told the person.",
         "a turn of its own answers only its own"
     );
@@ -869,7 +869,9 @@ pub(super) async fn the_turn_answering_for_an_unanswered_one_closes_its_asks(
     let (in_turn, of) = (Arc::clone(&store), c.clone());
     let said = crate::boss::hands::within_boss_turn(
         Some(BossTurn::answering_for(again, &unanswered)),
-        async move { asks::told_with(in_turn.as_ref(), &of, "Told the person.".into(), true).await },
+        async move {
+            asks::told_with(in_turn.as_ref(), &of, "Told the person.".into(), true, None).await
+        },
     )
     .await;
     assert!(said.contains(&handle(ask.id)), "{said}");

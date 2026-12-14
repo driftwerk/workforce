@@ -73,8 +73,9 @@ pub(crate) trait Hands: Send + Sync {
     /// Gives `text` to `c`'s own turn running here, known as `external_id`
     /// once taken; whether it went in.
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
-    /// Tells `c`'s person `text`.
-    async fn say(&self, c: &Conversation, text: String);
+    /// Tells `c`'s person `text`, in the thread of its DM `thread` names,
+    /// or the DM.
+    async fn say(&self, c: &Conversation, text: String, thread: Option<String>);
     /// Tells `c`'s person `reply`, a turn's closing words kept in its DM as
     /// its answer to them, wherever they hear the boss.
     async fn told(&self, c: &Conversation, reply: &Reply);
@@ -381,7 +382,9 @@ impl Runner {
                 self.hands.keep_context(c, &after).await?;
                 store.set_reseed(c.id, after != mark).await?;
                 if store.succeeded(c.id).await? >= SAY_FAILING_AT {
-                    self.hands.say(c, "Back: I'm running again.".into()).await;
+                    self.hands
+                        .say(c, "Back: I'm running again.".into(), None)
+                        .await;
                 }
                 if !stopped {
                     self.carry_on(c).await;
@@ -460,7 +463,7 @@ impl Runner {
             Ended::Kept {
                 closing: Closing::Unsaid,
                 ..
-            } => self.unfinished(c).await,
+            } => self.unfinished(c, &again).await,
             Ended::Kept { closing, reply, .. } => self.answered(c, closing, reply.as_ref()).await,
             Ended::Stopped => {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
@@ -468,7 +471,7 @@ impl Runner {
             }
             Ended::Cut | Ended::Unrun => {}
             Ended::Failed(error) => {
-                self.unfinished(c).await;
+                self.unfinished(c, &again).await;
                 if !matches!(self.hands.before_round(c).await, Ok(Round::Held)) {
                     self.failed(c, &error).await?;
                 }
@@ -489,20 +492,25 @@ impl Runner {
         }
     }
 
-    /// Tells `c`'s person plainly that a turn left their words unanswered.
-    async fn unfinished(&self, c: &Conversation) {
+    /// Tells `c`'s person plainly, where `turn` answers them, that it left
+    /// their words unanswered.
+    async fn unfinished(&self, c: &Conversation, turn: &BossTurn) {
         tracing::warn!(conversation = %c.id, "a boss turn left the person's words unanswered");
-        self.hands.say(c, super::closing::UNFINISHED.into()).await;
+        self.hands
+            .say(c, super::closing::UNFINISHED.into(), turn.thread())
+            .await;
     }
 
     /// Leaves `c`'s work list owing what its kept turn left undone
     /// ([`work::asks::after_turn`]), and tells the person of each ask the
-    /// boss stalled on.
+    /// boss stalled on, where they asked it.
     async fn carry_on(&self, c: &Conversation) {
         match work::asks::after_turn(self.bosses.store.as_ref(), c).await {
             Ok(stuck) => {
                 for ask in &stuck {
-                    self.hands.say(c, work::asks::stuck(ask)).await;
+                    self.hands
+                        .say(c, work::asks::stuck(ask), work::asks::thread(ask))
+                        .await;
                 }
             }
             Err(e) => {
@@ -535,7 +543,7 @@ impl Runner {
                 "{}. I'll keep trying; Resume tries again now.",
                 super::state::failing(failures)
             );
-            self.hands.say(c, said).await;
+            self.hands.say(c, said, None).await;
         }
         Ok(())
     }

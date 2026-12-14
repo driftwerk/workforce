@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget, DESK_CHANNEL};
+use workforce_common::channels::desk::DeliveryKind;
 use workforce_common::oversight::{Level, Runtime, Scope};
 use workforce_desk::crew::By;
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
@@ -31,7 +31,7 @@ use super::tools::{Bound, CrewTool, Prepared};
 use super::CrewHub;
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
-use crate::boss::{newer_word, slack};
+use crate::boss::{newer_word, person, slack};
 
 pub(crate) use route::{plainly, route, schema, Call};
 
@@ -737,73 +737,114 @@ impl CrewHub {
     }
 
     /// Posts `text` to the person of `c`, the boss `b`'s conversation, in
-    /// its own words: in its Desk DM, then in its Slack thread when they have
-    /// it there; the asks of this turn are closed as answered when `done`
-    /// says it finishes them.
+    /// its own words: in its Desk DM, or the thread of it `place` names, by
+    /// default the one the person's words this turn answers were said in
+    /// last; then in its Slack thread when they have it there. The asks given
+    /// this turn where it is told are closed as answered when `done` says it
+    /// finishes them.
     pub(crate) async fn tell_person(
         &self,
         b: &Bound,
         c: &Conversation,
         text: &str,
+        place: Option<&str>,
         done: bool,
     ) -> Result<Value, String> {
-        let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()));
-        self.deliver_with_extras(&b.service, &c.key.person, delivery, &Default::default())
+        const UNTOLD: &str = "Not told: Desk couldn't post it just now; try again in a moment.";
+        let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
+        let given = crate::boss::dm::last_given(bosses.store.as_ref(), c.id, place)
             .await
             .map_err(|e| {
-                tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
-                "Not told: Desk couldn't post it just now; try again in a moment.".to_string()
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "where a boss answers the person couldn't be read");
+                UNTOLD.to_string()
             })?;
+        if let (None, Some(named)) = (&given, place.filter(|p| *p != person::DM)) {
+            return Err(format!("Not told: {}", person::unwritten(named)));
+        }
+        let thread = given
+            .as_ref()
+            .and_then(|n| person::thread_of(&n.notice.dedupe));
+        let told = match thread {
+            Some(_) => "Told the person, in their thread.",
+            None => "Told the person.",
+        };
+        let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()));
+        crate::desk_surface::deliver(
+            &b.service,
+            &c.key.person,
+            &person::told_target(thread.clone()),
+            delivery,
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
+            UNTOLD.to_string()
+        })?;
         let slack = slack::post(self, c, slack::Post::Text(text)).await;
-        let said = slack::said_with("Told the person.", slack);
-        Ok(json!(match self.bosses() {
-            Some(bosses) =>
-                crate::boss::work::asks::told_with(bosses.store.as_ref(), c, said, done).await,
-            None => said,
-        }))
+        let said = slack::said_with(told, slack);
+        let answered = thread.as_deref().unwrap_or(person::DM);
+        Ok(json!(
+            crate::boss::work::asks::told_with(
+                bosses.store.as_ref(),
+                c,
+                said,
+                done,
+                Some(answered)
+            )
+            .await
+        ))
     }
 
     /// Reacts with `emoji` on the person's message the boss `b`'s
-    /// conversation `c` was given in this turn, in its Desk DM: the answer to
-    /// words that need none in return.
+    /// conversation `c` was given in this turn, where `place` names or last,
+    /// where they wrote it in its Desk DM: the answer to words that need
+    /// none in return.
     pub(crate) async fn react(
         &self,
         b: &Bound,
         c: &Conversation,
         emoji: &str,
+        place: Option<&str>,
     ) -> Result<Value, String> {
+        use crate::boss::dm::Reacted;
         let bosses = self.bosses().ok_or("Not reacted: Desk is not running.")?;
         let sessions = b.service.sessions.as_ref();
-        let reacted = crate::boss::dm::react(bosses.store.as_ref(), sessions, c.id, emoji)
+        let reacted = crate::boss::dm::react(bosses.store.as_ref(), sessions, c, emoji, place)
             .await
             .map_err(|e| {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reaction wasn't kept");
                 "Not reacted: Desk couldn't keep it just now; try again in a moment.".to_string()
             })?;
-        let (row, new) = match reacted {
-            crate::boss::dm::Reacted::Kept(row, new) => (row, new),
-            crate::boss::dm::Reacted::NothingGiven => {
-                return Err("Not reacted: the person wrote nothing in this turn to react to.".into())
+        match reacted {
+            Reacted::Kept {
+                row,
+                new: true,
+                session,
+                thread,
+            } => {
+                let delivered = crate::desk_surface::Delivered {
+                    session_id: session,
+                    message_id: row.id,
+                };
+                crate::desk_surface::signal(
+                    (&b.service).into(),
+                    &c.key.person,
+                    &person::told_target(thread),
+                    &delivered,
+                    DeliveryKind::Update,
+                )
+                .await;
             }
-            crate::boss::dm::Reacted::InSlack => {
+            Reacted::Kept { new: false, .. } => {}
+            Reacted::NothingGiven => {
+                return Err(match place.filter(|p| *p != person::DM) {
+                    Some(named) => format!("Not reacted: {}", person::unwritten(named)),
+                    None => "Not reacted: the person wrote nothing in this turn to react to.".into(),
+                })
+            }
+            Reacted::InSlack => {
                 return Err("Not reacted: they wrote in Slack, which shows no reaction; answer them with crew.tell_person.".into())
             }
-        };
-        if new {
-            let target =
-                DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
-            let delivered = crate::desk_surface::Delivered {
-                session_id: c.id.to_string(),
-                message_id: row.id,
-            };
-            crate::desk_surface::signal(
-                (&b.service).into(),
-                &c.key.person,
-                &target,
-                &delivered,
-                DeliveryKind::Update,
-            )
-            .await;
         }
         Ok(json!(format!("Reacted {emoji} on their message.")))
     }

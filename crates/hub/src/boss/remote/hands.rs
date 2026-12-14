@@ -200,7 +200,7 @@ impl Hands for RemoteHands {
         }
     }
 
-    async fn say(&self, c: &Conversation, text: String) {
+    async fn say(&self, c: &Conversation, text: String, _: Option<String>) {
         let Ok((service, _)) = self.session(c) else {
             return;
         };
