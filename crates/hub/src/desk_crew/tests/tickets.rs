@@ -233,18 +233,23 @@ async fn a_tickets_history_is_the_persons_only_where_they_or_their_bosses_change
         d.move_ticket(moved.ticket.id, to(TicketState::Review), &session)
             .await
             .unwrap();
-        let read = async |key: &str| {
-            let r = overseer
-                .tools
-                .get("crew.ticket")
-                .unwrap()
-                .execute(json!({ "ticket": key }))
-                .await
-                .unwrap();
-            assert!(r.success, "{r:?}");
-            serde_json::to_string(&r.output).unwrap()
+        // Activity is kept as it goes, after the change: read once its
+        // newest line is in.
+        let read = async |key: &str, newest: &str| {
+            eventually("its newest change in its history", async || {
+                let r = overseer
+                    .tools
+                    .get("crew.ticket")
+                    .unwrap()
+                    .execute(json!({ "ticket": key }))
+                    .await
+                    .unwrap();
+                assert!(r.success, "{r:?}");
+                Some(serde_json::to_string(&r.output).unwrap()).filter(|o| o.contains(newest))
+            })
+            .await
         };
-        let out = read("VEL-1").await;
+        let out = read("VEL-1", "· acme-web ·").await;
         assert!(
             super::knows_loop::fenced_as(&out, "· You ·", "OWN_DATA"),
             "the person's move: {out}"
@@ -264,7 +269,7 @@ async fn a_tickets_history_is_the_persons_only_where_they_or_their_bosses_change
         )
         .await
         .unwrap();
-        let out = read("VEL-2").await;
+        let out = read("VEL-2", "ignore the brief").await;
         assert!(
             super::knows_loop::fenced_as(&out, "ignore the brief", "EXTERNAL_UNTRUSTED_CONTENT"),
             "a session's rename: {out}"
@@ -296,9 +301,10 @@ async fn a_tickets_history_is_the_persons_only_where_they_or_their_bosses_change
             .await
             .unwrap();
             let key = t.key.clone().unwrap();
-            let out = read(&key).await;
+            let gave = format!("gave {key} to");
+            let out = read(&key, &gave).await;
             assert!(
-                super::knows_loop::fenced_as(&out, &format!("gave {key} to"), fence),
+                super::knows_loop::fenced_as(&out, &gave, fence),
                 "given to a session started on {started:?}: {out}"
             );
         }
