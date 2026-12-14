@@ -2973,6 +2973,7 @@ async fn agent_turn_remote_placement_is_connection_bound() {
         sandbox: &sandbox,
         instructions: &cli::Instructions::default(),
         tools: None,
+        pulse: None,
         transcript: &transcript,
         pinned_effort: None,
         data_dir: hub.dir.path(),

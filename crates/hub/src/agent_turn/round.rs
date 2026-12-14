@@ -17,6 +17,7 @@ use workforce_agent::runner::{InjectedMessage, InjectedUserMessage, ProgressEven
 
 use super::cli::{raster_extension, CliTurn, Instructions, Placed};
 use super::conversation::Transcript;
+use super::pulse::{Pulse, SILENCE};
 use super::CliKind;
 use crate::claude_code::{
     self, ClaudeCodeConfig, ClaudeCodeResult, Completion, Contained, Interrupted, RemotePlacement,
@@ -111,6 +112,8 @@ pub(crate) struct Round<'a> {
     pub(crate) sandbox: &'a Arc<dyn CodingSandbox>,
     pub(crate) instructions: &'a Instructions,
     pub(crate) tools: Option<&'a RoundTools>,
+    /// Whether the turn is still heard, when its progress goes anywhere.
+    pub(crate) pulse: Option<&'a Pulse>,
     pub(crate) transcript: &'a Transcript,
     /// The effort the session's thread was opened at (`effort:` on a `/cc`
     /// or `/cx` command), which beats the agent's configured one.
@@ -138,7 +141,8 @@ impl Round<'_> {
     /// into the running CLI when it takes them, and otherwise wait in
     /// `pending` for the next round, after those already waiting, as do
     /// those it took but never answered; a stop asks the CLI to end its
-    /// turn, or cuts the round short.
+    /// turn, or cuts the round short. A round unheard for [`SILENCE`] while
+    /// none of its tools runs is cut, and fails as stalled.
     pub(super) async fn run(
         &self,
         input: &RoundInput,
@@ -147,7 +151,14 @@ impl Round<'_> {
     ) -> Result<(RoundEnd, Seen)> {
         let cancel = self.turn.cancel.child_token();
         let (progress, watched) = mpsc::channel(64);
-        let watcher = tokio::spawn(watch(watched, self.turn.progress.clone()));
+        let sink = match self.pulse {
+            Some(pulse) => {
+                pulse.round();
+                Some(pulse.tap(self.turn.progress.clone()))
+            }
+            None => self.turn.progress.clone(),
+        };
+        let watcher = tokio::spawn(watch(watched, sink));
         let held = pending.len();
         let (feed, intake) = match (self.turn.cli.mid_run_input(), &inbox) {
             (MidRunInput::Yes, Some(_)) => {
@@ -163,6 +174,7 @@ impl Round<'_> {
         });
         tokio::pin!(run);
         let mut stopped = false;
+        let mut stalled = false;
         let mut cut_at = None;
         let mut written = Vec::new();
         let outcome = loop {
@@ -170,6 +182,10 @@ impl Round<'_> {
                 outcome = &mut run => break outcome,
                 () = until(cut_at) => {
                     cut_at = None;
+                    cancel.cancel();
+                }
+                () = unheard(self.pulse), if !stalled => {
+                    stalled = true;
                     cancel.cancel();
                 }
                 Some(message) = next(inbox.as_deref_mut()) => match message {
@@ -206,6 +222,13 @@ impl Round<'_> {
         let mut seen = watcher.await.unwrap_or_default();
         seen.answered = answered.into_iter().map(|(_, message)| message).collect();
         seen.stopped = stopped;
+        let finished = outcome
+            .as_ref()
+            .is_ok_and(|result| result.completion.is_usable());
+        if stalled && !finished && !self.turn.cancel.is_cancelled() {
+            let cut = stalled_round(outcome.unwrap_or_default());
+            return Ok((RoundEnd::Finished(Box::new(cut)), seen));
+        }
         match outcome {
             Ok(result) if stopped && !result.completion.is_usable() => Ok((
                 RoundEnd::Stopped {
@@ -425,6 +448,30 @@ impl Round<'_> {
             round: Box::new(round),
             images,
         })
+    }
+}
+
+/// Resolves once a turn whose progress is heard by `pulse` went unheard for
+/// [`SILENCE`]; never for a turn whose progress goes nowhere.
+async fn unheard(pulse: Option<&Pulse>) {
+    match pulse {
+        Some(pulse) => pulse.stalled(SILENCE).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What a round cut for going unheard ends with: what it spent before, and
+/// why it failed.
+fn stalled_round(before: ClaudeCodeResult) -> ClaudeCodeResult {
+    ClaudeCodeResult {
+        text: format!(
+            "it went {} minutes without a word from its model or a tool of the turn \
+             running, so it was cut",
+            SILENCE.as_secs() / 60
+        ),
+        completion: Completion::Failed,
+        exit_code: -1,
+        ..before
     }
 }
 

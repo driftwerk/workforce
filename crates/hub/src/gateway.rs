@@ -1731,6 +1731,7 @@ const DESK_ONLY_FRAMES: &[&str] = &[
     crate::broadcast::TURN_END,
     crate::broadcast::TURN_SNAPSHOT,
     crate::broadcast::TURN_PROGRESS,
+    crate::broadcast::TURN_ALIVE,
     crate::broadcast::RESYNC,
     crate::broadcast::DESK_DELIVERED,
 ];
@@ -1944,7 +1945,11 @@ fn server_frame(mut msg: BroadcastMessage, declared: bool) -> Option<ServerMessa
         features: None,
         turn_ref: msg.turn_ref.filter(|_| declared),
         status: snapshot.as_ref().map(|s| s.status),
-        since: snapshot.as_ref().map(|s| s.since.to_rfc3339()),
+        since: snapshot
+            .as_ref()
+            .map(|s| s.since)
+            .or(msg.since)
+            .map(|since| since.to_rfc3339()),
         text: snapshot.map(|s| s.text),
         command: msg.command && declared,
         progress,
@@ -3934,7 +3939,7 @@ pub(crate) async fn forward_local_progress(
                 String::new(),
             )),
             // Desk shows no previews of links: nothing to mark.
-            ProgressEvent::OutsideContent { .. } => None,
+            ProgressEvent::OutsideContent { .. } | ProgressEvent::Thinking => None,
             ProgressEvent::CompactEnd => Some(BroadcastMessage::new(
                 sid.clone(),
                 "compact_end",
@@ -4712,6 +4717,7 @@ pub(crate) fn chat_progress_to_broadcast(
             file.caption.clone(),
         )),
         ChatProgress::TurnEnd(end) => Some(BroadcastMessage::turn_end(session_id, end)),
+        ChatProgress::Alive { since } => Some(BroadcastMessage::turn_alive(session_id, since)),
     }
 }
 

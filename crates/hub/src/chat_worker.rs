@@ -402,7 +402,7 @@ fn chat_progress(
             })
         }
         ProgressEvent::Done { .. } => None,
-        ProgressEvent::InjectedMessage { .. } => None,
+        ProgressEvent::Thinking | ProgressEvent::InjectedMessage { .. } => None,
         ProgressEvent::RateLimited { wait_secs, attempt } => {
             desk.then_some(ChatProgress::RateLimited { wait_secs, attempt })
         }

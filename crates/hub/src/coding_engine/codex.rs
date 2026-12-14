@@ -1056,6 +1056,9 @@ impl ThreadCapture {
                     .collect(),
                 }
             }
+            Some("reasoning") if self.shape == ProgressShape::Turn => {
+                vec![ProgressEvent::Thinking]
+            }
             Some("error") => {
                 warn!(
                     target: "codex",
