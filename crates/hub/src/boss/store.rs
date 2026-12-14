@@ -158,6 +158,7 @@ text_enum!(NoticeKind {
     Preference => "preference",
     Due => "due",
     Quiet => "quiet",
+    CarryOn => "carry_on",
 });
 
 text_enum!(NoticeState {
@@ -336,8 +337,13 @@ pub struct WorkItem {
     pub due_told_at: Option<DateTime<Utc>>,
     /// What shows it done: the merged PR, the green run, the ticket's column.
     pub evidence: Option<String>,
-    /// The classic row it was imported from.
+    /// The classic row it was imported from, or the person's words it is
+    /// the ask of.
     pub source: Option<String>,
+    /// How many times it came back to the boss to carry on.
+    pub carries: i32,
+    /// When it comes back to the boss next to carry on.
+    pub carry_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub done_at: Option<DateTime<Utc>>,
@@ -534,6 +540,26 @@ pub trait BossStore: Send + Sync {
         id: Uuid,
         due_at: DateTime<Utc>,
         notice: &NewNotice,
+    ) -> Result<Option<i64>>;
+
+    /// Has the open item come back to the boss to carry on at `at`, unless
+    /// it is owed already; whether this call owed it.
+    async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
+    /// Has the item come back to the boss no times yet, and owed at no
+    /// time: should it stall again, it comes back afresh.
+    async fn uncarry(&self, id: Uuid) -> Result<()>;
+    /// Up to `limit` items owed back to the boss by now, earliest first,
+    /// of conversations not paused: one closed since is owed only to be let
+    /// be.
+    async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>>;
+    /// Takes the item's carry owed at `carry_at` and, with `notice`, counts
+    /// it and records the notice, at once; the notice's `seq`, or `None`
+    /// when no notice was given or the carry was taken already.
+    async fn fire_carry(
+        &self,
+        id: Uuid,
+        carry_at: DateTime<Utc>,
+        notice: Option<&NewNotice>,
     ) -> Result<Option<i64>>;
 
     /// The conversation's Slack thread, opened or being opened.

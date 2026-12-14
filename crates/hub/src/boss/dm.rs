@@ -13,6 +13,7 @@ use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, Se
 
 use super::person::{row_id, Via};
 use super::store::{BossStore, Notice, NoticeKind, NoticeState};
+use super::work::asks::GIVEN_WITHIN;
 
 /// The most characters a reaction's emoji takes: one emoji, however many
 /// code points make it.
@@ -20,9 +21,6 @@ const REACTION_CHARS: usize = 16;
 
 /// What encloses a digit, `#` or `*` as a keycap emoji.
 const KEYCAP: char = '\u{20E3}';
-
-/// How far back the person's words a running turn was given are looked for.
-const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 
 /// Keeps `message` in the DM of conversation `conversation`, its head and
 /// its archive, unless there already: whether its head was without it.
@@ -113,7 +111,8 @@ pub(crate) enum Reacted {
 }
 
 /// Keeps `emoji`, the boss's reaction, on the person's message conversation
-/// `conversation`'s running turn was given last, in its DM.
+/// `conversation`'s running turn was given last, in its DM: the whole answer
+/// to it, so its ask is done.
 pub(crate) async fn react(
     store: &dyn BossStore,
     sessions: &dyn SessionStore,
@@ -127,20 +126,25 @@ pub(crate) async fn react(
         .into_iter()
         .filter(|n| n.notice.kind == NoticeKind::Person && n.state == NoticeState::Given)
         .max_by_key(|n| n.seq);
-    Ok(
-        match given
-            .as_ref()
-            .and_then(|n| Via::of_dedupe(&n.notice.dedupe))
-        {
-            None => Reacted::NothingGiven,
-            Some((Via::Slack, _)) => Reacted::InSlack,
-            Some((Via::Desk, id)) => {
-                let reaction = reaction(conversation, &row_id(conversation, id), emoji);
-                let new = keep_once(sessions, conversation, &reaction)?;
-                Reacted::Kept(Box::new(reaction), new)
-            }
-        },
-    )
+    let Some(n) = given else {
+        return Ok(Reacted::NothingGiven);
+    };
+    Ok(match Via::of_dedupe(&n.notice.dedupe) {
+        None => Reacted::NothingGiven,
+        Some((Via::Slack, _)) => Reacted::InSlack,
+        Some((Via::Desk, id)) => {
+            let reaction = reaction(conversation, &row_id(conversation, id), emoji);
+            let new = keep_once(sessions, conversation, &reaction)?;
+            super::work::asks::answered(
+                store,
+                conversation,
+                &n.notice.dedupe,
+                &format!("Reacted {emoji}: it needed no answer."),
+            )
+            .await?;
+            Reacted::Kept(Box::new(reaction), new)
+        }
+    })
 }
 
 /// The row of `emoji`, a reaction on the DM's message `on` in conversation

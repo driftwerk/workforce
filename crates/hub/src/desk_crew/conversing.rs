@@ -735,12 +735,14 @@ impl CrewHub {
 
     /// Posts `text` to the person of `c`, the boss `b`'s conversation, in
     /// its own words: in its Desk DM, then in its Slack thread when they have
-    /// it there.
+    /// it there; the asks of this turn are closed as answered when `done`
+    /// says it finishes them.
     pub(crate) async fn tell_person(
         &self,
         b: &Bound,
         c: &Conversation,
         text: &str,
+        done: bool,
     ) -> Result<Value, String> {
         let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()));
         self.deliver_with_extras(&b.service, &c.key.person, delivery, &Default::default())
@@ -750,7 +752,12 @@ impl CrewHub {
                 "Not told: Desk couldn't post it just now; try again in a moment.".to_string()
             })?;
         let slack = slack::post(self, c, slack::Post::Text(text)).await;
-        Ok(json!(slack::said_with("Told the person.", slack)))
+        let said = slack::said_with("Told the person.", slack);
+        Ok(json!(match self.bosses() {
+            Some(bosses) =>
+                crate::boss::work::asks::told_with(bosses.store.as_ref(), c, said, done).await,
+            None => said,
+        }))
     }
 
     /// Reacts with `emoji` on the person's message the boss `b`'s

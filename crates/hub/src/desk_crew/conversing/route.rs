@@ -22,8 +22,9 @@ pub(crate) enum Call {
     Act(&'static str, Value),
     /// The sessions in scope, and the person's logins when asked.
     Sessions { logins: bool },
-    /// Words of the boss's own for the person.
-    Tell(String),
+    /// Words of the boss's own for the person, and whether they finish
+    /// what the person asked in the turn.
+    Tell { text: String, done: bool },
     /// The boss's reaction, an emoji, on the person's message.
     React(String),
 }
@@ -233,11 +234,12 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             Some("settle") => Call::Own(items::CLOSE, input.clone()),
             Some(_) => return Err("Say action: ask, open or settle.".into()),
         },
-        "crew.tell_person" => Call::Tell(
-            text(input, "text")
+        "crew.tell_person" => Call::Tell {
+            text: text(input, "text")
                 .ok_or("Say what to tell the person, in text.")?
                 .to_string(),
-        ),
+            done: input["done"].as_bool().unwrap_or(false),
+        },
         "crew.react" => Call::React(
             text(input, "emoji")
                 .filter(|e| crate::boss::dm::is_emoji(e))
@@ -427,10 +429,16 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "string", "description": "end: the watch, by its id from list" }),
             ),
         ],
-        "crew.tell_person" => vec![(
-            "text",
-            json!({ "type": "string", "description": "What to tell them, in your own words" }),
-        )],
+        "crew.tell_person" => vec![
+            (
+                "text",
+                json!({ "type": "string", "description": "What to tell them, in your own words" }),
+            ),
+            (
+                "done",
+                json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn: their asks given in it close as answered. Leave it out while the work goes on" }),
+            ),
+        ],
         "crew.react" => vec![(
             "emoji",
             json!({ "type": "string", "description": "One emoji, like 👍" }),

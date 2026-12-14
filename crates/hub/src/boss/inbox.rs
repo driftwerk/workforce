@@ -4,6 +4,7 @@
 use chrono_tz::Tz;
 
 use super::store::{Notice, NoticeKind};
+use super::work::asks::ask_handle;
 use crate::desk_surface::CHECK_IN;
 
 /// The most notices one round is given, and the most of their text: the
@@ -61,7 +62,8 @@ pub fn round(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> String {
         .join("\n\n")
 }
 
-/// Notice `n` as entry `number`: the person's own words said as theirs.
+/// Notice `n` as entry `number`: the person's own words said as theirs,
+/// with the handle of their ask.
 fn entry(number: usize, n: &Notice, tz: Tz) -> String {
     let at = n.notice.at.with_timezone(&tz).format("%H:%M");
     let again = match n.gives > 0 {
@@ -70,8 +72,11 @@ fn entry(number: usize, n: &Notice, tz: Tz) -> String {
     };
     match n.notice.kind {
         NoticeKind::Person => format!(
-            "{number}. {at} · the person wrote to you{again}:\n{}",
-            n.notice.text
+            "{number}. {at} · the person wrote to you{again}:\n{}{}",
+            n.notice.text,
+            ask_handle(n)
+                .map(|h| format!("\n(On your work list as ask {h}.)"))
+                .unwrap_or_default()
         ),
         kind => format!(
             "{number}. {at} · {}{again}\n{}",
@@ -158,8 +163,15 @@ mod tests {
             "{said}"
         );
         assert!(
-            said.contains("3. 14:02 · the person wrote to you:\nLeave the export alone."),
+            said.contains(&format!(
+                "3. 14:02 · the person wrote to you:\nLeave the export alone.\n(On your work list as ask {}.)",
+                &crate::boss::work::asks::ask_id(Uuid::nil(), "3").to_string()[..8]
+            )),
             "{said}"
+        );
+        assert!(
+            !said.contains("1. 14:02 · turn_end\nTicket 3 finished.\n(On"),
+            "only the person's words are asks: {said}"
         );
         assert_eq!(round(None, &[], chrono_tz::UTC), CHECK_IN);
     }
