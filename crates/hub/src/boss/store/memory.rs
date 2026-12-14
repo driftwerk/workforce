@@ -772,6 +772,8 @@ impl BossStore for MemoryBossStore {
         *kept = WorkItem {
             due_told_at: kept.due_told_at,
             source: kept.source.clone(),
+            carries: kept.carries,
+            carry_at: kept.carry_at,
             created_at: kept.created_at,
             updated_at: Utc::now(),
             ..item.clone()
@@ -831,6 +833,53 @@ impl BossStore for MemoryBossStore {
         let seq = rows.record(notice)?;
         if let Some(item) = rows.items.get_mut(&id) {
             item.due_told_at = Some(Utc::now().max(due_at));
+        }
+        Ok(seq)
+    }
+
+    async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .items
+            .get_mut(&id)
+            .filter(|i| i.state.is_open() && i.carry_at.is_none())
+            .map(|i| i.carry_at = Some(at))
+            .is_some())
+    }
+
+    async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
+        let now = Utc::now();
+        let mut owed: Vec<WorkItem> = self
+            .rows
+            .lock()
+            .items
+            .values()
+            .filter(|i| i.carry_at.is_some_and(|at| at <= now))
+            .cloned()
+            .collect();
+        owed.sort_by_key(|i| (i.carry_at, i.id));
+        owed.truncate(limit);
+        Ok(owed)
+    }
+
+    async fn fire_carry(
+        &self,
+        id: Uuid,
+        carry_at: DateTime<Utc>,
+        notice: Option<&NewNotice>,
+    ) -> Result<Option<i64>> {
+        let mut rows = self.rows.lock();
+        let Some(item) = rows.items.get(&id).filter(|i| i.carry_at == Some(carry_at)) else {
+            return Ok(None);
+        };
+        if notice.is_some_and(|n| n.conversation != item.conversation) {
+            return Err(eyre!("work item {id}'s notice is for another conversation"));
+        }
+        let seq = notice.map(|n| rows.record(n)).transpose()?.flatten();
+        if let Some(item) = rows.items.get_mut(&id) {
+            item.carry_at = None;
+            item.carries += i32::from(notice.is_some());
         }
         Ok(seq)
     }

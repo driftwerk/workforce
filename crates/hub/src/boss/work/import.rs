@@ -16,7 +16,7 @@ use workforce_desk::open_item::{OpenItem, OpenKind, OpenState};
 use workforce_desk::plan::PlanState;
 use workforce_desk::{Desk, PlanDetail};
 
-use super::{blank, clip, TEXT_MAX, TITLE_MAX, WAITS_MAX};
+use super::{beyond_title, blank, clip, first_line, TEXT_MAX, WAITS_MAX};
 use crate::boss::store::{BossStore, Conversation, Holder, ItemKind, ItemState, WorkItem};
 
 /// What a classic boss still owes.
@@ -50,23 +50,6 @@ impl Classic {
             assignments: store.assignments_live_of(agent).await?,
         })
     }
-}
-
-/// A title from `text`: its first line with words on it.
-fn first_line(text: &str) -> String {
-    clip(
-        text.lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("(no words)"),
-        TITLE_MAX,
-    )
-}
-
-/// `text` whole, when its title doesn't say all of it.
-fn beyond_title(text: &str) -> Option<String> {
-    (text.trim().lines().count() > 1 || text.trim().chars().count() > TITLE_MAX)
-        .then(|| text.to_string())
 }
 
 fn detail(parts: impl IntoIterator<Item = Option<String>>) -> String {
@@ -347,8 +330,9 @@ pub fn work_of(conversation: Uuid, classic: &Classic, now: DateTime<Utc>) -> Vec
 }
 
 /// Brings `classic` onto `conversation`'s work list, unless it was
-/// imported already, and owes the list whole to its next round when it
-/// brought anything; how many items it brought. Marking the conversation
+/// imported already, what went stale archived as it comes, and owes the
+/// list whole to its next round when it brought anything; how many items
+/// it brought. Marking the conversation
 /// imported is its creator's, once everything classic is brought over.
 pub async fn import(
     store: &dyn BossStore,
@@ -369,16 +353,20 @@ pub async fn import(
         .into_iter()
         .filter(|i| i.source.as_ref().is_none_or(|s| !kept.contains(s)))
         .collect();
+    let archived: HashMap<Uuid, WorkItem> = super::stale::archived(&new, Some(now), now)
+        .into_iter()
+        .map(|i| (i.id, i))
+        .collect();
     for item in &new {
-        store.add_item(item).await?;
+        store
+            .add_item(archived.get(&item.id).unwrap_or(item))
+            .await?;
     }
-    let open = new.iter().filter(|i| i.state.is_open()).count();
-    if open > super::OPEN_MAX {
-        tracing::warn!(
+    if !archived.is_empty() {
+        tracing::info!(
             conversation = %conversation.id,
-            open,
-            most = super::OPEN_MAX,
-            "more open items were brought from classic than a work list takes; the boss can add no more until some close"
+            archived = archived.len(),
+            "stale items from classic were archived as they were brought over"
         );
     }
     if !new.is_empty() {

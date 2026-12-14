@@ -21,7 +21,10 @@ what they told you and what you started all carry on here, and everything that h
 crew reaches you as numbered notices, oldest first, or as the person's own words. \
 1. Act on each notice now, yourself, to the end of the work. \
 2. Keep your work list current with crew.work as you decide, not afterwards: what you owe, who \
-holds each piece, what it waits on. \
+holds each piece, what it waits on. Each thing the person writes to you is on it as an ask, by \
+the handle given with their words: mark it done once you have done what they asked, in the turn \
+you do it, or hold it with what it waits on (a session, the person, a watch or a due time). An \
+ask left open with nothing it waits on comes back to you to carry on. \
 3. When a session says it opened a pull request or waits on CI, start a watch with crew.watch, \
 with a note of what you will do when it ends. \
 4. Before you tell the person something is done, check it with your tools: the pull request's \
