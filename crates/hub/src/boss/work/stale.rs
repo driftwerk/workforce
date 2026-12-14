@@ -1,6 +1,8 @@
-//! What the classic boss left that went stale: an item brought onto a work
-//! list and untouched for [`STALE`] is archived, dropped with why, so the
-//! list holds what is still owed and its index what still matters.
+//! What the classic boss left that went stale: a question or to-do it put to
+//! the person, brought onto a work list and untouched for [`STALE`], is
+//! archived, dropped with why, so the list holds what is still owed and its
+//! index what still matters. What the person asked for, their orders, the
+//! plans they agreed and the work under them, is never archived.
 
 use std::collections::HashSet;
 
@@ -8,15 +10,19 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{asks, under};
-use crate::boss::store::{ItemState, WorkItem};
+use crate::boss::store::{Holder, ItemKind, ItemState, WorkItem};
 
 /// How long an item brought from the classic boss stays untouched before
 /// it is archived.
 pub const STALE: chrono::Duration = chrono::Duration::days(7);
 
-/// Whether `item` was brought from the classic boss.
-fn imported(item: &WorkItem) -> bool {
-    item.source.is_some() && !asks::is_ask(item)
+/// Whether `item` is a question or to-do the classic boss put to the
+/// person, brought from it.
+fn put_to_person(item: &WorkItem) -> bool {
+    item.source.is_some()
+        && !asks::is_ask(item)
+        && item.kind == ItemKind::Ask
+        && item.holder == Holder::Person
 }
 
 /// When `item` was last touched: its own time while nothing changed it
@@ -28,9 +34,10 @@ fn touched(item: &WorkItem, imported_at: Option<DateTime<Utc>>) -> DateTime<Utc>
     }
 }
 
-/// The open items of `items` brought over at `imported_at` and archived at
-/// `now`, as they are to be saved: each untouched for [`STALE`], with every
-/// open item under it as stale, so nothing still owed is closed under it.
+/// The open questions and to-dos of `items` brought over at `imported_at`
+/// and archived at `now`, as they are to be saved: each untouched for
+/// [`STALE`], with every open item under it as stale, so nothing still owed
+/// is closed under it.
 pub fn archived(
     items: &[WorkItem],
     imported_at: Option<DateTime<Utc>>,
@@ -40,7 +47,7 @@ pub fn archived(
         .iter()
         .filter(|i| {
             i.state.is_open()
-                && imported(i)
+                && put_to_person(i)
                 && i.due_at.is_none_or(|due| due <= now)
                 && touched(i, imported_at) < now - STALE
         })

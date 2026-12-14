@@ -917,7 +917,7 @@ pub(super) async fn an_ask_the_boss_keeps_leaving_is_said_to_the_person_once(
     let ask = store.item(id).await.unwrap().unwrap();
     assert_eq!(
         (ask.state, ask.holder, ask.carries),
-        (ItemState::Waiting, Holder::Person, work::asks::CARRIES_MAX)
+        (ItemState::Waiting, Holder::Person, 0)
     );
     let said = fake.said.lock().clone();
     assert_eq!(said.len(), 1, "{said:?}");

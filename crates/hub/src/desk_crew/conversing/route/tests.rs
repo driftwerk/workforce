@@ -122,8 +122,24 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         Ok(Call::Sessions { logins: true })
     );
     assert_eq!(
-        route("crew.tell_person", &json!({ "text": " done " })),
-        Ok(Call::Tell("done".into()))
+        route(
+            "crew.tell_person",
+            &json!({ "text": " grouping them now " })
+        ),
+        Ok(Call::Tell {
+            text: "grouping them now".into(),
+            done: false
+        })
+    );
+    assert_eq!(
+        route(
+            "crew.tell_person",
+            &json!({ "text": "All 12 closed.", "done": true })
+        ),
+        Ok(Call::Tell {
+            text: "All 12 closed.".into(),
+            done: true
+        })
     );
     for emoji in ["👍", "🙏🏽", "👨‍👩‍👧", "✅", "❤️", "🇬🇧", "1️⃣", "🏴󠁧󠁢󠁳󠁣󠁴󠁿"]
     {

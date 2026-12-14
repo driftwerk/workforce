@@ -1174,9 +1174,20 @@ impl BossStore for PostgresBossStore {
         .map(|n| n > 0)
     }
 
+    async fn uncarry(&self, id: Uuid) -> Result<()> {
+        self.changed(
+            "UPDATE work_items SET carries = 0, carry_at = NULL WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .map(drop)
+    }
+
     async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
         self.many(
-            "SELECT * FROM work_items WHERE carry_at <= now() ORDER BY carry_at, id LIMIT $1",
+            "SELECT w.* FROM work_items w JOIN conversations c ON c.id = w.conversation \
+             WHERE w.carry_at <= now() AND c.paused_why IS NULL \
+             ORDER BY w.carry_at, w.id LIMIT $1",
             &[&self::limit(limit)],
             item_of,
         )

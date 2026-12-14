@@ -545,8 +545,12 @@ pub trait BossStore: Send + Sync {
     /// Has the open item come back to the boss to carry on at `at`, unless
     /// it is owed already; whether this call owed it.
     async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
-    /// Up to `limit` items owed back to the boss by now, earliest first:
-    /// one closed since is owed only to be let be.
+    /// Has the item come back to the boss no times yet, and owed at no
+    /// time: should it stall again, it comes back afresh.
+    async fn uncarry(&self, id: Uuid) -> Result<()>;
+    /// Up to `limit` items owed back to the boss by now, earliest first,
+    /// of conversations not paused: one closed since is owed only to be let
+    /// be.
     async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>>;
     /// Takes the item's carry owed at `carry_at` and, with `notice`, counts
     /// it and records the notice, at once; the notice's `seq`, or `None`

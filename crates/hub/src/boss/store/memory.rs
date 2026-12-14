@@ -848,14 +848,26 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
+    async fn uncarry(&self, id: Uuid) -> Result<()> {
+        if let Some(item) = self.rows.lock().items.get_mut(&id) {
+            item.carries = 0;
+            item.carry_at = None;
+        }
+        Ok(())
+    }
+
     async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
         let now = Utc::now();
-        let mut owed: Vec<WorkItem> = self
-            .rows
-            .lock()
+        let rows = self.rows.lock();
+        let mut owed: Vec<WorkItem> = rows
             .items
             .values()
             .filter(|i| i.carry_at.is_some_and(|at| at <= now))
+            .filter(|i| {
+                rows.conversations
+                    .get(&i.conversation)
+                    .is_some_and(|c| c.pause.is_none())
+            })
             .cloned()
             .collect();
         owed.sort_by_key(|i| (i.carry_at, i.id));

@@ -114,7 +114,7 @@ fn served(call: &Call) -> bool {
     match call {
         Call::Read(c, _) => SERVED_READ.contains(c),
         Call::Act(c, _) => SERVED_ACT.contains(c),
-        Call::Sessions { .. } | Call::Own(..) | Call::Tell(_) | Call::React(_) => true,
+        Call::Sessions { .. } | Call::Own(..) | Call::Tell { .. } | Call::React(_) => true,
     }
 }
 
@@ -177,7 +177,7 @@ impl RemoteTool {
                 )
                 .await
             }
-            Call::Tell(text) => {
+            Call::Tell { text, done } => {
                 let c = self.conversation().await?;
                 let service = state
                     .registry
@@ -191,7 +191,8 @@ impl RemoteTool {
                     crate::boss::work::asks::told_with(
                         self.store.as_ref(),
                         &c,
-                        "Told the person.".into()
+                        "Told the person.".into(),
+                        done
                     )
                     .await
                 ))
@@ -457,7 +458,7 @@ impl Tool for RemoteTool {
         match call_of(self.name, input).ok()? {
             Call::Read(..) | Call::Sessions { .. } => Some(Reach::Reads),
             Call::Own(..) => Some(Reach::Stays),
-            Call::Act(..) | Call::Tell(_) | Call::React(_) => None,
+            Call::Act(..) | Call::Tell { .. } | Call::React(_) => None,
         }
     }
 }
