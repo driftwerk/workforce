@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use uuid::Uuid;
 
 pub(crate) use workforce_core::text_enum;
@@ -651,6 +652,102 @@ pub enum DeskEvent {
     },
 }
 
+/// The most one message of a snapshot carries for a client that takes it
+/// in parts: far under any client's frame limit, however long the history.
+pub const SNAPSHOT_PART: usize = 1 << 20;
+
+/// One message of a snapshot sent in parts: a `snapshotPart` with some of
+/// its lists, or the closing `snapshot` with its layout.
+#[derive(Serialize)]
+struct SnapshotMessage<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sessions: &'a [Box<RawValue>],
+    restore: &'a [Box<RawValue>],
+    rooms: &'a [Box<RawValue>],
+    terminals: &'a [Box<RawValue>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<&'a crate::service::Layout>,
+}
+
+/// A snapshot's four lists, each item already JSON.
+type Lists = [Vec<Box<RawValue>>; 4];
+
+fn raw<T: Serialize>(items: &[T]) -> serde_json::Result<Vec<Box<RawValue>>> {
+    items.iter().map(serde_json::value::to_raw_value).collect()
+}
+
+fn snapshot_message(
+    kind: &'static str,
+    [sessions, restore, rooms, terminals]: &Lists,
+    layout: Option<&crate::service::Layout>,
+) -> serde_json::Result<String> {
+    serde_json::to_string(&SnapshotMessage {
+        kind,
+        sessions,
+        restore,
+        rooms,
+        terminals,
+        layout,
+    })
+}
+
+impl DeskEvent {
+    /// This event as the messages that carry it, each at most `most` bytes
+    /// unless one item alone is larger. Only a snapshot is ever more than
+    /// one: `snapshotPart`s carrying its sessions, restore offers, rooms and
+    /// terminals in order, then a `snapshot` with its layout and empty
+    /// lists, which the client joins to the parts before it. One that fits
+    /// is the one `snapshot` it always was.
+    pub fn messages(&self, most: usize) -> serde_json::Result<Vec<String>> {
+        let whole = serde_json::to_string(self)?;
+        let DeskEvent::Snapshot {
+            sessions,
+            restore,
+            rooms,
+            terminals,
+            layout,
+        } = self
+        else {
+            return Ok(vec![whole]);
+        };
+        if whole.len() <= most {
+            return Ok(vec![whole]);
+        }
+        let lists: Lists = [raw(sessions)?, raw(restore)?, raw(rooms)?, raw(terminals)?];
+        let room =
+            most.saturating_sub(snapshot_message("snapshotPart", &Lists::default(), None)?.len());
+        let parts = lists
+            .into_iter()
+            .enumerate()
+            .flat_map(|(list, items)| items.into_iter().map(move |item| (list, item)))
+            .fold(Vec::<(usize, Lists)>::new(), |mut parts, (list, item)| {
+                let len = item.get().len() + 1;
+                match parts.last_mut() {
+                    Some((size, part)) if *size + len <= room => {
+                        *size += len;
+                        part[list].push(item);
+                    }
+                    _ => {
+                        let mut part = Lists::default();
+                        part[list].push(item);
+                        parts.push((len, part));
+                    }
+                }
+                parts
+            });
+        parts
+            .iter()
+            .map(|(_, part)| snapshot_message("snapshotPart", part, None))
+            .chain(std::iter::once(snapshot_message(
+                "snapshot",
+                &Lists::default(),
+                Some(layout),
+            )))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSession {
@@ -759,6 +856,80 @@ mod tests {
         r.moved_to("/dev/elsewhere".into());
         assert!(!r.folder_chosen);
         assert_eq!(r.cwd, "/dev/elsewhere");
+    }
+
+    fn snapshot_of(sessions: usize, goal: &str) -> DeskEvent {
+        let views: Vec<SessionView> = (0..sessions)
+            .map(|i| {
+                let r = SessionRecord {
+                    id: Uuid::from_u128(i as u128 + 1),
+                    goal: goal.to_string(),
+                    ..crate::store::tests::record_fixture(&format!("session {i}"))
+                };
+                SessionView::new(&r, false, None, None)
+            })
+            .collect();
+        DeskEvent::Snapshot {
+            restore: views.iter().take(3).cloned().collect(),
+            sessions: views,
+            rooms: Vec::new(),
+            terminals: Vec::new(),
+            layout: crate::service::Layout::default(),
+        }
+    }
+
+    fn parsed(message: &str) -> serde_json::Value {
+        serde_json::from_str(message).unwrap()
+    }
+
+    #[test]
+    fn an_event_that_fits_is_the_one_message_it_always_was() {
+        let snapshot = snapshot_of(4, "ship it");
+        let whole = serde_json::to_string(&snapshot).unwrap();
+        assert_eq!(
+            snapshot.messages(usize::MAX).unwrap(),
+            std::slice::from_ref(&whole)
+        );
+        assert_eq!(snapshot.messages(whole.len()).unwrap(), [whole]);
+        let setting = DeskEvent::Setting {
+            key: "memory.paused".into(),
+        };
+        assert_eq!(
+            setting.messages(1).unwrap(),
+            [serde_json::to_string(&setting).unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_large_snapshot_goes_in_parts_under_the_limit_that_join_into_it() {
+        let snapshot = snapshot_of(200, &"a long goal ".repeat(40));
+        let most = 16 * 1024;
+        let messages = snapshot.messages(most).unwrap();
+        assert!(messages.len() > 2, "{} messages", messages.len());
+        assert!(messages.iter().all(|m| m.len() <= most));
+        let (last, parts) = messages.split_last().unwrap();
+        assert!(parts.iter().all(|m| parsed(m)["type"] == "snapshotPart"));
+        let mut joined = parsed(last);
+        assert_eq!(joined["type"], "snapshot");
+        for part in parts.iter().map(|m| parsed(m)) {
+            for list in ["sessions", "restore", "rooms", "terminals"] {
+                let items = part[list].as_array().unwrap().clone();
+                joined[list].as_array_mut().unwrap().extend(items);
+            }
+        }
+        assert_eq!(joined, serde_json::to_value(&snapshot).unwrap());
+    }
+
+    #[test]
+    fn an_item_larger_than_the_limit_goes_alone() {
+        let snapshot = snapshot_of(3, &"x".repeat(8 * 1024));
+        let messages = snapshot.messages(1024).unwrap();
+        let sessions: Vec<usize> = messages
+            .iter()
+            .map(|m| parsed(m)["sessions"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sessions, [1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(parsed(messages.last().unwrap())["type"], "snapshot");
     }
 
     #[test]

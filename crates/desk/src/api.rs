@@ -1101,30 +1101,68 @@ fn bounded(ws: WebSocketUpgrade) -> WebSocketUpgrade {
         .max_frame_size(SOCKET_MAX_MESSAGE)
 }
 
-async fn events(State(s): S, h: HeaderMap, Query(q): Q, ws: WebSocketUpgrade) -> Response {
-    guarded!(s, h, q);
-    let desk = s.desk.clone();
-    bounded(ws).on_upgrade(move |socket| stream_events(socket, desk))
+/// What a client of Desk's event stream asks of it: `parts=1`, the
+/// snapshot in parts of at most [`SNAPSHOT_PART`] bytes each.
+///
+/// [`SNAPSHOT_PART`]: crate::model::SNAPSHOT_PART
+#[derive(Deserialize)]
+struct EventsQuery {
+    parts: Option<u8>,
 }
 
-async fn stream_events(socket: WebSocket, desk: Desk) {
+async fn events(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Query(asked): Query<EventsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    guarded!(s, h, q);
+    let desk = s.desk.clone();
+    let most = match asked.parts {
+        Some(1) => crate::model::SNAPSHOT_PART,
+        _ => usize::MAX,
+    };
+    bounded(ws).on_upgrade(move |socket| stream_events(socket, desk, most))
+}
+
+/// Sends `event` as its messages of at most `most` bytes; false once the
+/// stream is over (gone, or the event couldn't be written).
+async fn send_event(
+    tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    event: &crate::model::DeskEvent,
+    most: usize,
+) -> bool {
+    let messages = match event.messages(most) {
+        Ok(messages) => messages,
+        Err(e) => {
+            tracing::warn!(error = %e, "a Desk event couldn't be written; its stream ends");
+            return false;
+        }
+    };
+    for message in messages {
+        if tx.send(Message::text(message)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn stream_events(socket: WebSocket, desk: Desk, most: usize) {
     let (mut tx, mut rx) = socket.split();
     let (snapshot, mut changes) = desk.subscribe();
-    let send = |e: &crate::model::DeskEvent| {
-        Message::text(serde_json::to_string(e).unwrap_or_else(|_| "{}".into()))
-    };
-    if tx.send(send(&snapshot)).await.is_err() {
+    if !send_event(&mut tx, &snapshot, most).await {
         return;
     }
     loop {
         tokio::select! {
             change = changes.recv() => match change {
-                Ok(e) => if tx.send(send(&e)).await.is_err() { return },
+                Ok(e) => if !send_event(&mut tx, &e, most).await { return },
                 // Fell behind: start again from a fresh snapshot.
                 Err(RecvError::Lagged(_)) => {
                     let (snapshot, fresh) = desk.subscribe();
                     changes = fresh;
-                    if tx.send(send(&snapshot)).await.is_err() { return }
+                    if !send_event(&mut tx, &snapshot, most).await { return }
                 }
                 Err(RecvError::Closed) => return,
             },
