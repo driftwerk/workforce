@@ -9,8 +9,9 @@ use uuid::Uuid;
 use workforce_common::session::reassigned_channel;
 
 use super::{
-    owned_by, BossStore, Conversation, NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause,
-    PauseWhy, Pausing, SlackThread, Tally, Transcript, Watch, WorkItem,
+    owned_by, BossStore, Conversation, Held, NewNotice, Notice, NoticeKind, NoticeState, Opened,
+    Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally, Transcript,
+    UpdateSettings, Watch, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -44,6 +45,9 @@ struct Rows {
     items: BTreeMap<Uuid, WorkItem>,
     transcripts: HashMap<(Uuid, CliKind), Transcript>,
     slack_threads: HashMap<Uuid, SlackThread>,
+    update_settings: HashMap<Uuid, UpdateSettings>,
+    held: BTreeMap<Uuid, Held>,
+    roundups: BTreeMap<Uuid, RoundupSlot>,
     /// Who stopped all their conversations, and when.
     stops: HashMap<String, DateTime<Utc>>,
 }
@@ -164,6 +168,9 @@ impl Rows {
         self.items.retain(|_, i| i.conversation != id);
         self.transcripts.retain(|(c, _), _| *c != id);
         self.slack_threads.remove(&id);
+        self.update_settings.remove(&id);
+        self.held.retain(|_, h| h.conversation != id);
+        self.roundups.retain(|_, r| r.conversation != id);
     }
 }
 
@@ -612,13 +619,22 @@ impl BossStore for MemoryBossStore {
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
         let mut rows = self.rows.lock();
-        let had = rows.inbox.len() + rows.watches.len();
+        let had = rows.inbox.len() + rows.watches.len() + rows.roundups.len() + rows.held.len();
         rows.inbox.retain(|_, n| {
             !(n.state == NoticeState::Done && n.done_at.is_some_and(|at| at < before))
         });
         rows.watches
             .retain(|_, w| w.ended_at.is_none_or(|at| at >= before));
-        Ok(count(had - rows.inbox.len() - rows.watches.len()))
+        rows.roundups.retain(|_, r| {
+            !(matches!(r.state, RoundupState::Told | RoundupState::Skipped) && r.due_at < before)
+        });
+        let roundups: HashSet<Uuid> = rows.roundups.keys().copied().collect();
+        rows.held.retain(|_, h| {
+            h.roundup.is_none_or(|r| roundups.contains(&r))
+                && h.settled_at.is_none_or(|at| at >= before)
+        });
+        let left = rows.inbox.len() + rows.watches.len() + rows.roundups.len() + rows.held.len();
+        Ok(count(had - left))
     }
 
     async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {
@@ -924,6 +940,209 @@ impl BossStore for MemoryBossStore {
             .transcripts
             .get(&(conversation, engine))
             .cloned())
+    }
+
+    async fn update_settings(&self, conversation: Uuid) -> Result<Option<UpdateSettings>> {
+        Ok(self.rows.lock().update_settings.get(&conversation).cloned())
+    }
+
+    async fn set_update_settings(
+        &self,
+        conversation: Uuid,
+        settings: &serde_json::Map<String, serde_json::Value>,
+        by: SetBy,
+    ) -> Result<UpdateSettings> {
+        let mut rows = self.rows.lock();
+        rows.conversation(conversation)?;
+        let set = UpdateSettings {
+            conversation,
+            settings: settings.clone(),
+            updated_at: Utc::now(),
+            updated_by: by,
+        };
+        rows.update_settings.insert(conversation, set.clone());
+        Ok(set)
+    }
+
+    async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .update_settings
+            .remove(&conversation)
+            .is_some())
+    }
+
+    async fn hold(&self, held: &Held) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        rows.conversation(held.conversation)?;
+        match rows.held.get(&held.id) {
+            Some(there) => owned_by(there, held.conversation, |h| h.conversation).map(|_| false),
+            None => {
+                rows.held.insert(
+                    held.id,
+                    Held {
+                        roundup: None,
+                        settled_at: None,
+                        ..held.clone()
+                    },
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    async fn held(&self, conversation: Uuid) -> Result<Vec<Held>> {
+        let mut open: Vec<Held> = self
+            .rows
+            .lock()
+            .held
+            .values()
+            .filter(|h| h.conversation == conversation && h.is_open())
+            .cloned()
+            .collect();
+        open.sort_by_key(|h| (h.at, h.id));
+        Ok(open)
+    }
+
+    async fn settle_held(&self, conversation: Uuid, about: &str) -> Result<u64> {
+        let now = Utc::now();
+        Ok(count(
+            self.rows
+                .lock()
+                .held
+                .values_mut()
+                .filter(|h| {
+                    h.conversation == conversation
+                        && h.is_open()
+                        && h.about.as_deref() == Some(about)
+                })
+                .map(|h| h.settled_at = Some(now))
+                .count(),
+        ))
+    }
+
+    async fn open_roundup(
+        &self,
+        conversation: Uuid,
+        slot: &str,
+        due_at: DateTime<Utc>,
+        notice: Option<&NewNotice>,
+    ) -> Result<bool> {
+        if notice.is_some_and(|n| n.conversation != conversation) {
+            return Err(eyre!("roundup {slot}'s notice is for another conversation"));
+        }
+        let mut rows = self.rows.lock();
+        rows.conversation(conversation)?;
+        if rows
+            .roundups
+            .values()
+            .any(|r| r.conversation == conversation && r.slot == slot)
+        {
+            return Ok(false);
+        }
+        if let Some(notice) = notice {
+            rows.record(notice)?;
+        }
+        let id = Uuid::new_v4();
+        rows.roundups.insert(
+            id,
+            RoundupSlot {
+                id,
+                conversation,
+                slot: slot.into(),
+                state: match notice {
+                    Some(_) => RoundupState::Due,
+                    None => RoundupState::Skipped,
+                },
+                due_at,
+                claimed_at: None,
+                told_at: None,
+                row_id: None,
+                by_boss: false,
+            },
+        );
+        Ok(true)
+    }
+
+    async fn roundup_at(&self, conversation: Uuid, slot: &str) -> Result<Option<RoundupSlot>> {
+        Ok(self
+            .rows
+            .lock()
+            .roundups
+            .values()
+            .find(|r| r.conversation == conversation && r.slot == slot)
+            .cloned())
+    }
+
+    async fn roundups(&self, conversation: Uuid, limit: usize) -> Result<Vec<RoundupSlot>> {
+        let mut theirs: Vec<RoundupSlot> = self
+            .rows
+            .lock()
+            .roundups
+            .values()
+            .filter(|r| r.conversation == conversation)
+            .cloned()
+            .collect();
+        theirs.sort_by_key(|r| (std::cmp::Reverse(r.due_at), r.id));
+        theirs.truncate(limit);
+        Ok(theirs)
+    }
+
+    async fn claim_roundups(
+        &self,
+        due_before: DateTime<Utc>,
+        lapsed_before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<RoundupSlot>> {
+        let now = Utc::now();
+        let mut rows = self.rows.lock();
+        let mut late: Vec<&mut RoundupSlot> = rows
+            .roundups
+            .values_mut()
+            .filter(|r| match r.state {
+                RoundupState::Due => r.due_at < due_before,
+                RoundupState::Posting => r.claimed_at.is_some_and(|at| at < lapsed_before),
+                RoundupState::Told | RoundupState::Skipped => false,
+            })
+            .collect();
+        late.sort_by_key(|r| r.due_at);
+        Ok(late
+            .into_iter()
+            .take(limit)
+            .map(|r| {
+                r.state = RoundupState::Posting;
+                r.claimed_at = Some(now);
+                r.clone()
+            })
+            .collect())
+    }
+
+    async fn tell_roundup(
+        &self,
+        id: Uuid,
+        claim: Option<DateTime<Utc>>,
+        row_id: &str,
+        folded: &[Uuid],
+    ) -> Result<bool> {
+        let now = Utc::now();
+        let mut rows = self.rows.lock();
+        let Some(told) = rows.roundups.get_mut(&id).filter(|r| match claim {
+            None => r.state == RoundupState::Due,
+            Some(at) => r.state == RoundupState::Posting && r.claimed_at == Some(at),
+        }) else {
+            return Ok(false);
+        };
+        told.state = RoundupState::Told;
+        told.told_at = Some(now);
+        told.row_id = Some(row_id.into());
+        told.by_boss = claim.is_none();
+        let conversation = told.conversation;
+        rows.held
+            .values_mut()
+            .filter(|h| h.conversation == conversation && h.is_open() && folded.contains(&h.id))
+            .for_each(|h| h.roundup = Some(id));
+        Ok(true)
     }
 
     async fn slack_thread(&self, conversation: Uuid) -> Result<Option<SlackThread>> {

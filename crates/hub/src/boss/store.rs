@@ -159,6 +159,7 @@ text_enum!(NoticeKind {
     Due => "due",
     Quiet => "quiet",
     CarryOn => "carry_on",
+    Roundup => "roundup",
 });
 
 text_enum!(NoticeState {
@@ -390,6 +391,92 @@ pub struct SlackThread {
     pub claimed_at: DateTime<Utc>,
 }
 
+text_enum!(SetBy {
+    Desk => "desk",
+    Chat => "chat",
+});
+
+/// The person's own update settings for a conversation whose boss's config
+/// isn't theirs: only the keys they set, by their `[oversight.updates]`
+/// names, laid over the boss's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSettings {
+    pub conversation: Uuid,
+    pub settings: serde_json::Map<String, serde_json::Value>,
+    pub updated_at: DateTime<Utc>,
+    pub updated_by: SetBy,
+}
+
+text_enum!(HeldKind {
+    Problem => "problem",
+    Finished => "finished",
+    Progress => "progress",
+    Routine => "routine",
+    NeedsYou => "needs_you",
+    Stopped => "stopped",
+    Decision => "decision",
+});
+
+text_enum!(Keeping {
+    Hold => "hold",
+    Keep => "keep",
+});
+
+/// What the hub held back from the person in place of telling them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub id: Uuid,
+    pub conversation: Uuid,
+    pub kind: HeldKind,
+    /// Held for the next roundup, or kept for when the person asks and
+    /// counted in it.
+    pub keeping: Keeping,
+    /// `session:<id>` or `item:<id>`.
+    pub about: Option<String>,
+    pub text: String,
+    /// A needs-you card, as it would have been posted.
+    pub card: Option<serde_json::Value>,
+    pub at: DateTime<Utc>,
+    /// The roundup it was folded into.
+    pub roundup: Option<Uuid>,
+    /// When its card was answered meanwhile, so no roundup says it.
+    pub settled_at: Option<DateTime<Utc>>,
+}
+
+impl Held {
+    /// Whether no roundup took it and none settled it.
+    pub fn is_open(&self) -> bool {
+        self.roundup.is_none() && self.settled_at.is_none()
+    }
+}
+
+text_enum!(RoundupState {
+    Due => "due",
+    Posting => "posting",
+    Told => "told",
+    Skipped => "skipped",
+});
+
+/// One roundup slot of a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundupSlot {
+    pub id: Uuid,
+    pub conversation: Uuid,
+    /// Its time (RFC 3339), or `now:<id>` or `flush:<id>`.
+    pub slot: String,
+    /// Due, posted plainly by a replica (`Posting`) as the boss didn't tell
+    /// it in time, told, or skipped with nothing to say.
+    pub state: RoundupState,
+    pub due_at: DateTime<Utc>,
+    /// When a replica claimed posting it: what its claim is known by.
+    pub claimed_at: Option<DateTime<Utc>>,
+    pub told_at: Option<DateTime<Utc>>,
+    /// The DM row it was told as.
+    pub row_id: Option<String>,
+    /// Told in the boss's own words.
+    pub by_boss: bool,
+}
+
 /// `row`, which must be `conversation`'s: an id is never shared between
 /// two conversations.
 fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T> {
@@ -494,7 +581,9 @@ pub trait BossStore: Send + Sync {
     async fn tally(&self, conversation: Uuid) -> Result<Tally>;
     /// Leaves every notice not done done, with `note`.
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
-    /// Deletes the notices done, and the watches ended, before `before`.
+    /// Deletes the notices done, the watches ended, the roundups told or
+    /// skipped (with the held rows folded into them) and the held rows
+    /// settled, before `before`.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
     /// Stamps `sessions` as all `holder` runs, each stamp holding for
@@ -592,6 +681,64 @@ pub trait BossStore: Send + Sync {
     ) -> Result<bool>;
     /// Drops `thread` while it is as read; whether this call dropped it.
     async fn drop_slack_thread(&self, thread: &SlackThread) -> Result<bool>;
+
+    /// The person's own update settings for the conversation.
+    async fn update_settings(&self, conversation: Uuid) -> Result<Option<UpdateSettings>>;
+    /// Sets the person's own update settings for the conversation to
+    /// `settings`, as `by` changed them.
+    async fn set_update_settings(
+        &self,
+        conversation: Uuid,
+        settings: &serde_json::Map<String, serde_json::Value>,
+        by: SetBy,
+    ) -> Result<UpdateSettings>;
+    /// Drops them; whether there were any.
+    async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool>;
+
+    /// Keeps `held` unless its id is kept already; whether this call kept
+    /// it. An id another conversation's row has is an error.
+    async fn hold(&self, held: &Held) -> Result<bool>;
+    /// The conversation's held rows no roundup took and none settled,
+    /// oldest first.
+    async fn held(&self, conversation: Uuid) -> Result<Vec<Held>>;
+    /// Settles the conversation's open held rows `about`: their card was
+    /// answered. How many.
+    async fn settle_held(&self, conversation: Uuid, about: &str) -> Result<u64>;
+
+    /// Makes the conversation's roundup `slot`, due at `due_at`, unless it
+    /// is made already: due with `notice` recorded with it, at once, or
+    /// skipped with none. Whether this call made it.
+    async fn open_roundup(
+        &self,
+        conversation: Uuid,
+        slot: &str,
+        due_at: DateTime<Utc>,
+        notice: Option<&NewNotice>,
+    ) -> Result<bool>;
+    /// The conversation's roundup `slot`.
+    async fn roundup_at(&self, conversation: Uuid, slot: &str) -> Result<Option<RoundupSlot>>;
+    /// The conversation's last `limit` roundups, latest due first.
+    async fn roundups(&self, conversation: Uuid, limit: usize) -> Result<Vec<RoundupSlot>>;
+    /// Claims posting up to `limit` roundups due before `due_before` and
+    /// not told, or claimed before `lapsed_before` and never told, earliest
+    /// first: of every replica claiming one only one is given it.
+    async fn claim_roundups(
+        &self,
+        due_before: DateTime<Utc>,
+        lapsed_before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<RoundupSlot>>;
+    /// Marks the roundup `id` told as the DM row `row_id`, and the
+    /// conversation's open held rows `folded` as in it, at once: by the
+    /// boss (`claim` none) while it is due, or by the replica whose claim
+    /// is `claim` while that claim holds. Whether it was.
+    async fn tell_roundup(
+        &self,
+        id: Uuid,
+        claim: Option<DateTime<Utc>>,
+        row_id: &str,
+        folded: &[Uuid],
+    ) -> Result<bool>;
 
     /// Keeps `transcript` unless a later turn's copy is kept; whether it was.
     async fn keep_transcript(&self, transcript: &Transcript) -> Result<bool>;
