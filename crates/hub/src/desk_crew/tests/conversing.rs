@@ -1183,7 +1183,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                 ..DeskTurn::legacy(&channel).unwrap()
             };
             let context = DeskTurnContext::new(turn, &channel, None, false, None, "r-1".into());
-            let (crew, overseer) = (&crew, &overseer);
+            let (crew, overseer, attached) = (&crew, &overseer, &attached);
             async move {
                 let words = crate::boss::person::Words {
                     id: message.to_string(),
@@ -1192,7 +1192,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     mark: context.turn.mark(),
                     trust: None,
                     via: crate::boss::person::Via::desk(&context.turn.place),
-                    files: &attached,
+                    files: attached,
                     unseen: None,
                 };
                 crate::boss::person::given(
