@@ -213,7 +213,9 @@ pub(crate) fn write_config(service: &AgentService, toml: &str) {
 
 /// `toml` with its boss's updates all coming at once, as every test
 /// written before the cadence expects (no roundups, no quiet hours, every
-/// decision told), unless it says a cadence of its own.
+/// decision told), unless it says a cadence of its own. Quiet hours are
+/// none unless it names its own even then: the default ones would hold
+/// what it tells the person whenever the tests run at night.
 fn all_at_once(toml: &str) -> String {
     let Ok(mut doc) = toml.parse::<toml_edit::DocumentMut>() else {
         return toml.to_string();
@@ -231,6 +233,9 @@ fn all_at_once(toml: &str) -> String {
         return toml.to_string();
     };
     if Cadence::KEYS.iter().any(|k| u.contains_key(k)) {
+        if !u.contains_key("quiet_hours") {
+            u.insert("quiet_hours", toml_edit::value(""));
+        }
         return doc.to_string();
     }
     for (k, v) in [
