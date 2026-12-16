@@ -46,6 +46,9 @@ mod desk_conversation_routes;
 #[path = "api/desk_link_routes.rs"]
 mod desk_link_routes;
 
+#[path = "api/desk_speech_routes.rs"]
+mod desk_speech_routes;
+
 #[path = "api/eval_routes.rs"]
 mod eval_routes;
 
