@@ -142,7 +142,7 @@ pub struct SessionLink {
     pub closed: bool,
 }
 
-/// What an item is to the person: which of the five kinds of event it is,
+/// What an item is to the person: which of the six kinds of event it is,
 /// and so where their cadence sends it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,6 +158,8 @@ pub enum EventKind {
     Progress,
     /// Nudges, checks, left alone.
     Routine,
+    /// The boss itself stopped (failing, out of plan or budget), or is back.
+    Stopped,
 }
 
 /// One thing an update says, as a teammate says it: a headline sentence,
@@ -359,8 +361,10 @@ pub fn asks_for_word(text: &str) -> bool {
 /// needs the person, or said in words to be stuck (or its session's own
 /// `account` lines, `said_of_it`, say so).
 pub fn stalled(s: &Said, said_of_it: &[&str]) -> bool {
-    matches!(s.kind, EventKind::Problem | EventKind::NeedsYou)
-        || says_stall(&s.headline)
+    matches!(
+        s.kind,
+        EventKind::Problem | EventKind::NeedsYou | EventKind::Stopped
+    ) || says_stall(&s.headline)
         || says_stall(&s.body)
         || said_of_it.iter().any(|t| says_stall(t))
 }

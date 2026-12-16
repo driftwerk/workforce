@@ -1,8 +1,12 @@
 //! When a boss tells the person what happened (`[oversight.updates]`'s
-//! cadence, [`Cadence`]): each thing it would say is one of five kinds of
+//! cadence, [`Cadence`]): each thing it would say is one of six kinds of
 //! event ([`EventKind`]), and the person's cadence routes each right away
 //! (a message of its own, shape A), into the next roundup (one message an
 //! interval, shape C), or to be said only when they ask.
+//!
+//! - **A boss that runs as one conversation** asks [`gate`] before anything
+//!   reaches the person: its answer to what they wrote always goes, and
+//!   everything else by its row, needs-you's "only if you ask" being Off.
 //!
 //! - **Quiet hours** hold what would come right away for the morning's
 //!   roundup, except what needs the person when they said so.
@@ -647,20 +651,38 @@ pub fn important(kind: ActionKind, text: &str) -> Option<Important> {
     }
 }
 
-/// Where an event of `kind` goes by `c`, `quiet` being whether it is the
-/// quiet hours: in them, what would come right away waits for the roundup,
-/// except what needs the person when they said so. Needs-you is never only
-/// on asking.
-pub fn route(kind: EventKind, c: &Cadence, quiet: bool) -> Route {
-    let base = match kind {
-        EventKind::NeedsYou => match c.needs_you {
-            Route::Ask => Route::RightAway,
-            r => r,
-        },
+/// The row of `c` an event of `kind` reads.
+fn row(kind: EventKind, c: &Cadence) -> Route {
+    match kind {
+        EventKind::NeedsYou => c.needs_you,
         EventKind::Problem => c.problems,
         EventKind::Finished => c.finished,
         EventKind::Progress => c.progress,
         EventKind::Routine => c.routine,
+        EventKind::Stopped => c.stopped,
+    }
+}
+
+/// `r` as it goes by `c` when `quiet` is whether it is the quiet hours:
+/// with no roundups, what would wait for one comes right away; in the
+/// quiet hours, what would come right away waits for their end.
+fn settled(r: Route, c: &Cadence, quiet: bool) -> Route {
+    match (r, c.roundup, quiet) {
+        (Route::Roundup, RoundupEvery::Never, false) => Route::RightAway,
+        (Route::RightAway, _, true) => Route::Roundup,
+        (r, _, _) => r,
+    }
+}
+
+/// Where an event of `kind` goes by `c`, `quiet` being whether it is the
+/// quiet hours: in them, what would come right away waits for the roundup,
+/// except what needs the person when they said so. Needs-you is never only
+/// on asking, and the boss stopping goes as a problem does.
+pub fn route(kind: EventKind, c: &Cadence, quiet: bool) -> Route {
+    let base = match kind {
+        EventKind::NeedsYou if c.needs_you == Route::Ask => Route::RightAway,
+        EventKind::Stopped => c.problems,
+        k => row(k, c),
     };
     match (base, quiet) {
         (Route::RightAway, true) if !(kind == EventKind::NeedsYou && c.quiet_needs_you) => {
@@ -671,7 +693,8 @@ pub fn route(kind: EventKind, c: &Cadence, quiet: bool) -> Route {
 }
 
 /// Where a decision goes by `c`: an important one by the decisions
-/// setting, any other as routine. In the quiet hours, as [`route`].
+/// setting, any other as routine. With no roundups and in the quiet hours,
+/// as [`settled`].
 pub fn decision_route(important: bool, c: &Cadence, quiet: bool) -> Route {
     let r = match (c.decisions, important) {
         (Decided::Ask, _) => Route::Ask,
@@ -680,16 +703,7 @@ pub fn decision_route(important: bool, c: &Cadence, quiet: bool) -> Route {
         (Decided::ImportantRightAway, true) => Route::RightAway,
         (_, false) => c.routine,
     };
-    // With no roundups, what would wait for one comes right away (in
-    // the quiet hours, as they end).
-    let r = match (r, c.roundup) {
-        (Route::Roundup, RoundupEvery::Never) => Route::RightAway,
-        (r, _) => r,
-    };
-    match (r, quiet) {
-        (Route::RightAway, true) => Route::Roundup,
-        (r, _) => r,
-    }
+    settled(r, c, quiet)
 }
 
 /// Where what one of the person's monitors saw goes by `c`, `quiet` being
@@ -705,14 +719,65 @@ pub fn monitor_route(notice: bool, c: &Cadence, quiet: bool) -> Route {
         (true, Route::Ask) => Route::Roundup,
         (true, r) => r,
     };
-    let r = match (r, c.roundup) {
-        (Route::Roundup, RoundupEvery::Never) => Route::RightAway,
-        (r, _) => r,
-    };
-    match (r, quiet) {
-        (Route::RightAway, true) => Route::Roundup,
-        (r, _) => r,
+    settled(r, c, quiet)
+}
+
+/// What a boss that runs as one conversation would put before the person,
+/// as [`gate`] weighs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saying {
+    /// Words answering what the person wrote, in the turn given them.
+    Answer,
+    /// One of the boss's own reports.
+    Report(EventKind),
+    /// A card only the person can answer.
+    NeedsYou,
+    /// The boss itself stopped, or is back.
+    Stopped,
+    /// A decision told on its own.
+    Decision { important: bool },
+}
+
+/// What becomes of a [`Saying`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Delivered at once; `notify` is whether it notifies.
+    Now { notify: bool },
+    /// Held for the next roundup.
+    Hold,
+    /// Kept for when the person asks, and counted in the roundup.
+    Keep,
+}
+
+impl Gate {
+    fn of(r: Route, c: &Cadence) -> Self {
+        match r {
+            Route::RightAway => Self::Now {
+                notify: c.also_to.desk,
+            },
+            Route::Roundup => Self::Hold,
+            Route::Ask => Self::Keep,
+        }
     }
+}
+
+/// What becomes of `saying` by `c`, `quiet` being whether it is the quiet
+/// hours. An answer to the person always goes, and notifies: they just
+/// wrote. Anything else reads its row: right away, held for the roundup,
+/// or kept for when they ask (needs-you's being Off). In the quiet hours
+/// what would come right away is held, except what needs the person when
+/// they said so; with no roundups, what would be held comes right away,
+/// out of the quiet hours.
+pub fn gate(saying: Saying, c: &Cadence, quiet: bool) -> Gate {
+    let kind = match saying {
+        Saying::Answer => return Gate::Now { notify: true },
+        Saying::Decision { important } => return Gate::of(decision_route(important, c, quiet), c),
+        Saying::Report(kind) => kind,
+        Saying::NeedsYou => EventKind::NeedsYou,
+        Saying::Stopped => EventKind::Stopped,
+    };
+    let quiet = quiet && !(kind == EventKind::NeedsYou && c.quiet_needs_you);
+    Gate::of(settled(row(kind, c), c, quiet), c)
 }
 
 /// Whether `at` (local time) is in the quiet hours `quiet` (from, until),
@@ -847,7 +912,7 @@ impl SectionKey {
         match kind {
             EventKind::NeedsYou => Self::UpToYou,
             EventKind::Finished => Self::Finished,
-            EventKind::Problem => Self::WorthKnowing,
+            EventKind::Problem | EventKind::Stopped => Self::WorthKnowing,
             EventKind::Progress | EventKind::Routine => Self::StillGoing,
         }
     }
@@ -1026,6 +1091,7 @@ pub fn render(headline: &str, r: &Roundup) -> String {
 mod tests {
     use super::*;
     use crate::update_write::SessionLink;
+    use workforce_common::oversight::AlsoTo;
 
     fn balanced() -> Cadence {
         Cadence::default()
@@ -1066,6 +1132,196 @@ mod tests {
         assert_eq!(custom.preset_name(), None, "a changed row is Custom");
         custom.needs_you = Route::Ask;
         assert_eq!(route(EventKind::NeedsYou, &custom, false), Route::RightAway);
+    }
+
+    /// The boss stopping goes as a problem does in a classic roundup.
+    #[test]
+    fn the_boss_stopping_goes_as_a_problem_for_a_classic_boss() {
+        let c = Cadence {
+            problems: Route::Roundup,
+            stopped: Route::Ask,
+            ..balanced()
+        };
+        assert_eq!(route(EventKind::Stopped, &c, false), Route::Roundup);
+        assert_eq!(SectionKey::of(EventKind::Stopped), SectionKey::WorthKnowing);
+    }
+
+    const ROUTES: [Route; 3] = [Route::RightAway, Route::Roundup, Route::Ask];
+
+    /// Every cadence the gate may be asked under: each route of the row
+    /// `kind` reads, quiet hours or not, with or without what needs the
+    /// person in them, roundups or none, a Desk notification or none.
+    fn cadences(kind: EventKind) -> impl Iterator<Item = (Cadence, bool)> {
+        ROUTES.into_iter().flat_map(move |r| {
+            [false, true].into_iter().flat_map(move |quiet| {
+                [false, true].into_iter().flat_map(move |quiet_needs_you| {
+                    [RoundupEvery::Minutes(60), RoundupEvery::Never]
+                        .into_iter()
+                        .flat_map(move |roundup| {
+                            [false, true].into_iter().map(move |desk| {
+                                let mut c = Cadence {
+                                    quiet_needs_you,
+                                    roundup,
+                                    also_to: AlsoTo {
+                                        desk,
+                                        ..balanced().also_to
+                                    },
+                                    ..balanced()
+                                };
+                                match kind {
+                                    EventKind::NeedsYou => c.needs_you = r,
+                                    EventKind::Problem => c.problems = r,
+                                    EventKind::Finished => c.finished = r,
+                                    EventKind::Progress => c.progress = r,
+                                    EventKind::Routine => c.routine = r,
+                                    EventKind::Stopped => c.stopped = r,
+                                }
+                                (c, quiet)
+                            })
+                        })
+                })
+            })
+        })
+    }
+
+    /// The gate's whole truth table: an answer always goes and notifies;
+    /// anything else reads its row, the quiet hours holding what would
+    /// come at once (needs-you aside when the person said so), and with no
+    /// roundups what would be held comes at once out of the quiet hours.
+    #[test]
+    fn the_gate_reads_each_row_by_the_quiet_hours_and_the_roundup() {
+        let kinds = [
+            EventKind::NeedsYou,
+            EventKind::Problem,
+            EventKind::Finished,
+            EventKind::Progress,
+            EventKind::Routine,
+            EventKind::Stopped,
+        ];
+        for kind in kinds {
+            for (c, quiet) in cadences(kind) {
+                let r = row(kind, &c);
+                let exempt = kind == EventKind::NeedsYou && c.quiet_needs_you;
+                let held = |q: bool| match q {
+                    true => Gate::Hold,
+                    false => Gate::Now {
+                        notify: c.also_to.desk,
+                    },
+                };
+                let want = match (r, c.roundup) {
+                    (Route::Ask, _) => Gate::Keep,
+                    (Route::RightAway, _) => held(quiet && !exempt),
+                    (Route::Roundup, RoundupEvery::Never) => held(quiet && !exempt),
+                    (Route::Roundup, _) => Gate::Hold,
+                };
+                let said = format!("{kind:?} {r:?} quiet {quiet} {c:?}");
+                assert_eq!(gate(Saying::Report(kind), &c, quiet), want, "{said}");
+                assert_eq!(
+                    gate(Saying::Answer, &c, quiet),
+                    Gate::Now { notify: true },
+                    "{said}"
+                );
+                let alike = match kind {
+                    EventKind::NeedsYou => Some(Saying::NeedsYou),
+                    EventKind::Stopped => Some(Saying::Stopped),
+                    _ => None,
+                };
+                if let Some(s) = alike {
+                    assert_eq!(gate(s, &c, quiet), want, "{said}");
+                }
+            }
+        }
+    }
+
+    /// Needs-you only on asking is Off: kept, never at once, even in the
+    /// quiet hours when the person wants what needs them then.
+    #[test]
+    fn needs_you_off_is_kept_and_never_sent() {
+        let off = Cadence {
+            needs_you: Route::Ask,
+            ..balanced()
+        };
+        for quiet in [false, true] {
+            assert_eq!(gate(Saying::NeedsYou, &off, quiet), Gate::Keep);
+        }
+        assert_eq!(
+            route(EventKind::NeedsYou, &off, false),
+            Route::RightAway,
+            "a classic boss never goes quiet on it"
+        );
+    }
+
+    /// Under Very quiet nothing interrupts but an answer to the person.
+    #[test]
+    fn very_quiet_holds_everything_but_an_answer() {
+        let c = Cadence::preset("very_quiet").unwrap();
+        for quiet in [false, true] {
+            assert_eq!(gate(Saying::Answer, &c, quiet), Gate::Now { notify: true });
+            assert_eq!(gate(Saying::NeedsYou, &c, quiet), Gate::Hold);
+            assert_eq!(gate(Saying::Stopped, &c, quiet), Gate::Hold);
+            assert_eq!(
+                gate(Saying::Report(EventKind::Problem), &c, quiet),
+                Gate::Hold
+            );
+            assert_eq!(
+                gate(Saying::Report(EventKind::Finished), &c, quiet),
+                Gate::Hold
+            );
+            assert_eq!(
+                gate(Saying::Report(EventKind::Progress), &c, quiet),
+                Gate::Keep
+            );
+            assert_eq!(
+                gate(Saying::Report(EventKind::Routine), &c, quiet),
+                Gate::Keep
+            );
+        }
+    }
+
+    /// A decision told on its own goes as [`decision_route`] sends it.
+    #[test]
+    fn a_decision_is_gated_as_its_route() {
+        for decisions in [
+            Decided::Important,
+            Decided::ImportantRightAway,
+            Decided::All,
+            Decided::Ask,
+        ] {
+            for roundup in [RoundupEvery::Minutes(60), RoundupEvery::Never] {
+                for (important, quiet) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let c = Cadence {
+                        decisions,
+                        roundup,
+                        ..balanced()
+                    };
+                    let want = match decision_route(important, &c, quiet) {
+                        Route::RightAway => Gate::Now { notify: true },
+                        Route::Roundup => Gate::Hold,
+                        Route::Ask => Gate::Keep,
+                    };
+                    assert_eq!(gate(Saying::Decision { important }, &c, quiet), want);
+                }
+            }
+        }
+        let c = Cadence {
+            decisions: Decided::ImportantRightAway,
+            roundup: RoundupEvery::Never,
+            ..balanced()
+        };
+        assert_eq!(
+            gate(Saying::Decision { important: true }, &c, false),
+            Gate::Now { notify: true }
+        );
+        assert_eq!(
+            gate(Saying::Decision { important: true }, &c, true),
+            Gate::Hold
+        );
+        assert_eq!(
+            gate(Saying::Decision { important: false }, &c, false),
+            Gate::Keep
+        );
     }
 
     /// A monitor's finding for the DM comes at once, out of the quiet
