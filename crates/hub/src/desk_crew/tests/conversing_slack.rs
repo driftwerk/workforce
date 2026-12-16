@@ -35,11 +35,11 @@ struct Slacked {
     raw: PostgresPool,
 }
 
-/// Its oversight as `runtime`, its reports posted right away, so what the
-/// boss tells the person is always posted.
+/// Its oversight as `runtime`, its reports posted right away at any hour,
+/// so what the boss tells the person is always posted.
 fn oversight(runtime: &str, also_to: &str) -> String {
     format!(
-        "{}updates = {{ also_to = [{also_to}], progress = \"right_away\" }}\n",
+        "{}updates = {{ also_to = [{also_to}], progress = \"right_away\", quiet_hours = \"\" }}\n",
         conversing("act", "nudge = true").replace("\"conversation\"", runtime)
     )
 }
