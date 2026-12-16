@@ -21,6 +21,7 @@ use workforce_desk::update::Pending;
 
 use super::tools::Bound;
 use super::CrewHub;
+use crate::boss::deliver::Carded;
 use crate::serve::AgentService;
 
 pub const NAME: &str = "crew.directives";
@@ -230,14 +231,27 @@ impl CrewHub {
             }),
             ..Default::default()
         };
+        let text = directive::card_text(&v);
+        let carded = Carded::Posted {
+            kind: DeliveryKind::Notice,
+            item: None,
+            text: text.clone(),
+            extras: Box::new(extras.clone()),
+        };
+        if self
+            .card_waits(service.agent_id.as_str(), &carded)
+            .await
+            .is_some()
+        {
+            return Ok(());
+        }
         // One look posts it, however many look at once.
         if !store.directive_card_claim(YOU, scope).await?
             || !self.still_full(service, scope).await?
         {
             return Ok(());
         }
-        let delivery =
-            crate::desk_surface::Delivery::text(DeliveryKind::Notice, directive::card_text(&v));
+        let delivery = crate::desk_surface::Delivery::text(DeliveryKind::Notice, text);
         let delivered = match self
             .deliver_with_extras(service, owner, delivery, &extras)
             .await

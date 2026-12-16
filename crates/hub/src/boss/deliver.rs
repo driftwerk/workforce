@@ -132,9 +132,10 @@ struct Holding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "as", rename_all = "snake_case")]
 pub(crate) enum Carded {
-    /// A question in the DM with the buttons of `extras`, about `item`
-    /// while it has one.
-    Question {
+    /// A message of `kind` in the DM with the buttons of `extras`, about
+    /// `item` while it has one.
+    Posted {
+        kind: DeliveryKind,
         item: Option<Uuid>,
         text: String,
         extras: Box<Extras>,
@@ -144,15 +145,27 @@ pub(crate) enum Carded {
 }
 
 impl Carded {
-    /// What it puts to the person: its item, the question or card it
-    /// carries, else its words.
+    /// What it puts to the person: its item, the plan, directives,
+    /// question or card it carries, else its words.
     pub(crate) fn about(&self) -> String {
         match self {
-            Self::Question { item: Some(id), .. } => format!("item:{id}"),
-            Self::Question { text, extras, .. } => extras
-                .questions
-                .first()
-                .map(|q| format!("question:{}", q.message_id))
+            Self::Posted { item: Some(id), .. } => format!("item:{id}"),
+            Self::Posted { text, extras, .. } => extras
+                .plan
+                .as_ref()
+                .map(|p| format!("plan:{}:{}", p.id, p.revision))
+                .or_else(|| {
+                    extras
+                        .directives
+                        .as_ref()
+                        .map(|d| format!("directives:{}", d.boss_scope))
+                })
+                .or_else(|| {
+                    extras
+                        .questions
+                        .first()
+                        .map(|q| format!("question:{}", q.message_id))
+                })
                 .or_else(|| extras.suggestions.first().map(|s| format!("card:{}", s.id)))
                 .unwrap_or_else(|| {
                     format!(
@@ -166,7 +179,7 @@ impl Carded {
 
     fn text(&self) -> &str {
         match self {
-            Self::Question { text, .. } => text,
+            Self::Posted { text, .. } => text,
             Self::Card { card } => &card.text,
         }
     }
@@ -537,7 +550,8 @@ mod tests {
     }
 
     fn question(item: Uuid, text: &str) -> Carded {
-        Carded::Question {
+        Carded::Posted {
+            kind: DeliveryKind::Question,
             item: Some(item),
             text: text.into(),
             extras: Box::default(),

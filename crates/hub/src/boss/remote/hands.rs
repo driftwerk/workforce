@@ -272,8 +272,8 @@ impl Hands for RemoteHands {
         let (service, _) = self.session(c)?;
         match card {
             Carded::Card { card } => super::card(&service, c, card.clone()).await,
-            Carded::Question { .. } => {
-                tracing::warn!(conversation = %c.id, "a served boss's held card is a question, which only a boss here makes: it isn't posted");
+            Carded::Posted { .. } => {
+                tracing::warn!(conversation = %c.id, "a served boss's held card is a DM message, which only a boss here makes: it isn't posted");
                 Ok(())
             }
         }

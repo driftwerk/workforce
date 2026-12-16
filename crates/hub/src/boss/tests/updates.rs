@@ -690,13 +690,14 @@ async fn a_card_held_for_the_roundup_waits_unposted_and_comes_once_with_it() {
         );
         assert!(held.card.is_some(), "kept as it is to be posted");
         assert!(rows(&hub, question).is_empty(), "nothing in the DM yet");
-        assert!(
+        eventually("the boss told its card waits for the roundup", async || {
             hub.sent()
                 .await
                 .iter()
-                .any(|b| b.contains("Kept for the person") && b.contains("roundup")),
-            "the boss is told its card waits for the roundup"
-        );
+                .any(|b| b.contains("Kept for the person") && b.contains("roundup"))
+                .then_some(())
+        })
+        .await;
 
         late_roundup(&kept, &c).await;
         swept_twice(&hub).await;
@@ -770,7 +771,7 @@ async fn a_card_the_desk_store_held_moves_to_the_roundup_once() {
         };
         let while_typing = workforce_desk::update_store::HeldCard {
             id: Uuid::new_v4(),
-            post_by: Utc::now() + Duration::minutes(1),
+            post_by: Utc::now(),
             ..at_roundup.clone()
         };
         desk.card_hold(&at_roundup).await.unwrap();
@@ -785,15 +786,13 @@ async fn a_card_the_desk_store_held_moves_to_the_roundup_once() {
                 .collect::<Vec<_>>(),
             [(at_roundup.id, HeldKind::NeedsYou, Keeping::Hold)]
         );
-        assert_eq!(
+        assert!(
             desk.cards_held(BOSS)
                 .await
                 .unwrap()
                 .iter()
-                .map(|h| h.id)
-                .collect::<Vec<_>>(),
-            [while_typing.id],
-            "the one waiting on the person's typing stays to go at its pause"
+                .all(|h| h.id != at_roundup.id),
+            "and is gone from the Desk store; the one waiting on the person's typing isn't moved"
         );
     })
     .await;

@@ -152,7 +152,7 @@ impl CrewHub {
 
     /// Puts a needs-you card (`text`, with `extras`' buttons) in `boss`'s
     /// DM as the person's update settings let it: a conversation boss's
-    /// through [`crate::boss::deliver::deliver_card`], a classic boss's held
+    /// through [`Self::card_waits`], a classic boss's held
     /// to its roundup in Postgres. While the person types to the boss it
     /// goes once they pause or send, at most three minutes from when the
     /// typing began, and only while its item (`item_id`) is still open.
@@ -166,9 +166,19 @@ impl CrewHub {
     ) -> Option<Delivered> {
         let (_, o) = self.overseer_named(boss)?;
         if !self.runs_classic(boss) {
+            let carded = Carded::Posted {
+                kind: DeliveryKind::Question,
+                item: item_id,
+                text: text.clone(),
+                extras: Box::new(extras.clone()),
+            };
+            if let Some(waits) = self.card_waits(boss, &carded).await {
+                return Some(waits);
+            }
             return self
-                .card_of_conversation(boss, &o, item_id, text, extras)
-                .await;
+                .card_now(boss, item_id, text, extras)
+                .await
+                .then_some(Delivered::Now);
         }
         let now = Utc::now();
         let c = o.updates.cadence;
@@ -186,7 +196,7 @@ impl CrewHub {
                 Ok(()) => Some(Delivered::Held(Some(at))),
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "keeping a needs-you for the person's cadence failed: it goes now");
-                    self.deliver_card(boss, &card.text, &card.extras, None)
+                    self.deliver_card(boss, DeliveryKind::Question, &card.text, &card.extras, None)
                         .await
                         .then_some(Delivered::Now)
                 }
@@ -197,54 +207,35 @@ impl CrewHub {
             .then_some(Delivered::Now)
     }
 
-    /// [`Self::card`] for the conversation boss `boss`, overseeing as `o`:
-    /// weighed in its conversation with the person, or posted now while it
-    /// has none, or when weighing it failed.
-    async fn card_of_conversation(
-        &self,
-        boss: &str,
-        o: &Oversight,
-        item_id: Option<Uuid>,
-        text: String,
-        extras: Extras,
-    ) -> Option<Delivered> {
-        let now = || async {
-            self.card_now(boss, item_id, text.clone(), extras.clone())
-                .await
-                .then_some(Delivered::Now)
-        };
-        let (store, c) = match self.conversing_boss(boss).await {
-            Ok(Some((_, c))) => (self.bosses()?.store.clone(), c),
-            Ok(None) => return now().await,
+    /// Whether `carded`, a card of the conversation boss `boss`, waits as
+    /// its person's update settings say: held for their roundup or kept on
+    /// the Floor, which is said. None when it goes now: their settings let
+    /// it, its boss has no conversation yet, or weighing it failed.
+    pub(crate) async fn card_waits(&self, boss: &str, carded: &Carded) -> Option<Delivered> {
+        let (_, o) = self.overseer_named(boss)?;
+        let store = self.bosses()?.store.clone();
+        let c = match self.conversing_boss(boss).await {
+            Ok(c) => c?.1,
             Err(e) => {
                 tracing::warn!(boss, error = %format!("{e:#}"), "a boss's conversation couldn't be read to weigh its card: it goes now");
-                return now().await;
+                return None;
             }
-        };
-        let carded = Carded::Question {
-            item: item_id,
-            text: text.clone(),
-            extras: Box::new(extras.clone()),
         };
         let weighed = crate::boss::deliver::deliver_card(
             store.as_ref(),
             &c,
             &o.updates.cadence,
             self.desk.timezone(),
-            &carded,
-            || async {
-                now()
-                    .await
-                    .map(drop)
-                    .ok_or_else(|| eyre::eyre!("it went nowhere"))
-            },
+            carded,
+            || async { Ok(()) },
         )
         .await;
         match weighed {
+            Ok(Delivered::Now) => None,
             Ok(d) => Some(d),
             Err(e) => {
                 tracing::warn!(boss, error = %format!("{e:#}"), "a boss's card couldn't be weighed by the person's settings: it goes now");
-                now().await
+                None
             }
         }
     }
@@ -267,7 +258,9 @@ impl CrewHub {
             .copied()
             .filter(|t| t.holds(Utc::now(), quiet, cap));
         let Some(typing) = typing else {
-            return self.deliver_card(boss, &text, &extras, None).await;
+            return self
+                .deliver_card(boss, DeliveryKind::Question, &text, &extras, None)
+                .await;
         };
         let card = HeldCard {
             id: Uuid::new_v4(),
@@ -297,6 +290,16 @@ impl CrewHub {
     /// waited. A kept card is forgotten only once it went out (or never
     /// will), so a failed post or a restart midway posts it later, once.
     pub(super) async fn post_held(&self, card: HeldCard, kept: bool) -> bool {
+        self.post_held_as(card, kept, DeliveryKind::Question).await
+    }
+
+    /// [`Self::post_held`], the card a message of `kind`.
+    pub(super) async fn post_held_as(
+        &self,
+        card: HeldCard,
+        kept: bool,
+        kind: DeliveryKind,
+    ) -> bool {
         let store = self.desk.store();
         if kept {
             match store.card_take(card.id).await {
@@ -339,7 +342,7 @@ impl CrewHub {
             return done(true).await;
         }
         if self
-            .deliver_card(&card.boss, &card.text, &card.extras, Some(request))
+            .deliver_card(&card.boss, kind, &card.text, &card.extras, Some(request))
             .await
         {
             return done(true).await;
@@ -385,7 +388,8 @@ impl CrewHub {
         };
         let typing_ends = Utc::now() + self.cap();
         for card in cards.into_iter().filter(|card| card.post_by > typing_ends) {
-            let carded = Carded::Question {
+            let carded = Carded::Posted {
+                kind: DeliveryKind::Question,
                 item: card.item_id,
                 text: card.text,
                 extras: Box::new(card.extras),
@@ -423,10 +427,12 @@ impl CrewHub {
         }
     }
 
-    /// Puts a needs-you card in `boss`'s DM now, and keeps its buttons.
+    /// Puts a needs-you card, a message of `kind`, in `boss`'s DM now, and
+    /// keeps its buttons.
     async fn deliver_card(
         &self,
         boss: &str,
+        kind: DeliveryKind,
         text: &str,
         extras: &Extras,
         request: Option<String>,
@@ -439,7 +445,7 @@ impl CrewHub {
         };
         let delivery = crate::desk_surface::Delivery {
             request_id: request,
-            ..crate::desk_surface::Delivery::text(DeliveryKind::Question, text.to_string())
+            ..crate::desk_surface::Delivery::text(kind, text.to_string())
         };
         // Its buttons kept first: the person's Desk reads the card whole
         // the moment it is in the DM.

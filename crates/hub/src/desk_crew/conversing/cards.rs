@@ -230,7 +230,7 @@ impl CrewHub {
 
     /// Puts `card`, held as `id` for the roundup of the boss `service`'s
     /// conversation `c`, before its person now, once however often asked:
-    /// a question only while its item is open.
+    /// one about an item only while it is open.
     pub(crate) async fn post_held_card(
         &self,
         service: &AgentService,
@@ -239,7 +239,12 @@ impl CrewHub {
         id: Uuid,
     ) -> eyre::Result<()> {
         match card {
-            Carded::Question { item, text, extras } => {
+            Carded::Posted {
+                kind,
+                item,
+                text,
+                extras,
+            } => {
                 let held = HeldCard {
                     id,
                     boss: c.key.agent.clone(),
@@ -248,7 +253,7 @@ impl CrewHub {
                     extras: extras.as_ref().clone(),
                     post_by: Utc::now(),
                 };
-                self.post_held(held, false).await;
+                self.post_held_as(held, false, *kind).await;
                 Ok(())
             }
             Carded::Card { card } => put_card(service, c, &dm_target(), card.clone()).await,

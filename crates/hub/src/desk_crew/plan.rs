@@ -44,6 +44,7 @@ use super::tools::Bound;
 use super::watcher::{as_carried, reported};
 use super::{down, goal};
 use super::{name_of, CrewHub};
+use crate::boss::deliver::Carded;
 use crate::serve::AgentService;
 
 /// What a plan turn's prompt starts with: the person never typed it.
@@ -2033,7 +2034,9 @@ impl CrewHub {
     }
 
     /// Puts `text` about plan `p` in its boss's DM, as a plan card for the
-    /// revision it is at now. With no DM yet, the Floor still shows it.
+    /// revision it is at now, when the person's update settings let it: one
+    /// they hold comes with their roundup. With no DM yet, or meanwhile, the
+    /// Floor still shows it.
     pub(super) async fn post_plan(&self, service: &Arc<AgentService>, p: &Plan, text: &str) {
         let Some(owner) = self.person(Some(service)) else {
             return;
@@ -2045,6 +2048,19 @@ impl CrewHub {
             }),
             ..Default::default()
         };
+        let carded = Carded::Posted {
+            kind: DeliveryKind::Plan,
+            item: None,
+            text: text.to_string(),
+            extras: Box::new(extras.clone()),
+        };
+        if self
+            .card_waits(service.agent_id.as_str(), &carded)
+            .await
+            .is_some()
+        {
+            return;
+        }
         let delivery = crate::desk_surface::Delivery::text(DeliveryKind::Plan, text.to_string());
         if let Err(e) = self
             .deliver_with_extras(service, &owner, delivery, &extras)
