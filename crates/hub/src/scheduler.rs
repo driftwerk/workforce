@@ -32,6 +32,16 @@ fn fired(job: &ScheduledJob, kind: DeliveryKind, text: impl Into<String>) -> Del
     Delivery::fired(kind, text, job.desk_alarm())
 }
 
+/// An agent turn's `text` for `job`'s Desk conversation: its answer rings as
+/// the job sets, a stopped run's notice is only told.
+fn turn_delivery(job: &ScheduledJob, text: &str, answered: bool) -> Delivery {
+    if answered {
+        fired(job, DeliveryKind::Job, text)
+    } else {
+        Delivery::text(DeliveryKind::Job, text)
+    }
+}
+
 /// The Slack channel `job` names for its result, if it names one.
 fn named_channel(job: &ScheduledJob) -> Option<&str> {
     match &job.payload {
@@ -2492,7 +2502,7 @@ impl Scheduler {
                         let mut delivered = !agent_owns_delivery
                             && (self.deliver_via_voice(job, &response).await
                                 || self
-                                    .deliver_via_desk(job, fired(job, DeliveryKind::Job, &response))
+                                    .deliver_via_desk(job, turn_delivery(job, &response, answered))
                                     .await);
 
                         // Send the agent's final text to the job's destination —
@@ -7138,6 +7148,13 @@ mod tests {
             .await;
         let told = last_mark();
         assert_eq!((told.delivery, told.alarm), (Some(DeliveryKind::Job), None));
+
+        let job = sched.get_job(&id).await.unwrap();
+        assert!(turn_delivery(&job, "done", true).alarm.is_some());
+        assert_eq!(
+            turn_delivery(&job, "stopped: over budget", false).alarm,
+            None
+        );
     }
 
     #[tokio::test]

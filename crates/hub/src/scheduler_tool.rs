@@ -12,7 +12,6 @@ use crate::hub_core::schedules::{
     EditRefused, JobEdit, JobPayload, RecurringCost, Schedule, ScheduledJob, SessionMode,
     PINNED_COST,
 };
-use crate::reminder_tool::alarm_of;
 use crate::scheduler::{schedule_mutable_by, schedule_visible_to, Scheduler};
 use crate::user_config::current_identity_id;
 use workforce_core::alarm::Alarm;
@@ -140,7 +139,7 @@ struct SchedulerInput {
     /// estimate for this creation.
     #[serde(default)]
     confirmed: Option<bool>,
-    /// How its answers ring in Desk, in place of the person's defaults.
+    /// How its answers ring in Desk, in place of its agent's own settings there.
     #[serde(default)]
     alarm: Option<serde_json::Value>,
 }
@@ -482,7 +481,7 @@ impl SchedulerTool {
                 ));
             }
         };
-        let alarm = match alarm_of(input.alarm.take()) {
+        let alarm = match Alarm::from_optional(input.alarm.take()) {
             Ok(alarm) => alarm.unwrap_or_default(),
             Err(e) => return Ok(ToolResult::failure(e, start.elapsed().as_millis() as u64)),
         };
@@ -739,7 +738,7 @@ impl SchedulerTool {
             Ok(job) => job,
             Err(denied) => return Ok(denied),
         };
-        let alarm = match alarm_of(input.alarm.take()) {
+        let alarm = match Alarm::from_optional(input.alarm.take()) {
             Ok(alarm) => alarm,
             Err(e) => return Ok(ToolResult::failure(e, elapsed())),
         };

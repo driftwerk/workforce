@@ -98,8 +98,8 @@ pub struct ScheduledJob {
     /// allows it an hour, in place of being held to its usual.
     #[serde(default)]
     pub plan_hourly_limit: Option<f64>,
-    /// How its firings ring on Desk, where it sets that in place of the
-    /// person's defaults. Always written, so a shared store's field merge
+    /// How its firings ring on Desk, where it sets that in place of its
+    /// agent's own alarm settings there. Always written, so a shared store's field merge
     /// clears it as well as sets it.
     #[serde(default)]
     pub alarm: Alarm,
@@ -365,7 +365,7 @@ pub struct JobEdit {
     #[serde(default)]
     pub plan_hourly_limit: Option<f64>,
     /// How its firings ring on Desk, in place of what it had.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "Alarm::deserialize_optional")]
     pub alarm: Option<Alarm>,
     /// The user has seen what the edit is forecast to cost and approved it.
     #[serde(default)]

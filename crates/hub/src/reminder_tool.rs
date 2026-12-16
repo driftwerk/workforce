@@ -75,7 +75,7 @@ struct ReminderInput {
     /// Reminder/job ID (for update and cancel).
     #[serde(default)]
     job_id: Option<String>,
-    /// How it rings in Desk, in place of the person's defaults.
+    /// How it rings in Desk, in place of its agent's own settings there.
     #[serde(default)]
     alarm: Option<serde_json::Value>,
 }
@@ -166,7 +166,7 @@ impl ReminderTool {
                 ));
             }
         };
-        let alarm = match alarm_of(input.alarm) {
+        let alarm = match Alarm::from_optional(input.alarm) {
             Ok(alarm) => alarm.unwrap_or_default(),
             Err(e) => return Ok(ToolResult::failure(e, start.elapsed().as_millis() as u64)),
         };
@@ -357,7 +357,7 @@ impl ReminderTool {
 
     async fn handle_update(&self, input: ReminderInput, start: Instant) -> Result<ToolResult> {
         let elapsed = || start.elapsed().as_millis() as u64;
-        let alarm = match alarm_of(input.alarm) {
+        let alarm = match Alarm::from_optional(input.alarm) {
             Ok(Some(alarm)) => alarm,
             Ok(None) => {
                 return Ok(ToolResult::failure(
@@ -408,11 +408,6 @@ impl ReminderTool {
             elapsed(),
         ))
     }
-}
-
-/// The alarm a tool call gives, if it gives one.
-pub(crate) fn alarm_of(input: Option<serde_json::Value>) -> Result<Option<Alarm>, String> {
-    input.map(Alarm::from_input).transpose()
 }
 
 /// Format an interval in seconds as a human-readable string.

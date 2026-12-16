@@ -83,6 +83,19 @@ pub struct Alarm {
 }
 
 impl Alarm {
+    /// An alarm a tool or a request may leave out, as `from_input` reads it.
+    pub fn from_optional(input: Option<Value>) -> Result<Option<Self>, String> {
+        input.map(Self::from_input).transpose()
+    }
+
+    /// For `serde(deserialize_with)`: an optional alarm read as
+    /// `from_optional` reads it, so a request refuses what a tool would.
+    pub fn deserialize_optional<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Self>, D::Error> {
+        Self::from_optional(Option::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+
     /// An alarm as a tool or a request gives it, refused in words the
     /// asker can act on.
     pub fn from_input(input: Value) -> Result<Self, String> {
@@ -216,6 +229,27 @@ mod tests {
                 snoozes: Some(3),
             }
         );
+    }
+
+    #[test]
+    fn a_request_refuses_what_a_tool_would() {
+        #[derive(Debug, Deserialize)]
+        struct Edit {
+            #[serde(default, deserialize_with = "Alarm::deserialize_optional")]
+            alarm: Option<Alarm>,
+        }
+        let read = |v| serde_json::from_value::<Edit>(v).map(|e| e.alarm);
+        assert_eq!(read(json!({})).unwrap(), None);
+        assert_eq!(read(json!({"alarm": null})).unwrap(), None);
+        assert_eq!(
+            read(json!({"alarm": {"snoozes": 2}})).unwrap(),
+            Some(Alarm {
+                snoozes: Some(2),
+                ..Alarm::default()
+            })
+        );
+        let refused = read(json!({"alarm": {"volume": 11}})).unwrap_err();
+        assert!(refused.to_string().contains("volume"), "{refused}");
     }
 
     #[test]
