@@ -1041,10 +1041,12 @@ impl CrewHub {
             crew: self,
             service: &b.service,
             oversight: &b.oversight,
+            editor: c.map(|c| c.key.person.as_str()),
         };
         crate::boss::updates::set(bosses, &kept, c, input, by)
             .await
             .map(|cadence| crate::boss::updates::changed(&cadence))
+            .map_err(String::from)
     }
 
     /// The person asks the conversation boss `agent` for its roundup now:

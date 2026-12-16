@@ -1053,6 +1053,7 @@ async fn a_change_in_desk_is_kept_in_the_bosss_config_any_row_left_goes_and_the_
             crew: &hub.crew,
             service: &hub.overseer,
             oversight: &oversight,
+            editor: None,
         };
         let change = json!({ "preset": "very_quiet", "working_notes": "all" });
         let set = updates::set(&hub.bosses, &config, Some(&c), &change, SetBy::Desk)
@@ -1105,7 +1106,11 @@ async fn a_conversation_from_before_is_told_once_across_replicas_that_its_boss_f
         .await;
         let c = hub.conversation().await;
         assert!(
-            kept.store.owed("updates:v1", 10).await.unwrap().is_empty(),
+            kept.store
+                .owed("updates:v1", None, 10)
+                .await
+                .unwrap()
+                .is_empty(),
             "one made since owes nothing"
         );
         kept.rows
@@ -1131,7 +1136,12 @@ async fn a_conversation_from_before_is_told_once_across_replicas_that_its_boss_f
         assert_eq!(rows(&hub, line).len(), 1);
         let shown = marks(&hub, line).remove(0);
         assert!(shown.noticed && shown.notify != Some(true), "a quiet row");
-        assert!(kept.store.owed("updates:v1", 10).await.unwrap().is_empty());
+        assert!(kept
+            .store
+            .owed("updates:v1", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
     })
     .await;
 }

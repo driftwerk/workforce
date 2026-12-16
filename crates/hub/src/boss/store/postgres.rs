@@ -1381,17 +1381,22 @@ impl BossStore for PostgresBossStore {
                 .await?
             }
         };
-        match (&set, self.conversation(conversation).await?) {
-            (None, None) => Err(missing(conversation)),
-            _ => Ok(set),
+        match set {
+            None if self.conversation(conversation).await?.is_none() => Err(missing(conversation)),
+            set => Ok(set),
         }
     }
 
-    async fn owed(&self, what: &str, limit: usize) -> Result<Vec<Conversation>> {
+    async fn owed(
+        &self,
+        what: &str,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<Conversation>> {
         self.many(
             "SELECT c.* FROM conversations c JOIN owed o ON o.conversation = c.id \
-             WHERE o.what = $1 ORDER BY c.created_at, c.id LIMIT $2",
-            &[&what, &self::limit(limit)],
+             WHERE o.what = $1 AND ($2::uuid IS NULL OR c.id > $2) ORDER BY c.id LIMIT $3",
+            &[&what, &after, &self::limit(limit)],
             conversation_of,
         )
         .await

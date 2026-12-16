@@ -339,8 +339,6 @@ impl RemoteTool {
         }
     }
 
-    /// The conversation whose turn this is, when it is this boss's over
-    /// this group.
     /// `crew.preferences of: updates` in the person's conversation: their
     /// settings said or their roundup asked for, or changed in their own
     /// row, over its owner's, on their own word this turn.
@@ -363,8 +361,11 @@ impl RemoteTool {
         updates::set(&bosses, &Kept::Row { base }, Some(&c), input, SetBy::Chat)
             .await
             .map(|cadence| updates::changed(&cadence))
+            .map_err(String::from)
     }
 
+    /// The conversation whose turn this is, when it is this boss's over
+    /// this group.
     async fn conversation(&self) -> Result<Conversation, String> {
         crate::boss::this_turns(self.store.as_ref())
             .await

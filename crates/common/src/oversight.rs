@@ -2145,8 +2145,6 @@ mod tests {
         assert_eq!(at_once.preset_name(), Some("as_it_happens"));
     }
 
-    /// Each preset reads back as itself, through the config as written;
-    /// a changed row, roundup or working notes is Custom.
     #[test]
     fn a_cadence_written_reads_back_as_itself_and_keys_laid_over_it_are_checked() {
         let custom = Cadence {
@@ -2185,6 +2183,8 @@ mod tests {
             .starts_with("With no roundups, finished work and progress would never be told"));
     }
 
+    /// Each preset reads back as itself, through the config as written;
+    /// a changed row, roundup or working notes is Custom.
     #[test]
     fn each_preset_round_trips_and_any_change_is_custom() {
         for name in PRESETS {

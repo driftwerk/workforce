@@ -1459,7 +1459,7 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
 
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (_, crew, _, _llm) = overseeing_conversing(
+        let (overseer, crew, _, _llm) = overseeing_conversing(
             dir.path(),
             pool,
             &conversing("act", "nudge = true"),
@@ -1471,6 +1471,10 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         let bob = Identity::new("Bob", IdentityRole::Member);
         fx.identities.create(&ann).unwrap();
         fx.identities.create(&bob).unwrap();
+        overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, &ann.id.to_string(), "desk")
+            .unwrap();
         let (_, ann_desk) = pair_device(&fx, &devices, &mut ann, "Ann's Mac");
         let jwt = crate::jwt::JwtConfig::new("a-test-secret-of-at-least-32-bytes!!".into(), 3600)
             .unwrap();
@@ -1611,10 +1615,53 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{read}");
+        assert_eq!(read["error"], "refused", "{read}");
         assert!(
-            read["error"].as_str().is_some_and(|e| !e.is_empty()),
+            read["said"]
+                .as_str()
+                .is_some_and(|said| said.contains("How often the roundup comes")),
             "{read}"
         );
+        for asked in [json!({ "roundup": "2h", "roundups": "1h" }), json!("quiet")] {
+            let (status, read) = send(
+                "PUT",
+                updates_path(),
+                Some(ann_jwt.clone()),
+                Some(asked.clone()),
+            )
+            .await;
+            assert_eq!(
+                (status, read["error"].clone()),
+                (StatusCode::BAD_REQUEST, json!("refused")),
+                "{asked} {read}"
+            );
+        }
+        let configured = || {
+            crew.oversight_of(&crew.overseer_named("desk").unwrap().0)
+                .updates
+                .cadence
+        };
+        let before = configured();
+        assert_eq!(
+            before.roundup,
+            workforce_common::oversight::RoundupEvery::Minutes(30),
+            "nothing refused was kept"
+        );
+        for method in ["GET", "PUT"] {
+            let (status, read) = send(
+                method,
+                updates_path(),
+                Some(bob_jwt.clone()),
+                Some(json!({ "preset": "as_it_happens" })),
+            )
+            .await;
+            assert_eq!(
+                (status, read["error"].clone()),
+                (StatusCode::NOT_FOUND, json!("no_boss")),
+                "Bob's {method}: the Desk's boss isn't his"
+            );
+        }
+        assert_eq!(configured(), before, "Bob changes nothing of Ann's");
         let (status, read) = ask(
             "GET",
             "/api/desk/boss/nobody/updates".into(),

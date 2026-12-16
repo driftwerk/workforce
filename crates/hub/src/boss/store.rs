@@ -736,8 +736,13 @@ pub trait BossStore: Send + Sync {
     async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool>;
 
     /// The conversations owed `what`, a word said once in each made before
-    /// it was owed: at most `limit`, oldest first.
-    async fn owed(&self, what: &str, limit: usize) -> Result<Vec<Conversation>>;
+    /// it was owed: at most `limit`, by id, past `after` when given.
+    async fn owed(
+        &self,
+        what: &str,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<Conversation>>;
     /// Records `notice` in its conversation when it is owed `what`, paying
     /// the debt in the same step: whether this call did.
     async fn pay(&self, what: &str, notice: &NewNotice) -> Result<bool>;

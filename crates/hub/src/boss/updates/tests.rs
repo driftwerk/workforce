@@ -104,11 +104,10 @@ async fn a_change_that_doesnt_read_is_refused_in_the_settings_words_and_nothing_
         &json!({ "roundup": "never" }),
         SetBy::Desk,
     )
-    .await
-    .unwrap_err();
+    .await;
     assert!(
-        never.starts_with("Not changed: With no roundups"),
-        "{never}"
+        matches!(&never, Err(NotSet::Refused(why)) if why.starts_with("Not changed: With no roundups")),
+        "{never:?}"
     );
     assert_eq!(of(store, &ann, base).await, kept, "unchanged");
     assert!(
