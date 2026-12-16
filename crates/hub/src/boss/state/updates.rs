@@ -3,27 +3,45 @@
 //! changed by the one writer, [`crate::boss::updates::set`].
 //!
 //! The conversation is the one of `?scope=`: `main`, or a group's key; on
-//! this hub's Desk, its boss's own when unsaid. A group's boss here keeps
-//! the person's own settings over its owner's; with no conversation yet,
-//! there is nothing to keep them for.
+//! this hub's Desk, its boss's own when unsaid, and only for the person it
+//! works for. A group's boss here keeps the person's own settings over its
+//! owner's; with no conversation yet, there is nothing to keep them for.
+
+use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono_tz::Tz;
-use serde_json::Value;
-use workforce_common::oversight::{Cadence, Runtime};
+use serde_json::{json, Value};
+use workforce_common::oversight::{Cadence, Oversight, Runtime};
 
 use super::{boss_of, failed, person_asking, refusal, theirs, Asked, Boss, Routes, S};
 use crate::boss::store::{Conversation, SetBy};
-use crate::boss::updates::{self, Kept};
-use crate::boss::{BossKey, Bosses};
+use crate::boss::updates::{self, Kept, NotSet};
+use crate::boss::Bosses;
+use crate::desk_crew::CrewHub;
+use crate::serve::AgentService;
 
-/// The conversation asked of, with the boss that runs it.
+/// Where the boss asked of keeps the person's settings.
+enum Keeper {
+    /// This hub's Desk's boss, the person's own: its config.toml.
+    Desks {
+        crew: Arc<CrewHub>,
+        service: Arc<AgentService>,
+        oversight: Box<Oversight>,
+    },
+    /// A group's boss here: the person's own row, over its owner's config.
+    Groups(Arc<AgentService>),
+}
+
+/// The conversation asked of, by the person asking, with where its boss
+/// keeps their settings.
 struct Found {
     bosses: Bosses,
-    boss: Boss,
+    person: String,
+    keeper: Keeper,
     c: Option<Conversation>,
 }
 
@@ -32,52 +50,72 @@ struct Found {
 /// conversation, and, for a group's, they have one with it.
 async fn found(r: &Routes, h: &HeaderMap, q: &Asked, agent: &str) -> Result<Found, Response> {
     let (person, bosses) = person_asking(r, h, q.token.as_deref()).await?;
-    let boss = boss_of(r, &person, agent, q.scope.as_deref())
-        .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_boss"))?;
+    let no_boss = || refusal(StatusCode::NOT_FOUND, "no_boss");
+    let boss = boss_of(r, &person, agent, q.scope.as_deref()).ok_or_else(no_boss)?;
     if boss.runtime(&r.state) != Runtime::Conversation {
         return Err(refusal(StatusCode::NOT_FOUND, "not_a_conversation"));
     }
-    let scope = match (&boss, q.scope.as_deref()) {
-        (_, Some(scope)) => scope.to_string(),
-        (Boss::Desks(_, o), None) => BossKey::of(agent, person.as_str(), &o.scope).scope,
-        (Boss::Groups(_), None) => return Err(refusal(StatusCode::NOT_FOUND, "no_boss")),
+    let (keeper, scope) = match boss {
+        Boss::Desks(service, oversight) => {
+            let crew = r.crew.clone().ok_or_else(no_boss)?;
+            let key = crate::boss::conversation::key_of(&crew, &service, &oversight)
+                .filter(|key| key.person == person)
+                .ok_or_else(no_boss)?;
+            let keeper = Keeper::Desks {
+                crew,
+                service,
+                oversight,
+            };
+            (keeper, q.scope.clone().unwrap_or(key.scope))
+        }
+        Boss::Groups(service) => (
+            Keeper::Groups(service),
+            q.scope.clone().ok_or_else(no_boss)?,
+        ),
     };
     let c = theirs(&bosses, &person, agent, Some(&scope))
         .await
         .map_err(failed)?
         .into_iter()
         .next();
-    match (&boss, c) {
-        (Boss::Groups(_), None) => Err(refusal(StatusCode::NOT_FOUND, "no_conversations")),
-        (_, c) => Ok(Found { bosses, boss, c }),
+    match (&keeper, c) {
+        (Keeper::Groups(_), None) => Err(refusal(StatusCode::NOT_FOUND, "no_conversations")),
+        (_, c) => Ok(Found {
+            bosses,
+            person,
+            keeper,
+            c,
+        }),
     }
 }
 
 impl Found {
-    /// Where its settings are kept, and its person's timezone.
-    fn kept<'a>(&'a self, r: &'a Routes) -> Option<(Kept<'a>, Tz)> {
-        match &self.boss {
-            Boss::Desks(service, oversight) => {
-                let crew = r.crew.as_deref()?;
-                Some((
-                    Kept::Config {
-                        crew,
-                        service,
-                        oversight,
-                    },
-                    crew.desk().timezone(),
-                ))
-            }
-            Boss::Groups(service) => Some((
+    /// Where its settings are kept, read on `r`, and its person's timezone.
+    fn kept<'a>(&'a self, r: &Routes) -> (Kept<'a>, Tz) {
+        match &self.keeper {
+            Keeper::Desks {
+                crew,
+                service,
+                oversight,
+            } => (
+                Kept::Config {
+                    crew,
+                    service,
+                    oversight,
+                    editor: Some(&self.person),
+                },
+                crew.desk().timezone(),
+            ),
+            Keeper::Groups(service) => (
                 Kept::Row {
                     base: r.state.uplinks.oversight.of(service).updates.cadence,
                 },
                 service.config.user_timezone(),
-            )),
+            ),
         }
     }
 
-    /// Its person's settings now.
+    /// Its person's settings now, kept where `kept` keeps them.
     async fn cadence(&self, kept: &Kept<'_>) -> Cadence {
         match (kept, &self.c) {
             (Kept::Row { base }, Some(c)) => {
@@ -92,9 +130,7 @@ impl Found {
 /// What Desk shows of `f`'s settings, `cadence` when said, else as they
 /// are kept now.
 async fn answer(r: &Routes, f: &Found, cadence: Option<Cadence>) -> Response {
-    let Some((kept, tz)) = f.kept(r) else {
-        return refusal(StatusCode::NOT_FOUND, "no_boss");
-    };
+    let (kept, tz) = f.kept(r);
     let cadence = match cadence {
         Some(cadence) => cadence,
         None => f.cadence(&kept).await,
@@ -103,6 +139,26 @@ async fn answer(r: &Routes, f: &Found, cadence: Option<Cadence>) -> Response {
         Ok(shown) => Json(shown).into_response(),
         Err(e) => failed(e),
     }
+}
+
+/// A change refused, `said` in the settings' own words.
+fn refused(said: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "refused", "said": said })),
+    )
+        .into_response()
+}
+
+/// What of `body` isn't a change Desk may ask for: anything but an object
+/// of a `preset` and `[oversight.updates]`'s keys.
+fn unasked(body: &Value) -> Option<String> {
+    let Some(keys) = body.as_object() else {
+        return Some("Not changed: say the settings to change.".into());
+    };
+    keys.keys()
+        .find(|k| *k != "preset" && !Cadence::KEYS.contains(&k.as_str()))
+        .map(|k| format!("Not changed: {k} isn't one of the update settings."))
 }
 
 pub(super) async fn read(
@@ -128,11 +184,16 @@ pub(super) async fn change(
         Ok(f) => f,
         Err(refused) => return refused,
     };
-    let Some((kept, _)) = f.kept(&r) else {
-        return refusal(StatusCode::NOT_FOUND, "no_boss");
-    };
+    if let Some(why) = unasked(&body) {
+        return refused(&why);
+    }
+    let (kept, _) = f.kept(&r);
     match updates::set(&f.bosses, &kept, f.c.as_ref(), &body, SetBy::Desk).await {
         Ok(cadence) => answer(&r, &f, Some(cadence)).await,
-        Err(why) => refusal(StatusCode::BAD_REQUEST, &why),
+        Err(NotSet::Refused(why)) => refused(&why),
+        Err(NotSet::Unavailable(why)) => {
+            tracing::warn!(why, "the person's update settings couldn't be changed");
+            refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+        }
     }
 }

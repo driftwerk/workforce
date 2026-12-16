@@ -159,6 +159,9 @@ pub(crate) struct Runner {
     /// When this replica last pruned what the store keeps done with: as
     /// pruning twice prunes nothing more, any replica may, once a day.
     pruned: Mutex<Option<std::time::Instant>>,
+    /// Where the next sweep reads on from of the conversations owed the
+    /// line that their boss follows their update settings.
+    following: Mutex<Option<Uuid>>,
     /// Its hub stopping: no turn begins once it is.
     cancel: CancellationToken,
 }
@@ -193,6 +196,7 @@ impl Runner {
             items_failing: Mutex::default(),
             compacting: Mutex::default(),
             pruned: Mutex::default(),
+            following: Mutex::default(),
             cancel,
         })
     }
@@ -278,7 +282,10 @@ impl Runner {
         for id in roundup::sweep(store, self.hands.as_ref()).await? {
             self.wake(id);
         }
-        for id in super::updates::tell_following(store, self.hands.as_ref()).await? {
+        let after = *self.following.lock();
+        let followed = super::updates::tell_following(store, self.hands.as_ref(), after).await?;
+        *self.following.lock() = followed.next;
+        for id in followed.told {
             self.wake(id);
         }
         self.prune();

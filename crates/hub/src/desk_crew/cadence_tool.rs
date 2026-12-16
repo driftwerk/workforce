@@ -276,13 +276,13 @@ impl CrewHub {
     }
 
     /// Writes `changes` into the boss `service`'s config.toml, the
-    /// person's own, as Desk's settings save it, edited by `person`, else
+    /// person's own, as Desk's settings save it, edited by `editor`, else
     /// the one it works for: the cadence it then reads as, or what is
     /// wrong, in the settings' words, with nothing changed.
     pub(crate) async fn write_cadence(
         &self,
         service: &AgentService,
-        person: Option<&str>,
+        editor: Option<&str>,
         changes: &[(&'static str, toml_edit::Value)],
     ) -> Result<Cadence, String> {
         if workforce_desk::grant::is_served(service.agent_id.as_str()) {
@@ -291,7 +291,7 @@ impl CrewHub {
                     .into(),
             );
         }
-        let owner = person
+        let owner = editor
             .map(str::to_string)
             .or_else(|| self.person(Some(service)))
             .ok_or("There is no person to change it for.")?;

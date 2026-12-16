@@ -1622,14 +1622,27 @@ where
 {
     const V1: &str = "updates:v1";
     let person = unique("the-person");
-    let (c, fresh) = (
+    let (c, fresh, also) = (
         conversation(store, &person, "main").await.id,
         conversation(store, &person, "group-a").await.id,
+        conversation(store, &person, "group-b").await.id,
     );
     owe(c).await;
+    owe(also).await;
     let ids = |owed: Vec<Conversation>| owed.into_iter().map(|c| c.id).collect::<Vec<_>>();
-    assert_eq!(ids(store.owed(V1, 10).await.unwrap()), [c]);
-    assert!(store.owed("updates:v2", 10).await.unwrap().is_empty());
+    let (first, second) = (c.min(also), c.max(also));
+    assert_eq!(
+        ids(store.owed(V1, None, 10).await.unwrap()),
+        [first, second]
+    );
+    assert_eq!(ids(store.owed(V1, None, 1).await.unwrap()), [first]);
+    assert_eq!(
+        ids(store.owed(V1, Some(first), 10).await.unwrap()),
+        [second],
+        "read on past the last read"
+    );
+    assert!(store.owed(V1, Some(second), 10).await.unwrap().is_empty());
+    assert!(store.owed("updates:v2", None, 10).await.unwrap().is_empty());
     let line = |conversation| notice(conversation, NoticeKind::Preference, V1);
     assert!(
         !store.pay(V1, &line(fresh)).await.unwrap(),
@@ -1648,7 +1661,7 @@ where
             .collect::<Vec<_>>(),
         [V1]
     );
-    assert!(store.owed(V1, 10).await.unwrap().is_empty());
+    assert_eq!(ids(store.owed(V1, None, 10).await.unwrap()), [also]);
 }
 
 pub(super) async fn holds(store: &dyn BossStore) {

@@ -28,7 +28,6 @@ pub struct MemoryBossStore {
 
 #[cfg(test)]
 impl MemoryBossStore {
-    /// Fails the next `n` records.
     /// Owes `conversation` `what`, as a migration owes those made before
     /// a release.
     pub(crate) fn owe(&self, conversation: Uuid, what: &str) {
@@ -38,6 +37,7 @@ impl MemoryBossStore {
             .insert((conversation, what.to_string()));
     }
 
+    /// Fails the next `n` records.
     pub(crate) fn fail_records(&self, n: usize) {
         self.failing.store(n, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1029,15 +1029,23 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
-    async fn owed(&self, what: &str, limit: usize) -> Result<Vec<Conversation>> {
+    async fn owed(
+        &self,
+        what: &str,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<Conversation>> {
         let rows = self.rows.lock();
         let mut owed: Vec<Conversation> = rows
             .conversations
             .values()
-            .filter(|c| rows.owed.contains(&(c.id, what.to_string())))
+            .filter(|c| {
+                after.is_none_or(|after| c.id > after)
+                    && rows.owed.contains(&(c.id, what.to_string()))
+            })
             .cloned()
             .collect();
-        owed.sort_by_key(|c| (c.created_at, c.id));
+        owed.sort_by_key(|c| c.id);
         owed.truncate(limit);
         Ok(owed)
     }
