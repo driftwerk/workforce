@@ -857,6 +857,18 @@ impl MachineSession {
     }
 }
 
+/// What came of the person asking a boss for its roundup now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoundupNow {
+    /// One comes.
+    Asked,
+    /// Nothing happened since the last: what the person is told, as
+    /// "Nothing new since 12:00."
+    Nothing(String),
+    /// None could be asked for just now: why, in words.
+    Unasked(String),
+}
+
 /// The hub's side of the crew: its agents, the overseer, and doing what a
 /// suggestion proposed.
 #[async_trait::async_trait]
@@ -1004,10 +1016,10 @@ pub trait Crew: Send + Sync {
         None
     }
     /// The person asks the boss `agent` for its roundup now ("Roundup
-    /// now"): one goes at its next look, unless nothing happened since the
-    /// last. False when `agent` is no boss here.
-    fn roundup_now(&self, _agent: &str) -> bool {
-        false
+    /// now"): one comes, unless nothing happened since the last, which its
+    /// DM then says. None when `agent` is no boss here.
+    async fn roundup_now(&self, _agent: &str) -> Option<RoundupNow> {
+        None
     }
     /// What Desk says of the person: whether its window is attended, and
     /// which boss's DM (by its agent) is on screen.

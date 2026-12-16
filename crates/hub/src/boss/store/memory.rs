@@ -1064,11 +1064,10 @@ impl BossStore for MemoryBossStore {
         }
         let mut rows = self.rows.lock();
         rows.conversation(conversation)?;
-        if rows
-            .roundups
-            .values()
-            .any(|r| r.conversation == conversation && r.slot == slot)
-        {
+        if rows.roundups.values().any(|r| {
+            r.conversation == conversation
+                && (r.slot == slot || matches!(r.state, RoundupState::Due | RoundupState::Posting))
+        }) {
             return Ok(false);
         }
         if let Some(notice) = notice {

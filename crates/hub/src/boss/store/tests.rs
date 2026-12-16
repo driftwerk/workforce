@@ -1648,30 +1648,18 @@ pub(super) async fn roundups(store: &dyn BossStore) {
         [format!("roundup:{noon}")],
         "its notice recorded once, with it"
     );
-    assert!(store
-        .open_roundup(c, "skipped", two_at - minutes(60), None)
-        .await
-        .unwrap());
-    assert_eq!(
-        store.pending(c, 40).await.unwrap().len(),
-        1,
-        "a skipped slot says nothing"
-    );
-    assert!(store
-        .open_roundup(c, two, two_at, Some(&roundup_notice(c, two)))
-        .await
-        .unwrap());
-    let slots = |r: Vec<RoundupSlot>| r.into_iter().map(|r| (r.slot, r.state)).collect::<Vec<_>>();
-    assert_eq!(
-        slots(store.roundups(c, 10).await.unwrap()),
-        [
-            (two.clone(), RoundupState::Due),
-            ("skipped".to_string(), RoundupState::Skipped),
-            (noon.clone(), RoundupState::Due),
-        ],
-        "latest due first"
-    );
-    assert_eq!(store.roundups(c, 1).await.unwrap().len(), 1);
+    for (slot, notice) in [
+        ("skipped", None),
+        (two.as_str(), Some(roundup_notice(c, two))),
+    ] {
+        assert!(
+            !store
+                .open_roundup(c, slot, two_at, notice.as_ref())
+                .await
+                .unwrap(),
+            "{slot}: none other is made while one is still to go"
+        );
+    }
     assert!(store.roundups(other, 10).await.unwrap().is_empty());
 
     let first = held(c, "session:7f3a", now - minutes(30));
@@ -1720,6 +1708,29 @@ pub(super) async fn roundups(store: &dyn BossStore) {
             .unwrap(),
         "told once"
     );
+    assert!(store
+        .open_roundup(c, "skipped", two_at - minutes(60), None)
+        .await
+        .unwrap());
+    assert!(
+        store.pending(c, 40).await.unwrap().is_empty(),
+        "a skipped slot says nothing"
+    );
+    assert!(store
+        .open_roundup(c, two, two_at, Some(&roundup_notice(c, two)))
+        .await
+        .unwrap());
+    let slots = |r: Vec<RoundupSlot>| r.into_iter().map(|r| (r.slot, r.state)).collect::<Vec<_>>();
+    assert_eq!(
+        slots(store.roundups(c, 10).await.unwrap()),
+        [
+            (two.clone(), RoundupState::Due),
+            ("skipped".to_string(), RoundupState::Skipped),
+            (noon.clone(), RoundupState::Told),
+        ],
+        "latest due first"
+    );
+    assert_eq!(store.roundups(c, 1).await.unwrap().len(), 1);
     assert_eq!(
         store
             .pending(c, 40)
@@ -2253,20 +2264,22 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn two_replicas_make_each_roundup_once_and_post_each_late_one_once() {
         on_postgres(|a, b, _, _| async move {
-            let c = conversation(&*a, &unique("the-person"), "main").await.id;
+            let person = unique("the-person");
+            let mut ids = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                ids.push(conversation(&*a, &person, &format!("g{round}")).await.id);
+            }
+            let ids = Arc::new(ids);
             let now = exact(a.now().await.unwrap());
-            let slots: Arc<Vec<(String, DateTime<Utc>)>> = Arc::new(
-                (0..ROUNDS)
-                    .map(|round| {
-                        let due_at = now - minutes(i64::try_from(ROUNDS - round).unwrap());
-                        (due_at.to_rfc3339(), due_at)
-                    })
-                    .collect(),
-            );
             let made = raced(&a, &b, {
-                let slots = Arc::clone(&slots);
+                let ids = Arc::clone(&ids);
                 move |store, round| {
-                    let (slot, due_at) = slots[round].clone();
+                    let c = ids[round];
+                    let due_at = now - minutes(i64::try_from(ROUNDS - round).unwrap());
+                    let slot = match round % 2 {
+                        0 => due_at.to_rfc3339(),
+                        _ => format!("now:{}", Uuid::new_v4()),
+                    };
                     async move {
                         let told = roundup_notice(c, &slot);
                         store
@@ -2278,26 +2291,33 @@ mod postgres {
                 }
             })
             .await;
-            assert!(once_each(&made), "each slot is made by one replica");
-            assert_eq!(
-                a.pending(c, ROUNDS * 2).await.unwrap().len(),
-                ROUNDS,
-                "one notice per slot"
+            assert!(
+                once_each(&made),
+                "one roundup still to go, whether both make its time's slot or each its own"
             );
+            for c in ids.iter() {
+                assert_eq!(a.pending(*c, 10).await.unwrap().len(), 1, "one notice");
+            }
 
-            let claimed = raced(&a, &b, move |store, _| async move {
-                store
-                    .claim_roundups(&[c], now, now - minutes(10), 1)
-                    .await
-                    .unwrap()
-                    .pop()
-                    .map(|r| r.id)
+            let claimed = raced(&a, &b, {
+                let ids = Arc::clone(&ids);
+                move |store, _| {
+                    let ids = Arc::clone(&ids);
+                    async move {
+                        store
+                            .claim_roundups(&ids, now, now - minutes(10), 1)
+                            .await
+                            .unwrap()
+                            .pop()
+                            .map(|r| r.id)
+                    }
+                }
             })
             .await;
-            let ids: Vec<Uuid> = claimed.iter().flatten().flatten().copied().collect();
-            assert_eq!(ids.len(), ROUNDS, "every late roundup is claimed");
+            let claimed: Vec<Uuid> = claimed.iter().flatten().flatten().copied().collect();
+            assert_eq!(claimed.len(), ROUNDS, "every late roundup is claimed");
             assert_eq!(
-                ids.iter().collect::<HashSet<_>>().len(),
+                claimed.iter().collect::<HashSet<_>>().len(),
                 ROUNDS,
                 "each by one replica"
             );
@@ -2308,9 +2328,10 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_boss_and_a_replica_never_both_claim_one_roundup() {
         on_postgres(|a, b, _, _| async move {
-            let c = conversation(&*a, &unique("the-person"), "main").await.id;
+            let person = unique("the-person");
             let now = exact(a.now().await.unwrap());
             for round in 0..ROUNDS {
+                let c = conversation(&*a, &person, &format!("g{round}")).await.id;
                 let slot = format!("now:{round}");
                 assert!(a
                     .open_roundup(c, &slot, now - minutes(20), Some(&roundup_notice(c, &slot)))

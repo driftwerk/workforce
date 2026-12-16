@@ -20,7 +20,9 @@ use tokio_util::sync::CancellationToken;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Level, Oversight, Runtime, Scope};
 use workforce_common::settings::AgentWorkspaceConfig;
-use workforce_desk::crew::{By, Crew, CrewAgent, LiveTurn, Overseer, Party, Suggestion};
+use workforce_desk::crew::{
+    By, Crew, CrewAgent, LiveTurn, Overseer, Party, RoundupNow, Suggestion,
+};
 use workforce_desk::floor::Need;
 use workforce_desk::Desk;
 
@@ -2143,13 +2145,14 @@ impl Crew for CrewHub {
         ))
     }
 
-    fn roundup_now(&self, agent: &str) -> bool {
-        if self.overseer_named(agent).is_none() {
-            return false;
+    async fn roundup_now(&self, agent: &str) -> Option<RoundupNow> {
+        self.overseer_named(agent)?;
+        if !self.runs_classic(agent) {
+            return Some(self.roundup_of_conversation(agent).await);
         }
         self.roundup_asked.lock().insert(agent.to_string());
         self.update_poke.notify_one();
-        true
+        Some(RoundupNow::Asked)
     }
 
     fn presence(&self, attending: bool, dm_on_screen: Option<&str>) {

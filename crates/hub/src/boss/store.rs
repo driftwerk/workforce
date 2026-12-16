@@ -742,8 +742,9 @@ pub trait BossStore: Send + Sync {
     async fn settle_held(&self, conversation: Uuid, about: &str) -> Result<u64>;
 
     /// Makes the conversation's roundup `slot`, due at `due_at`, unless it
-    /// is made already: due with `notice` recorded with it, at once, or
-    /// skipped with none. Whether this call made it.
+    /// is made already or another of its roundups is still to go: due with
+    /// `notice` recorded with it, at once, or skipped with none. Whether
+    /// this call made it.
     async fn open_roundup(
         &self,
         conversation: Uuid,

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeliveryKind;
 use workforce_common::oversight::{Level, Runtime, Scope};
-use workforce_desk::crew::By;
+use workforce_desk::crew::{By, RoundupNow};
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
 use workforce_desk::line::{Delivery, LineMessage, Wait};
 use workforce_desk::model::Origin;
@@ -32,6 +32,8 @@ use super::refusal::{Refusal, Refused};
 use super::tools::{Bound, CrewTool, Prepared};
 use super::CrewHub;
 use crate::boss::deliver::{self, Word};
+use crate::boss::roundup::Asked;
+use crate::boss::runner::Hands;
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 use crate::boss::{newer_word, person, slack};
@@ -998,6 +1000,48 @@ impl CrewHub {
             },
             [] => Err(Untold::Unreached),
             _ => Err(Untold::Whose),
+        }
+    }
+
+    /// The person asks the conversation boss `agent` for its roundup now:
+    /// made in its conversation with them and the boss woken to write it,
+    /// or what they are told when nothing happened since the last, said in
+    /// that conversation too, where an older Desk shows it.
+    pub(crate) async fn roundup_of_conversation(&self, agent: &str) -> RoundupNow {
+        const UNASKED: &str = "Desk couldn't ask for the roundup just now; try again in a moment.";
+        let Some(bosses) = self.bosses() else {
+            return RoundupNow::Unasked(UNASKED.into());
+        };
+        let c = match self.conversing_boss(agent).await {
+            Ok(Some((_, c))) => c,
+            Ok(None) => {
+                return RoundupNow::Unasked(
+                    "Your boss has no conversation with you yet, so there is nothing to round up."
+                        .into(),
+                )
+            }
+            Err(e) => {
+                tracing::warn!(agent, error = %format!("{e:#}"), "a boss's conversation couldn't be read for its roundup now");
+                return RoundupNow::Unasked(UNASKED.into());
+            }
+        };
+        let hands = crate::boss::hands::HubHands::new(&self.me(), bosses.clone());
+        match crate::boss::roundup::asked(bosses, &hands, &c).await {
+            Ok(Asked::Coming) => RoundupNow::Asked,
+            Ok(Asked::Nothing(said)) => {
+                let word = Word {
+                    text: said.clone(),
+                    thread: None,
+                    saying: Saying::Answer,
+                    event: c.latest_turn(),
+                };
+                hands.say(&c, word).await;
+                RoundupNow::Nothing(said)
+            }
+            Err(e) => {
+                tracing::warn!(agent, error = %format!("{e:#}"), "a boss's roundup now couldn't be made");
+                RoundupNow::Unasked(UNASKED.into())
+            }
         }
     }
 

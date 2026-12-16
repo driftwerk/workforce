@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use eyre::Result;
 use futures::StreamExt;
@@ -94,17 +94,23 @@ pub(crate) trait Hands: Send + Sync {
     /// The session `id` of `c`'s boss, as a roundup links it.
     fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink>;
     /// Posts `c`'s roundup as the DM row `row`, once however often asked:
-    /// `text`, with `update` where Desk keeps a row's extras.
+    /// `text`, with `update` where Desk keeps a row's extras, and the cards
+    /// of `items`, which it puts before the person first, wherever else
+    /// they are shown.
     async fn post_roundup(
         &self,
         c: &Conversation,
         row: Uuid,
         text: &str,
         update: &MentionedUpdate,
+        items: &[Uuid],
     ) -> Result<()>;
     /// Puts `card`, held as `id` for `c`'s roundup, before its person now,
     /// once however often asked.
     async fn post_card(&self, c: &Conversation, card: &Carded, id: Uuid) -> Result<()>;
+    /// What `c`'s roundup since `since` tells beside its sessions: what
+    /// waits on its person, and what its boss decided without them.
+    async fn beside(&self, c: &Conversation, since: DateTime<Utc>) -> Result<roundup::Beside>;
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;

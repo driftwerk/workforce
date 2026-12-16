@@ -2,7 +2,7 @@
 //! boss is given to write it, what the hub posts of it, and the plain one
 //! the hub posts itself when the boss writes none in time.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
@@ -10,8 +10,11 @@ use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeliveryKind;
 use workforce_common::oversight::Cadence;
-use workforce_desk::update::MentionedUpdate;
+use workforce_desk::decision::{BossDecision, DecisionLine};
+use workforce_desk::open_item::OpenItem;
+use workforce_desk::update::{closed_line, decision_lines, ClosedLine, MentionedUpdate, NeedsYou};
 use workforce_desk::update_cadence::{self as cadence, gate, Gate, Roundup, Saying, SectionKey};
+use workforce_desk::update_routine as routine;
 use workforce_desk::update_write::{EventKind, Said, SessionLink};
 
 use super::deliver::Carded;
@@ -20,6 +23,7 @@ use super::store::{
     BossStore, Conversation, Held, HeldKind, Keeping, NewNotice, Notice, NoticeKind, RoundupSlot,
     RoundupState,
 };
+use super::Bosses;
 use crate::desk_surface::{Delivery, Stamp};
 
 /// How long after its time the hub posts a roundup its boss hasn't.
@@ -31,6 +35,8 @@ const PER_SWEEP: usize = 20;
 /// How far back a roundup with none before it tells, when no earlier time
 /// of the person's says.
 const FIRST_SINCE: Duration = Duration::days(1);
+/// What the slot of a roundup the person asked for begins with.
+const ASKED: &str = "now:";
 /// The most of a session's latest notice its line in a roundup says.
 const LINE_CHARS: usize = 200;
 
@@ -81,7 +87,10 @@ pub(crate) fn flush(
     if cadence::next_roundup(c, now, tz).is_some() {
         return None;
     }
-    let oldest = held.iter().find(|h| for_roundup(h))?;
+    let off = floor_only(c);
+    let oldest = held
+        .iter()
+        .find(|h| for_roundup(h) && !(off && h.kind == HeldKind::NeedsYou))?;
     Some(Due {
         slot: format!("flush:{}", oldest.id),
         at: now,
@@ -168,15 +177,34 @@ fn for_roundup(h: &Held) -> bool {
     h.keeping == Keeping::Hold || h.kind == HeldKind::NeedsYou
 }
 
+/// The item `h` puts before the person, when it is a card of one.
+fn item_of(h: &Held) -> Option<Uuid> {
+    let about = h
+        .about
+        .as_deref()
+        .filter(|_| h.kind == HeldKind::NeedsYou)?;
+    about.strip_prefix("item:")?.parse().ok()
+}
+
+/// Whether what needs the person waits on the Floor only by `cadence`,
+/// needs-you being Off.
+fn floor_only(cadence: &Cadence) -> bool {
+    gate(Saying::NeedsYou, cadence, false) == Gate::Keep
+}
+
 /// `held` as `cadence` has it now: what goes out with a roundup and what is
 /// kept for asking, and how many cards wait on the Floor only, needs-you
-/// being Off.
-fn on_floor(cadence: &Cadence, held: Vec<Held>) -> (Vec<Held>, usize) {
-    let off = gate(Saying::NeedsYou, cadence, false) == Gate::Keep;
+/// being Off, past the items of `listed`, which the roundup counts itself.
+fn on_floor(cadence: &Cadence, held: Vec<Held>, listed: &HashSet<Uuid>) -> (Vec<Held>, usize) {
+    let off = floor_only(cadence);
     let (waiting, held): (Vec<Held>, Vec<Held>) = held
         .into_iter()
         .partition(|h| off && h.kind == HeldKind::NeedsYou);
-    (held, waiting.len())
+    let elsewhere = waiting
+        .iter()
+        .filter(|h| item_of(h).is_none_or(|i| !listed.contains(&i)))
+        .count();
+    (held, elsewhere)
 }
 
 /// The first line of `text`, at most [`LINE_CHARS`].
@@ -196,6 +224,7 @@ pub(crate) fn brief(
     due: &Due,
     held: &[Held],
     activity: &[Notice],
+    aside: &Aside,
     tz: Tz,
     link: &dyn Fn(&str) -> Option<SessionLink>,
 ) -> String {
@@ -237,7 +266,12 @@ pub(crate) fn brief(
         format!("  {who}: {}", items.join("; "))
     });
     let kept = held.iter().filter(|h| !for_roundup(h)).count();
-    let waiting = held.iter().filter(|h| carded(h)).count();
+    let waiting = aside.waiting + held.iter().filter(|h| carded(h)).count();
+    let decided = aside
+        .lines
+        .iter()
+        .filter(|(k, _)| *k == SectionKey::Decided)
+        .count();
     let since = time(due.since);
     [
         format!("[Roundup due · {} · since {since}]", time(due.at)),
@@ -247,8 +281,13 @@ pub(crate) fn brief(
     .chain(lines)
     .chain((kept > 0).then(|| format!("Kept for asking: {kept} (routine)")))
     .chain((waiting > 0).then(|| {
-        format!("Waiting on the person: {waiting} cards (the hub puts them before the person with your roundup)")
+        format!("Waiting on the person: {waiting} (the hub shows them with your roundup)")
     }))
+    .chain(
+        (decided > 0).then(|| {
+            format!("Decided without the person, sessions: {decided} (the hub lists them)")
+        }),
+    )
     .chain([format!(
         "Write the roundup with crew.tell_person kind: \"roundup\", roundup: \"{}\": text is its \
          headline line, and sessions one line a session saying what happened in plain words, each \
@@ -285,17 +324,127 @@ pub(crate) struct Assembled {
     pub folded: Vec<Uuid>,
 }
 
+/// What a roundup tells beside what its sessions did, as its boss's hands
+/// read it: what waits on the person, and what the boss decided without
+/// them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Beside {
+    /// Its open questions to the person.
+    pub waiting: Vec<OpenItem>,
+    /// What it decided since the last roundup, oldest first.
+    pub decided: Vec<BossDecision>,
+    /// Whether it acts fully, so it recommends nothing.
+    pub full: bool,
+}
+
+/// [`Beside`] as a roundup says it: its lines, the routine decisions
+/// counted and run, and the buttons and Undo its update carries.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Aside {
+    pub lines: Vec<(SectionKey, Said)>,
+    pub routine: u32,
+    pub runs: Vec<Said>,
+    pub needs_you: Vec<NeedsYou>,
+    pub decisions: Vec<DecisionLine>,
+    pub closed: Option<ClosedLine>,
+    /// How many things wait on the person.
+    pub waiting: usize,
+}
+
+impl Aside {
+    /// `b` said by `c`'s settings at `now` in `tz`: what waits on the
+    /// person with its buttons, or with needs-you Off counted in one line
+    /// with the `elsewhere` cards that wait on the Floor too; the decisions
+    /// listed as they chose, a session at a time.
+    pub(crate) fn of(
+        b: &Beside,
+        elsewhere: usize,
+        c: &Cadence,
+        now: DateTime<Utc>,
+        tz: &Tz,
+        link: &dyn Fn(&str) -> Option<SessionLink>,
+    ) -> Self {
+        let session = |id: Option<Uuid>| id.and_then(|id| link(&id.to_string()));
+        let label = |id: Uuid| link(&id.to_string()).map(|l| l.name);
+        let waiting = b.waiting.len() + elsewhere;
+        let needs_you: Vec<NeedsYou> = match floor_only(c) {
+            true => Vec::new(),
+            false => b
+                .waiting
+                .iter()
+                .map(|i| NeedsYou::of(i, now, b.full))
+                .collect(),
+        };
+        let up_to_you: Vec<Said> = match (floor_only(c), waiting) {
+            (_, 0) => Vec::new(),
+            (true, n) => vec![Said::line(EventKind::NeedsYou, on_the_floor(n))],
+            (false, _) => b
+                .waiting
+                .iter()
+                .zip(&needs_you)
+                .map(|(i, n)| Said {
+                    body: n.not_blocking.clone().unwrap_or_default(),
+                    session: session(i.session),
+                    ..Said::line(EventKind::NeedsYou, n.question.clone())
+                })
+                .collect(),
+        };
+        let decisions = decision_lines(&b.decided, &HashMap::new());
+        let told = routine::told(&b.decided, c.decisions, &label, tz);
+        let listed = told
+            .listed
+            .iter()
+            .copied()
+            .chain(told.listed_runs.iter().flat_map(|r| r.rows.iter().copied()));
+        let decided = routine::by_session(listed, &label)
+            .into_iter()
+            .map(|e| e.said(&decisions, session(e.session), tz))
+            .filter(|s| !s.did.is_empty());
+        let lines = up_to_you
+            .into_iter()
+            .map(|s| (SectionKey::UpToYou, s))
+            .chain(decided.map(|s| (SectionKey::Decided, s)))
+            .collect();
+        Self {
+            lines,
+            routine: told.routine_count(),
+            runs: told
+                .routine
+                .iter()
+                .map(|r| r.said(&decisions, session(r.session)))
+                .collect(),
+            needs_you,
+            decisions,
+            closed: closed_line(&b.decided),
+            waiting,
+        }
+    }
+
+    /// Whether it says anything to the person.
+    pub(crate) fn says(&self) -> bool {
+        !self.lines.is_empty()
+    }
+}
+
+/// The line that counts `n` things waiting on the person on the Floor.
+fn on_the_floor(n: usize) -> String {
+    match n {
+        1 => "1 thing waits on you · on the Floor".into(),
+        n => format!("{n} things wait on you · on the Floor"),
+    }
+}
+
 /// The roundup since `since` of `held` and `activity`, in the boss's words
 /// where `written` has them: each of its lines in the section of the most
 /// that matters it covers, every held row it leaves out added under its
 /// session in its own words, a line for every session that did something
-/// and has none, the `waiting` cards on the Floor counted in one, and what
-/// was kept for asking counted. Nothing is dropped.
+/// and has none, what `aside` says beside them, and what was kept for
+/// asking counted. Nothing is dropped.
 pub(crate) fn assemble(
     since: DateTime<Utc>,
     held: &[Held],
-    waiting: usize,
     activity: &[Notice],
+    aside: &Aside,
     written: Option<&Written>,
     link: &dyn Fn(&str) -> Option<SessionLink>,
 ) -> Assembled {
@@ -367,28 +516,17 @@ pub(crate) fn assemble(
         );
         (Some(session.to_string()), kind, text)
     });
-    let on_floor = (waiting > 0).then(|| {
-        let things = match waiting {
-            1 => "1 thing waits".to_string(),
-            n => format!("{n} things wait"),
-        };
-        (
-            None,
-            EventKind::NeedsYou,
-            format!("{things} on you · on the Floor"),
-        )
-    });
-    let lines: Vec<(SectionKey, Said)> = said
-        .into_iter()
-        .chain(unsaid)
-        .chain(on_floor)
-        .map(|(session, kind, text)| {
+    let lines: Vec<(SectionKey, Said)> = aside
+        .lines
+        .iter()
+        .cloned()
+        .chain(said.into_iter().chain(unsaid).map(|(session, kind, text)| {
             let line = Said {
                 session: session.as_deref().and_then(link),
                 ..Said::line(kind, text)
             };
             (SectionKey::of(kind), line)
-        })
+        }))
         .collect();
     let runs = kept
         .iter()
@@ -396,8 +534,9 @@ pub(crate) fn assemble(
             session: session_of(h.about.as_deref()).and_then(link),
             ..Said::line(EventKind::Routine, h.text.clone())
         })
+        .chain(aside.runs.iter().cloned())
         .collect();
-    let roundup = Roundup::of(since, lines, kept.len() as u32, runs);
+    let roundup = Roundup::of(since, lines, kept.len() as u32 + aside.routine, runs);
     let headline = written
         .map(|w| w.headline.trim().to_string())
         .filter(|h| !h.is_empty())
@@ -421,35 +560,143 @@ async fn open(
     let Some((cadence, tz)) = hands.updates(c) else {
         return Ok(false);
     };
-    let last = store.roundups(c.id, 1).await?.into_iter().next();
-    if last
-        .as_ref()
-        .is_some_and(|r| matches!(r.state, RoundupState::Due | RoundupState::Posting))
-    {
+    let Some(last) = settled(store, c).await? else {
         return Ok(false);
-    }
-    let last = last.map(|r| r.due_at);
-    let (held, _) = on_floor(&cadence, store.held(c.id).await?);
+    };
+    let held = store.held(c.id).await?;
     let Some(due) =
         due(&cadence, last, now, &tz).or_else(|| flush(&cadence, &held, last, now, &tz))
     else {
         return Ok(false);
     };
+    let notice = notice_of(store, hands, c, (&cadence, &tz), &due, held, now).await?;
+    let made = store
+        .open_roundup(c.id, &due.slot, now, notice.as_ref())
+        .await?;
+    Ok(made && notice.is_some())
+}
+
+/// When `c`'s last roundup was due, once it went: `None` while one is
+/// still to go, `Some(None)` when there was none.
+async fn settled(store: &dyn BossStore, c: &Conversation) -> Result<Option<Option<DateTime<Utc>>>> {
+    let last = store.roundups(c.id, 1).await?.into_iter().next();
+    Ok(match last {
+        Some(r) if matches!(r.state, RoundupState::Due | RoundupState::Posting) => None,
+        last => Some(last.map(|r| r.due_at)),
+    })
+}
+
+/// What a roundup takes of its held rows, and says beside its sessions.
+struct Gathered {
+    /// The rows it says or puts before the person itself.
+    held: Vec<Held>,
+    /// The rows of the items its "Up to you" lists with their buttons.
+    listed: Vec<Held>,
+    aside: Aside,
+}
+
+/// `held` as `c`'s roundup since `since`, by its cadence in its time zone,
+/// takes it at `now`, beside what waits on the person and what its boss
+/// decided without them.
+async fn gather(
+    hands: &dyn Hands,
+    c: &Conversation,
+    (cadence, tz): (&Cadence, &Tz),
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+    held: Vec<Held>,
+) -> Result<Gathered> {
+    let beside = hands.beside(c, since).await?;
+    let shown: HashSet<Uuid> = beside.waiting.iter().map(|i| i.id).collect();
+    let (held, elsewhere) = on_floor(cadence, held, &shown);
+    let (listed, held) = held
+        .into_iter()
+        .partition(|h| item_of(h).is_some_and(|i| shown.contains(&i)));
+    let link = |s: &str| hands.session_link(c, s);
+    Ok(Gathered {
+        held,
+        listed,
+        aside: Aside::of(&beside, elsewhere, cadence, now, tz, &link),
+    })
+}
+
+/// The notice that gives `due`, a roundup of `c` by `settings` with
+/// `held`, to its boss at `now`, when it has something to tell.
+async fn notice_of(
+    store: &dyn BossStore,
+    hands: &dyn Hands,
+    c: &Conversation,
+    settings: (&Cadence, &Tz),
+    due: &Due,
+    held: Vec<Held>,
+    now: DateTime<Utc>,
+) -> Result<Option<NewNotice>> {
+    let g = gather(hands, c, settings, due.since, now, held).await?;
     let activity = store.activity(c.id, due.since, now).await?;
-    let says = !activity.is_empty() || held.iter().any(for_roundup);
-    let notice = says.then(|| NewNotice {
+    let says = !activity.is_empty() || g.held.iter().any(for_roundup) || g.aside.says();
+    let link = |s: &str| hands.session_link(c, s);
+    Ok(says.then(|| NewNotice {
         conversation: c.id,
         kind: NoticeKind::Roundup,
         source: "hub".into(),
         about: None,
         dedupe: RoundupSlot::dedupe(&due.slot),
-        text: brief(&due, &held, &activity, tz, &|s| hands.session_link(c, s)),
+        text: brief(due, &g.held, &activity, &g.aside, *settings.1, &link),
         at: now,
-    });
-    let made = store
-        .open_roundup(c.id, &due.slot, now, notice.as_ref())
+    }))
+}
+
+/// What came of the person asking for a roundup now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// One comes: made now, or already on its way.
+    Coming,
+    /// Nothing happened since the last: what they are told.
+    Nothing(String),
+}
+
+/// The person asks for `c`'s roundup now: made at once under a key of its
+/// own, unless one is already on its way, made by another ask, on any
+/// replica, or by its time coming: then that is the one they get. With
+/// nothing to tell since the last, none.
+pub(crate) async fn now(
+    store: &dyn BossStore,
+    hands: &dyn Hands,
+    c: &Conversation,
+) -> Result<Asked> {
+    let (cadence, tz) = hands
+        .updates(c)
+        .ok_or_else(|| eyre!("its boss no longer runs it as one conversation"))?;
+    let Some(last) = settled(store, c).await? else {
+        return Ok(Asked::Coming);
+    };
+    let at = store.now().await?;
+    let due = Due {
+        slot: format!("{ASKED}{}", Uuid::new_v4()),
+        at,
+        since: last.unwrap_or_else(|| before(&cadence, at, &tz)),
+    };
+    let held = store.held(c.id).await?;
+    let Some(notice) = notice_of(store, hands, c, (&cadence, &tz), &due, held, at).await? else {
+        return Ok(Asked::Nothing(format!(
+            "Nothing new since {}.",
+            due.since.with_timezone(&tz).format("%H:%M")
+        )));
+    };
+    store
+        .open_roundup(c.id, &due.slot, at, Some(&notice))
         .await?;
-    Ok(made && says)
+    Ok(Asked::Coming)
+}
+
+/// The person asks for `c`'s roundup now, as [`now`], its boss woken when
+/// one comes, on whichever replica runs it.
+pub(crate) async fn asked(bosses: &Bosses, hands: &dyn Hands, c: &Conversation) -> Result<Asked> {
+    let asked = now(bosses.store.as_ref(), hands, c).await?;
+    if asked == Asked::Coming {
+        bosses.bus.kick(c.id).await;
+    }
+    Ok(asked)
 }
 
 /// Since when `slot`, a roundup by `cadence`, tells, `earlier` being when
@@ -462,9 +709,11 @@ fn since(
     tz: &Tz,
 ) -> DateTime<Utc> {
     earlier.unwrap_or_else(|| {
-        DateTime::parse_from_rfc3339(&slot.slot).map_or(slot.due_at - FIRST_SINCE, |at| {
-            before(cadence, at.with_timezone(&Utc), tz)
-        })
+        DateTime::parse_from_rfc3339(&slot.slot)
+            .map(|at| at.with_timezone(&Utc))
+            .ok()
+            .or_else(|| slot.slot.starts_with(ASKED).then_some(slot.due_at))
+            .map_or(slot.due_at - FIRST_SINCE, |at| before(cadence, at, tz))
     })
 }
 
@@ -489,12 +738,13 @@ async fn post(
         .map(|r| r.due_at)
         .find(|at| *at < slot.due_at);
     let since = since(slot, earlier, &cadence, &tz);
-    let (held, waiting) = on_floor(&cadence, still_held(store, hands, c).await?);
     let activity = store.activity(c.id, since, slot.due_at).await?;
-    let a = assemble(since, &held, waiting, &activity, written, &|s| {
+    let now = store.now().await?;
+    let held = still_held(store, hands, c).await?;
+    let g = gather(hands, c, (&cadence, &tz), since, now, held).await?;
+    let a = assemble(since, &g.held, &activity, &g.aside, written, &|s| {
         hands.session_link(c, s)
     });
-    let now = store.now().await?;
     let roundup = Roundup {
         next: cadence::next_roundup(&cadence, now.max(slot.due_at), &tz),
         ..a.roundup
@@ -503,19 +753,34 @@ async fn post(
     let update = MentionedUpdate {
         headline: a.headline,
         roundup: Some(roundup),
+        needs_you: g.aside.needs_you,
+        decisions: g.aside.decisions,
+        closed: g.aside.closed.into_iter().collect(),
         ..Default::default()
     };
     let row = row_id(c.id, &slot.slot);
-    hands.post_roundup(c, row, &text, &update).await?;
-    for (h, card) in held
+    let cards: Vec<Uuid> = g
+        .listed
+        .iter()
+        .chain(g.held.iter().filter(|h| carded(h)))
+        .filter_map(item_of)
+        .collect();
+    hands.post_roundup(c, row, &text, &update, &cards).await?;
+    for (h, card) in g
+        .held
         .iter()
         .filter(|h| carded(h))
         .filter_map(|h| Some((h, Carded::of(h)?)))
     {
         hands.post_card(c, &card, h.id).await?;
     }
+    let folded: Vec<Uuid> = a
+        .folded
+        .into_iter()
+        .chain(g.listed.iter().map(|h| h.id))
+        .collect();
     store
-        .tell_roundup(slot.id, claim, &row.to_string(), &a.folded)
+        .tell_roundup(slot.id, claim, &row.to_string(), &folded)
         .await
 }
 

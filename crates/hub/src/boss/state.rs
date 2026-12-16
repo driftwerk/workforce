@@ -10,6 +10,9 @@
 //! - `POST /api/desk/boss/{agent}/resume`: lifts the person's Stop, and a
 //!   pause for failing turns, from each of them, and wakes them. While the
 //!   person has stopped all their conversations, only what is beneath that.
+//! - `POST /api/desk/boss/{agent}/updates/roundup`: "Roundup now" in each
+//!   of them: `{ "asked": true }` when one comes, else `{ "nothing" }`, what
+//!   the person is told: nothing is new since the last.
 //!
 //! `?scope=` narrows each to the one conversation of that scope: `main`, or
 //! a group's key. On a boss hub they serve its bosses of Desk groups
@@ -37,6 +40,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use workforce_common::oversight::Runtime;
 
+use super::hands::HubHands;
+use super::remote::hands::RemoteHands;
+use super::roundup;
+use super::runner::Hands;
 use super::store::{Conversation, PauseWhy, Tally};
 use super::watch::ShownWatch;
 use super::work::{self, ShownItem};
@@ -228,7 +235,8 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Ro
     let theirs = Router::new()
         .route("/api/desk/boss/{agent}/state", get(state_of))
         .route("/api/desk/boss/{agent}/work", get(work_shown))
-        .route("/api/desk/boss/{agent}/resume", post(resume));
+        .route("/api/desk/boss/{agent}/resume", post(resume))
+        .route("/api/desk/boss/{agent}/updates/roundup", post(roundup_now));
     let routes = match crew {
         Some(_) => theirs.route("/api/desk/boss/stop", get(stop_of).put(stop)),
         None => theirs,
@@ -423,6 +431,50 @@ async fn resume(
     };
     match lifted.await {
         Ok(lifted) => Json(json!({ "resumed": lifted })).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// The hands that run `c` as one conversation now: this hub's Desk's, or
+/// those of a group's for a Desk elsewhere. None when neither does.
+fn hands_of(r: &Routes, bosses: &Bosses, c: &Conversation) -> Option<Box<dyn Hands>> {
+    let desks = r
+        .crew
+        .as_ref()
+        .map(|crew| Box::new(HubHands::new(crew, bosses.clone())) as Box<dyn Hands>);
+    desks
+        .into_iter()
+        .chain([Box::new(RemoteHands::new(&r.state, bosses.clone())) as Box<dyn Hands>])
+        .find(|h| h.updates(c).is_some())
+}
+
+async fn roundup_now(
+    State(r): S,
+    h: HeaderMap,
+    Path(agent): Path<String>,
+    Query(q): Query<Asked>,
+) -> Response {
+    let (person, bosses, _) = match asker(&r, &h, &q, &agent).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    let asked = async {
+        let mut asked = Vec::new();
+        for c in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
+            if let Some(hands) = hands_of(&r, &bosses, &c) {
+                asked.push(roundup::asked(&bosses, hands.as_ref(), &c).await?);
+            }
+        }
+        eyre::Ok(asked)
+    };
+    match asked.await {
+        Ok(asked) if asked.contains(&roundup::Asked::Coming) => {
+            Json(json!({ "asked": true })).into_response()
+        }
+        Ok(asked) => match asked.into_iter().next() {
+            Some(roundup::Asked::Nothing(said)) => Json(json!({ "nothing": said })).into_response(),
+            _ => refusal(StatusCode::NOT_FOUND, "no_conversations"),
+        },
         Err(e) => failed(e),
     }
 }
