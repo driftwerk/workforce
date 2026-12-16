@@ -1741,11 +1741,24 @@ pub(super) async fn roundups(store: &dyn BossStore) {
             .is_empty(),
         "only the conversations named are claimed"
     );
+    assert!(store
+        .open_roundup(
+            other,
+            "stuck",
+            noon_at,
+            Some(&roundup_notice(other, "stuck"))
+        )
+        .await
+        .unwrap());
     let claimed = store
-        .claim_roundups(&[c, other], two_at + minutes(10), now - minutes(10), 10)
+        .claim_roundups(&[c], two_at + minutes(10), now - minutes(10), 1)
         .await
         .unwrap();
-    assert_eq!(claimed.len(), 1, "{claimed:?}");
+    assert_eq!(
+        claimed.len(),
+        1,
+        "an earlier late roundup no one here posts never keeps ours waiting: {claimed:?}"
+    );
     let posting = &claimed[0];
     assert_eq!(
         (posting.slot.as_str(), posting.state),
@@ -1754,7 +1767,7 @@ pub(super) async fn roundups(store: &dyn BossStore) {
     let claim = posting.claimed_at.expect("claimed");
     assert!(
         store
-            .claim_roundups(&[c, other], two_at + minutes(10), claim - minutes(1), 10)
+            .claim_roundups(&[c], two_at + minutes(10), claim - minutes(1), 10)
             .await
             .unwrap()
             .is_empty(),
@@ -1766,7 +1779,7 @@ pub(super) async fn roundups(store: &dyn BossStore) {
         "the boss is too late once a replica posts it"
     );
     let retaken = store
-        .claim_roundups(&[c, other], two_at + minutes(10), claim + minutes(1), 10)
+        .claim_roundups(&[c], two_at + minutes(10), claim + minutes(1), 10)
         .await
         .unwrap();
     assert_eq!(retaken.len(), 1, "a lapsed claim is taken again");

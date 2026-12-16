@@ -265,23 +265,34 @@ impl Runner {
         for id in roundup::sweep(store, self.hands.as_ref()).await? {
             self.wake(id);
         }
-        self.prune().await
+        self.prune();
+        Ok(())
     }
 
-    /// Prunes what the store keeps done with, kept a month, once a day.
-    async fn prune(&self) -> Result<()> {
-        if self
-            .pruned
-            .lock()
-            .is_some_and(|at| at.elapsed() < PRUNE_EVERY)
+    /// Prunes what the store keeps done with, kept a month, once a day,
+    /// beside the sweeps: again at the next sweep when it failed.
+    fn prune(self: &Arc<Self>) {
         {
-            return Ok(());
+            let mut pruned = self.pruned.lock();
+            if pruned.is_some_and(|at| at.elapsed() < PRUNE_EVERY) {
+                return;
+            }
+            *pruned = Some(std::time::Instant::now());
         }
-        let store = self.bosses.store.as_ref();
-        let pruned = store.prune(store.now().await? - KEPT_FOR).await?;
-        *self.pruned.lock() = Some(std::time::Instant::now());
-        tracing::debug!(pruned, "pruned what boss conversations were done with");
-        Ok(())
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let store = me.bosses.store.as_ref();
+            let pruned = async { store.prune(store.now().await? - KEPT_FOR).await }.await;
+            match pruned {
+                Ok(pruned) => {
+                    tracing::debug!(pruned, "pruned what boss conversations were done with");
+                }
+                Err(e) => {
+                    *me.pruned.lock() = None;
+                    tracing::warn!(error = %format!("{e:#}"), "what boss conversations were done with couldn't be pruned");
+                }
+            }
+        });
     }
 
     /// Wakes `conversation`: what is pending goes into its turn running
