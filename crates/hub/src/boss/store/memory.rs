@@ -1089,8 +1089,67 @@ impl BossStore for MemoryBossStore {
         Ok(theirs)
     }
 
+    async fn owing_roundups(&self) -> Result<Vec<Conversation>> {
+        let rows = self.rows.lock();
+        Ok(rows.sorted(|c| {
+            let last = rows
+                .roundups
+                .values()
+                .filter(|r| r.conversation == c.id)
+                .map(|r| r.due_at)
+                .max();
+            rows.held
+                .values()
+                .any(|h| h.conversation == c.id && h.is_open())
+                || rows.inbox.values().any(|n| {
+                    n.notice.conversation == c.id
+                        && NoticeKind::ACTIVITY.contains(&n.notice.kind)
+                        && last.is_none_or(|last| n.recorded_at > last)
+                })
+        }))
+    }
+
+    async fn activity(
+        &self,
+        conversation: Uuid,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .filter(|n| {
+                NoticeKind::ACTIVITY.contains(&n.notice.kind)
+                    && n.recorded_at > since
+                    && n.recorded_at <= until
+            })
+            .map(|n| n.clone())
+            .collect())
+    }
+
+    async fn late_roundups(
+        &self,
+        due_before: DateTime<Utc>,
+        lapsed_before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<RoundupSlot>> {
+        let mut late: Vec<RoundupSlot> = self
+            .rows
+            .lock()
+            .roundups
+            .values()
+            .filter(|r| r.late(due_before, lapsed_before))
+            .cloned()
+            .collect();
+        late.sort_by_key(|r| (r.due_at, r.id));
+        late.truncate(limit);
+        Ok(late)
+    }
+
     async fn claim_roundups(
         &self,
+        conversations: &[Uuid],
         due_before: DateTime<Utc>,
         lapsed_before: DateTime<Utc>,
         limit: usize,
@@ -1100,10 +1159,8 @@ impl BossStore for MemoryBossStore {
         let mut late: Vec<&mut RoundupSlot> = rows
             .roundups
             .values_mut()
-            .filter(|r| match r.state {
-                RoundupState::Due => r.due_at < due_before,
-                RoundupState::Posting => r.claimed_at.is_some_and(|at| at < lapsed_before),
-                RoundupState::Told | RoundupState::Skipped => false,
+            .filter(|r| {
+                conversations.contains(&r.conversation) && r.late(due_before, lapsed_before)
             })
             .collect();
         late.sort_by_key(|r| (r.due_at, r.id));

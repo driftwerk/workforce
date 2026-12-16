@@ -269,6 +269,24 @@ impl Hands for Fake {
         }
     }
 
+    fn updates(&self, _: &Conversation) -> Option<(Cadence, Tz)> {
+        None
+    }
+
+    fn session_link(&self, _: &Conversation, _: &str) -> Option<SessionLink> {
+        None
+    }
+
+    async fn post_roundup(
+        &self,
+        _: &Conversation,
+        _: Uuid,
+        _: &str,
+        _: &MentionedUpdate,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn timezone(&self) -> Tz {
         chrono_tz::UTC
     }

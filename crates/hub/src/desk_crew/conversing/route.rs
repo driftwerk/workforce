@@ -5,6 +5,8 @@
 use serde_json::{json, Map, Value};
 use workforce_desk::update_write::EventKind;
 
+use crate::boss::roundup::{Line, Written};
+
 use super::super::{
     closing, directives, find, github, inside, items, machines, plan, preferences, tickets, tools,
     watches,
@@ -33,6 +35,8 @@ pub(crate) enum Call {
         kind: Option<EventKind>,
         done: bool,
     },
+    /// The boss's roundup, as it wrote it.
+    Roundup(Written),
     /// The boss's reaction, an emoji, on the person's message, in the
     /// thread of its DM named, or the DM.
     React {
@@ -246,13 +250,16 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             Some("settle") => Call::Own(items::CLOSE, input.clone()),
             Some(_) => return Err("Say action: ask, open or settle.".into()),
         },
-        "crew.tell_person" => Call::Tell {
-            text: text(input, "text")
-                .ok_or("Say what to tell the person, in text.")?
-                .to_string(),
-            thread: text(input, "thread").map(str::to_string),
-            kind: text(input, "kind").map(report_kind).transpose()?,
-            done: input["done"].as_bool().unwrap_or(false),
+        "crew.tell_person" => match text(input, "kind") {
+            Some(ROUNDUP) => Call::Roundup(written(input)?),
+            kind => Call::Tell {
+                text: text(input, "text")
+                    .ok_or("Say what to tell the person, in text.")?
+                    .to_string(),
+                thread: text(input, "thread").map(str::to_string),
+                kind: kind.map(report_kind).transpose()?,
+                done: input["done"].as_bool().unwrap_or(false),
+            },
         },
         "crew.react" => Call::React {
             emoji: text(input, "emoji")
@@ -268,6 +275,43 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
 
 /// The kinds of report a boss's word may be.
 const REPORT_KINDS: [&str; 4] = ["problem", "finished", "progress", "routine"];
+/// The kind of a tell that is the boss's roundup.
+const ROUNDUP: &str = "roundup";
+
+/// The roundup `input` writes: the one its notice named, its headline, and
+/// a line a session with the held items and notices each covers.
+fn written(input: &Value) -> Result<Written, String> {
+    let line = |l: &Value| {
+        Some(Line {
+            session: text(l, "session_id").map(str::to_string),
+            text: text(l, "text")?.to_string(),
+            covers: l["covers"]
+                .as_array()
+                .map(|c| {
+                    c.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    };
+    Ok(Written {
+        slot: text(input, ROUNDUP)
+            .ok_or("Say which roundup, in roundup, as its notice names it.")?
+            .to_string(),
+        headline: text(input, "text")
+            .ok_or("Say the roundup's headline, in text.")?
+            .to_string(),
+        lines: input["sessions"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(line)
+            .collect::<Option<_>>()
+            .ok_or("Say each line of sessions in its text.")?,
+    })
+}
 
 /// The kind of report `kind` names.
 fn report_kind(kind: &str) -> Result<EventKind, String> {
@@ -478,7 +522,15 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             answered_in(),
             (
                 "kind",
-                json!({ "type": "string", "enum": REPORT_KINDS, "description": "What it is when it isn't your answer to what they wrote: problem, finished, progress (the default) or routine. Their settings send it now, hold it for the roundup, or keep it" }),
+                json!({ "type": "string", "enum": ["problem", "finished", "progress", "routine", ROUNDUP], "description": "What it is when it isn't your answer to what they wrote: problem, finished, progress (the default) or routine. Their settings send it now, hold it for the roundup, or keep it. roundup: the roundup a notice asked you for, text its headline" }),
+            ),
+            (
+                ROUNDUP,
+                json!({ "type": "string", "description": "kind roundup: which, as its notice names it" }),
+            ),
+            (
+                "sessions",
+                json!({ "type": "array", "description": "kind roundup: one line a session, saying what happened in plain words", "items": { "type": "object", "properties": { "session_id": { "type": "string" }, "text": { "type": "string" }, "covers": { "type": "array", "items": { "type": "string" }, "description": "The held items (h…) and notices (a…) it covers" } }, "required": ["text"] } }),
             ),
             (
                 "done",

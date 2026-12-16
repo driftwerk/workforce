@@ -162,6 +162,18 @@ text_enum!(NoticeKind {
     Roundup => "roundup",
 });
 
+impl NoticeKind {
+    /// What the sessions a boss runs did: each is in the next roundup.
+    pub const ACTIVITY: [Self; 6] = [
+        Self::TurnEnd,
+        Self::Asked,
+        Self::Request,
+        Self::Failed,
+        Self::WatchEnd,
+        Self::Quiet,
+    ];
+}
+
 text_enum!(NoticeState {
     Pending => "pending",
     Given => "given",
@@ -477,6 +489,18 @@ pub struct RoundupSlot {
     pub by_boss: bool,
 }
 
+impl RoundupSlot {
+    /// Whether it is late: due before `due_before` and not told, or claimed
+    /// before `lapsed_before` and never told.
+    pub fn late(&self, due_before: DateTime<Utc>, lapsed_before: DateTime<Utc>) -> bool {
+        match self.state {
+            RoundupState::Due => self.due_at < due_before,
+            RoundupState::Posting => self.claimed_at.is_some_and(|at| at < lapsed_before),
+            RoundupState::Told | RoundupState::Skipped => false,
+        }
+    }
+}
+
 /// `row`, which must be `conversation`'s: an id is never shared between
 /// two conversations.
 fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T> {
@@ -720,11 +744,31 @@ pub trait BossStore: Send + Sync {
     async fn roundup_at(&self, conversation: Uuid, slot: &str) -> Result<Option<RoundupSlot>>;
     /// The conversation's last `limit` roundups, latest due first.
     async fn roundups(&self, conversation: Uuid, limit: usize) -> Result<Vec<RoundupSlot>>;
-    /// Claims posting up to `limit` roundups due before `due_before` and
-    /// not told, or claimed before `lapsed_before` and never told, earliest
-    /// first: of every replica claiming one only one is given it.
+    /// The conversations with a held row open, or a notice of
+    /// [`NoticeKind::ACTIVITY`] recorded since their last roundup was due.
+    async fn owing_roundups(&self) -> Result<Vec<Conversation>>;
+    /// The conversation's notices of [`NoticeKind::ACTIVITY`] recorded after
+    /// `since` and by `until`, oldest first.
+    async fn activity(
+        &self,
+        conversation: Uuid,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<Notice>>;
+    /// Up to `limit` roundups late: due before `due_before` and not told,
+    /// or claimed before `lapsed_before` and never told, earliest first.
+    async fn late_roundups(
+        &self,
+        due_before: DateTime<Utc>,
+        lapsed_before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<RoundupSlot>>;
+    /// Claims posting up to `limit` of `conversations`' roundups late as
+    /// [`BossStore::late_roundups`] says, earliest first: of every replica
+    /// claiming one only one is given it.
     async fn claim_roundups(
         &self,
+        conversations: &[Uuid],
         due_before: DateTime<Utc>,
         lapsed_before: DateTime<Utc>,
         limit: usize,

@@ -849,6 +849,20 @@ pub fn next_roundup<Tz: TimeZone>(
     None
 }
 
+/// The last roundup by `c` at or before `at`, in `tz`: none with no
+/// roundups and no quiet hours, or none in the two days before.
+pub fn last_roundup<Tz: TimeZone>(
+    c: &Cadence,
+    at: DateTime<Utc>,
+    tz: &Tz,
+) -> Option<DateTime<Utc>> {
+    std::iter::successors(next_roundup(c, at - Duration::days(2), tz), |t| {
+        next_roundup(c, *t, tz)
+    })
+    .take_while(|t| *t <= at)
+    .last()
+}
+
 /// Until when what needs the person waits by `c` at `now`, in `tz`: none
 /// when it comes right away; else the next roundup, or, with none to come,
 /// the end of the quiet hours.
@@ -942,6 +956,9 @@ pub struct Roundup {
     pub routine: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<Said>,
+    /// When the next one comes, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<DateTime<Utc>>,
 }
 
 impl Roundup {
@@ -972,6 +989,7 @@ impl Roundup {
             sections,
             routine,
             runs,
+            next: None,
         }
     }
 

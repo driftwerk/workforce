@@ -17,6 +17,8 @@ use uuid::Uuid;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 
 use crate::boss::deliver::{self, Word};
+use crate::boss::remote::hands::RemoteHands;
+use crate::boss::roundup;
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::work::{self, WorkTool};
 use crate::boss::{newer_word, BossKey};
@@ -115,7 +117,11 @@ fn served(call: &Call) -> bool {
     match call {
         Call::Read(c, _) => SERVED_READ.contains(c),
         Call::Act(c, _) => SERVED_ACT.contains(c),
-        Call::Sessions { .. } | Call::Own(..) | Call::Tell { .. } | Call::React { .. } => true,
+        Call::Sessions { .. }
+        | Call::Own(..)
+        | Call::Tell { .. }
+        | Call::Roundup(_)
+        | Call::React { .. } => true,
     }
 }
 
@@ -132,7 +138,7 @@ struct RemoteTool {
 }
 
 impl RemoteTool {
-    async fn run(&self, state: &GatewayState, input: Value) -> Result<Value, String> {
+    async fn run(&self, state: &Arc<GatewayState>, input: Value) -> Result<Value, String> {
         let call = call_of(self.name, &input)?;
         if !served(&call) {
             let doing = match &call {
@@ -227,6 +233,17 @@ impl RemoteTool {
                     )
                     .await
                 ))
+            }
+            Call::Roundup(written) => {
+                let c = self.conversation().await?;
+                let bosses = state
+                    .boss
+                    .clone()
+                    .ok_or("Not posted: this hub isn't serving bosses now.")?;
+                let hands = RemoteHands::new(state, bosses);
+                roundup::by_boss(self.store.as_ref(), &hands, &c, &written)
+                    .await
+                    .map(Value::from)
             }
             Call::React { .. } => {
                 Err("Not reacted: a Desk elsewhere shows no reaction; say it with crew.tell_person if it needs saying.".into())
@@ -489,7 +506,7 @@ impl Tool for RemoteTool {
         match call_of(self.name, input).ok()? {
             Call::Read(..) | Call::Sessions { .. } => Some(Reach::Reads),
             Call::Own(..) => Some(Reach::Stays),
-            Call::Act(..) | Call::Tell { .. } | Call::React { .. } => None,
+            Call::Act(..) | Call::Tell { .. } | Call::Roundup(_) | Call::React { .. } => None,
         }
     }
 }

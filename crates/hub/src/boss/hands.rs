@@ -17,10 +17,14 @@ use workforce_agent::runner::{InjectedMessage, ProgressEvent};
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskScope, DeskTarget, TurnEnd};
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::Oversight;
+use workforce_common::oversight::{Cadence, Oversight};
 use workforce_common::session::{CompactionConfig, ReservedContext, Session};
 use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
+use workforce_desk::crew::Extras;
+use workforce_desk::model::SessionState;
+use workforce_desk::update::MentionedUpdate;
+use workforce_desk::update_write::SessionLink;
 use workforce_nats::chat::ChatProgress;
 
 use super::closing::{BossTurn, Reply};
@@ -31,6 +35,7 @@ use super::store::{Conversation, Notice};
 use super::transcript::KeptTranscripts;
 use super::{conversation, BossKey, Bosses};
 use crate::agent_turn::AgentTurnRig;
+use crate::desk_crew::conversing::cards::has_row;
 use crate::desk_crew::CrewHub;
 use crate::hub_core::live_turns::{Applied, Control};
 use crate::hub_core::subscriptions::CliKind;
@@ -350,6 +355,52 @@ impl Hands for HubHands {
             Some((_, service, _)) => self.turns.follow_up(&service, c, text, external_id).await,
             None => false,
         }
+    }
+
+    fn updates(&self, c: &Conversation) -> Option<(Cadence, Tz)> {
+        let crew = self.crew.upgrade()?;
+        let (_, o) = conversation::running(&crew, c)?;
+        Some((o.updates.cadence, crew.desk().timezone()))
+    }
+
+    fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink> {
+        let (crew, _, _) = self.boss(c)?;
+        let v = crew.desk().view(id.parse().ok()?).ok()?;
+        Some(SessionLink {
+            session_id: v.id.to_string(),
+            name: v.label().to_string(),
+            closed: v.state == SessionState::Closed,
+        })
+    }
+
+    async fn post_roundup(
+        &self,
+        c: &Conversation,
+        row: Uuid,
+        text: &str,
+        update: &MentionedUpdate,
+    ) -> Result<()> {
+        let (crew, service, _) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        if has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row) {
+            return Ok(());
+        }
+        let extras = Extras {
+            update: Some(update.clone()),
+            ..Default::default()
+        };
+        crew.keep_extras_of(&row.to_string(), service.agent_id.as_str(), &extras)
+            .await;
+        crate::desk_surface::deliver_as(
+            &service,
+            &c.key.person,
+            &super::person::told_target(None),
+            super::roundup::delivery(text),
+            row.to_string(),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn say(&self, c: &Conversation, word: Word) {

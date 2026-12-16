@@ -1627,8 +1627,26 @@ pub(super) async fn roundups(store: &dyn BossStore) {
         "another conversation's row is never folded"
     );
 
+    assert_eq!(
+        slots(
+            store
+                .late_roundups(two_at + minutes(10), now - minutes(10), 10)
+                .await
+                .unwrap()
+        ),
+        [(two.clone(), RoundupState::Due)],
+        "late: due and not told"
+    );
+    assert!(
+        store
+            .claim_roundups(&[other], two_at + minutes(10), now - minutes(10), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "only the conversations named are claimed"
+    );
     let claimed = store
-        .claim_roundups(two_at + minutes(10), now - minutes(10), 10)
+        .claim_roundups(&[c, other], two_at + minutes(10), now - minutes(10), 10)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1, "{claimed:?}");
@@ -1640,7 +1658,7 @@ pub(super) async fn roundups(store: &dyn BossStore) {
     let claim = posting.claimed_at.expect("claimed");
     assert!(
         store
-            .claim_roundups(two_at + minutes(10), claim - minutes(1), 10)
+            .claim_roundups(&[c, other], two_at + minutes(10), claim - minutes(1), 10)
             .await
             .unwrap()
             .is_empty(),
@@ -1654,7 +1672,7 @@ pub(super) async fn roundups(store: &dyn BossStore) {
         "the boss is too late once a replica posts it"
     );
     let retaken = store
-        .claim_roundups(two_at + minutes(10), claim + minutes(1), 10)
+        .claim_roundups(&[c, other], two_at + minutes(10), claim + minutes(1), 10)
         .await
         .unwrap();
     assert_eq!(retaken.len(), 1, "a lapsed claim is taken again");
@@ -1721,6 +1739,76 @@ pub(super) async fn roundups(store: &dyn BossStore) {
     assert!(store.held(c).await.unwrap().is_empty());
 }
 
+/// Which of `ours` owe a roundup.
+async fn owing(store: &dyn BossStore, ours: &[Uuid]) -> Vec<Uuid> {
+    store
+        .owing_roundups()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .filter(|id| ours.contains(id))
+        .collect()
+}
+
+pub(super) async fn owing_roundups(store: &dyn BossStore) {
+    let person = unique("the-person");
+    let quiet = conversation(store, &person, "main").await.id;
+    let busy = conversation(store, &person, "group-a").await.id;
+    let holding = conversation(store, &person, "group-b").await.id;
+    let ours = [quiet, busy, holding];
+    store
+        .record(&notice(quiet, NoticeKind::Person, "hello"))
+        .await
+        .unwrap();
+    assert!(
+        owing(store, &ours).await.is_empty(),
+        "the person's words are no session's doing"
+    );
+
+    store
+        .record(&notice(busy, NoticeKind::TurnEnd, "t1"))
+        .await
+        .unwrap();
+    store
+        .record(&notice(busy, NoticeKind::Person, "and"))
+        .await
+        .unwrap();
+    store
+        .hold(&held(holding, "session:9", Utc::now()))
+        .await
+        .unwrap();
+    assert_eq!(owing(store, &ours).await, [busy, holding]);
+
+    let now = store.now().await.unwrap();
+    let activity = store
+        .activity(busy, now - minutes(60), now + minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        activity
+            .iter()
+            .map(|n| n.notice.dedupe.as_str())
+            .collect::<Vec<_>>(),
+        ["t1"]
+    );
+    assert!(store
+        .activity(busy, now, now + minutes(1))
+        .await
+        .unwrap()
+        .is_empty());
+
+    assert!(store
+        .open_roundup(busy, "after", now + minutes(1), None)
+        .await
+        .unwrap());
+    assert_eq!(
+        owing(store, &ours).await,
+        [holding],
+        "what came before its last roundup is owed none"
+    );
+}
+
 mod memory {
     use super::*;
 
@@ -1748,7 +1836,8 @@ mod memory {
         slack_threads,
         update_settings,
         holds,
-        roundups
+        roundups,
+        owing_roundups
     );
 }
 
@@ -1840,7 +1929,8 @@ mod postgres {
         slack_threads,
         update_settings,
         holds,
-        roundups
+        roundups,
+        owing_roundups
     );
 
     const ROUNDS: usize = 20;
@@ -2059,7 +2149,7 @@ mod postgres {
 
             let claimed = raced(&a, &b, move |store, _| async move {
                 store
-                    .claim_roundups(now, now - minutes(10), 1)
+                    .claim_roundups(&[c], now, now - minutes(10), 1)
                     .await
                     .unwrap()
                     .pop()
@@ -2096,7 +2186,11 @@ mod postgres {
                     }),
                     tokio::spawn({
                         let b = Arc::clone(&b);
-                        async move { b.claim_roundups(now, now - minutes(10), 1).await.unwrap() }
+                        async move {
+                            b.claim_roundups(&[c], now, now - minutes(10), 1)
+                                .await
+                                .unwrap()
+                        }
                     })
                 );
                 let claimed = claimed.expect("replica b").iter().any(|r| r.id == id);

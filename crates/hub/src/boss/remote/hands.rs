@@ -11,8 +11,11 @@ use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use serde_json::Value;
 use uuid::Uuid;
+use workforce_common::oversight::Cadence;
 use workforce_common::session::Session;
 use workforce_common::work_use::Work;
+use workforce_desk::update::MentionedUpdate;
+use workforce_desk::update_write::SessionLink;
 
 use crate::boss::closing::{BossTurn, Reply};
 use crate::boss::deliver::Word;
@@ -22,6 +25,7 @@ use crate::boss::runner::{Ended, Hands};
 use crate::boss::store::{Conversation, Notice, PauseWhy};
 use crate::boss::{conversation, Bosses};
 use crate::boss_links::conversation::{group_name, BossConversation};
+use crate::desk_crew::conversing::cards::has_row;
 use crate::gateway::GatewayState;
 use crate::serve::AgentService;
 
@@ -220,6 +224,48 @@ impl Hands for RemoteHands {
 
     async fn compact(&self, c: &Conversation) {
         hands::compact_idle(self.session(c), c).await;
+    }
+
+    fn updates(&self, c: &Conversation) -> Option<(Cadence, Tz)> {
+        let (state, service, _) = self.boss(c)?;
+        super::conversing(&state, &service, c).then(|| {
+            (
+                state.uplinks.oversight.of(&service).updates.cadence,
+                service.config.user_timezone(),
+            )
+        })
+    }
+
+    fn session_link(&self, _: &Conversation, _: &str) -> Option<SessionLink> {
+        None
+    }
+
+    async fn post_roundup(
+        &self,
+        c: &Conversation,
+        row: Uuid,
+        text: &str,
+        _: &MentionedUpdate,
+    ) -> Result<()> {
+        let (service, _) = self.session(c)?;
+        let target = super::target(c);
+        if has_row(
+            service.sessions.as_ref(),
+            &target.channel,
+            &c.key.person,
+            row,
+        ) {
+            return Ok(());
+        }
+        crate::desk_surface::deliver_as(
+            &service,
+            &c.key.person,
+            &target,
+            crate::boss::roundup::delivery(text),
+            row.to_string(),
+        )
+        .await?;
+        Ok(())
     }
 
     fn timezone(&self) -> Tz {

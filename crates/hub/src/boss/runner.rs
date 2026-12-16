@@ -15,7 +15,10 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_common::oversight::Cadence;
+use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
+use workforce_desk::update_write::SessionLink;
 
 use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
 use workforce_common::work_use::Work;
@@ -24,7 +27,7 @@ use super::closing::{BossTurn, Closing, Reply};
 use super::deliver::{self, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, PauseWhy};
-use super::{work, Bosses};
+use super::{roundup, work, Bosses};
 
 /// How often every replica looks for conversations a kick missed, and how
 /// long a notice waits before the sweep takes it.
@@ -32,6 +35,10 @@ pub(crate) const SWEEP: Duration = Duration::from_secs(30);
 const WAITING: Duration = Duration::from_secs(10);
 /// Due items, and asks owed back, told per sweep.
 const DUE_PER_SWEEP: usize = 100;
+/// How often a replica prunes what boss conversations are done with, and
+/// how long that is kept.
+const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const KEPT_FOR: chrono::Duration = chrono::Duration::days(7);
 /// Failed turns in a row before the person is told, and the longest wait
 /// between tries.
 pub(crate) const SAY_FAILING_AT: i32 = 3;
@@ -81,6 +88,20 @@ pub(crate) trait Hands: Send + Sync {
     /// Tells `c`'s person `reply`, a turn's closing words kept in its DM as
     /// its answer to them, wherever they hear the boss.
     async fn told(&self, c: &Conversation, reply: &Reply);
+    /// `c`'s person's update settings and timezone, while its boss runs it
+    /// as one conversation here.
+    fn updates(&self, c: &Conversation) -> Option<(Cadence, Tz)>;
+    /// The session `id` of `c`'s boss, as a roundup links it.
+    fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink>;
+    /// Posts `c`'s roundup as the DM row `row`, once however often asked:
+    /// `text`, with `update` where Desk keeps a row's extras.
+    async fn post_roundup(
+        &self,
+        c: &Conversation,
+        row: Uuid,
+        text: &str,
+        update: &MentionedUpdate,
+    ) -> Result<()>;
     /// Compacts `c`'s context ahead of its next turn, now that it is idle,
     /// when it has grown enough to: apart from its turns, which run
     /// meanwhile as ever.
@@ -122,6 +143,9 @@ pub(crate) struct Runner {
     items_failing: Mutex<HashSet<Uuid>>,
     /// The conversations this replica compacts now.
     compacting: Mutex<HashSet<Uuid>>,
+    /// When this replica last pruned what the store keeps done with: as
+    /// pruning twice prunes nothing more, any replica may, once a day.
+    pruned: Mutex<Option<std::time::Instant>>,
     /// Its hub stopping: no turn begins once it is.
     cancel: CancellationToken,
 }
@@ -155,6 +179,7 @@ impl Runner {
             running: Mutex::default(),
             items_failing: Mutex::default(),
             compacting: Mutex::default(),
+            pruned: Mutex::default(),
             cancel,
         })
     }
@@ -237,6 +262,25 @@ impl Runner {
         for c in store.waiting(waiting).await? {
             self.wake(c.id);
         }
+        for id in roundup::sweep(store, self.hands.as_ref()).await? {
+            self.wake(id);
+        }
+        self.prune().await
+    }
+
+    /// Prunes what the store keeps done with, kept a week, once a day.
+    async fn prune(&self) -> Result<()> {
+        if self
+            .pruned
+            .lock()
+            .is_some_and(|at| at.elapsed() < PRUNE_EVERY)
+        {
+            return Ok(());
+        }
+        let store = self.bosses.store.as_ref();
+        let pruned = store.prune(store.now().await? - KEPT_FOR).await?;
+        *self.pruned.lock() = Some(std::time::Instant::now());
+        tracing::debug!(pruned, "pruned what boss conversations were done with");
         Ok(())
     }
 

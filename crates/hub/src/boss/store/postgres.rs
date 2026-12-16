@@ -217,6 +217,15 @@ fn conversation_of(row: &Row) -> Result<Conversation> {
     })
 }
 
+/// A roundup late as `$1` (due before) and `$2` (a claim lapsed before)
+/// say.
+const LATE: &str = "(state = 'due' AND due_at < $1) OR (state = 'posting' AND claimed_at < $2)";
+
+/// `of` as the inbox keeps them.
+fn kinds(of: &[NoticeKind]) -> Vec<&'static str> {
+    of.iter().map(|k| k.as_str()).collect()
+}
+
 fn notice_of(row: &Row) -> Result<Notice> {
     Ok(Notice {
         seq: row.try_get("seq")?,
@@ -728,8 +737,8 @@ impl BossStore for PostgresBossStore {
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
-             ORDER BY seq LIMIT $2",
-            &[&conversation, &self::limit(limit)],
+             AND kind = ANY($3) ORDER BY seq LIMIT $2",
+            &[&conversation, &self::limit(limit), &NoticeKind::TEXTS],
             notice_of,
         )
         .await
@@ -1452,20 +1461,71 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
-    async fn claim_roundups(
+    async fn owing_roundups(&self) -> Result<Vec<Conversation>> {
+        self.many(
+            "SELECT * FROM conversations c \
+             WHERE EXISTS (SELECT 1 FROM held h WHERE h.conversation = c.id \
+                 AND h.roundup IS NULL AND h.settled_at IS NULL) \
+             OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.kind = ANY($1) \
+                 AND i.recorded_at > COALESCE((SELECT max(r.due_at) FROM roundups r \
+                     WHERE r.conversation = c.id), '-infinity')) \
+             ORDER BY c.created_at, c.id",
+            &[&kinds(&NoticeKind::ACTIVITY)],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn activity(
+        &self,
+        conversation: Uuid,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 AND kind = ANY($2) \
+             AND recorded_at > $3 AND recorded_at <= $4 ORDER BY seq",
+            &[&conversation, &kinds(&NoticeKind::ACTIVITY), &since, &until],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn late_roundups(
         &self,
         due_before: DateTime<Utc>,
         lapsed_before: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<RoundupSlot>> {
         self.many(
-            "UPDATE roundups SET state = 'posting', claimed_at = now() \
-             WHERE id IN (SELECT id FROM roundups \
-                 WHERE (state = 'due' AND due_at < $1) \
-                    OR (state = 'posting' AND claimed_at < $2) \
-                 ORDER BY due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
-             RETURNING *",
+            &format!("SELECT * FROM roundups WHERE {LATE} ORDER BY due_at, id LIMIT $3"),
             &[&due_before, &lapsed_before, &self::limit(limit)],
+            roundup_of,
+        )
+        .await
+    }
+
+    async fn claim_roundups(
+        &self,
+        conversations: &[Uuid],
+        due_before: DateTime<Utc>,
+        lapsed_before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<RoundupSlot>> {
+        self.many(
+            &format!(
+                "UPDATE roundups SET state = 'posting', claimed_at = now() \
+                 WHERE id IN (SELECT id FROM roundups \
+                     WHERE conversation = ANY($4) AND ({LATE}) \
+                     ORDER BY due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
+                 RETURNING *"
+            ),
+            &[
+                &due_before,
+                &lapsed_before,
+                &self::limit(limit),
+                &conversations,
+            ],
             roundup_of,
         )
         .await
