@@ -77,7 +77,7 @@ impl BossTurn {
             person_follow_ups: Mutex::default(),
             thread: Mutex::new(unanswered.thread()),
             heard_at: Mutex::new(unanswered.heard_at()),
-            given_important: AtomicBool::default(),
+            given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
         })
     }
 
@@ -525,6 +525,11 @@ mod tests {
             note_weight(&quiet, &read),
             Weight::Important,
             "a follow-up asked for a permission"
+        );
+        assert_eq!(
+            note_weight(&BossTurn::answering_for("c:2".into(), &failed), &read),
+            Weight::Important,
+            "answering on, it still carries what it was given"
         );
     }
 
