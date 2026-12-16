@@ -279,6 +279,14 @@ impl Hands for RemoteHands {
         }
     }
 
+    async fn beside(
+        &self,
+        _: &Conversation,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::boss::roundup::Beside> {
+        Ok(crate::boss::roundup::Beside::default())
+    }
+
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
         true
     }

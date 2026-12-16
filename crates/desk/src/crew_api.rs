@@ -24,7 +24,8 @@ use serde_json::json;
 
 use crate::api::Authorize;
 use crate::crew::{
-    By, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, SuggestionState, UndoRefused,
+    By, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, RoundupNow, SuggestionState,
+    UndoRefused,
 };
 use crate::preference::{plain_when, PrefScope, PrefState, Preference};
 use crate::preference_store::PrefChange;
@@ -386,7 +387,8 @@ async fn updates_of(
     }
 }
 
-/// "Roundup now": the boss `agent` sends its roundup at its next look.
+/// "Roundup now", as an older Desk asks it: the boss `agent` sends its
+/// roundup, or says there is nothing new.
 async fn roundup_now(
     State(s): S,
     h: HeaderMap,
@@ -396,9 +398,34 @@ async fn roundup_now(
     if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
         return r;
     }
-    match s.crew.roundup_now(&agent) {
-        true => StatusCode::NO_CONTENT.into_response(),
-        false => error(StatusCode::NOT_FOUND, "There is no boss by that name here."),
+    match s.crew.roundup_now(&agent).await {
+        Some(RoundupNow::Asked) => StatusCode::NO_CONTENT.into_response(),
+        Some(RoundupNow::Nothing(said)) => {
+            Json(serde_json::json!({ "nothing": said })).into_response()
+        }
+        Some(RoundupNow::Unasked(why)) => error(StatusCode::SERVICE_UNAVAILABLE, why),
+        None => error(StatusCode::NOT_FOUND, "There is no boss by that name here."),
+    }
+}
+
+/// "Roundup now": `{ asked: true }` when the boss `agent`'s roundup comes,
+/// or `{ nothing }` saying there is nothing new since the last.
+async fn boss_roundup_now(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(agent): Path<String>,
+) -> Response {
+    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
+        return r;
+    }
+    match s.crew.roundup_now(&agent).await {
+        Some(RoundupNow::Asked) => Json(serde_json::json!({ "asked": true })).into_response(),
+        Some(RoundupNow::Nothing(said)) => {
+            Json(serde_json::json!({ "nothing": said })).into_response()
+        }
+        Some(RoundupNow::Unasked(why)) => error(StatusCode::SERVICE_UNAVAILABLE, why),
+        None => error(StatusCode::NOT_FOUND, "There is no boss by that name here."),
     }
 }
 
@@ -944,6 +971,10 @@ pub(crate) fn crew_router(desk: Desk, auth: Arc<dyn Authorize>, crew: Arc<dyn Cr
         .route("/api/desk/dm/{agent}/typing", post(dm_typing))
         .route("/api/desk/updates/{agent}", get(updates_of))
         .route("/api/desk/updates/{agent}/roundup", post(roundup_now))
+        .route(
+            "/api/desk/boss/{agent}/updates/roundup",
+            post(boss_roundup_now),
+        )
         .route("/api/desk/presence", post(presence))
         .route(
             "/api/desk/preferences",

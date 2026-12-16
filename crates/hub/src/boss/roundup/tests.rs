@@ -1,5 +1,7 @@
 use chrono::TimeZone;
 use workforce_common::oversight::RoundupEvery;
+use workforce_desk::decision::{How, Need};
+use workforce_desk::update_cadence::Important;
 
 use super::*;
 use crate::boss::store::NoticeState;
@@ -184,7 +186,14 @@ fn a_roundup_says_each_line_where_it_matters_most_and_drops_nothing() {
             covers: vec![held_handle(&finished), "a10".into()],
         }],
     };
-    let a = assemble(at(12, 0), &held, &activity, Some(&written), &link);
+    let a = assemble(
+        at(12, 0),
+        &held,
+        &activity,
+        &Aside::default(),
+        Some(&written),
+        &link,
+    );
     assert_eq!(a.headline, "The retry budget is merged.");
     let said: Vec<(SectionKey, Vec<(&str, Option<&str>)>)> = a
         .roundup
@@ -232,7 +241,7 @@ fn a_roundup_says_each_line_where_it_matters_most_and_drops_nothing() {
         "every row it was given is folded, the kept ones too"
     );
 
-    let plain = assemble(at(12, 0), &held, &activity, None, &link);
+    let plain = assemble(at(12, 0), &held, &activity, &Aside::default(), None, &link);
     assert_eq!(plain.headline, plain.roundup.plain_headline());
     assert_eq!(
         plain.roundup.sections[0].lines[0].headline, "Merged #620.",
@@ -243,7 +252,7 @@ fn a_roundup_says_each_line_where_it_matters_most_and_drops_nothing() {
 #[test]
 fn a_session_that_only_failed_is_worth_knowing() {
     let activity = [notice(4, NoticeKind::Failed, "s1", "The build broke.")];
-    let a = assemble(at(12, 0), &[], &activity, None, &link);
+    let a = assemble(at(12, 0), &[], &activity, &Aside::default(), None, &link);
     assert_eq!(a.roundup.sections[0].key, SectionKey::WorthKnowing);
     assert_eq!(
         a.roundup.sections[0].lines[0].headline,
@@ -265,6 +274,7 @@ fn the_boss_is_given_each_item_by_its_handle_and_how_to_write_it() {
         &due_at(at(13, 0), at(12, 0)),
         &[finished.clone(), nudged],
         &[notice(7, NoticeKind::TurnEnd, "s1", "done")],
+        &Aside::default(),
         chrono_tz::UTC,
         &link,
     );
@@ -292,4 +302,53 @@ fn a_roundup_is_one_row_whoever_posts_it() {
     assert_eq!(row_id(c, "a"), row_id(c, "a"));
     assert_ne!(row_id(c, "a"), row_id(c, "b"));
     assert_ne!(row_id(c, "a"), row_id(Uuid::new_v4(), "a"));
+}
+
+#[test]
+fn what_was_decided_without_the_person_is_listed_by_session_and_the_rest_counted() {
+    let session = Uuid::new_v4();
+    let link = |s: &str| {
+        (s == session.to_string()).then(|| SessionLink {
+            session_id: s.into(),
+            name: "Ticket 3".into(),
+            closed: false,
+        })
+    };
+    let decided = |what: &str, important| {
+        let mut d = BossDecision::new("desk", Need::Approval, what, "CI was green", How::Own);
+        d.at = at(12, 30);
+        d.session = Some(session);
+        d.important = important;
+        d
+    };
+    let beside = Beside {
+        decided: vec![
+            decided("merged #620", Some(Important::Merged)),
+            decided("allowed a test run", None),
+        ],
+        ..Beside::default()
+    };
+    let aside = Aside::of(&beside, &hourly(), at(13, 0), &chrono_tz::UTC, &link);
+    let listed: Vec<&Said> = aside
+        .lines
+        .iter()
+        .filter(|(k, _)| *k == SectionKey::Decided)
+        .map(|(_, s)| s)
+        .collect();
+    assert_eq!(listed.len(), 1, "{:?}", aside.lines);
+    assert_eq!(
+        listed[0].session.as_ref().map(|l| l.name.as_str()),
+        Some("Ticket 3")
+    );
+    assert_eq!(aside.routine, 1, "the routine one is counted");
+    assert_eq!(aside.decisions.len(), 2, "each carries its Undo");
+    assert!(aside.says());
+    assert!(!Aside::of(
+        &Beside::default(),
+        &hourly(),
+        at(13, 0),
+        &chrono_tz::UTC,
+        &link
+    )
+    .says());
 }

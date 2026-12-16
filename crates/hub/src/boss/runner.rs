@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use eyre::Result;
 use futures::StreamExt;
@@ -105,6 +105,9 @@ pub(crate) trait Hands: Send + Sync {
     /// Puts `card`, held as `id` for `c`'s roundup, before its person now,
     /// once however often asked.
     async fn post_card(&self, c: &Conversation, card: &Carded, id: Uuid) -> Result<()>;
+    /// What `c`'s roundup since `since` tells beside its sessions: what
+    /// waits on its person, and what its boss decided without them.
+    async fn beside(&self, c: &Conversation, since: DateTime<Utc>) -> Result<roundup::Beside>;
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;

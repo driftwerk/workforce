@@ -291,6 +291,10 @@ impl Hands for Fake {
         Ok(())
     }
 
+    async fn beside(&self, _: &Conversation, _: DateTime<Utc>) -> Result<roundup::Beside> {
+        Ok(roundup::Beside::default())
+    }
+
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
         true
     }

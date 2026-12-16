@@ -892,7 +892,10 @@ async fn the_night_of_22_november() {
         assert_eq!(said(STALLED), 0);
         assert_eq!(said("hasn't moved in"), 0);
         assert_eq!(said("No progress on “Mantis CI"), 0);
-        assert!(crew.roundup_now("desk"));
+        assert_eq!(
+            crew.roundup_now("desk").await,
+            Some(workforce_desk::crew::RoundupNow::Asked)
+        );
         eventually("the roundup says it", async || {
             (said("No progress on “Mantis CI") > 0).then_some(())
         })

@@ -5,6 +5,7 @@
 
 use workforce_common::oversight::{Cadence, Route, WorkingNotes, PRESETS};
 use workforce_core::desk::DeskMark;
+use workforce_desk::crew::{Crew, RoundupNow};
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 
@@ -675,7 +676,7 @@ async fn late_roundup(kept: &Kept, c: &Conversation) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_card_held_for_the_roundup_waits_unposted_and_comes_once_with_it() {
+async fn a_card_held_for_the_roundup_waits_unposted_and_comes_once_up_to_the_person_in_it() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let question = "Ship the billing fix today?";
@@ -710,7 +711,18 @@ async fn a_card_held_for_the_roundup_waits_unposted_and_comes_once_with_it() {
                 .state,
             RoundupState::Told
         );
-        assert_eq!(card_rows(&hub, held.id), 1, "the card comes once with it");
+        assert_eq!(
+            card_rows(&hub, held.id),
+            0,
+            "its own card isn't posted again"
+        );
+        let posted = rows(&hub, question);
+        assert_eq!(posted.len(), 1, "it comes once, in the roundup");
+        assert!(
+            posted[0].content.contains("Up to you"),
+            "{}",
+            posted[0].content
+        );
         assert!(kept.store.held(c.id).await.unwrap().is_empty(), "folded");
     })
     .await;
@@ -794,6 +806,129 @@ async fn a_card_the_desk_store_held_moves_to_the_roundup_once() {
                 .all(|h| h.id != at_roundup.id),
             "and is gone from the Desk store; the one waiting on the person's typing isn't moved"
         );
+    })
+    .await;
+}
+
+/// No roundup ever comes but the one the person asks for, all day.
+fn asked_only() -> Cadence {
+    all_day(Cadence::preset("as_it_happens").unwrap())
+}
+
+/// The boss asks the person `question` on a notice, and it is open.
+async fn asks(hub: &Hub, c: &Conversation, question: &str) {
+    hub.calls(
+        "Billing fix ready",
+        "crew.ask_person",
+        json!({ "text": question, "kind": "ask" }),
+    )
+    .await;
+    hub.tell(c, NoticeKind::TurnEnd, "Billing fix ready").await;
+    eventually("its item open", async || {
+        let open = hub.d.store().items_not_closed(Some(BOSS)).await.unwrap();
+        (!open.is_empty()).then_some(())
+    })
+    .await;
+}
+
+/// The person asks for the roundup now.
+async fn roundup_now(hub: &Hub) -> Option<RoundupNow> {
+    Crew::roundup_now(hub.crew.as_ref(), BOSS).await
+}
+
+/// The boss writes `c`'s one roundup due, headed `headline`: its slot, and
+/// the row posted.
+async fn writes_roundup(
+    hub: &Hub,
+    kept: &Kept,
+    c: &Conversation,
+    headline: &str,
+) -> workforce_common::session::SessionMessage {
+    let store = kept.store.as_ref();
+    let slot = store.roundups(c.id, 1).await.unwrap().remove(0);
+    assert_eq!(slot.state, RoundupState::Due);
+    hub.calls(
+        "[Roundup due",
+        "crew.tell_person",
+        json!({ "kind": "roundup", "roundup": slot.slot, "text": headline, "sessions": [] }),
+    )
+    .await;
+    store.resume(c.id, &[PauseWhy::Stop]).await.unwrap();
+    hub.bosses.bus.kick(c.id).await;
+    eventually("its roundup told", async || {
+        let told = store.roundup_at(c.id, &slot.slot).await.unwrap()?;
+        (told.state == RoundupState::Told).then_some(())
+    })
+    .await;
+    rows(hub, headline).remove(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_person() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &written(&asked_only())).await;
+        let c = hub.conversation().await;
+        quiet_since_a_roundup(&kept, &c).await;
+        assert!(
+            matches!(roundup_now(&hub).await, Some(RoundupNow::Nothing(n)) if n.starts_with("Nothing new since ")),
+            "nothing happened since the last"
+        );
+        assert!(kept
+            .store
+            .roundups(c.id, 5)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.slot.starts_with("now:")));
+
+        kept.store.resume(c.id, &[PauseWhy::Stop]).await.unwrap();
+        let question = "Ship the billing fix today?";
+        asks(&hub, &c, question).await;
+        kept.store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
+        assert_eq!(roundup_now(&hub).await, Some(RoundupNow::Asked));
+        assert_eq!(
+            roundup_now(&hub).await,
+            Some(RoundupNow::Asked),
+            "asked again while it is on its way"
+        );
+        let slots = kept.store.roundups(c.id, 5).await.unwrap();
+        assert_eq!(
+            slots.iter().filter(|r| r.slot.starts_with("now:")).count(),
+            1,
+            "one roundup, however often asked"
+        );
+        assert!(kept
+            .texts(c.id, "roundup")
+            .await
+            .iter()
+            .any(|t| t.contains("Waiting on the person: 1")));
+
+        let posted = writes_roundup(&hub, &kept, &c, "The billing fix waits on you.").await;
+        assert!(posted.content.contains("Up to you"), "{}", posted.content);
+        assert!(posted.content.contains(question), "{}", posted.content);
+    })
+    .await;
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let off = Cadence {
+            needs_you: Route::Ask,
+            ..asked_only()
+        };
+        let hub = Hub::start(dir.path(), pool, &kept, &written(&off)).await;
+        let c = hub.conversation().await;
+        asks(&hub, &c, "Rename the staging bucket?").await;
+        quiet_since_a_roundup(&kept, &c).await;
+        assert_eq!(roundup_now(&hub).await, Some(RoundupNow::Asked));
+        let posted = writes_roundup(&hub, &kept, &c, "One thing waits on you.").await;
+        assert!(
+            posted
+                .content
+                .contains("1 thing waits on you · on the Floor"),
+            "with needs-you off it is counted, not put: {}",
+            posted.content
+        );
+        assert!(!posted.content.contains("Rename the staging bucket?"));
     })
     .await;
 }
