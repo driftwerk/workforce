@@ -15,14 +15,19 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_common::oversight::Cadence;
+use workforce_desk::update::MentionedUpdate;
+use workforce_desk::update_cadence::Saying;
+use workforce_desk::update_write::SessionLink;
 
 use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::closing::{BossTurn, Closing, Reply};
+use super::deliver::{self, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, PauseWhy};
-use super::{work, Bosses};
+use super::{roundup, work, Bosses};
 
 /// How often every replica looks for conversations a kick missed, and how
 /// long a notice waits before the sweep takes it.
@@ -30,6 +35,10 @@ pub(crate) const SWEEP: Duration = Duration::from_secs(30);
 const WAITING: Duration = Duration::from_secs(10);
 /// Due items, and asks owed back, told per sweep.
 const DUE_PER_SWEEP: usize = 100;
+/// How often a replica prunes what boss conversations are done with, and
+/// how long that is kept.
+const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const KEPT_FOR: chrono::Duration = chrono::Duration::days(30);
 /// Failed turns in a row before the person is told, and the longest wait
 /// between tries.
 pub(crate) const SAY_FAILING_AT: i32 = 3;
@@ -73,12 +82,26 @@ pub(crate) trait Hands: Send + Sync {
     /// Gives `text` to `c`'s own turn running here, known as `external_id`
     /// once taken; whether it went in.
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
-    /// Tells `c`'s person `text`, in the thread of its DM `thread` names,
-    /// or the DM.
-    async fn say(&self, c: &Conversation, text: String, thread: Option<String>);
+    /// Tells `c`'s person `word`, the hub's own, as their update settings
+    /// let it: in the thread of its DM it names, or the DM.
+    async fn say(&self, c: &Conversation, word: Word);
     /// Tells `c`'s person `reply`, a turn's closing words kept in its DM as
     /// its answer to them, wherever they hear the boss.
     async fn told(&self, c: &Conversation, reply: &Reply);
+    /// `c`'s person's update settings and timezone, while its boss runs it
+    /// as one conversation here.
+    fn updates(&self, c: &Conversation) -> Option<(Cadence, Tz)>;
+    /// The session `id` of `c`'s boss, as a roundup links it.
+    fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink>;
+    /// Posts `c`'s roundup as the DM row `row`, once however often asked:
+    /// `text`, with `update` where Desk keeps a row's extras.
+    async fn post_roundup(
+        &self,
+        c: &Conversation,
+        row: Uuid,
+        text: &str,
+        update: &MentionedUpdate,
+    ) -> Result<()>;
     /// Compacts `c`'s context ahead of its next turn, now that it is idle,
     /// when it has grown enough to: apart from its turns, which run
     /// meanwhile as ever.
@@ -120,6 +143,9 @@ pub(crate) struct Runner {
     items_failing: Mutex<HashSet<Uuid>>,
     /// The conversations this replica compacts now.
     compacting: Mutex<HashSet<Uuid>>,
+    /// When this replica last pruned what the store keeps done with: as
+    /// pruning twice prunes nothing more, any replica may, once a day.
+    pruned: Mutex<Option<std::time::Instant>>,
     /// Its hub stopping: no turn begins once it is.
     cancel: CancellationToken,
 }
@@ -153,6 +179,7 @@ impl Runner {
             running: Mutex::default(),
             items_failing: Mutex::default(),
             compacting: Mutex::default(),
+            pruned: Mutex::default(),
             cancel,
         })
     }
@@ -235,7 +262,37 @@ impl Runner {
         for c in store.waiting(waiting).await? {
             self.wake(c.id);
         }
+        for id in roundup::sweep(store, self.hands.as_ref()).await? {
+            self.wake(id);
+        }
+        self.prune();
         Ok(())
+    }
+
+    /// Prunes what the store keeps done with, kept a month, once a day,
+    /// beside the sweeps: again at the next sweep when it failed.
+    fn prune(self: &Arc<Self>) {
+        {
+            let mut pruned = self.pruned.lock();
+            if pruned.is_some_and(|at| at.elapsed() < PRUNE_EVERY) {
+                return;
+            }
+            *pruned = Some(std::time::Instant::now());
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let store = me.bosses.store.as_ref();
+            let pruned = async { store.prune(store.now().await? - KEPT_FOR).await }.await;
+            match pruned {
+                Ok(pruned) => {
+                    tracing::debug!(pruned, "pruned what boss conversations were done with");
+                }
+                Err(e) => {
+                    *me.pruned.lock() = None;
+                    tracing::warn!(error = %format!("{e:#}"), "what boss conversations were done with couldn't be pruned");
+                }
+            }
+        });
     }
 
     /// Wakes `conversation`: what is pending goes into its turn running
@@ -383,7 +440,15 @@ impl Runner {
                 store.set_reseed(c.id, after != mark).await?;
                 if store.succeeded(c.id).await? >= SAY_FAILING_AT {
                     self.hands
-                        .say(c, "Back: I'm running again.".into(), None)
+                        .say(
+                            c,
+                            Word {
+                                text: "Back: I'm running again.".into(),
+                                thread: None,
+                                saying: Saying::Stopped,
+                                event: format!("back:{}", turn.id()),
+                            },
+                        )
                         .await;
                 }
                 if !stopped {
@@ -456,9 +521,13 @@ impl Runner {
             super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
             turn,
         );
+        let answering = format!("{}:answering", again.id());
+        store.regive(c.id, turn.id(), &answering).await?;
         let ended = self
             .ran(c, &super::closing::unanswered(), &again, gives, work)
-            .await?;
+            .await;
+        store.settle(c.id, &answering).await?;
+        let ended = ended?;
         match ended {
             Ended::Kept {
                 closing: Closing::Unsaid,
@@ -497,7 +566,15 @@ impl Runner {
     async fn unfinished(&self, c: &Conversation, turn: &BossTurn) {
         tracing::warn!(conversation = %c.id, "a boss turn left the person's words unanswered");
         self.hands
-            .say(c, super::closing::UNFINISHED.into(), turn.thread())
+            .say(
+                c,
+                Word {
+                    text: super::closing::UNFINISHED.into(),
+                    thread: turn.thread(),
+                    saying: deliver::answering(turn.heard_at(), Utc::now()),
+                    event: format!("unfinished:{}", turn.id()),
+                },
+            )
             .await;
     }
 
@@ -509,7 +586,15 @@ impl Runner {
             Ok(stuck) => {
                 for ask in &stuck {
                     self.hands
-                        .say(c, work::asks::stuck(ask), work::asks::thread(ask))
+                        .say(
+                            c,
+                            Word {
+                                text: work::asks::stuck(ask),
+                                thread: work::asks::thread(ask),
+                                saying: deliver::answering(Some(ask.created_at), Utc::now()),
+                                event: format!("stuck:{}:{}", ask.id, ask.carries),
+                            },
+                        )
                         .await;
                 }
             }
@@ -543,7 +628,17 @@ impl Runner {
                 "{}. I'll keep trying; Resume tries again now.",
                 super::state::failing(failures)
             );
-            self.hands.say(c, said, None).await;
+            self.hands
+                .say(
+                    c,
+                    Word {
+                        text: said,
+                        thread: None,
+                        saying: Saying::Stopped,
+                        event: format!("failing:{}", c.latest_turn()),
+                    },
+                )
+                .await;
         }
         Ok(())
     }

@@ -91,10 +91,23 @@ impl BossTool {
                 crew.crew_call(&self.agent, &self.scope, tool, input).await
             }
             Call::Sessions { logins } => crew.crew_sessions(&self.agent, &self.scope, logins).await,
-            Call::Tell { text, thread, done } => {
+            Call::Tell {
+                text,
+                thread,
+                kind,
+                done,
+            } => {
                 let c = self.conversation().await?;
-                crew.tell_person(&b, &c, &text, thread.as_deref(), done)
+                crew.tell_person(&b, &c, &text, thread.as_deref(), kind, done)
                     .await
+            }
+            Call::Roundup(written) => {
+                let c = self.conversation().await?;
+                let bosses = crew.bosses().ok_or("Not posted: Desk is not running.")?;
+                let hands = super::hands::HubHands::new(&crew, bosses.clone());
+                super::roundup::by_boss(self.store.as_ref(), &hands, &c, &written)
+                    .await
+                    .map(Value::from)
             }
             Call::React { emoji, thread } => {
                 let c = self.conversation().await?;
@@ -174,7 +187,7 @@ impl Tool for BossTool {
         match route(self.name, input).ok()? {
             Call::Read(..) | Call::Sessions { .. } => Some(Reach::Reads),
             Call::Own(..) => Some(Reach::Stays),
-            Call::Act(..) | Call::Tell { .. } | Call::React { .. } => None,
+            Call::Act(..) | Call::Tell { .. } | Call::Roundup(_) | Call::React { .. } => None,
         }
     }
 }

@@ -467,6 +467,27 @@ impl BossStore for MemoryBossStore {
         ))
     }
 
+    async fn regive(&self, conversation: Uuid, from: &str, to: &str) -> Result<u64> {
+        Ok(count(
+            self.rows
+                .lock()
+                .notices(conversation)
+                .filter(|n| {
+                    n.state == NoticeState::Done
+                        && n.notice.kind == NoticeKind::Person
+                        && n.given_turn.as_deref().is_some_and(|given| {
+                            crate::boss::newer_word::given_to_turn(given, from)
+                        })
+                })
+                .map(|n| {
+                    n.state = NoticeState::Given;
+                    n.given_turn = Some(to.into());
+                    n.done_at = None;
+                })
+                .count(),
+        ))
+    }
+
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
         Ok(count(
             self.rows
@@ -1089,8 +1110,61 @@ impl BossStore for MemoryBossStore {
         Ok(theirs)
     }
 
+    async fn owing_roundups(&self) -> Result<Vec<Conversation>> {
+        let rows = self.rows.lock();
+        Ok(rows.sorted(|c| {
+            let last = rows
+                .roundups
+                .values()
+                .filter(|r| r.conversation == c.id)
+                .map(|r| r.due_at)
+                .max();
+            rows.held
+                .values()
+                .any(|h| h.conversation == c.id && h.is_open())
+                || rows.inbox.values().any(|n| {
+                    n.notice.conversation == c.id
+                        && NoticeKind::ACTIVITY.contains(&n.notice.kind)
+                        && last.is_none_or(|last| n.recorded_at > last)
+                })
+        }))
+    }
+
+    async fn activity(
+        &self,
+        conversation: Uuid,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .filter(|n| {
+                NoticeKind::ACTIVITY.contains(&n.notice.kind)
+                    && n.recorded_at > since
+                    && n.recorded_at <= until
+            })
+            .map(|n| n.clone())
+            .collect())
+    }
+
+    async fn late_roundups(
+        &self,
+        due_before: DateTime<Utc>,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<Vec<Conversation>> {
+        let rows = self.rows.lock();
+        Ok(rows.sorted(|c| {
+            rows.roundups
+                .values()
+                .any(|r| r.conversation == c.id && r.late(due_before, lapsed_before))
+        }))
+    }
+
     async fn claim_roundups(
         &self,
+        conversations: &[Uuid],
         due_before: DateTime<Utc>,
         lapsed_before: DateTime<Utc>,
         limit: usize,
@@ -1100,10 +1174,8 @@ impl BossStore for MemoryBossStore {
         let mut late: Vec<&mut RoundupSlot> = rows
             .roundups
             .values_mut()
-            .filter(|r| match r.state {
-                RoundupState::Due => r.due_at < due_before,
-                RoundupState::Posting => r.claimed_at.is_some_and(|at| at < lapsed_before),
-                RoundupState::Told | RoundupState::Skipped => false,
+            .filter(|r| {
+                conversations.contains(&r.conversation) && r.late(due_before, lapsed_before)
             })
             .collect();
         late.sort_by_key(|r| (r.due_at, r.id));
@@ -1113,35 +1185,73 @@ impl BossStore for MemoryBossStore {
             .map(|r| {
                 r.state = RoundupState::Posting;
                 r.claimed_at = Some(now);
+                r.by_boss = false;
                 r.clone()
             })
             .collect())
     }
 
+    async fn claim_roundup(&self, id: Uuid) -> Result<Option<DateTime<Utc>>> {
+        let now = Utc::now();
+        Ok(self
+            .rows
+            .lock()
+            .roundups
+            .get_mut(&id)
+            .filter(|r| r.state == RoundupState::Due)
+            .map(|r| {
+                r.state = RoundupState::Posting;
+                r.claimed_at = Some(now);
+                r.by_boss = true;
+                now
+            }))
+    }
+
+    async fn release_roundup(&self, id: Uuid, claim: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .roundups
+            .get_mut(&id)
+            .filter(|r| r.state == RoundupState::Posting && r.claimed_at == Some(claim))
+            .map(|r| {
+                r.state = RoundupState::Due;
+                r.claimed_at = None;
+                r.by_boss = false;
+            })
+            .is_some())
+    }
+
     async fn tell_roundup(
         &self,
         id: Uuid,
-        claim: Option<DateTime<Utc>>,
+        claim: DateTime<Utc>,
         row_id: &str,
         folded: &[Uuid],
     ) -> Result<bool> {
         let now = Utc::now();
         let mut rows = self.rows.lock();
-        let Some(told) = rows.roundups.get_mut(&id).filter(|r| match claim {
-            None => r.state == RoundupState::Due,
-            Some(at) => r.state == RoundupState::Posting && r.claimed_at == Some(at),
-        }) else {
+        let Some(told) = rows
+            .roundups
+            .get_mut(&id)
+            .filter(|r| r.state == RoundupState::Posting && r.claimed_at == Some(claim))
+        else {
             return Ok(false);
         };
         told.state = RoundupState::Told;
         told.told_at = Some(now);
         told.row_id = Some(row_id.into());
-        told.by_boss = claim.is_none();
-        let conversation = told.conversation;
+        let (conversation, dedupe) = (told.conversation, RoundupSlot::dedupe(&told.slot));
         rows.held
             .values_mut()
             .filter(|h| h.conversation == conversation && h.is_open() && folded.contains(&h.id))
             .for_each(|h| h.roundup = Some(id));
+        rows.notices(conversation)
+            .filter(|n| n.state == NoticeState::Pending && n.notice.dedupe == dedupe)
+            .for_each(|n| {
+                n.state = NoticeState::Done;
+                n.done_at = Some(now);
+            });
         Ok(true)
     }
 

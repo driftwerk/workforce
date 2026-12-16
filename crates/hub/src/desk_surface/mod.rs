@@ -22,7 +22,7 @@ pub(crate) use close::{close, is_room, message_in_chain};
 pub(crate) use context::{desk_context, person_name};
 pub(crate) use deliver::{
     announce, deliver, deliver_as, deliver_file, resumed, save_on_head, signal, Delivered,
-    Delivery, Outbox,
+    Delivery, Outbox, Stamp,
 };
 pub(crate) use notice::{in_conversation, notice};
 pub(crate) use retarget::retarget;

@@ -10,6 +10,8 @@ macro_rules! text_enum {
         }
 
         impl $name {
+            pub const TEXTS: &'static [&'static str] = &[$($text),+];
+
             pub fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $text),+

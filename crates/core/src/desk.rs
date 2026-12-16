@@ -771,6 +771,14 @@ pub struct DeskMark {
     /// The reminder or job whose firing this is, and how it rings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alarm: Option<crate::alarm::DeskAlarm>,
+    /// Whether a boss's word to the person notifies, as their update
+    /// settings say: unsaid by a hub that doesn't weigh them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<bool>,
+    /// What kind of report a boss's word is (`problem`, `finished`,
+    /// `progress`, `routine`, `stopped`): none on its answer to the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// A boss's card for the person: a suggestion kept on their own Desk, by

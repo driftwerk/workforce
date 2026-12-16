@@ -19,6 +19,8 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Level, Oversight, Scope};
 use workforce_desk::crew::Party;
 use workforce_desk::moves::{Handover, MAX_NOTE};
+use workforce_desk::update_cadence::Saying;
+use workforce_desk::update_write::EventKind;
 
 use super::tools::Bound;
 use super::watcher::reported;
@@ -220,6 +222,7 @@ impl CrewHub {
                 crew.tell_dm(
                     &boss,
                     &format!("The handover note sent to me couldn't be delivered: {e}"),
+                    Saying::Report(EventKind::Problem),
                 )
                 .await;
             }

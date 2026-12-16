@@ -126,9 +126,67 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         Ok(Call::Tell {
             text: "done".into(),
             thread: None,
+            kind: None,
             done: false
         })
     );
+    assert_eq!(
+        route(
+            "crew.tell_person",
+            &json!({ "text": "Lint fails.", "kind": " problem " })
+        ),
+        Ok(Call::Tell {
+            text: "Lint fails.".into(),
+            thread: None,
+            kind: Some(EventKind::Problem),
+            done: false
+        })
+    );
+    assert!(route(
+        "crew.tell_person",
+        &json!({ "text": "Pick a region.", "kind": "needs_you" })
+    )
+    .is_err_and(|e| e.contains("crew.ask_person")));
+    assert_eq!(
+        route(
+            "crew.tell_person",
+            &json!({
+                "text": " Retry budget is in. ",
+                "kind": "roundup",
+                "roundup": "2026-03-04T13:00:00+00:00",
+                "sessions": [
+                    { "session_id": "7f3a", "text": "Merged it.", "covers": ["h1a2b3c", "a7"] },
+                    { "text": "Nothing else moved." },
+                ],
+            })
+        ),
+        Ok(Call::Roundup(Written {
+            slot: "2026-03-04T13:00:00+00:00".into(),
+            headline: "Retry budget is in.".into(),
+            lines: vec![
+                Line {
+                    session: Some("7f3a".into()),
+                    text: "Merged it.".into(),
+                    covers: vec!["h1a2b3c".into(), "a7".into()],
+                },
+                Line {
+                    session: None,
+                    text: "Nothing else moved.".into(),
+                    covers: vec![],
+                },
+            ],
+        }))
+    );
+    assert!(route(
+        "crew.tell_person",
+        &json!({ "text": "Retry budget is in.", "kind": "roundup" })
+    )
+    .is_err_and(|e| e.contains("which roundup")));
+    assert!(route(
+        "crew.tell_person",
+        &json!({ "text": "Retry budget is in.", "kind": "roundup", "roundup": "r", "sessions": [{ "covers": [] }] })
+    )
+    .is_err_and(|e| e.contains("each line")));
     assert_eq!(
         route(
             "crew.tell_person",
@@ -137,6 +195,7 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         Ok(Call::Tell {
             text: "All 12 closed.".into(),
             thread: Some("t-1".into()),
+            kind: None,
             done: true
         })
     );

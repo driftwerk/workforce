@@ -39,6 +39,7 @@ use uuid::Uuid;
 use workforce_common::oversight::{Level, Oversight};
 use workforce_desk::crew::MachineRefused;
 use workforce_desk::grant::BossRef;
+use workforce_desk::update_cadence::Saying;
 
 use super::left::Left;
 use super::remote_decide::Failed;
@@ -1096,7 +1097,10 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
         }
         for ((agent, machine), n) in lost.lock().due(Instant::now()) {
             let crew = Arc::clone(&crew);
-            tokio::spawn(async move { crew.tell_dm(&agent, &unanswered_more(&machine, n)).await });
+            tokio::spawn(async move {
+                crew.tell_dm(&agent, &unanswered_more(&machine, n), Saying::NeedsYou)
+                    .await
+            });
         }
         // What each pump keeps (the notices said and still to be said taken)
         // waits for the link to come back.
@@ -1274,7 +1278,7 @@ async fn take(
         };
         if say {
             let words = tidied(note.left).words();
-            crew.tell_dm(&agent, &format!("On {machine}: {words}"))
+            crew.tell_dm(&agent, &format!("On {machine}: {words}"), Saying::NeedsYou)
                 .await;
         }
         if said {
@@ -1435,7 +1439,8 @@ async fn decide_one(
                 .parse()
                 .is_ok_and(|id| lost.lock().says(&agent, machine, id, Instant::now()));
             if say {
-                crew.tell_dm(&agent, &unanswered(machine, &why)).await;
+                crew.tell_dm(&agent, &unanswered(machine, &why), Saying::NeedsYou)
+                    .await;
             }
         }
     }

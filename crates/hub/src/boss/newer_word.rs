@@ -49,6 +49,14 @@ pub fn turn_id(conversation: Uuid, n: i64) -> String {
     format!("{conversation}:{n}")
 }
 
+/// Whether notices given as `given` went to `turn` or one of its
+/// follow-ups.
+pub fn given_to_turn(given: &str, turn: &str) -> bool {
+    given
+        .strip_prefix(turn)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
 /// The person's words bearing on an action on `about` that the boss of
 /// `conversation` hadn't seen when its call began (`since`, on the store's
 /// clock): given to its running turn now, as it reads them in this
