@@ -37,7 +37,7 @@ use workforce_desk::crew::{Crew, ItemRefused};
 use workforce_desk::open_item::{OpenItem, OpenKind};
 
 use super::person::{self, Via, Words};
-use super::store::{BossStore, Conversation, NewNotice, NoticeKind, SlackThread};
+use super::store::{BossStore, Conversation, SlackThread};
 use super::{conversation, Bosses};
 use crate::desk_crew::{goes_to_boss, CrewHub};
 use crate::serve::AgentService;
@@ -584,8 +584,8 @@ impl Given {
 
     /// Gives the person's message `id`, `text` with the files `fetching`
     /// fetches, kept by reference as a Desk upload is, once however often
-    /// Slack sends it: then what was said of those that couldn't be
-    /// fetched.
+    /// Slack sends it, then what was said of those the boss can't see.
+    /// Sent again, it is given with the files its row kept.
     async fn wrote(
         &self,
         id: String,
@@ -593,20 +593,23 @@ impl Given {
         fetching: Option<BoxFuture<'static, Fetched>>,
     ) -> Result<(), String> {
         let sessions = &self.service.sessions;
-        let fetched = match fetching {
-            Some(fetching) if !person::kept(sessions.as_ref(), &self.c, &id) => fetching.await,
-            _ => Fetched::default(),
+        let fetched = match (person::kept(sessions.as_ref(), &self.c, &id), fetching) {
+            (Some(files), _) => Fetched {
+                files,
+                missed: Vec::new(),
+            },
+            (None, Some(fetching)) => fetching.await,
+            (None, None) => Fetched::default(),
         };
-        let missed = format!("{id}:missed");
-        if !text.trim().is_empty() || !fetched.files.is_empty() {
-            let files = crate::desk_attachments::by_reference(
-                &self.c.key.agent,
-                &self.c.key.person,
-                fetched.files,
-            )
-            .await;
-            let (files, shown) = person::openable(sessions, &self.c, &files).await;
-            let said = words(id, text, false);
+        let files = crate::desk_attachments::by_reference(
+            &self.c.key.agent,
+            &self.c.key.person,
+            fetched.files,
+        )
+        .await;
+        let (files, shown, unopened) = person::openable(sessions, &self.c, &files).await;
+        if !text.trim().is_empty() || !files.is_empty() {
+            let said = words(id.clone(), text, false);
             self.spoke(Words {
                 files: &files,
                 mark: DeskMark {
@@ -617,14 +620,19 @@ impl Given {
             })
             .await?;
         }
-        match fetched.missed.is_empty() {
+        let missed: Vec<String> = fetched
+            .missed
+            .into_iter()
+            .chain(person::not_opened(&unopened))
+            .collect();
+        match missed.is_empty() {
             true => Ok(()),
             false => {
                 let unfetched = crate::desk_crew::reported(
-                    &fetched.missed.join("\n"),
+                    &missed.join("\n"),
                     "the hub, of files the person attached in Slack",
                 );
-                self.told(&missed, &unfetched).await
+                self.told(&format!("{id}:missed"), &unfetched).await
             }
         }
     }
@@ -637,26 +645,7 @@ impl Given {
     /// Tells the conversation `text`, the hub's of what the person did in
     /// Slack, keyed `key` so it is told once.
     async fn told(&self, key: &str, text: &str) -> Result<(), String> {
-        let notice = NewNotice {
-            conversation: self.c.id,
-            kind: NoticeKind::Person,
-            source: Via::Slack.source().into(),
-            about: None,
-            dedupe: Via::Slack.dedupe(key),
-            text: text.into(),
-            at: chrono::Utc::now(),
-        };
-        match self.bosses.store.record(&notice).await {
-            Ok(Some(_)) => {
-                self.bosses.bus.kick(self.c.id).await;
-                Ok(())
-            }
-            Ok(None) => Ok(()),
-            Err(e) => {
-                tracing::warn!(conversation = %self.c.id, error = %format!("{e:#}"), "what the person did in Slack wasn't kept for their boss");
-                Err(person::UNKEPT.into())
-            }
-        }
+        person::told(&self.bosses, &self.c, Via::Slack, key, text).await
     }
 }
 

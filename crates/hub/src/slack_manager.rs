@@ -3654,17 +3654,15 @@ pub fn spawn_slack_dispatch_loop(
                                 // skipped-file note; the uploader stamp is the
                                 // same principal the message runs under, which
                                 // is what consumption re-checks.
-                                let futs: Vec<_> = files
-                                    .iter()
-                                    .map(|f| {
-                                        surface.download_file_staged(
-                                            f,
-                                            svc.agent_id.as_str(),
-                                            Some(effective_user.as_str()),
-                                        )
-                                    })
-                                    .collect();
-                                Some(futures::future::join_all(futs).await)
+                                Some(
+                                    download_all(
+                                        surface,
+                                        &files,
+                                        svc.agent_id.as_str(),
+                                        &effective_user,
+                                    )
+                                    .await,
+                                )
                             } else {
                                 None
                             }
@@ -5993,24 +5991,26 @@ impl crate::boss::slack::Attached for SlackAttached<'_> {
             self.user.to_string(),
         );
         Box::pin(async move {
-            let fetched = futures::future::join_all(files.iter().map(|f| {
-                tokio::time::timeout(
-                    BOSS_FILE_WITHIN,
-                    surface.download_file_staged(f, &agent, Some(&user)),
-                )
-            }))
-            .await;
+            let within = tokio::time::timeout(
+                BOSS_FILES_WITHIN,
+                download_all(&surface, &files, &agent, &user),
+            );
+            let Ok(fetched) = within.await else {
+                let missed = files
+                    .iter()
+                    .map(|f| unfetched(&f.name, "fetching it took too long"))
+                    .collect();
+                return crate::boss::slack::Fetched {
+                    files: Vec::new(),
+                    missed,
+                };
+            };
             files.iter().zip(fetched).fold(
                 crate::boss::slack::Fetched::default(),
-                |mut got, (file, fetched)| {
-                    match fetched {
-                        Err(_) => got
-                            .missed
-                            .push(unfetched(&file.name, "fetching it took too long")),
-                        Ok(a) => match skipped_in_place_of(file, &a) {
-                            Some(note) => got.missed.push(note.to_string()),
-                            None => got.files.push(a),
-                        },
+                |mut got, (file, a)| {
+                    match skipped_in_place_of(file, &a) {
+                        Some(note) => got.missed.push(note.to_string()),
+                        None => got.files.push(a),
                     }
                     got
                 },
@@ -6019,9 +6019,27 @@ impl crate::boss::slack::Attached for SlackAttached<'_> {
     }
 }
 
-/// The longest a file of a boss's Slack thread is given to download.
+/// The longest the files of a message in a boss's Slack thread are given to
+/// download: what the person does next there waits behind them.
 #[cfg(feature = "postgres")]
-const BOSS_FILE_WITHIN: Duration = Duration::from_secs(10 * 60);
+const BOSS_FILES_WITHIN: Duration = Duration::from_secs(5 * 60);
+
+/// `files` of a Slack message by the person `user`, downloaded for
+/// `agent`'s turn to read, in order: large audio and video staged by
+/// reference, as that person's.
+async fn download_all(
+    surface: &SlackSurface,
+    files: &[SlackFile],
+    agent: &str,
+    user: &str,
+) -> Vec<workforce_common::session::SessionAttachment> {
+    futures::future::join_all(
+        files
+            .iter()
+            .map(|f| surface.download_file_staged(f, agent, Some(user))),
+    )
+    .await
+}
 
 /// What a boss is told of the person's file `name` that wasn't fetched,
 /// and `why`.

@@ -227,7 +227,8 @@ pub(crate) async fn given(
     if desk.turn.edit.is_some() {
         return Some(Err(NO_EDITS.into()));
     }
-    let (files, shown) = openable(&service.sessions, &c, words.files).await;
+    let (files, shown, unopened) = openable(&service.sessions, &c, words.files).await;
+    let (id, via, blank) = (words.id.clone(), words.via, words.text.trim().is_empty());
     let words = Words {
         files: &files,
         mark: DeskMark {
@@ -253,31 +254,89 @@ pub(crate) async fn given(
             return Some(Err(UNKEPT.into()));
         }
     }
-    Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
+    if !blank || !files.is_empty() {
+        if let Err(why) = spoke(here, &bosses, service.sessions.as_ref(), &c, words).await {
+            return Some(Err(why));
+        }
+    }
+    Some(match not_opened(&unopened) {
+        Some(text) => told(&bosses, &c, via, &format!("{id}:unopened"), &text).await,
+        None => Ok(()),
+    })
 }
 
 /// Of `files` the person sent `c`, those its boss can open, in order and
 /// at most as many as a message carries: the ones it was given whole, and
 /// those of its store the person may read. Then the latter as their mark
-/// carries them, as any message's.
+/// carries them, as any message's, and the names of those it can't open.
 pub(crate) async fn openable(
     sessions: &Arc<dyn SessionStore>,
     c: &Conversation,
     files: &[SessionAttachment],
-) -> (Vec<SessionAttachment>, Vec<DeskFile>) {
-    let files = &files[..files.len().min(MAX_PER_MESSAGE)];
+) -> (Vec<SessionAttachment>, Vec<DeskFile>, Vec<String>) {
+    let (sent, over) = files.split_at(files.len().min(MAX_PER_MESSAGE));
     let shown = crate::desk_attachments::carried(
         Arc::clone(sessions),
         &c.key.agent,
         &c.key.person,
-        Some(files),
+        Some(sent),
     )
     .await;
-    let opens = |f: &&SessionAttachment| match &f.artifact_id {
+    let opens = |f: &SessionAttachment| match &f.artifact_id {
         Some(id) => shown.iter().any(|s| &s.artifact_id == id),
         None => !f.data.is_empty(),
     };
-    (files.iter().filter(opens).cloned().collect(), shown)
+    let (open, unopened): (Vec<_>, Vec<_>) = sent.iter().cloned().partition(opens);
+    let unopened = unopened
+        .iter()
+        .chain(over)
+        .map(|f| f.filename.clone())
+        .collect();
+    (open, shown, unopened)
+}
+
+/// What a boss is told of the files `names` the person sent that it can't
+/// open. `None` for none.
+pub(crate) fn not_opened(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        let names = names
+            .iter()
+            .map(|n| format!("{n:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("The person also attached {names}, which you can't open: ask them to send it again if you need it.")
+    })
+}
+
+/// Tells `c` the hub's `text` of what the person did `via` somewhere, keyed
+/// `key` so it is told once.
+pub(crate) async fn told(
+    bosses: &Bosses,
+    c: &Conversation,
+    via: Via<'_>,
+    key: &str,
+    text: &str,
+) -> Result<(), String> {
+    let notice = NewNotice {
+        conversation: c.id,
+        kind: NoticeKind::Person,
+        source: via.source().into(),
+        about: None,
+        dedupe: via.dedupe(key),
+        text: text.into(),
+        at: chrono::Utc::now(),
+    };
+    match bosses.store.record(&notice).await {
+        Ok(Some(_)) => {
+            bosses.bus.kick(c.id).await;
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(e) => {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what the person did wasn't kept for their boss");
+            Err(UNKEPT.into())
+        }
+    }
 }
 
 /// Gives the person's `words` to `c`, which its boss runs as one
@@ -312,8 +371,9 @@ pub(crate) async fn spoke(
     Ok(())
 }
 
-/// Gives `words` to `c`: its `person` notice recorded, then their message
-/// kept in its DM and its archive unless there already, and `c` woken; the
+/// Gives `words` to `c`: their message kept in its DM and its archive
+/// unless there already, so the files a running turn hears of can be
+/// opened, then its `person` notice recorded, and `c` woken; the
 /// first time either is new, their Stop is lifted. Given again, nothing is
 /// kept twice, and a Stop put on since stays. Whether they were new.
 pub(crate) async fn take(
@@ -329,13 +389,10 @@ pub(crate) async fn take(
         }
         _ => None,
     };
-    // The row first: the files a running turn is told of are then in the
-    // DM for `view_attachment` to open. Each is kept once, so what a retry
-    // finds missing is all it adds.
-    let told = notice(c.id, &words, on.as_deref());
+    let heard = notice(c.id, &words, on.as_deref());
     let via = words.via;
     let shown = super::dm::keep_once_where(sessions, c, via, &row(c.id, words))?.1;
-    let noticed = bosses.store.record(&told).await?.is_some();
+    let noticed = bosses.store.record(&heard).await?.is_some();
     let new = noticed || shown;
     match new {
         true => conversation::person_spoke(bosses, c).await?,
@@ -365,14 +422,22 @@ pub(super) fn row_id(conversation: Uuid, id: &str) -> String {
     Uuid::new_v5(&conversation, id.as_bytes()).to_string()
 }
 
-/// Whether `c`'s DM keeps the person's words `id` already.
-pub(crate) fn kept(sessions: &dyn SessionStore, c: &Conversation, id: &str) -> bool {
+/// The files of the person's words `id` that `c`'s DM keeps already, when
+/// it does.
+pub(crate) fn kept(
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    id: &str,
+) -> Option<Vec<SessionAttachment>> {
     let row = row_id(c.id, id);
     sessions
         .get(&c.id.to_string())
         .ok()
-        .flatten()
-        .is_some_and(|dm| dm.messages.iter().any(|m| m.id == row))
+        .flatten()?
+        .messages
+        .into_iter()
+        .find(|m| m.id == row)
+        .map(|m| m.attachments.unwrap_or_default())
 }
 
 /// The thread of the DM the person's words whose notice is keyed `dedupe`
@@ -421,7 +486,7 @@ fn attached(files: &[SessionAttachment]) -> Option<String> {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!("They attached, for view_attachment to open by id, or by name where none is given: {named}.")
+        format!("They attached, for view_attachment to open with its id as `reference`, or its name where none is given: {named}.")
     })
 }
 

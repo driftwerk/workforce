@@ -788,8 +788,8 @@ fn describe_files(
 }
 
 /// `files` a channel gave inline, each kept in `agent`'s store as `owner`'s
-/// download so it rides by reference, as a Desk upload does: one that
-/// can't be kept stays inline. Off the runtime, as storing is.
+/// download so it rides by reference, named and typed as a Desk upload is:
+/// one that can't be kept stays inline. Off the runtime, as storing is.
 #[cfg(feature = "postgres")]
 pub(crate) async fn by_reference(
     agent: &str,
@@ -800,13 +800,13 @@ pub(crate) async fn by_reference(
         return files;
     };
     let files = Arc::new(files);
-    let stored = {
+    let kept: Vec<Option<SessionAttachment>> = {
         let (files, agent, owner) = (Arc::clone(&files), agent.to_string(), owner.to_string());
         tokio::task::spawn_blocking(move || {
             files
                 .iter()
                 .map(|a| kept_under(store.as_ref(), &agent, &owner, a))
-                .collect::<Vec<_>>()
+                .collect()
         })
         .await
         .unwrap_or_else(|e| {
@@ -814,26 +814,22 @@ pub(crate) async fn by_reference(
             Vec::new()
         })
     };
-    let files = Arc::try_unwrap(files).unwrap_or_else(|files| files.as_ref().clone());
-    files
+    Arc::unwrap_or_clone(files)
         .into_iter()
-        .zip(stored.into_iter().chain(std::iter::repeat(None)))
-        .map(|(a, id)| match id {
-            Some(id) => SessionAttachment::from_artifact(a.filename, a.mime_type, id),
-            None => a,
-        })
+        .zip(kept.into_iter().chain(std::iter::repeat(None)))
+        .map(|(a, kept)| kept.unwrap_or(a))
         .collect()
 }
 
-/// The id `a`, a file a channel gave inline, is kept under in `agent`'s
-/// store as `owner`'s download, when it can be.
+/// `a`, a file a channel gave inline, as kept in `agent`'s store as
+/// `owner`'s download, when it can be.
 #[cfg(feature = "postgres")]
 fn kept_under(
     store: &dyn ArtifactStore,
     agent: &str,
     owner: &str,
     a: &SessionAttachment,
-) -> Option<String> {
+) -> Option<SessionAttachment> {
     if a.artifact_id.is_some() || a.data.is_empty() {
         return None;
     }
@@ -841,11 +837,13 @@ fn kept_under(
         true => a.data.as_bytes().to_vec(),
         false => BASE64.decode(&a.data).ok()?,
     };
+    let filename = safe_filename(&a.filename);
+    let media_type = sniff_upload(&bytes[..bytes.len().min(IMAGE_HEAD)], &filename);
     let descriptor = workforce_agent::attachments::channel_download(
         agent,
         Some(owner),
-        a.filename.clone(),
-        a.mime_type.clone(),
+        filename.clone(),
+        media_type.clone(),
     );
     store
         .write(
@@ -857,7 +855,7 @@ fn kept_under(
             warn!(error = %e, file = %a.filename, "keeping a channel's file by reference failed: it stays inline");
         })
         .ok()
-        .map(|handle| handle.id.as_str().to_string())
+        .map(|handle| SessionAttachment::from_artifact(filename, media_type, handle.id.as_str()))
 }
 
 /// The files `attachments`, on a message `owner` is sending to `agent`, as

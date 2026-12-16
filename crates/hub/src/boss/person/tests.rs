@@ -47,7 +47,7 @@ fn attachments() -> [SessionAttachment; 3] {
     ]
 }
 
-const ATTACHED: &str = r#"They attached, for view_attachment to open by id, or by name where none is given: "shot.png" (image/png, id "art-1"), "figures.csv" (text/csv, id "art-2"), "demo.mp4" (video/mp4, id "art-3")."#;
+const ATTACHED: &str = r#"They attached, for view_attachment to open with its id as `reference`, or its name where none is given: "shot.png" (image/png, id "art-1"), "figures.csv" (text/csv, id "art-2"), "demo.mp4" (video/mp4, id "art-3")."#;
 
 /// The person's rows Desk knows as `id` in `c`'s DM.
 fn rows(sessions: &dyn SessionStore, c: &Conversation, id: &str) -> Vec<SessionMessage> {
@@ -159,13 +159,13 @@ fn a_file_a_boss_is_told_of_is_named_plainly() {
     ];
     assert_eq!(
         attached(&odd).unwrap(),
-        r#"They attached, for view_attachment to open by id, or by name where none is given: "a\"b\nc.png" (unknown type, id "art-1"), "notes.txt" (text/plain)."#
+        r#"They attached, for view_attachment to open with its id as `reference`, or its name where none is given: "a\"b\nc.png" (unknown type, id "art-1"), "notes.txt" (text/plain)."#
     );
 }
 
 /// Of the files the person sends, their boss is given those it can open,
 /// and shown on their row those of its store they may read: none of
-/// another person's, nor one that is gone.
+/// another person's, nor one that is gone, which it is told it can't open.
 #[tokio::test]
 async fn only_the_files_the_boss_can_open_are_given_to_it() {
     let store = crate::desk_attachments::tests::store();
@@ -190,7 +190,7 @@ async fn only_the_files_the_boss_can_open_are_given_to_it() {
         SessionAttachment::from_artifact("gone.png", "image/png", "art_gone"),
     ];
 
-    let (given, shown) = openable(&sessions, &c, &files).await;
+    let (given, shown, unopened) = openable(&sessions, &c, &files).await;
 
     assert_eq!(
         given
@@ -205,6 +205,11 @@ async fn only_the_files_the_boss_can_open_are_given_to_it() {
             .map(|f| f.artifact_id.as_str())
             .collect::<Vec<_>>(),
         [theirs.as_str()]
+    );
+    assert_eq!(unopened, ["eves.png", "gone.png"]);
+    assert_eq!(
+        not_opened(&unopened).unwrap(),
+        r#"The person also attached "eves.png", "gone.png", which you can't open: ask them to send it again if you need it."#
     );
 }
 
