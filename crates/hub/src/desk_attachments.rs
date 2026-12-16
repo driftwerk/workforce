@@ -823,7 +823,8 @@ pub(crate) async fn by_reference(
 }
 
 /// `a`, a file a channel gave inline, as kept in `agent`'s store as
-/// `owner`'s download, when it can be.
+/// `owner`'s download, when it can be. One the channel staged by reference
+/// already is kept as long as a Desk upload is, and stays as it is.
 #[cfg(feature = "postgres")]
 fn kept_under(
     store: &dyn ArtifactStore,
@@ -831,7 +832,15 @@ fn kept_under(
     owner: &str,
     a: &SessionAttachment,
 ) -> Option<SessionAttachment> {
-    if a.artifact_id.is_some() || a.data.is_empty() {
+    if let Some(id) = &a.artifact_id {
+        let retained =
+            ArtifactId::parse(id).and_then(|id| store.retain(agent, &id, limits().retention, None));
+        if let Err(e) = retained {
+            warn!(error = %e, file = %a.filename, "a channel's staged file wasn't kept as long as a Desk upload");
+        }
+        return None;
+    }
+    if a.data.is_empty() {
         return None;
     }
     let bytes = match workforce_common::session::is_text_like_mime(&a.mime_type) {
@@ -1722,12 +1731,22 @@ impl SessionFiles {
                 let kept_since = chrono::TimeDelta::from_std(limits().retention)
                     .ok()
                     .map(|kept| chrono::Utc::now() - kept);
-                crate::desk_surface::dm_threads(self.sessions.as_ref(), &dm.owner, THREADS_HELD)?
+                crate::desk_surface::dm_threads(self.sessions.as_ref(), &dm.owner, THREADS_HELD)
+                    .unwrap_or_else(|e| {
+                        warn!(error = %format!("{e:#}"), "a boss conversation's threads couldn't be listed for their files");
+                        Vec::new()
+                    })
                     .into_iter()
                     .filter(|s| s.agent_id == self.agent_id)
                     .filter(|s| kept_since.is_none_or(|since| s.updated_at > since))
-                    .filter_map(|s| self.sessions.get(&s.id).transpose())
-                    .collect::<eyre::Result<Vec<_>>>()?
+                    .filter_map(|s| {
+                        self.sessions
+                            .get(&s.id)
+                            .inspect_err(|e| warn!(thread = %s.id, error = %format!("{e:#}"), "a boss conversation's thread couldn't be read for its files"))
+                            .ok()
+                            .flatten()
+                    })
+                    .collect()
             }
             None => Vec::new(),
         };

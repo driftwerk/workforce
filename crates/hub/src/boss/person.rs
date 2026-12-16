@@ -236,7 +236,7 @@ pub(crate) async fn given(
             files: shown,
             ..words.mark
         },
-        unseen: not_opened(&unopened),
+        unseen: not_opened(&unopened).as_deref().map(unseen),
         ..words
     };
     if let Some(parent) = started {
@@ -305,6 +305,13 @@ pub(crate) fn not_opened(names: &[String]) -> Option<String> {
     Some(format!(
         "The person attached {names}, which you can't open: ask them to send {it} again if you need {it}."
     ))
+}
+
+/// `text`, the hub's of files the person attached that their boss can't
+/// see, fenced as the hub's own: their names are the person's, so the turn
+/// reading them isn't one steered by outside content.
+pub(crate) fn unseen(text: &str) -> String {
+    crate::desk_crew::own(text, "the hub, of files the person attached")
 }
 
 /// Tells `c` the hub's `text` of what the person did `via` somewhere, keyed

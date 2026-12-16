@@ -614,12 +614,7 @@ impl Given {
             .into_iter()
             .chain(person::not_opened(&unopened))
             .collect();
-        let unseen = (!unseen.is_empty()).then(|| {
-            crate::desk_crew::reported(
-                &unseen.join("\n"),
-                "the hub, of files the person attached in Slack",
-            )
-        });
+        let unseen = (!unseen.is_empty()).then(|| person::unseen(&unseen.join("\n")));
         if text.trim().is_empty() && files.is_empty() && unseen.is_none() {
             return Ok(());
         }
@@ -648,11 +643,18 @@ impl Given {
     }
 }
 
+/// The longest one thing the person did in a boss's Slack thread is given
+/// to reach its conversation, its files' download included, before what
+/// they did next goes ahead of it.
+const LINE_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+/// What is still to be given to one conversation from its Slack thread.
+type Line = VecDeque<BoxFuture<'static, ()>>;
+
 /// What is still to be given to each conversation from its Slack thread,
 /// in the order the person did it: while one message waits on its files,
 /// what they do next waits behind it.
-static LINES: LazyLock<parking_lot::Mutex<HashMap<Uuid, VecDeque<BoxFuture<'static, ()>>>>> =
-    LazyLock::new(Default::default);
+static LINES: LazyLock<parking_lot::Mutex<HashMap<Uuid, Line>>> = LazyLock::new(Default::default);
 
 /// Whether anything waits to be given to `conversation`.
 fn waiting(conversation: Uuid) -> bool {
@@ -668,8 +670,16 @@ fn in_line(conversation: Uuid, job: BoxFuture<'static, ()>) {
             lines.insert(conversation, VecDeque::from([job]));
             tokio::spawn(async move {
                 while let Some(job) = next(conversation) {
-                    if AssertUnwindSafe(job).catch_unwind().await.is_err() {
-                        tracing::error!(%conversation, "giving what the person did in a boss's Slack thread panicked");
+                    match tokio::time::timeout(LINE_WITHIN, AssertUnwindSafe(job).catch_unwind())
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            tracing::error!(%conversation, "giving what the person did in a boss's Slack thread panicked")
+                        }
+                        Err(_) => {
+                            tracing::error!(%conversation, "giving what the person did in a boss's Slack thread took too long, so it was dropped")
+                        }
                     }
                 }
             });
