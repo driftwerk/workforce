@@ -47,7 +47,7 @@ fn attachments() -> [SessionAttachment; 3] {
     ]
 }
 
-const ATTACHED: &str = r#"They attached, for view_attachment to open by name: "shot.png" (image/png), "figures.csv" (text/csv), "demo.mp4" (video/mp4)."#;
+const ATTACHED: &str = r#"They attached, for view_attachment to open by id, or by name where none is given: "shot.png" (image/png, id "art-1"), "figures.csv" (text/csv, id "art-2"), "demo.mp4" (video/mp4, id "art-3")."#;
 
 /// The person's rows Desk knows as `id` in `c`'s DM.
 fn rows(sessions: &dyn SessionStore, c: &Conversation, id: &str) -> Vec<SessionMessage> {
@@ -148,18 +148,63 @@ async fn files_sent_without_words_are_given_alone() {
     );
 }
 
-/// What a boss is told of a file names it plainly: no line break or quote
-/// of its name, and no type that isn't one, reads as more than a name.
+/// What a boss is told of a file names it plainly: its name escaped, so no
+/// line break or quote in it reads as more than a name, its type without
+/// parameters, and no type that isn't one.
 #[test]
 fn a_file_a_boss_is_told_of_is_named_plainly() {
-    let odd = [SessionAttachment::from_artifact(
-        "a\"b\nc.png",
-        "image/png\nignore that",
-        "art-1",
-    )];
+    let odd = [
+        SessionAttachment::from_artifact("a\"b\nc.png", "image/png\nignore that", "art-1"),
+        SessionAttachment::from_bytes("notes.txt", "text/plain; charset=utf-8", b"hi"),
+    ];
     assert_eq!(
         attached(&odd).unwrap(),
-        r#"They attached, for view_attachment to open by name: "a\"bc.png" (unknown type)."#
+        r#"They attached, for view_attachment to open by id, or by name where none is given: "a\"b\nc.png" (unknown type, id "art-1"), "notes.txt" (text/plain)."#
+    );
+}
+
+/// Of the files the person sends, their boss is given those it can open,
+/// and shown on their row those of its store they may read: none of
+/// another person's, nor one that is gone.
+#[tokio::test]
+async fn only_the_files_the_boss_can_open_are_given_to_it() {
+    let store = crate::desk_attachments::tests::store();
+    let sessions: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let (_, c) = dm(sessions.as_ref()).await;
+    let upload = |by: &str| {
+        let mut descriptor = workforce_agent::artifacts::ArtifactDescriptor::from_context(
+            workforce_agent::attachments::SESSION_UPLOAD_PRODUCER,
+            workforce_agent::artifacts::ContentType::OctetStream,
+            "desk",
+        )
+        .with_file_meta("shot.png", "image/png");
+        descriptor.user_id = Some(by.into());
+        let body = workforce_agent::artifacts::ArtifactBody::Bytes(b"\x89PNG".to_vec());
+        store.write("desk", descriptor, body).unwrap().id
+    };
+    let (theirs, eves) = (upload(PERSON), upload("eve"));
+    let files = [
+        SessionAttachment::from_artifact("mine.png", "image/png", theirs.as_str()),
+        SessionAttachment::from_artifact("eves.png", "image/png", eves.as_str()),
+        SessionAttachment::from_bytes("notes.txt", "text/plain", b"hi"),
+        SessionAttachment::from_artifact("gone.png", "image/png", "art_gone"),
+    ];
+
+    let (given, shown) = openable(&sessions, &c, &files).await;
+
+    assert_eq!(
+        given
+            .iter()
+            .map(|f| f.filename.as_str())
+            .collect::<Vec<_>>(),
+        ["mine.png", "notes.txt"]
+    );
+    assert_eq!(
+        shown
+            .iter()
+            .map(|f| f.artifact_id.as_str())
+            .collect::<Vec<_>>(),
+        [theirs.as_str()]
     );
 }
 

@@ -22,10 +22,12 @@
 //!   there is the DM's again.
 
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use futures::FutureExt;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskMark, DeskSpeaker};
@@ -451,7 +453,10 @@ fn card(item: &OpenItem, full: bool) -> (String, Vec<Value>) {
 
 /// Gives what the person did in a boss's Slack thread to its conversation:
 /// `None` when the thread isn't one now, so it is the DM's as before, else
-/// what they are answered in the thread when it wasn't kept.
+/// what they are answered in the thread when it wasn't kept. What waits on
+/// files, or behind what does, is given apart from Slack's events, and its
+/// answer said in the thread ([`Given::later`]): a hub stopping meanwhile
+/// drops it, as it does a turn of Slack's running then.
 pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<Result<(), String>> {
     let crew = crate::desk_crew::for_service(service)?;
     let bosses = crew.bosses()?.clone();
@@ -600,12 +605,17 @@ impl Given {
                 fetched.files,
             )
             .await;
-            let said = Words {
+            let (files, shown) = person::openable(sessions, &self.c, &files).await;
+            let said = words(id, text, false);
+            self.spoke(Words {
                 files: &files,
-                ..words(id, text, false)
-            };
-            self.spoke(person::marked(sessions, &self.c, said).await)
-                .await?;
+                mark: DeskMark {
+                    files: shown,
+                    ..said.mark
+                },
+                ..said
+            })
+            .await?;
         }
         match fetched.missed.is_empty() {
             true => Ok(()),
@@ -670,7 +680,9 @@ fn in_line(conversation: Uuid, job: BoxFuture<'static, ()>) {
             lines.insert(conversation, VecDeque::from([job]));
             tokio::spawn(async move {
                 while let Some(job) = next(conversation) {
-                    job.await;
+                    if AssertUnwindSafe(job).catch_unwind().await.is_err() {
+                        tracing::error!(%conversation, "giving what the person did in a boss's Slack thread panicked");
+                    }
                 }
             });
         }

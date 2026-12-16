@@ -1346,6 +1346,7 @@ async fn with_the_desk_store_on_kept_files_win_with_no_duplicates() {
 
 /// Files a channel gave inline are kept in the agent's store as its
 /// person's, by reference; one held there already stays as it is.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_s_inline_files_are_kept_by_reference_as_their_person_s() {
     let store = store();

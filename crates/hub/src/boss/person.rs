@@ -9,13 +9,15 @@ use std::sync::Arc;
 
 use eyre::Result;
 use uuid::Uuid;
-use workforce_common::channels::desk::{DeskMark, DeskPlace, DeskTarget, DeskTurnContext};
+use workforce_common::channels::desk::{
+    DeskFile, DeskMark, DeskPlace, DeskTarget, DeskTurnContext,
+};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{
     MessageRole, SessionAttachment, SessionMessage, SessionStore, TranscriptEntry,
 };
 use workforce_common::trust::TrustLevel;
-use workforce_gateway_client::protocol::Attachment;
+use workforce_desk::attachments::MAX_PER_MESSAGE;
 
 use super::store::{Conversation, NewNotice, NoticeKind};
 use super::{conversation, notices, Bosses};
@@ -155,7 +157,7 @@ pub(crate) struct Words<'a> {
 /// group elsewhere that a boss here runs. `None` when it isn't such a DM,
 /// or the message is a command or another agent's hand-off, so it runs as
 /// any turn does. Else what the person is answered with when it couldn't be
-/// given. `attachments` are the files it carries, as its client sent them.
+/// given.
 pub(crate) async fn given(
     state: &GatewayState,
     service: &Arc<AgentService>,
@@ -163,11 +165,10 @@ pub(crate) async fn given(
     owner: &str,
     desk: &DeskTurnContext,
     words: Words<'_>,
-    attachments: &[Attachment],
 ) -> Option<Result<(), String>> {
     if !matches!(desk.turn.place, DeskPlace::Dm { .. })
         || desk.turn.is_hand_off()
-        || crate::commands::command_of(words.shown, !attachments.is_empty()).is_some()
+        || crate::commands::command_of(words.shown, !words.files.is_empty()).is_some()
     {
         return None;
     }
@@ -226,20 +227,15 @@ pub(crate) async fn given(
     if desk.turn.edit.is_some() {
         return Some(Err(NO_EDITS.into()));
     }
-    let files: Vec<SessionAttachment> = attachments
-        .iter()
-        .cloned()
-        .map(crate::gateway::session_attachment)
-        .collect();
-    let words = marked(
-        &service.sessions,
-        &c,
-        Words {
-            files: &files,
-            ..words
+    let (files, shown) = openable(&service.sessions, &c, words.files).await;
+    let words = Words {
+        files: &files,
+        mark: DeskMark {
+            files: shown,
+            ..words.mark
         },
-    )
-    .await;
+        ..words
+    };
     if let Some(parent) = started {
         let kept = crate::desk_conversations::keep_thread_parent(
             service.sessions.as_ref(),
@@ -260,27 +256,28 @@ pub(crate) async fn given(
     Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
 }
 
-/// `words` with their files on their mark, as any message's are: those of
-/// the store of `c`'s boss that its person may read, by reference.
-pub(crate) async fn marked<'a>(
+/// Of `files` the person sent `c`, those its boss can open, in order and
+/// at most as many as a message carries: the ones it was given whole, and
+/// those of its store the person may read. Then the latter as their mark
+/// carries them, as any message's.
+pub(crate) async fn openable(
     sessions: &Arc<dyn SessionStore>,
     c: &Conversation,
-    words: Words<'a>,
-) -> Words<'a> {
-    let files = crate::desk_attachments::carried(
+    files: &[SessionAttachment],
+) -> (Vec<SessionAttachment>, Vec<DeskFile>) {
+    let files = &files[..files.len().min(MAX_PER_MESSAGE)];
+    let shown = crate::desk_attachments::carried(
         Arc::clone(sessions),
         &c.key.agent,
         &c.key.person,
-        Some(words.files),
+        Some(files),
     )
     .await;
-    Words {
-        mark: DeskMark {
-            files,
-            ..words.mark
-        },
-        ..words
-    }
+    let opens = |f: &&SessionAttachment| match &f.artifact_id {
+        Some(id) => shown.iter().any(|s| &s.artifact_id == id),
+        None => !f.data.is_empty(),
+    };
+    (files.iter().filter(opens).cloned().collect(), shown)
 }
 
 /// Gives the person's `words` to `c`, which its boss runs as one
@@ -332,13 +329,13 @@ pub(crate) async fn take(
         }
         _ => None,
     };
-    let noticed = bosses
-        .store
-        .record(&notice(c.id, &words, on.as_deref()))
-        .await?
-        .is_some();
+    // The row first: the files a running turn is told of are then in the
+    // DM for `view_attachment` to open. Each is kept once, so what a retry
+    // finds missing is all it adds.
+    let told = notice(c.id, &words, on.as_deref());
     let via = words.via;
     let shown = super::dm::keep_once_where(sessions, c, via, &row(c.id, words))?.1;
+    let noticed = bosses.store.record(&told).await?.is_some();
     let new = noticed || shown;
     match new {
         true => conversation::person_spoke(bosses, c).await?,
@@ -409,23 +406,27 @@ fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice 
 }
 
 /// What a boss is told of `files` the person attached, in order: their
-/// names and types, which `view_attachment` opens by name. `None` for none.
+/// names, types and, held by reference, ids, which `view_attachment` opens
+/// them by. `None` for none.
 fn attached(files: &[SessionAttachment]) -> Option<String> {
     (!files.is_empty()).then(|| {
         let named = files
             .iter()
             .map(|f| {
-                let name = crate::desk_attachments::safe_filename(&f.filename);
-                format!("{name:?} ({})", media_type(&f.mime_type))
+                let kind = media_type(&f.mime_type);
+                match &f.artifact_id {
+                    Some(id) => format!("{:?} ({kind}, id {id:?})", f.filename),
+                    None => format!("{:?} ({kind})", f.filename),
+                }
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!("They attached, for view_attachment to open by name: {named}.")
+        format!("They attached, for view_attachment to open by id, or by name where none is given: {named}.")
     })
 }
 
-/// `mime` as a boss is told it: a media type, or that it has none it can
-/// name.
+/// `mime`'s media type as a boss is told it, its parameters left off: or
+/// that it has none it can name.
 fn media_type(mime: &str) -> &str {
     let token = |part: &str| {
         !part.is_empty()
@@ -433,8 +434,9 @@ fn media_type(mime: &str) -> &str {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-".contains(c))
     };
-    match mime.split_once('/') {
-        Some((kind, sub)) if token(kind) && token(sub) => mime,
+    let essence = mime.split(';').next().unwrap_or_default().trim();
+    match essence.split_once('/') {
+        Some((kind, sub)) if token(kind) && token(sub) => essence,
         _ => "unknown type",
     }
 }

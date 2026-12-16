@@ -1167,12 +1167,11 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                 .unwrap()
                 .id
         };
-        let attached = [workforce_gateway_client::protocol::Attachment {
-            filename: "shot.png".into(),
-            mime_type: "image/png".into(),
-            artifact_id: Some(shot.as_str().into()),
-            ..Default::default()
-        }];
+        let attached = [workforce_common::session::SessionAttachment::from_artifact(
+            "shot.png",
+            "image/png",
+            shot.as_str(),
+        )];
         let give = |parent: Uuid, message: Uuid, starts_thread: bool| {
             let channel = dm_thread_channel(&parent.to_string());
             let thread = overseer
@@ -1194,7 +1193,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     mark: context.turn.mark(),
                     trust: None,
                     via: crate::boss::person::Via::desk(&context.turn.place),
-                    files: &[],
+                    files: &attached,
                 };
                 crate::boss::person::given(
                     &crew.state,
@@ -1203,7 +1202,6 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     PERSON,
                     &context,
                     words,
-                    &attached,
                 )
                 .await
             }
@@ -1238,7 +1236,10 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
             .unwrap();
         assert_eq!(notices.len(), 1, "given once: {notices:?}");
         assert!(
-            notices[0].notice.text.contains(r#""shot.png" (image/png)"#),
+            notices[0].notice.text.contains(&format!(
+                r#""shot.png" (image/png, id {:?})"#,
+                shot.as_str()
+            )),
             "given with its file: {notices:?}"
         );
         let answered = eventually("its answer in the thread", async || {
@@ -1434,7 +1435,6 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     via: Via::Desk,
                     files: &[],
                 },
-                &[],
             )
         };
         let backs = || async {

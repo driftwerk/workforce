@@ -1430,14 +1430,12 @@ impl SlackSurface {
             }
         }
 
-        let mut descriptor = workforce_agent::artifacts::ArtifactDescriptor::from_context(
-            workforce_agent::attachments::CHANNEL_DOWNLOAD_PRODUCER,
-            workforce_agent::artifacts::ContentType::OctetStream,
-            agent_id.to_string(),
-        )
-        .with_file_meta(file.name.clone(), file.mimetype.clone());
-        descriptor.user_id = user_id.map(|u| u.to_string());
-        descriptor.ttl_seconds = workforce_agent::artifacts::store::ATTACHMENT_TTL.as_secs();
+        let descriptor = workforce_agent::attachments::channel_download(
+            agent_id,
+            user_id,
+            file.name.clone(),
+            file.mimetype.clone(),
+        );
 
         match store.write_from_path(agent_id, descriptor, &path) {
             Ok(handle) => SessionAttachment::from_artifact(

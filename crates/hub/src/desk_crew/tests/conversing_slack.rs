@@ -327,40 +327,60 @@ async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
             s.heard(&thread, "9.3", SLACK_USER, with_files).await,
             Some(Ok(()))
         );
-        assert_eq!(s.heard(&thread, "9.4", SLACK_USER, then).await, Some(Ok(())));
+        assert_eq!(
+            s.heard(&thread, "9.4", SLACK_USER, then).await,
+            Some(Ok(()))
+        );
         let said = eventually("both given", async || {
             Some(s.persons().await).filter(|said| said.len() == 3)
         })
         .await;
         assert!(said[0].contains("see attached"), "{said:?}");
+        let (shot, figures) = (
+            said[0].find(r#""shot.png" (image/png, id ""#),
+            said[0].find(r#""figures.csv" (text/csv, id ""#),
+        );
         assert!(
-            said[0].ends_with(
-                r#"They attached, for view_attachment to open by name: "shot.png" (image/png), "figures.csv" (text/csv)."#
-            ),
+            shot.zip(figures)
+                .is_some_and(|(shot, figures)| shot < figures),
+            "named in order, with the ids view_attachment opens them by: {said:?}"
+        );
+        assert!(
+            said[1].contains("`clip.mov`, but it was not downloaded"),
             "{said:?}"
         );
-        assert!(said[1].contains("`clip.mov`, but it was not downloaded"), "{said:?}");
-        assert!(said[2].contains("what's wrong in it?"), "in the order written: {said:?}");
+        assert!(
+            said[2].contains("what's wrong in it?"),
+            "in the order written: {said:?}"
+        );
 
         let id = format!("{WORKSPACE}:{DM}:9.3");
         let kept = s.row_files(&id).expect("shown in the DM");
         assert_eq!(
             kept.iter()
-                .map(|f| (f.filename.as_str(), f.artifact_id.is_some(), f.data.is_empty()))
+                .map(|f| (
+                    f.filename.as_str(),
+                    f.artifact_id.is_some(),
+                    f.data.is_empty()
+                ))
                 .collect::<Vec<_>>(),
             [("shot.png", true, true), ("figures.csv", true, true)],
             "kept by reference"
         );
         let mark = s.rows(&id).remove(0).unwrap();
         assert_eq!(
-            mark.files.iter().map(|f| f.filename.as_str()).collect::<Vec<_>>(),
+            mark.files
+                .iter()
+                .map(|f| f.filename.as_str())
+                .collect::<Vec<_>>(),
             ["shot.png", "figures.csv"],
             "shown on it in Desk"
         );
-        let files = crate::desk_attachments::SessionFiles::new("desk", Arc::clone(&s.overseer.sessions))
-            .files(&s.c.id.to_string())
-            .await
-            .unwrap();
+        let files =
+            crate::desk_attachments::SessionFiles::new("desk", Arc::clone(&s.overseer.sessions))
+                .files(&s.c.id.to_string())
+                .await
+                .unwrap();
         assert_eq!(
             files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
             ["shot.png", "figures.csv"],
@@ -375,7 +395,10 @@ async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
             text: "any news?",
             files: &*NO_FILES,
         };
-        assert_eq!(s.heard(&thread, "9.5", SLACK_USER, after).await, Some(Ok(())));
+        assert_eq!(
+            s.heard(&thread, "9.5", SLACK_USER, after).await,
+            Some(Ok(()))
+        );
         let said = eventually("given after it", async || {
             Some(s.persons().await).filter(|said| said.iter().any(|n| n.contains("any news?")))
         })

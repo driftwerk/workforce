@@ -815,7 +815,7 @@ fn thread_talks(
     look: usize,
 ) -> Vec<Talk> {
     let mut threads: Vec<_> =
-        match crate::desk_conversations::dm_threads(service.sessions.as_ref(), person, 2_000) {
+        match crate::desk_surface::dm_threads(service.sessions.as_ref(), person, 2_000) {
             Ok(all) => all
                 .into_iter()
                 .filter(|s| !s.is_sealed() && s.updated_at > since)

@@ -3654,15 +3654,17 @@ pub fn spawn_slack_dispatch_loop(
                                 // skipped-file note; the uploader stamp is the
                                 // same principal the message runs under, which
                                 // is what consumption re-checks.
-                                Some(
-                                    download_all(
-                                        surface,
-                                        &files,
-                                        svc.agent_id.as_str(),
-                                        &effective_user,
-                                    )
-                                    .await,
-                                )
+                                let futs: Vec<_> = files
+                                    .iter()
+                                    .map(|f| {
+                                        surface.download_file_staged(
+                                            f,
+                                            svc.agent_id.as_str(),
+                                            Some(effective_user.as_str()),
+                                        )
+                                    })
+                                    .collect();
+                                Some(futures::future::join_all(futs).await)
                             } else {
                                 None
                             }
@@ -5953,23 +5955,6 @@ async fn heard_in_thread(
     }
 }
 
-/// `files` of a Slack message by the person `user`, downloaded for `agent`
-/// in order: large audio and video staged by reference, and a note in place
-/// of one that can't be.
-async fn download_all(
-    surface: &SlackSurface,
-    files: &[SlackFile],
-    agent: &str,
-    user: &str,
-) -> Vec<workforce_common::session::SessionAttachment> {
-    futures::future::join_all(
-        files
-            .iter()
-            .map(|f| surface.download_file_staged(f, agent, Some(user))),
-    )
-    .await
-}
-
 /// The files attached to a Slack message, downloaded as a turn of the
 /// agent's takes them in, by the person `user`.
 #[cfg(feature = "postgres")]
@@ -5987,7 +5972,6 @@ impl crate::boss::slack::Attached for SlackAttached<'_> {
     }
 
     fn fetch(&self) -> futures::future::BoxFuture<'static, crate::boss::slack::Fetched> {
-        use workforce_skills::adapters::slack::surface::skipped_note;
         let Some(surface) = self.surface.map(Arc::clone) else {
             warn!(
                 files = self.files.len(),
@@ -5996,7 +5980,7 @@ impl crate::boss::slack::Attached for SlackAttached<'_> {
             let missed = self
                 .files
                 .iter()
-                .map(|f| format!("The person attached `{}`, but no Slack workspace could fetch it: ask them to send it again.", f.name))
+                .map(|f| unfetched(&f.name, "no Slack workspace could fetch it"))
                 .collect();
             return Box::pin(std::future::ready(crate::boss::slack::Fetched {
                 files: Vec::new(),
@@ -6009,20 +5993,53 @@ impl crate::boss::slack::Attached for SlackAttached<'_> {
             self.user.to_string(),
         );
         Box::pin(async move {
-            let (missed, files): (Vec<_>, Vec<_>) = download_all(&surface, &files, &agent, &user)
-                .await
-                .into_iter()
-                .partition(|a| skipped_note(a).is_some());
-            crate::boss::slack::Fetched {
-                files,
-                missed: missed
-                    .iter()
-                    .filter_map(skipped_note)
-                    .map(str::to_string)
-                    .collect(),
-            }
+            let fetched = futures::future::join_all(files.iter().map(|f| {
+                tokio::time::timeout(
+                    BOSS_FILE_WITHIN,
+                    surface.download_file_staged(f, &agent, Some(&user)),
+                )
+            }))
+            .await;
+            files.iter().zip(fetched).fold(
+                crate::boss::slack::Fetched::default(),
+                |mut got, (file, fetched)| {
+                    match fetched {
+                        Err(_) => got
+                            .missed
+                            .push(unfetched(&file.name, "fetching it took too long")),
+                        Ok(a) => match skipped_in_place_of(file, &a) {
+                            Some(note) => got.missed.push(note.to_string()),
+                            None => got.files.push(a),
+                        },
+                    }
+                    got
+                },
+            )
         })
     }
+}
+
+/// The longest a file of a boss's Slack thread is given to download.
+#[cfg(feature = "postgres")]
+const BOSS_FILE_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+/// What a boss is told of the person's file `name` that wasn't fetched,
+/// and `why`.
+#[cfg(feature = "postgres")]
+fn unfetched(name: &str, why: &str) -> String {
+    format!("The person attached {name:?} in Slack, but {why}: you have not seen it, so ask them to send it again.")
+}
+
+/// The reason `got` gives in place of `file`, when downloading it gave a
+/// note instead: never a file of the person's that is named as a note is.
+#[cfg(feature = "postgres")]
+fn skipped_in_place_of<'a>(
+    file: &SlackFile,
+    got: &'a workforce_common::session::SessionAttachment,
+) -> Option<&'a str> {
+    (got.filename != file.name)
+        .then(|| workforce_skills::adapters::slack::surface::skipped_note(got))
+        .flatten()
 }
 
 /// [`heard_in_thread`] for an edit or delete in a Slack DM thread, by the
@@ -13911,5 +13928,89 @@ mod workflow_steering_tests {
 
             assert_eq!(press.told().await, [RESTARTING]);
         }
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod boss_files_tests {
+    use super::*;
+    use crate::boss::slack::Attached;
+    use workforce_common::session::SessionAttachment;
+
+    fn file(name: &str) -> SlackFile {
+        SlackFile {
+            id: "F1".into(),
+            name: name.into(),
+            mimetype: "image/png".into(),
+            size: 10,
+            // No URL: the surface answers with a note, never a download.
+            url_private_download: None,
+        }
+    }
+
+    /// With no Slack workspace to fetch them from, a boss is told of each
+    /// file it didn't get, by name.
+    #[tokio::test]
+    async fn files_with_no_workspace_to_fetch_them_are_each_missed() {
+        let files = [file("shot.png"), file("notes.pdf")];
+        let attached = SlackAttached {
+            surface: None,
+            files: &files,
+            agent: "agent",
+            user: "U1",
+        };
+        let fetched = attached.fetch().await;
+        assert!(fetched.files.is_empty());
+        assert_eq!(fetched.missed.len(), 2, "{:?}", fetched.missed);
+        assert!(
+            fetched.missed[0].contains(r#""shot.png""#),
+            "{:?}",
+            fetched.missed
+        );
+        assert!(
+            fetched.missed[1].contains(r#""notes.pdf""#),
+            "{:?}",
+            fetched.missed
+        );
+    }
+
+    /// A file Slack wouldn't give is missed, with the surface's reason.
+    #[tokio::test]
+    async fn a_file_slack_wont_give_is_missed_with_its_reason() {
+        let surface = Arc::new(SlackSurface::new("xoxb-test"));
+        let files = [file("shot.png")];
+        let attached = SlackAttached {
+            surface: Some(&surface),
+            files: &files,
+            agent: "agent",
+            user: "U1",
+        };
+        let fetched = attached.fetch().await;
+        assert!(fetched.files.is_empty());
+        assert_eq!(fetched.missed.len(), 1);
+        assert!(
+            fetched.missed[0].contains("shot.png"),
+            "{:?}",
+            fetched.missed
+        );
+    }
+
+    /// Only the surface's note stands in for a file: one of the person's
+    /// that happens to share its name is theirs.
+    #[test]
+    fn a_note_is_told_from_a_file_of_the_note_s_name() {
+        let note = SessionAttachment::from_bytes(
+            "attachment-skipped.txt",
+            "text/plain",
+            b"too big to fetch",
+        );
+        assert_eq!(
+            skipped_in_place_of(&file("shot.png"), &note),
+            Some("too big to fetch")
+        );
+        assert_eq!(
+            skipped_in_place_of(&file("attachment-skipped.txt"), &note),
+            None
+        );
     }
 }

@@ -790,6 +790,7 @@ fn describe_files(
 /// `files` a channel gave inline, each kept in `agent`'s store as `owner`'s
 /// download so it rides by reference, as a Desk upload does: one that
 /// can't be kept stays inline. Off the runtime, as storing is.
+#[cfg(feature = "postgres")]
 pub(crate) async fn by_reference(
     agent: &str,
     owner: &str,
@@ -798,55 +799,65 @@ pub(crate) async fn by_reference(
     let Some(store) = global_store() else {
         return files;
     };
-    let (agent, owner) = (agent.to_string(), owner.to_string());
-    tokio::task::spawn_blocking(move || {
-        files
-            .into_iter()
-            .map(|a| referenced(store.as_ref(), &agent, &owner, a))
-            .collect()
-    })
-    .await
-    .unwrap_or_else(|e| {
-        warn!(error = %e, "keeping a channel's files by reference failed");
-        Vec::new()
-    })
+    let files = Arc::new(files);
+    let stored = {
+        let (files, agent, owner) = (Arc::clone(&files), agent.to_string(), owner.to_string());
+        tokio::task::spawn_blocking(move || {
+            files
+                .iter()
+                .map(|a| kept_under(store.as_ref(), &agent, &owner, a))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "keeping a channel's files by reference failed: they stay inline");
+            Vec::new()
+        })
+    };
+    let files = Arc::try_unwrap(files).unwrap_or_else(|files| files.as_ref().clone());
+    files
+        .into_iter()
+        .zip(stored.into_iter().chain(std::iter::repeat(None)))
+        .map(|(a, id)| match id {
+            Some(id) => SessionAttachment::from_artifact(a.filename, a.mime_type, id),
+            None => a,
+        })
+        .collect()
 }
 
-fn referenced(
+/// The id `a`, a file a channel gave inline, is kept under in `agent`'s
+/// store as `owner`'s download, when it can be.
+#[cfg(feature = "postgres")]
+fn kept_under(
     store: &dyn ArtifactStore,
     agent: &str,
     owner: &str,
-    a: SessionAttachment,
-) -> SessionAttachment {
+    a: &SessionAttachment,
+) -> Option<String> {
     if a.artifact_id.is_some() || a.data.is_empty() {
-        return a;
+        return None;
     }
     let bytes = match workforce_common::session::is_text_like_mime(&a.mime_type) {
-        true => Ok(a.data.as_bytes().to_vec()),
-        false => BASE64.decode(&a.data),
+        true => a.data.as_bytes().to_vec(),
+        false => BASE64.decode(&a.data).ok()?,
     };
-    let Ok(bytes) = bytes else {
-        return a;
-    };
-    let mut descriptor = ArtifactDescriptor::from_context(
-        workforce_agent::attachments::CHANNEL_DOWNLOAD_PRODUCER,
-        ContentType::OctetStream,
+    let descriptor = workforce_agent::attachments::channel_download(
         agent,
-    )
-    .with_file_meta(a.filename.clone(), a.mime_type.clone());
-    descriptor.user_id = Some(owner.to_string());
-    descriptor.ttl_seconds = limits().retention.as_secs();
-    match store.write(
-        agent,
-        descriptor,
-        workforce_agent::artifacts::ArtifactBody::Bytes(bytes),
-    ) {
-        Ok(handle) => SessionAttachment::from_artifact(a.filename, a.mime_type, handle.id.as_str()),
-        Err(e) => {
+        Some(owner),
+        a.filename.clone(),
+        a.mime_type.clone(),
+    );
+    store
+        .write(
+            agent,
+            descriptor,
+            workforce_agent::artifacts::ArtifactBody::Bytes(bytes),
+        )
+        .inspect_err(|e| {
             warn!(error = %e, file = %a.filename, "keeping a channel's file by reference failed: it stays inline");
-            a
-        }
-    }
+        })
+        .ok()
+        .map(|handle| handle.id.as_str().to_string())
 }
 
 /// The files `attachments`, on a message `owner` is sending to `agent`, as
@@ -1447,7 +1458,7 @@ pub struct UploadQuery {
 }
 
 /// A name safe to keep: no directories, nothing blank, not too long.
-pub(crate) fn safe_filename(name: &str) -> String {
+fn safe_filename(name: &str) -> String {
     let base: String = name
         .trim()
         .trim_end_matches(['/', '\\'])
@@ -1707,15 +1718,13 @@ impl SessionFiles {
     fn held(&self, session_id: &str) -> eyre::Result<Vec<Session>> {
         let chain = self.chain(session_id)?;
         let threads = match chain.first().filter(|dm| conversing(dm)) {
-            Some(dm) => crate::desk_conversations::dm_threads(
-                self.sessions.as_ref(),
-                &dm.owner,
-                THREADS_HELD,
-            )?
-            .into_iter()
-            .filter(|s| s.agent_id == self.agent_id)
-            .filter_map(|s| self.sessions.get(&s.id).transpose())
-            .collect::<eyre::Result<Vec<_>>>()?,
+            Some(dm) => {
+                crate::desk_surface::dm_threads(self.sessions.as_ref(), &dm.owner, THREADS_HELD)?
+                    .into_iter()
+                    .filter(|s| s.agent_id == self.agent_id)
+                    .filter_map(|s| self.sessions.get(&s.id).transpose())
+                    .collect::<eyre::Result<Vec<_>>>()?
+            }
             None => Vec::new(),
         };
         Ok(chain.into_iter().chain(threads).collect())
@@ -1776,7 +1785,9 @@ fn inline_size(attachment: &SessionAttachment) -> u64 {
 
 const INLINE: &str = "inline:";
 
-/// The threads of a boss's DM whose files its conversation holds, at most.
+/// The threads of a boss's DM whose files its conversation holds, at most:
+/// those last written to, each read whole to list its files. An older
+/// thread's files are its own alone.
 const THREADS_HELD: usize = 50;
 
 /// Whether `dm` is a boss's one conversation on its Desk DM.

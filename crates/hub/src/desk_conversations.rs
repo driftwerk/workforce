@@ -658,22 +658,6 @@ pub(crate) fn parent_in_dm(
     Ok(found)
 }
 
-/// The sessions of `owner`'s threads of the DM in `store`, at most
-/// `limit` of those last written to: each thread's conversation is a
-/// session of its own on its channel, rolled-over ones included.
-pub(crate) fn dm_threads(
-    store: &dyn SessionStore,
-    owner: &str,
-    limit: usize,
-) -> eyre::Result<Vec<Session>> {
-    let on = workforce_core::desk::DESK_THREAD_PREFIX.trim_end_matches(':');
-    Ok(store
-        .list_for_owner_on(owner, on, limit)?
-        .into_iter()
-        .filter(|s| workforce_core::desk::dm_thread_parent(&s.channel).is_some())
-        .collect())
-}
-
 /// The threads on messages of `owner`'s DM with `service`'s agent: each
 /// thread's conversation is a session of its own on its channel.
 fn threads_of(
@@ -683,7 +667,7 @@ fn threads_of(
     running: impl Fn(&str) -> bool,
 ) -> Result<Threads, ConversationError> {
     let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
-    let mut heads: Vec<Session> = dm_threads(store, owner, 10_000)
+    let mut heads: Vec<Session> = crate::desk_surface::dm_threads(store, owner, 10_000)
         .map_err(internal)?
         .into_iter()
         .filter(|s| !s.is_sealed())

@@ -2504,7 +2504,7 @@ fn room_to_resync(
 }
 
 /// A file a chat message carries, as its session keeps it.
-pub(crate) fn session_attachment(a: Attachment) -> workforce_common::session::SessionAttachment {
+fn session_attachment(a: Attachment) -> workforce_common::session::SessionAttachment {
     workforce_common::session::SessionAttachment {
         filename: a.filename,
         mime_type: a.mime_type,
@@ -3245,6 +3245,13 @@ async fn handle_ws(
                             // take, never a turn of their own.
                             #[cfg(feature = "postgres")]
                             if let Some(d) = desk.as_ref() {
+                                let files: Vec<_> = client_msg
+                                    .attachments
+                                    .iter()
+                                    .flatten()
+                                    .cloned()
+                                    .map(session_attachment)
+                                    .collect();
                                 let words = crate::boss::person::Words {
                                     id: d
                                         .turn
@@ -3257,7 +3264,7 @@ async fn handle_ws(
                                     mark: d.turn.mark(),
                                     trust: gateway_trust,
                                     via: crate::boss::person::Via::desk(&d.turn.place),
-                                    files: &[],
+                                    files: &files,
                                 };
                                 let given = crate::boss::person::given(
                                     &state,
@@ -3266,7 +3273,6 @@ async fn handle_ws(
                                     session_owner,
                                     d,
                                     words,
-                                    client_msg.attachments.as_deref().unwrap_or_default(),
                                 )
                                 .await;
                                 if let Some(given) = given {
