@@ -33,12 +33,11 @@ use uuid::Uuid;
 use workforce_common::channels::desk::{DeskMark, DeskSpeaker};
 use workforce_common::channels::{ChannelHint, OutboundMessage};
 use workforce_common::session::SessionAttachment;
-use workforce_desk::attachments::MAX_PER_MESSAGE;
 use workforce_desk::crew::{Crew, ItemRefused};
 use workforce_desk::open_item::{OpenItem, OpenKind};
 
 use super::person::{self, Via, Words};
-use super::store::{BossStore, Conversation, SlackThread};
+use super::store::{BossStore, Conversation, NewNotice, NoticeKind, SlackThread};
 use super::{conversation, Bosses};
 use crate::desk_crew::{goes_to_boss, CrewHub};
 use crate::serve::AgentService;
@@ -602,12 +601,12 @@ impl Given {
             (None, Some(fetching)) => fetching.await,
             (None, None) => Fetched::default(),
         };
-        let mut files = fetched.files;
-        let over = files.split_off(files.len().min(MAX_PER_MESSAGE));
-        let mut files =
-            crate::desk_attachments::by_reference(&self.c.key.agent, &self.c.key.person, files)
-                .await;
-        files.extend(over);
+        let files = crate::desk_attachments::by_reference(
+            &self.c.key.agent,
+            &self.c.key.person,
+            fetched.files,
+        )
+        .await;
         let (files, shown, unopened) = person::openable(sessions, &self.c, &files).await;
         let unseen: Vec<String> = fetched
             .missed
@@ -639,7 +638,26 @@ impl Given {
     /// Tells the conversation `text`, the hub's of what the person did in
     /// Slack, keyed `key` so it is told once.
     async fn told(&self, key: &str, text: &str) -> Result<(), String> {
-        person::told(&self.bosses, &self.c, Via::Slack, key, text).await
+        let notice = NewNotice {
+            conversation: self.c.id,
+            kind: NoticeKind::Person,
+            source: Via::Slack.source().into(),
+            about: None,
+            dedupe: Via::Slack.dedupe(key),
+            text: text.into(),
+            at: chrono::Utc::now(),
+        };
+        match self.bosses.store.record(&notice).await {
+            Ok(Some(_)) => {
+                self.bosses.bus.kick(self.c.id).await;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => {
+                tracing::warn!(conversation = %self.c.id, error = %format!("{e:#}"), "what the person did in Slack wasn't kept for their boss");
+                Err(person::UNKEPT.into())
+            }
+        }
     }
 }
 

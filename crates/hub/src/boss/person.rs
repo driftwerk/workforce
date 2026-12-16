@@ -308,41 +308,11 @@ pub(crate) fn not_opened(names: &[String]) -> Option<String> {
 }
 
 /// `text`, the hub's of files the person attached that their boss can't
-/// see, fenced as the hub's own: their names are the person's, so the turn
-/// reading them isn't one steered by outside content.
+/// see, which may quote what a channel said of them, fenced as the hub's
+/// own: read as data, it doesn't make the turn reading it one steered by
+/// outside content.
 pub(crate) fn unseen(text: &str) -> String {
     crate::desk_crew::own(text, "the hub, of files the person attached")
-}
-
-/// Tells `c` the hub's `text` of what the person did `via` somewhere, keyed
-/// `key` so it is told once.
-pub(crate) async fn told(
-    bosses: &Bosses,
-    c: &Conversation,
-    via: Via<'_>,
-    key: &str,
-    text: &str,
-) -> Result<(), String> {
-    let notice = NewNotice {
-        conversation: c.id,
-        kind: NoticeKind::Person,
-        source: via.source().into(),
-        about: None,
-        dedupe: via.dedupe(key),
-        text: text.into(),
-        at: chrono::Utc::now(),
-    };
-    match bosses.store.record(&notice).await {
-        Ok(Some(_)) => {
-            bosses.bus.kick(c.id).await;
-            Ok(())
-        }
-        Ok(None) => Ok(()),
-        Err(e) => {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what the person did wasn't kept for their boss");
-            Err(UNKEPT.into())
-        }
-    }
 }
 
 /// Gives the person's `words` to `c`, which its boss runs as one

@@ -2759,9 +2759,11 @@ pub fn spawn_slack_dispatch_loop(
                             change: crate::boss::slack::Change::Wrote {
                                 text: &content,
                                 files: &SlackAttached {
-                                    surface: workspace_concrete_surfaces
-                                        .get(&workspace_id)
-                                        .or_else(|| concrete_surfaces.first()),
+                                    surface: downloads_from(
+                                        &workspace_concrete_surfaces,
+                                        &concrete_surfaces,
+                                        &workspace_id,
+                                    ),
                                     files: &files,
                                     agent: svc.agent_id.as_str(),
                                     user: &effective_user,
@@ -3608,10 +3610,12 @@ pub fn spawn_slack_dispatch_loop(
                     let identity =
                         resolve_agent_identity(&channel, svc.agent_id.as_str(), &team_bindings);
                     let surfaces = surfaces.clone();
-                    let dl_surface = workspace_concrete_surfaces
-                        .get(&workspace_id)
-                        .cloned()
-                        .or_else(|| concrete_surfaces.first().cloned());
+                    let dl_surface = downloads_from(
+                        &workspace_concrete_surfaces,
+                        &concrete_surfaces,
+                        &workspace_id,
+                    )
+                    .cloned();
                     // The Slack team id of this workspace, for links back to a
                     // message in it: `workspace_id` is the hub's own key.
                     let home_team = workspace_concrete_surfaces
@@ -5985,8 +5989,14 @@ impl crate::boss::slack::Attached for SlackAttached<'_> {
                 missed,
             }));
         };
+        let most = workforce_desk::attachments::MAX_PER_MESSAGE;
+        let (files, over) = self.files.split_at(self.files.len().min(most));
+        let over: Vec<String> = over
+            .iter()
+            .map(|f| unfetched(&f.name, &format!("a message carries at most {most} files")))
+            .collect();
         let (files, agent, user) = (
-            self.files.to_vec(),
+            files.to_vec(),
             self.agent.to_string(),
             self.user.to_string(),
         );
@@ -5999,6 +6009,7 @@ impl crate::boss::slack::Attached for SlackAttached<'_> {
                 let missed = files
                     .iter()
                     .map(|f| unfetched(&f.name, "fetching it took too long"))
+                    .chain(over)
                     .collect();
                 return crate::boss::slack::Fetched {
                     files: Vec::new(),
@@ -6006,7 +6017,10 @@ impl crate::boss::slack::Attached for SlackAttached<'_> {
                 };
             };
             files.iter().zip(fetched).fold(
-                crate::boss::slack::Fetched::default(),
+                crate::boss::slack::Fetched {
+                    files: Vec::new(),
+                    missed: over,
+                },
                 |mut got, (file, a)| {
                     match skipped_in_place_of(file, &a) {
                         Some(note) => got.missed.push(note.to_string()),
@@ -6017,6 +6031,16 @@ impl crate::boss::slack::Attached for SlackAttached<'_> {
             )
         })
     }
+}
+
+/// The surface a message's files in workspace `workspace` download through:
+/// its own, else the first there is.
+fn downloads_from<'a>(
+    by_workspace: &'a HashMap<String, Arc<SlackSurface>>,
+    all: &'a [Arc<SlackSurface>],
+    workspace: &str,
+) -> Option<&'a Arc<SlackSurface>> {
+    by_workspace.get(workspace).or_else(|| all.first())
 }
 
 /// The longest the files of a message in a boss's Slack thread are given to
