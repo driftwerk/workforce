@@ -94,13 +94,16 @@ pub(crate) trait Hands: Send + Sync {
     /// The session `id` of `c`'s boss, as a roundup links it.
     fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink>;
     /// Posts `c`'s roundup as the DM row `row`, once however often asked:
-    /// `text`, with `update` where Desk keeps a row's extras.
+    /// `text`, with `update` where Desk keeps a row's extras, and the cards
+    /// of `items`, which it puts before the person first, wherever else
+    /// they are shown.
     async fn post_roundup(
         &self,
         c: &Conversation,
         row: Uuid,
         text: &str,
         update: &MentionedUpdate,
+        items: &[Uuid],
     ) -> Result<()>;
     /// Puts `card`, held as `id` for `c`'s roundup, before its person now,
     /// once however often asked.

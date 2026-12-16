@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use serde_json::Value;
@@ -21,6 +22,7 @@ use crate::boss::closing::{BossTurn, Reply};
 use crate::boss::deliver::{Carded, Word};
 use crate::boss::hands::{self, Seat, Turns};
 use crate::boss::limit::Round;
+use crate::boss::roundup::Beside;
 use crate::boss::runner::{Ended, Hands};
 use crate::boss::store::{Conversation, Notice, PauseWhy};
 use crate::boss::{conversation, Bosses};
@@ -246,6 +248,7 @@ impl Hands for RemoteHands {
         row: Uuid,
         text: &str,
         _: &MentionedUpdate,
+        _: &[Uuid],
     ) -> Result<()> {
         let (service, _) = self.session(c)?;
         let target = super::target(c);
@@ -272,19 +275,14 @@ impl Hands for RemoteHands {
         let (service, _) = self.session(c)?;
         match card {
             Carded::Card { card } => super::card(&service, c, card.clone()).await,
-            Carded::Posted { .. } => {
-                tracing::warn!(conversation = %c.id, "a served boss's held card is a DM message, which only a boss here makes: it isn't posted");
-                Ok(())
-            }
+            Carded::Posted { .. } => Err(eyre!(
+                "a served boss's held card is a DM message, which only a boss here makes"
+            )),
         }
     }
 
-    async fn beside(
-        &self,
-        _: &Conversation,
-        _: chrono::DateTime<chrono::Utc>,
-    ) -> Result<crate::boss::roundup::Beside> {
-        Ok(crate::boss::roundup::Beside::default())
+    async fn beside(&self, _: &Conversation, _: DateTime<Utc>) -> Result<Beside> {
+        Ok(Beside::default())
     }
 
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {

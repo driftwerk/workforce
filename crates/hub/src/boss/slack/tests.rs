@@ -104,7 +104,7 @@ fn a_roundup_is_a_header_a_section_each_the_routine_count_and_when_the_next_come
     assert_eq!(blocks[0]["text"]["text"], "Two things since 12:00");
     let up_to_you = blocks[1]["text"]["text"].as_str().unwrap();
     assert!(
-        up_to_you.starts_with("*Up to you*\n• Ship the"),
+        up_to_you.starts_with("*Up to you*\n• *Ship the"),
         "{up_to_you}"
     );
     assert!(!up_to_you.contains("<!channel>"), "{up_to_you}");
@@ -115,4 +115,41 @@ fn a_roundup_is_a_header_a_section_each_the_routine_count_and_when_the_next_come
     );
     assert!(text.starts_with("Two things since 12:00"), "{text}");
     assert!(text.contains("Merged #620."), "{text}");
+}
+
+#[test]
+fn a_long_roundup_shows_whole_lines_within_slacks_limits_and_counts_the_rest() {
+    use workforce_desk::update_cadence::SectionKey;
+    use workforce_desk::update_write::{EventKind, Said};
+    let long = |n: usize| {
+        (
+            SectionKey::Finished,
+            Said::line(
+                EventKind::Finished,
+                format!("{n}: {}", "Merged & shipped. ".repeat(60)),
+            ),
+        )
+    };
+    let r = Roundup::of(chrono::Utc::now(), (0..80).map(long).collect(), 0, vec![]);
+    let (text, blocks) = roundup("  ", &r, chrono_tz::UTC);
+    assert!(blocks.len() <= 50, "{}", blocks.len());
+    assert_eq!(
+        blocks[0]["text"]["text"], "80 finished.",
+        "a blank headline is the plain one"
+    );
+    let finished = blocks[1]["text"]["text"].as_str().unwrap();
+    assert!(finished.chars().count() <= 3_000, "{}", finished.len());
+    assert!(finished.contains("&amp;"), "{finished}");
+    let shown = finished.matches("• ").count();
+    assert!(shown > 0 && shown < 80, "{shown}");
+    assert!(
+        finished.ends_with(&format!("…and {} more in Desk", 80 - shown)),
+        "{finished}"
+    );
+    assert!(
+        finished.lines().all(|l| !l.ends_with('&')),
+        "no line is cut inside what it escapes"
+    );
+    assert_eq!(blocks.len(), 2, "no cards, and no next: no footer");
+    assert!(text.chars().count() <= DETAIL_SHOWN * 5, "{}", text.len());
 }

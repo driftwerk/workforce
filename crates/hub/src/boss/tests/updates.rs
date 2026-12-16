@@ -664,9 +664,16 @@ async fn asks_held(
     (hub, c, held)
 }
 
-/// A roundup of `c` left late, which the next sweeps post plainly.
+/// A roundup of `c` left late, which the next sweeps post plainly: the
+/// one its sweep made meanwhile gone already.
 async fn late_roundup(kept: &Kept, c: &Conversation) {
     let store = kept.store.as_ref();
+    store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
+    for due in store.roundups(c.id, 5).await.unwrap() {
+        if let Some(claim) = store.claim_roundup(due.id).await.unwrap() {
+            store.tell_roundup(due.id, claim, "swept", &[]).await.unwrap();
+        }
+    }
     quiet_since_a_roundup(kept, c).await;
     let now = store.now().await.unwrap();
     let notice = NewNotice {
@@ -747,7 +754,11 @@ async fn a_card_with_needs_you_off_is_never_posted_and_one_answered_meanwhile_is
         late_roundup(&kept, &c).await;
         swept_twice(&hub).await;
         assert_eq!(card_rows(&hub, held.id), 0, "with needs-you off, never");
-        assert!(kept.store.held(c.id).await.unwrap().is_empty());
+        assert_eq!(
+            kept.store.held(c.id).await.unwrap(),
+            [held],
+            "it waits on the Floor, counted in each roundup"
+        );
     })
     .await;
     on_postgres(|pool, kept| async move {
@@ -883,6 +894,11 @@ async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_perso
             matches!(roundup_now(&hub).await, Some(RoundupNow::Nothing(n)) if n.starts_with("Nothing new since ")),
             "nothing happened since the last"
         );
+        assert_eq!(
+            rows(&hub, "Nothing new since ").len(),
+            1,
+            "said in the DM, where an older Desk shows it"
+        );
         assert!(kept
             .store
             .roundups(c.id, 5)
@@ -895,7 +911,8 @@ async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_perso
         let question = "Ship the billing fix today?";
         asks(&hub, &c, question).await;
         kept.store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
-        assert_eq!(roundup_now(&hub).await, Some(RoundupNow::Asked));
+        let (one, two) = tokio::join!(roundup_now(&hub), roundup_now(&hub));
+        assert_eq!((one, two), (Some(RoundupNow::Asked), Some(RoundupNow::Asked)));
         assert_eq!(
             roundup_now(&hub).await,
             Some(RoundupNow::Asked),
@@ -905,7 +922,7 @@ async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_perso
         assert_eq!(
             slots.iter().filter(|r| r.slot.starts_with("now:")).count(),
             1,
-            "one roundup, however often asked"
+            "one roundup, however often asked, at once or after"
         );
         assert!(kept
             .texts(c.id, "roundup")

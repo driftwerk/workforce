@@ -283,6 +283,7 @@ impl Hands for Fake {
         _: Uuid,
         _: &str,
         _: &MentionedUpdate,
+        _: &[Uuid],
     ) -> Result<()> {
         Ok(())
     }

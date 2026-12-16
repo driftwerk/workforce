@@ -290,25 +290,26 @@ impl CrewHub {
     /// waited. A kept card is forgotten only once it went out (or never
     /// will), so a failed post or a restart midway posts it later, once.
     pub(super) async fn post_held(&self, card: HeldCard, kept: bool) -> bool {
-        self.post_held_as(card, kept, DeliveryKind::Question).await
+        self.post_held_as(card, kept, DeliveryKind::Question).await == Some(true)
     }
 
-    /// [`Self::post_held`], the card a message of `kind`.
+    /// [`Self::post_held`], the card a message of `kind`: whether it is in
+    /// the DM now, or none when it is left to try again.
     pub(super) async fn post_held_as(
         &self,
         card: HeldCard,
         kept: bool,
         kind: DeliveryKind,
-    ) -> bool {
+    ) -> Option<bool> {
         let store = self.desk.store();
         if kept {
             match store.card_take(card.id).await {
                 Ok(true) => {}
-                Ok(false) => return false,
+                Ok(false) => return Some(false),
                 Err(e) => {
                     // Left kept: the next look past its time posts it.
                     tracing::info!(error = %format!("{e:#}"), "taking a held needs-you failed");
-                    return false;
+                    return None;
                 }
             }
         }
@@ -318,7 +319,7 @@ impl CrewHub {
                     tracing::info!(error = %format!("{e:#}"), "forgetting a held needs-you failed");
                 }
             }
-            posted
+            Some(posted)
         };
         if let Some(id) = card.item_id {
             match store.open_item(id).await {
@@ -348,7 +349,7 @@ impl CrewHub {
             return done(true).await;
         }
         // Left taken: tried again once its minute is past.
-        false
+        None
     }
 
     /// Whether `boss`'s DM already has the post made for `request`.

@@ -29,9 +29,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskMark, DeskSpeaker};
 use workforce_common::channels::{ChannelHint, OutboundMessage};
-use workforce_desk::crew::{Crew, ItemRefused};
+use workforce_desk::crew::{clip, Crew, ItemRefused};
 use workforce_desk::open_item::{OpenItem, OpenKind};
-use workforce_desk::update_cadence::{self, Roundup};
+use workforce_desk::update_cadence::{self, Roundup, SectionKey};
+use workforce_desk::update_write::capitalised;
 
 use super::person::{self, Via, Words};
 use super::store::{BossStore, Conversation, NewNotice, NoticeKind, SlackThread};
@@ -59,6 +60,10 @@ pub const CARD_ACTION: &str = "boss_card:";
 const DETAIL_SHOWN: usize = 2_000;
 /// The most of a roundup's headline its header shows, within Slack's 150.
 const HEADER_SHOWN: usize = 140;
+/// The most of one line of a roundup a post shows.
+const LINE_SHOWN: usize = 400;
+/// The most a section of a roundup's post holds, within Slack's 3,000.
+const SECTION_SHOWN: usize = 2_900;
 /// The most of an answer a button shows, within Slack's 75.
 const OPTION_SHOWN: usize = 70;
 
@@ -396,7 +401,7 @@ fn card(item: &OpenItem, full: bool) -> (String, Vec<Value>) {
         "text": { "type": "mrkdwn", "text": format!("*{lead}.* {headline}") },
     })];
     if let Some(detail) = item.detail() {
-        let detail = plain(&workforce_desk::crew::clip(&detail, DETAIL_SHOWN));
+        let detail = plain(&clip(&detail, DETAIL_SHOWN));
         blocks.push(json!({
             "type": "context",
             "elements": [{ "type": "mrkdwn", "text": detail }],
@@ -410,7 +415,7 @@ fn card(item: &OpenItem, full: bool) -> (String, Vec<Value>) {
         .map(|(n, o)| {
             json!({
                 "type": "button",
-                "text": { "type": "plain_text", "text": workforce_desk::crew::clip(&safe(o), OPTION_SHOWN), "emoji": true },
+                "text": { "type": "plain_text", "text": clip(&safe(o), OPTION_SHOWN), "emoji": true },
                 "action_id": format!("{CARD_ACTION}{n}"),
                 "value": format!("{}:{}", item.id, answer_key(o)),
             })
@@ -434,51 +439,66 @@ fn card(item: &OpenItem, full: bool) -> (String, Vec<Value>) {
 }
 
 /// A roundup under `headline` as a Slack post, its times in `tz`: its
-/// headline, a section of plain bullets for each of its own, what it left
-/// out as routine, and when the next comes. Its cards follow it, each a
-/// post of its own with its buttons.
+/// headline, a section of plain bullets for each of its own, as many whole
+/// ones as fit and the rest counted, what it left out as routine, and when
+/// the next comes. Its cards follow it, each a post of its own with its
+/// buttons.
 fn roundup(headline: &str, r: &Roundup, tz: Tz) -> (String, Vec<Value>) {
-    let header = workforce_desk::crew::clip(&safe(headline), HEADER_SHOWN);
+    let header = Some(safe(headline))
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| r.plain_headline());
     let sections = r.sections.iter().map(|s| {
-        let lines: Vec<String> = s
+        let title = format!("*{}*", plain(&s.title));
+        let bullets: Vec<String> = s
             .lines
             .iter()
-            .map(|l| format!("• {}", plain(&l.headline)))
+            .map(|l| update_cadence::line(l).replace("**", "*"))
+            .map(|l| format!("• {}", plain(&clip(&l, LINE_SHOWN))))
             .collect();
-        let text = format!("*{}*\n{}", plain(&s.title), lines.join("\n"));
-        json!({
-            "type": "section",
-            "text": { "type": "mrkdwn", "text": workforce_desk::crew::clip(&text, DETAIL_SHOWN) },
-        })
+        let room = SECTION_SHOWN - title.len();
+        let shown: Vec<&str> = bullets
+            .iter()
+            .scan(0, |used, b| {
+                *used += b.len() + 1;
+                (*used <= room).then_some(b.as_str())
+            })
+            .collect();
+        let more = (shown.len() < bullets.len())
+            .then(|| format!("…and {} more in Desk", bullets.len() - shown.len()));
+        let text = std::iter::once(title.as_str())
+            .chain(shown)
+            .chain(more.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        json!({ "type": "section", "text": { "type": "mrkdwn", "text": text } })
     });
-    let routine = (r.routine > 0).then(|| {
-        json!({
-            "type": "context",
-            "elements": [{
-                "type": "mrkdwn",
-                "text": format!("{} routine {}", r.routine, if r.routine == 1 { "thing" } else { "things" }),
-            }],
-        })
-    });
-    let next = match r.next {
-        Some(at) => format!(
-            "Next roundup {} · answer the cards in Desk or here",
-            at.with_timezone(&tz).format("%H:%M")
-        ),
-        None => "Answer the cards in Desk or here".into(),
-    };
+    let context = |text: String| json!({ "type": "context", "elements": [{ "type": "mrkdwn", "text": text }] });
+    let routine = (r.routine > 0).then(|| context(r.routine_said()));
+    let footer = [
+        r.next
+            .map(|at| format!("next roundup {}", at.with_timezone(&tz).format("%H:%M"))),
+        r.sections
+            .iter()
+            .any(|s| s.key == SectionKey::UpToYou)
+            .then(|| "answer the cards in Desk or here".to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let footer = (!footer.is_empty()).then(|| context(capitalised(&footer)));
     let blocks = std::iter::once(json!({
         "type": "header",
-        "text": { "type": "plain_text", "text": header, "emoji": true },
+        "text": { "type": "plain_text", "text": clip(&header, HEADER_SHOWN), "emoji": true },
     }))
     .chain(sections)
     .chain(routine)
-    .chain([json!({
-        "type": "context",
-        "elements": [{ "type": "mrkdwn", "text": next }],
-    })])
+    .chain(footer)
     .collect();
-    (plain(&update_cadence::render(headline, r)), blocks)
+    (
+        plain(&clip(&update_cadence::render(&header, r), DETAIL_SHOWN)),
+        blocks,
+    )
 }
 
 /// Gives what the person did in a boss's Slack thread to its conversation:

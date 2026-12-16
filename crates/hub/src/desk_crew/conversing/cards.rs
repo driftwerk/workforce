@@ -253,8 +253,10 @@ impl CrewHub {
                     extras: extras.as_ref().clone(),
                     post_by: Utc::now(),
                 };
-                self.post_held_as(held, false, *kind).await;
-                Ok(())
+                self.post_held_as(held, false, *kind)
+                    .await
+                    .map(drop)
+                    .ok_or_else(|| eyre::eyre!("a held card couldn't be put in the DM"))
             }
             Carded::Card { card } => put_card(service, c, &dm_target(), card.clone()).await,
         }
@@ -272,29 +274,39 @@ impl CrewHub {
     }
 
     /// Whether what `about` names still needs the person: an item not yet
-    /// closed, a card not yet answered, and whatever can't be told.
+    /// closed, a card not yet answered, directives still asked, a plan
+    /// still at the revision it showed, and whatever can't be told.
     pub(crate) async fn still_needs(&self, about: &str) -> bool {
         let store = self.desk.store();
-        match about.split_once(':') {
+        let needed = match about.split_once(':') {
             Some(("item", id)) => match id.parse() {
-                Ok(id) => match store.open_item(id).await {
-                    Ok(i) => i.is_some_and(|i| i.state != OpenState::Closed),
-                    Err(e) => {
-                        tracing::info!(about, error = %e, "a held card's item couldn't be read: it is kept");
-                        true
-                    }
+                Ok(id) => store
+                    .open_item(id)
+                    .await
+                    .map(|i| i.is_some_and(|i| i.state != OpenState::Closed)),
+                Err(_) => Ok(true),
+            },
+            Some(("card", id)) => store
+                .suggestion(id)
+                .await
+                .map(|s| s.is_none_or(|s| s.state == SuggestionState::Open)),
+            Some(("directives", scope)) => self.directives_asked(scope).await,
+            Some(("plan", plan)) => match plan.split(':').collect::<Vec<_>>()[..] {
+                [id, revision, _] => match (id.parse(), revision.parse::<i32>()) {
+                    (Ok(id), Ok(revision)) => store
+                        .plan(id)
+                        .await
+                        .map(|p| p.is_some_and(|p| p.revision == revision)),
+                    _ => Ok(true),
                 },
-                Err(_) => true,
+                _ => Ok(true),
             },
-            Some(("card", id)) => match store.suggestion(id).await {
-                Ok(s) => s.is_none_or(|s| s.state == SuggestionState::Open),
-                Err(e) => {
-                    tracing::info!(about, error = %e, "a held card couldn't be read: it is kept");
-                    true
-                }
-            },
-            _ => true,
-        }
+            _ => Ok(true),
+        };
+        needed.unwrap_or_else(|e| {
+            tracing::info!(about, error = %format!("{e:#}"), "what a held card is about couldn't be read: it is kept");
+            true
+        })
     }
 
     /// Withdraws `s`, a card that never reached the person: never left

@@ -386,6 +386,7 @@ impl Hands for HubHands {
         row: Uuid,
         text: &str,
         update: &MentionedUpdate,
+        items: &[Uuid],
     ) -> Result<()> {
         let (crew, service, _) = self
             .boss(c)
@@ -407,28 +408,29 @@ impl Hands for HubHands {
             row.to_string(),
         )
         .await?;
-        if let Some(roundup) = &update.roundup {
-            let tz = crew.desk().timezone();
-            let blocks = super::slack::Post::Roundup {
-                headline: &update.headline,
-                roundup,
-                tz,
-            };
-            if let Some(Err(why)) = super::slack::post(&crew, c, blocks).await {
-                tracing::warn!(conversation = %c.id, why, "a boss's roundup couldn't be put in its Slack thread");
+        let Some(roundup) = &update.roundup else {
+            return Ok(());
+        };
+        let blocks = super::slack::Post::Roundup {
+            headline: &update.headline,
+            roundup,
+            tz: crew.desk().timezone(),
+        };
+        if let Some(Err(why)) = super::slack::post(&crew, c, blocks).await {
+            tracing::warn!(conversation = %c.id, why, "a boss's roundup couldn't be put in its Slack thread");
+            return Ok(());
+        }
+        let cards = match crew.desk().store().open_items_of(items).await {
+            Ok(cards) => cards,
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the cards of a boss's roundup couldn't be read for its Slack thread");
                 return Ok(());
             }
-            let ids: Vec<Uuid> = update
-                .needs_you
-                .iter()
-                .filter_map(|n| n.item_id.parse().ok())
-                .collect();
-            for i in crew.desk().store().open_items_of(&ids).await? {
-                if let Some(Err(why)) =
-                    super::slack::post(&crew, c, super::slack::Post::Card(&i)).await
-                {
-                    tracing::warn!(conversation = %c.id, item = %i.id, why, "a card of a boss's roundup couldn't be put in its Slack thread");
-                }
+        };
+        for i in &cards {
+            if let Some(Err(why)) = super::slack::post(&crew, c, super::slack::Post::Card(i)).await
+            {
+                tracing::warn!(conversation = %c.id, item = %i.id, why, "a card of a boss's roundup couldn't be put in its Slack thread");
             }
         }
         Ok(())
@@ -445,7 +447,7 @@ impl Hands for HubHands {
             .await?
             .into_iter()
             .filter(|i| matches!(i.kind, OpenKind::Ask | OpenKind::Confirm))
-            .filter(|i| i.state == OpenState::Open)
+            .filter(|i| i.said() && i.state == OpenState::Open)
             .collect();
         Ok(Beside {
             waiting,

@@ -1536,6 +1536,17 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
                 StatusCode::UNAUTHORIZED,
                 "{bearer:?} reads the work"
             );
+            let (status, _) = ask(
+                "POST",
+                "/api/desk/boss/desk/updates/roundup".into(),
+                bearer.clone(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{bearer:?} asks for a roundup"
+            );
         }
         let (status, _) = ask(
             "GET",

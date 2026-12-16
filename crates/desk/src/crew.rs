@@ -1016,8 +1016,8 @@ pub trait Crew: Send + Sync {
         None
     }
     /// The person asks the boss `agent` for its roundup now ("Roundup
-    /// now"): one comes, unless nothing happened since the last. None when
-    /// `agent` is no boss here.
+    /// now"): one comes, unless nothing happened since the last, which its
+    /// DM then says. None when `agent` is no boss here.
     async fn roundup_now(&self, _agent: &str) -> Option<RoundupNow> {
         None
     }

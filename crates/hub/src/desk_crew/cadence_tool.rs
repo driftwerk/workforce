@@ -230,16 +230,9 @@ impl CrewHub {
     /// changed as `input` says, in a turn answering the person's own
     /// message alone.
     pub(super) async fn cadence_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
-        if input["roundup_now"].as_bool() == Some(true) {
-            return match Crew::roundup_now(self, b.service.agent_id.as_str()).await {
-                Some(RoundupNow::Asked) => Ok(json!("Asked: the roundup comes now.")),
-                Some(RoundupNow::Nothing(said)) => Ok(json!(said)),
-                Some(RoundupNow::Unasked(why)) => Err(why),
-                None => Err("You oversee nothing here, so there is no roundup to send.".into()),
-            };
-        }
         let changes = changes(input)?;
-        if changes.is_empty() {
+        let now = input["roundup_now"].as_bool() == Some(true);
+        if changes.is_empty() && !now {
             return Ok(json!(format!(
                 "Your cadence now: {}",
                 describe(&b.oversight.updates.cadence, b.oversight.runtime)
@@ -254,9 +247,27 @@ impl CrewHub {
             .ok();
         let theirs = turn.as_deref().is_some_and(|sid| self.persons_turn(b, sid));
         if !theirs {
-            return Err("Only the person changes how you tell them things, in their own message to you: suggest it to them instead.".into());
+            return Err("Only the person changes how you tell them things, or asks for their roundup now, in their own message to you: suggest it to them instead.".into());
         }
-        self.keep_cadence(b, &changes).await
+        match (now, changes.is_empty()) {
+            (false, _) => self.keep_cadence(b, &changes).await,
+            (true, false) => Err("Ask for the roundup now on its own, once the cadence is changed: nothing was changed.".into()),
+            (true, true) => {
+                let agent = b.service.agent_id.as_str();
+                let asked = match self.runs_classic(agent) {
+                    true => Crew::roundup_now(self, agent).await,
+                    false => Some(self.roundup_of_conversation(agent, false).await),
+                };
+                match asked {
+                    Some(RoundupNow::Asked) => Ok(json!("Asked: the roundup comes now.")),
+                    Some(RoundupNow::Nothing(said)) => {
+                        Ok(json!(format!("{said} Tell the person so in one line.")))
+                    }
+                    Some(RoundupNow::Unasked(why)) => Err(why),
+                    None => Err("You oversee nothing here, so there is no roundup to send.".into()),
+                }
+            }
+        }
     }
 
     /// Keeps `changes` to the boss `b`'s cadence, on the person's word.

@@ -1,5 +1,5 @@
 use chrono::TimeZone;
-use workforce_common::oversight::RoundupEvery;
+use workforce_common::oversight::{RoundupEvery, Route};
 use workforce_desk::decision::{How, Need};
 use workforce_desk::update_cadence::Important;
 
@@ -262,6 +262,78 @@ fn a_session_that_only_failed_is_worth_knowing() {
 }
 
 #[test]
+fn a_card_goes_with_the_roundup_however_kept_unless_needs_you_is_off() {
+    let card = |keeping: Keeping, about: &str, text: &str| Held {
+        card: Some(serde_json::json!({ "as": "card" })),
+        ..held(HeldKind::NeedsYou, keeping, Some(about), text)
+    };
+    let listed = Uuid::new_v4();
+    let cards = vec![
+        card(Keeping::Hold, "item:1", "Ship it?"),
+        card(Keeping::Keep, "card:s-1", "Allow it?"),
+        card(Keeping::Hold, &format!("item:{listed}"), "Rename it?"),
+    ];
+    let shown = HashSet::from([listed]);
+    assert_eq!(item_of(&cards[2]), Some(listed));
+    assert_eq!(item_of(&cards[1]), None);
+
+    let (goes, waiting) = on_floor(&hourly(), cards.clone(), &shown);
+    assert_eq!((goes.len(), waiting), (3, 0));
+    let a = assemble(at(12, 0), &goes[..2], &[], &Aside::default(), None, &link);
+    assert_eq!(a.roundup.sections[0].key, SectionKey::UpToYou);
+    assert_eq!(a.roundup.sections[0].lines.len(), 2);
+    assert_eq!(a.roundup.routine, 0, "a card is never kept for asking");
+    assert_eq!(a.folded, [cards[0].id, cards[1].id]);
+
+    let off = Cadence {
+        needs_you: Route::Ask,
+        ..hourly()
+    };
+    let (goes, waiting) = on_floor(&off, cards, &shown);
+    assert!(goes.is_empty());
+    assert_eq!(
+        waiting, 2,
+        "the item its \"Up to you\" counts itself is not counted twice"
+    );
+    let aside = Aside::of(
+        &Beside::default(),
+        waiting,
+        &off,
+        at(12, 0),
+        &chrono_tz::UTC,
+        &link,
+    );
+    assert_eq!(aside.waiting, 2);
+    assert!(aside.needs_you.is_empty(), "no buttons with needs-you Off");
+    let a = assemble(at(12, 0), &goes, &[], &aside, None, &link);
+    assert_eq!(
+        a.roundup.sections[0].lines[0].headline,
+        "2 things wait on you · on the Floor"
+    );
+    assert!(a.folded.is_empty(), "they stay waiting on the Floor");
+}
+
+#[test]
+fn with_needs_you_off_nothing_held_for_the_person_flushes_alone() {
+    let ask = Held {
+        card: Some(serde_json::json!({ "as": "card" })),
+        ..held(
+            HeldKind::NeedsYou,
+            Keeping::Hold,
+            Some("card:s-1"),
+            "Allow it?",
+        )
+    };
+    let off = Cadence {
+        needs_you: Route::Ask,
+        ..never(None)
+    };
+    let tz = chrono_tz::UTC;
+    assert!(flush(&off, std::slice::from_ref(&ask), None, at(13, 0), &tz).is_none());
+    assert!(flush(&never(None), &[ask], None, at(13, 0), &tz).is_some());
+}
+
+#[test]
 fn the_boss_is_given_each_item_by_its_handle_and_how_to_write_it() {
     let finished = held(
         HeldKind::Finished,
@@ -328,7 +400,7 @@ fn what_was_decided_without_the_person_is_listed_by_session_and_the_rest_counted
         ],
         ..Beside::default()
     };
-    let aside = Aside::of(&beside, &hourly(), at(13, 0), &chrono_tz::UTC, &link);
+    let aside = Aside::of(&beside, 0, &hourly(), at(13, 0), &chrono_tz::UTC, &link);
     let listed: Vec<&Said> = aside
         .lines
         .iter()
@@ -345,6 +417,7 @@ fn what_was_decided_without_the_person_is_listed_by_session_and_the_rest_counted
     assert!(aside.says());
     assert!(!Aside::of(
         &Beside::default(),
+        0,
         &hourly(),
         at(13, 0),
         &chrono_tz::UTC,

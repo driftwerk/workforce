@@ -127,6 +127,11 @@ struct Holding {
     card: Option<Value>,
 }
 
+/// Words `text` stand for in what a card is about.
+fn said(text: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, text.as_bytes())
+}
+
 /// A card that needs the person, as it is put before them: at once, or
 /// once its roundup comes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +158,7 @@ impl Carded {
             Self::Posted { text, extras, .. } => extras
                 .plan
                 .as_ref()
-                .map(|p| format!("plan:{}:{}", p.id, p.revision))
+                .map(|p| format!("plan:{}:{}:{}", p.id, p.revision, said(text)))
                 .or_else(|| {
                     extras
                         .directives
@@ -167,12 +172,7 @@ impl Carded {
                         .map(|q| format!("question:{}", q.message_id))
                 })
                 .or_else(|| extras.suggestions.first().map(|s| format!("card:{}", s.id)))
-                .unwrap_or_else(|| {
-                    format!(
-                        "said:{}",
-                        Uuid::new_v5(&Uuid::NAMESPACE_OID, text.as_bytes())
-                    )
-                }),
+                .unwrap_or_else(|| format!("said:{}", said(text))),
             Self::Card { card } => format!("card:{}", card.id),
         }
     }
@@ -194,12 +194,12 @@ impl Carded {
             .ok()
     }
 
-    /// What `c` keeps of it while the person's settings hold it: one row
-    /// however often it is put in the same words.
-    fn holding(&self, c: Uuid) -> Result<Holding> {
+    /// What is kept of it while the person's settings hold it: one row
+    /// while one of it waits, however often it is put ([`BossStore::hold`]).
+    fn holding(&self) -> Result<Holding> {
         let about = self.about();
         Ok(Holding {
-            id: held_id(c, &about, self.text()),
+            id: Uuid::new_v4(),
             text: self.text().to_string(),
             card: Some(serde_json::to_value(self)?),
             about: Some(about),
@@ -279,7 +279,7 @@ pub(crate) async fn keep_card(
 ) -> Result<()> {
     let holding = Holding {
         id,
-        ..card.holding(c.id)?
+        ..card.holding()?
     };
     keep(store, c, (HeldKind::NeedsYou, Keeping::Hold), holding, at).await
 }
@@ -351,24 +351,17 @@ where
     Fut: Future<Output = Result<()>>,
 {
     let now = Utc::now();
-    let about = card.about();
     match weighed(Saying::NeedsYou, cadence, now, &tz) {
         Ok(_) => {
             post().await?;
+            let about = card.about();
             if let Err(e) = store.settle_held(c.id, &about).await {
                 tracing::warn!(conversation = %c.id, about, error = %format!("{e:#}"), "what was held of a card now posted wasn't settled: its roundup says it too");
             }
             Ok(Delivered::Now)
         }
         Err(held) => {
-            let waiting = store
-                .held(c.id)
-                .await?
-                .into_iter()
-                .any(|h| h.about.as_deref() == Some(about.as_str()));
-            if !waiting {
-                keep(store, c, held, card.holding(c.id)?, now).await?;
-            }
+            keep(store, c, held, card.holding()?, now).await?;
             Ok(unsent(held.1, cadence, now, &tz))
         }
     }
@@ -604,6 +597,14 @@ mod tests {
             .filter_map(|h| h.about)
             .collect();
         assert_eq!(left, ["card:s-1"], "what was held of it is settled");
+
+        let (d, posted) = carded(&store, &c, &held, &question(item, "Ship it?")).await;
+        assert!(matches!(d, Delivered::Held(Some(_))) && !posted);
+        assert_eq!(
+            store.held(c.id).await.unwrap().len(),
+            2,
+            "put again once settled, it is held anew"
+        );
     }
 
     #[test]
