@@ -117,10 +117,28 @@ async fn the_agents_words_come_back_as_they_are_to_be_heard() {
         system.contains("[excited]"),
         "the voice's own directions: {system}"
     );
+    assert!(!system.contains("IN BRIEF"), "{system}");
     assert_eq!(
         asked["messages"][1]["content"],
         "Released **v4** (`release/4`); merged #631."
     );
+}
+
+#[tokio::test]
+async fn a_roundup_asked_for_in_brief_is_said_in_a_few_sentences() {
+    let data = tempfile::tempdir().unwrap();
+    let (state, server) = hub(data.path()).await;
+    let mut roundup = words("Since 09:00: merged #631, #632; CI red on main; 3 tickets moved.");
+    roundup["brief"] = json!(true);
+    let (status, body) = ask(&state, "scout", Some(GATEWAY_TOKEN), roundup).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let asked = asked_to_say(&server).await;
+    let [asked] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    let system = asked["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Say exact values exactly"), "{system}");
+    assert!(system.contains("IN BRIEF"), "{system}");
 }
 
 #[tokio::test]
