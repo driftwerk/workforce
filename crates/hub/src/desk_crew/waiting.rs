@@ -1191,7 +1191,7 @@ impl CrewHub {
                 waited(since, now),
                 i.headline()
             );
-            if self.post_item(&i.boss, i, text, Vec::new()).await {
+            if self.post_item(&i.boss, i, text, Vec::new()).await.is_some() {
                 if let Err(e) = self.desk.store().item_said(i.id, shown_at, false).await {
                     tracing::warn!(error = %e, "counting a waiting item's reminder failed");
                 }

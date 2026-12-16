@@ -283,8 +283,21 @@ impl Hands for Fake {
         _: Uuid,
         _: &str,
         _: &MentionedUpdate,
+        _: &[Uuid],
     ) -> Result<()> {
         Ok(())
+    }
+
+    async fn post_card(&self, _: &Conversation, _: &Carded, _: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    async fn beside(&self, _: &Conversation, _: DateTime<Utc>) -> Result<roundup::Beside> {
+        Ok(roundup::Beside::default())
+    }
+
+    async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
+        true
     }
 
     fn timezone(&self) -> Tz {

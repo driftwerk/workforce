@@ -922,7 +922,10 @@ async fn finished_work_waits_for_the_roundup_and_a_problem_comes_at_once() {
             api.id.to_string()
         );
 
-        assert!(crew.roundup_now("desk"));
+        assert_eq!(
+            crew.roundup_now("desk").await,
+            Some(workforce_desk::crew::RoundupNow::Asked)
+        );
         let roundup = eventually("the roundup", async || {
             updates(&overseer).into_iter().nth(1)
         })
@@ -988,14 +991,17 @@ async fn an_empty_roundup_is_skipped() {
         );
         assert!(updates(&overseer).is_empty());
 
-        assert!(crew.roundup_now("desk"));
+        assert_eq!(
+            crew.roundup_now("desk").await,
+            Some(workforce_desk::crew::RoundupNow::Asked)
+        );
         let said = eventually("the answer", async || updates(&overseer).into_iter().next()).await;
         assert!(
             said.content.starts_with("Nothing new since "),
             "{}",
             said.content
         );
-        assert!(!crew.roundup_now("nobody"));
+        assert_eq!(crew.roundup_now("nobody").await, None);
     })
     .await;
 }

@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use futures::future::{BoxFuture, FutureExt};
@@ -23,13 +24,15 @@ use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
 use workforce_desk::crew::Extras;
 use workforce_desk::model::SessionState;
+use workforce_desk::open_item::{OpenKind, OpenState};
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_write::SessionLink;
 use workforce_nats::chat::ChatProgress;
 
 use super::closing::{BossTurn, Reply};
-use super::deliver::Word;
+use super::deliver::{Carded, Word};
 use super::limit::Round;
+use super::roundup::Beside;
 use super::runner::{Ended, Hands};
 use super::store::{Conversation, Notice};
 use super::transcript::KeptTranscripts;
@@ -52,6 +55,9 @@ const CONTEXT_KEY: &str = "boss_context";
 /// compacted ahead of its next turn: well below where a turn would compact,
 /// so a round of notices never carries it there.
 const IDLE_SHARE: f32 = 0.6;
+
+/// The most decisions a roundup reads, the newest.
+const DECIDED_MOST: i64 = 200;
 
 /// How often a running turn says it still runs.
 const ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -84,6 +90,7 @@ impl HubHands {
             return Ok(None);
         };
         conversation::readied(crew, &self.bosses, &c).await?;
+        crew.move_held_cards(&self.bosses, &c).await;
         Ok(Some(c))
     }
 
@@ -379,6 +386,7 @@ impl Hands for HubHands {
         row: Uuid,
         text: &str,
         update: &MentionedUpdate,
+        items: &[Uuid],
     ) -> Result<()> {
         let (crew, service, _) = self
             .boss(c)
@@ -400,7 +408,66 @@ impl Hands for HubHands {
             row.to_string(),
         )
         .await?;
+        let Some(roundup) = &update.roundup else {
+            return Ok(());
+        };
+        let blocks = super::slack::Post::Roundup {
+            headline: &update.headline,
+            roundup,
+            tz: crew.desk().timezone(),
+        };
+        if let Some(Err(why)) = super::slack::post(&crew, c, blocks).await {
+            tracing::warn!(conversation = %c.id, why, "a boss's roundup couldn't be put in its Slack thread");
+            return Ok(());
+        }
+        let cards = match crew.desk().store().open_items_of(items).await {
+            Ok(cards) => cards,
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the cards of a boss's roundup couldn't be read for its Slack thread");
+                return Ok(());
+            }
+        };
+        for i in &cards {
+            if let Some(Err(why)) = super::slack::post(&crew, c, super::slack::Post::Card(i)).await
+            {
+                tracing::warn!(conversation = %c.id, item = %i.id, why, "a card of a boss's roundup couldn't be put in its Slack thread");
+            }
+        }
         Ok(())
+    }
+
+    async fn beside(&self, c: &Conversation, since: DateTime<Utc>) -> Result<Beside> {
+        let (crew, _, _) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        let boss = c.key.agent.as_str();
+        let store = crew.desk().store();
+        let waiting = store
+            .items_not_closed(Some(boss))
+            .await?
+            .into_iter()
+            .filter(|i| matches!(i.kind, OpenKind::Ask | OpenKind::Confirm))
+            .filter(|i| i.said() && i.state == OpenState::Open)
+            .collect();
+        Ok(Beside {
+            waiting,
+            decided: store.decisions_since(boss, since, DECIDED_MOST).await?,
+            full: crew.acts_fully(boss),
+        })
+    }
+
+    async fn post_card(&self, c: &Conversation, card: &Carded, id: Uuid) -> Result<()> {
+        let (crew, service, _) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        crew.post_held_card(&service, c, card, id).await
+    }
+
+    async fn still_needs(&self, _: &Conversation, about: &str) -> bool {
+        match self.crew.upgrade() {
+            Some(crew) => crew.still_needs(about).await,
+            None => true,
+        }
     }
 
     async fn say(&self, c: &Conversation, word: Word) {

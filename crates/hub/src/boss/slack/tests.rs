@@ -70,3 +70,86 @@ fn a_post_shows_no_tool_output_and_no_secret_marker() {
     assert!(!shown.contains("[[secret:"), "{shown}");
     assert!(shown.contains("The key is"), "{shown}");
 }
+
+#[test]
+fn a_roundup_is_a_header_a_section_each_the_routine_count_and_when_the_next_comes() {
+    use chrono::TimeZone;
+    use workforce_desk::update_cadence::SectionKey;
+    use workforce_desk::update_write::{EventKind, Said};
+    let at = |h| chrono::Utc.with_ymd_and_hms(2026, 3, 4, h, 0, 0).unwrap();
+    let r = Roundup {
+        next: Some(at(14)),
+        ..Roundup::of(
+            at(12),
+            vec![
+                (
+                    SectionKey::UpToYou,
+                    Said::line(EventKind::NeedsYou, "Ship the <!channel> fix?".into()),
+                ),
+                (
+                    SectionKey::Finished,
+                    Said::line(EventKind::Finished, "Merged #620.".into()),
+                ),
+            ],
+            1,
+            vec![],
+        )
+    };
+    let (text, blocks) = roundup("Two things since 12:00", &r, chrono_tz::UTC);
+    let kinds: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["header", "section", "section", "context", "context"]
+    );
+    assert_eq!(blocks[0]["text"]["text"], "Two things since 12:00");
+    let up_to_you = blocks[1]["text"]["text"].as_str().unwrap();
+    assert!(
+        up_to_you.starts_with("*Up to you*\n• *Ship the"),
+        "{up_to_you}"
+    );
+    assert!(!up_to_you.contains("<!channel>"), "{up_to_you}");
+    assert_eq!(blocks[3]["elements"][0]["text"], "1 routine thing");
+    assert_eq!(
+        blocks[4]["elements"][0]["text"],
+        "Next roundup 14:00 · answer the cards in Desk or here"
+    );
+    assert!(text.starts_with("Two things since 12:00"), "{text}");
+    assert!(text.contains("Merged #620."), "{text}");
+}
+
+#[test]
+fn a_long_roundup_shows_whole_lines_within_slacks_limits_and_counts_the_rest() {
+    use workforce_desk::update_cadence::SectionKey;
+    use workforce_desk::update_write::{EventKind, Said};
+    let long = |n: usize| {
+        (
+            SectionKey::Finished,
+            Said::line(
+                EventKind::Finished,
+                format!("{n}: {}", "Merged & shipped. ".repeat(60)),
+            ),
+        )
+    };
+    let r = Roundup::of(chrono::Utc::now(), (0..80).map(long).collect(), 0, vec![]);
+    let (text, blocks) = roundup("  ", &r, chrono_tz::UTC);
+    assert!(blocks.len() <= 50, "{}", blocks.len());
+    assert_eq!(
+        blocks[0]["text"]["text"], "80 finished.",
+        "a blank headline is the plain one"
+    );
+    let finished = blocks[1]["text"]["text"].as_str().unwrap();
+    assert!(finished.chars().count() <= 3_000, "{}", finished.len());
+    assert!(finished.contains("&amp;"), "{finished}");
+    let shown = finished.matches("• ").count();
+    assert!(shown > 0 && shown < 80, "{shown}");
+    assert!(
+        finished.ends_with(&format!("…and {} more in Desk", 80 - shown)),
+        "{finished}"
+    );
+    assert!(
+        finished.lines().all(|l| !l.ends_with('&')),
+        "no line is cut inside what it escapes"
+    );
+    assert_eq!(blocks.len(), 2, "no cards, and no next: no footer");
+    assert!(text.chars().count() <= DETAIL_SHOWN * 5, "{}", text.len());
+}

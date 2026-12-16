@@ -3503,18 +3503,17 @@ mod uplink_tests {
     /// before the roundup that has come since is.
     #[cfg(feature = "postgres")]
     #[tokio::test]
-    async fn an_engines_card_waits_out_the_persons_cadence() {
+    async fn an_engines_card_waits_for_the_persons_roundup_kept_once() {
         let (hub, mut s, acme, _, sam) = conversing().await;
         let link = acme.link.link_id;
         let bosses = hub.fx.state.boss.clone().unwrap();
         let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
         let card = "01KC2M7Q4ZJ8V3N5T6W9X0Y1CD";
-        let frame = |id: Uuid, about: &str, at: chrono::DateTime<chrono::Utc>| {
+        let frame = |id: Uuid, about: &str| {
             json!({"type": "notice", "linkId": link, "id": id, "kind": "card",
-                   "about": about, "at": at.to_rfc3339(),
+                   "about": about, "at": chrono::Utc::now().to_rfc3339(),
                    "text": "Tell acme-api: Rebase on main."})
         };
-        let now = chrono::Utc::now();
         let rows = async || {
             let Some(c) = bosses.store.find(&key).await.unwrap() else {
                 return 0;
@@ -3527,24 +3526,49 @@ mod uplink_tests {
                 .unwrap()
                 .map_or(0, |s| s.messages.iter().filter(|m| m.id == row).count())
         };
+        let held = async || {
+            let c = bosses.store.find(&key).await.unwrap().unwrap();
+            bosses
+                .store
+                .held(c.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|h| h.about)
+                .collect::<Vec<_>>()
+        };
+        let updates = |needs_you: &str| {
+            format!(
+                "[desk_boss]\naccept = true\n\n[oversight]\nruntime = \"conversation\"\nupdates = {{ needs_you = \"{needs_you}\", roundup = \"30m\" }}\n"
+            )
+        };
 
-        configured(
-            &hub,
-            "[desk_boss]\naccept = true\n\n[oversight]\nruntime = \"conversation\"\nupdates = { needs_you = \"roundup\", roundup = \"30m\" }\n",
-        );
-        let (held, refused) = (Uuid::new_v4(), Uuid::new_v4());
-        send(&mut s, frame(held, &format!("card:{card}"), now)).await;
-        send(&mut s, frame(refused, "card:", now)).await;
-        let ack = next(&mut s).await.unwrap();
-        assert_eq!(ack["ids"], json!([]), "{ack}");
-        assert_eq!(ack["refused"][0]["id"], json!(refused), "{ack}");
+        configured(&hub, &updates("roundup"));
+        let (first, refused) = (Uuid::new_v4(), Uuid::new_v4());
+        send(&mut s, frame(first, &format!("card:{card}"))).await;
+        send(&mut s, frame(refused, "card:")).await;
+        let (mut acked, mut refusals) = (Vec::new(), Vec::new());
+        while acked.is_empty() || refusals.is_empty() {
+            let ack = next(&mut s).await.unwrap();
+            acked.extend(ack["ids"].as_array().cloned().unwrap_or_default());
+            refusals.extend(ack["refused"].as_array().cloned().unwrap_or_default());
+        }
+        assert_eq!(acked, [json!(first)], "kept for the roundup");
+        assert_eq!(refusals[0]["id"], json!(refused));
         assert_eq!(rows().await, 0);
 
-        let earlier = Uuid::new_v4();
-        let made = now - chrono::Duration::hours(2);
-        send(&mut s, frame(earlier, &format!("card:{card}"), made)).await;
-        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([earlier]));
+        let again = Uuid::new_v4();
+        send(&mut s, frame(again, &format!("card:{card}"))).await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([again]));
+        assert_eq!(rows().await, 0);
+        assert_eq!(held().await, [format!("card:{card}")], "kept once");
+
+        configured(&hub, &updates("right_away"));
+        let now = Uuid::new_v4();
+        send(&mut s, frame(now, &format!("card:{card}"))).await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([now]));
         assert_eq!(rows().await, 1);
+        assert!(held().await.is_empty(), "what was held of it is settled");
     }
 
     #[cfg(feature = "postgres")]

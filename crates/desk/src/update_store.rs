@@ -281,22 +281,37 @@ impl DeskStore {
                 &[&now],
             )
             .await?;
-        rows.iter()
-            .map(|r| {
-                Ok(HeldCard {
-                    id: r.try_get(0)?,
-                    boss: r.try_get(1)?,
-                    item_id: r.try_get(2)?,
-                    text: r.try_get(3)?,
-                    extras: serde_json::from_value(r.try_get(4)?).unwrap_or_else(|e| {
-                        tracing::warn!(error = %e, "a held needs-you's buttons couldn't be read: it goes without them");
-                        Extras::default()
-                    }),
-                    post_by: r.try_get(5)?,
-                })
-            })
-            .collect()
+        rows.iter().map(held_card).collect()
     }
+
+    /// Every card held for `boss`, oldest first.
+    pub async fn cards_held(&self, boss: &str) -> Result<Vec<HeldCard>> {
+        let client = self.pool().get().await?;
+        let rows = client
+            .query(
+                "SELECT id, boss, item_id, text, extras, post_by FROM boss_held_cards \
+                 WHERE boss = $1 ORDER BY post_by",
+                &[&boss],
+            )
+            .await?;
+        rows.iter().map(held_card).collect()
+    }
+}
+
+/// The held card `r` is, selected as `id, boss, item_id, text, extras,
+/// post_by`.
+fn held_card(r: &tokio_postgres::Row) -> Result<HeldCard> {
+    Ok(HeldCard {
+        id: r.try_get(0)?,
+        boss: r.try_get(1)?,
+        item_id: r.try_get(2)?,
+        text: r.try_get(3)?,
+        extras: serde_json::from_value(r.try_get(4)?).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "a held needs-you's buttons couldn't be read: it goes without them");
+            Extras::default()
+        }),
+        post_by: r.try_get(5)?,
+    })
 }
 
 /// A needs-you card held while the person types in its boss's DM.

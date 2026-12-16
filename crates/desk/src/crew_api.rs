@@ -24,7 +24,8 @@ use serde_json::json;
 
 use crate::api::Authorize;
 use crate::crew::{
-    By, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, SuggestionState, UndoRefused,
+    By, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, RoundupNow, SuggestionState,
+    UndoRefused,
 };
 use crate::preference::{plain_when, PrefScope, PrefState, Preference};
 use crate::preference_store::PrefChange;
@@ -386,7 +387,8 @@ async fn updates_of(
     }
 }
 
-/// "Roundup now": the boss `agent` sends its roundup at its next look.
+/// "Roundup now": the boss `agent` sends its roundup, or tells the person
+/// in its DM that nothing is new since the last.
 async fn roundup_now(
     State(s): S,
     h: HeaderMap,
@@ -396,9 +398,10 @@ async fn roundup_now(
     if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
         return r;
     }
-    match s.crew.roundup_now(&agent) {
-        true => StatusCode::NO_CONTENT.into_response(),
-        false => error(StatusCode::NOT_FOUND, "There is no boss by that name here."),
+    match s.crew.roundup_now(&agent).await {
+        Some(RoundupNow::Asked | RoundupNow::Nothing(_)) => StatusCode::NO_CONTENT.into_response(),
+        Some(RoundupNow::Unasked(why)) => error(StatusCode::SERVICE_UNAVAILABLE, why),
+        None => error(StatusCode::NOT_FOUND, "There is no boss by that name here."),
     }
 }
 

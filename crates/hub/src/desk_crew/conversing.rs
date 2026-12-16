@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeliveryKind;
 use workforce_common::oversight::{Level, Runtime, Scope};
-use workforce_desk::crew::By;
+use workforce_desk::crew::{By, RoundupNow};
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
 use workforce_desk::line::{Delivery, LineMessage, Wait};
 use workforce_desk::model::Origin;
@@ -32,6 +32,8 @@ use super::refusal::{Refusal, Refused};
 use super::tools::{Bound, CrewTool, Prepared};
 use super::CrewHub;
 use crate::boss::deliver::{self, Word};
+use crate::boss::roundup::Asked;
+use crate::boss::runner::Hands;
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 use crate::boss::{newer_word, person, slack};
@@ -954,6 +956,7 @@ impl CrewHub {
         match made_in {
             MadeIn::Conversation(c) => {
                 self.notice(c, about, dedupe, told(&s.text)).await;
+                self.settle_held(c, &format!("card:{}", s.id)).await;
             }
             MadeIn::Link { link, shown } => {
                 self.notice_link(link, about, dedupe, told(&shown)).await
@@ -974,16 +977,17 @@ impl CrewHub {
     }
 
     /// Tells the conversation of the boss `agent`, when it runs as one, of
-    /// the person's doing elsewhere. Only when one person has a running
-    /// conversation with it here: what they do on Desk's buttons doesn't say
-    /// whose it is, so with two it is told to neither.
+    /// the person's doing elsewhere: which conversation was told. Only when
+    /// one person has a running conversation with it here: what they do on
+    /// Desk's buttons doesn't say whose it is, so with two it is told to
+    /// neither.
     pub(crate) async fn notice_conversing(
         &self,
         agent: &str,
         about: Option<String>,
         dedupe: String,
         text: String,
-    ) -> Result<(), Untold> {
+    ) -> Result<Uuid, Untold> {
         let bosses = self.state.boss.as_ref().ok_or(Untold::Unreached)?;
         let running = self.running_with(bosses, agent).await.map_err(|e| {
             tracing::warn!(agent, error = %format!("{e:#}"), "a boss's conversations weren't read: the person's doing isn't told");
@@ -991,11 +995,53 @@ impl CrewHub {
         })?;
         match running.as_slice() {
             [c] => match self.notice(c.id, about, dedupe, text).await {
-                true => Ok(()),
+                true => Ok(c.id),
                 false => Err(Untold::Unreached),
             },
             [] => Err(Untold::Unreached),
             _ => Err(Untold::Whose),
+        }
+    }
+
+    /// The person asks the conversation boss `agent` for its roundup now:
+    /// made in its conversation with them and the boss woken to write it,
+    /// or what they are told when nothing happened since the last, said in
+    /// that conversation too, where an older Desk shows it.
+    pub(crate) async fn roundup_of_conversation(&self, agent: &str) -> RoundupNow {
+        const UNASKED: &str = "Desk couldn't ask for the roundup just now; try again in a moment.";
+        let Some(bosses) = self.bosses() else {
+            return RoundupNow::Unasked(UNASKED.into());
+        };
+        let c = match self.conversing_boss(agent).await {
+            Ok(Some((_, c))) => c,
+            Ok(None) => {
+                return RoundupNow::Unasked(
+                    "Your boss has no conversation with you yet, so there is nothing to round up."
+                        .into(),
+                )
+            }
+            Err(e) => {
+                tracing::warn!(agent, error = %format!("{e:#}"), "a boss's conversation couldn't be read for its roundup now");
+                return RoundupNow::Unasked(UNASKED.into());
+            }
+        };
+        let hands = crate::boss::hands::HubHands::new(&self.me(), bosses.clone());
+        match crate::boss::roundup::asked(bosses, &hands, &c).await {
+            Ok(Asked::Coming) => RoundupNow::Asked,
+            Ok(Asked::Nothing(said)) => {
+                let word = Word {
+                    text: said.clone(),
+                    thread: None,
+                    saying: Saying::Answer,
+                    event: c.latest_turn(),
+                };
+                hands.say(&c, word).await;
+                RoundupNow::Nothing(said)
+            }
+            Err(e) => {
+                tracing::warn!(agent, error = %format!("{e:#}"), "a boss's roundup now couldn't be made");
+                RoundupNow::Unasked(UNASKED.into())
+            }
         }
     }
 

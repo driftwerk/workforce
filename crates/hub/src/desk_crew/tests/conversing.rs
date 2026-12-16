@@ -1570,6 +1570,17 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
                 StatusCode::UNAUTHORIZED,
                 "{bearer:?} reads the work"
             );
+            let (status, _) = ask(
+                "POST",
+                "/api/desk/boss/desk/updates/roundup".into(),
+                bearer.clone(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{bearer:?} asks for a roundup"
+            );
         }
         let (status, _) = ask(
             "GET",
@@ -1580,6 +1591,23 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         assert_eq!(status, StatusCode::NOT_FOUND, "no such boss");
 
         for bearer in [ann_jwt.clone(), ann_desk.clone()] {
+            let (status, read) = ask(
+                "POST",
+                "/api/desk/boss/desk/updates/roundup".into(),
+                Some(bearer.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{read}");
+            assert!(
+                read["nothing"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("Nothing new since ")),
+                "Ann's alone, with nothing in it: {read}"
+            );
+            assert!(
+                store.roundups(bobs.id, 5).await.unwrap().is_empty(),
+                "Bob's is never asked"
+            );
             let (status, read) = ask("GET", state_path(), Some(bearer)).await;
             assert_eq!(status, StatusCode::OK, "{read}");
             assert_eq!(read["runtime"], "conversation");
