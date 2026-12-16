@@ -15,6 +15,7 @@ use workforce_common::session::{
     MessageRole, SessionAttachment, SessionMessage, SessionStore, TranscriptEntry,
 };
 use workforce_common::trust::TrustLevel;
+use workforce_gateway_client::protocol::Attachment;
 
 use super::store::{Conversation, NewNotice, NoticeKind};
 use super::{conversation, notices, Bosses};
@@ -154,7 +155,7 @@ pub(crate) struct Words<'a> {
 /// group elsewhere that a boss here runs. `None` when it isn't such a DM,
 /// or the message is a command or another agent's hand-off, so it runs as
 /// any turn does. Else what the person is answered with when it couldn't be
-/// given.
+/// given. `attachments` are the files it carries, as its client sent them.
 pub(crate) async fn given(
     state: &GatewayState,
     service: &Arc<AgentService>,
@@ -162,10 +163,11 @@ pub(crate) async fn given(
     owner: &str,
     desk: &DeskTurnContext,
     words: Words<'_>,
+    attachments: &[Attachment],
 ) -> Option<Result<(), String>> {
     if !matches!(desk.turn.place, DeskPlace::Dm { .. })
         || desk.turn.is_hand_off()
-        || crate::commands::command_of(words.shown, !words.files.is_empty()).is_some()
+        || crate::commands::command_of(words.shown, !attachments.is_empty()).is_some()
     {
         return None;
     }
@@ -224,6 +226,20 @@ pub(crate) async fn given(
     if desk.turn.edit.is_some() {
         return Some(Err(NO_EDITS.into()));
     }
+    let files: Vec<SessionAttachment> = attachments
+        .iter()
+        .cloned()
+        .map(crate::gateway::session_attachment)
+        .collect();
+    let words = marked(
+        &service.sessions,
+        &c,
+        Words {
+            files: &files,
+            ..words
+        },
+    )
+    .await;
     if let Some(parent) = started {
         let kept = crate::desk_conversations::keep_thread_parent(
             service.sessions.as_ref(),
@@ -233,7 +249,7 @@ pub(crate) async fn given(
             words.shown,
             DeskMark {
                 noticed: true,
-                ..crate::desk_conversations::parent_mark(Vec::new())
+                ..crate::desk_conversations::parent_mark(words.mark.files.clone())
             },
         );
         if let Err(e) = kept {
@@ -241,25 +257,16 @@ pub(crate) async fn given(
             return Some(Err(UNKEPT.into()));
         }
     }
-    Some(spoke(here, &bosses, &service.sessions, &c, words).await)
+    Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
 }
 
-/// Gives the person's `words` to `c`, which its boss runs as one
-/// conversation ([`take`]), their files on their mark as any message's are,
-/// their go-on lifting what holds it back the first time they are kept when
-/// its boss is of this hub's Desk (`crew`): else what they are answered
-/// with.
-pub(crate) async fn spoke(
-    crew: Option<&CrewHub>,
-    bosses: &Bosses,
+/// `words` with their files on their mark, as any message's are: those of
+/// the store of `c`'s boss that its person may read, by reference.
+pub(crate) async fn marked<'a>(
     sessions: &Arc<dyn SessionStore>,
     c: &Conversation,
-    words: Words<'_>,
-) -> Result<(), String> {
-    if let Some(crew) = crew {
-        crew.dm_sent(&c.key.agent);
-    }
-    let said = words.text;
+    words: Words<'a>,
+) -> Words<'a> {
     let files = crate::desk_attachments::carried(
         Arc::clone(sessions),
         &c.key.agent,
@@ -267,14 +274,31 @@ pub(crate) async fn spoke(
         Some(words.files),
     )
     .await;
-    let words = Words {
+    Words {
         mark: DeskMark {
             files,
             ..words.mark
         },
         ..words
-    };
-    let new = take(bosses, sessions.as_ref(), c, words).await.map_err(|e| {
+    }
+}
+
+/// Gives the person's `words` to `c`, which its boss runs as one
+/// conversation ([`take`]), their go-on lifting what holds it back the first
+/// time they are kept when its boss is of this hub's Desk (`crew`): else
+/// what they are answered with.
+pub(crate) async fn spoke(
+    crew: Option<&CrewHub>,
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    words: Words<'_>,
+) -> Result<(), String> {
+    if let Some(crew) = crew {
+        crew.dm_sent(&c.key.agent);
+    }
+    let said = words.text;
+    let new = take(bosses, sessions, c, words).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
     })?;
@@ -344,6 +368,16 @@ pub(super) fn row_id(conversation: Uuid, id: &str) -> String {
     Uuid::new_v5(&conversation, id.as_bytes()).to_string()
 }
 
+/// Whether `c`'s DM keeps the person's words `id` already.
+pub(crate) fn kept(sessions: &dyn SessionStore, c: &Conversation, id: &str) -> bool {
+    let row = row_id(c.id, id);
+    sessions
+        .get(&c.id.to_string())
+        .ok()
+        .flatten()
+        .is_some_and(|dm| dm.messages.iter().any(|m| m.id == row))
+}
+
 /// The thread of the DM the person's words whose notice is keyed `dedupe`
 /// were said in, if any.
 pub(crate) fn thread_of(dedupe: &str) -> Option<String> {
@@ -380,11 +414,29 @@ fn attached(files: &[SessionAttachment]) -> Option<String> {
     (!files.is_empty()).then(|| {
         let named = files
             .iter()
-            .map(|f| format!("{:?} ({})", f.filename, f.mime_type))
+            .map(|f| {
+                let name = crate::desk_attachments::safe_filename(&f.filename);
+                format!("{name:?} ({})", media_type(&f.mime_type))
+            })
             .collect::<Vec<_>>()
             .join(", ");
         format!("They attached, for view_attachment to open by name: {named}.")
     })
+}
+
+/// `mime` as a boss is told it: a media type, or that it has none it can
+/// name.
+fn media_type(mime: &str) -> &str {
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-".contains(c))
+    };
+    match mime.split_once('/') {
+        Some((kind, sub)) if token(kind) && token(sub) => mime,
+        _ => "unknown type",
+    }
 }
 
 /// `entry`, the message of the DM a thread is on, as its replies' notices

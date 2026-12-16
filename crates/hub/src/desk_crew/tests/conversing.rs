@@ -1148,6 +1148,31 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
             json!({ "text": "Two tickets: the login fix and the docs." }),
         )
         .await;
+        let shot = {
+            let thread = dm_thread_channel(&Uuid::new_v4().to_string());
+            let mut descriptor = workforce_agent::artifacts::ArtifactDescriptor::from_context(
+                workforce_agent::attachments::SESSION_UPLOAD_PRODUCER,
+                workforce_agent::artifacts::ContentType::OctetStream,
+                "desk",
+            )
+            .with_file_meta("shot.png", "image/png");
+            descriptor.user_id = Some(PERSON.into());
+            descriptor.session_id = Some(thread);
+            crate::desk_attachments::tests::store()
+                .write(
+                    "desk",
+                    descriptor,
+                    workforce_agent::artifacts::ArtifactBody::Bytes(b"\x89PNG".to_vec()),
+                )
+                .unwrap()
+                .id
+        };
+        let attached = [workforce_gateway_client::protocol::Attachment {
+            filename: "shot.png".into(),
+            mime_type: "image/png".into(),
+            artifact_id: Some(shot.as_str().into()),
+            ..Default::default()
+        }];
         let give = |parent: Uuid, message: Uuid, starts_thread: bool| {
             let channel = dm_thread_channel(&parent.to_string());
             let thread = overseer
@@ -1178,6 +1203,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     PERSON,
                     &context,
                     words,
+                    &attached,
                 )
                 .await
             }
@@ -1197,12 +1223,24 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
         assert_eq!(kept.len(), 1, "kept once in the DM, as the thread's parent");
         let mark = kept[0].desk.as_ref().unwrap();
         assert!(mark.starts_thread && !kept[0].is_replayed(), "{mark:?}");
+        assert_eq!(
+            mark.files
+                .iter()
+                .map(|f| (f.filename.as_str(), f.artifact_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("shot.png", shot.as_str())],
+            "its file shown on it in the DM"
+        );
         let channel = dm_thread_channel(&parent);
         let notices = store
             .person_words(c.id, chrono::Utc::now() - chrono::Duration::days(1))
             .await
             .unwrap();
         assert_eq!(notices.len(), 1, "given once: {notices:?}");
+        assert!(
+            notices[0].notice.text.contains(r#""shot.png" (image/png)"#),
+            "given with its file: {notices:?}"
+        );
         let answered = eventually("its answer in the thread", async || {
             overseer
                 .sessions
@@ -1396,6 +1434,7 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     via: Via::Desk,
                     files: &[],
                 },
+                &[],
             )
         };
         let backs = || async {

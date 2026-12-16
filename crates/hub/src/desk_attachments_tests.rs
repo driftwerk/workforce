@@ -95,7 +95,7 @@ fn limits_come_from_desk_config() {
 
 /// The process-wide artifact store, which the first caller installs for
 /// good; agents keep their writes apart.
-fn store() -> Arc<dyn ArtifactStore> {
+pub(crate) fn store() -> Arc<dyn ArtifactStore> {
     static DIR: std::sync::LazyLock<tempfile::TempDir> = std::sync::LazyLock::new(|| {
         let dir = tempfile::TempDir::new().expect("tempdir");
         workforce_agent::artifacts::set_global_store(
@@ -1342,6 +1342,37 @@ async fn with_the_desk_store_on_kept_files_win_with_no_duplicates() {
         assert_eq!(unique.len(), ids.len(), "{ids:?}");
     })
     .await;
+}
+
+/// Files a channel gave inline are kept in the agent's store as its
+/// person's, by reference; one held there already stays as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_s_inline_files_are_kept_by_reference_as_their_person_s() {
+    let store = store();
+    let held = SessionAttachment::from_artifact("big.mp4", "video/mp4", "held");
+    let kept = by_reference(
+        "scout",
+        "alice",
+        vec![
+            SessionAttachment::from_bytes("shot.png", "image/png", &png(1, 1)),
+            SessionAttachment::from_bytes("notes.txt", "text/plain", b"cut at 0:13"),
+            held.clone(),
+        ],
+    )
+    .await;
+    assert_eq!(kept[2], held);
+    for (a, bytes) in kept[..2].iter().zip([png(1, 1), b"cut at 0:13".to_vec()]) {
+        assert!(a.data.is_empty(), "{a:?}");
+        let id = ArtifactId::parse(a.artifact_id.as_deref().unwrap()).unwrap();
+        let descriptor = store.metadata("scout", &id).unwrap().unwrap();
+        assert!(
+            workforce_agent::attachments::attached_by(&descriptor, Some("alice"), None).is_ok()
+        );
+        assert_eq!(
+            store.read("scout", &id).unwrap().into_bytes().unwrap(),
+            bytes
+        );
+    }
 }
 
 /// A boss's one conversation on its DM takes in the person's words in the

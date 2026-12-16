@@ -1431,7 +1431,7 @@ impl SlackSurface {
         }
 
         let mut descriptor = workforce_agent::artifacts::ArtifactDescriptor::from_context(
-            "channel.download",
+            workforce_agent::attachments::CHANNEL_DOWNLOAD_PRODUCER,
             workforce_agent::artifacts::ContentType::OctetStream,
             agent_id.to_string(),
         )
@@ -2113,6 +2113,12 @@ fn oversized_note(name: &str, mime: &str, size: u64, cap: u64) -> String {
 /// silent drop reads to the user as the agent ignoring their upload.
 fn note_attachment(note: &str) -> SessionAttachment {
     SessionAttachment::from_bytes(ATTACHMENT_NOTE_FILENAME, "text/plain", note.as_bytes())
+}
+
+/// The reason given in place of a file that couldn't be downloaded, when
+/// `a` is one ([`note_attachment`]).
+pub fn skipped_note(a: &SessionAttachment) -> Option<&str> {
+    (a.filename == ATTACHMENT_NOTE_FILENAME && a.artifact_id.is_none()).then_some(a.data.as_str())
 }
 
 /// Note for a file Slack lists without a downloadable copy: hidden by the

@@ -3849,6 +3849,7 @@ mod uplink_tests {
                         via: Via::Desk,
                         files: &[],
                     },
+                    &[],
                 )
                 .await
             }
@@ -3970,7 +3971,7 @@ mod uplink_tests {
         };
         let session = c.id.to_string();
         let owner = sam.id.to_string();
-        let given = given(&hub.fx.state, &allan, &session, &owner, &turn, words).await;
+        let given = given(&hub.fx.state, &allan, &session, &owner, &turn, words, &[]).await;
         assert_eq!(
             given,
             Some(Ok(())),
