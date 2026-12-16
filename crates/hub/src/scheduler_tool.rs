@@ -12,8 +12,10 @@ use crate::hub_core::schedules::{
     EditRefused, JobEdit, JobPayload, RecurringCost, Schedule, ScheduledJob, SessionMode,
     PINNED_COST,
 };
+use crate::reminder_tool::alarm_of;
 use crate::scheduler::{schedule_mutable_by, schedule_visible_to, Scheduler};
 use crate::user_config::current_identity_id;
+use workforce_core::alarm::Alarm;
 
 /// Opaque refusal for a mutate/read op on a job the caller doesn't own. Used
 /// identically for "not found" and "owned by someone else" so the agent (and a
@@ -138,12 +140,15 @@ struct SchedulerInput {
     /// estimate for this creation.
     #[serde(default)]
     confirmed: Option<bool>,
+    /// How its answers ring in Desk, in place of the person's defaults.
+    #[serde(default)]
+    alarm: Option<serde_json::Value>,
 }
 
 use crate::cost_forecast::round2;
 
 /// Who a save through the tool is made as: the caller in scope.
-fn editor() -> String {
+pub(crate) fn editor() -> String {
     current_identity_id().unwrap_or_else(|| crate::scheduler::UNIDENTIFIED_EDITOR.to_string())
 }
 
@@ -216,6 +221,7 @@ fn job_summary(job: &ScheduledJob) -> serde_json::Value {
         // "why did my 8am summary stop reaching Slack?" is
         // answerable without reading the job store.
         "deliver_to": job.deliver_to,
+        "alarm": job.alarm,
     })
 }
 
@@ -433,7 +439,8 @@ impl Tool for SchedulerTool {
                 "confirmed": {
                     "type": "boolean",
                     "description": "Set true ONLY after the user explicitly approved the needs_confirmation reply returned by a previous create or update attempt."
-                }
+                },
+                "alarm": Alarm::input_schema()
             },
             "required": ["action"]
         })
@@ -464,7 +471,7 @@ impl Tool for SchedulerTool {
 }
 
 impl SchedulerTool {
-    async fn handle_create(&self, input: SchedulerInput, start: Instant) -> Result<ToolResult> {
+    async fn handle_create(&self, mut input: SchedulerInput, start: Instant) -> Result<ToolResult> {
         let schedule = schedule_of(&input);
         let message = match input.message {
             Some(m) if !m.is_empty() => m,
@@ -474,6 +481,10 @@ impl SchedulerTool {
                     start.elapsed().as_millis() as u64,
                 ));
             }
+        };
+        let alarm = match alarm_of(input.alarm.take()) {
+            Ok(alarm) => alarm.unwrap_or_default(),
+            Err(e) => return Ok(ToolResult::failure(e, start.elapsed().as_millis() as u64)),
         };
 
         let name = input
@@ -616,11 +627,12 @@ impl SchedulerTool {
 
         let job_id = match self
             .scheduler
-            .add_job_with_desc(
+            .add_alarmed_job(
                 &name,
                 input.description.as_deref(),
                 schedule.clone(),
                 payload,
+                alarm,
             )
             .await
         {
@@ -673,6 +685,7 @@ impl SchedulerTool {
                 "max_runs": job.as_ref().and_then(|j| j.max_runs),
                 "budget_usd": job.as_ref().and_then(|j| j.budget_usd),
                 "expires_at": job.as_ref().and_then(|j| j.expires_at).map(|t| t.to_rfc3339()),
+                "alarm": job.as_ref().map(|j| &j.alarm),
                 "estimated_per_day_usd": estimate
                     .as_ref()
                     .filter(|_| plan_estimate.is_none())
@@ -714,7 +727,7 @@ impl SchedulerTool {
     /// cost more (a session of its own, a faster schedule over the
     /// confirmation threshold) is a cost the user approves first, as on
     /// create.
-    async fn handle_update(&self, input: SchedulerInput, start: Instant) -> Result<ToolResult> {
+    async fn handle_update(&self, mut input: SchedulerInput, start: Instant) -> Result<ToolResult> {
         let elapsed = || start.elapsed().as_millis() as u64;
         let Some(job_id) = input.job_id.clone().filter(|id| !id.is_empty()) else {
             return Ok(ToolResult::failure(
@@ -725,6 +738,10 @@ impl SchedulerTool {
         let job = match self.job_if_mutable(&job_id).await {
             Ok(job) => job,
             Err(denied) => return Ok(denied),
+        };
+        let alarm = match alarm_of(input.alarm.take()) {
+            Ok(alarm) => alarm,
+            Err(e) => return Ok(ToolResult::failure(e, elapsed())),
         };
         let schedule = match schedule_of(&input) {
             Ok(schedule) => schedule,
@@ -772,6 +789,7 @@ impl SchedulerTool {
             session: input.context,
             tools: input.tools,
             plan_hourly_limit: input.plan_limit_percent_per_hour,
+            alarm,
             confirmed: input.confirmed == Some(true),
         };
         Ok(
@@ -1392,6 +1410,53 @@ mod tests {
         .await;
         assert!(!too_fast.success);
         assert!(too_fast.error.unwrap_or_default().contains("minimum"));
+    }
+
+    #[tokio::test]
+    async fn a_job_created_or_updated_with_an_alarm_keeps_it_and_a_bad_one_is_refused() {
+        use workforce_core::alarm::AlarmSound;
+        let sched = test_scheduler().await;
+        let tool = SchedulerTool::new(Arc::clone(&sched));
+        let made = create(
+            &tool,
+            "user-1",
+            serde_json::json!({"action": "create", "name": "once", "message": "check the build",
+                               "in_time": "2m", "alarm": {"position": "top_left"}}),
+        )
+        .await;
+        assert!(made.success, "{:?}", made.error);
+        assert_eq!(
+            made.output["alarm"],
+            serde_json::json!({"position": "top_left"})
+        );
+        let id = made.output["job_id"].as_str().unwrap().to_string();
+
+        let updated = create(
+            &tool,
+            "user-1",
+            serde_json::json!({"action": "update", "job_id": id, "alarm": {"sound": "silent"}}),
+        )
+        .await;
+        assert!(updated.success, "{:?}", updated.error);
+        let alarm = sched.get_job(&id).await.unwrap().alarm;
+        assert_eq!(
+            (alarm.position, alarm.sound),
+            (None, Some(AlarmSound::Silent)),
+            "an update sets the whole alarm"
+        );
+
+        let refused = create(
+            &tool,
+            "user-1",
+            serde_json::json!({"action": "update", "job_id": id, "alarm": {"snoozes": 99}}),
+        )
+        .await;
+        assert!(!refused.success);
+        assert!(refused.error.unwrap().contains("'snoozes'"));
+        assert_eq!(
+            sched.get_job(&id).await.unwrap().alarm.sound,
+            Some(AlarmSound::Silent)
+        );
     }
 
     #[tokio::test]

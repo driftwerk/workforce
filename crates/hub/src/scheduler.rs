@@ -22,6 +22,15 @@ pub use crate::hub_core::schedules::{
 };
 use crate::serve::AgentService;
 use workforce_common::channels::desk::DeliveryKind;
+use workforce_core::alarm::Alarm;
+
+use crate::desk_surface::Delivery;
+
+/// `text`, a firing of `job`, delivered as `kind` to ring on Desk as the
+/// job sets.
+fn fired(job: &ScheduledJob, kind: DeliveryKind, text: impl Into<String>) -> Delivery {
+    Delivery::fired(kind, text, job.desk_alarm())
+}
 
 /// The Slack channel `job` names for its result, if it names one.
 fn named_channel(job: &ScheduledJob) -> Option<&str> {
@@ -420,17 +429,32 @@ impl Scheduler {
         schedule: Schedule,
         payload: JobPayload,
     ) -> Result<String, String> {
+        self.add_alarmed_job(name, description, schedule, payload, Alarm::default())
+            .await
+    }
+
+    /// [`Self::add_job_with_desc`], its firings ringing on Desk as `alarm`
+    /// sets.
+    pub async fn add_alarmed_job(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        schedule: Schedule,
+        payload: JobPayload,
+        alarm: Alarm,
+    ) -> Result<String, String> {
         self.add_job_reporting(
             name,
             description,
             schedule,
             payload,
             crate::desk_surface::origin(),
+            alarm,
         )
         .await
     }
 
-    /// [`Self::add_job_with_desc`], reporting to `deliver_to`.
+    /// [`Self::add_alarmed_job`], reporting to `deliver_to`.
     async fn add_job_reporting(
         &self,
         name: &str,
@@ -438,6 +462,7 @@ impl Scheduler {
         schedule: Schedule,
         payload: JobPayload,
         deliver_to: Option<DeliveryTarget>,
+        alarm: Alarm,
     ) -> Result<String, String> {
         let creator = creator_of(
             Payer::classify(crate::user_config::current_identity_id().as_deref()),
@@ -451,6 +476,7 @@ impl Scheduler {
             creator,
             None,
             deliver_to,
+            alarm,
         )
         .await
     }
@@ -475,6 +501,7 @@ impl Scheduler {
             creator_identity_id,
             visibility,
             crate::desk_surface::origin(),
+            Alarm::default(),
         )
         .await
     }
@@ -505,6 +532,7 @@ impl Scheduler {
         creator_identity_id: Option<String>,
         visibility: Option<String>,
         deliver_to: Option<DeliveryTarget>,
+        alarm: Alarm,
     ) -> Result<String, String> {
         let now = Utc::now();
         // Owned jobs (a human or agent principal created them) are floored;
@@ -541,6 +569,7 @@ impl Scheduler {
             paused_by_plan: false,
             plan_resumed_at: None,
             plan_hourly_limit: None,
+            alarm,
         };
 
         if let Some(why) = personal_refusal(&job) {
@@ -596,7 +625,7 @@ impl Scheduler {
             return Ok(existing.id.clone());
         }
         drop(jobs);
-        self.add_job_reporting(name, description, schedule, payload, None)
+        self.add_job_reporting(name, description, schedule, payload, None, Alarm::default())
             .await
     }
 
@@ -654,7 +683,7 @@ impl Scheduler {
             return Ok(id);
         }
         drop(jobs);
-        self.add_job_reporting(name, description, schedule, payload, None)
+        self.add_job_reporting(name, description, schedule, payload, None, Alarm::default())
             .await
     }
 
@@ -711,6 +740,7 @@ impl Scheduler {
                     paused_by_plan: false,
                     plan_resumed_at: None,
                     plan_hourly_limit: None,
+                    alarm: Default::default(),
                 };
                 info!(job_id = %kept.id, key, "Hub job added");
                 jobs.push(kept.clone());
@@ -921,6 +951,9 @@ impl Scheduler {
                 "unknown visibility '{other}': use '{VISIBILITY_PRIVATE}' or '{VISIBILITY_GLOBAL}'"
             ))
             }
+        }
+        if let Some(alarm) = &edit.alarm {
+            alarm.check()?;
         }
         if (edit.session.is_some() || edit.tools.is_some())
             && !matches!(job.payload, JobPayload::AgentTurn { .. })
@@ -1688,7 +1721,10 @@ impl Scheduler {
     /// their Slack DM.
     async fn tell_owner(&self, job: &ScheduledJob, text: &str) {
         if desk_targeted(job) {
-            if !self.deliver_via_desk(job, DeliveryKind::Job, text).await {
+            if !self
+                .deliver_via_desk(job, Delivery::text(DeliveryKind::Job, text))
+                .await
+            {
                 warn!(job_id = %job.id, "Telling the job's owner in Desk failed");
             }
             return;
@@ -1837,18 +1873,11 @@ impl Scheduler {
     /// owner's. `true` once it is saved there: Desk drains it whenever it
     /// connects, so Desk being closed is no failure. `false` for a job made
     /// elsewhere, or when the conversation could not be written.
-    async fn deliver_via_desk(&self, job: &ScheduledJob, kind: DeliveryKind, text: &str) -> bool {
+    async fn deliver_via_desk(&self, job: &ScheduledJob, delivery: Delivery) -> bool {
         let (Some(target), Some(owner)) = (desk_target(job), job.owner()) else {
             return false;
         };
-        match crate::desk_surface::deliver(
-            &self.service(),
-            owner,
-            target,
-            crate::desk_surface::Delivery::text(kind, text),
-        )
-        .await
-        {
+        match crate::desk_surface::deliver(&self.service(), owner, target, delivery).await {
             Ok(delivered) => {
                 info!(
                     job_id = %job.id,
@@ -2122,7 +2151,10 @@ impl Scheduler {
                 // One made in Desk is delivered there, or retried: never to
                 // a Slack DM it was not asked from.
                 let delivered = match desk_targeted(job) {
-                    true => self.deliver_via_desk(job, DeliveryKind::Job, text).await,
+                    true => {
+                        self.deliver_via_desk(job, fired(job, DeliveryKind::Job, text))
+                            .await
+                    }
                     false => {
                         self.deliver_system_event_to_slack(
                             job,
@@ -2460,7 +2492,7 @@ impl Scheduler {
                         let mut delivered = !agent_owns_delivery
                             && (self.deliver_via_voice(job, &response).await
                                 || self
-                                    .deliver_via_desk(job, DeliveryKind::Job, &response)
+                                    .deliver_via_desk(job, fired(job, DeliveryKind::Job, &response))
                                     .await);
 
                         // Send the agent's final text to the job's destination —
@@ -2526,8 +2558,11 @@ impl Scheduler {
                     || self
                         .deliver_via_desk(
                             job,
-                            DeliveryKind::Reminder,
-                            &format!("\u{1f514} Reminder: {text}"),
+                            fired(
+                                job,
+                                DeliveryKind::Reminder,
+                                format!("\u{1f514} Reminder: {text}"),
+                            ),
                         )
                         .await
                     || self.deliver_via_slack_dm(job, user_id, text).await;
@@ -5688,6 +5723,7 @@ mod tests {
             paused_by_plan: false,
             plan_resumed_at: None,
             plan_hourly_limit: None,
+            alarm: Default::default(),
         };
 
         let json = serde_json::to_string(&job).unwrap();
@@ -5738,6 +5774,7 @@ mod tests {
             paused_by_plan: false,
             plan_resumed_at: None,
             plan_hourly_limit: None,
+            alarm: Default::default(),
         }
     }
 
@@ -7048,6 +7085,101 @@ mod tests {
             "a Desk job that could not be delivered is retried, not counted delivered"
         );
         assert!(slack.sent().is_empty());
+    }
+
+    /// A reminder's and a job's firing ring on Desk as each sets; what the
+    /// scheduler tells the owner about a job never rings.
+    #[tokio::test]
+    async fn a_firing_rings_on_desk_as_its_job_sets_and_a_note_to_the_owner_does_not() {
+        use workforce_core::alarm::{AlarmPosition, AlarmSound, DeskAlarm};
+        let sched = test_scheduler().await;
+        let scope = desk_thread();
+        let id = add_job_on_desk(&sched, Some("user-A"), scope.clone(), reminder_payload()).await;
+        let alarm = Alarm {
+            position: Some(AlarmPosition::Center),
+            sound: Some(AlarmSound::ToneThenVoice),
+            repeat_minutes: Some(5),
+            snoozes: Some(3),
+            ..Alarm::default()
+        };
+        let edit = JobEdit {
+            alarm: Some(alarm.clone()),
+            ..JobEdit::default()
+        };
+        sched
+            .update_job(&id, edit, "user-A")
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(sched.run_job_now(&id).await.unwrap().delivered);
+        let last_mark = || {
+            sched
+                .service()
+                .sessions
+                .find(&scope.target.channel, "user-A")
+                .unwrap()
+                .unwrap()
+                .messages
+                .last()
+                .and_then(|m| m.desk.clone())
+                .unwrap()
+        };
+        assert_eq!(
+            last_mark().alarm,
+            Some(DeskAlarm {
+                name: "from desk".into(),
+                alarm,
+            })
+        );
+
+        sched
+            .tell_owner(&sched.get_job(&id).await.unwrap(), "stopped as a runaway")
+            .await;
+        let told = last_mark();
+        assert_eq!((told.delivery, told.alarm), (Some(DeliveryKind::Job), None));
+    }
+
+    #[tokio::test]
+    async fn an_alarm_a_desk_could_not_ring_is_refused_and_the_job_kept_as_it_was() {
+        let sched = test_scheduler().await;
+        let id = add_job_on_desk(&sched, Some("user-A"), desk_thread(), reminder_payload()).await;
+        let edit = JobEdit {
+            alarm: Some(Alarm {
+                repeat_minutes: Some(600),
+                ..Alarm::default()
+            }),
+            ..JobEdit::default()
+        };
+
+        assert_eq!(edit.fields(), ["alarm"], "a shared store merges it alone");
+        let refused = sched.update_job(&id, edit, "user-A").await.unwrap_err();
+
+        assert!(refused.to_string().contains("repeat_minutes"), "{refused}");
+        assert_eq!(sched.get_job(&id).await.unwrap().alarm, Alarm::default());
+    }
+
+    #[test]
+    fn an_alarm_defaults_on_legacy_rows_and_round_trips() {
+        let legacy = serde_json::json!({
+            "id": "legacy-3",
+            "name": "legacy",
+            "schedule": { "kind": "every", "every_secs": 300 },
+            "payload": { "kind": "reminder", "text": "stretch", "user_id": "user-A" },
+            "enabled": true,
+            "created_at": "2026-08-13T15:00:18Z",
+            "last_run": null,
+            "next_run": null,
+            "run_count": 1
+        });
+        let mut job: ScheduledJob = serde_json::from_value(legacy).unwrap();
+        assert_eq!(job.alarm, Alarm::default());
+
+        job.alarm.snooze_minutes = Some(10);
+        let stored = serde_json::to_value(&job).unwrap();
+        assert_eq!(stored["alarm"], serde_json::json!({"snooze_minutes": 10}));
+        let back: ScheduledJob = serde_json::from_value(stored).unwrap();
+        assert_eq!(back.alarm, job.alarm);
     }
 
     /// The new field must not break pre-upgrade rows — `load_jobs` drops the

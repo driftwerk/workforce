@@ -13,6 +13,7 @@ use workforce_common::channels::desk::{
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
 };
+use workforce_core::alarm::DeskAlarm;
 
 use crate::desk_attachments::{into_desk_conversation, DeskConversation, StagedFile};
 use crate::serve::AgentService;
@@ -55,6 +56,8 @@ pub(crate) struct Delivery {
     pub turn: Option<String>,
     /// The card it puts before the person ([`DeskMark::card`]).
     pub card: Option<DeskCard>,
+    /// How it rings, as a reminder's or job's firing ([`DeskMark::alarm`]).
+    pub alarm: Option<DeskAlarm>,
 }
 
 impl Delivery {
@@ -67,6 +70,15 @@ impl Delivery {
             told: false,
             turn: None,
             card: None,
+            alarm: None,
+        }
+    }
+
+    /// `text`, a reminder's or job's firing, which rings as `alarm` sets.
+    pub(crate) fn fired(kind: DeliveryKind, text: impl Into<String>, alarm: DeskAlarm) -> Self {
+        Self {
+            alarm: Some(alarm),
+            ..Self::text(kind, text)
         }
     }
 
@@ -207,6 +219,7 @@ pub(crate) async fn deliver_as<'a>(
             told: delivery.told,
             turn: delivery.turn,
             card: delivery.card,
+            alarm: delivery.alarm,
             ..target.place.mark()
         }),
     };

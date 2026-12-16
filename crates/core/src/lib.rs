@@ -1,4 +1,5 @@
 pub mod access;
+pub mod alarm;
 pub mod budget;
 pub mod code_citation;
 pub mod computer;
