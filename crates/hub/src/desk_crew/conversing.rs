@@ -1006,8 +1006,8 @@ impl CrewHub {
     /// The person asks the conversation boss `agent` for its roundup now:
     /// made in its conversation with them and the boss woken to write it,
     /// or what they are told when nothing happened since the last, said in
-    /// that conversation too when `in_dm`.
-    pub(crate) async fn roundup_of_conversation(&self, agent: &str, in_dm: bool) -> RoundupNow {
+    /// that conversation too, where an older Desk shows it.
+    pub(crate) async fn roundup_of_conversation(&self, agent: &str) -> RoundupNow {
         const UNASKED: &str = "Desk couldn't ask for the roundup just now; try again in a moment.";
         let Some(bosses) = self.bosses() else {
             return RoundupNow::Unasked(UNASKED.into());
@@ -1029,15 +1029,13 @@ impl CrewHub {
         match crate::boss::roundup::asked(bosses, &hands, &c).await {
             Ok(Asked::Coming) => RoundupNow::Asked,
             Ok(Asked::Nothing(said)) => {
-                if in_dm {
-                    let word = Word {
-                        text: said.clone(),
-                        thread: None,
-                        saying: Saying::Answer,
-                        event: c.latest_turn(),
-                    };
-                    hands.say(&c, word).await;
-                }
+                let word = Word {
+                    text: said.clone(),
+                    thread: None,
+                    saying: Saying::Answer,
+                    event: c.latest_turn(),
+                };
+                hands.say(&c, word).await;
                 RoundupNow::Nothing(said)
             }
             Err(e) => {

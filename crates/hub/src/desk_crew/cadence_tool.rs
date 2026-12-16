@@ -252,21 +252,12 @@ impl CrewHub {
         match (now, changes.is_empty()) {
             (false, _) => self.keep_cadence(b, &changes).await,
             (true, false) => Err("Ask for the roundup now on its own, once the cadence is changed: nothing was changed.".into()),
-            (true, true) => {
-                let agent = b.service.agent_id.as_str();
-                let asked = match self.runs_classic(agent) {
-                    true => Crew::roundup_now(self, agent).await,
-                    false => Some(self.roundup_of_conversation(agent, false).await),
-                };
-                match asked {
-                    Some(RoundupNow::Asked) => Ok(json!("Asked: the roundup comes now.")),
-                    Some(RoundupNow::Nothing(said)) => {
-                        Ok(json!(format!("{said} Tell the person so in one line.")))
-                    }
-                    Some(RoundupNow::Unasked(why)) => Err(why),
-                    None => Err("You oversee nothing here, so there is no roundup to send.".into()),
-                }
-            }
+            (true, true) => match Crew::roundup_now(self, b.service.agent_id.as_str()).await {
+                Some(RoundupNow::Asked) => Ok(json!("Asked: the roundup comes now.")),
+                Some(RoundupNow::Nothing(said)) => Ok(json!(said)),
+                Some(RoundupNow::Unasked(why)) => Err(why),
+                None => Err("You oversee nothing here, so there is no roundup to send.".into()),
+            },
         }
     }
 

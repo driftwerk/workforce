@@ -2148,7 +2148,7 @@ impl Crew for CrewHub {
     async fn roundup_now(&self, agent: &str) -> Option<RoundupNow> {
         self.overseer_named(agent)?;
         if !self.runs_classic(agent) {
-            return Some(self.roundup_of_conversation(agent, true).await);
+            return Some(self.roundup_of_conversation(agent).await);
         }
         self.roundup_asked.lock().insert(agent.to_string());
         self.update_poke.notify_one();

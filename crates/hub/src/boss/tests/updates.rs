@@ -539,23 +539,10 @@ async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_sessi
             .unwrap();
         kept.earlier(c.id, std::time::Duration::from_secs(30 * 60))
             .await;
-        let now = store.now().await.unwrap();
-        let notice = NewNotice {
-            conversation: c.id,
-            kind: NoticeKind::Roundup,
-            source: "hub".into(),
-            about: None,
-            dedupe: "roundup:late".into(),
-            text: "[Roundup due]".into(),
-            at: now,
-        };
-        store
-            .open_roundup(c.id, "late", now - Duration::minutes(15), Some(&notice))
-            .await
-            .unwrap();
+        let late = left_late(&kept, &c).await;
 
         swept_twice(&hub).await;
-        let told = store.roundup_at(c.id, "late").await.unwrap().unwrap();
+        let told = store.roundup_at(c.id, &late).await.unwrap().unwrap();
         assert_eq!(told.state, RoundupState::Told);
         assert!(!told.by_boss, "plainly, by the hub");
         let shards = "A session finished a turn: Rebuilt the shard map.";
@@ -664,21 +651,12 @@ async fn asks_held(
     (hub, c, held)
 }
 
-/// A roundup of `c` left late, which the next sweeps post plainly: the
-/// one its sweep made meanwhile gone already.
-async fn late_roundup(kept: &Kept, c: &Conversation) {
+/// `c`'s roundup still to go, left late so the next sweeps post it
+/// plainly: made here, or the one its sweep made meanwhile, due 15 minutes
+/// ago either way. Its slot.
+async fn left_late(kept: &Kept, c: &Conversation) -> String {
     let store = kept.store.as_ref();
-    store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
-    for due in store.roundups(c.id, 5).await.unwrap() {
-        if let Some(claim) = store.claim_roundup(due.id).await.unwrap() {
-            store
-                .tell_roundup(due.id, claim, "swept", &[])
-                .await
-                .unwrap();
-        }
-    }
-    quiet_since_a_roundup(kept, c).await;
-    let now = store.now().await.unwrap();
+    let due_at = store.now().await.unwrap() - Duration::minutes(15);
     let notice = NewNotice {
         conversation: c.id,
         kind: NoticeKind::Roundup,
@@ -686,12 +664,28 @@ async fn late_roundup(kept: &Kept, c: &Conversation) {
         about: None,
         dedupe: "roundup:late".into(),
         text: "[Roundup due]".into(),
-        at: now,
+        at: due_at,
     };
     store
-        .open_roundup(c.id, "late", now - Duration::minutes(15), Some(&notice))
+        .open_roundup(c.id, "late", due_at, Some(&notice))
         .await
         .unwrap();
+    let client = kept.rows.get().await.unwrap();
+    client
+        .query_one(
+            "UPDATE roundups SET due_at = $2 WHERE conversation = $1 AND state = 'due' \
+             RETURNING slot",
+            &[&c.id, &due_at],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// A roundup of `c` left late, quiet since the one before: its slot.
+async fn late_roundup(kept: &Kept, c: &Conversation) -> String {
+    quiet_since_a_roundup(kept, c).await;
+    left_late(kept, c).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -719,11 +713,11 @@ async fn a_card_held_for_the_roundup_waits_unposted_and_comes_once_up_to_the_per
         })
         .await;
 
-        late_roundup(&kept, &c).await;
+        let late = late_roundup(&kept, &c).await;
         swept_twice(&hub).await;
         assert_eq!(
             kept.store
-                .roundup_at(c.id, "late")
+                .roundup_at(c.id, &late)
                 .await
                 .unwrap()
                 .unwrap()
