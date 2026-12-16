@@ -1409,6 +1409,318 @@ pub(super) async fn slack_threads(store: &dyn BossStore) {
     );
 }
 
+fn held(conversation: Uuid, about: &str, at: DateTime<Utc>) -> Held {
+    Held {
+        id: Uuid::new_v4(),
+        conversation,
+        kind: HeldKind::Finished,
+        keeping: Keeping::Hold,
+        about: Some(about.into()),
+        text: format!("{about} finished"),
+        card: None,
+        at: exact(at),
+        roundup: None,
+        settled_at: None,
+    }
+}
+
+fn roundup_notice(conversation: Uuid, slot: &str) -> NewNotice {
+    notice(
+        conversation,
+        NoticeKind::Roundup,
+        &format!("roundup:{slot}"),
+    )
+}
+
+pub(super) async fn update_settings(store: &dyn BossStore) {
+    let c = conversation(store, &unique("the-person"), "main").await.id;
+    assert_eq!(store.update_settings(c).await.unwrap(), None);
+    let quiet: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({ "needs_you": "ask", "roundup": "2h" })).unwrap();
+    let set = store
+        .set_update_settings(c, &quiet, SetBy::Desk)
+        .await
+        .unwrap();
+    assert_eq!((set.settings.clone(), set.updated_by), (quiet, SetBy::Desk));
+    assert_eq!(store.update_settings(c).await.unwrap(), Some(set.clone()));
+
+    let notes: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({ "working_notes": "off" })).unwrap();
+    let changed = store
+        .set_update_settings(c, &notes, SetBy::Chat)
+        .await
+        .unwrap();
+    assert_eq!(changed.settings, notes, "the row is replaced, never merged");
+    assert_eq!(changed.updated_by, SetBy::Chat);
+    assert!(changed.updated_at >= set.updated_at);
+
+    assert!(
+        store
+            .set_update_settings(Uuid::new_v4(), &notes, SetBy::Desk)
+            .await
+            .is_err(),
+        "settings are a conversation's"
+    );
+    assert!(store.drop_update_settings(c).await.unwrap());
+    assert!(
+        !store.drop_update_settings(c).await.unwrap(),
+        "dropped once"
+    );
+    assert_eq!(store.update_settings(c).await.unwrap(), None);
+
+    store
+        .set_update_settings(c, &notes, SetBy::Desk)
+        .await
+        .unwrap();
+    let person = store.conversation(c).await.unwrap().unwrap().key.person;
+    store.forget_person(&person).await.unwrap();
+    assert_eq!(
+        store.update_settings(c).await.unwrap(),
+        None,
+        "gone with its conversation"
+    );
+}
+
+pub(super) async fn holds(store: &dyn BossStore) {
+    let person = unique("the-person");
+    let c = conversation(store, &person, "main").await.id;
+    let other = conversation(store, &person, "group-a").await.id;
+    let now = store.now().await.unwrap();
+    let first = held(c, "session:7f3a", now - minutes(5));
+    let card = Held {
+        kind: HeldKind::NeedsYou,
+        keeping: Keeping::Keep,
+        about: Some("item:42".into()),
+        card: Some(serde_json::json!({ "title": "Which region?", "buttons": ["eu", "us"] })),
+        ..held(c, "item:42", now - minutes(1))
+    };
+    assert!(store.hold(&first).await.unwrap());
+    assert!(!store.hold(&first).await.unwrap(), "one row per id");
+    assert!(store.hold(&card).await.unwrap());
+    assert!(
+        store
+            .hold(&Held {
+                conversation: other,
+                ..first.clone()
+            })
+            .await
+            .is_err(),
+        "an id is never another conversation's"
+    );
+    assert!(store
+        .hold(&held(Uuid::new_v4(), "session:x", now))
+        .await
+        .is_err());
+    assert_eq!(store.held(c).await.unwrap(), [first.clone(), card.clone()]);
+    assert!(store.held(other).await.unwrap().is_empty());
+
+    assert_eq!(store.settle_held(c, "item:42").await.unwrap(), 1);
+    assert_eq!(
+        store.settle_held(c, "item:42").await.unwrap(),
+        0,
+        "settled once"
+    );
+    assert_eq!(store.settle_held(other, "session:7f3a").await.unwrap(), 0);
+    assert_eq!(store.held(c).await.unwrap(), std::slice::from_ref(&first));
+
+    let person_gone = store.conversation(c).await.unwrap().unwrap().key.person;
+    store.forget_person(&person_gone).await.unwrap();
+    assert!(
+        store.hold(&held(c, "session:y", now)).await.is_err(),
+        "gone with its conversation"
+    );
+}
+
+pub(super) async fn roundups(store: &dyn BossStore) {
+    let c = conversation(store, &unique("the-person"), "main").await.id;
+    let other = conversation(store, &unique("the-person"), "main").await.id;
+    let now = exact(store.now().await.unwrap());
+    let (noon_at, two_at) = (now - minutes(180), now - minutes(60));
+    let (noon, two) = (&noon_at.to_rfc3339(), &two_at.to_rfc3339());
+
+    assert!(store
+        .open_roundup(c, noon, noon_at, Some(&roundup_notice(other, noon)))
+        .await
+        .is_err());
+    assert!(store
+        .open_roundup(c, noon, noon_at, Some(&roundup_notice(c, noon)))
+        .await
+        .unwrap());
+    assert!(
+        !store
+            .open_roundup(c, noon, noon_at, Some(&roundup_notice(c, "again")))
+            .await
+            .unwrap(),
+        "one row per slot"
+    );
+    assert_eq!(
+        store
+            .pending(c, 40)
+            .await
+            .unwrap()
+            .iter()
+            .map(|n| n.notice.dedupe.as_str())
+            .collect::<Vec<_>>(),
+        [format!("roundup:{noon}")],
+        "its notice recorded once, with it"
+    );
+    assert!(store
+        .open_roundup(c, "skipped", two_at - minutes(60), None)
+        .await
+        .unwrap());
+    assert_eq!(
+        store.pending(c, 40).await.unwrap().len(),
+        1,
+        "a skipped slot says nothing"
+    );
+    assert!(store
+        .open_roundup(c, two, two_at, Some(&roundup_notice(c, two)))
+        .await
+        .unwrap());
+    let slots = |r: Vec<RoundupSlot>| r.into_iter().map(|r| (r.slot, r.state)).collect::<Vec<_>>();
+    assert_eq!(
+        slots(store.roundups(c, 10).await.unwrap()),
+        [
+            (two.clone(), RoundupState::Due),
+            ("skipped".to_string(), RoundupState::Skipped),
+            (noon.clone(), RoundupState::Due),
+        ],
+        "latest due first"
+    );
+    assert_eq!(store.roundups(c, 1).await.unwrap().len(), 1);
+    assert!(store.roundups(other, 10).await.unwrap().is_empty());
+
+    let first = held(c, "session:7f3a", now - minutes(30));
+    let second = held(c, "session:91c2", now - minutes(20));
+    let others = held(other, "session:03bd", now);
+    for h in [&first, &second, &others] {
+        store.hold(h).await.unwrap();
+    }
+    let noon_slot = store.roundup_at(c, noon).await.unwrap().unwrap();
+    assert_eq!(store.roundup_at(other, noon).await.unwrap(), None);
+    assert!(
+        !store
+            .tell_roundup(noon_slot.id, Some(now), "row-x", &[])
+            .await
+            .unwrap(),
+        "no replica's claim on a due roundup"
+    );
+    assert!(store
+        .tell_roundup(noon_slot.id, None, "row-noon", &[first.id, others.id])
+        .await
+        .unwrap());
+    assert!(
+        !store
+            .tell_roundup(noon_slot.id, None, "row-y", &[])
+            .await
+            .unwrap(),
+        "told once"
+    );
+    let told = store.roundup_at(c, noon).await.unwrap().unwrap();
+    assert_eq!(told.state, RoundupState::Told);
+    assert_eq!(told.row_id.as_deref(), Some("row-noon"));
+    assert!(told.by_boss && told.told_at.is_some());
+    assert_eq!(store.held(c).await.unwrap(), std::slice::from_ref(&second));
+    assert_eq!(
+        store.held(other).await.unwrap(),
+        std::slice::from_ref(&others),
+        "another conversation's row is never folded"
+    );
+
+    let claimed = store
+        .claim_roundups(two_at + minutes(10), now - minutes(10), 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1, "{claimed:?}");
+    let posting = &claimed[0];
+    assert_eq!(
+        (posting.slot.as_str(), posting.state),
+        (two.as_str(), RoundupState::Posting)
+    );
+    let claim = posting.claimed_at.expect("claimed");
+    assert!(
+        store
+            .claim_roundups(two_at + minutes(10), claim - minutes(1), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a claim that holds is never taken again"
+    );
+    assert!(
+        !store
+            .tell_roundup(posting.id, None, "row-boss", &[])
+            .await
+            .unwrap(),
+        "the boss is too late once a replica posts it"
+    );
+    let retaken = store
+        .claim_roundups(two_at + minutes(10), claim + minutes(1), 10)
+        .await
+        .unwrap();
+    assert_eq!(retaken.len(), 1, "a lapsed claim is taken again");
+    let again = retaken[0].claimed_at.expect("claimed again");
+    assert!(
+        !store
+            .tell_roundup(posting.id, Some(claim), "row-lapsed", &[second.id])
+            .await
+            .unwrap(),
+        "a lapsed claim tells nothing"
+    );
+    let answered = held(c, "item:9", now);
+    store.hold(&answered).await.unwrap();
+    store.settle_held(c, "item:9").await.unwrap();
+    assert!(store
+        .tell_roundup(
+            posting.id,
+            Some(again),
+            "row-two",
+            &[second.id, answered.id]
+        )
+        .await
+        .unwrap());
+    let plain = store.roundup_at(c, two).await.unwrap().unwrap();
+    assert_eq!((plain.state, plain.by_boss), (RoundupState::Told, false));
+    assert!(store.held(c).await.unwrap().is_empty());
+
+    let open = held(c, "session:open", now - minutes(60 * 24 * 40));
+    store.hold(&open).await.unwrap();
+    assert!(store
+        .open_roundup(c, "now:1", now, Some(&roundup_notice(c, "now:1")))
+        .await
+        .unwrap());
+    assert_eq!(
+        store.prune(now + minutes(1)).await.unwrap(),
+        6,
+        "three roundups told or skipped, the two rows folded into them, the one settled"
+    );
+    assert_eq!(
+        slots(store.roundups(c, 10).await.unwrap()),
+        [("now:1".to_string(), RoundupState::Due)],
+        "told and skipped roundups go, a due one stays"
+    );
+    assert_eq!(
+        store.held(c).await.unwrap(),
+        std::slice::from_ref(&open),
+        "an open row is never pruned"
+    );
+    assert!(
+        store
+            .tell_roundup(noon_slot.id, None, "row-z", &[])
+            .await
+            .is_ok_and(|t| !t),
+        "nothing left to tell"
+    );
+
+    let person = store.conversation(c).await.unwrap().unwrap().key.person;
+    store.forget_person(&person).await.unwrap();
+    assert_eq!(
+        store.roundup_at(c, "now:1").await.unwrap(),
+        None,
+        "gone with its conversation"
+    );
+    assert!(store.held(c).await.unwrap().is_empty());
+}
+
 mod memory {
     use super::*;
 
@@ -1433,7 +1745,10 @@ mod memory {
         tally,
         running_sessions,
         stops,
-        slack_threads
+        slack_threads,
+        update_settings,
+        holds,
+        roundups
     );
 }
 
@@ -1522,7 +1837,10 @@ mod postgres {
         tally,
         running_sessions,
         stops,
-        slack_threads
+        slack_threads,
+        update_settings,
+        holds,
+        roundups
     );
 
     const ROUNDS: usize = 20;
@@ -1699,6 +2017,94 @@ mod postgres {
                     let told = notice(c, NoticeKind::WatchEnd, &w.id.to_string());
                     a.end_watch(w.id, "done", &told).await.unwrap();
                 }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_make_each_roundup_once_and_post_each_late_one_once() {
+        on_postgres(|a, b, _, _| async move {
+            let c = conversation(&*a, &unique("the-person"), "main").await.id;
+            let now = exact(a.now().await.unwrap());
+            let slots: Arc<Vec<(String, DateTime<Utc>)>> = Arc::new(
+                (0..ROUNDS)
+                    .map(|round| {
+                        let due_at = now - minutes(i64::try_from(ROUNDS - round).unwrap());
+                        (due_at.to_rfc3339(), due_at)
+                    })
+                    .collect(),
+            );
+            let made = raced(&a, &b, {
+                let slots = Arc::clone(&slots);
+                move |store, round| {
+                    let (slot, due_at) = slots[round].clone();
+                    async move {
+                        let told = roundup_notice(c, &slot);
+                        store
+                            .open_roundup(c, &slot, due_at, Some(&told))
+                            .await
+                            .unwrap()
+                            .then_some(())
+                    }
+                }
+            })
+            .await;
+            assert!(once_each(&made), "each slot is made by one replica");
+            assert_eq!(
+                a.pending(c, ROUNDS * 2).await.unwrap().len(),
+                ROUNDS,
+                "one notice per slot"
+            );
+
+            let claimed = raced(&a, &b, move |store, _| async move {
+                store
+                    .claim_roundups(now, now - minutes(10), 1)
+                    .await
+                    .unwrap()
+                    .pop()
+                    .map(|r| r.id)
+            })
+            .await;
+            let ids: Vec<Uuid> = claimed.iter().flatten().flatten().copied().collect();
+            assert_eq!(ids.len(), ROUNDS, "every late roundup is claimed");
+            assert_eq!(
+                ids.iter().collect::<HashSet<_>>().len(),
+                ROUNDS,
+                "each by one replica"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_boss_and_a_replica_never_both_tell_one_roundup() {
+        on_postgres(|a, b, _, _| async move {
+            let c = conversation(&*a, &unique("the-person"), "main").await.id;
+            let now = exact(a.now().await.unwrap());
+            for round in 0..ROUNDS {
+                let slot = format!("now:{round}");
+                assert!(a
+                    .open_roundup(c, &slot, now - minutes(20), Some(&roundup_notice(c, &slot)))
+                    .await
+                    .unwrap());
+                let id = a.roundup_at(c, &slot).await.unwrap().unwrap().id;
+                let (told, claimed) = tokio::join!(
+                    tokio::spawn({
+                        let a = Arc::clone(&a);
+                        async move { a.tell_roundup(id, None, "row-boss", &[]).await.unwrap() }
+                    }),
+                    tokio::spawn({
+                        let b = Arc::clone(&b);
+                        async move { b.claim_roundups(now, now - minutes(10), 1).await.unwrap() }
+                    })
+                );
+                let claimed = claimed.expect("replica b").iter().any(|r| r.id == id);
+                assert_ne!(
+                    told.expect("replica a"),
+                    claimed,
+                    "round {round}: one taker"
+                );
             }
         })
         .await;

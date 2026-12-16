@@ -13,9 +13,10 @@ use workforce_postgres::{
 };
 
 use super::{
-    owned_by, BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
-    NoticeState, Opened, Pause, PauseWhy, Pausing, SlackThread, Tally, Transcript, Watch,
-    WatchKind, WorkItem,
+    owned_by, BossStore, Conversation, Held, HeldKind, Holder, ItemKind, ItemState, Keeping,
+    NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
+    RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WatchKind,
+    WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -311,6 +312,48 @@ fn slack_thread_of(row: &Row) -> Result<SlackThread> {
         channel: row.try_get("channel")?,
         ts: row.try_get("ts")?,
         claimed_at: row.try_get("claimed_at")?,
+    })
+}
+
+fn update_settings_of(row: &Row) -> Result<UpdateSettings> {
+    let settings = match row.try_get::<_, serde_json::Value>("settings")? {
+        serde_json::Value::Object(map) => map,
+        other => return Err(eyre!("update settings must be an object, not {other}")),
+    };
+    Ok(UpdateSettings {
+        conversation: row.try_get("conversation")?,
+        settings,
+        updated_at: row.try_get("updated_at")?,
+        updated_by: SetBy::parse(row.try_get("updated_by")?)?,
+    })
+}
+
+fn held_of(row: &Row) -> Result<Held> {
+    Ok(Held {
+        id: row.try_get("id")?,
+        conversation: row.try_get("conversation")?,
+        kind: HeldKind::parse(row.try_get("kind")?)?,
+        keeping: Keeping::parse(row.try_get("keeping")?)?,
+        about: row.try_get("about")?,
+        text: row.try_get("text")?,
+        card: row.try_get("card")?,
+        at: row.try_get("at")?,
+        roundup: row.try_get("roundup")?,
+        settled_at: row.try_get("settled_at")?,
+    })
+}
+
+fn roundup_of(row: &Row) -> Result<RoundupSlot> {
+    Ok(RoundupSlot {
+        id: row.try_get("id")?,
+        conversation: row.try_get("conversation")?,
+        slot: row.try_get("slot")?,
+        state: RoundupState::parse(row.try_get("state")?)?,
+        due_at: row.try_get("due_at")?,
+        claimed_at: row.try_get("claimed_at")?,
+        told_at: row.try_get("told_at")?,
+        row_id: row.try_get("row_id")?,
+        by_boss: row.try_get("by_boss")?,
     })
 }
 
@@ -838,6 +881,13 @@ impl BossStore for PostgresBossStore {
                  WHERE state = 'done' AND done_at < $1 ORDER BY done_at LIMIT $2)",
             "DELETE FROM watches WHERE id IN (SELECT id FROM watches \
                  WHERE ended_at < $1 ORDER BY ended_at LIMIT $2)",
+            "DELETE FROM held WHERE id IN (SELECT held.id FROM held \
+                 JOIN roundups ON roundups.id = held.roundup \
+                 WHERE roundups.state = 'told' AND roundups.due_at < $1 LIMIT $2)",
+            "DELETE FROM roundups WHERE id IN (SELECT id FROM roundups \
+                 WHERE state IN ('told', 'skipped') AND due_at < $1 ORDER BY due_at LIMIT $2)",
+            "DELETE FROM held WHERE id IN (SELECT id FROM held \
+                 WHERE settled_at < $1 ORDER BY settled_at LIMIT $2)",
         ] {
             loop {
                 let batch = self.changed(sql, &[&before, &PRUNE_BATCH]).await?;
@@ -1253,6 +1303,205 @@ impl BossStore for PostgresBossStore {
             transcript_of,
         )
         .await
+    }
+
+    async fn update_settings(&self, conversation: Uuid) -> Result<Option<UpdateSettings>> {
+        self.first(
+            "SELECT * FROM update_settings WHERE conversation = $1",
+            &[&conversation],
+            update_settings_of,
+        )
+        .await
+    }
+
+    async fn set_update_settings(
+        &self,
+        conversation: Uuid,
+        settings: &serde_json::Map<String, serde_json::Value>,
+        by: SetBy,
+    ) -> Result<UpdateSettings> {
+        let settings = serde_json::Value::Object(settings.clone());
+        update_settings_of(
+            &self
+                .one(
+                    conversation,
+                    "INSERT INTO update_settings (conversation, settings, updated_by) \
+                     SELECT id, $2, $3 FROM conversations WHERE id = $1 \
+                     ON CONFLICT (conversation) DO UPDATE SET settings = EXCLUDED.settings, \
+                         updated_by = EXCLUDED.updated_by, updated_at = now() \
+                     RETURNING *",
+                    &[&conversation, &settings, &by.as_str()],
+                )
+                .await?,
+        )
+    }
+
+    async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool> {
+        Ok(self
+            .changed(
+                "DELETE FROM update_settings WHERE conversation = $1",
+                &[&conversation],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn hold(&self, held: &Held) -> Result<bool> {
+        let client = self.pool.get().await?;
+        let kept = client
+            .execute(
+                "INSERT INTO held (id, conversation, kind, keeping, about, text, card, at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
+                &[
+                    &held.id,
+                    &held.conversation,
+                    &held.kind.as_str(),
+                    &held.keeping.as_str(),
+                    &held.about,
+                    &held.text,
+                    &held.card,
+                    &held.at,
+                ],
+            )
+            .await?
+            == 1;
+        if !kept {
+            let there: Uuid = client
+                .query_one("SELECT conversation FROM held WHERE id = $1", &[&held.id])
+                .await?
+                .try_get(0)?;
+            owned_by(there, held.conversation, |c| *c)?;
+        }
+        Ok(kept)
+    }
+
+    async fn held(&self, conversation: Uuid) -> Result<Vec<Held>> {
+        self.many(
+            "SELECT * FROM held \
+             WHERE conversation = $1 AND roundup IS NULL AND settled_at IS NULL \
+             ORDER BY at, id",
+            &[&conversation],
+            held_of,
+        )
+        .await
+    }
+
+    async fn settle_held(&self, conversation: Uuid, about: &str) -> Result<u64> {
+        self.changed(
+            "UPDATE held SET settled_at = now() \
+             WHERE conversation = $1 AND about = $2 AND roundup IS NULL AND settled_at IS NULL",
+            &[&conversation, &about],
+        )
+        .await
+    }
+
+    async fn open_roundup(
+        &self,
+        conversation: Uuid,
+        slot: &str,
+        due_at: DateTime<Utc>,
+        notice: Option<&NewNotice>,
+    ) -> Result<bool> {
+        if notice.is_some_and(|n| n.conversation != conversation) {
+            return Err(eyre!("roundup {slot}'s notice is for another conversation"));
+        }
+        let state = match notice {
+            Some(_) => RoundupState::Due,
+            None => RoundupState::Skipped,
+        };
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let made = tx
+            .execute(
+                "INSERT INTO roundups (id, conversation, slot, state, due_at) \
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (conversation, slot) DO NOTHING",
+                &[
+                    &Uuid::new_v4(),
+                    &conversation,
+                    &slot,
+                    &state.as_str(),
+                    &due_at,
+                ],
+            )
+            .await?
+            == 1;
+        if made {
+            if let Some(notice) = notice {
+                record_in(&*tx, notice).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(made)
+    }
+
+    async fn roundup_at(&self, conversation: Uuid, slot: &str) -> Result<Option<RoundupSlot>> {
+        self.first(
+            "SELECT * FROM roundups WHERE conversation = $1 AND slot = $2",
+            &[&conversation, &slot],
+            roundup_of,
+        )
+        .await
+    }
+
+    async fn roundups(&self, conversation: Uuid, limit: usize) -> Result<Vec<RoundupSlot>> {
+        self.many(
+            "SELECT * FROM roundups WHERE conversation = $1 ORDER BY due_at DESC, id LIMIT $2",
+            &[&conversation, &self::limit(limit)],
+            roundup_of,
+        )
+        .await
+    }
+
+    async fn claim_roundups(
+        &self,
+        due_before: DateTime<Utc>,
+        lapsed_before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<RoundupSlot>> {
+        self.many(
+            "UPDATE roundups SET state = 'posting', claimed_at = now() \
+             WHERE id IN (SELECT id FROM roundups \
+                 WHERE (state = 'due' AND due_at < $1) \
+                    OR (state = 'posting' AND claimed_at < $2) \
+                 ORDER BY due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
+             RETURNING *",
+            &[&due_before, &lapsed_before, &self::limit(limit)],
+            roundup_of,
+        )
+        .await
+    }
+
+    async fn tell_roundup(
+        &self,
+        id: Uuid,
+        claim: Option<DateTime<Utc>>,
+        row_id: &str,
+        folded: &[Uuid],
+    ) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let Some(told) = tx
+            .query_opt(
+                "UPDATE roundups SET state = 'told', told_at = now(), row_id = $3, \
+                     by_boss = $2::timestamptz IS NULL \
+                 WHERE id = $1 AND ($2::timestamptz IS NULL AND state = 'due' \
+                     OR state = 'posting' AND claimed_at = $2) \
+                 RETURNING conversation",
+                &[&id, &claim, &row_id],
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let conversation: Uuid = told.try_get(0)?;
+        tx.execute(
+            "UPDATE held SET roundup = $1 \
+             WHERE conversation = $2 AND id = ANY($3) AND roundup IS NULL AND settled_at IS NULL",
+            &[&id, &conversation, &folded],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn slack_thread(&self, conversation: Uuid) -> Result<Option<SlackThread>> {
