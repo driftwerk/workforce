@@ -5,7 +5,9 @@ description: >-
   default 100 connections: tests run in parallel, each on a database of its
   own. fsync is off, which is fine for a server that lives as long as the
   job. DDL is logged, so a job can tell from `docker logs <name>` that its
-  tests made their databases.
+  tests made their databases. The image is Docker's official one, pulled
+  from its public mirror on AWS, which doesn't turn away runners' anonymous
+  pulls as Docker Hub does.
 inputs:
   name:
     description: The container's name.
@@ -24,7 +26,7 @@ runs:
         set -euo pipefail
         docker run -d --name "$NAME" --network host \
           -e POSTGRES_USER="$PG_USER" -e POSTGRES_PASSWORD="$PG_USER" -e POSTGRES_DB=postgres \
-          postgres:17 -c max_connections=1000 -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
+          public.ecr.aws/docker/library/postgres:17 -c max_connections=1000 -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
           -c log_statement=ddl
         for _ in $(seq 1 60); do
           docker exec "$NAME" pg_isready -U "$PG_USER" && ready=1 && break

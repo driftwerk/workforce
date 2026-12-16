@@ -38,8 +38,10 @@ env:
   WEAVIATE_VERSION: "1.28.4"
   WEAVIATE_SHA256: 0892f23d1802872ddca3a7c489fe9eab17c76de3dc1058d21d51d3f741aa9a18
   # The NATS the `postgres` job's cross-replica tests run against, as
-  # Driftwerk's prod runs it (infra configs/prod/docker-compose.yml).
-  NATS_IMAGE: nats:2.10-alpine
+  # Driftwerk's prod runs it (infra configs/prod/docker-compose.yml): the
+  # official image from its public mirror on AWS, which doesn't turn away
+  # runners' anonymous pulls as Docker Hub does.
+  NATS_IMAGE: public.ecr.aws/docker/library/nats:2.10-alpine
 
 jobs:
   # A change outside end-user-docs/ is code and runs the full gate; a
@@ -579,7 +581,7 @@ jobs:
         leg: [crates, hub]
     services:
       postgres:
-        image: postgres:17
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_USER: vellev
           POSTGRES_PASSWORD: vellev
