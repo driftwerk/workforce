@@ -563,6 +563,15 @@ async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_sessi
         assert_eq!(posted.len(), 1, "once, with the quiet session's line");
         assert!(posted[0].content.contains(merged), "and what was held");
         assert!(
+            store
+                .pending(c.id, 40)
+                .await
+                .unwrap()
+                .iter()
+                .all(|n| n.notice.dedupe != "roundup:late"),
+            "its notice is done with it, so the boss isn't given it once back"
+        );
+        assert!(
             store.held(c.id).await.unwrap().is_empty(),
             "the kept routine thing is folded in too"
         );
