@@ -1106,7 +1106,7 @@ impl BossStore for MemoryBossStore {
                 RoundupState::Told | RoundupState::Skipped => false,
             })
             .collect();
-        late.sort_by_key(|r| r.due_at);
+        late.sort_by_key(|r| (r.due_at, r.id));
         Ok(late
             .into_iter()
             .take(limit)

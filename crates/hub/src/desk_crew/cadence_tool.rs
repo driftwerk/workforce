@@ -48,14 +48,7 @@ pub(super) fn changes(input: &Value) -> Result<Vec<(&'static str, toml_edit::Val
     if let Some(p) = input["preset"].as_str() {
         let c = Cadence::preset(p.trim())
             .ok_or_else(|| format!("preset must be one of {}.", PRESETS.join(", ")))?;
-        out.extend(
-            Cadence::ROWS
-                .into_iter()
-                .zip(c.rows())
-                .map(|((k, _), r)| (k, r.as_str().into())),
-        );
-        out.push(("roundup", c.roundup.as_str().into()));
-        out.push(("working_notes", c.working_notes.as_str().into()));
+        out.extend(c.preset_keys().map(|(k, v)| (k, v.into())));
     }
     for key in Cadence::KEYS {
         let Some(v) = input.get(key).filter(|v| !v.is_null()) else {
@@ -126,15 +119,20 @@ fn table_in<'t>(
         .ok_or_else(|| format!("[{key}] in its config.toml isn't a table, so nothing was changed."))
 }
 
-/// `c` said in plain words, as the card's summary says it.
-pub fn describe(c: &Cadence) -> String {
+/// `c` said in plain words, as the card's summary says it, for a boss
+/// that runs as `runtime`: what needs the person only on asking is Off for
+/// one that runs as one conversation, and right away for any other.
+pub fn describe(c: &Cadence, runtime: Runtime) -> String {
     use workforce_common::oversight::{Decided, RoundupEvery, WorkingNotes};
-    let off = c.needs_you == Route::Ask;
+    let off = c.needs_you == Route::Ask && runtime == Runtime::Conversation;
     let rows: Vec<(&str, Route)> = Cadence::ROWS
         .into_iter()
         .zip(c.rows())
-        .filter(|((k, _), _)| !(off && *k == "needs_you"))
-        .map(|((_, what), r)| (what, r))
+        .filter_map(|((k, what), r)| match (k == "needs_you", r) {
+            (true, Route::Ask) if off => None,
+            (true, Route::Ask) => Some((what, Route::RightAway)),
+            _ => Some((what, r)),
+        })
         .collect();
     let named = |r: Route| -> Vec<&str> {
         rows.iter()
@@ -170,7 +168,10 @@ pub fn describe(c: &Cadence) -> String {
         out.push(format!("Only if you ask: {}", list(ask)));
     }
     if off {
-        out.push("What needs you: off, it waits on the Floor and is counted in the roundup".into());
+        out.push(match c.roundup {
+            RoundupEvery::Never => "What needs you: off, it waits on the Floor".into(),
+            _ => "What needs you: off, it waits on the Floor and is counted in the roundup".into(),
+        });
     }
     out.push(format!(
         "Decisions made without you: {}",
@@ -231,7 +232,7 @@ impl CrewHub {
         if changes.is_empty() {
             return Ok(json!(format!(
                 "Your cadence now: {}",
-                describe(&b.oversight.updates.cadence)
+                describe(&b.oversight.updates.cadence, b.oversight.runtime)
             )));
         }
         // Their word, in their own message this very turn answers: the
@@ -283,7 +284,7 @@ impl CrewHub {
         .map_err(|e| format!("Not changed: {e}."))?;
         Ok(json!(format!(
             "Changed. Your cadence now: {} Tell the person in one line what you changed.",
-            describe(&cadence)
+            describe(&cadence, b.oversight.runtime)
         )))
     }
 }
@@ -314,9 +315,12 @@ mod tests {
         assert_eq!(cadence.quiet_hours, Some(((21, 0), (8, 0))));
         assert!(!cadence.quiet_needs_you);
         assert_eq!(cadence.preset_name(), None, "Balanced but every 2 hours");
-        assert!(describe(&cadence).contains("Roundup every 2 hours: finished work and progress"));
-        assert!(describe(&cadence).contains("Quiet 21:00–08:00;"));
-        assert!(describe(&cadence).ends_with("Working notes: the important ones."));
+        assert!(describe(&cadence, Runtime::Classic)
+            .contains("Roundup every 2 hours: finished work and progress"));
+        assert!(describe(&cadence, Runtime::Classic).contains("Quiet 21:00–08:00;"));
+        assert!(
+            describe(&cadence, Runtime::Classic).ends_with("Working notes: the important ones.")
+        );
 
         let only = changes(&json!({"preset": "roundups_only", "decisions": "all"})).unwrap();
         let (_, c) = apply("", &only).unwrap();
@@ -355,14 +359,14 @@ mod tests {
         assert_eq!(quiet.decisions, Decided::All);
         assert!(quiet.also_to.slack);
         assert_eq!(
-            describe(&quiet),
+            describe(&quiet, Runtime::Conversation),
             "Roundup every 2 hours: what needs you, problems, finished work and the boss stopping; Only if you ask: progress and routine things; Decisions made without you: every one, in the roundup; Quiet 21:00–06:00, except what needs you; Working notes: none."
         );
 
         let (_, off) = apply(&out, &changes(&json!({"needs_you": "ask"})).unwrap()).unwrap();
         assert_eq!(off.needs_you, Route::Ask);
         assert_eq!(off.preset_name(), None, "Custom");
-        let said = describe(&off);
+        let said = describe(&off, Runtime::Conversation);
         assert!(!said.contains("Only if you ask: what needs you"), "{said}");
         assert!(
             said.contains("What needs you: off, it waits on the Floor"),
@@ -378,6 +382,23 @@ mod tests {
             kept.roundup,
             RoundupEvery::Minutes(30),
             "a classic boss's file says Off already: what else it changes is kept"
+        );
+        let classic = describe(&kept, Runtime::Classic);
+        assert!(
+            classic.starts_with("Right away: what needs you, problems and the boss stopping;"),
+            "{classic}"
+        );
+        assert!(!classic.contains("off"), "{classic}");
+        let never = Cadence {
+            roundup: RoundupEvery::Never,
+            finished: Route::Ask,
+            progress: Route::Ask,
+            ..off
+        };
+        assert!(
+            describe(&never, Runtime::Conversation)
+                .contains("What needs you: off, it waits on the Floor;"),
+            "no roundup to count it in"
         );
     }
 }
