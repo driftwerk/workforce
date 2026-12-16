@@ -642,7 +642,10 @@ impl CrewHub {
         match opened {
             Opened::New(i) => {
                 let delivered = self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
-                if let Some(unsent) = delivered.and_then(|d| d.card_unsent(tz)) {
+                if let Some(unsent) = delivered
+                    .filter(|_| !classic)
+                    .and_then(|d| d.card_unsent(tz))
+                {
                     return Ok(json!(format!("Asked, as item {}. {unsent}", i.id)));
                 }
                 let asked = format!("Asked: it is with the person now, as item {}.", i.id);

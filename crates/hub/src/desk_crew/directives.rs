@@ -231,6 +231,12 @@ impl CrewHub {
             }),
             ..Default::default()
         };
+        // One look posts it, however many look at once.
+        if !store.directive_card_claim(YOU, scope).await?
+            || !self.still_full(service, scope).await?
+        {
+            return Ok(());
+        }
         let text = directive::card_text(&v);
         let carded = Carded::Posted {
             kind: DeliveryKind::Notice,
@@ -242,12 +248,6 @@ impl CrewHub {
             .card_waits(service.agent_id.as_str(), &carded)
             .await
             .is_some()
-        {
-            return Ok(());
-        }
-        // One look posts it, however many look at once.
-        if !store.directive_card_claim(YOU, scope).await?
-            || !self.still_full(service, scope).await?
         {
             return Ok(());
         }
@@ -268,6 +268,18 @@ impl CrewHub {
             .await?;
         tracing::info!(agent = %service.agent_id, scope, "a boss at Act fully asked the person's directives");
         Ok(())
+    }
+
+    /// Whether the person is still asked the directives of the boss of
+    /// `scope`: its card made, something unanswered, not told to stop.
+    pub(crate) async fn directives_asked(&self, scope: &str) -> eyre::Result<bool> {
+        let store = self.desk.store();
+        let asking = store.directive_asking(YOU, scope).await?;
+        if asking.full_since.is_none() || asking.stop_asking {
+            return Ok(false);
+        }
+        let (v, _) = store.directive_view(YOU, scope).await?;
+        Ok(!v.open().is_empty())
     }
 
     /// Whether `service` is still set to Act fully, read again after this

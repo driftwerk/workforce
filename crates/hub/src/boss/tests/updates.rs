@@ -735,7 +735,11 @@ async fn a_card_with_needs_you_off_is_never_posted_and_one_answered_meanwhile_is
         late_roundup(&kept, &c).await;
         swept_twice(&hub).await;
         assert_eq!(card_rows(&hub, held.id), 0, "with needs-you off, never");
-        assert!(kept.store.held(c.id).await.unwrap().is_empty());
+        assert_eq!(
+            kept.store.held(c.id).await.unwrap(),
+            [held],
+            "it waits on the Floor, counted in each roundup"
+        );
     })
     .await;
     on_postgres(|pool, kept| async move {
