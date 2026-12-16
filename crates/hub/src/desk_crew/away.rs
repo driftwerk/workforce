@@ -36,6 +36,8 @@ use workforce_desk::update::{
 use workforce_desk::update_store::HeldCard;
 
 use super::{CrewHub, CHECK_IN};
+use crate::boss::deliver::{Carded, Delivered};
+use crate::boss::store::Conversation;
 use crate::serve::AgentService;
 
 /// What the updates' look found of a boss's DM.
@@ -149,24 +151,25 @@ impl CrewHub {
     }
 
     /// Puts a needs-you card (`text`, with `extras`' buttons) in `boss`'s
-    /// DM: at once, or while the person types to it, once they pause or
-    /// send, at most three minutes from when the typing began. A held card
-    /// is kept in Postgres, so a restart still posts it, and it goes only
-    /// while its item (`item_id`) is still open. Whether it went out, or
-    /// will.
+    /// DM as the person's update settings let it: a conversation boss's
+    /// through [`crate::boss::deliver::deliver_card`], a classic boss's held
+    /// to its roundup in Postgres. While the person types to the boss it
+    /// goes once they pause or send, at most three minutes from when the
+    /// typing began, and only while its item (`item_id`) is still open.
+    /// What became of it, unless it went nowhere.
     pub(super) async fn card(
         &self,
         boss: &str,
         item_id: Option<Uuid>,
         text: String,
         extras: Extras,
-    ) -> bool {
-        let Some((_, o)) = self.overseer_named(boss) else {
-            return false;
-        };
-        // The person's cadence: in the quiet hours they want nothing, or
-        // with what needs them for the roundup, it waits until then, kept
-        // as a held card is.
+    ) -> Option<Delivered> {
+        let (_, o) = self.overseer_named(boss)?;
+        if !self.runs_classic(boss) {
+            return self
+                .card_of_conversation(boss, &o, item_id, text, extras)
+                .await;
+        }
         let now = Utc::now();
         let c = o.updates.cadence;
         if let Some(at) = workforce_desk::update_cadence::held_until(&c, now, &self.desk.timezone())
@@ -179,16 +182,83 @@ impl CrewHub {
                 extras,
                 post_by: at,
             };
-            match self.desk.store().card_hold(&card).await {
-                Ok(()) => return true,
+            return match self.desk.store().card_hold(&card).await {
+                Ok(()) => Some(Delivered::Held(Some(at))),
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "keeping a needs-you for the person's cadence failed: it goes now");
-                    return self
-                        .deliver_card(boss, &card.text, &card.extras, None)
-                        .await;
+                    self.deliver_card(boss, &card.text, &card.extras, None)
+                        .await
+                        .then_some(Delivered::Now)
                 }
+            };
+        }
+        self.card_now(boss, item_id, text, extras)
+            .await
+            .then_some(Delivered::Now)
+    }
+
+    /// [`Self::card`] for the conversation boss `boss`, overseeing as `o`:
+    /// weighed in its conversation with the person, or posted now while it
+    /// has none, or when weighing it failed.
+    async fn card_of_conversation(
+        &self,
+        boss: &str,
+        o: &Oversight,
+        item_id: Option<Uuid>,
+        text: String,
+        extras: Extras,
+    ) -> Option<Delivered> {
+        let now = || async {
+            self.card_now(boss, item_id, text.clone(), extras.clone())
+                .await
+                .then_some(Delivered::Now)
+        };
+        let (store, c) = match self.conversing_boss(boss).await {
+            Ok(Some((_, c))) => (self.bosses()?.store.clone(), c),
+            Ok(None) => return now().await,
+            Err(e) => {
+                tracing::warn!(boss, error = %format!("{e:#}"), "a boss's conversation couldn't be read to weigh its card: it goes now");
+                return now().await;
+            }
+        };
+        let carded = Carded::Question {
+            item: item_id,
+            text: text.clone(),
+            extras: Box::new(extras.clone()),
+        };
+        let weighed = crate::boss::deliver::deliver_card(
+            store.as_ref(),
+            &c,
+            &o.updates.cadence,
+            self.desk.timezone(),
+            &carded,
+            || async {
+                now()
+                    .await
+                    .map(drop)
+                    .ok_or_else(|| eyre::eyre!("it went nowhere"))
+            },
+        )
+        .await;
+        match weighed {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!(boss, error = %format!("{e:#}"), "a boss's card couldn't be weighed by the person's settings: it goes now");
+                now().await
             }
         }
+    }
+
+    /// Puts a needs-you card in `boss`'s DM now, or once the person's
+    /// typing to it pauses: a held one kept in Postgres, so a restart still
+    /// posts it. Whether it went out, or will.
+    async fn card_now(
+        &self,
+        boss: &str,
+        item_id: Option<Uuid>,
+        text: String,
+        extras: Extras,
+    ) -> bool {
         let (quiet, cap) = (self.quiet(), self.cap());
         let typing = self
             .dm_typing
@@ -297,6 +367,45 @@ impl CrewHub {
                     .rev()
                     .any(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(request))
             })
+    }
+
+    /// Moves the cards the Desk store holds for `c`'s boss, a conversation
+    /// boss, to `c`'s next roundup in `bosses`: those its cadence held, not
+    /// those waiting only for the person's typing to pause, which go then.
+    /// Each is copied before it is forgotten, so a second look, or another
+    /// replica's, keeps one.
+    pub(crate) async fn move_held_cards(&self, bosses: &crate::boss::Bosses, c: &Conversation) {
+        let store = self.desk.store();
+        let cards = match store.cards_held(&c.key.agent).await {
+            Ok(cards) => cards,
+            Err(e) => {
+                tracing::info!(boss = %c.key.agent, error = %format!("{e:#}"), "a boss's held needs-you couldn't be read to move them to its roundup");
+                return;
+            }
+        };
+        let typing_ends = Utc::now() + self.cap();
+        for card in cards.into_iter().filter(|card| card.post_by > typing_ends) {
+            let carded = Carded::Question {
+                item: card.item_id,
+                text: card.text,
+                extras: Box::new(card.extras),
+            };
+            let kept = crate::boss::deliver::keep_card(
+                bosses.store.as_ref(),
+                c,
+                &carded,
+                card.id,
+                Utc::now(),
+            )
+            .await;
+            let moved = match kept {
+                Ok(()) => store.card_done(card.id).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = moved {
+                tracing::warn!(boss = %c.key.agent, card = %card.id, error = %format!("{e:#}"), "a held needs-you wasn't moved to its boss's roundup: the next look moves it");
+            }
+        }
     }
 
     /// Posts the held cards whose time is past that no wait is left to

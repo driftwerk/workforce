@@ -24,7 +24,7 @@ use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::closing::{BossTurn, Closing, Reply};
-use super::deliver::{self, Word};
+use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, PauseWhy};
 use super::{roundup, work, Bosses};
@@ -102,6 +102,12 @@ pub(crate) trait Hands: Send + Sync {
         text: &str,
         update: &MentionedUpdate,
     ) -> Result<()>;
+    /// Puts `card`, held as `id` for `c`'s roundup, before its person now,
+    /// once however often asked.
+    async fn post_card(&self, c: &Conversation, card: &Carded, id: Uuid) -> Result<()>;
+    /// Whether what `about` names still needs `c`'s person: an item still
+    /// open, a card still unanswered.
+    async fn still_needs(&self, c: &Conversation, about: &str) -> bool;
     /// Compacts `c`'s context ahead of its next turn, now that it is idle,
     /// when it has grown enough to: apart from its turns, which run
     /// meanwhile as ever.

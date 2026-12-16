@@ -471,3 +471,200 @@ async fn a_roundup_with_nothing_to_tell_is_skipped_and_gives_the_boss_nothing() 
     })
     .await;
 }
+
+/// How many of the boss's DM rows are the card held as `id`.
+fn card_rows(hub: &Hub, id: Uuid) -> usize {
+    let id = id.to_string();
+    hub.overseer
+        .sessions
+        .find(DESK_CHANNEL, PERSON)
+        .unwrap()
+        .map_or(0, |dm| {
+            dm.messages
+                .iter()
+                .filter(|m| {
+                    m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(id.as_str())
+                })
+                .count()
+        })
+}
+
+/// The boss asks the person `question` on a notice, under `needs_you`: the
+/// hub, and the card it held.
+async fn asks_held(
+    dir: &Path,
+    pool: PostgresPool,
+    kept: &Kept,
+    needs_you: Route,
+    question: &str,
+) -> (Hub, Conversation, Held) {
+    let cadence = Cadence {
+        needs_you,
+        ..all_day(Cadence::default())
+    };
+    let hub = Hub::start(dir, pool, kept, &written(&cadence)).await;
+    let c = hub.conversation().await;
+    let asked = Telling {
+        notice: NoticeKind::TurnEnd,
+        marker: "Billing fix ready",
+        text: question,
+        kind: Some("ask"),
+    };
+    hub.calls(
+        asked.marker,
+        "crew.ask_person",
+        json!({ "text": asked.text, "kind": asked.kind }),
+    )
+    .await;
+    hub.tell(&c, asked.notice, asked.marker).await;
+    let held = eventually("its card held", async || {
+        kept.store.held(c.id).await.unwrap().into_iter().next()
+    })
+    .await;
+    (hub, c, held)
+}
+
+/// A roundup of `c` left late, which the next sweeps post plainly.
+async fn late_roundup(kept: &Kept, c: &Conversation) {
+    let store = kept.store.as_ref();
+    quiet_since_a_roundup(kept, c).await;
+    let now = store.now().await.unwrap();
+    let notice = NewNotice {
+        conversation: c.id,
+        kind: NoticeKind::Roundup,
+        source: "hub".into(),
+        about: None,
+        dedupe: "roundup:late".into(),
+        text: "[Roundup due]".into(),
+        at: now,
+    };
+    store
+        .open_roundup(c.id, "late", now - Duration::minutes(15), Some(&notice))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_held_for_the_roundup_waits_unposted_and_comes_once_with_it() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let question = "Ship the billing fix today?";
+        let (hub, c, held) = asks_held(dir.path(), pool, &kept, Route::Roundup, question).await;
+        assert_eq!(
+            (
+                held.kind,
+                held.keeping,
+                held.about.as_deref().map(|a| a.starts_with("item:"))
+            ),
+            (HeldKind::NeedsYou, Keeping::Hold, Some(true))
+        );
+        assert!(held.card.is_some(), "kept as it is to be posted");
+        assert!(rows(&hub, question).is_empty(), "nothing in the DM yet");
+        assert!(
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Kept for the person") && b.contains("roundup")),
+            "the boss is told its card waits for the roundup"
+        );
+
+        late_roundup(&kept, &c).await;
+        swept_twice(&hub).await;
+        assert_eq!(
+            kept.store
+                .roundup_at(c.id, "late")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RoundupState::Told
+        );
+        assert_eq!(card_rows(&hub, held.id), 1, "the card comes once with it");
+        assert!(kept.store.held(c.id).await.unwrap().is_empty(), "folded");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_with_needs_you_off_is_never_posted_and_one_answered_meanwhile_is_left_out() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let question = "Rename the staging bucket?";
+        let (hub, c, held) = asks_held(dir.path(), pool, &kept, Route::Ask, question).await;
+        assert_eq!(held.keeping, Keeping::Keep);
+        late_roundup(&kept, &c).await;
+        swept_twice(&hub).await;
+        assert_eq!(card_rows(&hub, held.id), 0, "with needs-you off, never");
+        assert!(kept.store.held(c.id).await.unwrap().is_empty());
+    })
+    .await;
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let question = "Plug in the YubiKey?";
+        let (hub, c, held) = asks_held(dir.path(), pool, &kept, Route::Roundup, question).await;
+        let item: Uuid = held.about.as_deref().unwrap()["item:".len()..]
+            .parse()
+            .unwrap();
+        hub.crew.answer_item(item, "Done").await.unwrap();
+        assert!(
+            kept.store.held(c.id).await.unwrap().is_empty(),
+            "settled once answered"
+        );
+        late_roundup(&kept, &c).await;
+        swept_twice(&hub).await;
+        assert_eq!(card_rows(&hub, held.id), 0, "an answered card isn't posted");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_the_desk_store_held_moves_to_the_roundup_once() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        let desk = hub.d.store();
+        let at_roundup = workforce_desk::update_store::HeldCard {
+            id: Uuid::new_v4(),
+            boss: BOSS.into(),
+            item_id: None,
+            text: "Allow more cheap calls a day?".into(),
+            extras: Default::default(),
+            post_by: Utc::now() + Duration::hours(1),
+        };
+        let while_typing = workforce_desk::update_store::HeldCard {
+            id: Uuid::new_v4(),
+            post_by: Utc::now() + Duration::minutes(1),
+            ..at_roundup.clone()
+        };
+        desk.card_hold(&at_roundup).await.unwrap();
+        desk.card_hold(&while_typing).await.unwrap();
+
+        hub.crew.move_held_cards(&hub.bosses, &c).await;
+        hub.crew.move_held_cards(&hub.bosses, &c).await;
+        let held = kept.store.held(c.id).await.unwrap();
+        assert_eq!(
+            held.iter()
+                .map(|h| (h.id, h.kind, h.keeping))
+                .collect::<Vec<_>>(),
+            [(at_roundup.id, HeldKind::NeedsYou, Keeping::Hold)]
+        );
+        assert_eq!(
+            desk.cards_held(BOSS)
+                .await
+                .unwrap()
+                .iter()
+                .map(|h| h.id)
+                .collect::<Vec<_>>(),
+            [while_typing.id],
+            "the one waiting on the person's typing stays to go at its pause"
+        );
+    })
+    .await;
+}

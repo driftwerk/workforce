@@ -51,6 +51,7 @@ use workforce_desk::Speaker;
 use super::tools::Bound;
 use super::waiting;
 use super::CrewHub;
+use crate::boss::deliver::Delivered;
 
 pub const ASK: &str = "crew.ask_person";
 pub const CLOSE: &str = "crew.close_item";
@@ -638,7 +639,10 @@ impl CrewHub {
         let tz = self.desk.timezone();
         match opened {
             Opened::New(i) => {
-                self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
+                let delivered = self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
+                if let Some(unsent) = delivered.and_then(|d| d.card_unsent(tz)) {
+                    return Ok(json!(format!("Asked, as item {}. {unsent}", i.id)));
+                }
                 let asked = format!("Asked: it is with the person now, as item {}.", i.id);
                 let slack = if classic {
                     None
@@ -1403,17 +1407,18 @@ impl CrewHub {
 
     /// Posts `text` about item `i` in `boss`'s DM, with its buttons (or the
     /// request's, `approvals`), and keeps its extras: at once, never held
-    /// for a check-in. While the person types to the boss it goes once they
-    /// pause or send, at most three minutes on, without holding up the
-    /// caller, and only while `i` is still open. Whether it went out, or
-    /// will.
+    /// for a check-in, but as the person's update settings let it
+    /// ([`Self::card`]). While the person types to the boss it goes once
+    /// they pause or send, at most three minutes on, without holding up the
+    /// caller, and only while `i` is still open. What became of it, unless
+    /// it went nowhere.
     pub(crate) async fn post_item(
         &self,
         boss: &str,
         i: &OpenItem,
         text: String,
         approvals: Vec<MentionedApproval>,
-    ) -> bool {
+    ) -> Option<Delivered> {
         // At Act fully the boss recommends nothing, and offers answers only
         // where it said why it couldn't decide.
         let full = self.acts_fully(boss);
@@ -1585,7 +1590,7 @@ impl CrewHub {
         how: &str,
         text: String,
     ) -> Result<(), ItemRefused> {
-        let Err(untold) = self
+        let untold = match self
             .notice_conversing(
                 &closed.boss,
                 closed.session.map(|s| format!("session:{s}")),
@@ -1593,8 +1598,12 @@ impl CrewHub {
                 text,
             )
             .await
-        else {
-            return Ok(());
+        {
+            Ok(c) => {
+                self.settle_held(c, &format!("item:{}", closed.id)).await;
+                return Ok(());
+            }
+            Err(untold) => untold,
         };
         match self.desk.store().item_reopen(closed.id).await {
             Ok(true) => {}
@@ -2340,7 +2349,11 @@ impl CrewHub {
                 if park {
                     shown.state = OpenState::Parked;
                 }
-                if self.post_item(boss, &shown, text, approvals).await {
+                if self
+                    .post_item(boss, &shown, text, approvals)
+                    .await
+                    .is_some()
+                {
                     if let Err(e) = self.desk.store().item_said(i.id, now, park).await {
                         tracing::warn!(error = %e, "counting a restated item failed");
                     }

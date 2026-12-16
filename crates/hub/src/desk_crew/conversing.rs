@@ -902,6 +902,7 @@ impl CrewHub {
         match made_in {
             MadeIn::Conversation(c) => {
                 self.notice(c, about, dedupe, told(&s.text)).await;
+                self.settle_held(c, &format!("card:{}", s.id)).await;
             }
             MadeIn::Link { link, shown } => {
                 self.notice_link(link, about, dedupe, told(&shown)).await
@@ -922,16 +923,17 @@ impl CrewHub {
     }
 
     /// Tells the conversation of the boss `agent`, when it runs as one, of
-    /// the person's doing elsewhere. Only when one person has a running
-    /// conversation with it here: what they do on Desk's buttons doesn't say
-    /// whose it is, so with two it is told to neither.
+    /// the person's doing elsewhere: which conversation was told. Only when
+    /// one person has a running conversation with it here: what they do on
+    /// Desk's buttons doesn't say whose it is, so with two it is told to
+    /// neither.
     pub(crate) async fn notice_conversing(
         &self,
         agent: &str,
         about: Option<String>,
         dedupe: String,
         text: String,
-    ) -> Result<(), Untold> {
+    ) -> Result<Uuid, Untold> {
         let bosses = self.state.boss.as_ref().ok_or(Untold::Unreached)?;
         let running = self.running_with(bosses, agent).await.map_err(|e| {
             tracing::warn!(agent, error = %format!("{e:#}"), "a boss's conversations weren't read: the person's doing isn't told");
@@ -939,7 +941,7 @@ impl CrewHub {
         })?;
         match running.as_slice() {
             [c] => match self.notice(c.id, about, dedupe, text).await {
-                true => Ok(()),
+                true => Ok(c.id),
                 false => Err(Untold::Unreached),
             },
             [] => Err(Untold::Unreached),

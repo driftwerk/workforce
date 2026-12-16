@@ -165,13 +165,17 @@ impl Hub for DeskHub {
         new.cant_decide = Some(CANT_DECIDE.into());
         match crew.desk().store().item_open(&new).await {
             Ok(Opened::New(i)) => {
-                crew.post_item(
-                    &c.key.agent,
-                    &i,
-                    crate::desk_crew::needs_you(&i),
-                    Vec::new(),
-                )
-                .await;
+                let delivered = crew
+                    .post_item(
+                        &c.key.agent,
+                        &i,
+                        crate::desk_crew::needs_you(&i),
+                        Vec::new(),
+                    )
+                    .await;
+                if delivered != Some(Delivered::Now) {
+                    return;
+                }
                 if let Some(Err(why)) = slack::post(&crew, c, Post::Card(&i)).await {
                     tracing::warn!(conversation = %c.id, why, "a boss's go-on card couldn't be put in its Slack thread");
                 }

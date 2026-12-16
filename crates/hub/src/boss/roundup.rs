@@ -14,6 +14,7 @@ use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::{self as cadence, Roundup, SectionKey};
 use workforce_desk::update_write::{EventKind, Said, SessionLink};
 
+use super::deliver::Carded;
 use super::runner::Hands;
 use super::store::{
     BossStore, Conversation, Held, HeldKind, Keeping, NewNotice, Notice, NoticeKind, RoundupSlot,
@@ -160,6 +161,18 @@ fn weight(kind: EventKind) -> u8 {
     }
 }
 
+/// Whether `h` is a card that needs the person, which the hub puts before
+/// them itself.
+fn carded(h: &Held) -> bool {
+    h.kind == HeldKind::NeedsYou && h.card.is_some()
+}
+
+/// Whether `h` is kept for when the person asks: what needs them never is,
+/// as it waits on the Floor.
+fn asked_for(h: &Held) -> bool {
+    h.keeping == Keeping::Keep && h.kind != HeldKind::NeedsYou
+}
+
 /// The first line of `text`, at most [`LINE_CHARS`].
 fn first_line(text: &str) -> String {
     text.lines()
@@ -182,7 +195,10 @@ pub(crate) fn brief(
 ) -> String {
     let time = |at: DateTime<Utc>| at.with_timezone(&tz).format("%H:%M").to_string();
     let mut sessions: BTreeMap<Option<&str>, Vec<String>> = BTreeMap::new();
-    for h in held.iter().filter(|h| h.keeping == Keeping::Hold) {
+    for h in held
+        .iter()
+        .filter(|h| h.keeping == Keeping::Hold && !carded(h))
+    {
         sessions
             .entry(session_of(h.about.as_deref()))
             .or_default()
@@ -214,7 +230,11 @@ pub(crate) fn brief(
         };
         format!("  {who}: {}", items.join("; "))
     });
-    let kept = held.iter().filter(|h| h.keeping == Keeping::Keep).count();
+    let kept = held.iter().filter(|h| asked_for(h)).count();
+    let waiting = held
+        .iter()
+        .filter(|h| h.keeping == Keeping::Hold && carded(h))
+        .count();
     let since = time(due.since);
     [
         format!("[Roundup due · {} · since {since}]", time(due.at)),
@@ -223,6 +243,9 @@ pub(crate) fn brief(
     .into_iter()
     .chain(lines)
     .chain((kept > 0).then(|| format!("Kept for asking: {kept} (routine)")))
+    .chain((waiting > 0).then(|| {
+        format!("Waiting on the person: {waiting} cards (the hub puts them before the person with your roundup)")
+    }))
     .chain([format!(
         "Write the roundup with crew.tell_person kind: \"roundup\", roundup: \"{}\": text is its \
          headline line, and sessions one line a session saying what happened in plain words, each \
@@ -271,8 +294,10 @@ pub(crate) fn assemble(
     written: Option<&Written>,
     link: &dyn Fn(&str) -> Option<SessionLink>,
 ) -> Assembled {
-    let (holds, kept): (Vec<&Held>, Vec<&Held>) =
-        held.iter().partition(|h| h.keeping == Keeping::Hold);
+    let (holds, kept): (Vec<&Held>, Vec<&Held>) = held
+        .iter()
+        .filter(|h| h.keeping == Keeping::Hold || asked_for(h))
+        .partition(|h| h.keeping == Keeping::Hold);
     let boss_lines = written.map_or(&[][..], |w| w.lines.as_slice());
     let covered: HashSet<&str> = boss_lines
         .iter()
@@ -445,7 +470,7 @@ async fn post(
         .updates(c)
         .ok_or_else(|| eyre!("its boss no longer runs it as one conversation"))?;
     let since = since_of(store, slot, &cadence, &tz).await?;
-    let held = store.held(c.id).await?;
+    let held = still_held(store, hands, c).await?;
     let activity = store.activity(c.id, since, slot.due_at).await?;
     let a = assemble(since, &held, &activity, written, &|s| {
         hands.session_link(c, s)
@@ -463,9 +488,35 @@ async fn post(
     };
     let row = row_id(c.id, &slot.slot);
     hands.post_roundup(c, row, &text, &update).await?;
+    for (h, card) in held
+        .iter()
+        .filter(|h| h.keeping == Keeping::Hold && carded(h))
+        .filter_map(|h| Some((h, Carded::of(h)?)))
+    {
+        hands.post_card(c, &card, h.id).await?;
+    }
     store
         .tell_roundup(slot.id, claim, &row.to_string(), &a.folded)
         .await
+}
+
+/// `c`'s held rows, those whose card the person answered meanwhile, or
+/// that no longer needs them, settled and left out.
+async fn still_held(
+    store: &dyn BossStore,
+    hands: &dyn Hands,
+    c: &Conversation,
+) -> Result<Vec<Held>> {
+    let mut held = Vec::new();
+    for h in store.held(c.id).await? {
+        match h.about.as_deref().filter(|_| h.kind == HeldKind::NeedsYou) {
+            Some(about) if !hands.still_needs(c, about).await => {
+                store.settle_held(c.id, about).await?;
+            }
+            _ => held.push(h),
+        }
+    }
+    Ok(held)
 }
 
 /// Makes each roundup that has come, and posts plainly each its boss left

@@ -287,6 +287,14 @@ impl Hands for Fake {
         Ok(())
     }
 
+    async fn post_card(&self, _: &Conversation, _: &Carded, _: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
+        true
+    }
+
     fn timezone(&self) -> Tz {
         chrono_tz::UTC
     }
