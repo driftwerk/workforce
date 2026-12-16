@@ -18,7 +18,7 @@ use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_write::SessionLink;
 
 use crate::boss::closing::{BossTurn, Reply};
-use crate::boss::deliver::Word;
+use crate::boss::deliver::{Carded, Word};
 use crate::boss::hands::{self, Seat, Turns};
 use crate::boss::limit::Round;
 use crate::boss::runner::{Ended, Hands};
@@ -266,6 +266,20 @@ impl Hands for RemoteHands {
         )
         .await?;
         Ok(())
+    }
+
+    async fn post_card(&self, c: &Conversation, card: &Carded, _: Uuid) -> Result<()> {
+        let (service, _) = self.session(c)?;
+        match card {
+            Carded::Card { card } => super::card(&service, c, card.clone()).await,
+            Carded::Posted { .. } => Err(eyre!(
+                "a served boss's held card is a DM message, which only a boss here makes"
+            )),
+        }
+    }
+
+    async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
+        true
     }
 
     fn timezone(&self) -> Tz {

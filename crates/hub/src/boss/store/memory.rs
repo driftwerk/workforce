@@ -9,9 +9,9 @@ use uuid::Uuid;
 use workforce_common::session::reassigned_channel;
 
 use super::{
-    owned_by, BossStore, Conversation, Held, NewNotice, Notice, NoticeKind, NoticeState, Opened,
-    Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally, Transcript,
-    UpdateSettings, Watch, WorkItem,
+    owned_by, BossStore, Conversation, Held, HeldKind, NewNotice, Notice, NoticeKind, NoticeState,
+    Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally,
+    Transcript, UpdateSettings, Watch, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -997,8 +997,17 @@ impl BossStore for MemoryBossStore {
     async fn hold(&self, held: &Held) -> Result<bool> {
         let mut rows = self.rows.lock();
         rows.conversation(held.conversation)?;
+        let card_waits = held.kind == HeldKind::NeedsYou
+            && held.about.is_some()
+            && rows.held.values().any(|h| {
+                h.conversation == held.conversation
+                    && h.kind == HeldKind::NeedsYou
+                    && h.about == held.about
+                    && h.is_open()
+            });
         match rows.held.get(&held.id) {
             Some(there) => owned_by(there, held.conversation, |h| h.conversation).map(|_| false),
+            None if card_waits => Ok(false),
             None => {
                 rows.held.insert(
                     held.id,

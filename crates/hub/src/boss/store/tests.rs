@@ -1562,8 +1562,36 @@ pub(super) async fn holds(store: &dyn BossStore) {
         .hold(&held(Uuid::new_v4(), "session:x", now))
         .await
         .is_err());
-    assert_eq!(store.held(c).await.unwrap(), [first.clone(), card.clone()]);
-    assert!(store.held(other).await.unwrap().is_empty());
+    let again = Held {
+        id: Uuid::new_v4(),
+        text: "Still: which region?".into(),
+        ..card.clone()
+    };
+    assert!(
+        !store.hold(&again).await.unwrap(),
+        "one open card per thing that needs the person"
+    );
+    let same_session = Held {
+        id: Uuid::new_v4(),
+        at: now - minutes(3),
+        ..first.clone()
+    };
+    assert!(
+        store.hold(&same_session).await.unwrap(),
+        "words are each kept"
+    );
+    assert!(store
+        .hold(&Held {
+            id: Uuid::new_v4(),
+            conversation: other,
+            ..again.clone()
+        })
+        .await
+        .unwrap());
+    assert_eq!(
+        store.held(c).await.unwrap(),
+        [first.clone(), same_session.clone(), card.clone()]
+    );
 
     assert_eq!(store.settle_held(c, "item:42").await.unwrap(), 1);
     assert_eq!(
@@ -1571,8 +1599,13 @@ pub(super) async fn holds(store: &dyn BossStore) {
         0,
         "settled once"
     );
+    assert!(
+        store.hold(&again).await.unwrap(),
+        "once settled, the next is a new one"
+    );
+    assert_eq!(store.settle_held(c, "item:42").await.unwrap(), 1);
     assert_eq!(store.settle_held(other, "session:7f3a").await.unwrap(), 0);
-    assert_eq!(store.held(c).await.unwrap(), std::slice::from_ref(&first));
+    assert_eq!(store.held(c).await.unwrap(), [first.clone(), same_session]);
 
     let person_gone = store.conversation(c).await.unwrap().unwrap().key.person;
     store.forget_person(&person_gone).await.unwrap();

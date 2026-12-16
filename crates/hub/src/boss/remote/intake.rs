@@ -21,6 +21,7 @@ use workforce_common::channels::desk::DeskCard;
 use workforce_desk::boss_outbox::CARD;
 
 use super::ensure;
+use crate::boss::deliver::{Carded, Delivered};
 use crate::boss::store::{Conversation, NewNotice, NoticeKind};
 use crate::boss_links::auth::LiveLink;
 use crate::gateway::GatewayState;
@@ -237,7 +238,7 @@ async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
     };
     let (kind, session) = match &sent.brought {
         Brought::Notice { kind, session } => (*kind, *session),
-        Brought::Card(id) => return shown(state, live, &c, id, sent).await,
+        Brought::Card(id) => return shown(state, bosses, live, &c, id, sent).await,
     };
     match bosses
         .store
@@ -258,11 +259,12 @@ async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
 }
 
 /// Puts the card `id` that `sent` brings, which the engine of `live` made
-/// for the person of `c`, before them once the cadence they gave its boss
-/// lets it through: whether it is there now. One held is left
-/// unacked, for its engine to send again.
+/// for the person of `c`, before them as the update settings they gave its
+/// boss let it, or keeps it for their roundup: whether it is in hand, so
+/// its engine needn't send it again.
 async fn shown(
     state: &GatewayState,
+    bosses: &crate::boss::Bosses,
     live: &LiveLink,
     c: &Conversation,
     id: &str,
@@ -276,16 +278,22 @@ async fn shown(
         id: id.to_string(),
         text: crate::redact::hide_secrets(&sent.text),
     };
-    let held = crate::desk_crew::conversing::cards::held(
+    let carded = Carded::Card { card: card.clone() };
+    let delivered = crate::boss::deliver::deliver_card(
+        bosses.store.as_ref(),
+        c,
         &state.uplinks.oversight.of(&service).updates.cadence,
-        sent.at,
-        &service.config.user_timezone(),
-    );
-    match super::card(&service, c, card, held).await {
-        Ok(true) => true,
-        Ok(false) => {
-            tracing::info!(%link, card = id, "the person's cadence holds an engine's card: it is sent again");
-            false
+        service.config.user_timezone(),
+        &carded,
+        || super::card(&service, c, card),
+    )
+    .await;
+    match delivered {
+        Ok(d) => {
+            if d != Delivered::Now {
+                tracing::info!(%link, card = id, "the person's settings hold an engine's card for their roundup");
+            }
+            true
         }
         Err(e) => {
             tracing::warn!(%link, card = id, error = %format!("{e:#}"), "an engine's card wasn't put before the person: it is sent again");

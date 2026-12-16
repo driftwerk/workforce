@@ -1,5 +1,5 @@
 use chrono::TimeZone;
-use workforce_common::oversight::RoundupEvery;
+use workforce_common::oversight::{RoundupEvery, Route};
 
 use super::*;
 use crate::boss::store::NoticeState;
@@ -184,7 +184,7 @@ fn a_roundup_says_each_line_where_it_matters_most_and_drops_nothing() {
             covers: vec![held_handle(&finished), "a10".into()],
         }],
     };
-    let a = assemble(at(12, 0), &held, &activity, Some(&written), &link);
+    let a = assemble(at(12, 0), &held, 0, &activity, Some(&written), &link);
     assert_eq!(a.headline, "The retry budget is merged.");
     let said: Vec<(SectionKey, Vec<(&str, Option<&str>)>)> = a
         .roundup
@@ -232,7 +232,7 @@ fn a_roundup_says_each_line_where_it_matters_most_and_drops_nothing() {
         "every row it was given is folded, the kept ones too"
     );
 
-    let plain = assemble(at(12, 0), &held, &activity, None, &link);
+    let plain = assemble(at(12, 0), &held, 0, &activity, None, &link);
     assert_eq!(plain.headline, plain.roundup.plain_headline());
     assert_eq!(
         plain.roundup.sections[0].lines[0].headline, "Merged #620.",
@@ -243,13 +243,46 @@ fn a_roundup_says_each_line_where_it_matters_most_and_drops_nothing() {
 #[test]
 fn a_session_that_only_failed_is_worth_knowing() {
     let activity = [notice(4, NoticeKind::Failed, "s1", "The build broke.")];
-    let a = assemble(at(12, 0), &[], &activity, None, &link);
+    let a = assemble(at(12, 0), &[], 0, &activity, None, &link);
     assert_eq!(a.roundup.sections[0].key, SectionKey::WorthKnowing);
     assert_eq!(
         a.roundup.sections[0].lines[0].headline,
         "Ticket 3 failed: The build broke."
     );
     assert!(a.folded.is_empty());
+}
+
+#[test]
+fn a_card_goes_with_the_roundup_however_kept_unless_needs_you_is_off() {
+    let card = |keeping: Keeping, about: &str, text: &str| Held {
+        card: Some(serde_json::json!({ "as": "card" })),
+        ..held(HeldKind::NeedsYou, keeping, Some(about), text)
+    };
+    let cards = vec![
+        card(Keeping::Hold, "item:1", "Ship it?"),
+        card(Keeping::Keep, "card:s-1", "Allow it?"),
+    ];
+
+    let (goes, waiting) = on_floor(&hourly(), cards.clone());
+    assert_eq!((goes.len(), waiting), (2, 0));
+    let a = assemble(at(12, 0), &goes, waiting, &[], None, &link);
+    assert_eq!(a.roundup.sections[0].key, SectionKey::UpToYou);
+    assert_eq!(a.roundup.sections[0].lines.len(), 2);
+    assert_eq!(a.roundup.routine, 0, "a card is never kept for asking");
+    assert_eq!(a.folded, [cards[0].id, cards[1].id]);
+
+    let off = Cadence {
+        needs_you: Route::Ask,
+        ..hourly()
+    };
+    let (goes, waiting) = on_floor(&off, cards);
+    assert!(goes.is_empty());
+    let a = assemble(at(12, 0), &goes, waiting, &[], None, &link);
+    assert_eq!(
+        a.roundup.sections[0].lines[0].headline,
+        "2 things wait on you · on the Floor"
+    );
+    assert!(a.folded.is_empty(), "they stay waiting on the Floor");
 }
 
 #[test]

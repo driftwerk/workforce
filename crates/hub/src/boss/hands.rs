@@ -28,7 +28,7 @@ use workforce_desk::update_write::SessionLink;
 use workforce_nats::chat::ChatProgress;
 
 use super::closing::{BossTurn, Reply};
-use super::deliver::Word;
+use super::deliver::{Carded, Word};
 use super::limit::Round;
 use super::runner::{Ended, Hands};
 use super::store::{Conversation, Notice};
@@ -84,6 +84,7 @@ impl HubHands {
             return Ok(None);
         };
         conversation::readied(crew, &self.bosses, &c).await?;
+        crew.move_held_cards(&self.bosses, &c).await;
         Ok(Some(c))
     }
 
@@ -401,6 +402,20 @@ impl Hands for HubHands {
         )
         .await?;
         Ok(())
+    }
+
+    async fn post_card(&self, c: &Conversation, card: &Carded, id: Uuid) -> Result<()> {
+        let (crew, service, _) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        crew.post_held_card(&service, c, card, id).await
+    }
+
+    async fn still_needs(&self, _: &Conversation, about: &str) -> bool {
+        match self.crew.upgrade() {
+            Some(crew) => crew.still_needs(about).await,
+            None => true,
+        }
     }
 
     async fn say(&self, c: &Conversation, word: Word) {

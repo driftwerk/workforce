@@ -8,9 +8,12 @@ use std::future::Future;
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
 use eyre::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
-use workforce_common::channels::desk::DeliveryKind;
+use workforce_common::channels::desk::{DeliveryKind, DeskCard};
 use workforce_common::oversight::Cadence;
+use workforce_desk::crew::Extras;
 use workforce_desk::update_cadence::{gate, next_roundup, quiet_now, Gate, Saying};
 use workforce_desk::update_write::EventKind;
 
@@ -58,6 +61,22 @@ impl Delivered {
             ),
         }
     }
+
+    /// What the boss is told of a card of its that wasn't put before the
+    /// person now, the roundup's time in `tz`.
+    pub(crate) fn card_unsent(self, tz: Tz) -> Option<String> {
+        match self {
+            Self::Now => None,
+            Self::Held(at) => Some(format!(
+                "Kept for the person: what needs them comes in their {} roundup, as their settings say, and waits on the Floor meanwhile. Carry on with what doesn't need them.",
+                at.map_or("next".into(), |at| at.with_timezone(&tz).format("%H:%M").to_string())
+            )),
+            Self::Kept => Some(
+                "Kept for the person: their settings show what needs them on the Floor only. Carry on with what doesn't need them."
+                    .into(),
+            ),
+        }
+    }
 }
 
 /// How a hub's word about the person's words of `heard_at` is weighed at
@@ -99,6 +118,172 @@ fn held_id(c: Uuid, event: &str, text: &str) -> Uuid {
     Uuid::new_v5(&c, format!("{event}\n{text}").as_bytes())
 }
 
+/// What a word or card is kept as when the person's settings hold it.
+#[derive(Debug, Clone, PartialEq)]
+struct Holding {
+    id: Uuid,
+    about: Option<String>,
+    text: String,
+    card: Option<Value>,
+}
+
+/// Words `text` stand for in what a card is about.
+fn said(text: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, text.as_bytes())
+}
+
+/// A card that needs the person, as it is put before them: at once, or
+/// once its roundup comes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "as", rename_all = "snake_case")]
+pub(crate) enum Carded {
+    /// A message of `kind` in the DM with the buttons of `extras`, about
+    /// `item` while it has one.
+    Posted {
+        kind: DeliveryKind,
+        item: Option<Uuid>,
+        text: String,
+        extras: Box<Extras>,
+    },
+    /// A card of the boss's own, by its id.
+    Card { card: DeskCard },
+}
+
+impl Carded {
+    /// What it puts to the person: its item, the plan, directives,
+    /// question or card it carries, else its words.
+    pub(crate) fn about(&self) -> String {
+        match self {
+            Self::Posted { item: Some(id), .. } => format!("item:{id}"),
+            Self::Posted { text, extras, .. } => extras
+                .plan
+                .as_ref()
+                .map(|p| format!("plan:{}:{}:{}", p.id, p.revision, said(text)))
+                .or_else(|| {
+                    extras
+                        .directives
+                        .as_ref()
+                        .map(|d| format!("directives:{}", d.boss_scope))
+                })
+                .or_else(|| {
+                    extras
+                        .questions
+                        .first()
+                        .map(|q| format!("question:{}", q.message_id))
+                })
+                .or_else(|| extras.suggestions.first().map(|s| format!("card:{}", s.id)))
+                .unwrap_or_else(|| format!("said:{}", said(text))),
+            Self::Card { card } => format!("card:{}", card.id),
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Posted { text, .. } => text,
+            Self::Card { card } => &card.text,
+        }
+    }
+
+    /// The card `held` keeps, if it keeps one.
+    pub(crate) fn of(held: &Held) -> Option<Self> {
+        let card = held.card.clone()?;
+        serde_json::from_value(card)
+            .inspect_err(|e| {
+                tracing::warn!(held = %held.id, error = %e, "a held card couldn't be read: it waits on the Floor only");
+            })
+            .ok()
+    }
+
+    /// What is kept of it while the person's settings hold it: one row
+    /// while one of it waits, however often it is put ([`BossStore::hold`]).
+    fn holding(&self) -> Result<Holding> {
+        let about = self.about();
+        Ok(Holding {
+            id: Uuid::new_v4(),
+            text: self.text().to_string(),
+            card: Some(serde_json::to_value(self)?),
+            about: Some(about),
+        })
+    }
+}
+
+/// How `saying` goes to the person by `cadence` at `now` in `tz`: stamped
+/// to post now, or else what it is held as and how.
+fn weighed(
+    saying: Saying,
+    cadence: &Cadence,
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> std::result::Result<Stamp, (HeldKind, Keeping)> {
+    let Some(kind) = kind_of(saying) else {
+        return Ok(Stamp::ANSWER);
+    };
+    match gate(saying, cadence, quiet_now(cadence, now, tz)) {
+        Gate::Now { notify } => Ok(Stamp {
+            notify,
+            said: Some(kind.as_str()),
+        }),
+        Gate::Hold => Err((kind, Keeping::Hold)),
+        Gate::Keep => Err((kind, Keeping::Keep)),
+    }
+}
+
+/// What a word or card kept as `keeping` at `now` became.
+fn unsent(keeping: Keeping, cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Delivered {
+    match keeping {
+        Keeping::Hold => Delivered::Held(next_roundup(cadence, now, tz)),
+        Keeping::Keep => Delivered::Kept,
+    }
+}
+
+/// Keeps `holding` of `c`'s in `store`, as a `kind` held as `keeping`.
+async fn keep(
+    store: &dyn BossStore,
+    c: &Conversation,
+    (kind, keeping): (HeldKind, Keeping),
+    holding: Holding,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    let Holding {
+        id,
+        about,
+        text,
+        card,
+    } = holding;
+    store
+        .hold(&Held {
+            id,
+            conversation: c.id,
+            kind,
+            keeping,
+            about,
+            text,
+            card,
+            at,
+            roundup: None,
+            settled_at: None,
+        })
+        .await?;
+    Ok(())
+}
+
+/// Keeps `card`, one held for the person before their settings were
+/// weighed here, as `id` for `c`'s next roundup, made at `at`: once
+/// however often it is kept.
+pub(crate) async fn keep_card(
+    store: &dyn BossStore,
+    c: &Conversation,
+    card: &Carded,
+    id: Uuid,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    let holding = Holding {
+        id,
+        ..card.holding()?
+    };
+    keep(store, c, (HeldKind::NeedsYou, Keeping::Hold), holding, at).await
+}
+
 /// Posts `word`, the hub's own, in `c`'s person's DM or its thread the
 /// word names, as a notice weighed as `stamp` says.
 pub(crate) async fn notice(
@@ -132,40 +317,54 @@ where
     Fut: Future<Output = Result<()>>,
 {
     let now = Utc::now();
-    let Some(kind) = kind_of(word.saying) else {
-        post(Stamp::ANSWER).await?;
-        return Ok(Delivered::Now);
-    };
-    let keeping = match gate(word.saying, cadence, quiet_now(cadence, now, &tz)) {
-        Gate::Now { notify } => {
-            post(Stamp {
-                notify,
-                said: Some(kind.as_str()),
-            })
-            .await?;
-            return Ok(Delivered::Now);
+    match weighed(word.saying, cadence, now, &tz) {
+        Ok(stamp) => {
+            post(stamp).await?;
+            Ok(Delivered::Now)
         }
-        Gate::Hold => Keeping::Hold,
-        Gate::Keep => Keeping::Keep,
-    };
-    store
-        .hold(&Held {
-            id: held_id(c.id, &word.event, &word.text),
-            conversation: c.id,
-            kind,
-            keeping,
-            about: None,
-            text: word.text.clone(),
-            card: None,
-            at: now,
-            roundup: None,
-            settled_at: None,
-        })
-        .await?;
-    Ok(match keeping {
-        Keeping::Hold => Delivered::Held(next_roundup(cadence, now, &tz)),
-        Keeping::Keep => Delivered::Kept,
-    })
+        Err(held) => {
+            let holding = Holding {
+                id: held_id(c.id, &word.event, &word.text),
+                about: None,
+                text: word.text.clone(),
+                card: None,
+            };
+            keep(store, c, held, holding, now).await?;
+            Ok(unsent(held.1, cadence, now, &tz))
+        }
+    }
+}
+
+/// Puts `card`, what needs `c`'s person, before them as `cadence` lets it,
+/// its times in `tz`: posted by `post`, settling what was held of it, or
+/// kept in `store` for the roundup, once while one of it waits there.
+pub(crate) async fn deliver_card<F, Fut>(
+    store: &dyn BossStore,
+    c: &Conversation,
+    cadence: &Cadence,
+    tz: Tz,
+    card: &Carded,
+    post: F,
+) -> Result<Delivered>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let now = Utc::now();
+    match weighed(Saying::NeedsYou, cadence, now, &tz) {
+        Ok(_) => {
+            post().await?;
+            let about = card.about();
+            if let Err(e) = store.settle_held(c.id, &about).await {
+                tracing::warn!(conversation = %c.id, about, error = %format!("{e:#}"), "what was held of a card now posted wasn't settled: its roundup says it too");
+            }
+            Ok(Delivered::Now)
+        }
+        Err(held) => {
+            keep(store, c, held, card.holding()?, now).await?;
+            Ok(unsent(held.1, cadence, now, &tz))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -324,5 +523,98 @@ mod tests {
         assert!(Delivered::Kept
             .unsent(chrono_tz::UTC)
             .is_some_and(|s| s.contains("counted in the next roundup")));
+    }
+
+    /// Puts `card` by `cadence`, and whether it was posted.
+    async fn carded(
+        store: &MemoryBossStore,
+        c: &Conversation,
+        cadence: &Cadence,
+        card: &Carded,
+    ) -> (Delivered, bool) {
+        let posted = parking_lot::Mutex::new(false);
+        let d = deliver_card(store, c, cadence, chrono_tz::UTC, card, || {
+            *posted.lock() = true;
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        (d, posted.into_inner())
+    }
+
+    fn question(item: Uuid, text: &str) -> Carded {
+        Carded::Posted {
+            kind: DeliveryKind::Question,
+            item: Some(item),
+            text: text.into(),
+            extras: Box::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_is_held_once_while_it_waits_and_settled_once_it_goes() {
+        let store = MemoryBossStore::default();
+        let c = conversation(&store).await;
+        let item = Uuid::new_v4();
+        let held = quiet_hours_off(Cadence {
+            needs_you: Route::Roundup,
+            ..Cadence::default()
+        });
+        let (d, posted) = carded(&store, &c, &held, &question(item, "Ship it?")).await;
+        assert!(matches!(d, Delivered::Held(Some(_))) && !posted);
+        let (_, posted) = carded(&store, &c, &held, &question(item, "Still: ship it?")).await;
+        assert!(!posted);
+        let rows = store.held(c.id).await.unwrap();
+        assert_eq!(rows.len(), 1, "one row while one of it waits");
+        assert_eq!(Carded::of(&rows[0]), Some(question(item, "Ship it?")));
+
+        let off = quiet_hours_off(Cadence {
+            needs_you: Route::Ask,
+            ..Cadence::default()
+        });
+        let other = Carded::Card {
+            card: DeskCard {
+                id: "s-1".into(),
+                text: "Allow it?".into(),
+            },
+        };
+        assert_eq!(
+            carded(&store, &c, &off, &other).await,
+            (Delivered::Kept, false)
+        );
+        assert_eq!(other.about(), "card:s-1");
+
+        let now = quiet_hours_off(Cadence::default());
+        assert_eq!(
+            carded(&store, &c, &now, &question(item, "Ship it?")).await,
+            (Delivered::Now, true)
+        );
+        let left: Vec<String> = store
+            .held(c.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|h| h.about)
+            .collect();
+        assert_eq!(left, ["card:s-1"], "what was held of it is settled");
+
+        let (d, posted) = carded(&store, &c, &held, &question(item, "Ship it?")).await;
+        assert!(matches!(d, Delivered::Held(Some(_))) && !posted);
+        assert_eq!(
+            store.held(c.id).await.unwrap().len(),
+            2,
+            "put again once settled, it is held anew"
+        );
+    }
+
+    #[test]
+    fn what_the_boss_is_told_of_a_card_not_put_before_the_person() {
+        assert_eq!(Delivered::Now.card_unsent(chrono_tz::UTC), None);
+        assert!(Delivered::Kept
+            .card_unsent(chrono_tz::UTC)
+            .is_some_and(|s| s.contains("on the Floor")));
+        assert!(Delivered::Held(None)
+            .card_unsent(chrono_tz::UTC)
+            .is_some_and(|s| s.contains("next roundup")));
     }
 }

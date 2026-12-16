@@ -730,8 +730,9 @@ pub trait BossStore: Send + Sync {
     async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool>;
 
     /// Keeps `held`, open whatever its `roundup` and `settled_at` say,
-    /// unless its id is kept already; whether this call kept it. An id
-    /// another conversation's row has is an error.
+    /// unless its id is kept already, or it is a card needing the person
+    /// whose `about` an open one of the conversation's has; whether this
+    /// call kept it. An id another conversation's row has is an error.
     async fn hold(&self, held: &Held) -> Result<bool>;
     /// The conversation's held rows no roundup took and none settled,
     /// oldest first.

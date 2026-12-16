@@ -36,6 +36,8 @@ use workforce_desk::update::{
 use workforce_desk::update_store::HeldCard;
 
 use super::{CrewHub, CHECK_IN};
+use crate::boss::deliver::{Carded, Delivered};
+use crate::boss::store::Conversation;
 use crate::serve::AgentService;
 
 /// What the updates' look found of a boss's DM.
@@ -149,24 +151,35 @@ impl CrewHub {
     }
 
     /// Puts a needs-you card (`text`, with `extras`' buttons) in `boss`'s
-    /// DM: at once, or while the person types to it, once they pause or
-    /// send, at most three minutes from when the typing began. A held card
-    /// is kept in Postgres, so a restart still posts it, and it goes only
-    /// while its item (`item_id`) is still open. Whether it went out, or
-    /// will.
+    /// DM as the person's update settings let it: a conversation boss's
+    /// through [`Self::card_waits`], a classic boss's held
+    /// to its roundup in Postgres. While the person types to the boss it
+    /// goes once they pause or send, at most three minutes from when the
+    /// typing began, and only while its item (`item_id`) is still open.
+    /// What became of it, unless it went nowhere.
     pub(super) async fn card(
         &self,
         boss: &str,
         item_id: Option<Uuid>,
         text: String,
         extras: Extras,
-    ) -> bool {
-        let Some((_, o)) = self.overseer_named(boss) else {
-            return false;
-        };
-        // The person's cadence: in the quiet hours they want nothing, or
-        // with what needs them for the roundup, it waits until then, kept
-        // as a held card is.
+    ) -> Option<Delivered> {
+        let (_, o) = self.overseer_named(boss)?;
+        if !self.runs_classic(boss) {
+            let carded = Carded::Posted {
+                kind: DeliveryKind::Question,
+                item: item_id,
+                text: text.clone(),
+                extras: Box::new(extras.clone()),
+            };
+            if let Some(waits) = self.card_waits(boss, &carded).await {
+                return Some(waits);
+            }
+            return self
+                .card_now(boss, item_id, text, extras)
+                .await
+                .then_some(Delivered::Now);
+        }
         let now = Utc::now();
         let c = o.updates.cadence;
         if let Some(at) = workforce_desk::update_cadence::held_until(&c, now, &self.desk.timezone())
@@ -179,16 +192,64 @@ impl CrewHub {
                 extras,
                 post_by: at,
             };
-            match self.desk.store().card_hold(&card).await {
-                Ok(()) => return true,
+            return match self.desk.store().card_hold(&card).await {
+                Ok(()) => Some(Delivered::Held(Some(at))),
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "keeping a needs-you for the person's cadence failed: it goes now");
-                    return self
-                        .deliver_card(boss, &card.text, &card.extras, None)
-                        .await;
+                    self.deliver_card(boss, DeliveryKind::Question, &card.text, &card.extras, None)
+                        .await
+                        .then_some(Delivered::Now)
                 }
+            };
+        }
+        self.card_now(boss, item_id, text, extras)
+            .await
+            .then_some(Delivered::Now)
+    }
+
+    /// Whether `carded`, a card of the conversation boss `boss`, waits as
+    /// its person's update settings say: held for their roundup or kept on
+    /// the Floor, which is said. None when it goes now: their settings let
+    /// it, its boss has no conversation yet, or weighing it failed.
+    pub(crate) async fn card_waits(&self, boss: &str, carded: &Carded) -> Option<Delivered> {
+        let (_, o) = self.overseer_named(boss)?;
+        let store = self.bosses()?.store.clone();
+        let c = match self.conversing_boss(boss).await {
+            Ok(c) => c?.1,
+            Err(e) => {
+                tracing::warn!(boss, error = %format!("{e:#}"), "a boss's conversation couldn't be read to weigh its card: it goes now");
+                return None;
+            }
+        };
+        let weighed = crate::boss::deliver::deliver_card(
+            store.as_ref(),
+            &c,
+            &o.updates.cadence,
+            self.desk.timezone(),
+            carded,
+            || async { Ok(()) },
+        )
+        .await;
+        match weighed {
+            Ok(Delivered::Now) => None,
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!(boss, error = %format!("{e:#}"), "a boss's card couldn't be weighed by the person's settings: it goes now");
+                None
             }
         }
+    }
+
+    /// Puts a needs-you card in `boss`'s DM now, or once the person's
+    /// typing to it pauses: a held one kept in Postgres, so a restart still
+    /// posts it. Whether it went out, or will.
+    async fn card_now(
+        &self,
+        boss: &str,
+        item_id: Option<Uuid>,
+        text: String,
+        extras: Extras,
+    ) -> bool {
         let (quiet, cap) = (self.quiet(), self.cap());
         let typing = self
             .dm_typing
@@ -197,7 +258,9 @@ impl CrewHub {
             .copied()
             .filter(|t| t.holds(Utc::now(), quiet, cap));
         let Some(typing) = typing else {
-            return self.deliver_card(boss, &text, &extras, None).await;
+            return self
+                .deliver_card(boss, DeliveryKind::Question, &text, &extras, None)
+                .await;
         };
         let card = HeldCard {
             id: Uuid::new_v4(),
@@ -227,15 +290,26 @@ impl CrewHub {
     /// waited. A kept card is forgotten only once it went out (or never
     /// will), so a failed post or a restart midway posts it later, once.
     pub(super) async fn post_held(&self, card: HeldCard, kept: bool) -> bool {
+        self.post_held_as(card, kept, DeliveryKind::Question).await == Some(true)
+    }
+
+    /// [`Self::post_held`], the card a message of `kind`: whether it is in
+    /// the DM now, or none when it is left to try again.
+    pub(super) async fn post_held_as(
+        &self,
+        card: HeldCard,
+        kept: bool,
+        kind: DeliveryKind,
+    ) -> Option<bool> {
         let store = self.desk.store();
         if kept {
             match store.card_take(card.id).await {
                 Ok(true) => {}
-                Ok(false) => return false,
+                Ok(false) => return Some(false),
                 Err(e) => {
                     // Left kept: the next look past its time posts it.
                     tracing::info!(error = %format!("{e:#}"), "taking a held needs-you failed");
-                    return false;
+                    return None;
                 }
             }
         }
@@ -245,7 +319,7 @@ impl CrewHub {
                     tracing::info!(error = %format!("{e:#}"), "forgetting a held needs-you failed");
                 }
             }
-            posted
+            Some(posted)
         };
         if let Some(id) = card.item_id {
             match store.open_item(id).await {
@@ -269,13 +343,13 @@ impl CrewHub {
             return done(true).await;
         }
         if self
-            .deliver_card(&card.boss, &card.text, &card.extras, Some(request))
+            .deliver_card(&card.boss, kind, &card.text, &card.extras, Some(request))
             .await
         {
             return done(true).await;
         }
         // Left taken: tried again once its minute is past.
-        false
+        None
     }
 
     /// Whether `boss`'s DM already has the post made for `request`.
@@ -299,6 +373,46 @@ impl CrewHub {
             })
     }
 
+    /// Moves the cards the Desk store holds for `c`'s boss, a conversation
+    /// boss, to `c`'s next roundup in `bosses`: those its cadence held, not
+    /// those waiting only for the person's typing to pause, which go then.
+    /// Each is copied before it is forgotten, so a second look, or another
+    /// replica's, keeps one.
+    pub(crate) async fn move_held_cards(&self, bosses: &crate::boss::Bosses, c: &Conversation) {
+        let store = self.desk.store();
+        let cards = match store.cards_held(&c.key.agent).await {
+            Ok(cards) => cards,
+            Err(e) => {
+                tracing::info!(boss = %c.key.agent, error = %format!("{e:#}"), "a boss's held needs-you couldn't be read to move them to its roundup");
+                return;
+            }
+        };
+        let typing_ends = Utc::now() + self.cap();
+        for card in cards.into_iter().filter(|card| card.post_by > typing_ends) {
+            let carded = Carded::Posted {
+                kind: DeliveryKind::Question,
+                item: card.item_id,
+                text: card.text,
+                extras: Box::new(card.extras),
+            };
+            let kept = crate::boss::deliver::keep_card(
+                bosses.store.as_ref(),
+                c,
+                &carded,
+                card.id,
+                Utc::now(),
+            )
+            .await;
+            let moved = match kept {
+                Ok(()) => store.card_done(card.id).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = moved {
+                tracing::warn!(boss = %c.key.agent, card = %card.id, error = %format!("{e:#}"), "a held needs-you wasn't moved to its boss's roundup: the next look moves it");
+            }
+        }
+    }
+
     /// Posts the held cards whose time is past that no wait is left to
     /// post, as after a restart.
     pub(super) async fn post_due_cards(&self) {
@@ -314,10 +428,12 @@ impl CrewHub {
         }
     }
 
-    /// Puts a needs-you card in `boss`'s DM now, and keeps its buttons.
+    /// Puts a needs-you card, a message of `kind`, in `boss`'s DM now, and
+    /// keeps its buttons.
     async fn deliver_card(
         &self,
         boss: &str,
+        kind: DeliveryKind,
         text: &str,
         extras: &Extras,
         request: Option<String>,
@@ -330,7 +446,7 @@ impl CrewHub {
         };
         let delivery = crate::desk_surface::Delivery {
             request_id: request,
-            ..crate::desk_surface::Delivery::text(DeliveryKind::Question, text.to_string())
+            ..crate::desk_surface::Delivery::text(kind, text.to_string())
         };
         // Its buttons kept first: the person's Desk reads the card whole
         // the moment it is in the DM.

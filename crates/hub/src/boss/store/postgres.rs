@@ -1370,7 +1370,7 @@ impl BossStore for PostgresBossStore {
         let kept = client
             .execute(
                 "INSERT INTO held (id, conversation, kind, keeping, about, text, card, at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
                 &[
                     &held.id,
                     &held.conversation,
@@ -1385,11 +1385,12 @@ impl BossStore for PostgresBossStore {
             .await?
             == 1;
         if !kept {
-            let there: Uuid = client
-                .query_one("SELECT conversation FROM held WHERE id = $1", &[&held.id])
+            if let Some(there) = client
+                .query_opt("SELECT conversation FROM held WHERE id = $1", &[&held.id])
                 .await?
-                .try_get(0)?;
-            owned_by(there, held.conversation, |c| *c)?;
+            {
+                owned_by(there.try_get::<_, Uuid>(0)?, held.conversation, |c| *c)?;
+            }
         }
         Ok(kept)
     }
