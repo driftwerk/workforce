@@ -1,5 +1,6 @@
 //! DW-871: a boss that runs as one conversation under each of the
-//! person's update settings, end to end.
+//! person's update settings: each reads back through the hub as written,
+//! and the boss keeps overseeing under it.
 
 use workforce_common::oversight::{Cadence, Route, WorkingNotes, PRESETS};
 
@@ -7,14 +8,9 @@ use super::*;
 
 /// `c`'s cadence keys as `[oversight.updates]` says them.
 fn written(c: &Cadence) -> String {
-    let keys = Cadence::ROWS
-        .iter()
-        .zip(c.rows())
-        .map(|((k, _), r)| format!("{k} = \"{}\"", r.as_str()))
-        .chain([
-            format!("roundup = \"{}\"", c.roundup.as_str()),
-            format!("working_notes = \"{}\"", c.working_notes.as_str()),
-        ])
+    let keys = c
+        .preset_keys()
+        .map(|(k, v)| format!("{k} = \"{v}\""))
         .collect::<Vec<_>>()
         .join(", ");
     conversing(&format!("updates = {{ {keys} }}\n"))

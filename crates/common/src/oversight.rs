@@ -807,6 +807,18 @@ impl Cadence {
         let mine = (self.rows(), self.roundup, self.working_notes);
         PRESETS.into_iter().find(|p| shape(p) == Some(mine))
     }
+
+    /// What a preset sets, each key as `[oversight.updates]` says it.
+    pub fn preset_keys(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        Self::ROWS
+            .into_iter()
+            .zip(self.rows())
+            .map(|((k, _), r)| (k, r.as_str()))
+            .chain([
+                ("roundup", self.roundup.as_str()),
+                ("working_notes", self.working_notes.as_str()),
+            ])
+    }
 }
 
 /// The longest an update may gather or wait.
@@ -1044,6 +1056,7 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
             Some(_) => Err(wrong()),
         }
     };
+    let [needs_you, problems, finished, progress, routine, stopped] = std::array::from_fn(row);
     let roundup = match t.and_then(|t| t.get("roundup")) {
         None => d.roundup,
         Some(Value::String(s)) => RoundupEvery::parse(s).ok_or(
@@ -1107,12 +1120,12 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
         Some(_) => return Err(notes_wrong.into()),
     };
     let c = Cadence {
-        needs_you: row(0)?,
-        problems: row(1)?,
-        finished: row(2)?,
-        progress: row(3)?,
-        routine: row(4)?,
-        stopped: row(5)?,
+        needs_you: needs_you?,
+        problems: problems?,
+        finished: finished?,
+        progress: progress?,
+        routine: routine?,
+        stopped: stopped?,
         roundup,
         quiet_hours,
         quiet_needs_you: switch(
@@ -2091,6 +2104,10 @@ mod tests {
             "needs_you = \"right_away\", problems = \"roundup\", finished = \"roundup\", progress = \"roundup\", routine = \"ask\", roundup = \"1h\"",
         );
         assert_eq!(before.preset_name(), Some("roundups_only"));
+        let at_once = read(
+            "needs_you = \"right_away\", problems = \"right_away\", finished = \"right_away\", progress = \"right_away\", routine = \"ask\", roundup = \"never\"",
+        );
+        assert_eq!(at_once.preset_name(), Some("as_it_happens"));
     }
 
     /// Each preset reads back as itself, through the config as written;
@@ -2100,14 +2117,9 @@ mod tests {
         for name in PRESETS {
             let c = Cadence::preset(name).unwrap();
             assert_eq!(c.preset_name(), Some(name));
-            let written = Cadence::ROWS
-                .iter()
-                .zip(c.rows())
-                .map(|((k, _), r)| format!("{k} = \"{}\"", r.as_str()))
-                .chain([
-                    format!("roundup = \"{}\"", c.roundup.as_str()),
-                    format!("working_notes = \"{}\"", c.working_notes.as_str()),
-                ])
+            let written = c
+                .preset_keys()
+                .map(|(k, v)| format!("{k} = \"{v}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
             let read = parse(&format!("[oversight]\nupdates = {{ {written} }}\n"))
