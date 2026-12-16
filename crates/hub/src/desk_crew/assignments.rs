@@ -47,6 +47,7 @@ use workforce_desk::crew::{self, By, Event, Kind, Party, PartyKind};
 use workforce_desk::line::{Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
 use workforce_desk::open_item::{NewItem, OpenKind};
+use workforce_desk::update_cadence::Saying;
 
 use super::actions::{Action, Handout, Target as To, STATUS_QUESTION};
 use super::picture::Deciding;
@@ -960,7 +961,7 @@ impl CrewHub {
         if let Err(e) = self.desk.store().item_open(&item).await {
             tracing::warn!(error = %format!("{e:#}"), "an assignment's item for the person wasn't kept");
         }
-        self.tell_dm(boss, what).await;
+        self.tell_dm(boss, what, Saying::NeedsYou).await;
     }
 
     /// Tells `old`'s holder to stand down from it: `new` is moved to

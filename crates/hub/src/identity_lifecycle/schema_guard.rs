@@ -512,6 +512,12 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     // The person's stop of all their bosses' conversations, forgotten and
     // moved with them.
     ("hub", "stops", "person", By(C::Sessions)),
+    (
+        "hub",
+        "update_settings",
+        "updated_by",
+        NotPersonal("where the person's settings were changed: `desk` or `chat`"),
+    ),
     // What a person's Desk shared with this hub's agents (Sees,
     // `desk_knows`): erased with their decisions.
     ("hub", "items", "person", By(C::DecisionRecords)),

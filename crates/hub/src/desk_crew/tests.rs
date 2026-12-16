@@ -158,6 +158,19 @@ pub(crate) async fn calls_tool_once(
     .await;
 }
 
+/// The mock model answers the first streamed request carrying `marker`
+/// with `reply`.
+pub(crate) async fn says_once(server: &wiremock::MockServer, marker: &str, reply: &str) {
+    answers_once(
+        server,
+        marker,
+        true,
+        json!({"role": "assistant", "content": reply}),
+        "stop",
+    )
+    .await;
+}
+
 /// The assistant message calling `tool` with `arguments`.
 fn tool_call(tool: &str, arguments: Value) -> Value {
     json!({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function",

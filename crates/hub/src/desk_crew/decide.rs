@@ -46,6 +46,7 @@ use workforce_desk::computer::boss::Class;
 use workforce_desk::crew::{By, Kind, Party};
 use workforce_desk::decision::{BossDecision, How, Need};
 use workforce_desk::model::{DeskEvent, PendingApproval, SessionView};
+use workforce_desk::update_cadence::Saying;
 
 use super::actions::Action;
 use super::down::Stuck;
@@ -1535,15 +1536,17 @@ impl CrewHub {
     pub(super) async fn leave(&self, boss: &str, left: Left) {
         match super::relayed_decide::relayed_party(boss) {
             true => self.relayed_note(boss, left),
-            false => self.tell_dm(boss, &left.words()).await,
+            false => self.tell_dm(boss, &left.words(), Saying::NeedsYou).await,
         }
     }
 
-    /// Says `text` in `boss`'s DM, as a notice; in the person's conversation
-    /// with `boss` off Desk instead, when a turn of theirs there is what
-    /// says it ([`crate::desk_surface::notice`]). A boss relayed from its
-    /// home hears only what it leaves ([`Self::leave`]).
-    pub(super) async fn tell_dm(&self, boss: &str, text: &str) {
+    /// Says `text` in `boss`'s DM, as a notice: weighed as `saying` by the
+    /// person's update settings when it runs as one conversation
+    /// ([`Self::said_in_conversation`]); else in the person's conversation
+    /// with `boss` off Desk, when a turn of theirs there is what says it
+    /// ([`crate::desk_surface::notice`]). A boss relayed from its home hears
+    /// only what it leaves ([`Self::leave`]).
+    pub(super) async fn tell_dm(&self, boss: &str, text: &str, saying: Saying) {
         if super::relayed_decide::relayed_party(boss) {
             tracing::info!(%boss, "only what a boss relayed from its home leaves to the person is said there");
             return;
@@ -1552,6 +1555,9 @@ impl CrewHub {
         // leaves to the person goes up as an ask ([`Self::left_by_served`]).
         if workforce_desk::grant::is_served(boss) {
             tracing::info!(%boss, text, "a remote boss's request waits on the person");
+            return;
+        }
+        if self.said_in_conversation(boss, text, saying).await {
             return;
         }
         let Some((service, _)) = self.overseer_named(boss) else {

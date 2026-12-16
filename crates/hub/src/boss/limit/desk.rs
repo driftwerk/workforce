@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use chrono_tz::Tz;
-use workforce_common::channels::desk::DeliveryKind;
 use workforce_common::oversight::Oversight;
 use workforce_common::work_use::Work;
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
@@ -14,12 +13,11 @@ use workforce_desk::open_item_store::Opened;
 use workforce_desk::update_cadence::Saying;
 
 use super::{cards_of, reading_of, Hub, Limits, Reading, GO_ON};
-use crate::boss::deliver::{deliver, Delivered, Word};
+use crate::boss::deliver::{deliver, notice, Delivered, Word};
 use crate::boss::slack::{self, Post};
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::BossKey;
 use crate::desk_crew::CrewHub;
-use crate::desk_surface::Delivery;
 use crate::serve::AgentService;
 
 /// Why the boss leaves its card to the person, at any level.
@@ -130,16 +128,7 @@ impl Hub for DeskHub {
             &o.updates.cadence,
             crew.desk().timezone(),
             &word,
-            |stamp| async {
-                crate::desk_surface::deliver(
-                    &service,
-                    &c.key.person,
-                    &crate::boss::person::told_target(None),
-                    Delivery::text(DeliveryKind::Notice, &word.text).stamped(stamp),
-                )
-                .await
-                .map(drop)
-            },
+            |stamp| notice(&service, c, &word, stamp),
         )
         .await;
         match delivered {

@@ -67,6 +67,14 @@ pub(crate) struct Stamp {
     pub said: Option<&'static str>,
 }
 
+impl Stamp {
+    /// An answer to the person: it always notifies.
+    pub(crate) const ANSWER: Self = Self {
+        notify: true,
+        said: None,
+    };
+}
+
 impl Delivery {
     pub(crate) fn text(kind: DeliveryKind, text: impl Into<String>) -> Self {
         Self {

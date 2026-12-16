@@ -5,8 +5,11 @@
 
 use workforce_common::oversight::{Cadence, Route, WorkingNotes, PRESETS};
 use workforce_core::desk::DeskMark;
+use workforce_desk::update_cadence::Saying;
+use workforce_desk::update_write::EventKind;
 
 use super::*;
+use crate::boss::deliver::Word;
 use crate::boss::store::{Held, HeldKind, Keeping, PauseWhy, RoundupState};
 
 /// `c`'s cadence keys as `[oversight.updates]` says them.
@@ -204,6 +207,133 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
             (Some(true), None)
         );
         assert_eq!(kept.store.held(c.id).await.unwrap().len(), 4);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_quiet() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let quiet = all_day(Cadence::preset("very_quiet").unwrap());
+        let hub = Hub::start(dir.path(), pool, &kept, &written(&quiet)).await;
+        let c = hub.conversation().await;
+        let asked = "Did the nightly build pass?";
+        hub.calls(asked, "crew.sessions", json!({})).await;
+        crate::desk_crew::tests::says_once(&hub.llm, asked, "").await;
+        let answer = "Yes: the nightly build passed.";
+        hub.calls(
+            "[Unanswered]",
+            "crew.tell_person",
+            json!({ "text": answer }),
+        )
+        .await;
+        hub.tell(&c, NoticeKind::Person, asked).await;
+        eventually("the answer is told", async || {
+            (!marks(&hub, answer).is_empty()).then_some(())
+        })
+        .await;
+        let told = marks(&hub, answer);
+        assert_eq!(
+            (told.len(), told[0].notify, told[0].said.as_deref()),
+            (1, Some(true), None)
+        );
+        assert!(kept.store.held(c.id).await.unwrap().is_empty());
+        eventually("the person's words are settled", async || {
+            let rows = kept.inbox(c.id).await;
+            rows.iter().all(|r| r.state == "done").then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_boss_stopping_is_said_as_its_row_says_and_held_once() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Cadence {
+            stopped: Route::Roundup,
+            ..all_day(Cadence::default())
+        };
+        let hub = Hub::start(dir.path(), pool, &kept, &written(&held)).await;
+        let c = hub.conversation().await;
+        let hands = HubHands::new(&hub.crew, hub.bosses.clone());
+        let word = |text: &str| Word {
+            text: text.into(),
+            thread: None,
+            saying: Saying::Stopped,
+            event: format!("failing:{text}"),
+        };
+        let failing = "Failing: the model refused three times.";
+        hands.say(&c, word(failing)).await;
+        hands.say(&c, word(failing)).await;
+        assert!(marks(&hub, failing).is_empty(), "held for the roundup");
+        let rows = kept.store.held(c.id).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|h| (h.kind, h.keeping)).collect::<Vec<_>>(),
+            [(HeldKind::Stopped, Keeping::Hold)],
+            "said twice, held once"
+        );
+
+        write_config(&hub.overseer, &written(&all_day(Cadence::default())));
+        let back = "Back: I'm running again.";
+        hands.say(&c, word(back)).await;
+        let told = marks(&hub, back);
+        assert_eq!(
+            (told.len(), told[0].notify, told[0].said.as_deref()),
+            (1, Some(true), Some("stopped"))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hubs_own_notices_in_its_dm_are_weighed_as_the_boss_words_are() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        let routine = "No longer waiting on you: the docs review (answered in its session)";
+        assert!(
+            hub.crew
+                .said_in_conversation(BOSS, routine, Saying::Report(EventKind::Routine))
+                .await
+        );
+        assert!(marks(&hub, routine).is_empty(), "routine is kept");
+        let needs = "On the build box: a session's request may still wait for you.";
+        assert!(
+            hub.crew
+                .said_in_conversation(BOSS, needs, Saying::NeedsYou)
+                .await
+        );
+        let told = marks(&hub, needs);
+        assert_eq!(
+            (told.len(), told[0].notify, told[0].said.as_deref()),
+            (1, Some(true), Some("needs_you"))
+        );
+        assert_eq!(
+            kept.store
+                .held(c.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.kind, h.keeping, h.text))
+                .collect::<Vec<_>>(),
+            [(HeldKind::Routine, Keeping::Keep, routine.to_string())]
+        );
+        assert!(
+            !hub.crew
+                .said_in_conversation("not-a-boss", needs, Saying::NeedsYou)
+                .await,
+            "said plainly where no boss runs as one conversation"
+        );
     })
     .await;
 }

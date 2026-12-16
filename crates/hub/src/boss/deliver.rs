@@ -9,12 +9,14 @@ use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
 use eyre::Result;
 use uuid::Uuid;
+use workforce_common::channels::desk::DeliveryKind;
 use workforce_common::oversight::Cadence;
 use workforce_desk::update_cadence::{gate, next_roundup, quiet_now, Gate, Saying};
 use workforce_desk::update_write::EventKind;
 
 use super::store::{BossStore, Conversation, Held, HeldKind, Keeping};
 use crate::desk_surface::Stamp;
+use crate::serve::AgentService;
 
 /// How long after the person's words a word of the boss's about them is
 /// still its answer to them: past it, it is a problem it reports.
@@ -97,6 +99,24 @@ fn held_id(c: Uuid, event: &str, text: &str) -> Uuid {
     Uuid::new_v5(&c, format!("{event}\n{text}").as_bytes())
 }
 
+/// Posts `word`, the hub's own, in `c`'s person's DM or its thread the
+/// word names, as a notice weighed as `stamp` says.
+pub(crate) async fn notice(
+    service: &AgentService,
+    c: &Conversation,
+    word: &Word,
+    stamp: Stamp,
+) -> Result<()> {
+    crate::desk_surface::deliver(
+        service,
+        &c.key.person,
+        &super::person::told_target(word.thread.clone()),
+        crate::desk_surface::Delivery::text(DeliveryKind::Notice, &word.text).stamped(stamp),
+    )
+    .await
+    .map(drop)
+}
+
 /// Delivers `word` to `c`'s person as `cadence` lets it, its times in
 /// `tz`: posted by `post` with how it was weighed, or kept in `store`.
 pub(crate) async fn deliver<F, Fut>(
@@ -113,11 +133,7 @@ where
 {
     let now = Utc::now();
     let Some(kind) = kind_of(word.saying) else {
-        post(Stamp {
-            notify: true,
-            said: None,
-        })
-        .await?;
+        post(Stamp::ANSWER).await?;
         return Ok(Delivered::Now);
     };
     let keeping = match gate(word.saying, cadence, quiet_now(cadence, now, &tz)) {
@@ -206,13 +222,7 @@ mod tests {
         let quiet = Cadence::preset("very_quiet").unwrap();
         let (d, stamp) = delivered(&store, &c, &quiet, &word(Saying::Answer, "Yes, merged.")).await;
         assert_eq!(d, Delivered::Now);
-        assert_eq!(
-            stamp,
-            Some(Stamp {
-                notify: true,
-                said: None
-            })
-        );
+        assert_eq!(stamp, Some(Stamp::ANSWER));
         assert!(store.held(c.id).await.unwrap().is_empty());
     }
 

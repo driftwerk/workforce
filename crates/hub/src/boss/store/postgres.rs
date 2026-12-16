@@ -767,6 +767,16 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn regive(&self, conversation: Uuid, from: &str, to: &str) -> Result<u64> {
+        self.changed(
+            "UPDATE inbox SET state = 'given', given_turn = $3, done_at = NULL \
+             WHERE conversation = $1 AND state = 'done' AND kind = 'person' \
+             AND (given_turn = $2 OR starts_with(given_turn, $2 || ':'))",
+            &[&conversation, &from, &to],
+        )
+        .await
+    }
+
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
         self.changed(
             "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL \
