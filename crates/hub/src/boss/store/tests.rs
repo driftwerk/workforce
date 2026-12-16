@@ -289,7 +289,10 @@ pub(super) async fn heard(store: &dyn BossStore) {
     );
     let more = record(c, NoticeKind::Person, "more").await;
     store.give(c, &[more], "c:3:1").await.unwrap();
-    assert!(store.heard(c, "c:3").await.unwrap(), "given to a follow-up of it");
+    assert!(
+        store.heard(c, "c:3").await.unwrap(),
+        "given to a follow-up of it"
+    );
     assert!(!store.heard(c, "c:31").await.unwrap());
 }
 

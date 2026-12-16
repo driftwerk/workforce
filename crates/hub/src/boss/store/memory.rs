@@ -537,8 +537,7 @@ impl BossStore for MemoryBossStore {
         Ok(self.rows.lock().inbox.values().any(|n| {
             n.notice.conversation == conversation
                 && n.notice.kind == NoticeKind::Person
-                && n
-                    .given_turn
+                && n.given_turn
                     .as_deref()
                     .is_some_and(|given| super::super::newer_word::given_to_turn(given, turn))
         }))

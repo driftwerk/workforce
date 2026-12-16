@@ -962,14 +962,13 @@ async fn configured(hub: &Hub) -> Cadence {
     hub.crew.oversight_of(&hub.overseer).updates.cadence
 }
 
-/// The boss's open cards for the person.
-async fn cards(hub: &Hub) -> usize {
-    hub.d
-        .store()
-        .items_not_closed(Some(BOSS))
+/// Whether the boss was told it suggested something to the person as a
+/// card.
+async fn carded(hub: &Hub) -> bool {
+    hub.sent()
         .await
-        .unwrap()
-        .len()
+        .iter()
+        .any(|b| b.contains("Suggested to the person (card"))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1006,7 +1005,7 @@ async fn the_person_changes_their_updates_by_their_word_at_once_and_on_anything_
             "the boss is told what they are now"
         );
         assert_eq!(configured(&hub).await.roundup, RoundupEvery::Minutes(120));
-        assert_eq!(cards(&hub).await, 0, "theirs: no card");
+        assert!(!carded(&hub).await, "theirs: no card");
 
         let idle = "Ticket 7 session went idle";
         hub.calls(
@@ -1022,7 +1021,7 @@ async fn the_person_changes_their_updates_by_their_word_at_once_and_on_anything_
             RoundupEvery::Minutes(120),
             "never changed on a session's word"
         );
-        assert_eq!(cards(&hub).await, 1, "a card for the person to accept");
+        assert!(carded(&hub).await, "a card for the person to accept");
     })
     .await;
 }
