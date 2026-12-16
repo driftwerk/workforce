@@ -28,15 +28,47 @@ pub enum AlarmSound {
     Silent,
 }
 
-/// Which of Desk's alarm tones plays.
+/// Which of Desk's alarm tones plays. Tones Desk no longer has read as
+/// the nearest it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlarmTone {
-    Chime,
     Bell,
-    Beacon,
+    Chime,
+    #[serde(alias = "digital")]
     Pulse,
-    Digital,
+    Marimba,
+    Tide,
+    #[serde(alias = "beacon")]
+    Klaxon,
+}
+
+/// How big the popup is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmSize {
+    Compact,
+    Regular,
+    Large,
+}
+
+/// Which screen the popup shows on: the one in use, the one Desk is on, or
+/// every one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmScreen {
+    Active,
+    Desk,
+    Every,
+}
+
+/// What the voice says: the message whole, its first line, or `say`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmSays {
+    TitleAndNote,
+    Title,
+    Words,
 }
 
 /// The longest a sound repeats, the longest snooze, the most snoozes and
@@ -46,11 +78,16 @@ pub const MAX_SNOOZE_MINUTES: u32 = 24 * 60;
 pub const MAX_SNOOZES: u32 = 20;
 pub const MAX_SAY_CHARS: usize = 500;
 
-const FIELDS: [&str; 8] = [
+const FIELDS: [&str; 13] = [
     "ring",
     "position",
+    "size",
+    "screen",
+    "over_full_screen",
     "sound",
     "tone",
+    "louder",
+    "says",
     "say",
     "repeat_minutes",
     "snooze_minutes",
@@ -66,9 +103,21 @@ pub struct Alarm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<AlarmPosition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<AlarmSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<AlarmScreen>,
+    /// Whether it shows over an app in full screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_full_screen: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<AlarmSound>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone: Option<AlarmTone>,
+    /// Whether it starts soft and gets louder as it rings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub louder: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub says: Option<AlarmSays>,
     /// What the voice says instead of the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub say: Option<String>,
@@ -167,10 +216,27 @@ impl Alarm {
                     "enum": ["tone", "voice", "tone_then_voice", "silent"],
                     "description": "An alarm tone, a voice saying the message, the tone then the voice, or no sound"
                 },
+                "size": {
+                    "type": "string",
+                    "enum": ["compact", "regular", "large"],
+                    "description": "How big the popup is"
+                },
+                "screen": {
+                    "type": "string",
+                    "enum": ["active", "desk", "every"],
+                    "description": "Which screen it shows on: the one in use, the one Desk is on, or every screen"
+                },
+                "over_full_screen": { "type": "boolean", "description": "Whether it shows over an app in full screen" },
                 "tone": {
                     "type": "string",
-                    "enum": ["chime", "bell", "beacon", "pulse", "digital"],
+                    "enum": ["bell", "chime", "pulse", "marimba", "tide", "klaxon"],
                     "description": "Which alarm tone plays"
+                },
+                "louder": { "type": "boolean", "description": "Whether it starts soft and gets louder as it rings" },
+                "says": {
+                    "type": "string",
+                    "enum": ["title_and_note", "title", "words"],
+                    "description": "What the voice says: the whole message, its first line, or the words in 'say'"
                 },
                 "say": { "type": "string", "description": "What the voice says, if not the message itself" },
                 "repeat_minutes": {
@@ -208,8 +274,13 @@ mod tests {
     fn an_alarm_from_input_keeps_what_it_sets() {
         let alarm = Alarm::from_input(json!({
             "position": "bottom_left",
+            "size": "large",
+            "screen": "every",
+            "over_full_screen": true,
             "sound": "tone_then_voice",
-            "tone": "bell",
+            "tone": "marimba",
+            "louder": true,
+            "says": "words",
             "say": "Stand-up",
             "repeat_minutes": 5,
             "snooze_minutes": 10,
@@ -221,8 +292,13 @@ mod tests {
             Alarm {
                 ring: None,
                 position: Some(AlarmPosition::BottomLeft),
+                size: Some(AlarmSize::Large),
+                screen: Some(AlarmScreen::Every),
+                over_full_screen: Some(true),
                 sound: Some(AlarmSound::ToneThenVoice),
-                tone: Some(AlarmTone::Bell),
+                tone: Some(AlarmTone::Marimba),
+                louder: Some(true),
+                says: Some(AlarmSays::Words),
                 say: Some("Stand-up".into()),
                 repeat_minutes: Some(5),
                 snooze_minutes: Some(10),
@@ -250,6 +326,17 @@ mod tests {
         );
         let refused = read(json!({"alarm": {"volume": 11}})).unwrap_err();
         assert!(refused.to_string().contains("volume"), "{refused}");
+    }
+
+    #[test]
+    fn a_tone_desk_no_longer_has_reads_as_the_nearest_it_does() {
+        let tone = |name: &str| Alarm::from_input(json!({ "tone": name })).unwrap().tone;
+        assert_eq!(tone("beacon"), Some(AlarmTone::Klaxon));
+        assert_eq!(tone("digital"), Some(AlarmTone::Pulse));
+        assert_eq!(
+            serde_json::to_value(AlarmTone::Klaxon).unwrap(),
+            json!("klaxon")
+        );
     }
 
     #[test]

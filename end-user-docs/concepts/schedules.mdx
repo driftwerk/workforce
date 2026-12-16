@@ -112,15 +112,26 @@ agent to do work.
 
 A reminder or a job set in Desk rings there when it fires: a popup with
 **Snooze** and **Dismiss**, and a sound. Each agent rings its own way: in Desk,
-open the agent's settings and choose under **Reminders and alarms** where the
-popup shows (the middle, a corner, the top or the bottom), an alarm tone, the
-agent's voice saying the message, or the tone then the voice, how many minutes
-it repeats, how long a snooze lasts and how many snoozes it allows. An agent you
-haven't set rings a chime at the top right for a minute, with three five-minute
-snoozes.
+open the agent's settings and choose under **Reminders**:
+
+- where the popup shows (the middle, a corner, the top or the bottom), how big
+  it is, and on which screen: the one you're using, the one Desk is on, or every
+  screen, over full-screen apps or not;
+- what you hear: an alarm sound (Harbour bell, Chime, Pulse, Marimba, Tide or
+  Klaxon), the alarm then the agent saying it, the agent saying it, or nothing;
+  and what the agent says: the reminder's title and note, just its title, or
+  words written on each reminder;
+- how long it keeps ringing, starting soft and getting louder if you like, how
+  long a snooze lasts and how many snoozes it allows.
+
+A snoozed reminder waits as a small pill where it popped up, and one nobody
+answered stays on screen, silent, until you dismiss it. An agent you haven't set
+rings a chime at the top right of Desk's screen for a minute, with three
+five-minute snoozes.
 
 Any one reminder or job can ring its own way. Ask for it when you set it ("remind
 me at 3 with the bell, in the middle of the screen, for five minutes"), or later:
-the `reminder` tool's `set` and `update` and the `scheduler` tool's `create` and `update`
-take an `alarm` with `ring`, `position`, `sound`, `tone`, `say`, `repeat_minutes`,
+the `reminder` tool's `set` and `update` and the `scheduler` tool's `create` and
+`update` take an `alarm` with `ring`, `position`, `size`, `screen`,
+`over_full_screen`, `sound`, `tone`, `louder`, `says`, `say`, `repeat_minutes`,
 `snooze_minutes` and `snoozes`. Whatever it leaves out rings as its agent does.
