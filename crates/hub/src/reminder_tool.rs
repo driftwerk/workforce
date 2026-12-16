@@ -8,10 +8,11 @@ use serde::Deserialize;
 use workforce_agent::tools::{Tool, ToolResult};
 
 use crate::authz::{always_admin, IsAdminFn};
-use crate::hub_core::schedules::{JobPayload, Schedule};
+use crate::hub_core::schedules::{JobEdit, JobPayload, Schedule, ScheduledJob};
 use crate::scheduler::{schedule_mutable_by, schedule_visible_to, Scheduler};
-use crate::scheduler_tool::parse_relative_time;
+use crate::scheduler_tool::{editor, parse_relative_time};
 use crate::user_config::current_identity_id;
+use workforce_core::alarm::Alarm;
 
 /// Opaque refusal for cancelling a reminder the caller doesn't own. Identical
 /// for not-found and not-owned so a member can't probe another user's reminder
@@ -71,9 +72,12 @@ struct ReminderInput {
     /// IANA timezone for cron expression, e.g. "Europe/London".
     #[serde(default)]
     timezone: Option<String>,
-    /// Reminder/job ID (for cancel action).
+    /// Reminder/job ID (for update and cancel).
     #[serde(default)]
     job_id: Option<String>,
+    /// How it rings in Desk, in place of its agent's own settings there.
+    #[serde(default)]
+    alarm: Option<serde_json::Value>,
 }
 
 #[async_trait]
@@ -83,7 +87,7 @@ impl Tool for ReminderTool {
     }
 
     fn description(&self) -> &str {
-        "Set, list, or cancel personal reminders"
+        "Set, list, update or cancel personal reminders, and how each rings in Desk"
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -92,7 +96,7 @@ impl Tool for ReminderTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["set", "list", "cancel"],
+                    "enum": ["set", "list", "update", "cancel"],
                     "description": "Action to perform"
                 },
                 "message": {
@@ -125,8 +129,9 @@ impl Tool for ReminderTool {
                 },
                 "job_id": {
                     "type": "string",
-                    "description": "Reminder ID to cancel (for cancel)"
-                }
+                    "description": "Reminder ID (for update and cancel)"
+                },
+                "alarm": Alarm::input_schema()
             },
             "required": ["action"]
         })
@@ -140,9 +145,10 @@ impl Tool for ReminderTool {
         match input.action.as_str() {
             "set" => self.handle_set(input, start).await,
             "list" => self.handle_list(start).await,
+            "update" => self.handle_update(input, start).await,
             "cancel" => self.handle_cancel(input, start).await,
             other => Ok(ToolResult::failure(
-                format!("Unknown action '{}'. Use: set, list, cancel", other),
+                format!("Unknown action '{}'. Use: set, list, update, cancel", other),
                 start.elapsed().as_millis() as u64,
             )),
         }
@@ -159,6 +165,10 @@ impl ReminderTool {
                     start.elapsed().as_millis() as u64,
                 ));
             }
+        };
+        let alarm = match Alarm::from_optional(input.alarm) {
+            Ok(alarm) => alarm.unwrap_or_default(),
+            Err(e) => return Ok(ToolResult::failure(e, start.elapsed().as_millis() as u64)),
         };
 
         // Auto-capture user_id from the current agent context.
@@ -242,7 +252,7 @@ impl ReminderTool {
 
         let job_id = match self
             .scheduler
-            .add_job_with_desc(&name, None, schedule.clone(), payload)
+            .add_alarmed_job(&name, None, schedule.clone(), payload, alarm.clone())
             .await
         {
             Ok(id) => id,
@@ -270,6 +280,7 @@ impl ReminderTool {
                 "message": message,
                 "schedule": schedule_desc,
                 "user_id": user_id,
+                "alarm": alarm,
                 "status": "created",
                 "type": "reminder"
             }),
@@ -296,6 +307,7 @@ impl ReminderTool {
                     "next_run": j.next_run.map(|t| t.to_rfc3339()),
                     "last_run": j.last_run.map(|t| t.to_rfc3339()),
                     "run_count": j.run_count,
+                    "alarm": j.alarm,
                     "payload": match &j.payload {
                         JobPayload::Reminder { text, user_id } => serde_json::json!({
                             "message": text,
@@ -316,53 +328,85 @@ impl ReminderTool {
         ))
     }
 
-    async fn handle_cancel(&self, input: ReminderInput, start: Instant) -> Result<ToolResult> {
-        let job_id = match input.job_id {
-            Some(id) if !id.is_empty() => id,
-            _ => {
-                return Ok(ToolResult::failure(
-                    "Missing 'job_id' — which reminder to cancel? Use 'list' to see active reminders.",
-                    start.elapsed().as_millis() as u64,
-                ));
-            }
+    /// The reminder `job_id` names, when the caller may change it; else
+    /// what to tell them.
+    async fn own_reminder(
+        &self,
+        job_id: Option<String>,
+        verb: &str,
+    ) -> Result<ScheduledJob, String> {
+        let Some(job_id) = job_id.filter(|id| !id.is_empty()) else {
+            return Err(format!(
+                "Missing 'job_id' — which reminder to {verb}? Use 'list' to see active reminders."
+            ));
         };
-
         // Owner gate FIRST — before any existence/type detail leaks. Same
         // opaque message for not-found and not-owned, so a member cannot probe
         // another user's reminder IDs by observing distinct errors.
         let caller = current_identity_id();
         let is_admin = (self.is_admin)();
-        let job = match self.scheduler.get_job(&job_id).await {
-            Some(j) if schedule_mutable_by(&j, caller.as_deref(), is_admin) => j,
-            _ => {
-                return Ok(ToolResult::failure(
-                    NOT_YOURS,
-                    start.elapsed().as_millis() as u64,
-                ));
-            }
-        };
-
-        // Caller owns it (or is admin) — now enforce that it's actually a
-        // reminder before removing.
-        if job.is_reminder {
-            self.scheduler.remove_job(&job_id).await;
-            Ok(ToolResult::success(
-                serde_json::json!({
-                    "job_id": job_id,
-                    "name": job.name,
-                    "status": "cancelled"
-                }),
-                start.elapsed().as_millis() as u64,
-            ))
-        } else {
-            Ok(ToolResult::failure(
-                format!(
-                    "Job '{}' is not a reminder. Use the scheduler tool to manage scheduled tasks.",
-                    job_id
-                ),
-                start.elapsed().as_millis() as u64,
-            ))
+        match self.scheduler.get_job(&job_id).await {
+            Some(j) if !schedule_mutable_by(&j, caller.as_deref(), is_admin) => Err(NOT_YOURS.into()),
+            Some(j) if j.is_reminder => Ok(j),
+            Some(_) => Err(format!(
+                "Job '{job_id}' is not a reminder. Use the scheduler tool to manage scheduled tasks."
+            )),
+            None => Err(NOT_YOURS.into()),
         }
+    }
+
+    async fn handle_update(&self, input: ReminderInput, start: Instant) -> Result<ToolResult> {
+        let elapsed = || start.elapsed().as_millis() as u64;
+        let alarm = match Alarm::from_optional(input.alarm) {
+            Ok(Some(alarm)) => alarm,
+            Ok(None) => {
+                return Ok(ToolResult::failure(
+                    "Missing 'alarm' — how should the reminder ring?",
+                    elapsed(),
+                ))
+            }
+            Err(e) => return Ok(ToolResult::failure(e, elapsed())),
+        };
+        let job = match self.own_reminder(input.job_id, "update").await {
+            Ok(job) => job,
+            Err(e) => return Ok(ToolResult::failure(e, elapsed())),
+        };
+        let edit = JobEdit {
+            alarm: Some(alarm),
+            ..JobEdit::default()
+        };
+        Ok(
+            match self.scheduler.update_job(&job.id, edit, &editor()).await {
+                Ok(Some(job)) => ToolResult::success(
+                    serde_json::json!({
+                        "job_id": job.id,
+                        "name": job.name,
+                        "alarm": job.alarm,
+                        "status": "updated"
+                    }),
+                    elapsed(),
+                ),
+                Ok(None) => ToolResult::failure(NOT_YOURS, elapsed()),
+                Err(e) => ToolResult::failure(e.to_string(), elapsed()),
+            },
+        )
+    }
+
+    async fn handle_cancel(&self, input: ReminderInput, start: Instant) -> Result<ToolResult> {
+        let elapsed = || start.elapsed().as_millis() as u64;
+        let job = match self.own_reminder(input.job_id, "cancel").await {
+            Ok(job) => job,
+            Err(e) => return Ok(ToolResult::failure(e, elapsed())),
+        };
+        self.scheduler.remove_job(&job.id).await;
+        Ok(ToolResult::success(
+            serde_json::json!({
+                "job_id": job.id,
+                "name": job.name,
+                "status": "cancelled"
+            }),
+            elapsed(),
+        ))
     }
 }
 
@@ -510,6 +554,106 @@ mod tests {
         let reminders = res.output["reminders"].as_array().unwrap();
         assert_eq!(reminders.len(), 1, "A sees only their own reminder");
         assert_eq!(reminders[0]["name"], "a-reminder");
+    }
+
+    async fn as_user(tool: &ReminderTool, user: &str, input: serde_json::Value) -> ToolResult {
+        CURRENT_USER_ID
+            .scope(user.to_string(), tool.execute(input))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reminder_set_with_an_alarm_keeps_it_and_one_desk_cannot_ring_is_not_set() {
+        use workforce_core::alarm::{AlarmPosition, AlarmTone};
+        let sched = test_scheduler().await;
+        let tool = ReminderTool::new(Arc::clone(&sched)).with_admin_policy(never_admin());
+
+        let set = as_user(
+            &tool,
+            "user-A",
+            serde_json::json!({"action": "set", "message": "stretch", "in_time": "1h",
+                               "alarm": {"position": "bottom", "tone": "bell", "snoozes": 3}}),
+        )
+        .await;
+
+        assert!(set.success, "{:?}", set.error);
+        let id = set.output["job_id"].as_str().unwrap();
+        assert_eq!(
+            sched.get_job(id).await.unwrap().alarm,
+            Alarm {
+                position: Some(AlarmPosition::Bottom),
+                tone: Some(AlarmTone::Bell),
+                snoozes: Some(3),
+                ..Alarm::default()
+            }
+        );
+        let listed = as_user(&tool, "user-A", serde_json::json!({"action": "list"})).await;
+        assert_eq!(listed.output["reminders"][0]["alarm"]["position"], "bottom");
+
+        let refused = as_user(
+            &tool,
+            "user-A",
+            serde_json::json!({"action": "set", "message": "stretch", "in_time": "1h",
+                               "alarm": {"repeat": 5}}),
+        )
+        .await;
+        assert!(!refused.success);
+        assert!(refused
+            .error
+            .unwrap()
+            .contains("Unknown alarm setting(s): repeat"));
+        assert_eq!(sched.list_jobs().await.len(), 1, "nothing more was set");
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_updates_how_their_reminder_rings_and_only_a_reminder() {
+        let sched = test_scheduler().await;
+        let bid = seed_reminder(&sched, "b-reminder", "user-B").await;
+        let tool = ReminderTool::new(Arc::clone(&sched)).with_admin_policy(never_admin());
+        let ring = |id: &str| serde_json::json!({"action": "update", "job_id": id, "alarm": {"sound": "voice"}});
+
+        let theirs = as_user(&tool, "user-A", ring(&bid)).await;
+        assert_eq!(theirs.error.as_deref(), Some(NOT_YOURS));
+        assert_eq!(sched.get_job(&bid).await.unwrap().alarm, Alarm::default());
+
+        let without = as_user(
+            &tool,
+            "user-B",
+            serde_json::json!({"action": "update", "job_id": bid}),
+        )
+        .await;
+        assert!(without.error.unwrap().contains("Missing 'alarm'"));
+
+        let own = as_user(&tool, "user-B", ring(&bid)).await;
+        assert!(own.success, "{:?}", own.error);
+        assert_eq!(own.output["alarm"], serde_json::json!({"sound": "voice"}));
+        assert_eq!(
+            sched.get_job(&bid).await.unwrap().alarm.sound,
+            Some(workforce_core::alarm::AlarmSound::Voice)
+        );
+
+        let job = sched
+            .add_job_owned(
+                "a-job",
+                None,
+                Schedule::Every {
+                    every_secs: 3600,
+                    anchor: None,
+                },
+                JobPayload::SystemEvent {
+                    text: "ping".into(),
+                    channel_id: None,
+                    thread_id: None,
+                    user_id: None,
+                },
+                Some("user-B".to_string()),
+                None,
+            )
+            .await
+            .unwrap();
+        let not_a_reminder = as_user(&tool, "user-B", ring(&job)).await;
+        assert!(not_a_reminder.error.unwrap().contains("is not a reminder"));
     }
 
     #[test]

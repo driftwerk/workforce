@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use tracing::warn;
 use uuid::Uuid;
+use workforce_core::alarm::{Alarm, DeskAlarm};
 
 /// [`ScheduledJob::edited_by`] for a save made with the hub's owner token,
 /// which names nobody.
@@ -97,6 +98,11 @@ pub struct ScheduledJob {
     /// allows it an hour, in place of being held to its usual.
     #[serde(default)]
     pub plan_hourly_limit: Option<f64>,
+    /// How its firings ring on Desk, where it sets that in place of its
+    /// agent's own alarm settings there. Always written, so a shared store's
+    /// field merge clears it as well as sets it.
+    #[serde(default)]
+    pub alarm: Alarm,
 }
 
 impl ScheduledJob {
@@ -238,6 +244,14 @@ impl ScheduledJob {
         &["enabled", "paused_by_suspension", "next_run"]
     }
 
+    /// How a firing of this job rings on Desk.
+    pub fn desk_alarm(&self) -> DeskAlarm {
+        DeskAlarm {
+            name: self.name.clone(),
+            alarm: self.alarm.clone(),
+        }
+    }
+
     /// Identity whose budget this job's spend counts against: an explicit
     /// bill-to, else whoever the job runs as.
     pub fn effective_billing_identity(&self) -> Option<&str> {
@@ -350,6 +364,9 @@ pub struct JobEdit {
     /// the plan guard holds it to in place of its usual; 0 clears it.
     #[serde(default)]
     pub plan_hourly_limit: Option<f64>,
+    /// How its firings ring on Desk, in place of what it had.
+    #[serde(default, deserialize_with = "Alarm::deserialize_optional")]
+    pub alarm: Option<Alarm>,
     /// The user has seen what the edit is forecast to cost and approved it.
     #[serde(default)]
     pub confirmed: bool,
@@ -462,6 +479,7 @@ impl JobEdit {
                 ],
             ),
             (self.plan_hourly_limit.is_some(), &["plan_hourly_limit"]),
+            (self.alarm.is_some(), &["alarm"]),
             (self.visibility.is_some(), &["visibility"]),
             (self.session.is_some() || self.tools.is_some(), &["payload"]),
         ]
@@ -497,6 +515,9 @@ impl JobEdit {
         }
         if let Some(visibility) = self.visibility {
             job.visibility = Some(visibility);
+        }
+        if let Some(alarm) = self.alarm {
+            job.alarm = alarm;
         }
         if let JobPayload::AgentTurn { channel, tools, .. } = &mut job.payload {
             match self.session {

@@ -768,6 +768,9 @@ pub struct DeskMark {
     /// them, its buttons with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<DeskCard>,
+    /// The reminder or job whose firing this is, and how it rings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm: Option<crate::alarm::DeskAlarm>,
     /// Whether a boss's word to the person notifies, as their update
     /// settings say: unsaid by a hub that doesn't weigh them.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -104,6 +104,23 @@ Charging a job to another budget changes nothing here.
 ## Reminders
 
 Reminders are lighter: `set` with a message and a time, once or on a cadence,
-`list`, and `cancel`. A reminder arrives as a direct message to you wherever it was
+`list`, `update`, and `cancel`. A reminder arrives as a direct message to you wherever it was
 set. Use a reminder when you want a nudge, and a scheduled job when you want the
 agent to do work.
+
+## Alarms in Desk
+
+A reminder or a job set in Desk rings there when it fires: a popup with
+**Snooze** and **Dismiss**, and a sound. Each agent rings its own way: in Desk,
+open the agent's settings and choose under **Reminders and alarms** where the
+popup shows (the middle, a corner, the top or the bottom), an alarm tone, the
+agent's voice saying the message, or the tone then the voice, how many minutes
+it repeats, how long a snooze lasts and how many snoozes it allows. An agent you
+haven't set rings a chime at the top right for a minute, with three five-minute
+snoozes.
+
+Any one reminder or job can ring its own way. Ask for it when you set it ("remind
+me at 3 with the bell, in the middle of the screen, for five minutes"), or later:
+the `reminder` tool's `set` and `update` and the `scheduler` tool's `create` and `update`
+take an `alarm` with `ring`, `position`, `sound`, `tone`, `say`, `repeat_minutes`,
+`snooze_minutes` and `snoozes`. Whatever it leaves out rings as its agent does.
