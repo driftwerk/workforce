@@ -808,6 +808,41 @@ impl Cadence {
         PRESETS.into_iter().find(|p| shape(p) == Some(mine))
     }
 
+    /// Every key, as `[oversight.updates]` says it.
+    pub fn written(&self) -> toml::Table {
+        let quiet = self
+            .quiet_hours
+            .map_or(String::new(), |((fh, fm), (uh, um))| {
+                format!("{fh:02}:{fm:02}-{uh:02}:{um:02}")
+            });
+        let also_to = [
+            ("desk", self.also_to.desk),
+            ("slack", self.also_to.slack),
+            ("iphone", self.also_to.iphone),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(to, _)| Value::from(to))
+        .collect::<Vec<_>>();
+        self.preset_keys()
+            .map(|(k, v)| (k.to_string(), Value::from(v)))
+            .chain([
+                ("quiet_hours".into(), Value::from(quiet)),
+                ("quiet_needs_you".into(), Value::from(self.quiet_needs_you)),
+                ("decisions".into(), Value::from(self.decisions.as_str())),
+                ("also_to".into(), Value::Array(also_to)),
+            ])
+            .collect()
+    }
+
+    /// It with `keys`, some of `[oversight.updates]`'s, laid over it, or
+    /// what is wrong with them, in plain words.
+    pub fn laid(&self, keys: &toml::Table) -> Result<Self, String> {
+        let mut t = self.written();
+        t.extend(keys.iter().map(|(k, v)| (k.clone(), v.clone())));
+        cadence_of(Some(&t))
+    }
+
     /// What a preset sets, each key as `[oversight.updates]` says it.
     pub fn preset_keys(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
         Self::ROWS
@@ -2112,6 +2147,44 @@ mod tests {
 
     /// Each preset reads back as itself, through the config as written;
     /// a changed row, roundup or working notes is Custom.
+    #[test]
+    fn a_cadence_written_reads_back_as_itself_and_keys_laid_over_it_are_checked() {
+        let custom = Cadence {
+            quiet_hours: None,
+            also_to: AlsoTo {
+                desk: false,
+                slack: true,
+                iphone: true,
+            },
+            decisions: Decided::All,
+            needs_you: Route::Ask,
+            ..Cadence::preset("very_quiet").unwrap()
+        };
+        for c in PRESETS
+            .into_iter()
+            .filter_map(Cadence::preset)
+            .chain([custom])
+        {
+            assert_eq!(c.laid(&toml::Table::new()), Ok(c));
+            assert_eq!(cadence_of(Some(&c.written())), Ok(c));
+        }
+        let keys = |t: &str| -> toml::Table { toml::from_str(t).unwrap() };
+        let laid = Cadence::default()
+            .laid(&keys("roundup = \"2h\"\nworking_notes = \"off\""))
+            .unwrap();
+        assert_eq!(laid.roundup, RoundupEvery::Minutes(120));
+        assert_eq!(laid.working_notes, WorkingNotes::Off);
+        assert_eq!(laid.quiet_hours, Cadence::default().quiet_hours);
+        assert!(Cadence::default()
+            .laid(&keys("roundup = \"weekly\""))
+            .unwrap_err()
+            .starts_with("How often the roundup comes"));
+        assert!(Cadence::default()
+            .laid(&keys("roundup = \"never\""))
+            .unwrap_err()
+            .starts_with("With no roundups, finished work and progress would never be told"));
+    }
+
     #[test]
     fn each_preset_round_trips_and_any_change_is_custom() {
         for name in PRESETS {

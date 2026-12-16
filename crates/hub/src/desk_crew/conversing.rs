@@ -34,7 +34,7 @@ use super::CrewHub;
 use crate::boss::deliver::{self, Word};
 use crate::boss::roundup::Asked;
 use crate::boss::runner::Hands;
-use crate::boss::store::{BossStore, Conversation};
+use crate::boss::store::{BossStore, Conversation, SetBy};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 use crate::boss::{newer_word, person, slack};
 
@@ -143,11 +143,12 @@ impl CrewHub {
     }
 
     /// `tool`'s call with `input`, read into what it would do, for the boss
-    /// `b` at `level`.
+    /// `b` at `level` in its turn of `c`.
     pub(crate) async fn weigh(
         self: &Arc<Self>,
         b: &Bound,
         level: Level,
+        c: &Conversation,
         tool: &'static str,
         input: &Value,
     ) -> Result<Weighed, String> {
@@ -193,15 +194,16 @@ impl CrewHub {
             ..Order::of(input)
         };
         let acting = self
-            .acting(&prepared.action, agent, level, order.urgent)
+            .acting(&prepared.action, agent, level, order.urgent, c)
             .await;
         let about = about(&prepared.action);
-        let rules = Some(match acting {
+        let rules = match acting {
+            Acting::Updates { theirs: true } => None,
             Acting::Control(Control::End { charge: true }) => {
-                self.ending_rules(&prepared.action, &b.oversight)
+                Some(self.ending_rules(&prepared.action, &b.oversight))
             }
-            _ => self.gate(&prepared.action, &b.oversight),
-        });
+            _ => Some(self.gate(&prepared.action, &b.oversight)),
+        };
         Ok(Weighed {
             acting,
             about,
@@ -298,8 +300,16 @@ impl CrewHub {
         }))
     }
 
-    /// What `action` would do, as the level table weighs it, read now.
-    async fn acting(&self, action: &Action, agent: &str, level: Level, urgent: bool) -> Acting {
+    /// What `action` would do, as the level table weighs it, read now, in
+    /// the boss's turn of `c`.
+    async fn acting(
+        &self,
+        action: &Action,
+        agent: &str,
+        level: Level,
+        urgent: bool,
+        c: &Conversation,
+    ) -> Acting {
         let to = |s: &Uuid| match self.desk.view(*s).map(|v| v.origin) {
             Ok(Origin::External) => Recipient::Terminal,
             _ => Recipient::Session,
@@ -369,6 +379,14 @@ impl CrewHub {
                 Acting::Ticket(Ticket::Write)
             }
             Action::MachineRun { .. } => Acting::MachineRun,
+            Action::Preference { tool, .. } if tool == super::cadence_tool::NAME => {
+                Acting::Updates {
+                    theirs: match self.bosses() {
+                        Some(bosses) => crate::boss::updates::heard(bosses.store.as_ref(), c).await,
+                        None => false,
+                    },
+                }
+            }
             Action::Preference { .. }
             | Action::ChangeOversight { .. }
             | Action::Escalate { .. } => Acting::Preference,
@@ -411,7 +429,7 @@ impl CrewHub {
             return self.clean_up(store, c, since, b, input).await;
         }
         let level = self.conversing_level(b);
-        let w = match self.weigh(b, level, tool, input).await {
+        let w = match self.weigh(b, level, c, tool, input).await {
             Ok(w) => w,
             Err(why) => {
                 let session = input["session_id"]
@@ -550,6 +568,11 @@ impl CrewHub {
     ) -> Result<Outcome, Refused> {
         let agent = b.service.agent_id.as_str();
         match &w.doing {
+            Doing::Here { prepared, .. } if w.acting == (Acting::Updates { theirs: true }) => self
+                .updates_changed(b, Some(c), &prepared.input, SetBy::Chat)
+                .await
+                .map(Outcome::Done)
+                .map_err(Refused::other),
             Doing::Here {
                 prepared, order, ..
             } => {
@@ -1001,6 +1024,27 @@ impl CrewHub {
             [] => Err(Untold::Unreached),
             _ => Err(Untold::Whose),
         }
+    }
+
+    /// Changes the update settings of the person of `c`, the boss `b`'s
+    /// conversation with them, as `input` says and `by` asked, in `b`'s
+    /// config.toml, theirs: what the boss is told.
+    pub(crate) async fn updates_changed(
+        &self,
+        b: &Bound,
+        c: Option<&Conversation>,
+        input: &Value,
+        by: SetBy,
+    ) -> Result<Value, String> {
+        let bosses = self.bosses().ok_or("Not changed: Desk is not running.")?;
+        let kept = crate::boss::updates::Kept::Config {
+            crew: self,
+            service: &b.service,
+            oversight: &b.oversight,
+        };
+        crate::boss::updates::set(bosses, &kept, c, input, by)
+            .await
+            .map(|cadence| crate::boss::updates::changed(&cadence))
     }
 
     /// The person asks the conversation boss `agent` for its roundup now:

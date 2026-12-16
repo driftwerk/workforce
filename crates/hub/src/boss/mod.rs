@@ -38,6 +38,8 @@ mod tests;
 pub mod tools;
 pub mod transcript;
 #[cfg(feature = "postgres")]
+pub(crate) mod updates;
+#[cfg(feature = "postgres")]
 pub mod watch;
 pub mod work;
 

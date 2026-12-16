@@ -35,7 +35,7 @@ mod assignments;
 mod away;
 mod backoff;
 mod board;
-mod cadence_tool;
+pub(crate) mod cadence_tool;
 mod checkpoint;
 mod close_asked;
 mod closing;

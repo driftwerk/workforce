@@ -22,6 +22,7 @@ use workforce_orchestrator::workflow_store::EditContext;
 
 use super::tools::Bound;
 use super::CrewHub;
+use crate::serve::AgentService;
 
 pub const NAME: &str = "crew.updates_cadence";
 
@@ -45,7 +46,7 @@ pub fn schema() -> Value {
 
 /// The cadence keys `input` sets, as TOML values: a preset's first, then
 /// each key given. None given: nothing to change.
-pub(super) fn changes(input: &Value) -> Result<Vec<(&'static str, toml_edit::Value)>, String> {
+pub(crate) fn changes(input: &Value) -> Result<Vec<(&'static str, toml_edit::Value)>, String> {
     let mut out: Vec<(&'static str, toml_edit::Value)> = Vec::new();
     if let Some(p) = input["preset"].as_str() {
         let c = Cadence::preset(p.trim())
@@ -267,17 +268,34 @@ impl CrewHub {
         b: &Bound,
         changes: &[(&'static str, toml_edit::Value)],
     ) -> Result<Value, String> {
-        if workforce_desk::grant::is_served(b.service.agent_id.as_str()) {
+        let cadence = self.write_cadence(&b.service, None, changes).await?;
+        Ok(json!(format!(
+            "Changed. Your cadence now: {} Tell the person in one line what you changed.",
+            describe(&cadence, b.oversight.runtime)
+        )))
+    }
+
+    /// Writes `changes` into the boss `service`'s config.toml, the
+    /// person's own, as Desk's settings save it, edited by `person`, else
+    /// the one it works for: the cadence it then reads as, or what is
+    /// wrong, in the settings' words, with nothing changed.
+    pub(crate) async fn write_cadence(
+        &self,
+        service: &AgentService,
+        person: Option<&str>,
+        changes: &[(&'static str, toml_edit::Value)],
+    ) -> Result<Cadence, String> {
+        if workforce_desk::grant::is_served(service.agent_id.as_str()) {
             return Err(
                 "Your settings are kept on the hub that serves you, so they can't be changed here."
                     .into(),
             );
         }
-        let owner = self
-            .person(Some(&b.service))
+        let owner = person
+            .map(str::to_string)
+            .or_else(|| self.person(Some(service)))
             .ok_or("There is no person to change it for.")?;
-        let path = b
-            .service
+        let path = service
             .workspace
             .join(workforce_common::config_files::WORKSPACE_CONFIG);
         let current = workforce_common::config_files::read(&path)
@@ -285,8 +303,8 @@ impl CrewHub {
             .unwrap_or_default();
         let (body, cadence) = apply(&current, changes)?;
         crate::agent_config_write::save(
-            &b.service,
-            b.service.agent_id.as_str(),
+            service,
+            service.agent_id.as_str(),
             self.state.def_store.as_deref(),
             &body,
             EditContext::new("web", Some(owner.as_str())),
@@ -294,10 +312,7 @@ impl CrewHub {
         )
         .await
         .map_err(|e| format!("Not changed: {e}."))?;
-        Ok(json!(format!(
-            "Changed. Your cadence now: {} Tell the person in one line what you changed.",
-            describe(&cadence, b.oversight.runtime)
-        )))
+        Ok(cadence)
     }
 }
 

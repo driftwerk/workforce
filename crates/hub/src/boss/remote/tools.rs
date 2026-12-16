@@ -19,19 +19,22 @@ use workforce_agent::tools::{Reach, Tool, ToolResult};
 use crate::boss::deliver::{self, Word};
 use crate::boss::remote::hands::RemoteHands;
 use crate::boss::roundup;
-use crate::boss::store::{BossStore, Conversation};
+use crate::boss::runner::Hands;
+use crate::boss::store::{BossStore, Conversation, SetBy};
+use crate::boss::updates::{self, Kept};
 use crate::boss::work::{self, WorkTool};
 use crate::boss::{newer_word, BossKey};
 use crate::boss_links::conversation::BossConversation;
 use crate::boss_links::route::{LinkCall, Unreached};
 use crate::boss_links::{links, merge, tools as classic};
+use crate::desk_crew::cadence_tool;
 use crate::desk_crew::conversing::{plainly, route, schema, Call};
 use crate::desk_crew::served::{SERVED_ACT, SERVED_READ};
 use crate::gateway::GatewayState;
 
 /// The tools a boss of a Desk elsewhere has: those of a local one whose
 /// crew calls an engine serves, and its own bookkeeping and words.
-pub(crate) const NAMES: [&str; 10] = [
+pub(crate) const NAMES: [&str; 11] = [
     "crew.sessions",
     "crew.read",
     "crew.start",
@@ -42,6 +45,7 @@ pub(crate) const NAMES: [&str; 10] = [
     work::NAME,
     "crew.ask_person",
     "crew.tell_person",
+    "crew.preferences",
 ];
 
 /// The words of a tool's input that pick its crew call.
@@ -140,6 +144,14 @@ struct RemoteTool {
 impl RemoteTool {
     async fn run(&self, state: &Arc<GatewayState>, input: Value) -> Result<Value, String> {
         let call = call_of(self.name, &input)?;
+        if self.name == "crew.preferences" {
+            return match &call {
+                Call::Own(cadence_tool::NAME, input) | Call::Act(cadence_tool::NAME, input) => {
+                    self.updates(state, input).await
+                }
+                _ => Err("Nothing was done: a boss of a Desk elsewhere keeps only how and when it updates the person, of: updates.".into()),
+            };
+        }
         if !served(&call) {
             let doing = match &call {
                 Call::Act(c, _) | Call::Read(c, _) => plainly(c),
@@ -329,6 +341,30 @@ impl RemoteTool {
 
     /// The conversation whose turn this is, when it is this boss's over
     /// this group.
+    /// `crew.preferences of: updates` in the person's conversation: their
+    /// settings said or their roundup asked for, or changed in their own
+    /// row, over its owner's, on their own word this turn.
+    async fn updates(&self, state: &Arc<GatewayState>, input: &Value) -> Result<Value, String> {
+        let c = self.conversation().await?;
+        let bosses = state
+            .boss
+            .clone()
+            .ok_or("Nothing was done: this hub isn't serving bosses now.")?;
+        let hands = RemoteHands::new(state, bosses.clone());
+        if cadence_tool::changes(input)?.is_empty() {
+            return updates::said(&bosses, &hands, &c, input).await;
+        }
+        if !updates::heard(self.store.as_ref(), &c).await {
+            return Err("Not changed: only the person changes how you tell them things, in their own message to you. Tell them what you'd change.".into());
+        }
+        let (base, _) = hands
+            .updates(&c)
+            .ok_or("Not changed: you no longer run this conversation.")?;
+        updates::set(&bosses, &Kept::Row { base }, Some(&c), input, SetBy::Chat)
+            .await
+            .map(|cadence| updates::changed(&cadence))
+    }
+
     async fn conversation(&self) -> Result<Conversation, String> {
         crate::boss::this_turns(self.store.as_ref())
             .await
@@ -405,6 +441,12 @@ fn input_schema(name: &str, engines: &[String]) -> Value {
     if name == "crew.ask_person" {
         return classic::schema("crew.escalate", engines);
     }
+    if name == "crew.preferences" {
+        let mut s = cadence_tool::schema();
+        s["properties"]["of"] = json!({ "type": "string", "enum": ["updates"], "description": "How and when you update the person" });
+        s["required"] = json!(["of"]);
+        return s;
+    }
     let mut s = schema(name, workforce_desk::engine::startable);
     let session = json!({ "type": "string", "description": "A session as crew.sessions names it: <engine>/<id>" });
     if let Some(props) = s["properties"].as_object_mut() {
@@ -461,6 +503,7 @@ fn describe(name: &str) -> &'static str {
         "crew.watch" => "Your background waits: start one on a time (minutes from now, with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
         "crew.ask_person" => "Give a question a session asked you to the person (on: the engine it is on; message_id: the question's): say why in reason, offer answers in options, and draft one in draft if you can. For what only they can decide.",
         "crew.tell_person" => "Tell the person something in your conversation with them, in your own words (text): what finished, what you decided, what waits on them.",
+        "crew.preferences" => "How and when you update the person (of: updates): with nothing else, their settings, the next roundup and what waits for it; roundup_now: true sends their roundup now. Change them only when they say so in their own message to you: a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (right_away, roundup, ask; needs_you ask is Off), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you, decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) and working_notes (off, important, all). They are the person's own, kept over the group's boss's; then tell them in one line what you changed.",
         _ => "",
     }
 }

@@ -10,6 +10,10 @@
 //! - `POST /api/desk/boss/{agent}/resume`: lifts the person's Stop, and a
 //!   pause for failing turns, from each of them, and wakes them. While the
 //!   person has stopped all their conversations, only what is beneath that.
+//! - `GET /api/desk/boss/{agent}/updates`: the person's update settings for
+//!   their conversation with it, where they are kept, and what waits for
+//!   its roundup; `PUT` changes them (a preset, then any key) as their own
+//!   words in the settings would, refused in the settings' words.
 //! - `POST /api/desk/boss/{agent}/updates/roundup`: "Roundup now" in each
 //!   of them: `{ "asked": true }` when one comes, else `{ "nothing" }`, what
 //!   the person is told: nothing is new since the last.
@@ -38,7 +42,7 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use workforce_common::oversight::Runtime;
+use workforce_common::oversight::{Oversight, Runtime};
 
 use super::hands::HubHands;
 use super::remote::hands::RemoteHands;
@@ -50,6 +54,7 @@ use super::work::{self, ShownItem};
 use super::{conversation, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
+use crate::serve::AgentService;
 
 /// What a turn of a conversation is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -236,6 +241,10 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Ro
         .route("/api/desk/boss/{agent}/state", get(state_of))
         .route("/api/desk/boss/{agent}/work", get(work_shown))
         .route("/api/desk/boss/{agent}/resume", post(resume))
+        .route(
+            "/api/desk/boss/{agent}/updates",
+            get(updates::read).put(updates::change),
+        )
         .route("/api/desk/boss/{agent}/updates/roundup", post(roundup_now));
     let routes = match crew {
         Some(_) => theirs.route("/api/desk/boss/stop", get(stop_of).put(stop)),
@@ -291,28 +300,48 @@ async fn person_asking(
     Ok((person, bosses))
 }
 
-/// How the boss `agent` runs for `person`: as this hub's Desk's boss, or,
-/// asked of one group's conversation (`scope`), as the boss here of that
-/// Desk group of theirs elsewhere, over a live link of theirs. None when it
-/// is neither.
-fn runtime_of(r: &Routes, person: &str, agent: &str, scope: Option<&str>) -> Option<Runtime> {
+/// What the boss `agent` is to the person asking.
+enum Boss {
+    /// This hub's Desk's own, overseeing as its config says.
+    Desks(Arc<AgentService>, Box<Oversight>),
+    /// The boss here of a Desk group of theirs elsewhere.
+    Groups(Arc<AgentService>),
+}
+
+impl Boss {
+    fn runtime(&self, state: &GatewayState) -> Runtime {
+        match self {
+            Self::Desks(_, o) => o.runtime,
+            Self::Groups(service) => match super::remote::converses(state, service) {
+                true => Runtime::Conversation,
+                false => Runtime::Classic,
+            },
+        }
+    }
+}
+
+/// The boss `agent` for `person`: this hub's Desk's boss, or, asked of one
+/// group's conversation (`scope`), the boss here of that Desk group of
+/// theirs elsewhere, over a live link of theirs. None when it is neither.
+fn boss_of(r: &Routes, person: &str, agent: &str, scope: Option<&str>) -> Option<Boss> {
     use crate::boss_links::links;
     let desks = r
         .crew
         .as_ref()
         .and_then(|crew| crew.overseer_named(agent))
-        .map(|(_, o)| o.runtime);
+        .map(|(service, o)| Boss::Desks(service, Box::new(o)));
     let of_groups = || {
         let person = person.parse::<uuid::Uuid>().ok()?;
         links::still_bossed(&r.state, person, agent, scope?).ok()?;
         let id = links::boss_agent(&r.state, person, agent).ok()?;
-        let service = r.state.registry.get(&id)?;
-        Some(match super::remote::converses(&r.state, &service) {
-            true => Runtime::Conversation,
-            false => Runtime::Classic,
-        })
+        r.state.registry.get(&id).map(Boss::Groups)
     };
     desks.or_else(of_groups)
+}
+
+/// How the boss `agent` runs for `person`, as [`boss_of`] finds it.
+fn runtime_of(r: &Routes, person: &str, agent: &str, scope: Option<&str>) -> Option<Runtime> {
+    boss_of(r, person, agent, scope).map(|b| b.runtime(&r.state))
 }
 
 /// Who asks about the boss `agent`, where their conversations are kept,
@@ -521,3 +550,4 @@ async fn stop(
 
 #[cfg(test)]
 mod tests;
+mod updates;

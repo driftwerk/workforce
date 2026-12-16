@@ -299,3 +299,21 @@ fn a_preference_or_directive_change_is_a_card_at_every_level() {
         }
     }
 }
+
+#[test]
+fn the_persons_update_settings_change_on_their_word_at_every_level_and_are_a_card_otherwise() {
+    for level in LEVELS {
+        for on in [true, false] {
+            let at = |theirs| {
+                allowed(
+                    level,
+                    &act(on),
+                    WorkStyle::Direct,
+                    &Acting::Updates { theirs },
+                )
+            };
+            assert_eq!(at(true), Allowed::Run, "{level:?}");
+            assert_eq!(at(false), Allowed::Suggest(PREFERENCE.into()), "{level:?}");
+        }
+    }
+}

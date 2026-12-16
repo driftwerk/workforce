@@ -29,6 +29,15 @@ pub struct MemoryBossStore {
 #[cfg(test)]
 impl MemoryBossStore {
     /// Fails the next `n` records.
+    /// Owes `conversation` `what`, as a migration owes those made before
+    /// a release.
+    pub(crate) fn owe(&self, conversation: Uuid, what: &str) {
+        self.rows
+            .lock()
+            .owed
+            .insert((conversation, what.to_string()));
+    }
+
     pub(crate) fn fail_records(&self, n: usize) {
         self.failing.store(n, std::sync::atomic::Ordering::SeqCst);
     }
@@ -46,6 +55,7 @@ struct Rows {
     transcripts: HashMap<(Uuid, CliKind), Transcript>,
     slack_threads: HashMap<Uuid, SlackThread>,
     update_settings: HashMap<Uuid, UpdateSettings>,
+    owed: HashSet<(Uuid, String)>,
     held: BTreeMap<Uuid, Held>,
     roundups: BTreeMap<Uuid, RoundupSlot>,
     /// Who stopped all their conversations, and when.
@@ -169,6 +179,7 @@ impl Rows {
         self.transcripts.retain(|(c, _), _| *c != id);
         self.slack_threads.remove(&id);
         self.update_settings.remove(&id);
+        self.owed.retain(|(c, _)| *c != id);
         self.held.retain(|_, h| h.conversation != id);
         self.roundups.retain(|_, r| r.conversation != id);
     }
@@ -520,6 +531,17 @@ impl BossStore for MemoryBossStore {
                 })
                 .count(),
         ))
+    }
+
+    async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool> {
+        Ok(self.rows.lock().inbox.values().any(|n| {
+            n.notice.conversation == conversation
+                && n.notice.kind == NoticeKind::Person
+                && n
+                    .given_turn
+                    .as_deref()
+                    .is_some_and(|given| super::super::newer_word::given_to_turn(given, turn))
+        }))
     }
 
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>> {
@@ -970,11 +992,15 @@ impl BossStore for MemoryBossStore {
     async fn set_update_settings(
         &self,
         conversation: Uuid,
+        was: Option<&serde_json::Map<String, serde_json::Value>>,
         settings: &serde_json::Map<String, serde_json::Value>,
         by: SetBy,
-    ) -> Result<UpdateSettings> {
+    ) -> Result<Option<UpdateSettings>> {
         let mut rows = self.rows.lock();
         rows.conversation(conversation)?;
+        if rows.update_settings.get(&conversation).map(|r| &r.settings) != was {
+            return Ok(None);
+        }
         let set = UpdateSettings {
             conversation,
             settings: settings.clone(),
@@ -982,7 +1008,7 @@ impl BossStore for MemoryBossStore {
             updated_by: by,
         };
         rows.update_settings.insert(conversation, set.clone());
-        Ok(set)
+        Ok(Some(set))
     }
 
     async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool> {
@@ -992,6 +1018,28 @@ impl BossStore for MemoryBossStore {
             .update_settings
             .remove(&conversation)
             .is_some())
+    }
+
+    async fn owed(&self, what: &str, limit: usize) -> Result<Vec<Conversation>> {
+        let rows = self.rows.lock();
+        let mut owed: Vec<Conversation> = rows
+            .conversations
+            .values()
+            .filter(|c| rows.owed.contains(&(c.id, what.to_string())))
+            .cloned()
+            .collect();
+        owed.sort_by_key(|c| (c.created_at, c.id));
+        owed.truncate(limit);
+        Ok(owed)
+    }
+
+    async fn pay(&self, what: &str, notice: &NewNotice) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let paid = rows.owed.remove(&(notice.conversation, what.to_string()));
+        if paid {
+            rows.record(notice)?;
+        }
+        Ok(paid)
     }
 
     async fn hold(&self, held: &Held) -> Result<bool> {

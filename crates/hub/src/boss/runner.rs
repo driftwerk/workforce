@@ -88,8 +88,9 @@ pub(crate) trait Hands: Send + Sync {
     /// Tells `c`'s person `reply`, a turn's closing words kept in its DM as
     /// its answer to them, wherever they hear the boss.
     async fn told(&self, c: &Conversation, reply: &Reply);
-    /// `c`'s person's update settings and timezone, while its boss runs it
-    /// as one conversation here.
+    /// `c`'s boss's update settings, as its config gives them, and its
+    /// person's timezone, while it runs `c` as one conversation here: the
+    /// person's own, laid over them, are [`super::updates::settings`].
     fn updates(&self, c: &Conversation) -> Option<(Cadence, Tz)>;
     /// The session `id` of `c`'s boss, as a roundup links it.
     fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink>;
@@ -275,6 +276,9 @@ impl Runner {
             self.wake(c.id);
         }
         for id in roundup::sweep(store, self.hands.as_ref()).await? {
+            self.wake(id);
+        }
+        for id in super::updates::tell_following(store, self.hands.as_ref()).await? {
             self.wake(id);
         }
         self.prune();

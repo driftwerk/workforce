@@ -1492,27 +1492,39 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         let (ann_jwt, bob_jwt) = (sign_in(&ann), sign_in(&bob));
         let hub_token = state.auth_token.clone();
         let app = crate::boss::state::routes(Arc::clone(&state), Some(Arc::clone(&crew)));
-        let ask = |method: &'static str, path: String, bearer: Option<String>| {
-            let app = app.clone();
-            async move {
-                let mut req = Request::builder().method(method).uri(path);
-                if let Some(b) = bearer {
-                    req = req.header("authorization", format!("Bearer {b}"));
+        let send =
+            |method: &'static str, path: String, bearer: Option<String>, body: Option<Value>| {
+                let app = app.clone();
+                async move {
+                    let mut req = Request::builder().method(method).uri(path);
+                    if let Some(b) = bearer {
+                        req = req.header("authorization", format!("Bearer {b}"));
+                    }
+                    let body = match body {
+                        Some(json) => {
+                            req = req.header("content-type", "application/json");
+                            Body::from(json.to_string())
+                        }
+                        None => Body::empty(),
+                    };
+                    let res = app.oneshot(req.body(body).unwrap()).await.unwrap();
+                    let status = res.status();
+                    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    (
+                        status,
+                        serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                    )
                 }
-                let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
-                let status = res.status();
-                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                (
-                    status,
-                    serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
-                )
-            }
+            };
+        let ask = |method: &'static str, path: String, bearer: Option<String>| {
+            send(method, path, bearer, None)
         };
         let state_path = || "/api/desk/boss/desk/state".to_string();
         let resume_path = || "/api/desk/boss/desk/resume".to_string();
         let work_path = || "/api/desk/boss/desk/work".to_string();
+        let updates_path = || "/api/desk/boss/desk/updates".to_string();
 
         let anns = store
             .ensure(Uuid::new_v4(), &BossKey::main("desk", ann.id.to_string()))
@@ -1547,7 +1559,69 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
                 StatusCode::UNAUTHORIZED,
                 "{bearer:?} asks for a roundup"
             );
+            let (status, _) = ask("GET", updates_path(), bearer.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{bearer:?} reads updates");
+            let (status, _) = send(
+                "PUT",
+                updates_path(),
+                bearer.clone(),
+                Some(json!({ "preset": "very_quiet" })),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{bearer:?} changes updates"
+            );
         }
+        let (status, read) = ask("GET", updates_path(), Some(ann_jwt.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["store"], "config");
+        assert_eq!(read["settings"]["needs_you"], "right_away");
+        assert_eq!(
+            read["options"],
+            json!(["needs_you_off", "stopped", "working_notes", "very_quiet"])
+        );
+        for key in ["preset", "nextRoundup", "held", "quietNow"] {
+            assert!(read.get(key).is_some(), "{key} in {read}");
+        }
+        let (status, read) = send(
+            "PUT",
+            updates_path(),
+            Some(ann_desk.clone()),
+            Some(json!({ "preset": "very_quiet", "roundup": "30m" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["preset"], Value::Null, "Custom");
+        assert_eq!(read["settings"]["roundup"], "30m");
+        assert_eq!(
+            crew.oversight_of(&crew.overseer_named("desk").unwrap().0)
+                .updates
+                .cadence
+                .roundup,
+            workforce_common::oversight::RoundupEvery::Minutes(30),
+            "kept in its config.toml"
+        );
+        let (status, read) = send(
+            "PUT",
+            updates_path(),
+            Some(ann_jwt.clone()),
+            Some(json!({ "roundup": "weekly" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{read}");
+        assert!(
+            read["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{read}"
+        );
+        let (status, read) = ask(
+            "GET",
+            "/api/desk/boss/nobody/updates".into(),
+            Some(ann_jwt.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{read}");
         let (status, _) = ask(
             "GET",
             "/api/desk/boss/nobody/state".into(),
