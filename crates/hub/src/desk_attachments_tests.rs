@@ -1381,7 +1381,7 @@ async fn a_channel_s_inline_files_are_kept_by_reference_as_their_person_s() {
 /// files are those of the DM alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_boss_conversation_holds_the_files_of_its_dm_s_threads() {
-    use workforce_common::session::{SessionAttachment, BOSS_KEY};
+    use workforce_common::session::BOSS_KEY;
     use workforce_skills::adapters::image_view::ConversationFiles as _;
     let dir = tempfile::tempdir().unwrap();
     let (scout, _llm) = agent(dir.path(), "scout", "ok", Duration::ZERO).await;
@@ -1413,6 +1413,7 @@ async fn a_boss_conversation_holds_the_files_of_its_dm_s_threads() {
     let listed = files.files(&dm.id).await.unwrap();
     assert_eq!(names(&listed), ["dm.txt"], "an agent's DM holds its own");
 
+    let mut dm = scout.sessions.get(&dm.id).unwrap().unwrap();
     dm.metadata = json!({ (BOSS_KEY): { "runtime": "conversation" } });
     scout.sessions.save(&dm).unwrap();
     let listed = files.files(&dm.id).await.unwrap();
