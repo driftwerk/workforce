@@ -55,6 +55,8 @@ use workforce_desk::plan::PlanState;
 use workforce_desk::{DeskError, PlanDetail, PlanTicketView};
 
 use workforce_desk::plan::{PrRef, ReviewOf};
+use workforce_desk::update_cadence::Saying;
+use workforce_desk::update_write::EventKind;
 
 use super::actions::{Action, Gate, Target};
 use super::github_seen::Pull;
@@ -1178,7 +1180,8 @@ impl CrewHub {
             stuck.join("; ")
         );
         tracing::info!(plan = %p.summary.plan.id, "a plan stalled: the person was told");
-        self.tell_dm(boss, &text).await;
+        self.tell_dm(boss, &text, Saying::Report(EventKind::Problem))
+            .await;
     }
 }
 

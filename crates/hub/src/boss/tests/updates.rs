@@ -6,6 +6,7 @@
 use workforce_common::oversight::{Cadence, Route, WorkingNotes, PRESETS};
 use workforce_core::desk::DeskMark;
 use workforce_desk::update_cadence::Saying;
+use workforce_desk::update_write::EventKind;
 
 use super::*;
 use crate::boss::deliver::Word;
@@ -278,6 +279,56 @@ async fn the_boss_stopping_is_said_as_its_row_says_and_held_once() {
         assert_eq!(
             (told.len(), told[0].notify, told[0].said.as_deref()),
             (1, Some(true), Some("stopped"))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hubs_own_notices_in_its_dm_are_weighed_as_the_boss_words_are() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        let routine = "No longer waiting on you: the docs review (answered in its session)";
+        assert!(
+            hub.crew
+                .said_in_conversation(BOSS, routine, Saying::Report(EventKind::Routine))
+                .await
+        );
+        assert!(marks(&hub, routine).is_empty(), "routine is kept");
+        let needs = "On the build box: a session's request may still wait for you.";
+        assert!(
+            hub.crew
+                .said_in_conversation(BOSS, needs, Saying::NeedsYou)
+                .await
+        );
+        let told = marks(&hub, needs);
+        assert_eq!(
+            (told.len(), told[0].notify, told[0].said.as_deref()),
+            (1, Some(true), Some("needs_you"))
+        );
+        assert_eq!(
+            kept.store
+                .held(c.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.kind, h.keeping, h.text))
+                .collect::<Vec<_>>(),
+            [(HeldKind::Routine, Keeping::Keep, routine.to_string())]
+        );
+        assert!(
+            !hub.crew
+                .said_in_conversation("not-a-boss", needs, Saying::NeedsYou)
+                .await,
+            "said plainly where no boss runs as one conversation"
         );
     })
     .await;
