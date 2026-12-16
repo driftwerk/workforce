@@ -779,6 +779,25 @@ pub struct DeskMark {
     /// `progress`, `routine`, `stopped`): none on its answer to the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
+    /// How much a boss's notice row or working note matters, as its hub
+    /// weighs it: under the person's `working_notes = important` Desk hides
+    /// a routine one. Unsaid by a hub that doesn't weigh them, and on
+    /// everything else, which is never hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<Weight>,
+}
+
+/// How much a row of a boss's conversation beside its words to the person
+/// matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weight {
+    /// What the person would want to see: it acted, or something went
+    /// wrong or waits on them.
+    Important,
+    /// Sessions doing their work, and the boss reading and keeping its
+    /// books.
+    Routine,
 }
 
 /// A boss's card for the person: a suggestion kept on their own Desk, by

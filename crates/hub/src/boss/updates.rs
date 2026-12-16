@@ -32,7 +32,7 @@ use crate::serve::AgentService;
 pub(crate) const OPTIONS: [&str; 4] = ["needs_you_off", "stopped", "working_notes", "very_quiet"];
 
 /// The line each conversation made before this release is owed once.
-const FOLLOWING: &str = "updates:v1";
+pub(crate) const FOLLOWING: &str = "updates:v1";
 
 /// The most conversations owed [`FOLLOWING`] read a sweep: those another
 /// replica runs, or whose boss runs classic, stay owed.

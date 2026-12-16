@@ -518,7 +518,7 @@ pub(super) fn ended(w: &Watch, got: &Value) -> Option<String> {
         WatchKind::Run => Kind::Run,
         WatchKind::Time => Kind::Time,
     };
-    crate::boss::watch::ended(kind, w.until_merged, w.run_id, got)
+    crate::boss::watch::ended(kind, w.until_merged, w.run_id, got).map(|e| e.said)
 }
 
 /// The notice of `w`'s end, with what was read.

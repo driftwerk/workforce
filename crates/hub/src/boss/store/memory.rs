@@ -95,6 +95,7 @@ impl Rows {
                 note: None,
                 waited_at: None,
                 wait_claimed_at: None,
+                ended_well: None,
             },
         );
         Ok(Some(self.seq))
@@ -762,7 +763,13 @@ impl BossStore for MemoryBossStore {
         Ok(())
     }
 
-    async fn end_watch(&self, id: Uuid, outcome: &str, notice: &NewNotice) -> Result<Option<i64>> {
+    async fn end_watch(
+        &self,
+        id: Uuid,
+        outcome: &str,
+        well: bool,
+        notice: &NewNotice,
+    ) -> Result<Option<i64>> {
         let mut rows = self.rows.lock();
         let Some(watch) = rows.watches.get(&id).filter(|w| w.ended_at.is_none()) else {
             return Ok(None);
@@ -771,6 +778,9 @@ impl BossStore for MemoryBossStore {
             return Err(eyre!("watch {id}'s notice is for another conversation"));
         }
         let seq = rows.record(notice)?;
+        if let Some(told) = seq.and_then(|seq| rows.inbox.get_mut(&seq)) {
+            told.ended_well = Some(well);
+        }
         if let Some(watch) = rows.watches.get_mut(&id) {
             watch.ended_at = Some(Utc::now());
             watch.outcome = Some(outcome.into());

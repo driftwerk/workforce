@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use uuid::Uuid;
+use workforce_common::channels::desk::Weight;
 use workforce_common::settings::WorkforceConfig;
 use workforce_core::text_enum;
 
@@ -163,6 +164,28 @@ text_enum!(NoticeKind {
 });
 
 impl NoticeKind {
+    /// How much a row of this kind matters in the boss's DM: what went
+    /// wrong, waits on the person or was handed to them is important; its
+    /// sessions' turns, its own books and its roundups are routine. A
+    /// watch's end is weighed by how it ended ([`super::dm::weight`]).
+    pub fn weight(self) -> Weight {
+        match self {
+            Self::Failed
+            | Self::Asked
+            | Self::Request
+            | Self::Limit
+            | Self::Quiet
+            | Self::Delivery
+            | Self::PersonElsewhere
+            | Self::Handed
+            | Self::WatchEnd
+            | Self::Person => Weight::Important,
+            Self::TurnEnd | Self::Due | Self::CarryOn | Self::Preference | Self::Roundup => {
+                Weight::Routine
+            }
+        }
+    }
+
     /// What the sessions a boss runs did: each is in the next roundup.
     pub const ACTIVITY: [Self; 6] = [
         Self::TurnEnd,
@@ -214,6 +237,9 @@ pub struct Notice {
     /// When a replica last claimed it to give it to the person
     /// ([`BossStore::claim_ask`]).
     pub wait_claimed_at: Option<DateTime<Utc>>,
+    /// Whether the watch a `watch_end` ends ended as it was waited for
+    /// ([`BossStore::end_watch`]): unsaid on any other.
+    pub ended_well: Option<bool>,
 }
 
 text_enum!(WatchKind {
@@ -641,9 +667,15 @@ pub trait BossStore: Send + Sync {
     async fn take_due_watches(&self, lease: Duration, limit: usize) -> Result<Vec<Watch>>;
     /// Records a poll; the next is due `after` from now.
     async fn polled(&self, id: Uuid, failures: i32, after: Duration) -> Result<()>;
-    /// Ends an open watch and records `notice` with it, at once; the
-    /// notice's `seq`, or `None` when it had ended already.
-    async fn end_watch(&self, id: Uuid, outcome: &str, notice: &NewNotice) -> Result<Option<i64>>;
+    /// Ends an open watch, `well` or not, and records `notice` with it, at
+    /// once; the notice's `seq`, or `None` when it had ended already.
+    async fn end_watch(
+        &self,
+        id: Uuid,
+        outcome: &str,
+        well: bool,
+        notice: &NewNotice,
+    ) -> Result<Option<i64>>;
     /// Ends `conversation`'s open watch `id` as the boss asked, with no
     /// notice: it knows. Whether there was one.
     async fn cancel_watch(&self, conversation: Uuid, id: Uuid, outcome: &str) -> Result<bool>;

@@ -8,7 +8,7 @@ use eyre::{eyre, Result};
 use unicode_properties::UnicodeEmoji;
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
-use workforce_common::channels::desk::{dm_thread_channel, DeliveryKind, DeskMark};
+use workforce_common::channels::desk::{dm_thread_channel, DeliveryKind, DeskMark, Weight};
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
 };
@@ -95,6 +95,19 @@ pub(crate) fn show(
         .try_for_each(|n| keep_once(sessions, conversation, &row(conversation, n)).map(drop))
 }
 
+/// How much notice `n`'s row matters: as its kind does, but a watch that
+/// ended as it was waited for is routine, and the line saying once that
+/// the boss now follows the person's update settings is for them to see.
+pub(crate) fn weight(n: &Notice) -> Weight {
+    match (n.notice.kind, n.ended_well) {
+        (NoticeKind::WatchEnd, Some(true)) => Weight::Routine,
+        (NoticeKind::Preference, _) if n.notice.dedupe == super::updates::FOLLOWING => {
+            Weight::Important
+        }
+        (kind, _) => kind.weight(),
+    }
+}
+
 /// Notice `n`'s row in conversation `conversation`: its whole text as the
 /// person reads it, marked a notice of its kind, never the model's history
 /// and never for the person's attention.
@@ -111,6 +124,7 @@ fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
             delivery: Some(DeliveryKind::Notice),
             noticed: true,
             notice: Some(n.notice.kind.as_str().to_string()),
+            weight: Some(weight(n)),
             ..DeskMark::default()
         }),
         ..SessionMessage::user("", None, None, None)

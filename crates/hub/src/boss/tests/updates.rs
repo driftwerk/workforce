@@ -1135,3 +1135,59 @@ async fn a_conversation_from_before_is_told_once_across_replicas_that_its_boss_f
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_notice_row_and_working_note_reaches_desk_weighed() {
+    use workforce_common::channels::desk::Weight;
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        let done = async || {
+            eventually("its turn is done", async || {
+                let rows = kept.inbox(c.id).await;
+                rows.iter().all(|r| r.state == "done").then_some(())
+            })
+            .await
+        };
+        let last_note = || {
+            hub.overseer
+                .sessions
+                .find(DESK_CHANNEL, PERSON)
+                .unwrap()
+                .unwrap()
+                .messages
+                .into_iter()
+                .rev()
+                .find_map(|m| m.desk.filter(|d| d.note))
+                .expect("a working note")
+        };
+
+        let finished = "Ticket 9 finished its turn.";
+        hub.tell(&c, NoticeKind::TurnEnd, finished).await;
+        done().await;
+        assert_eq!(marks(&hub, finished)[0].weight, Some(Weight::Routine));
+        assert_eq!(
+            last_note().weight,
+            Some(Weight::Routine),
+            "it only read: sessions doing their work"
+        );
+
+        let failed = "Ticket 9's session failed: out of disk.";
+        hub.tell(&c, NoticeKind::Failed, failed).await;
+        done().await;
+        assert_eq!(marks(&hub, failed)[0].weight, Some(Weight::Important));
+        assert_eq!(
+            last_note().weight,
+            Some(Weight::Important),
+            "given what went wrong"
+        );
+    })
+    .await;
+}

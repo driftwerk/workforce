@@ -90,17 +90,20 @@ fn a_pull_request_ends_when_its_checks_are_done_or_it_merges() {
             None,
             &github::shaped(github::PR, &green())
         )
-        .as_deref(),
-        Some("its checks are done: success (3 passed, 0 failed)")
+        .map(|e| (e.said, e.well)),
+        Some((
+            "its checks are done: success (3 passed, 0 failed)".into(),
+            true
+        ))
     );
     assert_eq!(ended(WatchKind::Pr, true, None, &green()), None);
     assert_eq!(
-        ended(WatchKind::Pr, true, None, &json!({ "merged": true })).as_deref(),
-        Some("it merged")
+        ended(WatchKind::Pr, true, None, &json!({ "merged": true })),
+        Some(Ended::well("it merged"))
     );
     assert_eq!(
-        ended(WatchKind::Pr, true, None, &json!({ "state": "closed" })).as_deref(),
-        Some("it was closed without merging")
+        ended(WatchKind::Pr, true, None, &json!({ "state": "closed" })),
+        Some(Ended::badly("it was closed without merging"))
     );
 }
 
@@ -114,7 +117,8 @@ fn a_failed_run_with_no_failed_step_is_said_to_be_a_lost_runner() {
         )
     };
     let lost = ended(WatchKind::Run, false, Some(77), &run(json!([]))).unwrap();
-    assert!(lost.contains("gh run rerun 77 --failed"), "{lost}");
+    assert!(lost.said.contains("gh run rerun 77 --failed"), "{lost:?}");
+    assert!(!lost.well);
     let real = ended(
         WatchKind::Run,
         false,
@@ -122,7 +126,7 @@ fn a_failed_run_with_no_failed_step_is_said_to_be_a_lost_runner() {
         &run(json!([{ "name": "cargo test", "conclusion": "failure" }])),
     )
     .unwrap();
-    assert_eq!(real, "the run completed: failure");
+    assert_eq!(real, Ended::badly("the run completed: failure"));
     assert_eq!(
         ended(
             WatchKind::Run,
@@ -153,7 +157,7 @@ fn a_branch_ends_when_a_pull_request_is_opened_from_it() {
         "merged_at": null, "created_at": before }] });
     assert_eq!(
         judged(&w, at(1), github::BRANCH, Ok(open_before)).0,
-        Step::End("a pull request was opened from it: #4 (open)".into()),
+        Step::End(Ended::well("a pull request was opened from it: #4 (open)")),
         "one open already is the one it waits for"
     );
     let opened = json!({ "pulls": [{ "number": 8, "head": "fix-retry", "state": "closed",
@@ -162,7 +166,9 @@ fn a_branch_ends_when_a_pull_request_is_opened_from_it() {
     let (step, said) = judged(&w, at(1), github::BRANCH, Ok(opened));
     assert_eq!(
         step,
-        Step::End("a pull request was opened from it: #8 (merged)".into())
+        Step::End(Ended::well(
+            "a pull request was opened from it: #8 (merged)"
+        ))
     );
     assert!(said.unwrap()["pulls"]
         .as_str()
@@ -174,9 +180,9 @@ fn a_watch_expires_and_a_time_ends_when_it_comes() {
     let pr = watch(WatchKind::Pr);
     assert_eq!(
         look(&pr, at(72 * 60)),
-        Look::Decided(Step::End(
-            "stopped waiting after 72 hours: it hadn't ended".into()
-        ))
+        Look::Decided(Step::End(Ended::badly(
+            "stopped waiting after 72 hours: it hadn't ended"
+        )))
     );
     assert!(matches!(look(&pr, at(1)), Look::Read { name, .. } if name == github::PR));
     let time = Watch {
@@ -192,7 +198,7 @@ fn a_watch_expires_and_a_time_ends_when_it_comes() {
     );
     assert_eq!(
         look(&time, at(30)),
-        Look::Decided(Step::End("the time came".into()))
+        Look::Decided(Step::End(Ended::well("the time came")))
     );
 }
 
@@ -213,7 +219,8 @@ fn a_failed_read_backs_off_and_ends_the_watch_only_after_many() {
     let Step::End(said) = judged(&failing, at(1), github::PR, failed("boom")).0 else {
         panic!("ended");
     };
-    assert!(said.contains("6 times in a row") && said.contains("boom"));
+    assert!(said.said.contains("6 times in a row") && said.said.contains("boom"));
+    assert!(!said.well);
     let limited = Err(Unread::Github(GithubError::RateLimited {
         retry_after: Some(Duration::from_secs(600)),
         said: "slow down".into(),
@@ -248,7 +255,7 @@ fn a_failed_read_backs_off_and_ends_the_watch_only_after_many() {
     else {
         panic!("ended");
     };
-    assert!(unconnected.contains("Connect GitHub"));
+    assert!(unconnected.said.contains("Connect GitHub") && !unconnected.well);
     assert_eq!(
         judged(&w, at(1), github::PR, Err(Unread::NoBoss)).0,
         Step::Again {
@@ -259,7 +266,7 @@ fn a_failed_read_backs_off_and_ends_the_watch_only_after_many() {
     );
     assert!(matches!(
         judged(&failing, at(1), github::PR, Err(Unread::NoBoss)).0,
-        Step::End(gone) if gone.contains("no longer on this hub")
+        Step::End(gone) if gone.said.contains("no longer on this hub") && !gone.well
     ));
     let late = Watch {
         expires_at: at(3),
