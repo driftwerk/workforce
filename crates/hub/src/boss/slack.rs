@@ -573,12 +573,24 @@ impl Given {
 
     /// [`Given::now`], apart from Slack's events, which fetching a large
     /// file would hold up: telling the person in the thread when it wasn't
-    /// kept.
+    /// kept, ran too long or failed.
     async fn later(self, done: Done) {
-        if let Err(why) = self.now(done).await {
-            if let Err(e) = send(&self.service, &self.t, &why, Vec::new()).await {
-                tracing::warn!(conversation = %self.c.id, error = %e, "what a boss's Slack thread didn't keep wasn't said there");
+        let conversation = self.c.id;
+        let given = AssertUnwindSafe(self.now(done)).catch_unwind();
+        let why = match tokio::time::timeout(LINE_WITHIN, given).await {
+            Ok(Ok(Ok(()))) => return,
+            Ok(Ok(Err(why))) => why,
+            Ok(Err(_)) => {
+                tracing::error!(%conversation, "giving what the person did in a boss's Slack thread panicked");
+                person::UNKEPT.to_string()
             }
+            Err(_) => {
+                tracing::error!(%conversation, "giving what the person did in a boss's Slack thread took too long");
+                person::UNKEPT.to_string()
+            }
+        };
+        if let Err(e) = send(&self.service, &self.t, &why, Vec::new()).await {
+            tracing::warn!(%conversation, error = %e, "what a boss's Slack thread didn't keep wasn't said there");
         }
     }
 
@@ -593,13 +605,15 @@ impl Given {
         fetching: Option<BoxFuture<'static, Fetched>>,
     ) -> Result<(), String> {
         let sessions = &self.service.sessions;
-        let fetched = match (person::kept(sessions.as_ref(), &self.c, &id), fetching) {
-            (Some(files), _) => Fetched {
-                files,
-                missed: Vec::new(),
+        let fetched = match fetching {
+            Some(fetching) => match person::kept(sessions.as_ref(), &self.c, &id) {
+                Some(files) => Fetched {
+                    files,
+                    missed: Vec::new(),
+                },
+                None => fetching.await,
             },
-            (None, Some(fetching)) => fetching.await,
-            (None, None) => Fetched::default(),
+            None => Fetched::default(),
         };
         let files = crate::desk_attachments::by_reference(
             &self.c.key.agent,
@@ -662,8 +676,8 @@ impl Given {
 }
 
 /// The longest one thing the person did in a boss's Slack thread is given
-/// to reach its conversation, its files' download included, before what
-/// they did next goes ahead of it.
+/// to reach its conversation, its files' download included, before they
+/// are told it wasn't kept and what they did next goes ahead of it.
 const LINE_WITHIN: Duration = Duration::from_secs(10 * 60);
 
 /// What is still to be given to one conversation from its Slack thread.
@@ -671,7 +685,8 @@ type Line = VecDeque<BoxFuture<'static, ()>>;
 
 /// What is still to be given to each conversation from its Slack thread,
 /// in the order the person did it: while one message waits on its files,
-/// what they do next waits behind it.
+/// what they do next waits behind it. The order is this replica's: what
+/// Slack hands another meanwhile is given there as it comes.
 static LINES: LazyLock<parking_lot::Mutex<HashMap<Uuid, Line>>> = LazyLock::new(Default::default);
 
 /// Whether anything waits to be given to `conversation`.
@@ -688,16 +703,8 @@ fn in_line(conversation: Uuid, job: BoxFuture<'static, ()>) {
             lines.insert(conversation, VecDeque::from([job]));
             tokio::spawn(async move {
                 while let Some(job) = next(conversation) {
-                    match tokio::time::timeout(LINE_WITHIN, AssertUnwindSafe(job).catch_unwind())
-                        .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) => {
-                            tracing::error!(%conversation, "giving what the person did in a boss's Slack thread panicked")
-                        }
-                        Err(_) => {
-                            tracing::error!(%conversation, "giving what the person did in a boss's Slack thread took too long, so it was dropped")
-                        }
+                    if AssertUnwindSafe(job).catch_unwind().await.is_err() {
+                        tracing::error!(%conversation, "answering in a boss's Slack thread panicked");
                     }
                 }
             });
