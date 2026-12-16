@@ -283,9 +283,11 @@ pub(crate) fn brief(
     .chain((waiting > 0).then(|| {
         format!("Waiting on the person: {waiting} (the hub shows them with your roundup)")
     }))
-    .chain((decided > 0).then(|| {
-        format!("Decided without the person, sessions: {decided} (the hub lists them)")
-    }))
+    .chain(
+        (decided > 0).then(|| {
+            format!("Decided without the person, sessions: {decided} (the hub lists them)")
+        }),
+    )
     .chain([format!(
         "Write the roundup with crew.tell_person kind: \"roundup\", roundup: \"{}\": text is its \
          headline line, and sessions one line a session saying what happened in plain words, each \

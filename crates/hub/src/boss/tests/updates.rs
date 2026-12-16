@@ -671,7 +671,10 @@ async fn late_roundup(kept: &Kept, c: &Conversation) {
     store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
     for due in store.roundups(c.id, 5).await.unwrap() {
         if let Some(claim) = store.claim_roundup(due.id).await.unwrap() {
-            store.tell_roundup(due.id, claim, "swept", &[]).await.unwrap();
+            store
+                .tell_roundup(due.id, claim, "swept", &[])
+                .await
+                .unwrap();
         }
     }
     quiet_since_a_roundup(kept, c).await;
