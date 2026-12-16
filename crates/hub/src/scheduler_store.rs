@@ -209,6 +209,7 @@ mod tests {
             paused_by_plan: false,
             plan_resumed_at: None,
             plan_hourly_limit: None,
+            alarm: Default::default(),
         }
     }
 

@@ -1255,6 +1255,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         // The person's Desk takes agents' theme and voice calls: on every hub.
         .merge(crate::desk_themes::router(Arc::clone(&state)))
         .merge(crate::desk_voice::router(Arc::clone(&state)))
+        .merge(crate::desk_speech::router(Arc::clone(&state)))
         .merge(desk_routes(state))
         .fallback(static_fallback);
     hardened(app)
@@ -1724,6 +1725,9 @@ const DESK_ROSTER: &str = "desk.roster";
 /// ([`workforce_common::channels::desk::DeskEdit`]): the reply to the old
 /// version is set aside and the agent answers the new one.
 const DESK_EDIT: &str = "desk.edit";
+/// An agent's words to the person may be asked for as they are to be heard
+/// (`POST /api/desk/agents/{agent}/speech`, [`crate::desk_speech`]).
+const DESK_SPEECH: &str = "desk.speech";
 
 /// Frames only a Desk connection is sent; any other connection is sent the
 /// frames it always was.
@@ -1799,6 +1803,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         DESK_QUEUE,
         DESK_ROSTER,
         DESK_EDIT,
+        DESK_SPEECH,
         workforce_common::channels::desk::PROGRESS_FEATURE,
     ]
     .into_iter()
@@ -2130,6 +2135,13 @@ mod desk_frame_tests {
                 .filter(|f| !DM_ALONE.contains(&f.as_str()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_desk_is_told_it_may_ask_for_words_said_aloud() {
+        for of_a_person in [true, false] {
+            assert!(desk_features(of_a_person).iter().any(|f| f == DESK_SPEECH));
+        }
     }
 
     #[test]
@@ -15571,6 +15583,7 @@ mod schedule_auth_tests {
             paused_by_plan: false,
             plan_resumed_at: None,
             plan_hourly_limit: None,
+            alarm: Default::default(),
         }
     }
 

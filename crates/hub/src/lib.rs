@@ -148,6 +148,7 @@ pub(crate) mod desk_pickup;
 #[cfg(feature = "postgres")]
 pub(crate) mod desk_pool;
 pub(crate) mod desk_reads;
+pub(crate) mod desk_speech;
 pub(crate) mod desk_surface;
 pub mod desk_themes;
 #[cfg(feature = "postgres")]
