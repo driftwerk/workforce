@@ -332,7 +332,7 @@ async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
             Some(Ok(()))
         );
         let said = eventually("both given", async || {
-            Some(s.persons().await).filter(|said| said.len() == 3)
+            Some(s.persons().await).filter(|said| said.len() == 2)
         })
         .await;
         assert!(said[0].contains("see attached"), "{said:?}");
@@ -346,11 +346,11 @@ async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
             "named in order, with the ids view_attachment opens them by: {said:?}"
         );
         assert!(
-            said[1].contains("`clip.mov`, but it was not downloaded"),
-            "{said:?}"
+            said[0].contains("`clip.mov`, but it was not downloaded"),
+            "what wasn't fetched is said with the message: {said:?}"
         );
         assert!(
-            said[2].contains("what's wrong in it?"),
+            said[1].contains("what's wrong in it?"),
             "in the order written: {said:?}"
         );
 
@@ -403,7 +403,7 @@ async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
             Some(s.persons().await).filter(|said| said.iter().any(|n| n.contains("any news?")))
         })
         .await;
-        assert_eq!(said.len(), 4, "sent again, given once: {said:?}");
+        assert_eq!(said.len(), 3, "sent again, given once: {said:?}");
         assert_eq!(
             attached.fetched.load(std::sync::atomic::Ordering::SeqCst),
             1,

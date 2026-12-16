@@ -1048,6 +1048,7 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
             trust: None,
             via: crate::boss::person::Via::desk(&context.turn.place),
             files: &[],
+            unseen: None,
         };
         let given =
             crate::boss::person::given(&crew.state, &overseer, &thread.id, PERSON, &context, words)
@@ -1149,7 +1150,6 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
         )
         .await;
         let shot = {
-            let thread = dm_thread_channel(&Uuid::new_v4().to_string());
             let mut descriptor = workforce_agent::artifacts::ArtifactDescriptor::from_context(
                 workforce_agent::attachments::SESSION_UPLOAD_PRODUCER,
                 workforce_agent::artifacts::ContentType::OctetStream,
@@ -1157,7 +1157,6 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
             )
             .with_file_meta("shot.png", "image/png");
             descriptor.user_id = Some(PERSON.into());
-            descriptor.session_id = Some(thread);
             crate::desk_attachments::tests::store()
                 .write(
                     "desk",
@@ -1194,6 +1193,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     trust: None,
                     via: crate::boss::person::Via::desk(&context.turn.place),
                     files: &attached,
+                    unseen: None,
                 };
                 crate::boss::person::given(
                     &crew.state,
@@ -1434,6 +1434,7 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     trust: None,
                     via: Via::Desk,
                     files: &[],
+                    unseen: None,
                 },
             )
         };

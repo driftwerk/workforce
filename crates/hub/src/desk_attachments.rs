@@ -788,7 +788,8 @@ fn describe_files(
 }
 
 /// `files` a channel gave inline, each kept in `agent`'s store as `owner`'s
-/// download so it rides by reference, named and typed as a Desk upload is:
+/// download so it rides by reference, named, typed and kept as long as a
+/// Desk upload is:
 /// one that can't be kept stays inline. Off the runtime, as storing is.
 #[cfg(feature = "postgres")]
 pub(crate) async fn by_reference(
@@ -839,12 +840,13 @@ fn kept_under(
     };
     let filename = safe_filename(&a.filename);
     let media_type = sniff_upload(&bytes[..bytes.len().min(IMAGE_HEAD)], &filename);
-    let descriptor = workforce_agent::attachments::channel_download(
+    let mut descriptor = workforce_agent::attachments::channel_download(
         agent,
         Some(owner),
         filename.clone(),
         media_type.clone(),
     );
+    descriptor.ttl_seconds = limits().retention.as_secs();
     store
         .write(
             agent,
@@ -1717,9 +1719,13 @@ impl SessionFiles {
         let chain = self.chain(session_id)?;
         let threads = match chain.first().filter(|dm| conversing(dm)) {
             Some(dm) => {
+                let kept_since = chrono::TimeDelta::from_std(limits().retention)
+                    .ok()
+                    .map(|kept| chrono::Utc::now() - kept);
                 crate::desk_surface::dm_threads(self.sessions.as_ref(), &dm.owner, THREADS_HELD)?
                     .into_iter()
                     .filter(|s| s.agent_id == self.agent_id)
+                    .filter(|s| kept_since.is_none_or(|since| s.updated_at > since))
                     .filter_map(|s| self.sessions.get(&s.id).transpose())
                     .collect::<eyre::Result<Vec<_>>>()?
             }
@@ -1784,8 +1790,9 @@ fn inline_size(attachment: &SessionAttachment) -> u64 {
 const INLINE: &str = "inline:";
 
 /// The threads of a boss's DM whose files its conversation holds, at most:
-/// those last written to, each read whole to list its files. An older
-/// thread's files are its own alone.
+/// those last written to within the time a Desk conversation's files are
+/// kept, each read whole to list its files. An older thread's files are its
+/// own alone.
 const THREADS_HELD: usize = 50;
 
 /// Whether `dm` is a boss's one conversation on its Desk DM.

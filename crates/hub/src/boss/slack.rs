@@ -33,6 +33,7 @@ use uuid::Uuid;
 use workforce_common::channels::desk::{DeskMark, DeskSpeaker};
 use workforce_common::channels::{ChannelHint, OutboundMessage};
 use workforce_common::session::SessionAttachment;
+use workforce_desk::attachments::MAX_PER_MESSAGE;
 use workforce_desk::crew::{Crew, ItemRefused};
 use workforce_desk::open_item::{OpenItem, OpenKind};
 
@@ -583,8 +584,8 @@ impl Given {
     }
 
     /// Gives the person's message `id`, `text` with the files `fetching`
-    /// fetches, kept by reference as a Desk upload is, once however often
-    /// Slack sends it, then what was said of those the boss can't see.
+    /// fetches, kept by reference as a Desk upload is, and what the hub
+    /// says of those the boss can't see, once however often Slack sends it.
     /// Sent again, it is given with the files its row kept.
     async fn wrote(
         &self,
@@ -601,40 +602,38 @@ impl Given {
             (None, Some(fetching)) => fetching.await,
             (None, None) => Fetched::default(),
         };
-        let files = crate::desk_attachments::by_reference(
-            &self.c.key.agent,
-            &self.c.key.person,
-            fetched.files,
-        )
-        .await;
+        let mut files = fetched.files;
+        let over = files.split_off(files.len().min(MAX_PER_MESSAGE));
+        let mut files =
+            crate::desk_attachments::by_reference(&self.c.key.agent, &self.c.key.person, files)
+                .await;
+        files.extend(over);
         let (files, shown, unopened) = person::openable(sessions, &self.c, &files).await;
-        if !text.trim().is_empty() || !files.is_empty() {
-            let said = words(id.clone(), text, false);
-            self.spoke(Words {
-                files: &files,
-                mark: DeskMark {
-                    files: shown,
-                    ..said.mark
-                },
-                ..said
-            })
-            .await?;
-        }
-        let missed: Vec<String> = fetched
+        let unseen: Vec<String> = fetched
             .missed
             .into_iter()
             .chain(person::not_opened(&unopened))
             .collect();
-        match missed.is_empty() {
-            true => Ok(()),
-            false => {
-                let unfetched = crate::desk_crew::reported(
-                    &missed.join("\n"),
-                    "the hub, of files the person attached in Slack",
-                );
-                self.told(&format!("{id}:missed"), &unfetched).await
-            }
+        let unseen = (!unseen.is_empty()).then(|| {
+            crate::desk_crew::reported(
+                &unseen.join("\n"),
+                "the hub, of files the person attached in Slack",
+            )
+        });
+        if text.trim().is_empty() && files.is_empty() && unseen.is_none() {
+            return Ok(());
         }
+        let said = words(id, text, false);
+        self.spoke(Words {
+            files: &files,
+            mark: DeskMark {
+                files: shown,
+                ..said.mark
+            },
+            unseen,
+            ..said
+        })
+        .await
     }
 
     async fn spoke(&self, words: Words<'_>) -> Result<(), String> {
@@ -702,6 +701,7 @@ fn words(id: String, text: &str, edited: bool) -> Words<'_> {
         trust: None,
         via: Via::Slack,
         files: &[],
+        unseen: None,
     }
 }
 

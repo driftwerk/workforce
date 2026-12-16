@@ -148,6 +148,8 @@ pub(crate) struct Words<'a> {
     pub via: Via<'a>,
     /// The files it carried, in the order they were attached.
     pub files: &'a [SessionAttachment],
+    /// What the hub says of files it carried that the boss can't see.
+    pub unseen: Option<String>,
 }
 
 /// Gives the person's DM message to the conversation `session_id` is, or
@@ -228,13 +230,13 @@ pub(crate) async fn given(
         return Some(Err(NO_EDITS.into()));
     }
     let (files, shown, unopened) = openable(&service.sessions, &c, words.files).await;
-    let (id, via, blank) = (words.id.clone(), words.via, words.text.trim().is_empty());
     let words = Words {
         files: &files,
         mark: DeskMark {
             files: shown,
             ..words.mark
         },
+        unseen: not_opened(&unopened),
         ..words
     };
     if let Some(parent) = started {
@@ -254,15 +256,7 @@ pub(crate) async fn given(
             return Some(Err(UNKEPT.into()));
         }
     }
-    if !blank || !files.is_empty() {
-        if let Err(why) = spoke(here, &bosses, service.sessions.as_ref(), &c, words).await {
-            return Some(Err(why));
-        }
-    }
-    Some(match not_opened(&unopened) {
-        Some(text) => told(&bosses, &c, via, &format!("{id}:unopened"), &text).await,
-        None => Ok(()),
-    })
+    Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
 }
 
 /// Of `files` the person sent `c`, those its boss can open, in order and
@@ -298,14 +292,19 @@ pub(crate) async fn openable(
 /// What a boss is told of the files `names` the person sent that it can't
 /// open. `None` for none.
 pub(crate) fn not_opened(names: &[String]) -> Option<String> {
-    (!names.is_empty()).then(|| {
-        let names = names
-            .iter()
-            .map(|n| format!("{n:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("The person also attached {names}, which you can't open: ask them to send it again if you need it.")
-    })
+    let it = match names {
+        [] => return None,
+        [_] => "it",
+        _ => "them",
+    };
+    let names = names
+        .iter()
+        .map(|n| format!("{n:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "The person attached {names}, which you can't open: ask them to send {it} again if you need {it}."
+    ))
 }
 
 /// Tells `c` the hub's `text` of what the person did `via` somewhere, keyed
@@ -451,9 +450,11 @@ pub(crate) fn thread_of(dedupe: &str) -> Option<String> {
 /// The `person` notice of `words` in conversation `conversation`: after
 /// `on`, the message of the DM their thread is on as [`quoted_on`] quotes
 /// it when they wrote in one on another, their words fenced as theirs, then
-/// the files they attached ([`attached`]).
+/// the files they attached ([`attached`]) and what the hub says of those it
+/// can't see.
 fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice {
-    let said = (!words.text.trim().is_empty() || words.files.is_empty())
+    let filed = !words.files.is_empty() || words.unseen.is_some();
+    let said = (!words.text.trim().is_empty() || !filed)
         .then(|| notices::quoted_own(words.text, &words.via.from()));
     NewNotice {
         conversation,
@@ -461,11 +462,16 @@ fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice 
         source: words.via.source().into(),
         about: None,
         dedupe: words.via.dedupe(&words.id),
-        text: [on.map(str::to_string), said, attached(words.files)]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n"),
+        text: [
+            on.map(str::to_string),
+            said,
+            attached(words.files),
+            words.unseen.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n"),
         at: chrono::Utc::now(),
     }
 }

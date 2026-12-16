@@ -3848,6 +3848,7 @@ mod uplink_tests {
                         trust: None,
                         via: Via::Desk,
                         files: &[],
+                        unseen: None,
                     },
                 )
                 .await
@@ -3967,6 +3968,7 @@ mod uplink_tests {
             trust: None,
             via: Via::Desk,
             files: &[],
+            unseen: None,
         };
         let session = c.id.to_string();
         let owner = sam.id.to_string();

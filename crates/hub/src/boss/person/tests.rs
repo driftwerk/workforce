@@ -35,6 +35,7 @@ fn words<'a>(id: &str, text: &'a str) -> Words<'a> {
         trust: None,
         via: Via::Desk,
         files: &[],
+        unseen: None,
     }
 }
 
@@ -209,8 +210,38 @@ async fn only_the_files_the_boss_can_open_are_given_to_it() {
     assert_eq!(unopened, ["eves.png", "gone.png"]);
     assert_eq!(
         not_opened(&unopened).unwrap(),
-        r#"The person also attached "eves.png", "gone.png", which you can't open: ask them to send it again if you need it."#
+        r#"The person attached "eves.png", "gone.png", which you can't open: ask them to send them again if you need them."#
     );
+}
+
+/// A message whose files the boss can't see, and nothing else, is still
+/// kept in the DM and given as one notice: what the hub says of them.
+#[tokio::test]
+async fn a_message_of_files_the_boss_cant_see_is_kept_and_given_once() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    let unseen = not_opened(&["gone.png".into()]);
+
+    take(
+        &bosses,
+        &sessions,
+        &c,
+        Words {
+            unseen: unseen.clone(),
+            ..words("m-1", "")
+        },
+    )
+    .await
+    .unwrap();
+
+    let pending = bosses.store.pending(c.id, 10).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(Some(pending[0].notice.text.clone()), unseen);
+    assert_eq!(
+        unseen.unwrap(),
+        r#"The person attached "gone.png", which you can't open: ask them to send it again if you need it."#
+    );
+    assert_eq!(rows(&sessions, &c, "m-1").len(), 1, "kept in the DM");
 }
 
 /// A message with no files keeps its row free of any.

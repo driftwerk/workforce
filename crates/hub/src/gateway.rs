@@ -3265,6 +3265,7 @@ async fn handle_ws(
                                     trust: gateway_trust,
                                     via: crate::boss::person::Via::desk(&d.turn.place),
                                     files: &files,
+                                    unseen: None,
                                 };
                                 let given = crate::boss::person::given(
                                     &state,
