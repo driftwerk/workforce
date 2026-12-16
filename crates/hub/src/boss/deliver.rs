@@ -11,7 +11,7 @@ use eyre::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
-use workforce_common::channels::desk::DeskCard;
+use workforce_common::channels::desk::{DeliveryKind, DeskCard};
 use workforce_common::oversight::Cadence;
 use workforce_desk::crew::Extras;
 use workforce_desk::update_cadence::{gate, next_roundup, quiet_now, Gate, Saying};
@@ -19,6 +19,7 @@ use workforce_desk::update_write::EventKind;
 
 use super::store::{BossStore, Conversation, Held, HeldKind, Keeping};
 use crate::desk_surface::Stamp;
+use crate::serve::AgentService;
 
 /// How long after the person's words a word of the boss's about them is
 /// still its answer to them: past it, it is a problem it reports.
@@ -202,10 +203,7 @@ fn weighed(
     tz: &Tz,
 ) -> std::result::Result<Stamp, (HeldKind, Keeping)> {
     let Some(kind) = kind_of(saying) else {
-        return Ok(Stamp {
-            notify: true,
-            said: None,
-        });
+        return Ok(Stamp::ANSWER);
     };
     match gate(saying, cadence, quiet_now(cadence, now, tz)) {
         Gate::Now { notify } => Ok(Stamp {
@@ -271,6 +269,24 @@ pub(crate) async fn keep_card(
         ..card.holding(c.id)?
     };
     keep(store, c, (HeldKind::NeedsYou, Keeping::Hold), holding, at).await
+}
+
+/// Posts `word`, the hub's own, in `c`'s person's DM or its thread the
+/// word names, as a notice weighed as `stamp` says.
+pub(crate) async fn notice(
+    service: &AgentService,
+    c: &Conversation,
+    word: &Word,
+    stamp: Stamp,
+) -> Result<()> {
+    crate::desk_surface::deliver(
+        service,
+        &c.key.person,
+        &super::person::told_target(word.thread.clone()),
+        crate::desk_surface::Delivery::text(DeliveryKind::Notice, &word.text).stamped(stamp),
+    )
+    .await
+    .map(drop)
 }
 
 /// Delivers `word` to `c`'s person as `cadence` lets it, its times in
@@ -399,13 +415,7 @@ mod tests {
         let quiet = Cadence::preset("very_quiet").unwrap();
         let (d, stamp) = delivered(&store, &c, &quiet, &word(Saying::Answer, "Yes, merged.")).await;
         assert_eq!(d, Delivered::Now);
-        assert_eq!(
-            stamp,
-            Some(Stamp {
-                notify: true,
-                said: None
-            })
-        );
+        assert_eq!(stamp, Some(Stamp::ANSWER));
         assert!(store.held(c.id).await.unwrap().is_empty());
     }
 

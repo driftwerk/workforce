@@ -156,11 +156,9 @@ fn answering(c: &Conversation) -> Vec<String> {
 /// Whether `n` is the person's words given to one of `turns` and in hand.
 fn given_to(turns: &[String], n: &Notice) -> bool {
     let of_turn = |given: &str| {
-        turns.iter().any(|turn| {
-            given
-                .strip_prefix(turn.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-        })
+        turns
+            .iter()
+            .any(|turn| crate::boss::newer_word::given_to_turn(given, turn))
     };
     n.notice.kind == NoticeKind::Person
         && n.state == NoticeState::Given

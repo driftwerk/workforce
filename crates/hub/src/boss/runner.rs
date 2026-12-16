@@ -516,9 +516,13 @@ impl Runner {
             super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
             turn,
         );
+        let answering = format!("{}:answering", again.id());
+        store.regive(c.id, turn.id(), &answering).await?;
         let ended = self
             .ran(c, &super::closing::unanswered(), &again, gives, work)
-            .await?;
+            .await;
+        store.settle(c.id, &answering).await?;
+        let ended = ended?;
         match ended {
             Ended::Kept {
                 closing: Closing::Unsaid,

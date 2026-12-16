@@ -21,6 +21,7 @@ use workforce_desk::crew::By;
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
 use workforce_desk::line::{Delivery, LineMessage, Wait};
 use workforce_desk::model::Origin;
+use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 
 use self::cards::MadeIn;
@@ -736,6 +737,57 @@ impl CrewHub {
         d.session = session;
         d.action = json!({ "refused": refused.kind.as_str() });
         self.record(&mut d).await;
+    }
+
+    /// Says `text`, the hub's own notice, in the DM of `boss` when it runs
+    /// as one conversation, as its person's update settings let it, weighed
+    /// as `saying`: whether it does, so a classic boss's is said plainly.
+    pub(crate) async fn said_in_conversation(
+        &self,
+        boss: &str,
+        text: &str,
+        saying: Saying,
+    ) -> bool {
+        let Some((service, o)) = self
+            .overseer_named(boss)
+            .filter(|(_, o)| o.runtime == Runtime::Conversation)
+        else {
+            return false;
+        };
+        let (Some(bosses), Some(key)) = (
+            self.bosses(),
+            crate::boss::conversation::key_of(self, &service, &o),
+        ) else {
+            return false;
+        };
+        let store = bosses.store.as_ref();
+        let c = match store.find(&key).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::warn!(%boss, error = %format!("{e:#}"), "a boss's conversation couldn't be read to say a notice in");
+                return false;
+            }
+        };
+        let word = Word {
+            text: text.to_string(),
+            thread: None,
+            saying,
+            event: "notice".into(),
+        };
+        let delivered = deliver::deliver(
+            store,
+            &c,
+            &o.updates.cadence,
+            self.desk().timezone(),
+            &word,
+            |stamp| deliver::notice(&service, &c, &word, stamp),
+        )
+        .await;
+        if let Err(e) = delivered {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the hub's notice in a boss's DM couldn't be posted");
+        }
+        true
     }
 
     /// Posts `text` to the person of `c`, the boss `b`'s conversation, in

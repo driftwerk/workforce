@@ -15,6 +15,8 @@ use workforce_common::oversight::Scope;
 use workforce_desk::crew::Kind;
 use workforce_desk::model::DeskEvent;
 use workforce_desk::scope::Seen;
+use workforce_desk::update_cadence::Saying;
+use workforce_desk::update_write::EventKind;
 
 use super::CrewHub;
 
@@ -115,7 +117,12 @@ pub(super) fn logins_loop(
             let Some((service, _)) = crew.overseer_for(&Scope::Ungrouped) else {
                 continue;
             };
-            crew.tell_dm(service.agent_id.as_str(), &event.text).await;
+            crew.tell_dm(
+                service.agent_id.as_str(),
+                &event.text,
+                Saying::Report(EventKind::Problem),
+            )
+            .await;
         }
     }
 }

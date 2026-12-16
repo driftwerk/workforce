@@ -17,6 +17,8 @@ use workforce_desk::crew::{self, By};
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::{self, Paused, Plan, PlanState};
+use workforce_desk::update_cadence::Saying;
+use workforce_desk::update_write::EventKind;
 
 use super::CrewHub;
 use crate::cost_governor::Admission;
@@ -481,7 +483,8 @@ impl CrewHub {
             now,
             self.desk.timezone(),
         );
-        self.tell_dm(&p.boss, &text).await;
+        self.tell_dm(&p.boss, &text, Saying::Report(EventKind::Progress))
+            .await;
     }
 
     /// `p`, paused by its former boss's plan limit, once that no longer

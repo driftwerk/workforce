@@ -46,6 +46,8 @@ use super::actions::{Action, Handout, Target, STATUS_QUESTION};
 use super::conversing::Untold;
 use super::decisions::Done;
 use workforce_desk::open_item_store::Opened;
+use workforce_desk::update_cadence::Saying;
+use workforce_desk::update_write::EventKind;
 use workforce_desk::Speaker;
 
 use super::tools::Bound;
@@ -1002,7 +1004,7 @@ impl CrewHub {
         };
         let ids_said = ids.clone();
         let said = workforce_desk::update_write::Said {
-            kind: workforce_desk::update_write::EventKind::Progress,
+            kind: EventKind::Progress,
             headline: text.clone(),
             body: String::new(),
             ids,
@@ -1035,13 +1037,14 @@ impl CrewHub {
         }
     }
 
-    /// Says `text` in `boss`'s DM, as a notice; in the person's conversation
-    /// with `boss` off Desk instead, when a turn of theirs there is what
-    /// says it ([`crate::desk_surface::notice`]). Never one that says
-    /// nothing: blank, or only a session's marks.
-    async fn say(&self, boss: &str, text: String) {
+    /// Says `text` in `boss`'s DM, as a notice: weighed as `saying` when it
+    /// runs as one conversation ([`Self::said_in_conversation`]); else in
+    /// the person's conversation with `boss` off Desk, when a turn of theirs
+    /// there is what says it ([`crate::desk_surface::notice`]). Never one
+    /// that says nothing: blank, or only a session's marks.
+    async fn say(&self, boss: &str, text: String, saying: Saying) {
         let text = workforce_desk::line::without_marks(&text);
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || self.said_in_conversation(boss, &text, saying).await {
             return;
         }
         let Some((service, _)) = self.overseer_named(boss) else {
@@ -1149,6 +1152,7 @@ impl CrewHub {
                     self.say(
                         &i.boss,
                         format!("Still owed to you: {what}. It isn't in yet, and its session ended, so I'm no longer tracking it."),
+                        Saying::Report(EventKind::Progress),
                     )
                     .await
                 }
@@ -1156,6 +1160,7 @@ impl CrewHub {
                     self.say(
                         &i.boss,
                         format!("Still owed to you: {what}. It isn't in yet."),
+                        Saying::Report(EventKind::Progress),
                     )
                     .await
                 }
@@ -1252,7 +1257,8 @@ impl CrewHub {
                 .is_some_and(|(_, o)| o.updates.enabled);
             if let (Some(closed), false) = (closed, composed) {
                 if let Some(text) = kept_line(&closed) {
-                    self.say(boss, text).await;
+                    self.say(boss, text, Saying::Report(EventKind::Finished))
+                        .await;
                 }
             }
             return Ok(json!(format!("Closed: the person reads “✓ {done}” once.")));
@@ -2230,7 +2236,8 @@ impl CrewHub {
                             if !o.as_ref().is_some_and(|o| o.updates.enabled) =>
                         {
                             if let Some(text) = kept_line(&closed) {
-                                self.say(&closed.boss, text).await;
+                                self.say(&closed.boss, text, Saying::Report(EventKind::Finished))
+                                    .await;
                             }
                         }
                         // A promise of the boss's own it couldn't keep is
@@ -2242,6 +2249,7 @@ impl CrewHub {
                                     "I'm no longer tracking “{}”: {why}.",
                                     crew::one_line(&closed.text, 200)
                                 ),
+                                Saying::Report(EventKind::Problem),
                             )
                             .await;
                         }
@@ -2252,7 +2260,12 @@ impl CrewHub {
                         // What a session waited on, settled elsewhere: one
                         // line, which says how.
                         _ if waiting::is_waiting(&closed.dedupe_key) && closed.said() => {
-                            self.say(&closed.boss, why.clone()).await;
+                            self.say(
+                                &closed.boss,
+                                why.clone(),
+                                Saying::Report(EventKind::Routine),
+                            )
+                            .await;
                         }
                         // A session's question shows its own end where it is.
                         _ if closed.said()
@@ -2285,6 +2298,10 @@ impl CrewHub {
             crew::one_line(&i.text, 300),
             why.trim_end_matches('.')
         );
+        let routine = Saying::Report(EventKind::Routine);
+        if self.said_in_conversation(&i.boss, &text, routine).await {
+            return;
+        }
         if let Err(e) = crate::desk_surface::notice(&service, &owner, text).await {
             tracing::info!(error = %e, "saying an open item closed failed");
         }

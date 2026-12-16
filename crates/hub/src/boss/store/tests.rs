@@ -463,6 +463,57 @@ pub(super) async fn inbox(store: &dyn BossStore) {
     );
 }
 
+pub(super) async fn regives(store: &dyn BossStore) {
+    let c = conversation(store, &unique("kingsley"), "main").await.id;
+    let mut seqs = Vec::new();
+    for (kind, dedupe) in [
+        (NoticeKind::Person, "asked"),
+        (NoticeKind::Person, "asked more"),
+        (NoticeKind::TurnEnd, "ended"),
+        (NoticeKind::Person, "later"),
+    ] {
+        seqs.push(
+            store
+                .record(&notice(c, kind, dedupe))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    store.give(c, &seqs[..1], "c:1").await.unwrap();
+    store.give(c, &seqs[1..3], "c:1:1").await.unwrap();
+    store.give(c, &seqs[3..], "c:10").await.unwrap();
+    assert_eq!(
+        store.regive(c, "c:1", "c:2:answering").await.unwrap(),
+        0,
+        "only what was settled"
+    );
+    for turn in ["c:1", "c:1:1", "c:10"] {
+        store.settle(c, turn).await.unwrap();
+    }
+    assert_eq!(
+        store.regive(c, "c:1", "c:2:answering").await.unwrap(),
+        2,
+        "the person's words of the turn and its follow-ups, never another turn's"
+    );
+    let given = store
+        .person_words(c, Utc::now() - minutes(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        given
+            .iter()
+            .filter(|n| n.state == NoticeState::Given)
+            .map(|n| (n.seq, n.given_turn.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (seqs[0], Some("c:2:answering")),
+            (seqs[1], Some("c:2:answering"))
+        ]
+    );
+    assert_eq!(store.settle(c, "c:2:answering").await.unwrap(), 2);
+}
+
 pub(super) async fn watches(store: &dyn BossStore) {
     let c = conversation(store, &unique("kingsley"), "main").await.id;
     let other = conversation(store, &unique("sam"), "main").await.id;
@@ -1828,6 +1879,7 @@ mod memory {
         watches,
         work,
         carries,
+        regives,
         transcripts,
         people,
         tally,
@@ -1921,6 +1973,7 @@ mod postgres {
         watches,
         work,
         carries,
+        regives,
         transcripts,
         people,
         tally,
