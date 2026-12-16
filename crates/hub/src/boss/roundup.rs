@@ -100,11 +100,6 @@ pub(crate) fn delivery(text: &str) -> Delivery {
     })
 }
 
-/// What a roundup's notice is known by.
-fn dedupe(slot: &str) -> String {
-    format!("roundup:{slot}")
-}
-
 /// The DM row a roundup of `conversation` is posted as, whoever posts it.
 pub(crate) fn row_id(conversation: Uuid, slot: &str) -> Uuid {
     Uuid::new_v5(&conversation, slot.as_bytes())
@@ -403,7 +398,7 @@ async fn open(
         kind: NoticeKind::Roundup,
         source: "hub".into(),
         about: None,
-        dedupe: dedupe(&due.slot),
+        dedupe: RoundupSlot::dedupe(&due.slot),
         text: brief(&due, &held, &activity, tz, &|s| hands.session_link(c, s)),
         at: now,
     });
@@ -413,38 +408,43 @@ async fn open(
     Ok(made && says)
 }
 
-/// Since when `slot`, a roundup of `c` by `cadence`, tells: the one before
-/// it, or the time of the person's before it.
-async fn since_of(
-    store: &dyn BossStore,
+/// Since when `slot`, a roundup by `cadence`, tells, `earlier` being when
+/// the one before it was made: from then, or with none, as [`due`] said
+/// when it was made.
+fn since(
     slot: &RoundupSlot,
+    earlier: Option<DateTime<Utc>>,
     cadence: &Cadence,
     tz: &Tz,
-) -> Result<DateTime<Utc>> {
-    Ok(store
-        .roundups(slot.conversation, 2)
-        .await?
-        .into_iter()
-        .map(|r| r.due_at)
-        .find(|at| *at < slot.due_at)
-        .unwrap_or_else(|| before(cadence, slot.due_at, tz)))
+) -> DateTime<Utc> {
+    earlier.unwrap_or_else(|| {
+        DateTime::parse_from_rfc3339(&slot.slot).map_or(slot.due_at - FIRST_SINCE, |at| {
+            before(cadence, at.with_timezone(&Utc), tz)
+        })
+    })
 }
 
 /// Posts `slot`, a roundup of `c`, in the boss's words where `written` has
-/// them, and keeps it told with what it folded in: by the boss while it is
-/// due, or under the replica's `claim`. Whether it was.
+/// them, and keeps it told with what it folded in, under `claim`. Whether
+/// it was.
 async fn post(
     store: &dyn BossStore,
     hands: &dyn Hands,
     c: &Conversation,
     slot: &RoundupSlot,
     written: Option<&Written>,
-    claim: Option<DateTime<Utc>>,
+    claim: DateTime<Utc>,
 ) -> Result<bool> {
     let (cadence, tz) = hands
         .updates(c)
         .ok_or_else(|| eyre!("its boss no longer runs it as one conversation"))?;
-    let since = since_of(store, slot, &cadence, &tz).await?;
+    let earlier = store
+        .roundups(c.id, 2)
+        .await?
+        .into_iter()
+        .map(|r| r.due_at)
+        .find(|at| *at < slot.due_at);
+    let since = since(slot, earlier, &cadence, &tz);
     let held = store.held(c.id).await?;
     let activity = store.activity(c.id, since, slot.due_at).await?;
     let a = assemble(since, &held, &activity, written, &|s| {
@@ -483,28 +483,25 @@ pub(crate) async fn sweep(store: &dyn BossStore, hands: &dyn Hands) -> Result<Ve
         }
     }
     let (due_before, lapsed_before) = (now - PLAIN_AFTER, now - CLAIM_HOLDS);
-    let mut mine = BTreeMap::new();
-    for slot in store
-        .late_roundups(due_before, lapsed_before, PER_SWEEP)
+    let mine: BTreeMap<Uuid, Conversation> = store
+        .late_roundups(due_before, lapsed_before)
         .await?
-    {
-        if let Some(c) = store
-            .conversation(slot.conversation)
-            .await?
-            .filter(|c| hands.updates(c).is_some())
-        {
-            mine.insert(c.id, c);
-        }
+        .into_iter()
+        .filter(|c| hands.updates(c).is_some())
+        .map(|c| (c.id, c))
+        .collect();
+    if mine.is_empty() {
+        return Ok(woken);
     }
     let ids: Vec<Uuid> = mine.keys().copied().collect();
     for slot in store
         .claim_roundups(&ids, due_before, lapsed_before, PER_SWEEP)
         .await?
     {
-        let Some(c) = mine.get(&slot.conversation) else {
+        let (Some(c), Some(claim)) = (mine.get(&slot.conversation), slot.claimed_at) else {
             continue;
         };
-        if let Err(e) = post(store, hands, c, &slot, None, slot.claimed_at).await {
+        if let Err(e) = post(store, hands, c, &slot, None, claim).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss conversation's late roundup couldn't be posted");
         }
     }
@@ -535,22 +532,45 @@ pub(crate) async fn by_boss(
                 written.slot
             )
         })?;
-    let late = |at: Option<DateTime<Utc>>| {
-        let tz = hands.updates(c).map_or(chrono_tz::UTC, |(_, tz)| tz);
-        let at = at.unwrap_or(slot.due_at).with_timezone(&tz).format("%H:%M");
-        format!("That roundup went out at {at} without your words; say anything new as a report.")
+    let claim = match slot.state {
+        RoundupState::Due => store.claim_roundup(slot.id).await.map_err(unposted)?,
+        _ => None,
     };
-    match slot.state {
-        RoundupState::Due => post(store, hands, c, &slot, Some(written), None)
+    let Some(claim) = claim else {
+        let slot = store
+            .roundup_at(c.id, &written.slot)
             .await
-            .map(|_| "Posted the roundup.".to_string())
-            .map_err(unposted),
-        RoundupState::Posting | RoundupState::Told => Err(late(slot.told_at.or(slot.claimed_at))),
-        RoundupState::Skipped => Err(
-            "That roundup had nothing to tell and was skipped; say anything new as a report."
-                .into(),
-        ),
+            .map_err(unposted)?
+            .unwrap_or(slot);
+        return Err(taken(
+            &slot,
+            hands.updates(c).map_or(chrono_tz::UTC, |(_, tz)| tz),
+        ));
+    };
+    match post(store, hands, c, &slot, Some(written), claim).await {
+        Ok(_) => Ok("Posted the roundup.".into()),
+        Err(e) => {
+            if let Err(e) = store.release_roundup(slot.id, claim).await {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's roundup claim couldn't be released");
+            }
+            Err(unposted(e))
+        }
     }
+}
+
+/// Why the boss can't post `slot`, its time in `tz`: it went out, is going
+/// out, or was skipped.
+fn taken(slot: &RoundupSlot, tz: Tz) -> String {
+    let said = match (slot.state, slot.told_at, slot.by_boss) {
+        (RoundupState::Skipped, _, _) => "That roundup had nothing to tell and was skipped".into(),
+        (RoundupState::Told, Some(at), false) => format!(
+            "That roundup went out at {} without your words",
+            at.with_timezone(&tz).format("%H:%M")
+        ),
+        (RoundupState::Told, _, true) => "That roundup went out in your words already".into(),
+        _ => "That roundup is going out now".to_string(),
+    };
+    format!("{said}; say anything new as a report.")
 }
 
 #[cfg(test)]

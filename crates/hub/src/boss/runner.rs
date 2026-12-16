@@ -38,7 +38,7 @@ const DUE_PER_SWEEP: usize = 100;
 /// How often a replica prunes what boss conversations are done with, and
 /// how long that is kept.
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
-const KEPT_FOR: chrono::Duration = chrono::Duration::days(7);
+const KEPT_FOR: chrono::Duration = chrono::Duration::days(30);
 /// Failed turns in a row before the person is told, and the longest wait
 /// between tries.
 pub(crate) const SAY_FAILING_AT: i32 = 3;
@@ -268,7 +268,7 @@ impl Runner {
         self.prune().await
     }
 
-    /// Prunes what the store keeps done with, kept a week, once a day.
+    /// Prunes what the store keeps done with, kept a month, once a day.
     async fn prune(&self) -> Result<()> {
         if self
             .pruned

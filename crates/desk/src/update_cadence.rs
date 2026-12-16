@@ -1602,6 +1602,39 @@ mod tests {
         assert_eq!(next_roundup(&never, at("2026-11-16T09:10:00Z"), &tz), None);
     }
 
+    #[test]
+    fn the_last_roundup_is_the_latest_time_come_and_the_quiet_hours_end_is_one() {
+        let tz = chrono_tz::Europe::London;
+        let c = balanced();
+        assert_eq!(
+            last_roundup(&c, at("2026-11-16T10:00:00Z"), &tz),
+            Some(at("2026-11-16T10:00:00Z")),
+            "its own time has come"
+        );
+        assert_eq!(
+            last_roundup(&c, at("2026-11-16T10:59:00Z"), &tz),
+            Some(at("2026-11-16T10:00:00Z"))
+        );
+        assert_eq!(
+            last_roundup(&c, at("2026-11-17T06:30:00Z"), &tz),
+            Some(at("2026-11-16T21:00:00Z")),
+            "none in the quiet hours"
+        );
+        assert_eq!(
+            last_roundup(&c, at("2026-11-17T07:05:00Z"), &tz),
+            Some(at("2026-11-17T07:00:00Z")),
+            "what the night held comes as it ends"
+        );
+        let mut never = c;
+        never.roundup = RoundupEvery::Never;
+        assert_eq!(
+            last_roundup(&never, at("2026-11-17T12:00:00Z"), &tz),
+            Some(at("2026-11-17T07:00:00Z"))
+        );
+        never.quiet_hours = None;
+        assert_eq!(last_roundup(&never, at("2026-11-17T12:00:00Z"), &tz), None);
+    }
+
     /// A change of clock neither skips nor moves a roundup: each is a
     /// local clock time, and one the clock jumps over is left out.
     #[test]

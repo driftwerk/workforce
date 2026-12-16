@@ -1153,19 +1153,13 @@ impl BossStore for MemoryBossStore {
         &self,
         due_before: DateTime<Utc>,
         lapsed_before: DateTime<Utc>,
-        limit: usize,
-    ) -> Result<Vec<RoundupSlot>> {
-        let mut late: Vec<RoundupSlot> = self
-            .rows
-            .lock()
-            .roundups
-            .values()
-            .filter(|r| r.late(due_before, lapsed_before))
-            .cloned()
-            .collect();
-        late.sort_by_key(|r| (r.due_at, r.id));
-        late.truncate(limit);
-        Ok(late)
+    ) -> Result<Vec<Conversation>> {
+        let rows = self.rows.lock();
+        Ok(rows.sorted(|c| {
+            rows.roundups
+                .values()
+                .any(|r| r.conversation == c.id && r.late(due_before, lapsed_before))
+        }))
     }
 
     async fn claim_roundups(
@@ -1191,35 +1185,73 @@ impl BossStore for MemoryBossStore {
             .map(|r| {
                 r.state = RoundupState::Posting;
                 r.claimed_at = Some(now);
+                r.by_boss = false;
                 r.clone()
             })
             .collect())
     }
 
+    async fn claim_roundup(&self, id: Uuid) -> Result<Option<DateTime<Utc>>> {
+        let now = Utc::now();
+        Ok(self
+            .rows
+            .lock()
+            .roundups
+            .get_mut(&id)
+            .filter(|r| r.state == RoundupState::Due)
+            .map(|r| {
+                r.state = RoundupState::Posting;
+                r.claimed_at = Some(now);
+                r.by_boss = true;
+                now
+            }))
+    }
+
+    async fn release_roundup(&self, id: Uuid, claim: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .roundups
+            .get_mut(&id)
+            .filter(|r| r.state == RoundupState::Posting && r.claimed_at == Some(claim))
+            .map(|r| {
+                r.state = RoundupState::Due;
+                r.claimed_at = None;
+                r.by_boss = false;
+            })
+            .is_some())
+    }
+
     async fn tell_roundup(
         &self,
         id: Uuid,
-        claim: Option<DateTime<Utc>>,
+        claim: DateTime<Utc>,
         row_id: &str,
         folded: &[Uuid],
     ) -> Result<bool> {
         let now = Utc::now();
         let mut rows = self.rows.lock();
-        let Some(told) = rows.roundups.get_mut(&id).filter(|r| match claim {
-            None => r.state == RoundupState::Due,
-            Some(at) => r.state == RoundupState::Posting && r.claimed_at == Some(at),
-        }) else {
+        let Some(told) = rows
+            .roundups
+            .get_mut(&id)
+            .filter(|r| r.state == RoundupState::Posting && r.claimed_at == Some(claim))
+        else {
             return Ok(false);
         };
         told.state = RoundupState::Told;
         told.told_at = Some(now);
         told.row_id = Some(row_id.into());
-        told.by_boss = claim.is_none();
-        let conversation = told.conversation;
+        let (conversation, dedupe) = (told.conversation, RoundupSlot::dedupe(&told.slot));
         rows.held
             .values_mut()
             .filter(|h| h.conversation == conversation && h.is_open() && folded.contains(&h.id))
             .for_each(|h| h.roundup = Some(id));
+        rows.notices(conversation)
+            .filter(|n| n.state == NoticeState::Pending && n.notice.dedupe == dedupe)
+            .for_each(|n| {
+                n.state = NoticeState::Done;
+                n.done_at = Some(now);
+            });
         Ok(true)
     }
 
