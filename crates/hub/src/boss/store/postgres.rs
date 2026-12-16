@@ -881,6 +881,9 @@ impl BossStore for PostgresBossStore {
                  WHERE state = 'done' AND done_at < $1 ORDER BY done_at LIMIT $2)",
             "DELETE FROM watches WHERE id IN (SELECT id FROM watches \
                  WHERE ended_at < $1 ORDER BY ended_at LIMIT $2)",
+            "DELETE FROM held WHERE id IN (SELECT held.id FROM held \
+                 JOIN roundups ON roundups.id = held.roundup \
+                 WHERE roundups.state = 'told' AND roundups.due_at < $1 LIMIT $2)",
             "DELETE FROM roundups WHERE id IN (SELECT id FROM roundups \
                  WHERE state IN ('told', 'skipped') AND due_at < $1 ORDER BY due_at LIMIT $2)",
             "DELETE FROM held WHERE id IN (SELECT id FROM held \
@@ -1460,7 +1463,7 @@ impl BossStore for PostgresBossStore {
              WHERE id IN (SELECT id FROM roundups \
                  WHERE (state = 'due' AND due_at < $1) \
                     OR (state = 'posting' AND claimed_at < $2) \
-                 ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED) \
+                 ORDER BY due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
              RETURNING *",
             &[&due_before, &lapsed_before, &self::limit(limit)],
             roundup_of,
@@ -1481,8 +1484,8 @@ impl BossStore for PostgresBossStore {
             .query_opt(
                 "UPDATE roundups SET state = 'told', told_at = now(), row_id = $3, \
                      by_boss = $2::timestamptz IS NULL \
-                 WHERE id = $1 AND CASE WHEN $2::timestamptz IS NULL THEN state = 'due' \
-                     ELSE state = 'posting' AND claimed_at = $2 END \
+                 WHERE id = $1 AND ($2::timestamptz IS NULL AND state = 'due' \
+                     OR state = 'posting' AND claimed_at = $2) \
                  RETURNING conversation",
                 &[&id, &claim, &row_id],
             )

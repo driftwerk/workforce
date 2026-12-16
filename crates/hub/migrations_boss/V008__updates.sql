@@ -16,7 +16,7 @@
 -- replica (`posting`, `claimed_at`) and posted plainly; a claim whose
 -- replica never finished lapses.
 --
--- New tables, and the inbox's kinds widened by one: no lock held for long.
+-- New tables, and the inbox's kinds widened by one as V007 widened them.
 ALTER TABLE inbox DROP CONSTRAINT IF EXISTS inbox_kind_check;
 ALTER TABLE inbox ADD CONSTRAINT inbox_kind_check CHECK (kind IN ('turn_end', 'asked', 'request',
     'failed', 'delivery', 'person_elsewhere', 'watch_end', 'limit', 'person', 'handed',
@@ -62,8 +62,7 @@ CREATE TABLE IF NOT EXISTS held (
     settled_at   TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS held_open ON held (conversation, at)
-    WHERE roundup IS NULL AND settled_at IS NULL;
+CREATE INDEX IF NOT EXISTS held_conversation ON held (conversation, at);
 CREATE INDEX IF NOT EXISTS held_about ON held (conversation, about)
     WHERE roundup IS NULL AND settled_at IS NULL;
 CREATE INDEX IF NOT EXISTS held_settled ON held (settled_at) WHERE settled_at IS NOT NULL;
