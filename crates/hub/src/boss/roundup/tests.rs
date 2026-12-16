@@ -293,3 +293,65 @@ fn a_roundup_is_one_row_whoever_posts_it() {
     assert_ne!(row_id(c, "a"), row_id(c, "b"));
     assert_ne!(row_id(c, "a"), row_id(Uuid::new_v4(), "a"));
 }
+
+fn slot(slot: &str, state: RoundupState, due_at: DateTime<Utc>) -> RoundupSlot {
+    RoundupSlot {
+        id: Uuid::new_v4(),
+        conversation: Uuid::nil(),
+        slot: slot.into(),
+        state,
+        due_at,
+        claimed_at: None,
+        told_at: None,
+        row_id: None,
+        by_boss: false,
+    }
+}
+
+#[test]
+fn a_roundup_posted_tells_since_when_it_was_made_to() {
+    let (c, tz) = (hourly(), chrono_tz::UTC);
+    let made_late = slot(&at(13, 0).to_rfc3339(), RoundupState::Due, at(13, 5));
+    assert_eq!(
+        since(&made_late, None, &c, &tz),
+        due(&c, None, at(13, 5), &tz).unwrap().since,
+        "with none before, from the time before its own, as when it was made"
+    );
+    assert_eq!(since(&made_late, Some(at(11, 2)), &c, &tz), at(11, 2));
+    let flushed = slot("flush:x", RoundupState::Due, at(13, 5));
+    assert_eq!(
+        since(&flushed, None, &never(None), &tz),
+        flush(
+            &never(None),
+            &[held(HeldKind::Finished, Keeping::Hold, None, "Merged.")],
+            None,
+            at(13, 5),
+            &tz
+        )
+        .unwrap()
+        .since
+    );
+}
+
+#[test]
+fn a_boss_too_late_for_its_roundup_is_told_why() {
+    let tz = chrono_tz::UTC;
+    let told = |by_boss| RoundupSlot {
+        told_at: Some(at(14, 10)),
+        by_boss,
+        ..slot("s", RoundupState::Told, at(14, 0))
+    };
+    assert_eq!(
+        taken(&told(false), tz),
+        "That roundup went out at 14:10 without your words; say anything new as a report."
+    );
+    assert_eq!(
+        taken(&told(true), tz),
+        "That roundup went out in your words already; say anything new as a report."
+    );
+    assert_eq!(
+        taken(&slot("s", RoundupState::Posting, at(14, 0)), tz),
+        "That roundup is going out now; say anything new as a report."
+    );
+    assert!(taken(&slot("s", RoundupState::Skipped, at(14, 0)), tz).contains("skipped"));
+}
