@@ -759,7 +759,12 @@ async fn post(
         ..Default::default()
     };
     let row = row_id(c.id, &slot.slot);
-    let cards: Vec<Uuid> = g.listed.iter().filter_map(item_of).collect();
+    let cards: Vec<Uuid> = g
+        .listed
+        .iter()
+        .chain(g.held.iter().filter(|h| carded(h)))
+        .filter_map(item_of)
+        .collect();
     hands.post_roundup(c, row, &text, &update, &cards).await?;
     for (h, card) in g
         .held

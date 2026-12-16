@@ -1,6 +1,7 @@
-//! `POST /api/desk/agents/{agent}/speech` `{ "text", "voice": { "provider", "model"? } }`:
-//! an agent's words to the person, written for their screen, as they are to
-//! be heard. The person's Desk reads a boss's update aloud with them, when
+//! `POST /api/desk/agents/{agent}/speech`
+//! `{ "text", "voice": { "provider", "model"? }, "brief"? }`: an agent's
+//! words to the person, written for their screen, as they are to be heard,
+//! in a few sentences when `brief`. The person's Desk reads a boss's update aloud with them, when
 //! they asked to hear its updates: written again by the agent's cheap model
 //! under the rules a spoken turn's answer follows ([`voice_mode_directive`]),
 //! for the voice that says them, on the person's own plan.
@@ -38,24 +39,31 @@ const SAYING: &str = "[SAYING IT ALOUD — what follows is a message you wrote f
      rules above: everything in it that matters, nothing it doesn't say. Answer with only the \
      words to say.]";
 
-/// What the cheap model is told, for `voice`.
-pub(crate) fn system(voice: &DeskSpeech) -> String {
-    format!(
-        "{}\n\n{SAYING}",
-        voice_mode_directive(&voice.provider, voice.model.as_deref(), DESK_CHANNEL)
-    )
+/// What the cheap model is asked besides, for a message said in brief.
+const BRIEF: &str = "[IN BRIEF — say it as a short summary: a few sentences, what matters \
+     most first, never a list.]";
+
+/// What the cheap model is told, for `voice`, and to be `brief`.
+pub(crate) fn system(voice: &DeskSpeech, brief: bool) -> String {
+    let directive = voice_mode_directive(&voice.provider, voice.model.as_deref(), DESK_CHANNEL);
+    if brief {
+        format!("{directive}\n\n{SAYING}\n\n{BRIEF}")
+    } else {
+        format!("{directive}\n\n{SAYING}")
+    }
 }
 
 /// `text`, `service`'s words to the person `person`, as `voice` is to say
-/// them, written on `person`'s plan.
+/// them, in brief when `brief`, written on `person`'s plan.
 pub(crate) async fn aloud(
     service: &AgentService,
     person: Option<&str>,
     text: &str,
     voice: &DeskSpeech,
+    brief: bool,
 ) -> Result<String> {
     let model = crate::turn_loop::cheap_model(service);
-    let system = system(voice);
+    let system = system(voice, brief);
     let messages = [LlmMessage::user(
         text.chars().take(SAID_CHARS).collect::<String>(),
     )];
@@ -96,6 +104,9 @@ pub(crate) async fn aloud(
 struct ToSay {
     text: String,
     voice: DeskSpeech,
+    /// Said as a short summary: a roundup, when the person asks for it short.
+    #[serde(default)]
+    brief: bool,
 }
 
 fn refusal(status: StatusCode, error: &str) -> Response {
@@ -118,7 +129,15 @@ async fn speech(
     if text.is_empty() {
         return refusal(StatusCode::BAD_REQUEST, "nothing_to_say");
     }
-    match aloud(&service, caller.identity_id.as_deref(), text, &asked.voice).await {
+    match aloud(
+        &service,
+        caller.identity_id.as_deref(),
+        text,
+        &asked.voice,
+        asked.brief,
+    )
+    .await
+    {
         Ok(speech) => Json(json!({ "speech": speech })).into_response(),
         Err(e) => {
             tracing::warn!(agent, error = %format!("{e:#}"), "an agent's words couldn't be written to be said aloud");
