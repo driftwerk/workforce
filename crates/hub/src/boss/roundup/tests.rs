@@ -254,11 +254,14 @@ fn a_session_that_only_failed_is_worth_knowing() {
 
 #[test]
 fn a_card_goes_with_the_roundup_however_kept_unless_needs_you_is_off() {
-    let card = |about: &str, text: &str| Held {
+    let card = |keeping: Keeping, about: &str, text: &str| Held {
         card: Some(serde_json::json!({ "as": "card" })),
-        ..held(HeldKind::NeedsYou, Keeping::Keep, Some(about), text)
+        ..held(HeldKind::NeedsYou, keeping, Some(about), text)
     };
-    let cards = vec![card("item:1", "Ship it?"), card("card:s-1", "Allow it?")];
+    let cards = vec![
+        card(Keeping::Hold, "item:1", "Ship it?"),
+        card(Keeping::Keep, "card:s-1", "Allow it?"),
+    ];
 
     let (goes, waiting) = on_floor(&hourly(), cards.clone());
     assert_eq!((goes.len(), waiting), (2, 0));
