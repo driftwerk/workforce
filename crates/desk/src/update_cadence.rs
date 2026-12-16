@@ -849,6 +849,20 @@ pub fn next_roundup<Tz: TimeZone>(
     None
 }
 
+/// The last roundup by `c` at or before `at`, in `tz`: none with no
+/// roundups and no quiet hours, or none in the two days before.
+pub fn last_roundup<Tz: TimeZone>(
+    c: &Cadence,
+    at: DateTime<Utc>,
+    tz: &Tz,
+) -> Option<DateTime<Utc>> {
+    std::iter::successors(next_roundup(c, at - Duration::days(2), tz), |t| {
+        next_roundup(c, *t, tz)
+    })
+    .take_while(|t| *t <= at)
+    .last()
+}
+
 /// Until when what needs the person waits by `c` at `now`, in `tz`: none
 /// when it comes right away; else the next roundup, or, with none to come,
 /// the end of the quiet hours.
@@ -942,6 +956,9 @@ pub struct Roundup {
     pub routine: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<Said>,
+    /// When the next one comes, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<DateTime<Utc>>,
 }
 
 impl Roundup {
@@ -972,6 +989,7 @@ impl Roundup {
             sections,
             routine,
             runs,
+            next: None,
         }
     }
 
@@ -1582,6 +1600,39 @@ mod tests {
         );
         never.quiet_hours = None;
         assert_eq!(next_roundup(&never, at("2026-11-16T09:10:00Z"), &tz), None);
+    }
+
+    #[test]
+    fn the_last_roundup_is_the_latest_time_come_and_the_quiet_hours_end_is_one() {
+        let tz = chrono_tz::Europe::London;
+        let c = balanced();
+        assert_eq!(
+            last_roundup(&c, at("2026-11-16T10:00:00Z"), &tz),
+            Some(at("2026-11-16T10:00:00Z")),
+            "its own time has come"
+        );
+        assert_eq!(
+            last_roundup(&c, at("2026-11-16T10:59:00Z"), &tz),
+            Some(at("2026-11-16T10:00:00Z"))
+        );
+        assert_eq!(
+            last_roundup(&c, at("2026-11-17T06:30:00Z"), &tz),
+            Some(at("2026-11-16T21:00:00Z")),
+            "none in the quiet hours"
+        );
+        assert_eq!(
+            last_roundup(&c, at("2026-11-17T07:05:00Z"), &tz),
+            Some(at("2026-11-17T07:00:00Z")),
+            "what the night held comes as it ends"
+        );
+        let mut never = c;
+        never.roundup = RoundupEvery::Never;
+        assert_eq!(
+            last_roundup(&never, at("2026-11-17T12:00:00Z"), &tz),
+            Some(at("2026-11-17T07:00:00Z"))
+        );
+        never.quiet_hours = None;
+        assert_eq!(last_roundup(&never, at("2026-11-17T12:00:00Z"), &tz), None);
     }
 
     /// A change of clock neither skips nor moves a roundup: each is a

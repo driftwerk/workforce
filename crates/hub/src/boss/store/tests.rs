@@ -1651,21 +1651,52 @@ pub(super) async fn roundups(store: &dyn BossStore) {
     assert_eq!(store.roundup_at(other, noon).await.unwrap(), None);
     assert!(
         !store
-            .tell_roundup(noon_slot.id, Some(now), "row-x", &[])
+            .tell_roundup(noon_slot.id, now, "row-x", &[])
             .await
             .unwrap(),
-        "no replica's claim on a due roundup"
+        "no claim on a due roundup"
     );
+    let boss = store
+        .claim_roundup(noon_slot.id)
+        .await
+        .unwrap()
+        .expect("its boss claims it");
+    assert_eq!(
+        store.claim_roundup(noon_slot.id).await.unwrap(),
+        None,
+        "claimed once"
+    );
+    assert!(
+        store.release_roundup(noon_slot.id, boss).await.unwrap(),
+        "its post failed"
+    );
+    assert!(!store.release_roundup(noon_slot.id, boss).await.unwrap());
+    let boss = store
+        .claim_roundup(noon_slot.id)
+        .await
+        .unwrap()
+        .expect("due again, claimed again");
     assert!(store
-        .tell_roundup(noon_slot.id, None, "row-noon", &[first.id, others.id])
+        .tell_roundup(noon_slot.id, boss, "row-noon", &[first.id, others.id])
         .await
         .unwrap());
     assert!(
         !store
-            .tell_roundup(noon_slot.id, None, "row-y", &[])
+            .tell_roundup(noon_slot.id, boss, "row-y", &[])
             .await
             .unwrap(),
         "told once"
+    );
+    assert_eq!(
+        store
+            .pending(c, 40)
+            .await
+            .unwrap()
+            .iter()
+            .map(|n| n.notice.dedupe.as_str())
+            .collect::<Vec<_>>(),
+        [format!("roundup:{two}")],
+        "a told roundup's notice never given is done with it"
     );
     let told = store.roundup_at(c, noon).await.unwrap().unwrap();
     assert_eq!(told.state, RoundupState::Told);
@@ -1678,11 +1709,56 @@ pub(super) async fn roundups(store: &dyn BossStore) {
         "another conversation's row is never folded"
     );
 
+    let late = |conversations: Vec<Conversation>| {
+        conversations
+            .into_iter()
+            .map(|l| l.id)
+            .filter(|id| [c, other].contains(id))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        late(
+            store
+                .late_roundups(two_at + minutes(10), now - minutes(10))
+                .await
+                .unwrap()
+        ),
+        [c],
+        "late: due and not told"
+    );
+    assert!(late(
+        store
+            .late_roundups(two_at - minutes(10), now - minutes(10))
+            .await
+            .unwrap()
+    )
+    .is_empty());
+    assert!(
+        store
+            .claim_roundups(&[other], two_at + minutes(10), now - minutes(10), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "only the conversations named are claimed"
+    );
+    assert!(store
+        .open_roundup(
+            other,
+            "stuck",
+            noon_at,
+            Some(&roundup_notice(other, "stuck"))
+        )
+        .await
+        .unwrap());
     let claimed = store
-        .claim_roundups(two_at + minutes(10), now - minutes(10), 10)
+        .claim_roundups(&[c], two_at + minutes(10), now - minutes(10), 1)
         .await
         .unwrap();
-    assert_eq!(claimed.len(), 1, "{claimed:?}");
+    assert_eq!(
+        claimed.len(),
+        1,
+        "an earlier late roundup no one here posts never keeps ours waiting: {claimed:?}"
+    );
     let posting = &claimed[0];
     assert_eq!(
         (posting.slot.as_str(), posting.state),
@@ -1691,28 +1767,26 @@ pub(super) async fn roundups(store: &dyn BossStore) {
     let claim = posting.claimed_at.expect("claimed");
     assert!(
         store
-            .claim_roundups(two_at + minutes(10), claim - minutes(1), 10)
+            .claim_roundups(&[c], two_at + minutes(10), claim - minutes(1), 10)
             .await
             .unwrap()
             .is_empty(),
         "a claim that holds is never taken again"
     );
-    assert!(
-        !store
-            .tell_roundup(posting.id, None, "row-boss", &[])
-            .await
-            .unwrap(),
+    assert_eq!(
+        store.claim_roundup(posting.id).await.unwrap(),
+        None,
         "the boss is too late once a replica posts it"
     );
     let retaken = store
-        .claim_roundups(two_at + minutes(10), claim + minutes(1), 10)
+        .claim_roundups(&[c], two_at + minutes(10), claim + minutes(1), 10)
         .await
         .unwrap();
     assert_eq!(retaken.len(), 1, "a lapsed claim is taken again");
     let again = retaken[0].claimed_at.expect("claimed again");
     assert!(
         !store
-            .tell_roundup(posting.id, Some(claim), "row-lapsed", &[second.id])
+            .tell_roundup(posting.id, claim, "row-lapsed", &[second.id])
             .await
             .unwrap(),
         "a lapsed claim tells nothing"
@@ -1721,12 +1795,7 @@ pub(super) async fn roundups(store: &dyn BossStore) {
     store.hold(&answered).await.unwrap();
     store.settle_held(c, "item:9").await.unwrap();
     assert!(store
-        .tell_roundup(
-            posting.id,
-            Some(again),
-            "row-two",
-            &[second.id, answered.id]
-        )
+        .tell_roundup(posting.id, again, "row-two", &[second.id, answered.id])
         .await
         .unwrap());
     let plain = store.roundup_at(c, two).await.unwrap().unwrap();
@@ -1741,8 +1810,9 @@ pub(super) async fn roundups(store: &dyn BossStore) {
         .unwrap());
     assert_eq!(
         store.prune(now + minutes(1)).await.unwrap(),
-        6,
-        "three roundups told or skipped, the two rows folded into them, the one settled"
+        8,
+        "three roundups told or skipped, the two rows folded into them, the one settled, and \
+         the two notices done with them"
     );
     assert_eq!(
         slots(store.roundups(c, 10).await.unwrap()),
@@ -1756,7 +1826,7 @@ pub(super) async fn roundups(store: &dyn BossStore) {
     );
     assert!(
         store
-            .tell_roundup(noon_slot.id, None, "row-z", &[])
+            .tell_roundup(noon_slot.id, boss, "row-z", &[])
             .await
             .is_ok_and(|t| !t),
         "nothing left to tell"
@@ -1770,6 +1840,76 @@ pub(super) async fn roundups(store: &dyn BossStore) {
         "gone with its conversation"
     );
     assert!(store.held(c).await.unwrap().is_empty());
+}
+
+/// Which of `ours` owe a roundup.
+async fn owing(store: &dyn BossStore, ours: &[Uuid]) -> Vec<Uuid> {
+    store
+        .owing_roundups()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .filter(|id| ours.contains(id))
+        .collect()
+}
+
+pub(super) async fn owing_roundups(store: &dyn BossStore) {
+    let person = unique("the-person");
+    let quiet = conversation(store, &person, "main").await.id;
+    let busy = conversation(store, &person, "group-a").await.id;
+    let holding = conversation(store, &person, "group-b").await.id;
+    let ours = [quiet, busy, holding];
+    store
+        .record(&notice(quiet, NoticeKind::Person, "hello"))
+        .await
+        .unwrap();
+    assert!(
+        owing(store, &ours).await.is_empty(),
+        "the person's words are no session's doing"
+    );
+
+    store
+        .record(&notice(busy, NoticeKind::TurnEnd, "t1"))
+        .await
+        .unwrap();
+    store
+        .record(&notice(busy, NoticeKind::Person, "and"))
+        .await
+        .unwrap();
+    store
+        .hold(&held(holding, "session:9", Utc::now()))
+        .await
+        .unwrap();
+    assert_eq!(owing(store, &ours).await, [busy, holding]);
+
+    let now = store.now().await.unwrap();
+    let activity = store
+        .activity(busy, now - minutes(60), now + minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        activity
+            .iter()
+            .map(|n| n.notice.dedupe.as_str())
+            .collect::<Vec<_>>(),
+        ["t1"]
+    );
+    assert!(store
+        .activity(busy, now, now + minutes(1))
+        .await
+        .unwrap()
+        .is_empty());
+
+    assert!(store
+        .open_roundup(busy, "after", now + minutes(1), None)
+        .await
+        .unwrap());
+    assert_eq!(
+        owing(store, &ours).await,
+        [holding],
+        "what came before its last roundup is owed none"
+    );
 }
 
 mod memory {
@@ -1800,7 +1940,8 @@ mod memory {
         slack_threads,
         update_settings,
         holds,
-        roundups
+        roundups,
+        owing_roundups
     );
 }
 
@@ -1893,7 +2034,8 @@ mod postgres {
         slack_threads,
         update_settings,
         holds,
-        roundups
+        roundups,
+        owing_roundups
     );
 
     const ROUNDS: usize = 20;
@@ -2112,7 +2254,7 @@ mod postgres {
 
             let claimed = raced(&a, &b, move |store, _| async move {
                 store
-                    .claim_roundups(now, now - minutes(10), 1)
+                    .claim_roundups(&[c], now, now - minutes(10), 1)
                     .await
                     .unwrap()
                     .pop()
@@ -2131,7 +2273,7 @@ mod postgres {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_boss_and_a_replica_never_both_tell_one_roundup() {
+    async fn the_boss_and_a_replica_never_both_claim_one_roundup() {
         on_postgres(|a, b, _, _| async move {
             let c = conversation(&*a, &unique("the-person"), "main").await.id;
             let now = exact(a.now().await.unwrap());
@@ -2142,19 +2284,23 @@ mod postgres {
                     .await
                     .unwrap());
                 let id = a.roundup_at(c, &slot).await.unwrap().unwrap().id;
-                let (told, claimed) = tokio::join!(
+                let (boss, claimed) = tokio::join!(
                     tokio::spawn({
                         let a = Arc::clone(&a);
-                        async move { a.tell_roundup(id, None, "row-boss", &[]).await.unwrap() }
+                        async move { a.claim_roundup(id).await.unwrap().is_some() }
                     }),
                     tokio::spawn({
                         let b = Arc::clone(&b);
-                        async move { b.claim_roundups(now, now - minutes(10), 1).await.unwrap() }
+                        async move {
+                            b.claim_roundups(&[c], now, now - minutes(10), 1)
+                                .await
+                                .unwrap()
+                        }
                     })
                 );
                 let claimed = claimed.expect("replica b").iter().any(|r| r.id == id);
                 assert_ne!(
-                    told.expect("replica a"),
+                    boss.expect("replica a"),
                     claimed,
                     "round {round}: one taker"
                 );

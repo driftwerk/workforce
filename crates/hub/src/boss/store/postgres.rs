@@ -217,6 +217,15 @@ fn conversation_of(row: &Row) -> Result<Conversation> {
     })
 }
 
+/// A roundup late as `$1` (due before) and `$2` (a claim lapsed before)
+/// say.
+const LATE: &str = "(state = 'due' AND due_at < $1) OR (state = 'posting' AND claimed_at < $2)";
+
+/// `of` as the inbox keeps them.
+fn kinds(of: &[NoticeKind]) -> Vec<&'static str> {
+    of.iter().map(|k| k.as_str()).collect()
+}
+
 fn notice_of(row: &Row) -> Result<Notice> {
     Ok(Notice {
         seq: row.try_get("seq")?,
@@ -728,8 +737,8 @@ impl BossStore for PostgresBossStore {
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
-             ORDER BY seq LIMIT $2",
-            &[&conversation, &self::limit(limit)],
+             AND kind = ANY($3) ORDER BY seq LIMIT $2",
+            &[&conversation, &self::limit(limit), &NoticeKind::TEXTS],
             notice_of,
         )
         .await
@@ -1462,29 +1471,104 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn owing_roundups(&self) -> Result<Vec<Conversation>> {
+        self.many(
+            "SELECT * FROM conversations c \
+             WHERE EXISTS (SELECT 1 FROM held h WHERE h.conversation = c.id \
+                 AND h.roundup IS NULL AND h.settled_at IS NULL) \
+             OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.kind = ANY($1) \
+                 AND i.recorded_at > COALESCE((SELECT max(r.due_at) FROM roundups r \
+                     WHERE r.conversation = c.id), '-infinity')) \
+             ORDER BY c.created_at, c.id",
+            &[&kinds(&NoticeKind::ACTIVITY)],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn activity(
+        &self,
+        conversation: Uuid,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 AND kind = ANY($2) \
+             AND recorded_at > $3 AND recorded_at <= $4 ORDER BY seq",
+            &[&conversation, &kinds(&NoticeKind::ACTIVITY), &since, &until],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn late_roundups(
+        &self,
+        due_before: DateTime<Utc>,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<Vec<Conversation>> {
+        self.many(
+            &format!(
+                "SELECT * FROM conversations c WHERE EXISTS (SELECT 1 FROM roundups \
+                     WHERE conversation = c.id AND ({LATE})) \
+                 ORDER BY c.created_at, c.id"
+            ),
+            &[&due_before, &lapsed_before],
+            conversation_of,
+        )
+        .await
+    }
+
     async fn claim_roundups(
         &self,
+        conversations: &[Uuid],
         due_before: DateTime<Utc>,
         lapsed_before: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<RoundupSlot>> {
         self.many(
-            "UPDATE roundups SET state = 'posting', claimed_at = now() \
-             WHERE id IN (SELECT id FROM roundups \
-                 WHERE (state = 'due' AND due_at < $1) \
-                    OR (state = 'posting' AND claimed_at < $2) \
-                 ORDER BY due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
-             RETURNING *",
-            &[&due_before, &lapsed_before, &self::limit(limit)],
+            &format!(
+                "UPDATE roundups SET state = 'posting', claimed_at = now(), by_boss = false \
+                 WHERE id IN (SELECT id FROM roundups \
+                     WHERE conversation = ANY($4) AND ({LATE}) \
+                     ORDER BY due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
+                 RETURNING *"
+            ),
+            &[
+                &due_before,
+                &lapsed_before,
+                &self::limit(limit),
+                &conversations,
+            ],
             roundup_of,
         )
         .await
     }
 
+    async fn claim_roundup(&self, id: Uuid) -> Result<Option<DateTime<Utc>>> {
+        self.first(
+            "UPDATE roundups SET state = 'posting', claimed_at = now(), by_boss = true \
+             WHERE id = $1 AND state = 'due' RETURNING claimed_at",
+            &[&id],
+            |row| Ok(row.try_get(0)?),
+        )
+        .await
+    }
+
+    async fn release_roundup(&self, id: Uuid, claim: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE roundups SET state = 'due', claimed_at = NULL, by_boss = false \
+                 WHERE id = $1 AND state = 'posting' AND claimed_at = $2",
+                &[&id, &claim],
+            )
+            .await?
+            == 1)
+    }
+
     async fn tell_roundup(
         &self,
         id: Uuid,
-        claim: Option<DateTime<Utc>>,
+        claim: DateTime<Utc>,
         row_id: &str,
         folded: &[Uuid],
     ) -> Result<bool> {
@@ -1492,22 +1576,27 @@ impl BossStore for PostgresBossStore {
         let tx = client.transaction().await?;
         let Some(told) = tx
             .query_opt(
-                "UPDATE roundups SET state = 'told', told_at = now(), row_id = $3, \
-                     by_boss = $2::timestamptz IS NULL \
-                 WHERE id = $1 AND ($2::timestamptz IS NULL AND state = 'due' \
-                     OR state = 'posting' AND claimed_at = $2) \
-                 RETURNING conversation",
+                "UPDATE roundups SET state = 'told', told_at = now(), row_id = $3 \
+                 WHERE id = $1 AND state = 'posting' AND claimed_at = $2 \
+                 RETURNING conversation, slot",
                 &[&id, &claim, &row_id],
             )
             .await?
         else {
             return Ok(false);
         };
-        let conversation: Uuid = told.try_get(0)?;
+        let conversation: Uuid = told.try_get("conversation")?;
+        let slot: String = told.try_get("slot")?;
         tx.execute(
             "UPDATE held SET roundup = $1 \
              WHERE conversation = $2 AND id = ANY($3) AND roundup IS NULL AND settled_at IS NULL",
             &[&id, &conversation, &folded],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE inbox SET state = 'done', done_at = now() \
+             WHERE conversation = $1 AND dedupe = $2 AND state = 'pending'",
+            &[&conversation, &RoundupSlot::dedupe(&slot)],
         )
         .await?;
         tx.commit().await?;

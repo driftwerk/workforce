@@ -24,6 +24,8 @@ pub mod prompt;
 #[cfg(feature = "postgres")]
 pub mod remote;
 #[cfg(feature = "postgres")]
+pub(crate) mod roundup;
+#[cfg(feature = "postgres")]
 pub(crate) mod runner;
 #[cfg(feature = "postgres")]
 pub(crate) mod slack;

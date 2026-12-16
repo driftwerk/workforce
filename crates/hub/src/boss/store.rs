@@ -162,6 +162,18 @@ text_enum!(NoticeKind {
     Roundup => "roundup",
 });
 
+impl NoticeKind {
+    /// What the sessions a boss runs did: each is in the next roundup.
+    pub const ACTIVITY: [Self; 6] = [
+        Self::TurnEnd,
+        Self::Asked,
+        Self::Request,
+        Self::Failed,
+        Self::WatchEnd,
+        Self::Quiet,
+    ];
+}
+
 text_enum!(NoticeState {
     Pending => "pending",
     Given => "given",
@@ -464,17 +476,36 @@ pub struct RoundupSlot {
     pub conversation: Uuid,
     /// Its time (RFC 3339), or `now:<id>` or `flush:<id>`.
     pub slot: String,
-    /// Due, posted plainly by a replica (`Posting`) as the boss didn't tell
-    /// it in time, told, or skipped with nothing to say.
+    /// Due, being posted (`Posting`) by its boss or, as the boss didn't
+    /// tell it in time, plainly by a replica, told, or skipped with nothing
+    /// to say.
     pub state: RoundupState,
     pub due_at: DateTime<Utc>,
-    /// When a replica claimed posting it: what its claim is known by.
+    /// When its boss or a replica claimed posting it: what the claim is
+    /// known by.
     pub claimed_at: Option<DateTime<Utc>>,
     pub told_at: Option<DateTime<Utc>>,
     /// The DM row it was told as.
     pub row_id: Option<String>,
     /// Told in the boss's own words.
     pub by_boss: bool,
+}
+
+impl RoundupSlot {
+    /// What the notice of the roundup `slot` is known by.
+    pub fn dedupe(slot: &str) -> String {
+        format!("roundup:{slot}")
+    }
+
+    /// Whether it is late: due before `due_before` and not told, or claimed
+    /// before `lapsed_before` and never told.
+    pub fn late(&self, due_before: DateTime<Utc>, lapsed_before: DateTime<Utc>) -> bool {
+        match self.state {
+            RoundupState::Due => self.due_at < due_before,
+            RoundupState::Posting => self.claimed_at.is_some_and(|at| at < lapsed_before),
+            RoundupState::Told | RoundupState::Skipped => false,
+        }
+    }
 }
 
 /// `row`, which must be `conversation`'s: an id is never shared between
@@ -723,23 +754,47 @@ pub trait BossStore: Send + Sync {
     async fn roundup_at(&self, conversation: Uuid, slot: &str) -> Result<Option<RoundupSlot>>;
     /// The conversation's last `limit` roundups, latest due first.
     async fn roundups(&self, conversation: Uuid, limit: usize) -> Result<Vec<RoundupSlot>>;
-    /// Claims posting up to `limit` roundups due before `due_before` and
-    /// not told, or claimed before `lapsed_before` and never told, earliest
-    /// first: of every replica claiming one only one is given it.
+    /// The conversations with a held row open, or a notice of
+    /// [`NoticeKind::ACTIVITY`] recorded since their last roundup was due.
+    async fn owing_roundups(&self) -> Result<Vec<Conversation>>;
+    /// The conversation's notices of [`NoticeKind::ACTIVITY`] recorded after
+    /// `since` and by `until`, oldest first.
+    async fn activity(
+        &self,
+        conversation: Uuid,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<Notice>>;
+    /// The conversations with a roundup late: due before `due_before` and
+    /// not told, or claimed before `lapsed_before` and never told.
+    async fn late_roundups(
+        &self,
+        due_before: DateTime<Utc>,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<Vec<Conversation>>;
+    /// Claims posting up to `limit` of `conversations`' roundups late as
+    /// [`BossStore::late_roundups`] says, earliest first: of every replica
+    /// claiming one only one is given it.
     async fn claim_roundups(
         &self,
+        conversations: &[Uuid],
         due_before: DateTime<Utc>,
         lapsed_before: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<RoundupSlot>>;
-    /// Marks the roundup `id` told as the DM row `row_id`, and the
-    /// conversation's open held rows `folded` as in it, at once: by the
-    /// boss (`claim` none) while it is due, or by the replica whose claim
-    /// is `claim` while that claim holds. Whether it was.
+    /// Claims posting the roundup `id` for its boss while it is due: the
+    /// claim, or none once its boss or a replica took it.
+    async fn claim_roundup(&self, id: Uuid) -> Result<Option<DateTime<Utc>>>;
+    /// Leaves the roundup `id` due again, its post under `claim` having
+    /// failed; whether it was.
+    async fn release_roundup(&self, id: Uuid, claim: DateTime<Utc>) -> Result<bool>;
+    /// Marks the roundup `id` told as the DM row `row_id`, the
+    /// conversation's open held rows `folded` as in it, and its notice done
+    /// if it was never given, at once, while `claim` holds. Whether it was.
     async fn tell_roundup(
         &self,
         id: Uuid,
-        claim: Option<DateTime<Utc>>,
+        claim: DateTime<Utc>,
         row_id: &str,
         folded: &[Uuid],
     ) -> Result<bool>;

@@ -10,7 +10,7 @@ use workforce_desk::update_write::EventKind;
 
 use super::*;
 use crate::boss::deliver::Word;
-use crate::boss::store::{HeldKind, Keeping};
+use crate::boss::store::{Held, HeldKind, Keeping, PauseWhy, RoundupState};
 
 /// `c`'s cadence keys as `[oversight.updates]` says them.
 fn written(c: &Cadence) -> String {
@@ -35,19 +35,23 @@ fn all_day(c: Cadence) -> Cadence {
     }
 }
 
-/// The marks of the boss's DM rows that say `text`.
-fn marks(hub: &Hub, text: &str) -> Vec<DeskMark> {
+/// The boss's DM rows that say `text`.
+fn rows(hub: &Hub, text: &str) -> Vec<workforce_common::session::SessionMessage> {
     hub.overseer
         .sessions
         .find(DESK_CHANNEL, PERSON)
         .unwrap()
         .map_or_else(Vec::new, |dm| {
             dm.messages
-                .iter()
+                .into_iter()
                 .filter(|m| m.content.contains(text))
-                .filter_map(|m| m.desk.clone())
                 .collect()
         })
+}
+
+/// The marks of the boss's DM rows that say `text`.
+fn marks(hub: &Hub, text: &str) -> Vec<DeskMark> {
+    rows(hub, text).into_iter().filter_map(|m| m.desk).collect()
 }
 
 /// What the boss says to the person on a notice: its `text`, of `kind`.
@@ -382,6 +386,227 @@ async fn every_preset_needs_you_off_and_each_working_notes_setting_oversees() {
             let now = kept.store.conversation(c.id).await.unwrap().unwrap();
             assert!(now.pause.is_none(), "{cadence:?} oversees");
         }
+    })
+    .await;
+}
+
+/// `c` paused, so the sweeps a test runs alone decide what it is given,
+/// with a roundup long told behind it.
+async fn quiet_since_a_roundup(kept: &Kept, c: &Conversation) {
+    let store = kept.store.as_ref();
+    store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
+    let now = store.now().await.unwrap();
+    store
+        .open_roundup(c.id, "earlier", now - Duration::hours(2), None)
+        .await
+        .unwrap();
+}
+
+/// What `c` held, `keeping` it so, said `text`.
+fn holding(c: &Conversation, kind: HeldKind, keeping: Keeping, text: &str) -> Held {
+    Held {
+        id: Uuid::new_v4(),
+        conversation: c.id,
+        kind,
+        keeping,
+        about: None,
+        text: text.into(),
+        card: None,
+        at: Utc::now(),
+        roundup: None,
+        settled_at: None,
+    }
+}
+
+/// Two replicas sweep at once.
+async fn swept_twice(hub: &Hub) {
+    let (a, b) = (hub.replica(), hub.replica());
+    let (a, b) = tokio::join!(
+        a.swept(std::time::Duration::ZERO),
+        b.swept(std::time::Duration::ZERO)
+    );
+    a.unwrap();
+    b.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_boss_writes_each_roundup_once_across_replicas_and_it_folds_what_was_held() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        let store = kept.store.as_ref();
+        quiet_since_a_roundup(&kept, &c).await;
+        let merged = "Merged the retry budget (#620).";
+        store
+            .hold(&holding(&c, HeldKind::Finished, Keeping::Hold, merged))
+            .await
+            .unwrap();
+
+        swept_twice(&hub).await;
+        assert_eq!(
+            kept.texts(c.id, "roundup").await.len(),
+            1,
+            "one roundup notice across replicas"
+        );
+        let slot = store.roundups(c.id, 1).await.unwrap().remove(0);
+        assert_eq!(slot.state, RoundupState::Due);
+
+        let headline = "The retry budget is in.";
+        let line = "Merged the retry budget; nothing else moved.";
+        hub.calls(
+            "[Roundup due",
+            "crew.tell_person",
+            json!({
+                "kind": "roundup",
+                "roundup": slot.slot,
+                "text": headline,
+                "sessions": [{ "text": line, "covers": [] }],
+            }),
+        )
+        .await;
+        store.resume(c.id, &[PauseWhy::Stop]).await.unwrap();
+        hub.bosses.bus.kick(c.id).await;
+        let told = eventually("its roundup told", async || {
+            let told = store.roundup_at(c.id, &slot.slot).await.unwrap()?;
+            (told.state == RoundupState::Told).then_some(told)
+        })
+        .await;
+
+        assert!(told.by_boss, "in the boss's words");
+        let posted = marks(&hub, line);
+        assert_eq!(posted.len(), 1, "posted once");
+        assert_eq!(
+            (posted[0].notify, posted[0].said.as_deref()),
+            (Some(true), Some("roundup"))
+        );
+        assert!(
+            rows(&hub, line)[0].content.contains(merged),
+            "what it held is in it"
+        );
+        assert!(store.held(c.id).await.unwrap().is_empty(), "and folded");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_session_that_did_something(
+) {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        let store = kept.store.as_ref();
+        quiet_since_a_roundup(&kept, &c).await;
+        let merged = "Merged the retry budget (#620).";
+        store
+            .hold(&holding(&c, HeldKind::Finished, Keeping::Hold, merged))
+            .await
+            .unwrap();
+        store
+            .hold(&holding(
+                &c,
+                HeldKind::Routine,
+                Keeping::Keep,
+                "Nudged the docs session.",
+            ))
+            .await
+            .unwrap();
+        store
+            .record(&NewNotice {
+                conversation: c.id,
+                kind: NoticeKind::TurnEnd,
+                source: "desk".into(),
+                about: Some(format!("session:{}", Uuid::new_v4())),
+                dedupe: "shards".into(),
+                text: "Rebuilt the shard map.\nAll green.".into(),
+                at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        kept.earlier(c.id, std::time::Duration::from_secs(30 * 60))
+            .await;
+        let now = store.now().await.unwrap();
+        let notice = NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Roundup,
+            source: "hub".into(),
+            about: None,
+            dedupe: "roundup:late".into(),
+            text: "[Roundup due]".into(),
+            at: now,
+        };
+        store
+            .open_roundup(c.id, "late", now - Duration::minutes(15), Some(&notice))
+            .await
+            .unwrap();
+
+        swept_twice(&hub).await;
+        let told = store.roundup_at(c.id, "late").await.unwrap().unwrap();
+        assert_eq!(told.state, RoundupState::Told);
+        assert!(!told.by_boss, "plainly, by the hub");
+        let shards = "A session finished a turn: Rebuilt the shard map.";
+        let posted = rows(&hub, shards);
+        assert_eq!(posted.len(), 1, "once, with the quiet session's line");
+        assert!(posted[0].content.contains(merged), "and what was held");
+        assert!(
+            store
+                .pending(c.id, 40)
+                .await
+                .unwrap()
+                .iter()
+                .all(|n| n.notice.dedupe != "roundup:late"),
+            "its notice is done with it, so the boss isn't given it once back"
+        );
+        assert!(
+            store.held(c.id).await.unwrap().is_empty(),
+            "the kept routine thing is folded in too"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_roundup_with_nothing_to_tell_is_skipped_and_gives_the_boss_nothing() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        let store = kept.store.as_ref();
+        quiet_since_a_roundup(&kept, &c).await;
+        store
+            .hold(&holding(&c, HeldKind::Routine, Keeping::Keep, "Nudged it."))
+            .await
+            .unwrap();
+
+        swept_twice(&hub).await;
+        let last = store.roundups(c.id, 1).await.unwrap().remove(0);
+        assert_ne!(last.slot, "earlier");
+        assert_eq!(last.state, RoundupState::Skipped);
+        assert!(kept.texts(c.id, "roundup").await.is_empty(), "no notice");
+        assert_eq!(
+            store.held(c.id).await.unwrap().len(),
+            1,
+            "what is kept for asking waits for a roundup that says something"
+        );
     })
     .await;
 }

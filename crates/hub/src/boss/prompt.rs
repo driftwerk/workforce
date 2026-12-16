@@ -14,9 +14,10 @@ pub(crate) fn system(o: &Oversight) -> String {
 pub const UPDATES: &str = "10. Every crew.tell_person that isn't your answer to the person names \
 its kind: problem, finished, progress or routine. The hub sends it now, holds it for the roundup, \
 or keeps it, by the person's settings, and says which: a held message is kept, never send it \
-again. What only they can decide goes in crew.ask_person, never in a tell. When you are given a \
-roundup, write it with crew.tell_person kind: roundup, a headline and a line a session, naming \
-the held items each covers.";
+again. What only they can decide goes in crew.ask_person, never in a tell. When a roundup is due, \
+write it with crew.tell_person kind: roundup and the roundup its notice names: text its headline, \
+and sessions a line a session naming the held items (h…) and notices (a…) each covers. The hub \
+posts it with what you leave out, or plainly if you don't write it in time.";
 
 /// How a boss with its DM on this hub answers words that need none.
 const REACT: &str = "9. When what the person wrote needs no answer (thanks, ok, 👍, got it), \

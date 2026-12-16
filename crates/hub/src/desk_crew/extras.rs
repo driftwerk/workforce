@@ -51,7 +51,7 @@ impl CrewHub {
     }
 
     /// Keeps `extras` by `message`, logging a failure.
-    pub(super) async fn keep_extras_of(&self, message: &str, agent_id: &str, extras: &Extras) {
+    pub(crate) async fn keep_extras_of(&self, message: &str, agent_id: &str, extras: &Extras) {
         if let Err(e) = self
             .desk
             .store()

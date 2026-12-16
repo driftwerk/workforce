@@ -101,6 +101,14 @@ impl BossTool {
                 crew.tell_person(&b, &c, &text, thread.as_deref(), kind, done)
                     .await
             }
+            Call::Roundup(written) => {
+                let c = self.conversation().await?;
+                let bosses = crew.bosses().ok_or("Not posted: Desk is not running.")?;
+                let hands = super::hands::HubHands::new(&crew, bosses.clone());
+                super::roundup::by_boss(self.store.as_ref(), &hands, &c, &written)
+                    .await
+                    .map(Value::from)
+            }
             Call::React { emoji, thread } => {
                 let c = self.conversation().await?;
                 crew.react(&b, &c, &emoji, thread.as_deref()).await
@@ -179,7 +187,7 @@ impl Tool for BossTool {
         match route(self.name, input).ok()? {
             Call::Read(..) | Call::Sessions { .. } => Some(Reach::Reads),
             Call::Own(..) => Some(Reach::Stays),
-            Call::Act(..) | Call::Tell { .. } | Call::React { .. } => None,
+            Call::Act(..) | Call::Tell { .. } | Call::Roundup(_) | Call::React { .. } => None,
         }
     }
 }
