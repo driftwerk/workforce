@@ -1606,8 +1606,8 @@ pub async fn upload(
 
 /// The files of a conversation on the gateway's apps, for `view_attachment`:
 /// what the person attached to their messages (across a rolled-over
-/// conversation's sessions), and in a Desk conversation every file kept for
-/// it. Bytes come from `agent`'s own store.
+/// conversation's sessions, and a boss's DM's threads), and in a Desk
+/// conversation every file kept for it. Bytes come from `agent`'s own store.
 pub(crate) struct SessionFiles {
     agent_id: String,
     sessions: Arc<dyn SessionStore>,
@@ -1637,6 +1637,35 @@ impl SessionFiles {
             chain.push(session);
         }
         Ok(chain)
+    }
+
+    /// The sessions whose files the conversation `session_id` is part of
+    /// holds, newest first: its own, and for a boss's one conversation on
+    /// its DM the DM's threads, whose words it takes in too.
+    fn held(&self, session_id: &str) -> eyre::Result<Vec<Session>> {
+        let chain = self.chain(session_id)?;
+        let threads = match chain.first() {
+            Some(dm) if dm.channel == DESK_CHANNEL && dm.is_boss_conversation() => {
+                self.threads(&dm.owner)?
+            }
+            _ => Vec::new(),
+        };
+        Ok(chain.into_iter().chain(threads).collect())
+    }
+
+    /// The sessions of `owner`'s threads of the DM, the ones last written
+    /// to.
+    fn threads(&self, owner: &str) -> eyre::Result<Vec<Session>> {
+        let on = workforce_core::desk::DESK_THREAD_PREFIX.trim_end_matches(':');
+        self.sessions
+            .list_for_owner_on(owner, on, THREADS_HELD)?
+            .into_iter()
+            .filter(|s| {
+                s.agent_id == self.agent_id
+                    && workforce_core::desk::dm_thread_parent(&s.channel).is_some()
+            })
+            .filter_map(|s| self.sessions.get(&s.id).transpose())
+            .collect()
     }
 
     /// Whether `id` names a file `sender` attached to a message in
@@ -1677,6 +1706,9 @@ fn inline_size(attachment: &SessionAttachment) -> u64 {
 
 const INLINE: &str = "inline:";
 
+/// The threads of a boss's DM whose files its conversation holds, at most.
+const THREADS_HELD: usize = 50;
+
 #[async_trait]
 impl workforce_skills::adapters::image_view::ConversationFiles for SessionFiles {
     async fn files(
@@ -1684,12 +1716,12 @@ impl workforce_skills::adapters::image_view::ConversationFiles for SessionFiles 
         session_id: &str,
     ) -> eyre::Result<Vec<workforce_skills::adapters::image_view::ConversationFile>> {
         use workforce_skills::adapters::image_view::ConversationFile;
-        let chain = self.chain(session_id)?;
-        let Some(current) = chain.first() else {
+        let held = self.held(session_id)?;
+        let Some(current) = held.first() else {
             return Ok(Vec::new());
         };
         let mut files: Vec<ConversationFile> = Vec::new();
-        for session in &chain {
+        for session in &held {
             for message in session
                 .messages
                 .iter()
@@ -1754,8 +1786,8 @@ impl workforce_skills::adapters::image_view::ConversationFiles for SessionFiles 
                 eyre::bail!("no such file");
             };
             let i: usize = i.parse()?;
-            let chain = self.chain(session_id)?;
-            let attachment = chain
+            let attachment = self
+                .held(session_id)?
                 .iter()
                 .filter(|s| s.id == sid)
                 .flat_map(|s| s.messages.iter())

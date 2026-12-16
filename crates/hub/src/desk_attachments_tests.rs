@@ -1344,6 +1344,51 @@ async fn with_the_desk_store_on_kept_files_win_with_no_duplicates() {
     .await;
 }
 
+/// A boss's one conversation on its DM takes in the person's words in the
+/// DM's threads, so their files there are its own too; any other DM's
+/// files are those of the DM alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_conversation_holds_the_files_of_its_dm_s_threads() {
+    use workforce_common::session::{SessionAttachment, BOSS_KEY};
+    use workforce_skills::adapters::image_view::ConversationFiles as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (scout, _llm) = agent(dir.path(), "scout", "ok", Duration::ZERO).await;
+    let said = |session: &mut Session, text: &str, file: &str| {
+        let attached = SessionAttachment::from_bytes(file, "text/plain", text.as_bytes());
+        session.add_user_message_with_attachments(text, None, Some(vec![attached]));
+        scout.sessions.save(session).unwrap();
+    };
+    let mut dm = scout
+        .sessions
+        .get_or_create(DESK_CHANNEL, "alice", "scout")
+        .unwrap();
+    said(&mut dm, "in the DM", "dm.txt");
+    let parent = uuid::Uuid::new_v4().to_string();
+    let mut thread = scout
+        .sessions
+        .get_or_create(
+            &workforce_core::desk::dm_thread_channel(&parent),
+            "alice",
+            "scout",
+        )
+        .unwrap();
+    said(&mut thread, "in a thread", "thread.txt");
+    let files = SessionFiles::new("scout", Arc::clone(&scout.sessions));
+    let names = |listed: &[workforce_skills::adapters::image_view::ConversationFile]| {
+        listed.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+    };
+
+    let listed = files.files(&dm.id).await.unwrap();
+    assert_eq!(names(&listed), ["dm.txt"], "an agent's DM holds its own");
+
+    dm.metadata = json!({ (BOSS_KEY): { "runtime": "conversation" } });
+    scout.sessions.save(&dm).unwrap();
+    let listed = files.files(&dm.id).await.unwrap();
+    assert_eq!(names(&listed), ["dm.txt", "thread.txt"]);
+    let in_thread = listed.iter().find(|f| f.name == "thread.txt").unwrap();
+    assert_eq!(files.read(&dm.id, in_thread).await.unwrap(), b"in a thread");
+}
+
 /// A conversation's files for `view_attachment` are those its people
 /// attached: a message that names another person's upload, or some other
 /// tool's artifact, lists neither.

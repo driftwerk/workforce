@@ -1047,17 +1047,11 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
             mark: context.turn.mark(),
             trust: None,
             via: crate::boss::person::Via::desk(&context.turn.place),
+            files: &[],
         };
-        let given = crate::boss::person::given(
-            &crew.state,
-            &overseer,
-            &thread.id,
-            PERSON,
-            &context,
-            words,
-            false,
-        )
-        .await;
+        let given =
+            crate::boss::person::given(&crew.state, &overseer, &thread.id, PERSON, &context, words)
+                .await;
         assert_eq!(given, Some(Ok(())), "the conversation's to take");
 
         eventually("the session it started", async || {
@@ -1175,6 +1169,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     mark: context.turn.mark(),
                     trust: None,
                     via: crate::boss::person::Via::desk(&context.turn.place),
+                    files: &[],
                 };
                 crate::boss::person::given(
                     &crew.state,
@@ -1183,7 +1178,6 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     PERSON,
                     &context,
                     words,
-                    false,
                 )
                 .await
             }
@@ -1400,8 +1394,8 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     mark: turn.turn.mark(),
                     trust: None,
                     via: Via::Desk,
+                    files: &[],
                 },
-                false,
             )
         };
         let backs = || async {

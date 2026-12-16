@@ -4,10 +4,13 @@
 //! the conversation's notices, kept once, and its cards are answered with
 //! only what goes to the boss.
 
+use futures::future::BoxFuture;
 use uuid::Uuid;
 use workforce_common::channels::desk::DeskMark;
+use workforce_common::session::SessionAttachment;
 use workforce_desk::open_item::{NewItem, OpenKind, OpenState};
 use workforce_postgres::PostgresPool;
+use workforce_skills::adapters::image_view::ConversationFiles;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
@@ -21,6 +24,21 @@ const WORKSPACE: &str = "T1";
 /// store links one.
 const SLACK_USER: &str = PERSON;
 const DM: &str = "D-person-1";
+
+/// Files attached in Slack, fetched as they are.
+struct Files(Vec<SessionAttachment>);
+
+impl slack::Attached for Files {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn fetch(&self) -> BoxFuture<'static, Vec<SessionAttachment>> {
+        Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+
+static NO_FILES: Files = Files(Vec::new());
 
 /// A boss whose person has it in Slack when `also_to` names `slack`,
 /// running its conversation on its Desk DM, with a Slack that keeps what
@@ -252,7 +270,7 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
         let thread = s.thread().await;
         let wrote = Change::Wrote {
             text: "Matt owns that fix, don't build your own.",
-            files: false,
+            files: &NO_FILES,
         };
 
         for _ in 0..2 {
@@ -278,19 +296,39 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
             None,
             "another thread is the DM's"
         );
+        let attached = Files(vec![
+            SessionAttachment::from_bytes("shot.png", "image/png", b"\x89PNG"),
+            SessionAttachment::from_bytes("figures.csv", "text/csv", b"a,b\n1,2"),
+        ]);
+        let with_files = Change::Wrote {
+            text: "see attached",
+            files: &attached,
+        };
         assert_eq!(
-            s.heard(
-                &thread,
-                "9.3",
-                SLACK_USER,
-                Change::Wrote {
-                    text: "see attached",
-                    files: true
-                }
-            )
-            .await,
-            Some(Err(crate::boss::person::NO_FILES.into()))
+            s.heard(&thread, "9.3", SLACK_USER, with_files).await,
+            Some(Ok(()))
         );
+        let id = format!("{WORKSPACE}:{DM}:9.3");
+        let given = eventually("its files given apart from Slack's events", async || {
+            s.persons()
+                .await
+                .into_iter()
+                .find(|n| n.contains("see attached"))
+        })
+        .await;
+        assert_eq!(s.rows(&id).len(), 1, "shown in the DM once");
+        assert!(
+            given.ends_with(
+                r#"They attached, for view_attachment to open by name: "shot.png" (image/png), "figures.csv" (text/csv)."#
+            ),
+            "{given}"
+        );
+        let files = crate::desk_attachments::SessionFiles::new("desk", Arc::clone(&s.overseer.sessions))
+            .files(&s.c.id.to_string())
+            .await
+            .unwrap();
+        let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["shot.png", "figures.csv"], "the boss opens them");
 
         let edited = Change::Edited {
             text: "Sam owns that fix, don't build your own.",
@@ -571,7 +609,7 @@ async fn a_thread_is_let_go_once_when_its_person_no_longer_has_the_boss_in_slack
         write_config(&s.overseer, &oversight("\"conversation\"", "\"desk\""));
         let wrote = Change::Wrote {
             text: "How is it going?",
-            files: false,
+            files: &NO_FILES,
         };
         for _ in 0..2 {
             assert_eq!(s.heard(&thread, "9.1", SLACK_USER, wrote).await, None);
@@ -685,7 +723,7 @@ async fn the_persons_go_on_in_slack_lifts_a_limits_pause_as_in_the_dm() {
         s.store.pause(s.c.id, PauseWhy::Limit, None).await.unwrap();
         let go_on = Change::Wrote {
             text: "Go on.",
-            files: false,
+            files: &NO_FILES,
         };
         assert_eq!(
             s.heard(&thread, "9.1", SLACK_USER, go_on).await,

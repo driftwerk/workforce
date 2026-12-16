@@ -2758,7 +2758,14 @@ pub fn spawn_slack_dispatch_loop(
                             user: &user,
                             change: crate::boss::slack::Change::Wrote {
                                 text: &content,
-                                files: !files.is_empty(),
+                                files: &SlackAttached {
+                                    surface: workspace_concrete_surfaces
+                                        .get(&workspace_id)
+                                        .or_else(|| concrete_surfaces.first()),
+                                    files: &files,
+                                    agent: svc.agent_id.as_str(),
+                                    user: &effective_user,
+                                },
                             },
                         };
                         let surface = workspace_surfaces
@@ -5945,6 +5952,45 @@ async fn heard_in_thread(
             }
             true
         }
+    }
+}
+
+/// The files attached to a Slack message, downloaded as a turn of the
+/// agent's takes them in, by the person `user`.
+#[cfg(feature = "postgres")]
+struct SlackAttached<'a> {
+    surface: Option<&'a Arc<SlackSurface>>,
+    files: &'a [SlackFile],
+    agent: &'a str,
+    user: &'a str,
+}
+
+#[cfg(feature = "postgres")]
+impl crate::boss::slack::Attached for SlackAttached<'_> {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    fn fetch(
+        &self,
+    ) -> futures::future::BoxFuture<'static, Vec<workforce_common::session::SessionAttachment>>
+    {
+        let Some(surface) = self.surface.map(Arc::clone) else {
+            return Box::pin(async { Vec::new() });
+        };
+        let (files, agent, user) = (
+            self.files.to_vec(),
+            self.agent.to_string(),
+            self.user.to_string(),
+        );
+        Box::pin(async move {
+            futures::future::join_all(
+                files
+                    .iter()
+                    .map(|f| surface.download_file_staged(f, &agent, Some(&user))),
+            )
+            .await
+        })
     }
 }
 

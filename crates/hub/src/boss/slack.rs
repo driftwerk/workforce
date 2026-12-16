@@ -24,10 +24,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskMark, DeskSpeaker};
 use workforce_common::channels::{ChannelHint, OutboundMessage};
+use workforce_common::session::SessionAttachment;
 use workforce_desk::crew::{Crew, ItemRefused};
 use workforce_desk::open_item::{OpenItem, OpenKind};
 
@@ -85,11 +87,30 @@ pub(crate) enum Post<'a> {
     Card(&'a OpenItem),
 }
 
+/// The files the person attached to a message in Slack: fetched only once
+/// it is given to a boss's conversation.
+pub(crate) trait Attached: Send + Sync {
+    fn is_empty(&self) -> bool;
+    /// Them, in the order they were attached, as Slack's turns take them in.
+    fn fetch(&self) -> BoxFuture<'static, Vec<SessionAttachment>>;
+}
+
+impl std::fmt::Debug for dyn Attached + '_ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attached")
+            .field("empty", &self.is_empty())
+            .finish()
+    }
+}
+
 /// What the person did in a Slack DM thread.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Change<'a> {
-    /// Wrote `text`, its secrets as markers, with `files` or not.
-    Wrote { text: &'a str, files: bool },
+    /// Wrote `text`, its secrets as markers, with `files`.
+    Wrote {
+        text: &'a str,
+        files: &'a dyn Attached,
+    },
     /// Changed a message of theirs to `text`, its secrets redacted, in the
     /// edit Slack gave the ts `at`.
     Edited { text: &'a str, at: &'a str },
@@ -450,16 +471,26 @@ pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<R
         return None;
     }
     let id = format!("{}:{}:{}", h.workspace, h.channel, h.ts);
-    let sessions = service.sessions.as_ref();
+    let sessions = &service.sessions;
     Some(match h.change {
         Change::Wrote { text, files } => {
-            if crate::commands::command_of(text, files).is_some() {
+            if crate::commands::command_of(text, !files.is_empty()).is_some() {
                 return None;
             }
-            if files {
-                return Some(Err(person::NO_FILES.into()));
+            match files.is_empty() {
+                true => {
+                    person::spoke(Some(&*crew), &bosses, sessions, &c, words(id, text, false)).await
+                }
+                false => {
+                    tokio::spawn(given_with(
+                        Arc::clone(service),
+                        (crew, bosses, c, t),
+                        (id, text.to_string()),
+                        files.fetch(),
+                    ));
+                    Ok(())
+                }
             }
-            person::spoke(Some(&*crew), &bosses, sessions, &c, words(id, text, false)).await
         }
         Change::Edited { text, at } => {
             let id = format!("{id}:edited:{at}");
@@ -467,6 +498,28 @@ pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<R
         }
         Change::Deleted => taken_back(&bosses, &c, &id).await,
     })
+}
+
+/// Gives the person's message `id` in Slack, `text` with the files
+/// `fetching` downloads, to `c`, apart from Slack's events, which a large
+/// file would hold up: telling them in `t` when it wasn't kept.
+async fn given_with(
+    service: Arc<AgentService>,
+    (crew, bosses, c, t): (Arc<CrewHub>, Bosses, Conversation, SlackThread),
+    (id, text): (String, String),
+    fetching: BoxFuture<'static, Vec<SessionAttachment>>,
+) {
+    let files = fetching.await;
+    let said = Words {
+        files: &files,
+        ..words(id, &text, false)
+    };
+    let given = person::spoke(Some(&*crew), &bosses, &service.sessions, &c, said).await;
+    if let Err(why) = given {
+        if let Err(e) = send(&service, &t, &why, Vec::new()).await {
+            tracing::warn!(conversation = %c.id, error = %e, "what a boss's Slack thread didn't keep wasn't said there");
+        }
+    }
 }
 
 /// The person's `text` in Slack, Slack's `id` for it, as their DM shows it.
@@ -482,6 +535,7 @@ fn words(id: String, text: &str, edited: bool) -> Words<'_> {
         },
         trust: None,
         via: Via::Slack,
+        files: &[],
     }
 }
 

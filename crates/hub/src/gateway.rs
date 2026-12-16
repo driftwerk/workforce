@@ -2503,6 +2503,16 @@ fn room_to_resync(
     room
 }
 
+/// A file a chat message carries, as its session keeps it.
+fn session_attachment(a: Attachment) -> workforce_common::session::SessionAttachment {
+    workforce_common::session::SessionAttachment {
+        filename: a.filename,
+        mime_type: a.mime_type,
+        data: a.data,
+        artifact_id: a.artifact_id,
+    }
+}
+
 /// Asks `agent_id`'s turn running in `session_id`, if any, for a snapshot of
 /// where it stands.
 async fn ask_for_snapshot(state: Arc<GatewayState>, agent_id: String, session_id: String) {
@@ -3235,6 +3245,13 @@ async fn handle_ws(
                             // take, never a turn of their own.
                             #[cfg(feature = "postgres")]
                             if let Some(d) = desk.as_ref() {
+                                let files: Vec<_> = client_msg
+                                    .attachments
+                                    .iter()
+                                    .flatten()
+                                    .cloned()
+                                    .map(session_attachment)
+                                    .collect();
                                 let words = crate::boss::person::Words {
                                     id: d
                                         .turn
@@ -3247,6 +3264,7 @@ async fn handle_ws(
                                     mark: d.turn.mark(),
                                     trust: gateway_trust,
                                     via: crate::boss::person::Via::desk(&d.turn.place),
+                                    files: &files,
                                 };
                                 let given = crate::boss::person::given(
                                     &state,
@@ -3255,7 +3273,6 @@ async fn handle_ws(
                                     session_owner,
                                     d,
                                     words,
-                                    has_attachments,
                                 )
                                 .await;
                                 if let Some(given) = given {
@@ -3451,17 +3468,9 @@ async fn handle_ws(
                                     })
                                 };
 
-                                // Convert protocol attachments to session attachments
-                                let session_attachments = client_msg.attachments.map(|atts| {
-                                    atts.into_iter()
-                                        .map(|a| workforce_common::session::SessionAttachment {
-                                            filename: a.filename,
-                                            mime_type: a.mime_type,
-                                            data: a.data,
-                                            artifact_id: a.artifact_id,
-                                        })
-                                        .collect()
-                                });
+                                let session_attachments = client_msg
+                                    .attachments
+                                    .map(|atts| atts.into_iter().map(session_attachment).collect());
 
                                 let (mut live, inbox) = match service
                                     .begin_live_turn(

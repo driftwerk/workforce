@@ -11,7 +11,9 @@ use eyre::Result;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskMark, DeskPlace, DeskTarget, DeskTurnContext};
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::{MessageRole, SessionMessage, SessionStore, TranscriptEntry};
+use workforce_common::session::{
+    MessageRole, SessionAttachment, SessionMessage, SessionStore, TranscriptEntry,
+};
 use workforce_common::trust::TrustLevel;
 
 use super::store::{Conversation, NewNotice, NoticeKind};
@@ -19,10 +21,6 @@ use super::{conversation, notices, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
 use crate::serve::AgentService;
-
-/// What files sent to a boss's conversation are answered with: it reads
-/// words alone.
-pub(crate) const NO_FILES: &str = "Your boss reads only words in its conversation, so that wasn't sent: give the file to a session, or say what's in it.";
 
 /// What an edit sent to a boss's conversation is answered with: its boss
 /// may have acted on the words already.
@@ -145,6 +143,8 @@ pub(crate) struct Words<'a> {
     pub mark: DeskMark,
     pub trust: Option<TrustLevel>,
     pub via: Via<'a>,
+    /// The files it carried, in the order they were attached.
+    pub files: &'a [SessionAttachment],
 }
 
 /// Gives the person's DM message to the conversation `session_id` is, or
@@ -162,11 +162,10 @@ pub(crate) async fn given(
     owner: &str,
     desk: &DeskTurnContext,
     words: Words<'_>,
-    files: bool,
 ) -> Option<Result<(), String>> {
     if !matches!(desk.turn.place, DeskPlace::Dm { .. })
         || desk.turn.is_hand_off()
-        || crate::commands::command_of(words.shown, files).is_some()
+        || crate::commands::command_of(words.shown, !words.files.is_empty()).is_some()
     {
         return None;
     }
@@ -222,9 +221,6 @@ pub(crate) async fn given(
             }
         }
     }
-    if files {
-        return Some(Err(NO_FILES.into()));
-    }
     if desk.turn.edit.is_some() {
         return Some(Err(NO_EDITS.into()));
     }
@@ -245,17 +241,18 @@ pub(crate) async fn given(
             return Some(Err(UNKEPT.into()));
         }
     }
-    Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
+    Some(spoke(here, &bosses, &service.sessions, &c, words).await)
 }
 
 /// Gives the person's `words` to `c`, which its boss runs as one
-/// conversation ([`take`]), their go-on lifting what holds it back the first
-/// time they are kept when its boss is of this hub's Desk (`crew`): else
-/// what they are answered with.
+/// conversation ([`take`]), their files on their mark as any message's are,
+/// their go-on lifting what holds it back the first time they are kept when
+/// its boss is of this hub's Desk (`crew`): else what they are answered
+/// with.
 pub(crate) async fn spoke(
     crew: Option<&CrewHub>,
     bosses: &Bosses,
-    sessions: &dyn SessionStore,
+    sessions: &Arc<dyn SessionStore>,
     c: &Conversation,
     words: Words<'_>,
 ) -> Result<(), String> {
@@ -263,7 +260,21 @@ pub(crate) async fn spoke(
         crew.dm_sent(&c.key.agent);
     }
     let said = words.text;
-    let new = take(bosses, sessions, c, words).await.map_err(|e| {
+    let files = crate::desk_attachments::carried(
+        Arc::clone(sessions),
+        &c.key.agent,
+        &c.key.person,
+        Some(words.files),
+    )
+    .await;
+    let words = Words {
+        mark: DeskMark {
+            files,
+            ..words.mark
+        },
+        ..words
+    };
+    let new = take(bosses, sessions.as_ref(), c, words).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
     })?;
@@ -312,16 +323,18 @@ pub(crate) async fn take(
     Ok(new)
 }
 
-/// The DM's row of `words` in conversation `conversation`: its id the same
-/// each time Desk sends them, so a save that races another keeps one.
+/// The DM's row of `words` in conversation `conversation`, with their
+/// files: its id the same each time Desk sends them, so a save that races
+/// another keeps one.
 fn row(conversation: Uuid, words: Words<'_>) -> SessionMessage {
+    let files = (!words.files.is_empty()).then(|| words.files.to_vec());
     SessionMessage {
         id: row_id(conversation, &words.id),
         desk: Some(DeskMark {
             noticed: true,
             ..words.mark
         }),
-        ..SessionMessage::user(words.shown, Some(&words.id), None, words.trust)
+        ..SessionMessage::user(words.shown, Some(&words.id), files, words.trust)
     }
 }
 
@@ -339,23 +352,39 @@ pub(crate) fn thread_of(dedupe: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The `person` notice of `words` in conversation `conversation`, their
-/// words fenced as theirs, after `on`, the message of the DM their thread
-/// is on as [`quoted_on`] quotes it, when they wrote in one on another.
+/// The `person` notice of `words` in conversation `conversation`: after
+/// `on`, the message of the DM their thread is on as [`quoted_on`] quotes
+/// it when they wrote in one on another, their words fenced as theirs, then
+/// the files they attached ([`attached`]).
 fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice {
-    let said = notices::quoted_own(words.text, &words.via.from());
+    let said = (!words.text.trim().is_empty() || words.files.is_empty())
+        .then(|| notices::quoted_own(words.text, &words.via.from()));
     NewNotice {
         conversation,
         kind: NoticeKind::Person,
         source: words.via.source().into(),
         about: None,
         dedupe: words.via.dedupe(&words.id),
-        text: match on {
-            Some(on) => format!("{on}\n{said}"),
-            None => said,
-        },
+        text: [on.map(str::to_string), said, attached(words.files)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n"),
         at: chrono::Utc::now(),
     }
+}
+
+/// What a boss is told of `files` the person attached, in order: their
+/// names and types, which `view_attachment` opens by name. `None` for none.
+fn attached(files: &[SessionAttachment]) -> Option<String> {
+    (!files.is_empty()).then(|| {
+        let named = files
+            .iter()
+            .map(|f| format!("{:?} ({})", f.filename, f.mime_type))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("They attached, for view_attachment to open by name: {named}.")
+    })
 }
 
 /// `entry`, the message of the DM a thread is on, as its replies' notices
