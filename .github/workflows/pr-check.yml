@@ -30,10 +30,10 @@ env:
   RUST_BACKTRACE: 1
   POSTGRESQL_VERSION: "=17.9.0"
   # The vellev node the `vellev-node` job tests against, by digest so a
-  # re-pushed tag can't change what is tested. It comes through Google's
-  # mirror of Docker Hub, which runners' anonymous pulls don't exhaust as
-  # they do Docker Hub's own limit; the digest keeps it the same image.
-  VELLEV_IMAGE: mirror.gcr.io/kingsleyh/vellev:sha-ada7a63ef132d18049d3c7342f6076a249a69979@sha256:e2e1d95ba0b733737a03ac6ebf47119e6356e8b6f49eb03fe1aa2de5a72ca080
+  # re-pushed tag can't change what is tested. Docker Hub turns away
+  # runners' anonymous pulls, so the job keeps the image it pulled in the
+  # Actions cache under this name, and pulls it only when that has none.
+  VELLEV_IMAGE: kingsleyh/vellev:sha-ada7a63ef132d18049d3c7342f6076a249a69979@sha256:e2e1d95ba0b733737a03ac6ebf47119e6356e8b6f49eb03fe1aa2de5a72ca080
   # The Weaviate the `vellev-node` job runs the memory shadow's end-to-end
   # test against, as Weaviate's release archive for linux-amd64, pinned by
   # the sha256 Weaviate publishes beside it. Moving it is these two lines.
@@ -629,6 +629,34 @@ jobs:
       - name: Build the hub's tests
         if: matrix.leg == 'hub'
         run: .github/scripts/held-to-memory.sh crates/hub/vellev-node-tests.sh --no-run --all-features
+      - id: vellev-image
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/vellev-image.tar
+          key: vellev-image-${{ env.VELLEV_IMAGE }}
+      # `docker load` doesn't keep the digest an image was pulled by, so the
+      # node runs as vellev:under-test, from the pull or the cached copy.
+      - name: Get the vellev image
+        env:
+          CACHED: ${{ steps.vellev-image.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$CACHED" = true ]; then
+            docker load -i ~/vellev-image.tar
+            exit 0
+          fi
+          for wait in 30 60 120 240 0; do
+            docker pull "$VELLEV_IMAGE" && pulled=1 && break
+            sleep "$wait"
+          done
+          if [ "${pulled:-}" != 1 ]; then exit 1; fi
+          docker tag "$VELLEV_IMAGE" vellev:under-test
+          docker save -o ~/vellev-image.tar vellev:under-test
+      - if: steps.vellev-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/vellev-image.tar
+          key: vellev-image-${{ env.VELLEV_IMAGE }}
       - name: Start a vellev node
         timeout-minutes: 30
         run: |
@@ -649,7 +677,7 @@ jobs:
             -e VELLEV_LOCAL_MODELS_ALLOWED=BAAI/bge-small-en-v1.5 \
             -v "$RUNNER_TEMP/vellev-data:/data" \
             -v "$HOME/vellev-models:/models" \
-            "$VELLEV_IMAGE" serve
+            vellev:under-test serve
           for _ in $(seq 1 120); do
             curl -fsS -o /dev/null "$VELLEV_TEST_URL/health/ready" && ready=1 && break
             sleep 1
