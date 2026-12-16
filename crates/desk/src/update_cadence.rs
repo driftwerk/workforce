@@ -1146,50 +1146,87 @@ mod tests {
         assert_eq!(SectionKey::of(EventKind::Stopped), SectionKey::WorthKnowing);
     }
 
-    const ROUTES: [Route; 3] = [Route::RightAway, Route::Roundup, Route::Ask];
-
-    /// Every cadence the gate may be asked under: each route of the row
-    /// `kind` reads, quiet hours or not, with or without what needs the
-    /// person in them, roundups or none, a Desk notification or none.
-    fn cadences(kind: EventKind) -> impl Iterator<Item = (Cadence, bool)> {
-        ROUTES.into_iter().flat_map(move |r| {
-            [false, true].into_iter().flat_map(move |quiet| {
-                [false, true].into_iter().flat_map(move |quiet_needs_you| {
-                    [RoundupEvery::Minutes(60), RoundupEvery::Never]
-                        .into_iter()
-                        .flat_map(move |roundup| {
-                            [false, true].into_iter().map(move |desk| {
-                                let mut c = Cadence {
-                                    quiet_needs_you,
-                                    roundup,
-                                    also_to: AlsoTo {
-                                        desk,
-                                        ..balanced().also_to
-                                    },
-                                    ..balanced()
-                                };
-                                match kind {
-                                    EventKind::NeedsYou => c.needs_you = r,
-                                    EventKind::Problem => c.problems = r,
-                                    EventKind::Finished => c.finished = r,
-                                    EventKind::Progress => c.progress = r,
-                                    EventKind::Routine => c.routine = r,
-                                    EventKind::Stopped => c.stopped = r,
-                                }
-                                (c, quiet)
-                            })
-                        })
-                })
-            })
-        })
-    }
-
-    /// The gate's whole truth table: an answer always goes and notifies;
-    /// anything else reads its row, the quiet hours holding what would
-    /// come at once (needs-you aside when the person said so), and with no
-    /// roundups what would be held comes at once out of the quiet hours.
+    /// The gate's truth table, case by case: a row right away comes at
+    /// once and notifies as the person said, out of the quiet hours; in
+    /// them it is held, unless it needs the person and they said so. With
+    /// no roundups, what would be held comes at once out of the quiet
+    /// hours, and waits in them. Only on asking is kept.
     #[test]
     fn the_gate_reads_each_row_by_the_quiet_hours_and_the_roundup() {
+        use EventKind::{NeedsYou, Problem, Stopped};
+        use Route::{Ask, RightAway, Roundup};
+        const HOURLY: RoundupEvery = RoundupEvery::Minutes(60);
+        const NEVER: RoundupEvery = RoundupEvery::Never;
+        let now = Gate::Now { notify: true };
+        let silent = Gate::Now { notify: false };
+        let (hold, keep) = (Gate::Hold, Gate::Keep);
+        let cases = [
+            (Problem, RightAway, HOURLY, false, true, true, now),
+            (Problem, RightAway, HOURLY, false, true, false, silent),
+            (Problem, RightAway, HOURLY, true, true, true, hold),
+            (Problem, Roundup, HOURLY, false, true, true, hold),
+            (Problem, Roundup, HOURLY, true, true, true, hold),
+            (Problem, Ask, HOURLY, false, true, true, keep),
+            (Problem, Ask, HOURLY, true, true, true, keep),
+            (Problem, RightAway, NEVER, false, true, true, now),
+            (Problem, RightAway, NEVER, true, true, true, hold),
+            (Problem, Roundup, NEVER, false, true, true, now),
+            (Problem, Roundup, NEVER, false, true, false, silent),
+            (Problem, Roundup, NEVER, true, true, true, hold),
+            (Problem, Ask, NEVER, false, true, true, keep),
+            (NeedsYou, RightAway, HOURLY, true, true, true, now),
+            (NeedsYou, RightAway, HOURLY, true, true, false, silent),
+            (NeedsYou, RightAway, HOURLY, true, false, true, hold),
+            (NeedsYou, Roundup, HOURLY, true, true, true, hold),
+            (NeedsYou, Roundup, NEVER, true, true, true, now),
+            (NeedsYou, Roundup, NEVER, true, false, true, hold),
+            (NeedsYou, Ask, HOURLY, false, true, true, keep),
+            (NeedsYou, Ask, HOURLY, true, true, true, keep),
+            (Stopped, RightAway, HOURLY, false, true, true, now),
+            (Stopped, RightAway, HOURLY, true, true, true, hold),
+            (Stopped, Roundup, HOURLY, false, true, true, hold),
+            (Stopped, Ask, HOURLY, false, true, true, keep),
+        ];
+        for (kind, r, roundup, quiet, quiet_needs_you, desk, want) in cases {
+            let c = with_row(kind, r, roundup, quiet_needs_you, desk);
+            let said = format!("{kind:?} {r:?} {roundup:?} quiet {quiet} {c:?}");
+            assert_eq!(gate(Saying::Report(kind), &c, quiet), want, "{said}");
+        }
+    }
+
+    /// `kind`'s row `r` in an otherwise Balanced cadence.
+    fn with_row(
+        kind: EventKind,
+        r: Route,
+        roundup: RoundupEvery,
+        quiet_needs_you: bool,
+        desk: bool,
+    ) -> Cadence {
+        let mut c = Cadence {
+            quiet_needs_you,
+            roundup,
+            also_to: AlsoTo {
+                desk,
+                ..balanced().also_to
+            },
+            ..balanced()
+        };
+        *match kind {
+            EventKind::NeedsYou => &mut c.needs_you,
+            EventKind::Problem => &mut c.problems,
+            EventKind::Finished => &mut c.finished,
+            EventKind::Progress => &mut c.progress,
+            EventKind::Routine => &mut c.routine,
+            EventKind::Stopped => &mut c.stopped,
+        } = r;
+        c
+    }
+
+    /// Under every cadence: an answer goes at once and notifies, only on
+    /// asking is kept, a row right away comes at once out of the quiet
+    /// hours, and a card or the boss stopping goes as its report would.
+    #[test]
+    fn the_gate_holds_its_rules_under_every_cadence() {
         let kinds = [
             EventKind::NeedsYou,
             EventKind::Problem,
@@ -1198,36 +1235,41 @@ mod tests {
             EventKind::Routine,
             EventKind::Stopped,
         ];
+        let routes = [Route::RightAway, Route::Roundup, Route::Ask];
+        let roundups = [RoundupEvery::Minutes(60), RoundupEvery::Never];
+        let switches = [false, true];
         for kind in kinds {
-            for (c, quiet) in cadences(kind) {
-                let r = row(kind, &c);
-                let exempt = kind == EventKind::NeedsYou && c.quiet_needs_you;
-                let held = |q: bool| match q {
-                    true => Gate::Hold,
-                    false => Gate::Now {
-                        notify: c.also_to.desk,
-                    },
-                };
-                let want = match (r, c.roundup) {
-                    (Route::Ask, _) => Gate::Keep,
-                    (Route::RightAway, _) => held(quiet && !exempt),
-                    (Route::Roundup, RoundupEvery::Never) => held(quiet && !exempt),
-                    (Route::Roundup, _) => Gate::Hold,
-                };
-                let said = format!("{kind:?} {r:?} quiet {quiet} {c:?}");
-                assert_eq!(gate(Saying::Report(kind), &c, quiet), want, "{said}");
-                assert_eq!(
-                    gate(Saying::Answer, &c, quiet),
-                    Gate::Now { notify: true },
-                    "{said}"
-                );
-                let alike = match kind {
-                    EventKind::NeedsYou => Some(Saying::NeedsYou),
-                    EventKind::Stopped => Some(Saying::Stopped),
-                    _ => None,
-                };
-                if let Some(s) = alike {
-                    assert_eq!(gate(s, &c, quiet), want, "{said}");
+            for r in routes {
+                for roundup in roundups {
+                    for (quiet, quiet_needs_you, desk) in switches.into_iter().flat_map(|a| {
+                        switches
+                            .into_iter()
+                            .flat_map(move |b| switches.map(|d| (a, b, d)))
+                    }) {
+                        let c = with_row(kind, r, roundup, quiet_needs_you, desk);
+                        let said = format!("{kind:?} {r:?} quiet {quiet} {c:?}");
+                        let got = gate(Saying::Report(kind), &c, quiet);
+                        assert_eq!(
+                            gate(Saying::Answer, &c, quiet),
+                            Gate::Now { notify: true },
+                            "{said}"
+                        );
+                        match (r, quiet) {
+                            (Route::Ask, _) => assert_eq!(got, Gate::Keep, "{said}"),
+                            (Route::RightAway, false) => {
+                                assert_eq!(got, Gate::Now { notify: desk }, "{said}")
+                            }
+                            _ => {}
+                        }
+                        let alike = match kind {
+                            EventKind::NeedsYou => Some(Saying::NeedsYou),
+                            EventKind::Stopped => Some(Saying::Stopped),
+                            _ => None,
+                        };
+                        if let Some(s) = alike {
+                            assert_eq!(gate(s, &c, quiet), got, "{said}");
+                        }
+                    }
                 }
             }
         }
@@ -1287,17 +1329,25 @@ mod tests {
             Decided::All,
             Decided::Ask,
         ] {
-            for roundup in [RoundupEvery::Minutes(60), RoundupEvery::Never] {
+            for (roundup, desk) in [
+                (RoundupEvery::Minutes(60), true),
+                (RoundupEvery::Never, true),
+                (RoundupEvery::Never, false),
+            ] {
                 for (important, quiet) in
                     [(false, false), (false, true), (true, false), (true, true)]
                 {
                     let c = Cadence {
                         decisions,
                         roundup,
+                        also_to: AlsoTo {
+                            desk,
+                            ..balanced().also_to
+                        },
                         ..balanced()
                     };
                     let want = match decision_route(important, &c, quiet) {
-                        Route::RightAway => Gate::Now { notify: true },
+                        Route::RightAway => Gate::Now { notify: desk },
                         Route::Roundup => Gate::Hold,
                         Route::Ask => Gate::Keep,
                     };
