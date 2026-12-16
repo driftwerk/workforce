@@ -1431,10 +1431,18 @@ impl BossStore for PostgresBossStore {
         };
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('boss.roundups:' || $1::uuid::text, 0))",
+            &[&conversation],
+        )
+        .await?;
         let made = tx
             .execute(
                 "INSERT INTO roundups (id, conversation, slot, state, due_at) \
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (conversation, slot) DO NOTHING",
+                 SELECT $1::uuid, $2::uuid, $3::text, $4::text, $5::timestamptz \
+                 WHERE NOT EXISTS (SELECT 1 FROM roundups \
+                 WHERE conversation = $2 AND state IN ('due', 'posting')) \
+                 ON CONFLICT (conversation, slot) DO NOTHING",
                 &[
                     &Uuid::new_v4(),
                     &conversation,

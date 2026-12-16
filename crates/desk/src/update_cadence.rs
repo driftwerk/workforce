@@ -993,6 +993,14 @@ impl Roundup {
         }
     }
 
+    /// How many routine things it left out, in words: "3 routine things".
+    pub fn routine_said(&self) -> String {
+        match self.routine {
+            1 => "1 routine thing".into(),
+            n => format!("{n} routine things"),
+        }
+    }
+
     /// Whether it says nothing but routine: then it isn't sent.
     pub fn is_empty(&self) -> bool {
         self.sections.iter().all(|s| s.lines.is_empty())
@@ -1063,41 +1071,41 @@ pub fn shown(did: &[BriefItem]) -> (Vec<&BriefItem>, usize) {
     (shown, more)
 }
 
+/// One line of a roundup as text: its words on one line, and under a
+/// session's decisions those it shows, the rest counted.
+pub fn line(l: &Said) -> String {
+    let mut out = crate::update_write::render(l).replace('\n', " · ");
+    if l.decisions.is_some() {
+        let (shown, more) = shown(&l.did);
+        for i in shown {
+            out.push_str(&match i.why.as_deref().filter(|w| !w.trim().is_empty()) {
+                Some(why) => format!("\n  - {} — {why}", i.action),
+                None => format!("\n  - {}", i.action),
+            });
+        }
+        if more > 0 {
+            out.push_str(&format!("\n  - {more} more"));
+        }
+    }
+    out
+}
+
 /// A roundup as text, for history, Slack and the model: its headline, each
 /// section's title and lines (a session's decisions under its line, the
 /// rest counted), and the routine count with a line a run.
 pub fn render(headline: &str, r: &Roundup) -> String {
-    let line = |l: &Said| {
-        let mut out = format!("- {}", crate::update_write::render(l).replace('\n', " · "));
-        if l.decisions.is_some() {
-            let (shown, more) = shown(&l.did);
-            for i in shown {
-                out.push_str(&match i.why.as_deref().filter(|w| !w.trim().is_empty()) {
-                    Some(why) => format!("\n  - {} — {why}", i.action),
-                    None => format!("\n  - {}", i.action),
-                });
-            }
-            if more > 0 {
-                out.push_str(&format!("\n  - {more} more"));
-            }
-        }
-        out
-    };
+    let bullet = |l: &Said| format!("- {}", line(l));
     let mut out = vec![headline.trim().to_string()];
     for s in &r.sections {
-        let lines: Vec<String> = s.lines.iter().map(line).collect();
+        let lines: Vec<String> = s.lines.iter().map(bullet).collect();
         out.push(format!("**{}**\n{}", s.title, lines.join("\n")));
     }
     if r.routine > 0 {
-        let count = format!(
-            "{} routine {}",
-            r.routine,
-            if r.routine == 1 { "thing" } else { "things" }
-        );
+        let count = r.routine_said();
         out.push(match r.runs.is_empty() {
             true => format!("{count}: ask \"what else did you decide?\""),
             false => {
-                let runs: Vec<String> = r.runs.iter().map(line).collect();
+                let runs: Vec<String> = r.runs.iter().map(bullet).collect();
                 format!("{count}:\n{}", runs.join("\n"))
             }
         });
