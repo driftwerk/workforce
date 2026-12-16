@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::runner::{InjectedMessage, ProgressEvent};
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskScope, DeskTarget, TurnEnd};
+use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, TurnEnd};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
 use workforce_common::session::{CompactionConfig, ReservedContext, Session};
@@ -362,17 +362,7 @@ impl Hands for HubHands {
             &o.updates.cadence,
             crew.desk().timezone(),
             &word,
-            |stamp| async {
-                crate::desk_surface::deliver(
-                    &service,
-                    &c.key.person,
-                    &super::person::told_target(word.thread.clone()),
-                    crate::desk_surface::Delivery::text(DeliveryKind::Notice, &word.text)
-                        .stamped(stamp),
-                )
-                .await
-                .map(drop)
-            },
+            |stamp| super::deliver::notice(&service, c, &word, stamp),
         )
         .await;
         if let Err(e) = delivered {
@@ -393,10 +383,7 @@ impl Hands for HubHands {
             Some(thread) => {
                 let delivery =
                     crate::desk_surface::Delivery::told(&reply.text, Some(c.latest_turn()))
-                        .stamped(crate::desk_surface::Stamp {
-                            notify: true,
-                            said: None,
-                        });
+                        .stamped(crate::desk_surface::Stamp::ANSWER);
                 let target = super::person::told_target(Some(thread.clone()));
                 if let Err(e) =
                     crate::desk_surface::deliver(&service, &c.key.person, &target, delivery).await

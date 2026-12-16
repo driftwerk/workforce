@@ -548,6 +548,9 @@ pub trait BossStore: Send + Sync {
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
     /// Marks what `turn` was given done.
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64>;
+    /// Gives `to` the person's words `from` and its follow-ups were given
+    /// and settled, for a turn that answers them; how many.
+    async fn regive(&self, conversation: Uuid, from: &str, to: &str) -> Result<u64>;
     /// Returns what `turn` was given to pending, its turn having ended
     /// unkept; with no `turn`, what every turn was given, its claim having
     /// been found stale.
