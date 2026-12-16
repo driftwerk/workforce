@@ -35,22 +35,26 @@
 //! been unread that long; its updates then gather into one catch-up for
 //! their return.
 //!
-//! Its cadence ([`Cadence`]) is in the same table: where each of five
+//! Its cadence ([`Cadence`]) is in the same table: where each of six
 //! kinds of event goes (`needs_you`, `problems`, `finished`, `progress`,
-//! `routine`: `"right_away"`, `"roundup"` or `"ask"`, needs-you never
-//! only on asking), how often the roundup comes (`roundup`: `"30m"`,
+//! `routine`, and `stopped` for the boss itself stopping and coming back:
+//! `"right_away"`, `"roundup"` or `"ask"`; needs-you `"ask"` is Off for a
+//! boss that runs as one conversation, and right away for any other), how
+//! often the roundup comes (`roundup`: `"30m"`,
 //! `"1h"`, `"2h"`, `"meals"` for 09:00, 12:30 and 17:30, or `"never"`),
 //! the quiet hours (`quiet_hours = "22:00-07:00"`, `""` for none) and
 //! whether what needs the person still comes in them (`quiet_needs_you`),
 //! which of the boss's decisions are told (`decisions`: `"important"` in
 //! the roundup, `"important_right_away"`, `"all"` in the roundup, or
 //! `"ask"`), and where else what comes right away goes (`also_to`: any of
-//! `"desk"`, `"slack"`, `"iphone"`). Unsaid, it is the Balanced preset
-//! ([`Cadence::preset`]); the boss may change these itself on the person's
-//! word, as they are how it talks to them, not its limits.
+//! `"desk"`, `"slack"`, `"iphone"`), and which of its working notes the
+//! person sees in its chat (`working_notes`: `"off"`, `"important"` or
+//! `"all"`). Unsaid, it is the Balanced preset ([`Cadence::preset`]); the
+//! boss may change these itself on the person's word, as they are how it
+//! talks to them, not its limits.
 //!
 //! ```toml
-//! updates = { needs_you = "right_away", problems = "right_away", finished = "roundup", progress = "roundup", routine = "ask", roundup = "1h", quiet_hours = "22:00-07:00", quiet_needs_you = true, decisions = "important", also_to = ["desk"] }
+//! updates = { needs_you = "right_away", problems = "right_away", finished = "roundup", progress = "roundup", routine = "ask", stopped = "right_away", roundup = "1h", quiet_hours = "22:00-07:00", quiet_needs_you = true, decisions = "important", also_to = ["desk"], working_notes = "important" }
 //! ```
 //!
 //! `full` is **Act fully**, and Act fully is unbound (below). `[oversight.full]`
@@ -616,12 +620,42 @@ pub struct AlsoTo {
     pub iphone: bool,
 }
 
+/// Which of the boss's working notes the person sees in its chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkingNotes {
+    Off,
+    /// A failure, a question, a request, a limit, or a turn where it acted.
+    Important,
+    All,
+}
+
+impl WorkingNotes {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Important => "important",
+            Self::All => "all",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "off" => Some(Self::Off),
+            "important" => Some(Self::Important),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
 /// When and how the boss tells the person what happened
 /// (`[oversight.updates]`'s cadence keys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Cadence {
-    /// A question only the person can answer, a pause only they can lift:
-    /// never only on asking.
+    /// A question only the person can answer, a pause only they can lift.
+    /// Only on asking is Off for a boss that runs as one conversation, and
+    /// right away for any other.
     pub needs_you: Route,
     /// Stuck, failed, out of plan, running low.
     pub problems: Route,
@@ -631,6 +665,8 @@ pub struct Cadence {
     pub progress: Route,
     /// Nudges, checks, left alone.
     pub routine: Route,
+    /// The boss itself stopped (failing, out of plan or budget), and back.
+    pub stopped: Route,
     pub roundup: RoundupEvery,
     /// From and until, local time; none: no quiet hours.
     pub quiet_hours: Option<((u32, u32), (u32, u32))>,
@@ -638,52 +674,108 @@ pub struct Cadence {
     pub quiet_needs_you: bool,
     pub decisions: Decided,
     pub also_to: AlsoTo,
+    pub working_notes: WorkingNotes,
 }
 
 /// The presets, by name, as the card offers them.
-pub const PRESETS: [&str; 3] = ["as_it_happens", "balanced", "roundups_only"];
+pub const PRESETS: [&str; 4] = ["as_it_happens", "balanced", "roundups_only", "very_quiet"];
+
+/// What a preset sets: the six rows ([`Cadence::rows`]), the roundup and
+/// the working notes.
+type Shape = ([Route; 6], RoundupEvery, WorkingNotes);
+
+const BALANCED: Shape = (
+    [
+        Route::RightAway,
+        Route::RightAway,
+        Route::Roundup,
+        Route::Roundup,
+        Route::Ask,
+        Route::RightAway,
+    ],
+    RoundupEvery::Minutes(60),
+    WorkingNotes::Important,
+);
+
+/// The shape of the preset `name`, if one.
+fn shape(name: &str) -> Option<Shape> {
+    use Route::{Ask, RightAway as Now, Roundup as Later};
+    match name {
+        "as_it_happens" => Some((
+            [Now, Now, Now, Now, Ask, Now],
+            RoundupEvery::Never,
+            WorkingNotes::Important,
+        )),
+        "balanced" => Some(BALANCED),
+        "roundups_only" => Some((
+            [Now, Later, Later, Later, Ask, Now],
+            RoundupEvery::Minutes(60),
+            WorkingNotes::Important,
+        )),
+        "very_quiet" => Some((
+            [Later, Later, Later, Ask, Ask, Later],
+            RoundupEvery::Minutes(120),
+            WorkingNotes::Off,
+        )),
+        _ => None,
+    }
+}
 
 impl Default for Cadence {
     fn default() -> Self {
-        Self::preset("balanced").unwrap_or(Self {
-            needs_you: Route::RightAway,
-            problems: Route::RightAway,
-            finished: Route::Roundup,
-            progress: Route::Roundup,
-            routine: Route::Ask,
-            roundup: RoundupEvery::Minutes(60),
-            quiet_hours: Some(((22, 0), (7, 0))),
-            quiet_needs_you: true,
-            decisions: Decided::Important,
-            also_to: AlsoTo {
-                desk: true,
-                slack: false,
-                iphone: false,
-            },
-        })
+        Self::shaped(BALANCED)
     }
 }
 
 impl Cadence {
+    /// The six rows' keys and what each is said as, in the order the
+    /// settings show them.
+    pub const ROWS: [(&'static str, &'static str); 6] = [
+        ("needs_you", "what needs you"),
+        ("problems", "problems"),
+        ("finished", "finished work"),
+        ("progress", "progress"),
+        ("routine", "routine things"),
+        ("stopped", "the boss stopping"),
+    ];
+
+    /// Every cadence key of `[oversight.updates]`.
+    pub const KEYS: [&'static str; 12] = [
+        "needs_you",
+        "problems",
+        "finished",
+        "progress",
+        "routine",
+        "stopped",
+        "roundup",
+        "quiet_hours",
+        "quiet_needs_you",
+        "decisions",
+        "also_to",
+        "working_notes",
+    ];
+
     /// The preset `name` ([`PRESETS`]): As it happens (all but routine at
-    /// once, no roundups), Balanced (needs-you and problems at once,
-    /// finished and progress in the hourly roundup) or Roundups only
-    /// (all in the roundup; needs-you still at once). Each sets the five
-    /// rows and the roundup; the rest is the default's.
+    /// once, no roundups), Balanced (needs-you, problems and the boss
+    /// stopping at once, finished and progress in the hourly roundup),
+    /// Roundups only (all in the roundup; needs-you and the boss stopping
+    /// still at once) or Very quiet (nothing at once: what is worth hearing
+    /// in a roundup every two hours, progress and routine only on asking,
+    /// no working notes). Each sets the six rows, the roundup and the
+    /// working notes; the rest is the default's.
     pub fn preset(name: &str) -> Option<Self> {
-        use Route::{Ask, RightAway as Now, Roundup as Later};
-        let (rows, roundup) = match name {
-            "as_it_happens" => ([Now, Now, Now, Now, Ask], RoundupEvery::Never),
-            "balanced" => ([Now, Now, Later, Later, Ask], RoundupEvery::Minutes(60)),
-            "roundups_only" => ([Now, Later, Later, Later, Ask], RoundupEvery::Minutes(60)),
-            _ => return None,
-        };
-        Some(Self {
-            needs_you: rows[0],
-            problems: rows[1],
-            finished: rows[2],
-            progress: rows[3],
-            routine: rows[4],
+        shape(name).map(Self::shaped)
+    }
+
+    fn shaped((rows, roundup, working_notes): Shape) -> Self {
+        let [needs_you, problems, finished, progress, routine, stopped] = rows;
+        Self {
+            needs_you,
+            problems,
+            finished,
+            progress,
+            routine,
+            stopped,
             roundup,
             quiet_hours: Some(((22, 0), (7, 0))),
             quiet_needs_you: true,
@@ -693,25 +785,39 @@ impl Cadence {
                 slack: false,
                 iphone: false,
             },
-        })
+            working_notes,
+        }
     }
 
-    /// The five rows, in the order the settings show them.
-    pub fn rows(&self) -> [Route; 5] {
+    /// The six rows, in the order the settings show them ([`Self::ROWS`]).
+    pub fn rows(&self) -> [Route; 6] {
         [
             self.needs_you,
             self.problems,
             self.finished,
             self.progress,
             self.routine,
+            self.stopped,
         ]
     }
 
-    /// The preset its five rows are, if one: any other is Custom.
+    /// The preset its rows, roundup and working notes are, if one: any
+    /// other is Custom.
     pub fn preset_name(&self) -> Option<&'static str> {
-        PRESETS
+        let mine = (self.rows(), self.roundup, self.working_notes);
+        PRESETS.into_iter().find(|p| shape(p) == Some(mine))
+    }
+
+    /// What a preset sets, each key as `[oversight.updates]` says it.
+    pub fn preset_keys(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        Self::ROWS
             .into_iter()
-            .find(|p| Self::preset(p).is_some_and(|c| c.rows() == self.rows()))
+            .zip(self.rows())
+            .map(|((k, _), r)| (k, r.as_str()))
+            .chain([
+                ("roundup", self.roundup.as_str()),
+                ("working_notes", self.working_notes.as_str()),
+            ])
     }
 }
 
@@ -937,23 +1043,20 @@ fn time(
 /// with them, in plain words.
 fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
     let d = Cadence::default();
-    let route = |key: &str, default: Route, what: &str, ask: bool| -> Result<Route, String> {
-        let wrong = || match ask {
-            true => format!(
+    let row = |i: usize| -> Result<Route, String> {
+        let (key, what) = Cadence::ROWS[i];
+        let wrong = || {
+            format!(
                 "When you hear of {what} must be right away, in the roundup, or only if you ask."
-            ),
-            false => format!("When you hear of {what} must be right away or in the roundup."),
+            )
         };
         match t.and_then(|t| t.get(key)) {
-            None => Ok(default),
-            Some(Value::String(s)) => match Route::parse(s) {
-                Some(Route::Ask) if !ask => Err(wrong()),
-                Some(r) => Ok(r),
-                None => Err(wrong()),
-            },
+            None => Ok(d.rows()[i]),
+            Some(Value::String(s)) => Route::parse(s).ok_or_else(wrong),
             Some(_) => Err(wrong()),
         }
     };
+    let [needs_you, problems, finished, progress, routine, stopped] = std::array::from_fn(row);
     let roundup = match t.and_then(|t| t.get("roundup")) {
         None => d.roundup,
         Some(Value::String(s)) => RoundupEvery::parse(s).ok_or(
@@ -1009,12 +1112,20 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
         }
         Some(_) => return Err(also_wrong.into()),
     };
+    let notes_wrong =
+        "Which of its working notes you see must be none, the important ones, or all.";
+    let working_notes = match t.and_then(|t| t.get("working_notes")) {
+        None => d.working_notes,
+        Some(Value::String(s)) => WorkingNotes::parse(s).ok_or(notes_wrong)?,
+        Some(_) => return Err(notes_wrong.into()),
+    };
     let c = Cadence {
-        needs_you: route("needs_you", d.needs_you, "what needs you", false)?,
-        problems: route("problems", d.problems, "problems", true)?,
-        finished: route("finished", d.finished, "finished work", true)?,
-        progress: route("progress", d.progress, "progress", true)?,
-        routine: route("routine", d.routine, "routine things", true)?,
+        needs_you: needs_you?,
+        problems: problems?,
+        finished: finished?,
+        progress: progress?,
+        routine: routine?,
+        stopped: stopped?,
         roundup,
         quiet_hours,
         quiet_needs_you: switch(
@@ -1025,21 +1136,15 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
         )?,
         decisions,
         also_to,
+        working_notes,
     };
     // A row kept for the roundup, with no roundups, would never be told.
     if c.roundup == RoundupEvery::Never {
-        let names = [
-            "what needs you",
-            "problems",
-            "finished work",
-            "progress",
-            "routine things",
-        ];
-        let waiting: Vec<&str> = names
+        let waiting: Vec<&str> = Cadence::ROWS
             .into_iter()
             .zip(c.rows())
             .filter(|(_, r)| *r == Route::Roundup)
-            .map(|(n, _)| n)
+            .map(|((_, what), _)| what)
             .collect();
         if !waiting.is_empty() {
             return Err(format!(
@@ -1933,10 +2038,16 @@ mod tests {
         assert_eq!(custom.preset_name(), None, "Custom");
         for (toml, said) in [
             (
-                "needs_you = \"ask\"",
-                "what needs you must be right away or in the roundup",
+                "needs_you = \"never\"",
+                "what needs you must be right away, in the roundup, or only if you ask",
             ),
             ("problems = \"later\"", "problems must be right away"),
+            (
+                "stopped = 1",
+                "When you hear of the boss stopping must be right away",
+            ),
+            ("working_notes = \"some\"", "Which of its working notes"),
+            ("working_notes = true", "Which of its working notes"),
             ("roundup = \"5m\"", "How often the roundup comes"),
             (
                 "quiet_hours = \"22-7\"",
@@ -1949,10 +2060,120 @@ mod tests {
                 "roundup = \"never\"",
                 "With no roundups, finished work and progress would never be told",
             ),
+            (
+                "roundup = \"never\", finished = \"ask\", progress = \"ask\", stopped = \"roundup\"",
+                "With no roundups, the boss stopping would never be told: send it",
+            ),
         ] {
             let e = parse(&format!("[oversight]\nupdates = {{ {toml} }}\n")).unwrap_err();
             assert!(e.contains(said), "{toml}: {e}");
         }
+    }
+
+    /// Needs-you may be Off, the boss stopping is a row of its own, and the
+    /// working notes are said; unsaid, they are right away and the
+    /// important ones, so a cadence written before them keeps its preset.
+    #[test]
+    fn needs_you_may_be_off_and_the_boss_stopping_and_its_notes_are_said() {
+        let d = Cadence::default();
+        assert_eq!(d.stopped, Route::RightAway);
+        assert_eq!(d.working_notes, WorkingNotes::Important);
+        let read = |toml: &str| {
+            parse(&format!("[oversight]\nupdates = {{ {toml} }}\n"))
+                .unwrap()
+                .updates
+                .cadence
+        };
+        let off = read("needs_you = \"ask\", stopped = \"roundup\", working_notes = \"off\"");
+        assert_eq!(off.needs_you, Route::Ask);
+        assert_eq!(off.stopped, Route::Roundup);
+        assert_eq!(off.working_notes, WorkingNotes::Off);
+        assert_eq!(
+            read("working_notes = \" all \"").working_notes,
+            WorkingNotes::All
+        );
+        assert_eq!(
+            read(
+                "needs_you = \"ask\", roundup = \"never\", finished = \"ask\", progress = \"ask\""
+            )
+            .needs_you,
+            Route::Ask,
+            "Off needs no roundup"
+        );
+        let before = read(
+            "needs_you = \"right_away\", problems = \"roundup\", finished = \"roundup\", progress = \"roundup\", routine = \"ask\", roundup = \"1h\"",
+        );
+        assert_eq!(before.preset_name(), Some("roundups_only"));
+        let at_once = read(
+            "needs_you = \"right_away\", problems = \"right_away\", finished = \"right_away\", progress = \"right_away\", routine = \"ask\", roundup = \"never\"",
+        );
+        assert_eq!(at_once.preset_name(), Some("as_it_happens"));
+    }
+
+    /// Each preset reads back as itself, through the config as written;
+    /// a changed row, roundup or working notes is Custom.
+    #[test]
+    fn each_preset_round_trips_and_any_change_is_custom() {
+        for name in PRESETS {
+            let c = Cadence::preset(name).unwrap();
+            assert_eq!(c.preset_name(), Some(name));
+            let written = c
+                .preset_keys()
+                .map(|(k, v)| format!("{k} = \"{v}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let read = parse(&format!("[oversight]\nupdates = {{ {written} }}\n"))
+                .unwrap()
+                .updates
+                .cadence;
+            assert_eq!(read, c, "{name}");
+            for custom in [
+                Cadence {
+                    stopped: match c.stopped {
+                        Route::RightAway => Route::Ask,
+                        _ => Route::RightAway,
+                    },
+                    ..c
+                },
+                Cadence {
+                    roundup: RoundupEvery::Meals,
+                    ..c
+                },
+                Cadence {
+                    working_notes: WorkingNotes::All,
+                    ..c
+                },
+            ] {
+                assert_eq!(custom.preset_name(), None, "{name}: {custom:?}");
+            }
+        }
+        let quiet = Cadence::preset("very_quiet").unwrap();
+        assert_eq!(
+            quiet.rows(),
+            [
+                Route::Roundup,
+                Route::Roundup,
+                Route::Roundup,
+                Route::Ask,
+                Route::Ask,
+                Route::Roundup
+            ]
+        );
+        assert_eq!(quiet.roundup, RoundupEvery::Minutes(120));
+        assert_eq!(quiet.working_notes, WorkingNotes::Off);
+        assert_eq!(
+            (
+                quiet.quiet_hours,
+                quiet.quiet_needs_you,
+                quiet.decisions,
+                quiet.also_to
+            ),
+            {
+                let d = Cadence::default();
+                (d.quiet_hours, d.quiet_needs_you, d.decisions, d.also_to)
+            }
+        );
+        assert_eq!(Cadence::preset("loud"), None);
     }
 
     /// Messaging agents and sessions started in another terminal are each

@@ -16,7 +16,7 @@
 
 use serde_json::{json, Value};
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{Cadence, Oversight, PRESETS};
+use workforce_common::oversight::{Cadence, Oversight, Route, Runtime, PRESETS};
 use workforce_orchestrator::workflow_store::EditContext;
 
 use super::tools::Bound;
@@ -24,33 +24,20 @@ use super::CrewHub;
 
 pub const NAME: &str = "crew.updates_cadence";
 
-pub const DESCRIPTION: &str = "Change how and when you tell the person what happened, when they say so in their own message to you (\"roundup every two hours\", \"nothing overnight\", \"only tell me when something's finished\"): a preset (as_it_happens, balanced, roundups_only), or any of needs_you, problems, finished, progress, routine (right_away, roundup, ask; needs_you never ask), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you (whether what needs them still comes at once in quiet hours), decisions (important, important_right_away, all, ask) and also_to (desk, slack, iphone). With nothing to change it says the cadence as it is. It works only in a turn answering their own message; then tell them in one line what you changed.";
-
-/// The keys it may write, in `[oversight.updates]`.
-const KEYS: [&str; 10] = [
-    "needs_you",
-    "problems",
-    "finished",
-    "progress",
-    "routine",
-    "roundup",
-    "quiet_hours",
-    "quiet_needs_you",
-    "decisions",
-    "also_to",
-];
+pub const DESCRIPTION: &str = "Change how and when you tell the person what happened, when they say so in their own message to you (\"roundup every two hours\", \"nothing overnight\", \"only tell me when something's finished\"): a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (the boss itself stopping and coming back) (right_away, roundup, ask; needs_you ask is Off: what needs them waits on the Floor and is counted in the roundup), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you (whether what needs them still comes at once in quiet hours), decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) and working_notes (off, important, all: which of your working notes they see). With nothing to change it says the cadence as it is. It works only in a turn answering their own message; then tell them in one line what you changed.";
 
 pub fn schema() -> Value {
     let route = json!({ "type": "string", "enum": ["right_away", "roundup", "ask"] });
     json!({ "type": "object", "properties": {
         "preset": { "type": "string", "enum": PRESETS, "description": "Start from a preset; any other key given changes it after" },
-        "needs_you": { "type": "string", "enum": ["right_away", "roundup"] },
-        "problems": route, "finished": route, "progress": route, "routine": route,
+        "needs_you": { "type": "string", "enum": ["right_away", "roundup", "ask"], "description": "ask: Off" },
+        "problems": route, "finished": route, "progress": route, "routine": route, "stopped": route,
         "roundup": { "type": "string", "enum": ["30m", "1h", "2h", "meals", "never"] },
         "quiet_hours": { "type": "string", "description": "\"22:00-07:00\", or \"\" for none" },
         "quiet_needs_you": { "type": "boolean" },
         "decisions": { "type": "string", "enum": ["important", "important_right_away", "all", "ask"] },
-        "also_to": { "type": "array", "items": { "type": "string", "enum": ["desk", "slack", "iphone"] } }
+        "also_to": { "type": "array", "items": { "type": "string", "enum": ["desk", "slack", "iphone"] } },
+        "working_notes": { "type": "string", "enum": ["off", "important", "all"] }
     }})
 }
 
@@ -61,13 +48,9 @@ pub(super) fn changes(input: &Value) -> Result<Vec<(&'static str, toml_edit::Val
     if let Some(p) = input["preset"].as_str() {
         let c = Cadence::preset(p.trim())
             .ok_or_else(|| format!("preset must be one of {}.", PRESETS.join(", ")))?;
-        let names = ["needs_you", "problems", "finished", "progress", "routine"];
-        for (k, r) in names.into_iter().zip(c.rows()) {
-            out.push((k, r.as_str().into()));
-        }
-        out.push(("roundup", c.roundup.as_str().into()));
+        out.extend(c.preset_keys().map(|(k, v)| (k, v.into())));
     }
-    for key in KEYS {
+    for key in Cadence::KEYS {
         let Some(v) = input.get(key).filter(|v| !v.is_null()) else {
             continue;
         };
@@ -110,6 +93,13 @@ pub(crate) fn apply(
     let parsed: toml::Table = toml::from_str(&out)
         .map_err(|_| "That would make its config.toml unreadable, so nothing was changed.")?;
     let o = Oversight::of(parsed.get("oversight")).map_err(|e| format!("Not changed: {e}"))?;
+    let off = o.updates.cadence.needs_you == Route::Ask;
+    if off && o.runtime != Runtime::Conversation && changes.iter().any(|(k, _)| *k == "needs_you") {
+        return Err(
+            "Not changed: what needs you can be off only for a boss that runs as one conversation."
+                .into(),
+        );
+    }
     Ok((out, o.updates.cadence))
 }
 
@@ -129,16 +119,21 @@ fn table_in<'t>(
         .ok_or_else(|| format!("[{key}] in its config.toml isn't a table, so nothing was changed."))
 }
 
-/// `c` said in plain words, as the card's summary says it.
-pub fn describe(c: &Cadence) -> String {
-    use workforce_common::oversight::{Decided, RoundupEvery, Route};
-    let rows = [
-        ("what needs you", c.needs_you),
-        ("problems", c.problems),
-        ("finished work", c.finished),
-        ("progress", c.progress),
-        ("routine things", c.routine),
-    ];
+/// `c` said in plain words, as the card's summary says it, for a boss
+/// that runs as `runtime`: what needs the person only on asking is Off for
+/// one that runs as one conversation, and right away for any other.
+pub fn describe(c: &Cadence, runtime: Runtime) -> String {
+    use workforce_common::oversight::{Decided, RoundupEvery, WorkingNotes};
+    let off = c.needs_you == Route::Ask && runtime == Runtime::Conversation;
+    let rows: Vec<(&str, Route)> = Cadence::ROWS
+        .into_iter()
+        .zip(c.rows())
+        .filter_map(|((k, what), r)| match (k == "needs_you", r) {
+            (true, Route::Ask) if off => None,
+            (true, Route::Ask) => Some((what, Route::RightAway)),
+            _ => Some((what, r)),
+        })
+        .collect();
     let named = |r: Route| -> Vec<&str> {
         rows.iter()
             .filter(|(_, x)| *x == r)
@@ -172,6 +167,12 @@ pub fn describe(c: &Cadence) -> String {
     if !ask.is_empty() {
         out.push(format!("Only if you ask: {}", list(ask)));
     }
+    if off {
+        out.push(match c.roundup {
+            RoundupEvery::Never => "What needs you: off, it waits on the Floor".into(),
+            _ => "What needs you: off, it waits on the Floor and is counted in the roundup".into(),
+        });
+    }
     out.push(format!(
         "Decisions made without you: {}",
         match c.decisions {
@@ -191,6 +192,14 @@ pub fn describe(c: &Cadence) -> String {
             }
         ),
     });
+    out.push(
+        match c.working_notes {
+            WorkingNotes::Off => "Working notes: none",
+            WorkingNotes::Important => "Working notes: the important ones",
+            WorkingNotes::All => "Working notes: all",
+        }
+        .into(),
+    );
     format!("{}.", out.join("; "))
 }
 
@@ -223,7 +232,7 @@ impl CrewHub {
         if changes.is_empty() {
             return Ok(json!(format!(
                 "Your cadence now: {}",
-                describe(&b.oversight.updates.cadence)
+                describe(&b.oversight.updates.cadence, b.oversight.runtime)
             )));
         }
         // Their word, in their own message this very turn answers: the
@@ -275,7 +284,7 @@ impl CrewHub {
         .map_err(|e| format!("Not changed: {e}."))?;
         Ok(json!(format!(
             "Changed. Your cadence now: {} Tell the person in one line what you changed.",
-            describe(&cadence)
+            describe(&cadence, b.oversight.runtime)
         )))
     }
 }
@@ -283,7 +292,7 @@ impl CrewHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workforce_common::oversight::{Decided, RoundupEvery, Route};
+    use workforce_common::oversight::{Decided, RoundupEvery, WorkingNotes};
 
     /// "roundup every two hours", "nothing overnight": the boss writes the
     /// cadence keys alone, keeps the rest as written, and what it wrote
@@ -305,11 +314,12 @@ mod tests {
         assert_eq!(cadence.roundup, RoundupEvery::Minutes(120));
         assert_eq!(cadence.quiet_hours, Some(((21, 0), (8, 0))));
         assert!(!cadence.quiet_needs_you);
-        assert_eq!(cadence.preset_name(), Some("balanced"));
-        assert!(describe(&cadence).contains("Roundup every 2 hours: finished work and progress"));
+        assert_eq!(cadence.preset_name(), None, "Balanced but every 2 hours");
+        assert!(describe(&cadence, Runtime::Classic)
+            .contains("Roundup every 2 hours: finished work and progress"));
+        assert!(describe(&cadence, Runtime::Classic).contains("Quiet 21:00–08:00;"));
         assert!(
-            describe(&cadence).contains("Quiet 21:00–08:00;")
-                || describe(&cadence).ends_with("Quiet 21:00–08:00.")
+            describe(&cadence, Runtime::Classic).ends_with("Working notes: the important ones.")
         );
 
         let only = changes(&json!({"preset": "roundups_only", "decisions": "all"})).unwrap();
@@ -323,12 +333,72 @@ mod tests {
         assert!(apply(body, &wrong)
             .unwrap_err()
             .contains("How often the roundup comes"));
-        let never = changes(&json!({"needs_you": "ask"})).unwrap();
+        let off = changes(&json!({"needs_you": "ask"})).unwrap();
         assert!(
-            apply(body, &never).is_err(),
-            "needs-you is never only on asking"
+            apply(body, &off)
+                .unwrap_err()
+                .contains("only for a boss that runs as one conversation"),
+            "a classic boss never turns what needs the person off"
         );
         assert!(changes(&json!({"preset": "loud"})).is_err());
         assert!(changes(&json!({})).unwrap().is_empty());
+    }
+
+    /// Very quiet sets the six rows, the roundup and the working notes, and
+    /// keeps the quiet hours, decisions and where else it goes as written;
+    /// a boss that runs as one conversation may then turn needs-you Off.
+    #[test]
+    fn very_quiet_sets_every_row_and_needs_you_may_then_be_off() {
+        let body = "[oversight]\nruntime = \"conversation\"\nupdates = { quiet_hours = \"21:00-06:00\", decisions = \"all\", also_to = [\"desk\", \"slack\"], working_notes = \"all\", stopped = \"ask\" }\n";
+        let (out, quiet) =
+            apply(body, &changes(&json!({"preset": "very_quiet"})).unwrap()).unwrap();
+        assert_eq!(quiet.preset_name(), Some("very_quiet"));
+        assert_eq!(quiet.stopped, Route::Roundup);
+        assert_eq!(quiet.working_notes, WorkingNotes::Off);
+        assert_eq!(quiet.quiet_hours, Some(((21, 0), (6, 0))));
+        assert_eq!(quiet.decisions, Decided::All);
+        assert!(quiet.also_to.slack);
+        assert_eq!(
+            describe(&quiet, Runtime::Conversation),
+            "Roundup every 2 hours: what needs you, problems, finished work and the boss stopping; Only if you ask: progress and routine things; Decisions made without you: every one, in the roundup; Quiet 21:00–06:00, except what needs you; Working notes: none."
+        );
+
+        let (_, off) = apply(&out, &changes(&json!({"needs_you": "ask"})).unwrap()).unwrap();
+        assert_eq!(off.needs_you, Route::Ask);
+        assert_eq!(off.preset_name(), None, "Custom");
+        let said = describe(&off, Runtime::Conversation);
+        assert!(!said.contains("Only if you ask: what needs you"), "{said}");
+        assert!(
+            said.contains("What needs you: off, it waits on the Floor"),
+            "{said}"
+        );
+
+        let (_, kept) = apply(
+            "[oversight]\nupdates = { needs_you = \"ask\" }\n",
+            &changes(&json!({"roundup": "30m"})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            kept.roundup,
+            RoundupEvery::Minutes(30),
+            "a classic boss's file says Off already: what else it changes is kept"
+        );
+        let classic = describe(&kept, Runtime::Classic);
+        assert!(
+            classic.starts_with("Right away: what needs you, problems and the boss stopping;"),
+            "{classic}"
+        );
+        assert!(!classic.contains("off"), "{classic}");
+        let never = Cadence {
+            roundup: RoundupEvery::Never,
+            finished: Route::Ask,
+            progress: Route::Ask,
+            ..off
+        };
+        assert!(
+            describe(&never, Runtime::Conversation)
+                .contains("What needs you: off, it waits on the Floor;"),
+            "no roundup to count it in"
+        );
     }
 }

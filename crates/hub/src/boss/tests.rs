@@ -8,6 +8,7 @@ mod rounds;
 mod scopes;
 mod stops;
 mod transcripts;
+mod updates;
 
 use std::future::Future;
 use std::path::Path;

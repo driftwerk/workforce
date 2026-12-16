@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::oversight::Cadence;
 use workforce_common::settings::{AgentConfig, AgentWorkspaceConfig};
 use workforce_desk::crew::{By, Crew, Filter, ItemState, Kind, PartyKind, SuggestionState};
 use workforce_desk::model::{Engine, NewSession};
@@ -197,20 +198,6 @@ pub(crate) fn write_config(service: &AgentService, toml: &str) {
     AgentWorkspaceConfig::write(&service.workspace, &all_at_once(toml)).unwrap();
 }
 
-/// The cadence keys a test may say for itself.
-const CADENCE_KEYS: [&str; 10] = [
-    "needs_you",
-    "problems",
-    "finished",
-    "progress",
-    "routine",
-    "roundup",
-    "quiet_hours",
-    "quiet_needs_you",
-    "decisions",
-    "also_to",
-];
-
 /// `toml` with its boss's updates all coming at once, as every test
 /// written before the cadence expects (no roundups, no quiet hours, every
 /// decision told), unless it says a cadence of its own.
@@ -230,7 +217,7 @@ fn all_at_once(toml: &str) -> String {
     let Some(u) = o.get_mut("updates").and_then(|i| i.as_table_like_mut()) else {
         return toml.to_string();
     };
-    if CADENCE_KEYS.iter().any(|k| u.contains_key(k)) {
+    if Cadence::KEYS.iter().any(|k| u.contains_key(k)) {
         return doc.to_string();
     }
     for (k, v) in [
