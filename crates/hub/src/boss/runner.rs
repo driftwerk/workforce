@@ -15,11 +15,13 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_desk::update_cadence::Saying;
 
 use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::closing::{BossTurn, Closing, Reply};
+use super::deliver::{self, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, PauseWhy};
 use super::{work, Bosses};
@@ -73,9 +75,9 @@ pub(crate) trait Hands: Send + Sync {
     /// Gives `text` to `c`'s own turn running here, known as `external_id`
     /// once taken; whether it went in.
     async fn follow_up(&self, c: &Conversation, text: String, external_id: String) -> bool;
-    /// Tells `c`'s person `text`, in the thread of its DM `thread` names,
-    /// or the DM.
-    async fn say(&self, c: &Conversation, text: String, thread: Option<String>);
+    /// Tells `c`'s person `word`, the hub's own, as their update settings
+    /// let it: in the thread of its DM it names, or the DM.
+    async fn say(&self, c: &Conversation, word: Word);
     /// Tells `c`'s person `reply`, a turn's closing words kept in its DM as
     /// its answer to them, wherever they hear the boss.
     async fn told(&self, c: &Conversation, reply: &Reply);
@@ -383,7 +385,15 @@ impl Runner {
                 store.set_reseed(c.id, after != mark).await?;
                 if store.succeeded(c.id).await? >= SAY_FAILING_AT {
                     self.hands
-                        .say(c, "Back: I'm running again.".into(), None)
+                        .say(
+                            c,
+                            Word {
+                                text: "Back: I'm running again.".into(),
+                                thread: None,
+                                saying: Saying::Stopped,
+                                event: format!("back:{}", turn.id()),
+                            },
+                        )
                         .await;
                 }
                 if !stopped {
@@ -497,7 +507,15 @@ impl Runner {
     async fn unfinished(&self, c: &Conversation, turn: &BossTurn) {
         tracing::warn!(conversation = %c.id, "a boss turn left the person's words unanswered");
         self.hands
-            .say(c, super::closing::UNFINISHED.into(), turn.thread())
+            .say(
+                c,
+                Word {
+                    text: super::closing::UNFINISHED.into(),
+                    thread: turn.thread(),
+                    saying: deliver::answering(turn.heard_at(), Utc::now()),
+                    event: format!("unfinished:{}", turn.id()),
+                },
+            )
             .await;
     }
 
@@ -509,7 +527,15 @@ impl Runner {
             Ok(stuck) => {
                 for ask in &stuck {
                     self.hands
-                        .say(c, work::asks::stuck(ask), work::asks::thread(ask))
+                        .say(
+                            c,
+                            Word {
+                                text: work::asks::stuck(ask),
+                                thread: work::asks::thread(ask),
+                                saying: deliver::answering(Some(ask.created_at), Utc::now()),
+                                event: format!("stuck:{}:{}", ask.id, ask.carries),
+                            },
+                        )
                         .await;
                 }
             }
@@ -543,7 +569,17 @@ impl Runner {
                 "{}. I'll keep trying; Resume tries again now.",
                 super::state::failing(failures)
             );
-            self.hands.say(c, said, None).await;
+            self.hands
+                .say(
+                    c,
+                    Word {
+                        text: said,
+                        thread: None,
+                        saying: Saying::Stopped,
+                        event: format!("failing:{}", c.latest_turn()),
+                    },
+                )
+                .await;
         }
         Ok(())
     }

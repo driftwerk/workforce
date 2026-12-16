@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use workforce_agent::runner::{RunResult, ToolInvocation};
 use workforce_common::session::{MessageRole, Session};
@@ -36,6 +37,8 @@ pub(crate) struct BossTurn {
     /// The thread of the person's DM their words it was given last were
     /// said in, where what it answers them goes.
     thread: Mutex<Option<String>>,
+    /// When they said the words it was given last.
+    heard_at: Mutex<Option<DateTime<Utc>>>,
 }
 
 impl BossTurn {
@@ -54,6 +57,7 @@ impl BossTurn {
             answers: None,
             person_follow_ups: Mutex::default(),
             thread: Mutex::default(),
+            heard_at: Mutex::default(),
         })
     }
 
@@ -66,6 +70,7 @@ impl BossTurn {
             answers: Some(unanswered.id.clone()),
             person_follow_ups: Mutex::default(),
             thread: Mutex::new(unanswered.thread()),
+            heard_at: Mutex::new(unanswered.heard_at()),
         })
     }
 
@@ -76,6 +81,11 @@ impl BossTurn {
     /// The thread of the person's DM it answers them in, if any.
     pub(crate) fn thread(&self) -> Option<String> {
         self.thread.lock().clone()
+    }
+
+    /// When the person said the words it was given last.
+    pub(crate) fn heard_at(&self) -> Option<DateTime<Utc>> {
+        *self.heard_at.lock()
     }
 
     /// The turns whose given words it answers: its own, and those of the
@@ -103,6 +113,7 @@ impl BossTurn {
             .find(|n| n.notice.kind == NoticeKind::Person)
         {
             *self.thread.lock() = super::person::thread_of(&last.notice.dedupe);
+            *self.heard_at.lock() = Some(last.notice.at);
         }
     }
 
@@ -254,6 +265,7 @@ pub(crate) fn keep(session: &mut Session, result: &RunResult) {
     if let Some(mark) = mark {
         mark.note = false;
         mark.told = true;
+        mark.notify = Some(true);
     }
 }
 

@@ -6,15 +6,20 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use chrono_tz::Tz;
+use workforce_common::channels::desk::DeliveryKind;
+use workforce_common::oversight::Oversight;
 use workforce_common::work_use::Work;
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
+use workforce_desk::update_cadence::Saying;
 
 use super::{cards_of, reading_of, Hub, Limits, Reading, GO_ON};
+use crate::boss::deliver::{deliver, Delivered, Word};
 use crate::boss::slack::{self, Post};
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::BossKey;
 use crate::desk_crew::CrewHub;
+use crate::desk_surface::Delivery;
 use crate::serve::AgentService;
 
 /// Why the boss leaves its card to the person, at any level.
@@ -59,14 +64,15 @@ impl CrewHub {
 }
 
 impl DeskHub {
-    /// `c`'s boss and its service, while it runs as one conversation here.
-    fn boss(&self, c: &Conversation) -> Option<(Arc<CrewHub>, Arc<AgentService>)> {
+    /// `c`'s boss, its service and how it oversees, while it runs as one
+    /// conversation here.
+    fn boss(&self, c: &Conversation) -> Option<(Arc<CrewHub>, Arc<AgentService>, Oversight)> {
         let crew = self.crew.upgrade()?;
-        let (service, _) = crew
+        let (service, o) = crew
             .conversing()
             .into_iter()
             .find(|(s, _)| s.agent_id.as_str() == c.key.agent)?;
-        Some((crew, service))
+        Some((crew, service, o))
     }
 }
 
@@ -93,7 +99,7 @@ impl Hub for DeskHub {
     }
 
     async fn reading(&self, c: &Conversation) -> Option<Reading> {
-        let (crew, service) = self.boss(c)?;
+        let (crew, service, _) = self.boss(c)?;
         let payer = c.key.person.parse::<uuid::Uuid>().ok();
         let (login, spent_until) =
             crate::user_config::billed_to(payer, crate::turn_loop::route_plan(&service, None))
@@ -108,15 +114,44 @@ impl Hub for DeskHub {
         ))
     }
 
-    async fn say(&self, c: &Conversation, text: String) {
-        let Some((crew, service)) = self.boss(c) else {
+    async fn say(&self, c: &Conversation, text: String, event: String) {
+        let Some((crew, service, o)) = self.boss(c) else {
             return;
         };
-        if let Err(e) = crate::desk_surface::notice(&service, &c.key.person, text.clone()).await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's limit couldn't be said in its DM");
-        }
-        if let Some(Err(why)) = slack::post(&crew, c, Post::Text(&text)).await {
-            tracing::warn!(conversation = %c.id, why, "a boss's limit couldn't be said in its Slack thread");
+        let word = Word {
+            text,
+            thread: None,
+            saying: Saying::Stopped,
+            event,
+        };
+        let delivered = deliver(
+            self.store.as_ref(),
+            c,
+            &o.updates.cadence,
+            crew.desk().timezone(),
+            &word,
+            |stamp| async {
+                crate::desk_surface::deliver(
+                    &service,
+                    &c.key.person,
+                    &crate::boss::person::told_target(None),
+                    Delivery::text(DeliveryKind::Notice, &word.text).stamped(stamp),
+                )
+                .await
+                .map(drop)
+            },
+        )
+        .await;
+        match delivered {
+            Ok(Delivered::Now) => {
+                if let Some(Err(why)) = slack::post(&crew, c, Post::Text(&word.text)).await {
+                    tracing::warn!(conversation = %c.id, why, "a boss's limit couldn't be said in its Slack thread");
+                }
+            }
+            Ok(Delivered::Held(_) | Delivered::Kept) => {}
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's limit couldn't be said in its DM");
+            }
         }
     }
 
@@ -163,7 +198,7 @@ impl Hub for DeskHub {
     }
 
     fn release(&self, c: &Conversation, work: &Work) {
-        if let Some((_, service)) = self.boss(c) {
+        if let Some((_, service, _)) = self.boss(c) {
             service.cost_governor.plan_guard().release(&work.key);
         }
     }

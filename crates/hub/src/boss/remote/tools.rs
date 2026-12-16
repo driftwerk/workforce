@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 
+use crate::boss::deliver::{self, Word};
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::work::{self, WorkTool};
 use crate::boss::{newer_word, BossKey};
@@ -177,16 +178,45 @@ impl RemoteTool {
                 )
                 .await
             }
-            Call::Tell { text, done, .. } => {
+            Call::Tell {
+                text, kind, done, ..
+            } => {
+                const UNTOLD: &str =
+                    "Not told: it couldn't be posted just now; try again in a moment.";
                 let c = self.conversation().await?;
                 let service = state
                     .registry
                     .get(&self.key.agent)
                     .ok_or("Not told: this boss isn't serving now.")?;
-                super::post(&service, &c, &text, Some(c.latest_turn())).await.map_err(|e| {
+                let unposted = |e: eyre::Report| {
                     tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
-                    "Not told: it couldn't be posted just now; try again in a moment.".to_string()
-                })?;
+                    UNTOLD.to_string()
+                };
+                let given = crate::boss::dm::last_given(self.store.as_ref(), c.id, None)
+                    .await
+                    .map_err(unposted)?;
+                let answers = given
+                    .as_ref()
+                    .is_some_and(|n| crate::boss::work::asks::given_this_turn(&c, n));
+                let word = Word {
+                    text,
+                    thread: None,
+                    saying: deliver::telling(answers, kind),
+                    event: c.latest_turn(),
+                };
+                let delivered = super::told(
+                    state,
+                    self.store.as_ref(),
+                    &service,
+                    &c,
+                    &word,
+                    Some(c.latest_turn()),
+                )
+                .await
+                .map_err(unposted)?;
+                if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
+                    return Ok(json!(unsent));
+                }
                 Ok(json!(
                     crate::boss::work::asks::told_with(
                         self.store.as_ref(),

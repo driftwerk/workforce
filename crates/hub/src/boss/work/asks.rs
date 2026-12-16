@@ -153,13 +153,8 @@ fn answering(c: &Conversation) -> Vec<String> {
     )
 }
 
-/// Closes as answered the asks of the person's words given to `c`'s
-/// running turn, or to the turn it was given to answer, that the boss
-/// holds, said where it named `place` ([`Via::said_in`]) or anywhere when it
-/// named none, now it has told the person there it is done with them; their
-/// handles.
-async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> Result<Vec<String>> {
-    let turns = answering(c);
+/// Whether `n` is the person's words given to one of `turns` and in hand.
+fn given_to(turns: &[String], n: &Notice) -> bool {
     let of_turn = |given: &str| {
         turns.iter().any(|turn| {
             given
@@ -167,14 +162,31 @@ async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> R
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
         })
     };
+    n.notice.kind == NoticeKind::Person
+        && n.state == NoticeState::Given
+        && n.given_turn.as_deref().is_some_and(of_turn)
+}
+
+/// Whether `n`, the person's words, were given to `c`'s running turn or the
+/// turn it answers for: what the boss tells them then answers them.
+pub(crate) fn given_this_turn(c: &Conversation, n: &Notice) -> bool {
+    given_to(&answering(c), n)
+}
+
+/// Closes as answered the asks of the person's words given to `c`'s
+/// running turn, or to the turn it was given to answer, that the boss
+/// holds, said where it named `place` ([`Via::said_in`]) or anywhere when it
+/// named none, now it has told the person there it is done with them; their
+/// handles.
+async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> Result<Vec<String>> {
+    let turns = answering(c);
     let now = store.now().await?;
     let mut closed = Vec::new();
     for n in store
         .person_words(c.id, now - GIVEN_WITHIN)
         .await?
         .iter()
-        .filter(|n| n.notice.kind == NoticeKind::Person)
-        .filter(|n| n.state == NoticeState::Given && n.given_turn.as_deref().is_some_and(of_turn))
+        .filter(|n| given_to(&turns, n))
         .filter(|n| {
             place.is_none_or(|place| {
                 Via::of_dedupe(&n.notice.dedupe).is_some_and(|(via, _)| via.said_in(place))

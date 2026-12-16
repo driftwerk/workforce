@@ -24,6 +24,7 @@ use workforce_common::work_use::{self, Work};
 use workforce_nats::chat::ChatProgress;
 
 use super::closing::{BossTurn, Reply};
+use super::deliver::Word;
 use super::limit::Round;
 use super::runner::{Ended, Hands};
 use super::store::{Conversation, Notice};
@@ -351,25 +352,31 @@ impl Hands for HubHands {
         }
     }
 
-    async fn say(&self, c: &Conversation, text: String, thread: Option<String>) {
-        let Some((_, service, _)) = self.boss(c) else {
+    async fn say(&self, c: &Conversation, word: Word) {
+        let Some((crew, service, o)) = self.boss(c) else {
             return;
         };
-        let said = match thread {
-            None => crate::desk_surface::notice(&service, &c.key.person, text)
+        let delivered = super::deliver::deliver(
+            self.bosses.store.as_ref(),
+            c,
+            &o.updates.cadence,
+            crew.desk().timezone(),
+            &word,
+            |stamp| async {
+                crate::desk_surface::deliver(
+                    &service,
+                    &c.key.person,
+                    &super::person::told_target(word.thread.clone()),
+                    crate::desk_surface::Delivery::text(DeliveryKind::Notice, &word.text)
+                        .stamped(stamp),
+                )
                 .await
-                .map(drop),
-            Some(_) => crate::desk_surface::deliver(
-                &service,
-                &c.key.person,
-                &super::person::told_target(thread),
-                crate::desk_surface::Delivery::text(DeliveryKind::Notice, text),
-            )
-            .await
-            .map(drop),
-        };
-        if let Err(e) = said {
-            tracing::warn!(error = %e, "the boss's word in its DM couldn't be posted");
+                .map(drop)
+            },
+        )
+        .await;
+        if let Err(e) = delivered {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word in its DM couldn't be posted");
         }
     }
 
@@ -385,7 +392,11 @@ impl Hands for HubHands {
             }
             Some(thread) => {
                 let delivery =
-                    crate::desk_surface::Delivery::told(&reply.text, Some(c.latest_turn()));
+                    crate::desk_surface::Delivery::told(&reply.text, Some(c.latest_turn()))
+                        .stamped(crate::desk_surface::Stamp {
+                            notify: true,
+                            said: None,
+                        });
                 let target = super::person::told_target(Some(thread.clone()));
                 if let Err(e) =
                     crate::desk_surface::deliver(&service, &c.key.person, &target, delivery).await

@@ -6,6 +6,8 @@ pub(crate) mod closing;
 #[cfg(feature = "postgres")]
 pub(crate) mod conversation;
 #[cfg(feature = "postgres")]
+pub(crate) mod deliver;
+#[cfg(feature = "postgres")]
 pub(crate) mod dm;
 #[cfg(feature = "postgres")]
 pub(crate) mod hands;

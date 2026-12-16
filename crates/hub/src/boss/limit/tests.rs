@@ -93,7 +93,7 @@ impl Hub for Replica {
         ))
     }
 
-    async fn say(&self, _: &Conversation, text: String) {
+    async fn say(&self, _: &Conversation, text: String, _: String) {
         self.told.said.lock().push(text);
     }
 
