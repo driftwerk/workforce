@@ -91,9 +91,14 @@ impl BossTool {
                 crew.crew_call(&self.agent, &self.scope, tool, input).await
             }
             Call::Sessions { logins } => crew.crew_sessions(&self.agent, &self.scope, logins).await,
-            Call::Tell { text, thread, done } => {
+            Call::Tell {
+                text,
+                thread,
+                kind,
+                done,
+            } => {
                 let c = self.conversation().await?;
-                crew.tell_person(&b, &c, &text, thread.as_deref(), done)
+                crew.tell_person(&b, &c, &text, thread.as_deref(), kind, done)
                     .await
             }
             Call::React { emoji, thread } => {

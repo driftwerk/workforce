@@ -248,9 +248,9 @@ impl Hands for Fake {
         self.mid_run
     }
 
-    async fn say(&self, _: &Conversation, text: String, thread: Option<String>) {
-        self.said.lock().push(text);
-        self.said_in.lock().push(thread);
+    async fn say(&self, _: &Conversation, word: Word) {
+        self.said.lock().push(word.text);
+        self.said_in.lock().push(word.thread);
     }
 
     async fn told(&self, _: &Conversation, reply: &Reply) {

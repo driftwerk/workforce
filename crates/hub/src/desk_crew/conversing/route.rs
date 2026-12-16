@@ -3,6 +3,7 @@
 //! word that picks one.
 
 use serde_json::{json, Map, Value};
+use workforce_desk::update_write::EventKind;
 
 use super::super::{
     closing, directives, find, github, inside, items, machines, plan, preferences, tickets, tools,
@@ -28,6 +29,8 @@ pub(crate) enum Call {
     Tell {
         text: String,
         thread: Option<String>,
+        /// What kind of report it is, when it isn't their answer.
+        kind: Option<EventKind>,
         done: bool,
     },
     /// The boss's reaction, an emoji, on the person's message, in the
@@ -248,6 +251,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 .ok_or("Say what to tell the person, in text.")?
                 .to_string(),
             thread: text(input, "thread").map(str::to_string),
+            kind: text(input, "kind").map(report_kind).transpose()?,
             done: input["done"].as_bool().unwrap_or(false),
         },
         "crew.react" => Call::React {
@@ -260,6 +264,23 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
         "crew.preferences" => preference_call(input)?,
         _ => return Err(format!("{tool} isn't one of your tools.")),
     })
+}
+
+/// The kinds of report a boss's word may be.
+const REPORT_KINDS: [&str; 4] = ["problem", "finished", "progress", "routine"];
+
+/// The kind of report `kind` names.
+fn report_kind(kind: &str) -> Result<EventKind, String> {
+    match kind.trim() {
+        "problem" => Ok(EventKind::Problem),
+        "finished" => Ok(EventKind::Finished),
+        "progress" => Ok(EventKind::Progress),
+        "routine" => Ok(EventKind::Routine),
+        _ => Err(format!(
+            "Say kind: {}; what needs the person goes in crew.ask_person.",
+            REPORT_KINDS.join(", ")
+        )),
+    }
 }
 
 /// `crew.preferences`: what the person keeps for the boss (`of`), listed
@@ -455,6 +476,10 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "string", "description": "What to tell them, in your own words" }),
             ),
             answered_in(),
+            (
+                "kind",
+                json!({ "type": "string", "enum": REPORT_KINDS, "description": "What it is when it isn't your answer to what they wrote: problem, finished, progress (the default) or routine. Their settings send it now, hold it for the roundup, or keep it" }),
+            ),
             (
                 "done",
                 json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn, where it is told: their asks given in it there close as answered. Leave it out while the work goes on" }),

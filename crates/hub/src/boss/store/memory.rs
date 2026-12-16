@@ -467,6 +467,27 @@ impl BossStore for MemoryBossStore {
         ))
     }
 
+    async fn regive(&self, conversation: Uuid, from: &str, to: &str) -> Result<u64> {
+        Ok(count(
+            self.rows
+                .lock()
+                .notices(conversation)
+                .filter(|n| {
+                    n.state == NoticeState::Done
+                        && n.notice.kind == NoticeKind::Person
+                        && n.given_turn.as_deref().is_some_and(|given| {
+                            crate::boss::newer_word::given_to_turn(given, from)
+                        })
+                })
+                .map(|n| {
+                    n.state = NoticeState::Given;
+                    n.given_turn = Some(to.into());
+                    n.done_at = None;
+                })
+                .count(),
+        ))
+    }
+
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
         Ok(count(
             self.rows

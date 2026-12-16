@@ -126,9 +126,27 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         Ok(Call::Tell {
             text: "done".into(),
             thread: None,
+            kind: None,
             done: false
         })
     );
+    assert_eq!(
+        route(
+            "crew.tell_person",
+            &json!({ "text": "Lint fails.", "kind": " problem " })
+        ),
+        Ok(Call::Tell {
+            text: "Lint fails.".into(),
+            thread: None,
+            kind: Some(EventKind::Problem),
+            done: false
+        })
+    );
+    assert!(route(
+        "crew.tell_person",
+        &json!({ "text": "Pick a region.", "kind": "needs_you" })
+    )
+    .is_err_and(|e| e.contains("crew.ask_person")));
     assert_eq!(
         route(
             "crew.tell_person",
@@ -137,6 +155,7 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         Ok(Call::Tell {
             text: "All 12 closed.".into(),
             thread: Some("t-1".into()),
+            kind: None,
             done: true
         })
     );

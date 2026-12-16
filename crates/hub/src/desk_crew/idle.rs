@@ -42,6 +42,7 @@ use uuid::Uuid;
 use workforce_desk::crew::{By, Event, Kind, Party};
 use workforce_desk::decision::{BossDecision, How, Need};
 use workforce_desk::model::{DeskEvent, SessionState, SessionView};
+use workforce_desk::update_cadence::Saying;
 
 use super::actions::{Action, Target};
 use super::decide::{MARK, WITHIN};
@@ -517,8 +518,12 @@ impl CrewHub {
             }
             Some(Next::Ask(ask)) => {
                 self.record_turn_left(boss, view, &ask).await;
-                self.tell_dm(boss, &format!("{label} finished its turn: {ask}"))
-                    .await;
+                self.tell_dm(
+                    boss,
+                    &format!("{label} finished its turn: {ask}"),
+                    Saying::NeedsYou,
+                )
+                .await;
             }
             Some(Next::Done(why)) => {
                 // Said finished: closed once it has rested, when nothing
@@ -620,6 +625,7 @@ impl CrewHub {
                 "{} finished its turn, and I couldn't give it its next step (“{step}”): {why}. What should it do next?",
                 view.label()
             ),
+            Saying::NeedsYou,
         )
         .await;
     }

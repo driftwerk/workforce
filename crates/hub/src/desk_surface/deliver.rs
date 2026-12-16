@@ -55,6 +55,24 @@ pub(crate) struct Delivery {
     pub turn: Option<String>,
     /// The card it puts before the person ([`DeskMark::card`]).
     pub card: Option<DeskCard>,
+    /// Whether it notifies, and what kind of report it is, as the person's
+    /// update settings weighed it ([`DeskMark::notify`], [`DeskMark::said`]).
+    pub stamp: Option<Stamp>,
+}
+
+/// How a boss's word was weighed by the person's update settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub notify: bool,
+    pub said: Option<&'static str>,
+}
+
+impl Stamp {
+    /// An answer to the person: it always notifies.
+    pub(crate) const ANSWER: Self = Self {
+        notify: true,
+        said: None,
+    };
 }
 
 impl Delivery {
@@ -67,6 +85,7 @@ impl Delivery {
             told: false,
             turn: None,
             card: None,
+            stamp: None,
         }
     }
 
@@ -86,6 +105,14 @@ impl Delivery {
             told: true,
             turn,
             ..Self::text(DeliveryKind::Update, text)
+        }
+    }
+
+    /// It, weighed as `stamp` says.
+    pub(crate) fn stamped(self, stamp: Stamp) -> Self {
+        Self {
+            stamp: Some(stamp),
+            ..self
         }
     }
 }
@@ -207,6 +234,8 @@ pub(crate) async fn deliver_as<'a>(
             told: delivery.told,
             turn: delivery.turn,
             card: delivery.card,
+            notify: delivery.stamp.as_ref().map(|s| s.notify),
+            said: delivery.stamp.and_then(|s| s.said).map(str::to_string),
             ..target.place.mark()
         }),
     };

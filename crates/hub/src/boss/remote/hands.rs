@@ -15,6 +15,7 @@ use workforce_common::session::Session;
 use workforce_common::work_use::Work;
 
 use crate::boss::closing::{BossTurn, Reply};
+use crate::boss::deliver::Word;
 use crate::boss::hands::{self, Seat, Turns};
 use crate::boss::limit::Round;
 use crate::boss::runner::{Ended, Hands};
@@ -200,11 +201,13 @@ impl Hands for RemoteHands {
         }
     }
 
-    async fn say(&self, c: &Conversation, text: String, _: Option<String>) {
-        let Ok((service, _)) = self.session(c) else {
+    async fn say(&self, c: &Conversation, word: Word) {
+        let Some((state, service, _)) = self.boss(c) else {
             return;
         };
-        if let Err(e) = super::post(&service, c, &text, None).await {
+        if let Err(e) =
+            super::told(&state, self.bosses.store.as_ref(), &service, c, &word, None).await
+        {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
         }
     }

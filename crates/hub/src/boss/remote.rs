@@ -32,7 +32,8 @@ use workforce_common::channels::desk::{DeskCard, DeskPlace, DeskTarget};
 use workforce_common::session::{Session, BOSS_KEY};
 use workforce_identity::remote_mcp_token::DeskLink;
 
-use super::store::Conversation;
+use super::deliver::{Delivered, Word};
+use super::store::{BossStore, Conversation};
 use super::{BossKey, Bosses};
 use crate::boss_links::conversation::{boss_channel, is_desk_boss_channel, BossConversation};
 pub(crate) use crate::boss_links::links::{converses, takes_notices};
@@ -137,18 +138,31 @@ pub(crate) fn target(c: &Conversation) -> DeskTarget {
     }
 }
 
-/// Posts `text`, the boss's own words, to the person of `c` in its group's
-/// boss conversation, where their Desk shows it, and to their devices: told
-/// in its turn `turn`, when a turn told it.
-pub(crate) async fn post(
+/// Tells `word`, the boss's own, to the person of `c` in its group's boss
+/// conversation, where their Desk shows it, and to their devices, as the
+/// update settings its boss's config gives them let it: told in its turn
+/// `turn`, when a turn told it.
+pub(crate) async fn told(
+    state: &GatewayState,
+    store: &dyn BossStore,
     service: &AgentService,
     c: &Conversation,
-    text: &str,
+    word: &Word,
     turn: Option<String>,
-) -> Result<()> {
-    let delivery = crate::desk_surface::Delivery::told(text, turn);
-    crate::desk_surface::deliver(service, &c.key.person, &target(c), delivery).await?;
-    Ok(())
+) -> Result<Delivered> {
+    super::deliver::deliver(
+        store,
+        c,
+        &state.uplinks.oversight.of(service).updates.cadence,
+        service.config.user_timezone(),
+        word,
+        |stamp| async move {
+            let delivery = crate::desk_surface::Delivery::told(&word.text, turn).stamped(stamp);
+            crate::desk_surface::deliver(service, &c.key.person, &target(c), delivery).await?;
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// Puts `card`, one an engine of the group made for the person of `c` on
@@ -190,8 +204,9 @@ pub(crate) fn system(group: &str) -> String {
          and each engine decides every call you make under what the person lets you see and do \
          there: a refusal says why, and is theirs to change, never yours. Name a session as \
          <engine>/<id>, as crew.sessions names it. Your other tools ask the person first, call by \
-         call.\n\n{}",
-        super::prompt::LOOP
+         call.\n\n{} {}",
+        super::prompt::LOOP,
+        super::prompt::UPDATES
     )
 }
 

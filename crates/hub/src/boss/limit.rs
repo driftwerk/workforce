@@ -98,8 +98,9 @@ pub trait Hub: Send + Sync {
     async fn conversations(&self) -> Vec<Conversation>;
     /// Where `c`'s boss stands now; `None` once it is gone.
     async fn reading(&self, c: &Conversation) -> Option<Reading>;
-    /// Tells `c`'s person `text`.
-    async fn say(&self, c: &Conversation, text: String);
+    /// Tells `c`'s person `text`, the boss stopping or back, as their
+    /// update settings let it: `event` is what it tells of.
+    async fn say(&self, c: &Conversation, text: String, event: String);
     /// Asks `c`'s person, once per `key`, whether it goes on.
     async fn ask_go_on(&self, c: &Conversation, key: String, text: String);
     /// Closes `c`'s go-on cards, `why` what they asked about is over.
@@ -436,23 +437,19 @@ impl Limits {
             if self.store.pause(c.id, h.why, h.until).await? == Pausing::Paused {
                 let watches = self.store.watches(c.id).await?.len();
                 let text = paused_words(&h, &r, watches, now, tz);
+                let what = format!("{}:{}", h.why.as_str(), now.timestamp_micros());
                 if h.card {
-                    let what = format!("{}:{}", h.why.as_str(), now.timestamp_micros());
                     self.hub
                         .ask_go_on(c, card_key(c.id, &what), text.clone())
                         .await;
                 }
-                self.hub.say(c, text).await;
+                self.hub.say(c, text, format!("paused:{what}")).await;
             }
             return Ok(Round::Held);
         }
         if let Some(held) = r.held.as_ref().filter(|_| !r.work.allowed.past_limit(now)) {
-            if self
-                .store
-                .record(&crossing(c.id, held, now, tz))
-                .await?
-                .is_some()
-            {
+            let crossed = crossing(c.id, held, now, tz);
+            if self.store.record(&crossed).await?.is_some() {
                 let watches = self.store.watches(c.id).await?.len();
                 let items = self.store.items(c.id, true).await?;
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
@@ -460,17 +457,15 @@ impl Limits {
                 self.hub
                     .ask_go_on(c, card_key(c.id, &what), text.clone())
                     .await;
-                self.hub.say(c, text).await;
+                self.hub.say(c, text, crossed.dedupe).await;
             }
         }
         if let Some(budget) = &r.budget {
-            if self
-                .store
-                .record(&budget_crossing(c.id, budget, now, tz))
-                .await?
-                .is_some()
-            {
-                self.hub.say(c, budget_words(budget, now, tz)).await;
+            let crossed = budget_crossing(c.id, budget, now, tz);
+            if self.store.record(&crossed).await?.is_some() {
+                self.hub
+                    .say(c, budget_words(budget, now, tz), crossed.dedupe)
+                    .await;
             }
         }
         Ok(Round::Run(r.work))
@@ -495,10 +490,11 @@ impl Limits {
         };
         let (now, tz) = (Utc::now(), self.hub.timezone());
         self.hub.close_go_on(c, "It's back.").await;
-        self.store.record(&back(c.id, &pause, now, tz)).await?;
+        let backed = back(c.id, &pause, now, tz);
+        self.store.record(&backed).await?;
         let r = self.hub.reading(c).await;
         self.hub
-            .say(c, back_words(&pause, r.as_ref(), now, tz))
+            .say(c, back_words(&pause, r.as_ref(), now, tz), backed.dedupe)
             .await;
         Ok(true)
     }
