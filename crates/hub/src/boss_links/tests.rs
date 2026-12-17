@@ -3571,6 +3571,155 @@ mod uplink_tests {
         assert!(held().await.is_empty(), "what was held of it is settled");
     }
 
+    /// A group's boss keeps the person's own update settings, changed in
+    /// their Desk, over its owner's config, apart from anyone else's, and
+    /// an engine's card follows them: kept for the person, never posted.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_groups_boss_keeps_the_persons_own_update_settings_and_its_cards_follow_them() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let store = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let hub = bossing_on(store, "conversation").await;
+        let (sam, device, bearer) = hub.sam();
+        let devbox = key();
+        let acme = links::mint(
+            hub.state(),
+            sam.id,
+            &device.id,
+            &request(&devbox, "acme", "devbox"),
+        )
+        .unwrap();
+        let mut s = open_link(
+            serve(&hub).await,
+            &acme.plaintext,
+            acme.record.id,
+            &devbox,
+            "devbox",
+        )
+        .await;
+        let link = acme.link.link_id;
+        let scope = acme.link.group_key.clone();
+        let path = |scope: &str| format!("/api/desk/boss/allan/updates?scope={scope}");
+        let app = crate::boss::state::routes(Arc::clone(&hub.fx.state), None);
+        let send_to = |method: &str, path: String, bearer: &str, body: Option<Value>| {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {bearer}"));
+            let body = match body {
+                Some(json) => {
+                    req = req.header("content-type", "application/json");
+                    Body::from(json.to_string())
+                }
+                None => Body::empty(),
+            };
+            let req = req.body(body).unwrap();
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status().as_u16();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                )
+            }
+        };
+
+        let (status, none) = send_to("GET", path(&scope), &bearer, None).await;
+        assert_eq!(
+            (status, none["error"].clone()),
+            (404, json!("no_conversations")),
+            "nothing to keep them for yet"
+        );
+        let first = Uuid::new_v4();
+        send(&mut s, notice(link, first, "turn_end", "acme-web finished")).await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([first]));
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let c = bosses
+            .store
+            .find(&crate::boss::remote::key_of(sam.id, "allan", &scope))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (status, read) = send_to("GET", path(&scope), &bearer, None).await;
+        assert_eq!(status, 200, "{read}");
+        assert_eq!(read["store"], "person");
+        assert_eq!(
+            read["preset"], "balanced",
+            "its owner's, as none are theirs"
+        );
+        let (status, plain) =
+            send_to("GET", "/api/desk/boss/allan/updates".into(), &bearer, None).await;
+        assert_eq!((status, plain["error"].clone()), (404, json!("no_boss")));
+
+        let (status, read) = send_to(
+            "PUT",
+            path(&scope),
+            &bearer,
+            Some(json!({ "needs_you": "ask", "roundup": "2h" })),
+        )
+        .await;
+        assert_eq!(status, 200, "{read}");
+        assert_eq!(read["settings"]["needs_you"], "ask");
+        assert_eq!(read["settings"]["roundup"], "2h");
+        assert_eq!(read["store"], "person");
+        let row = bosses.store.update_settings(c.id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::Value::Object(row.settings),
+            json!({ "needs_you": "ask", "roundup": "2h" }),
+            "only what they set"
+        );
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        assert_eq!(
+            hub.fx
+                .state
+                .uplinks
+                .oversight
+                .of(&allan)
+                .updates
+                .cadence
+                .needs_you,
+            workforce_common::oversight::Route::RightAway,
+            "its owner's config is untouched"
+        );
+        let (status, read) = send_to(
+            "PUT",
+            path(&scope),
+            &bearer,
+            Some(json!({ "roundup": "weekly" })),
+        )
+        .await;
+        assert_eq!((status, read["error"].clone()), (400, json!("refused")));
+
+        let card = "01KC2M7Q4ZJ8V3N5T6W9X0Y1CE";
+        let carded = Uuid::new_v4();
+        send(
+            &mut s,
+            json!({"type": "notice", "linkId": link, "id": carded, "kind": "card",
+                   "about": format!("card:{card}"), "at": chrono::Utc::now().to_rfc3339(),
+                   "text": "Tell acme-api: Rebase on main."}),
+        )
+        .await;
+        assert_eq!(next(&mut s).await.unwrap()["ids"], json!([carded]));
+        let row = crate::desk_crew::conversing::cards::card_row(c.id, card).to_string();
+        let posted = allan
+            .sessions
+            .get(&c.id.to_string())
+            .unwrap()
+            .map_or(0, |dm| dm.messages.iter().filter(|m| m.id == row).count());
+        assert_eq!(posted, 0, "needs-you Off: never posted");
+        let held = bosses.store.held(c.id).await.unwrap();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].keeping, crate::boss::store::Keeping::Keep);
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn a_classic_boss_hears_by_events_and_its_notices_are_let_be() {

@@ -279,10 +279,16 @@ async fn shown(
         text: crate::redact::hide_secrets(&sent.text),
     };
     let carded = Carded::Card { card: card.clone() };
+    let cadence = crate::boss::updates::of(
+        bosses.store.as_ref(),
+        c,
+        state.uplinks.oversight.of(&service).updates.cadence,
+    )
+    .await;
     let delivered = crate::boss::deliver::deliver_card(
         bosses.store.as_ref(),
         c,
-        &state.uplinks.oversight.of(&service).updates.cadence,
+        &cadence,
         service.config.user_timezone(),
         &carded,
         || super::card(&service, c, card),

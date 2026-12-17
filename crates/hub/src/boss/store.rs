@@ -592,6 +592,9 @@ pub trait BossStore: Send + Sync {
     /// The person's words the model may not have seen: still pending, or
     /// given after `since`, a time read from [`BossStore::now`].
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>>;
+    /// Whether its turn `turn`, or a follow-up of it, was given the
+    /// person's own words.
+    async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool>;
     /// Unpaused conversations with a notice pending, or given to a turn, for
     /// longer than `age`: one a kick missed, or whose turn was lost with its
     /// replica.
@@ -719,15 +722,30 @@ pub trait BossStore: Send + Sync {
     /// The person's own update settings for the conversation.
     async fn update_settings(&self, conversation: Uuid) -> Result<Option<UpdateSettings>>;
     /// Sets the person's own update settings for the conversation to
-    /// `settings`, as `by` changed them.
+    /// `settings`, as `by` changed them, while they are still `was` (None:
+    /// it has none): what they are now, or None when another change came
+    /// first.
     async fn set_update_settings(
         &self,
         conversation: Uuid,
+        was: Option<&serde_json::Map<String, serde_json::Value>>,
         settings: &serde_json::Map<String, serde_json::Value>,
         by: SetBy,
-    ) -> Result<UpdateSettings>;
+    ) -> Result<Option<UpdateSettings>>;
     /// Drops them; whether there were any.
     async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool>;
+
+    /// The conversations owed `what`, a word said once in each made before
+    /// it was owed: at most `limit`, by id, past `after` when given.
+    async fn owed(
+        &self,
+        what: &str,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<Conversation>>;
+    /// Records `notice` in its conversation when it is owed `what`, paying
+    /// the debt in the same step: whether this call did.
+    async fn pay(&self, what: &str, notice: &NewNotice) -> Result<bool>;
 
     /// Keeps `held`, open whatever its `roundup` and `settled_at` say,
     /// unless its id is kept already, or it is a card needing the person

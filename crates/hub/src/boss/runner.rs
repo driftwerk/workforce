@@ -88,8 +88,9 @@ pub(crate) trait Hands: Send + Sync {
     /// Tells `c`'s person `reply`, a turn's closing words kept in its DM as
     /// its answer to them, wherever they hear the boss.
     async fn told(&self, c: &Conversation, reply: &Reply);
-    /// `c`'s person's update settings and timezone, while its boss runs it
-    /// as one conversation here.
+    /// `c`'s boss's update settings, as its config gives them, and its
+    /// person's timezone, while it runs `c` as one conversation here: the
+    /// person's own, laid over them, are [`super::updates::settings`].
     fn updates(&self, c: &Conversation) -> Option<(Cadence, Tz)>;
     /// The session `id` of `c`'s boss, as a roundup links it.
     fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink>;
@@ -158,6 +159,9 @@ pub(crate) struct Runner {
     /// When this replica last pruned what the store keeps done with: as
     /// pruning twice prunes nothing more, any replica may, once a day.
     pruned: Mutex<Option<std::time::Instant>>,
+    /// Where the next sweep reads on from of the conversations owed the
+    /// line that their boss follows their update settings.
+    following: Mutex<Option<Uuid>>,
     /// Its hub stopping: no turn begins once it is.
     cancel: CancellationToken,
 }
@@ -192,6 +196,7 @@ impl Runner {
             items_failing: Mutex::default(),
             compacting: Mutex::default(),
             pruned: Mutex::default(),
+            following: Mutex::default(),
             cancel,
         })
     }
@@ -275,6 +280,12 @@ impl Runner {
             self.wake(c.id);
         }
         for id in roundup::sweep(store, self.hands.as_ref()).await? {
+            self.wake(id);
+        }
+        let after = *self.following.lock();
+        let followed = super::updates::tell_following(store, self.hands.as_ref(), after).await?;
+        *self.following.lock() = followed.next;
+        for id in followed.told {
             self.wake(id);
         }
         self.prune();

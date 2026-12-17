@@ -40,6 +40,11 @@ pub enum Acting {
     MachineRun,
     /// One of the person's preferences or directives, changed.
     Preference,
+    /// The person's update settings, changed: on their own word in the
+    /// turn (`theirs`), or not.
+    Updates {
+        theirs: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,8 +110,12 @@ pub fn allowed(level: Level, act: &Act, style: WorkStyle, acting: &Acting) -> Al
     if *acting == Acting::MachineRun && style == WorkStyle::SessionsOnly {
         return Allowed::Refuse(Cow::Borrowed(SESSIONS_ONLY));
     }
-    if *acting == Acting::Preference {
-        return Allowed::Suggest(Cow::Borrowed(PREFERENCE));
+    match acting {
+        Acting::Preference | Acting::Updates { theirs: false } => {
+            return Allowed::Suggest(Cow::Borrowed(PREFERENCE))
+        }
+        Acting::Updates { theirs: true } => return Allowed::Run,
+        _ => {}
     }
     match level {
         Level::Watch => Allowed::Refuse(Cow::Borrowed(WATCH_ONLY)),
@@ -181,7 +190,7 @@ fn at_act(act: &Act, acting: &Acting) -> Allowed {
             by(act.hand_out_work, switch::HAND_OUT_WORK)
         }
         Acting::Ticket(Ticket::Delete) => Allowed::Suggest(Cow::Borrowed(DELETE)),
-        Acting::Preference => Allowed::Suggest(Cow::Borrowed(PREFERENCE)),
+        Acting::Preference | Acting::Updates { .. } => Allowed::Suggest(Cow::Borrowed(PREFERENCE)),
     }
 }
 

@@ -87,6 +87,14 @@ impl BossTool {
         let call = route(self.name, input)?;
         let b = crew.conversing_bound(&self.agent, &self.scope)?;
         match call {
+            Call::Own(tool, input) if tool == crate::desk_crew::cadence_tool::NAME => {
+                let c = self.conversation().await?;
+                let bosses = crew
+                    .bosses()
+                    .ok_or("Nothing was read: Desk is not running.")?;
+                let hands = super::hands::HubHands::new(&crew, bosses.clone());
+                super::updates::said(bosses, &hands, &c, &input).await
+            }
             Call::Read(tool, input) | Call::Own(tool, input) => {
                 crew.crew_call(&self.agent, &self.scope, tool, input).await
             }

@@ -139,8 +139,8 @@ pub(crate) fn target(c: &Conversation) -> DeskTarget {
 }
 
 /// Tells `word`, the boss's own, to the person of `c` in its group's boss
-/// conversation, where their Desk shows it, and to their devices, as the
-/// update settings its boss's config gives them let it: told in its turn
+/// conversation, where their Desk shows it, and to their devices, as their
+/// update settings let it: told in its turn
 /// `turn`, when a turn told it.
 pub(crate) async fn told(
     state: &GatewayState,
@@ -150,10 +150,16 @@ pub(crate) async fn told(
     word: &Word,
     turn: Option<String>,
 ) -> Result<Delivered> {
+    let cadence = super::updates::of(
+        store,
+        c,
+        state.uplinks.oversight.of(service).updates.cadence,
+    )
+    .await;
     super::deliver::deliver(
         store,
         c,
-        &state.uplinks.oversight.of(service).updates.cadence,
+        &cadence,
         service.config.user_timezone(),
         word,
         |stamp| async move {

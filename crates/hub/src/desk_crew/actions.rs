@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{switch, Act, Level, Oversight, Scope, TakeOn};
+use workforce_common::oversight::{switch, Act, Level, Oversight, Runtime, Scope, TakeOn};
 use workforce_desk::board::TicketState;
 use workforce_desk::charge::How;
 use workforce_desk::crew::{self, By, Kind, Party};
@@ -24,6 +24,7 @@ use super::decisions::Done;
 use super::read_only::read_only_in;
 use super::refusal::{Refusal, Refused};
 use super::{apart, CrewHub};
+use crate::boss::store::SetBy;
 
 /// Why a boss may not deny a request that only reads.
 pub(crate) const READ_NOT_DENIED: &str = "it only reads (CI status, checks, logs, git status or diff), and a hold stops new work, never reading: allow it, or tell the session what to do next with crew.nudge";
@@ -2268,6 +2269,15 @@ impl CrewHub {
                 };
                 let done = match tool.as_str() {
                     super::directives::NAME => apart(|| self.directives_tool(&b, input)).await,
+                    super::cadence_tool::NAME if b.oversight.runtime == Runtime::Conversation => {
+                        let c = self
+                            .conversing_boss(agent)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|(_, c)| c);
+                        apart(|| self.updates_changed(&b, c.as_ref(), input, SetBy::Desk)).await
+                    }
                     super::cadence_tool::NAME => {
                         let changes = super::cadence_tool::changes(input)?;
                         apart(|| self.keep_cadence(&b, &changes)).await

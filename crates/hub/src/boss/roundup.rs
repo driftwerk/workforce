@@ -557,7 +557,7 @@ async fn open(
     c: &Conversation,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    let Some((cadence, tz)) = hands.updates(c) else {
+    let Some((cadence, tz)) = super::updates::settings(store, hands, c).await else {
         return Ok(false);
     };
     let Some(last) = settled(store, c).await? else {
@@ -664,8 +664,8 @@ pub(crate) async fn now(
     hands: &dyn Hands,
     c: &Conversation,
 ) -> Result<Asked> {
-    let (cadence, tz) = hands
-        .updates(c)
+    let (cadence, tz) = super::updates::settings(store, hands, c)
+        .await
         .ok_or_else(|| eyre!("its boss no longer runs it as one conversation"))?;
     let Some(last) = settled(store, c).await? else {
         return Ok(Asked::Coming);
@@ -728,8 +728,8 @@ async fn post(
     written: Option<&Written>,
     claim: DateTime<Utc>,
 ) -> Result<bool> {
-    let (cadence, tz) = hands
-        .updates(c)
+    let (cadence, tz) = super::updates::settings(store, hands, c)
+        .await
         .ok_or_else(|| eyre!("its boss no longer runs it as one conversation"))?;
     let earlier = store
         .roundups(c.id, 2)

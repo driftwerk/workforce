@@ -807,6 +807,20 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM inbox WHERE conversation = $1 \
+                 AND kind = 'person' AND (given_turn = $2 OR starts_with(given_turn, $2 || ':')))",
+                &[&conversation, &turn],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>> {
         self.many(
             "SELECT * FROM conversations c WHERE c.paused_why IS NULL AND EXISTS (SELECT 1 \
@@ -1336,23 +1350,73 @@ impl BossStore for PostgresBossStore {
     async fn set_update_settings(
         &self,
         conversation: Uuid,
+        was: Option<&serde_json::Map<String, serde_json::Value>>,
         settings: &serde_json::Map<String, serde_json::Value>,
         by: SetBy,
-    ) -> Result<UpdateSettings> {
+    ) -> Result<Option<UpdateSettings>> {
         let settings = serde_json::Value::Object(settings.clone());
-        update_settings_of(
-            &self
-                .one(
-                    conversation,
+        let set = match was {
+            None => {
+                self.first(
                     "INSERT INTO update_settings (conversation, settings, updated_by) \
                      SELECT id, $2, $3 FROM conversations WHERE id = $1 \
-                     ON CONFLICT (conversation) DO UPDATE SET settings = EXCLUDED.settings, \
-                         updated_by = EXCLUDED.updated_by, updated_at = now() \
-                     RETURNING *",
+                     ON CONFLICT (conversation) DO NOTHING RETURNING *",
                     &[&conversation, &settings, &by.as_str()],
+                    update_settings_of,
                 )
-                .await?,
+                .await?
+            }
+            Some(was) => {
+                self.first(
+                    "UPDATE update_settings SET settings = $2, updated_by = $3, updated_at = now() \
+                     WHERE conversation = $1 AND settings = $4 RETURNING *",
+                    &[
+                        &conversation,
+                        &settings,
+                        &by.as_str(),
+                        &serde_json::Value::Object(was.clone()),
+                    ],
+                    update_settings_of,
+                )
+                .await?
+            }
+        };
+        match set {
+            None if self.conversation(conversation).await?.is_none() => Err(missing(conversation)),
+            set => Ok(set),
+        }
+    }
+
+    async fn owed(
+        &self,
+        what: &str,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<Conversation>> {
+        self.many(
+            "SELECT c.* FROM conversations c JOIN owed o ON o.conversation = c.id \
+             WHERE o.what = $1 AND ($2::uuid IS NULL OR c.id > $2) ORDER BY c.id LIMIT $3",
+            &[&what, &after, &self::limit(limit)],
+            conversation_of,
         )
+        .await
+    }
+
+    async fn pay(&self, what: &str, notice: &NewNotice) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let paid = tx
+            .execute(
+                "DELETE FROM owed WHERE conversation = $1 AND what = $2",
+                &[&notice.conversation, &what],
+            )
+            .await?
+            == 1;
+        if paid {
+            record_in(&*tx, notice).await?;
+        }
+        tx.commit().await?;
+        Ok(paid)
     }
 
     async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool> {

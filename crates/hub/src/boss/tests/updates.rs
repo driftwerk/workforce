@@ -542,8 +542,14 @@ async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_sessi
         let late = left_late(&kept, &c).await;
 
         swept_twice(&hub).await;
-        let told = store.roundup_at(c.id, &late).await.unwrap().unwrap();
-        assert_eq!(told.state, RoundupState::Told);
+        let told = eventually("posted, by whichever replica claimed it", async || {
+            store
+                .roundup_at(c.id, &late)
+                .await
+                .unwrap()
+                .filter(|r| r.state == RoundupState::Told)
+        })
+        .await;
         assert!(!told.by_boss, "plainly, by the hub");
         let shards = "A session finished a turn: Rebuilt the shard map.";
         let posted = rows(&hub, shards);
@@ -952,6 +958,196 @@ async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_perso
             posted.content
         );
         assert!(!posted.content.contains("Rename the staging bucket?"));
+    })
+    .await;
+}
+
+/// The boss's settings as its config.toml says them now.
+async fn configured(hub: &Hub) -> Cadence {
+    hub.ready().await;
+    hub.crew.oversight_of(&hub.overseer).updates.cadence
+}
+
+/// Whether the boss was told it suggested something to the person as a
+/// card.
+async fn carded(hub: &Hub) -> bool {
+    hub.sent()
+        .await
+        .iter()
+        .any(|b| b.contains("Suggested to the person (card"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_changes_their_updates_by_their_word_at_once_and_on_anything_else_it_is_a_card()
+{
+    use workforce_common::oversight::RoundupEvery;
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let balanced = all_day(Cadence::default());
+        let hub = Hub::start(dir.path(), pool, &kept, &written(&balanced)).await;
+        let c = hub.conversation().await;
+        let done = async || {
+            eventually("its turn is done", async || {
+                let rows = kept.inbox(c.id).await;
+                rows.iter().all(|r| r.state == "done").then_some(())
+            })
+            .await
+        };
+
+        let asked = "Make the roundup every two hours";
+        hub.calls(
+            asked,
+            "crew.preferences",
+            json!({ "of": "updates", "roundup": "2h", "reason": "they asked" }),
+        )
+        .await;
+        hub.tell(&c, NoticeKind::Person, asked).await;
+        done().await;
+        assert!(
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Changed. Their updates now:")),
+            "the boss is told what they are now"
+        );
+        assert_eq!(configured(&hub).await.roundup, RoundupEvery::Minutes(120));
+        assert!(!carded(&hub).await, "theirs: no card");
+
+        let idle = "Ticket 7 session went idle";
+        hub.calls(
+            idle,
+            "crew.preferences",
+            json!({ "of": "updates", "roundup": "30m", "reason": "lots happening" }),
+        )
+        .await;
+        hub.tell(&c, NoticeKind::TurnEnd, idle).await;
+        done().await;
+        assert_eq!(
+            configured(&hub).await.roundup,
+            RoundupEvery::Minutes(120),
+            "never changed on a session's word"
+        );
+        assert!(carded(&hub).await, "a card for the person to accept");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_in_desk_is_kept_in_the_bosss_config_any_row_left_goes_and_the_boss_is_told() {
+    use crate::boss::store::SetBy;
+    use crate::boss::updates::{self, Kept};
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        let store = kept.store.as_ref();
+        let mut left = serde_json::Map::new();
+        left.insert("roundup".into(), json!("30m"));
+        store
+            .set_update_settings(c.id, None, &left, SetBy::Chat)
+            .await
+            .unwrap();
+
+        let oversight = hub.crew.oversight_of(&hub.overseer);
+        let config = Kept::Config {
+            crew: &hub.crew,
+            service: &hub.overseer,
+            oversight: &oversight,
+            editor: None,
+        };
+        let change = json!({ "preset": "very_quiet", "working_notes": "all" });
+        let set = updates::set(&hub.bosses, &config, Some(&c), &change, SetBy::Desk)
+            .await
+            .unwrap();
+        assert_eq!(
+            set,
+            all_day(Cadence {
+                working_notes: WorkingNotes::All,
+                ..Cadence::preset("very_quiet").unwrap()
+            }),
+            "the preset's keys and theirs, over the rest"
+        );
+        assert_eq!(configured(&hub).await, set, "in its config.toml");
+        assert!(
+            store.update_settings(c.id).await.unwrap().is_none(),
+            "no row of theirs over it"
+        );
+        assert!(kept
+            .texts(c.id, "preference")
+            .await
+            .iter()
+            .any(|t| t.starts_with("Update settings changed in Desk: ")));
+
+        let refused = updates::set(
+            &hub.bosses,
+            &config,
+            Some(&c),
+            &json!({ "roundup": "weekly" }),
+            SetBy::Desk,
+        )
+        .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(configured(&hub).await, set, "unchanged");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_from_before_is_told_once_across_replicas_that_its_boss_follows_their_settings(
+) {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        assert!(
+            kept.store
+                .owed("updates:v1", None, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "one made since owes nothing"
+        );
+        kept.rows
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO owed (conversation, what) VALUES ($1, 'updates:v1')",
+                &[&c.id],
+            )
+            .await
+            .unwrap();
+        let line = "I now follow your Updates settings: ";
+        swept_twice(&hub).await;
+        swept_twice(&hub).await;
+        eventually("shown in its DM", async || {
+            (!rows(&hub, line).is_empty()).then_some(())
+        })
+        .await;
+        let told = kept.texts(c.id, "preference").await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].ends_with("Change them beside this chat, or just tell me."));
+        assert_eq!(rows(&hub, line).len(), 1);
+        let shown = marks(&hub, line).remove(0);
+        assert!(shown.noticed && shown.notify != Some(true), "a quiet row");
+        assert!(kept
+            .store
+            .owed("updates:v1", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
     })
     .await;
 }

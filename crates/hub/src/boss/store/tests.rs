@@ -258,6 +258,44 @@ pub(super) async fn conversations(store: &dyn BossStore) {
     assert!(store.rescope(Uuid::new_v4(), "main").await.is_err());
 }
 
+pub(super) async fn heard(store: &dyn BossStore) {
+    let person = unique("the-person");
+    let c = conversation(store, &person, "main").await.id;
+    let other = conversation(store, &person, "group").await.id;
+    let record = async |conversation: Uuid, kind: NoticeKind, dedupe: &str| {
+        store
+            .record(&notice(conversation, kind, dedupe))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let ended = record(c, NoticeKind::TurnEnd, "ended").await;
+    store.give(c, &[ended], "c:1").await.unwrap();
+    assert!(!store.heard(c, "c:1").await.unwrap(), "a session's turn");
+
+    let words = record(c, NoticeKind::Person, "words").await;
+    assert!(
+        !store.heard(c, "c:2").await.unwrap(),
+        "pending: not heard yet"
+    );
+    store.give(c, &[words], "c:2").await.unwrap();
+    assert!(store.heard(c, "c:2").await.unwrap());
+    store.settle(c, "c:2").await.unwrap();
+    assert!(store.heard(c, "c:2").await.unwrap(), "still, once done");
+    assert!(!store.heard(c, "c:1").await.unwrap(), "that turn alone");
+    assert!(
+        !store.heard(other, "c:2").await.unwrap(),
+        "that conversation alone"
+    );
+    let more = record(c, NoticeKind::Person, "more").await;
+    store.give(c, &[more], "c:3:1").await.unwrap();
+    assert!(
+        store.heard(c, "c:3").await.unwrap(),
+        "given to a follow-up of it"
+    );
+    assert!(!store.heard(c, "c:31").await.unwrap());
+}
+
 pub(super) async fn asks(store: &dyn BossStore) {
     let person = unique("kingsley");
     let c = conversation(store, &person, "main").await.id;
@@ -1486,20 +1524,43 @@ fn roundup_notice(conversation: Uuid, slot: &str) -> NewNotice {
 pub(super) async fn update_settings(store: &dyn BossStore) {
     let c = conversation(store, &unique("the-person"), "main").await.id;
     assert_eq!(store.update_settings(c).await.unwrap(), None);
-    let quiet: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_value(serde_json::json!({ "needs_you": "ask", "roundup": "2h" })).unwrap();
+    let map = |v: serde_json::Value| -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_value(v).unwrap()
+    };
+    let quiet = map(serde_json::json!({ "needs_you": "ask", "roundup": "2h" }));
     let set = store
-        .set_update_settings(c, &quiet, SetBy::Desk)
+        .set_update_settings(c, None, &quiet, SetBy::Desk)
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!((set.settings.clone(), set.updated_by), (quiet, SetBy::Desk));
+    assert_eq!(
+        (set.settings.clone(), set.updated_by),
+        (quiet.clone(), SetBy::Desk)
+    );
     assert_eq!(store.update_settings(c).await.unwrap(), Some(set.clone()));
 
-    let notes: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_value(serde_json::json!({ "working_notes": "off" })).unwrap();
+    let notes = map(serde_json::json!({ "working_notes": "off" }));
+    assert_eq!(
+        store
+            .set_update_settings(c, None, &notes, SetBy::Chat)
+            .await
+            .unwrap(),
+        None,
+        "it has some now: another change came first"
+    );
+    assert_eq!(
+        store
+            .set_update_settings(c, Some(&notes), &notes, SetBy::Chat)
+            .await
+            .unwrap(),
+        None,
+        "they aren't those"
+    );
+    let reordered = map(serde_json::json!({ "roundup": "2h", "needs_you": "ask" }));
     let changed = store
-        .set_update_settings(c, &notes, SetBy::Chat)
+        .set_update_settings(c, Some(&reordered), &notes, SetBy::Chat)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(changed.settings, notes, "the row is replaced, never merged");
     assert_eq!(changed.updated_by, SetBy::Chat);
@@ -1507,7 +1568,7 @@ pub(super) async fn update_settings(store: &dyn BossStore) {
 
     assert!(
         store
-            .set_update_settings(Uuid::new_v4(), &notes, SetBy::Desk)
+            .set_update_settings(Uuid::new_v4(), None, &notes, SetBy::Desk)
             .await
             .is_err(),
         "settings are a conversation's"
@@ -1518,10 +1579,19 @@ pub(super) async fn update_settings(store: &dyn BossStore) {
         "dropped once"
     );
     assert_eq!(store.update_settings(c).await.unwrap(), None);
+    assert_eq!(
+        store
+            .set_update_settings(c, Some(&notes), &quiet, SetBy::Desk)
+            .await
+            .unwrap(),
+        None,
+        "dropped meanwhile"
+    );
 
     store
-        .set_update_settings(c, &notes, SetBy::Desk)
+        .set_update_settings(c, None, &notes, SetBy::Desk)
         .await
+        .unwrap()
         .unwrap();
     let person = store.conversation(c).await.unwrap().unwrap().key.person;
     store.forget_person(&person).await.unwrap();
@@ -1530,6 +1600,56 @@ pub(super) async fn update_settings(store: &dyn BossStore) {
         None,
         "gone with its conversation"
     );
+}
+
+/// What a conversation is owed is said in it once, `owe` owing it as a
+/// release's migration does.
+async fn owed<F>(store: &dyn BossStore, owe: impl Fn(Uuid) -> F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    const V1: &str = "updates:v1";
+    let person = unique("the-person");
+    let (c, fresh, also) = (
+        conversation(store, &person, "main").await.id,
+        conversation(store, &person, "group-a").await.id,
+        conversation(store, &person, "group-b").await.id,
+    );
+    owe(c).await;
+    owe(also).await;
+    let ids = |owed: Vec<Conversation>| owed.into_iter().map(|c| c.id).collect::<Vec<_>>();
+    let (first, second) = (c.min(also), c.max(also));
+    assert_eq!(
+        ids(store.owed(V1, None, 10).await.unwrap()),
+        [first, second]
+    );
+    assert_eq!(ids(store.owed(V1, None, 1).await.unwrap()), [first]);
+    assert_eq!(
+        ids(store.owed(V1, Some(first), 10).await.unwrap()),
+        [second],
+        "read on past the last read"
+    );
+    assert!(store.owed(V1, Some(second), 10).await.unwrap().is_empty());
+    assert!(store.owed("updates:v2", None, 10).await.unwrap().is_empty());
+    let line = |conversation| notice(conversation, NoticeKind::Preference, V1);
+    assert!(
+        !store.pay(V1, &line(fresh)).await.unwrap(),
+        "one made since owes nothing"
+    );
+    assert!(store.pending(fresh, 10).await.unwrap().is_empty());
+    assert!(store.pay(V1, &line(c)).await.unwrap());
+    assert!(!store.pay(V1, &line(c)).await.unwrap(), "said once");
+    assert_eq!(
+        store
+            .pending(c, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|n| n.notice.dedupe.as_str())
+            .collect::<Vec<_>>(),
+        [V1]
+    );
+    assert_eq!(ids(store.owed(V1, None, 10).await.unwrap()), [also]);
 }
 
 pub(super) async fn holds(store: &dyn BossStore) {
@@ -1983,10 +2103,21 @@ mod memory {
         stops,
         slack_threads,
         update_settings,
+        heard,
         holds,
         roundups,
         owing_roundups
     );
+
+    #[tokio::test]
+    async fn owed() {
+        let store = MemoryBossStore::default();
+        super::owed(&store, |c| {
+            store.owe(c, "updates:v1");
+            async {}
+        })
+        .await;
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -2077,10 +2208,103 @@ mod postgres {
         stops,
         slack_threads,
         update_settings,
+        heard,
         holds,
         roundups,
         owing_roundups
     );
+
+    /// Owes `conversation` `what` in `pool`'s store, as V011 owes those
+    /// made before it.
+    async fn owe(pool: &PostgresPool, conversation: Uuid, what: &str) {
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO boss.owed (conversation, what) VALUES ($1, $2)",
+                &[&conversation, &what],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn owed() {
+        on_postgres(|store, _, pool, _| async move {
+            super::owed(&*store, |c| {
+                let pool = pool.clone();
+                async move { owe(&pool, c, "updates:v1").await }
+            })
+            .await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_say_what_is_owed_once() {
+        on_postgres(|a, b, pool, _| async move {
+            let person = unique("the-person");
+            let mut ids = Vec::new();
+            for round in 0..ROUNDS {
+                let c = conversation(&*a, &person, &format!("group-{round}"))
+                    .await
+                    .id;
+                owe(&pool, c, "updates:v1").await;
+                ids.push(c);
+            }
+            let ids = Arc::new(ids);
+            let paid = raced(&a, &b, move |store, round| {
+                let c = ids[round];
+                async move {
+                    store
+                        .pay(
+                            "updates:v1",
+                            &notice(c, NoticeKind::Preference, "updates:v1"),
+                        )
+                        .await
+                        .unwrap()
+                        .then_some(())
+                }
+            })
+            .await;
+            assert!(once_each(&paid), "said once each");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_never_both_change_the_persons_settings_from_the_same_ones() {
+        on_postgres(|a, b, _, _| async move {
+            let person = unique("the-person");
+            let mut ids = Vec::new();
+            for round in 0..ROUNDS {
+                ids.push(
+                    conversation(&*a, &person, &format!("group-{round}"))
+                        .await
+                        .id,
+                );
+            }
+            let ids = Arc::new(ids);
+            let set = raced(&a, &b, move |store, round| {
+                let c = ids[round];
+                async move {
+                    let mut settings = serde_json::Map::new();
+                    settings.insert("roundup".into(), serde_json::json!("2h"));
+                    store
+                        .set_update_settings(c, None, &settings, SetBy::Chat)
+                        .await
+                        .unwrap()
+                        .map(drop)
+                }
+            })
+            .await;
+            assert!(
+                once_each(&set),
+                "one of them, the other told it came second"
+            );
+        })
+        .await;
+    }
 
     const ROUNDS: usize = 20;
 
