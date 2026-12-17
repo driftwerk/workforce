@@ -915,15 +915,22 @@ async fn a_boss_conversations_closing_row_carries_the_steps_its_turn_ran() {
     );
 }
 
+/// A session store kept as JSON lines under `dir`.
+fn jsonl_store(
+    dir: &std::path::Path,
+) -> std::sync::Arc<dyn workforce_common::session::SessionStore> {
+    std::sync::Arc::new(workforce_common::session::JsonlSessionStore::new(dir).unwrap())
+}
+
 /// A boss conversation's failed turn that ran tools archives a working note
-/// saying nothing, carrying them; one that ran none, or any other session's
-/// turn with no Desk context, archives nothing.
-#[test]
-fn a_boss_conversations_failed_turn_keeps_a_note_of_the_tools_it_ran() {
+/// saying nothing, carrying them, weighed important and of its turn; one
+/// that ran none, or any other session's turn with no Desk context,
+/// archives nothing.
+#[tokio::test]
+async fn a_boss_conversations_failed_turn_keeps_a_note_of_the_tools_it_ran() {
     use workforce_common::session::{SessionMessage, SessionStore};
     let dir = tempfile::tempdir().unwrap();
-    let store: std::sync::Arc<dyn SessionStore> =
-        std::sync::Arc::new(workforce_common::session::JsonlSessionStore::new(dir.path()).unwrap());
+    let store = jsonl_store(dir.path());
     let proposed = [SessionMessage::tool(
         "theme.propose",
         &serde_json::json!({ "name": "Moss" }),
@@ -970,6 +977,19 @@ fn a_boss_conversations_failed_turn_keeps_a_note_of_the_tools_it_ran() {
             3
         )]
     );
+    assert_eq!(
+        mark.weight,
+        Some(workforce_common::channels::desk::Weight::Important)
+    );
+    let ran = proposed.to_vec();
+    let in_turn = crate::boss::hands::within_boss_turn(
+        Some(crate::boss::closing::BossTurn::opened("c:1".into(), false)),
+        async move { crate::turn_loop::records::failed_note(&ran) },
+    )
+    .await
+    .and_then(|note| note.desk)
+    .and_then(|mark| mark.turn);
+    assert_eq!(in_turn.as_deref(), Some("c:1"));
     assert!(archived(boss_session(), &[]).is_empty(), "it ran nothing");
     assert!(
         archived(Session::new("desk", "u", "agent"), &proposed).is_empty(),
@@ -1870,8 +1890,7 @@ fn a_failed_room_turn_adds_no_room_message() {
     use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurn, DeskTurnContext};
     use workforce_common::session::SessionStore;
     let dir = tempfile::tempdir().unwrap();
-    let store: std::sync::Arc<dyn SessionStore> =
-        std::sync::Arc::new(workforce_common::session::JsonlSessionStore::new(dir.path()).unwrap());
+    let store = jsonl_store(dir.path());
     let room = uuid::Uuid::new_v4();
     let channel = format!("desk:{room}");
     let asked = uuid::Uuid::new_v4();
@@ -2786,7 +2805,7 @@ fn an_advisor_step_keeps_its_question_and_answer_with_secrets_hidden() {
 
 #[test]
 fn a_turn_that_read_the_person_s_bank_is_never_remembered() {
-    use workforce_common::session::SessionMessage;
+    use workforce_common::session::{SessionMessage, SessionStore};
     let read = |tool: &str| {
         SessionMessage::tool(
             tool,

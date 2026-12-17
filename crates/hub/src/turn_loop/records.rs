@@ -570,11 +570,11 @@ pub(crate) struct FailedTurn<'a> {
 /// archive, so the conversation still reads them after a restart. A DM
 /// turn's failure is archived too, as the agent's row marked failed,
 /// pointing at the message the turn was asked with and carrying the tools it
-/// ran, and a boss conversation's as a working note carrying them
-/// ([`failed_note`]). That row is for the person's DM alone: it never enters
-/// the transcript the model replays, and a room's turn leaves none, since
-/// what a room's conversation keeps is posted to the room as the agent's
-/// reply.
+/// ran, and a boss conversation's, when it ran any, as a working note
+/// carrying them ([`failed_note`]). Either row is for the person's DM alone:
+/// it never enters the transcript the model replays, and a room's turn
+/// leaves none, since what a room's conversation keeps is posted to the room
+/// as the agent's reply.
 pub(crate) fn keep_failed_turn(
     sessions: &Arc<dyn workforce_common::session::SessionStore>,
     session: &mut Session,
@@ -647,8 +647,9 @@ pub(crate) fn failure_row(
 
 /// The archive row a boss conversation's failed turn leaves when it ran
 /// tools: a working note saying nothing, with them as its steps, so the
-/// cards they left stay in its DM. Its error is never shown: the boss's
-/// runner says in words when its turns keep failing.
+/// cards they left stay in its DM, weighed important as something went
+/// wrong. Its error is never shown: the boss's runner says in words when its
+/// turns keep failing.
 pub(crate) fn failed_note(
     ran: &[workforce_common::session::SessionMessage],
 ) -> Option<workforce_common::session::SessionMessage> {
@@ -660,6 +661,7 @@ pub(crate) fn failed_note(
                 note: true,
                 turn: crate::boss::hands::boss_turn().map(|turn| turn.id().to_string()),
                 steps,
+                weight: Some(workforce_common::channels::desk::Weight::Important),
                 ..Default::default()
             },
         )
