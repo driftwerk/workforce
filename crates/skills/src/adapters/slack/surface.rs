@@ -1430,14 +1430,12 @@ impl SlackSurface {
             }
         }
 
-        let mut descriptor = workforce_agent::artifacts::ArtifactDescriptor::from_context(
-            "channel.download",
-            workforce_agent::artifacts::ContentType::OctetStream,
-            agent_id.to_string(),
-        )
-        .with_file_meta(file.name.clone(), file.mimetype.clone());
-        descriptor.user_id = user_id.map(|u| u.to_string());
-        descriptor.ttl_seconds = workforce_agent::artifacts::store::ATTACHMENT_TTL.as_secs();
+        let descriptor = workforce_agent::attachments::channel_download(
+            agent_id,
+            user_id,
+            file.name.clone(),
+            file.mimetype.clone(),
+        );
 
         match store.write_from_path(agent_id, descriptor, &path) {
             Ok(handle) => SessionAttachment::from_artifact(
@@ -2113,6 +2111,12 @@ fn oversized_note(name: &str, mime: &str, size: u64, cap: u64) -> String {
 /// silent drop reads to the user as the agent ignoring their upload.
 fn note_attachment(note: &str) -> SessionAttachment {
     SessionAttachment::from_bytes(ATTACHMENT_NOTE_FILENAME, "text/plain", note.as_bytes())
+}
+
+/// The reason given in place of a file that couldn't be downloaded, when
+/// `a` is one ([`note_attachment`]).
+pub fn skipped_note(a: &SessionAttachment) -> Option<&str> {
+    (a.filename == ATTACHMENT_NOTE_FILENAME && a.artifact_id.is_none()).then_some(a.data.as_str())
 }
 
 /// Note for a file Slack lists without a downloadable copy: hidden by the

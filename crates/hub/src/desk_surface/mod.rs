@@ -179,6 +179,22 @@ pub(crate) fn hand_off_refused(desk: Option<&DeskTurn>, content: &str) -> Option
 const HAND_OFF_COMMAND: &str =
     "Another agent's hand-off never runs one of Desk's commands: only the person does.";
 
+/// The sessions of `owner`'s threads of the DM in `store`, at most
+/// `limit` of those last written to: each thread's conversation is a
+/// session of its own on its channel, rolled-over ones included.
+pub(crate) fn dm_threads(
+    store: &dyn workforce_common::session::SessionStore,
+    owner: &str,
+    limit: usize,
+) -> eyre::Result<Vec<workforce_common::session::Session>> {
+    let on = workforce_core::desk::DESK_THREAD_PREFIX.trim_end_matches(':');
+    Ok(store
+        .list_for_owner_on(owner, on, limit)?
+        .into_iter()
+        .filter(|s| workforce_core::desk::dm_thread_parent(&s.channel).is_some())
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

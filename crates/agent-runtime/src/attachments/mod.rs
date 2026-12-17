@@ -397,10 +397,34 @@ fn retype_attachment(att: &SessionAttachment, mime: &str) -> Option<SessionAttac
 /// rejected as "not an uploaded attachment".
 pub const SESSION_UPLOAD_PRODUCER: &str = "session.upload";
 
+/// Producer recorded on a file a USER posted on a channel, downloaded for a
+/// turn to read.
+pub const CHANNEL_DOWNLOAD_PRODUCER: &str = "channel.download";
+
+/// The descriptor a file `user` posted on a channel is kept under once
+/// downloaded for `agent`'s turn to read, as `name` of type `mime`: kept as
+/// long as any attachment is.
+pub fn channel_download(
+    agent: &str,
+    user: Option<&str>,
+    name: impl Into<String>,
+    mime: impl Into<String>,
+) -> crate::artifacts::ArtifactDescriptor {
+    let mut descriptor = crate::artifacts::ArtifactDescriptor::from_context(
+        CHANNEL_DOWNLOAD_PRODUCER,
+        crate::artifacts::ContentType::OctetStream,
+        agent,
+    )
+    .with_file_meta(name, mime);
+    descriptor.user_id = user.map(str::to_string);
+    descriptor.ttl_seconds = crate::artifacts::store::ATTACHMENT_TTL.as_secs();
+    descriptor
+}
+
 /// Producers whose artifacts may be consumed as a by-reference attachment.
 /// Deliberately closed: it is what stops a turn passing off some other tool's
 /// artifact — whose id it might have learned — as a file the user sent.
-const BYREF_ATTACHMENT_PRODUCERS: &[&str] = &[SESSION_UPLOAD_PRODUCER, "channel.download"];
+const BYREF_ATTACHMENT_PRODUCERS: &[&str] = &[SESSION_UPLOAD_PRODUCER, CHANNEL_DOWNLOAD_PRODUCER];
 
 /// Ceiling for materialising a by-reference attachment into memory when its
 /// category needs bytes (image / PDF / office / text). Audio, video, and

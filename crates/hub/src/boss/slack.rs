@@ -21,14 +21,19 @@
 //!   Slack**, the thread is let go and told so once, and what is written
 //!   there is the DM's again.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono_tz::Tz;
+use futures::future::BoxFuture;
+use futures::FutureExt;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskMark, DeskSpeaker};
 use workforce_common::channels::{ChannelHint, OutboundMessage};
+use workforce_common::session::SessionAttachment;
 use workforce_desk::crew::{clip, Crew, ItemRefused};
 use workforce_desk::open_item::{OpenItem, OpenKind};
 use workforce_desk::update_cadence::{self, Roundup, SectionKey};
@@ -100,11 +105,39 @@ pub(crate) enum Post<'a> {
     },
 }
 
+/// What fetching the files of the person's message in Slack came to: the
+/// files, in the order they were attached, and what was said in place of
+/// each that couldn't be fetched.
+#[derive(Debug, Default)]
+pub(crate) struct Fetched {
+    pub files: Vec<SessionAttachment>,
+    pub missed: Vec<String>,
+}
+
+/// The files the person attached to a message in Slack: fetched only once
+/// it is given to a boss's conversation.
+pub(crate) trait Attached: Send + Sync {
+    fn is_empty(&self) -> bool;
+    /// Them, as Slack's turns take them in.
+    fn fetch(&self) -> BoxFuture<'static, Fetched>;
+}
+
+impl std::fmt::Debug for dyn Attached + '_ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attached")
+            .field("empty", &self.is_empty())
+            .finish()
+    }
+}
+
 /// What the person did in a Slack DM thread.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Change<'a> {
-    /// Wrote `text`, its secrets as markers, with `files` or not.
-    Wrote { text: &'a str, files: bool },
+    /// Wrote `text`, its secrets as markers, with `files`.
+    Wrote {
+        text: &'a str,
+        files: &'a dyn Attached,
+    },
     /// Changed a message of theirs to `text`, its secrets redacted, in the
     /// edit Slack gave the ts `at`.
     Edited { text: &'a str, at: &'a str },
@@ -503,7 +536,10 @@ fn roundup(headline: &str, r: &Roundup, tz: Tz) -> (String, Vec<Value>) {
 
 /// Gives what the person did in a boss's Slack thread to its conversation:
 /// `None` when the thread isn't one now, so it is the DM's as before, else
-/// what they are answered in the thread when it wasn't kept.
+/// what they are answered in the thread when it wasn't kept. What waits on
+/// files, or behind what does, is given apart from Slack's events, and its
+/// answer said in the thread ([`Given::later`]): a hub stopping meanwhile
+/// drops it, as it does a turn of Slack's running then.
 pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<Result<(), String>> {
     let crew = crate::desk_crew::for_service(service)?;
     let bosses = crew.bosses()?.clone();
@@ -533,23 +569,240 @@ pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<R
         return None;
     }
     let id = format!("{}:{}:{}", h.workspace, h.channel, h.ts);
-    let sessions = service.sessions.as_ref();
-    Some(match h.change {
+    let done = match h.change {
         Change::Wrote { text, files } => {
-            if crate::commands::command_of(text, files).is_some() {
+            if crate::commands::command_of(text, !files.is_empty()).is_some() {
                 return None;
             }
-            if files {
-                return Some(Err(person::NO_FILES.into()));
+            Done::Wrote {
+                id,
+                text: text.to_string(),
+                fetching: (!files.is_empty()).then(|| files.fetch()),
             }
-            person::spoke(Some(&*crew), &bosses, sessions, &c, words(id, text, false)).await
         }
-        Change::Edited { text, at } => {
-            let id = format!("{id}:edited:{at}");
-            person::spoke(Some(&*crew), &bosses, sessions, &c, words(id, text, true)).await
+        Change::Edited { text, at } => Done::Edited {
+            id: format!("{id}:edited:{at}"),
+            text: text.to_string(),
+        },
+        Change::Deleted => Done::Deleted { id },
+    };
+    let given = Given {
+        service: Arc::clone(service),
+        crew,
+        bosses,
+        c,
+        t,
+    };
+    let conversation = given.c.id;
+    Some(match done.fetches() || waiting(conversation) {
+        true => {
+            in_line(conversation, Box::pin(given.later(done)));
+            Ok(())
         }
-        Change::Deleted => taken_back(&bosses, &c, &id).await,
+        false => given.now(done).await,
     })
+}
+
+/// What the person did in a boss's Slack thread, to be given to its
+/// conversation.
+enum Done {
+    /// Wrote `text`, its message `id`, with the files `fetching` fetches.
+    Wrote {
+        id: String,
+        text: String,
+        fetching: Option<BoxFuture<'static, Fetched>>,
+    },
+    Edited {
+        id: String,
+        text: String,
+    },
+    Deleted {
+        id: String,
+    },
+}
+
+impl Done {
+    /// Whether giving it waits on its files.
+    fn fetches(&self) -> bool {
+        matches!(
+            self,
+            Self::Wrote {
+                fetching: Some(_),
+                ..
+            }
+        )
+    }
+}
+
+/// The conversation a boss's Slack thread `t` is had in, which what the
+/// person does there is given to.
+struct Given {
+    service: Arc<AgentService>,
+    crew: Arc<CrewHub>,
+    bosses: Bosses,
+    c: Conversation,
+    t: SlackThread,
+}
+
+impl Given {
+    /// Gives `done`: else what the person is answered with.
+    async fn now(&self, done: Done) -> Result<(), String> {
+        match done {
+            Done::Wrote { id, text, fetching } => self.wrote(id, &text, fetching).await,
+            Done::Edited { id, text } => self.spoke(words(id, &text, true)).await,
+            Done::Deleted { id } => self.told(&format!("{id}:deleted"), DELETED).await,
+        }
+    }
+
+    /// [`Given::now`], apart from Slack's events, which fetching a large
+    /// file would hold up: telling the person in the thread when it wasn't
+    /// kept, ran too long or failed.
+    async fn later(self, done: Done) {
+        let conversation = self.c.id;
+        let given = AssertUnwindSafe(self.now(done)).catch_unwind();
+        let why = match tokio::time::timeout(LINE_WITHIN, given).await {
+            Ok(Ok(Ok(()))) => return,
+            Ok(Ok(Err(why))) => why,
+            Ok(Err(_)) => {
+                tracing::error!(%conversation, "giving what the person did in a boss's Slack thread panicked");
+                person::UNKEPT.to_string()
+            }
+            Err(_) => {
+                tracing::error!(%conversation, "giving what the person did in a boss's Slack thread took too long");
+                person::UNKEPT.to_string()
+            }
+        };
+        if let Err(e) = send(&self.service, &self.t, &why, Vec::new()).await {
+            tracing::warn!(%conversation, error = %e, "what a boss's Slack thread didn't keep wasn't said there");
+        }
+    }
+
+    /// Gives the person's message `id`, `text` with the files `fetching`
+    /// fetches, kept by reference as a Desk upload is, and what the hub
+    /// says of those the boss can't see, once however often Slack sends it.
+    /// Sent again, it is given with the files its row kept.
+    async fn wrote(
+        &self,
+        id: String,
+        text: &str,
+        fetching: Option<BoxFuture<'static, Fetched>>,
+    ) -> Result<(), String> {
+        let sessions = &self.service.sessions;
+        let fetched = match fetching {
+            Some(fetching) => match person::kept(sessions.as_ref(), &self.c, &id) {
+                Some(files) => Fetched {
+                    files,
+                    missed: Vec::new(),
+                },
+                None => fetching.await,
+            },
+            None => Fetched::default(),
+        };
+        let files = crate::desk_attachments::by_reference(
+            &self.c.key.agent,
+            &self.c.key.person,
+            fetched.files,
+        )
+        .await;
+        let (files, shown, unopened) = person::openable(sessions, &self.c, &files).await;
+        let unseen: Vec<String> = fetched
+            .missed
+            .into_iter()
+            .chain(person::not_opened(&unopened))
+            .collect();
+        let unseen = (!unseen.is_empty()).then(|| person::unseen(&unseen.join("\n")));
+        if text.trim().is_empty() && files.is_empty() && unseen.is_none() {
+            return Ok(());
+        }
+        let said = words(id, text, false);
+        self.spoke(Words {
+            files: &files,
+            mark: DeskMark {
+                files: shown,
+                ..said.mark
+            },
+            unseen,
+            ..said
+        })
+        .await
+    }
+
+    async fn spoke(&self, words: Words<'_>) -> Result<(), String> {
+        let sessions = self.service.sessions.as_ref();
+        person::spoke(Some(&*self.crew), &self.bosses, sessions, &self.c, words).await
+    }
+
+    /// Tells the conversation `text`, the hub's of what the person did in
+    /// Slack, keyed `key` so it is told once.
+    async fn told(&self, key: &str, text: &str) -> Result<(), String> {
+        let notice = NewNotice {
+            conversation: self.c.id,
+            kind: NoticeKind::Person,
+            source: Via::Slack.source().into(),
+            about: None,
+            dedupe: Via::Slack.dedupe(key),
+            text: text.into(),
+            at: chrono::Utc::now(),
+        };
+        match self.bosses.store.record(&notice).await {
+            Ok(Some(_)) => {
+                self.bosses.bus.kick(self.c.id).await;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => {
+                tracing::warn!(conversation = %self.c.id, error = %format!("{e:#}"), "what the person did in Slack wasn't kept for their boss");
+                Err(person::UNKEPT.into())
+            }
+        }
+    }
+}
+
+/// The longest one thing the person did in a boss's Slack thread is given
+/// to reach its conversation, its files' download included, before they
+/// are told it wasn't kept and what they did next goes ahead of it.
+const LINE_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+/// What is still to be given to one conversation from its Slack thread.
+type Line = VecDeque<BoxFuture<'static, ()>>;
+
+/// What is still to be given to each conversation from its Slack thread,
+/// in the order the person did it: while one message waits on its files,
+/// what they do next waits behind it. The order is this replica's: what
+/// Slack hands another meanwhile is given there as it comes.
+static LINES: LazyLock<parking_lot::Mutex<HashMap<Uuid, Line>>> = LazyLock::new(Default::default);
+
+/// Whether anything waits to be given to `conversation`.
+fn waiting(conversation: Uuid) -> bool {
+    LINES.lock().contains_key(&conversation)
+}
+
+/// Gives `job` to `conversation` after whatever waits for it.
+fn in_line(conversation: Uuid, job: BoxFuture<'static, ()>) {
+    let mut lines = LINES.lock();
+    match lines.get_mut(&conversation) {
+        Some(line) => line.push_back(job),
+        None => {
+            lines.insert(conversation, VecDeque::from([job]));
+            tokio::spawn(async move {
+                while let Some(job) = next(conversation) {
+                    if AssertUnwindSafe(job).catch_unwind().await.is_err() {
+                        tracing::error!(%conversation, "answering in a boss's Slack thread panicked");
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// What `conversation` is given next, its line let go once none is left.
+fn next(conversation: Uuid) -> Option<BoxFuture<'static, ()>> {
+    let mut lines = LINES.lock();
+    let job = lines.get_mut(&conversation)?.pop_front();
+    if job.is_none() {
+        lines.remove(&conversation);
+    }
+    job
 }
 
 /// The person's `text` in Slack, Slack's `id` for it, as their DM shows it.
@@ -565,30 +818,8 @@ fn words(id: String, text: &str, edited: bool) -> Words<'_> {
         },
         trust: None,
         via: Via::Slack,
-    }
-}
-
-/// Tells `c` the person deleted their message `id` in Slack.
-async fn taken_back(bosses: &Bosses, c: &Conversation, id: &str) -> Result<(), String> {
-    let notice = NewNotice {
-        conversation: c.id,
-        kind: NoticeKind::Person,
-        source: Via::Slack.source().into(),
-        about: None,
-        dedupe: Via::Slack.dedupe(&format!("{id}:deleted")),
-        text: DELETED.into(),
-        at: chrono::Utc::now(),
-    };
-    match bosses.store.record(&notice).await {
-        Ok(Some(_)) => {
-            bosses.bus.kick(c.id).await;
-            Ok(())
-        }
-        Ok(None) => Ok(()),
-        Err(e) => {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's deleting a Slack message wasn't kept for their boss");
-            Err(person::UNKEPT.into())
-        }
+        files: &[],
+        unseen: None,
     }
 }
 

@@ -667,11 +667,10 @@ fn threads_of(
     running: impl Fn(&str) -> bool,
 ) -> Result<Threads, ConversationError> {
     let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
-    let mut heads: Vec<Session> = store
-        .list_for_owner(owner, 10_000)
+    let mut heads: Vec<Session> = crate::desk_surface::dm_threads(store, owner, 10_000)
         .map_err(internal)?
         .into_iter()
-        .filter(|s| !s.is_sealed() && workforce_core::desk::dm_thread_parent(&s.channel).is_some())
+        .filter(|s| !s.is_sealed())
         .collect();
     heads.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     // A thread is on a message of the DM: one whose parent the DM doesn't

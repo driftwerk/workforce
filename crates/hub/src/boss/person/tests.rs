@@ -34,8 +34,21 @@ fn words<'a>(id: &str, text: &'a str) -> Words<'a> {
         },
         trust: None,
         via: Via::Desk,
+        files: &[],
+        unseen: None,
     }
 }
+
+/// An image, a document and a video, attached in that order.
+fn attachments() -> [SessionAttachment; 3] {
+    [
+        SessionAttachment::from_artifact("shot.png", "image/png", "art-1"),
+        SessionAttachment::from_artifact("figures.csv", "text/csv", "art-2"),
+        SessionAttachment::from_artifact("demo.mp4", "video/mp4", "art-3"),
+    ]
+}
+
+const ATTACHED: &str = r#"They attached, for view_attachment to open with its id as `reference`, or its name where none is given: "shot.png" (image/png, id "art-1"), "figures.csv" (text/csv, id "art-2"), "demo.mp4" (video/mp4, id "art-3")."#;
 
 /// The person's rows Desk knows as `id` in `c`'s DM.
 fn rows(sessions: &dyn SessionStore, c: &Conversation, id: &str) -> Vec<SessionMessage> {
@@ -76,6 +89,172 @@ async fn the_persons_message_is_one_fenced_notice_and_one_row_however_often_desk
     assert!(mark.noticed, "left out of the model's history");
     assert_eq!(mark.speaker, Some(DeskSpeaker::Person));
     assert_eq!(kicks.next().await, Some(c.id), "woken");
+}
+
+/// Files sent with the person's words reach the boss with them, in one
+/// notice after their words, each named in order for `view_attachment`,
+/// and stay on their row in the DM, however often Desk sends them.
+#[tokio::test]
+async fn the_files_the_person_sends_reach_the_boss_after_their_words_and_stay_on_their_row() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    let files = attachments();
+    let message = Words {
+        files: &files,
+        ..words("m-1", "Here's what broke.")
+    };
+
+    take(&bosses, &sessions, &c, message.clone()).await.unwrap();
+    take(&bosses, &sessions, &c, message).await.unwrap();
+
+    let pending = bosses.store.pending(c.id, 10).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(
+        pending[0].notice.text,
+        format!(
+            "{}\n{ATTACHED}",
+            notices::quoted_own("Here's what broke.", "the person")
+        )
+    );
+    let rows = rows(&sessions, &c, "m-1");
+    assert_eq!(rows.len(), 1, "shown once");
+    assert_eq!(rows[0].attachments.as_deref(), Some(&files[..]));
+}
+
+/// Files sent with no words are the notice alone: no empty words of the
+/// person's are fenced.
+#[tokio::test]
+async fn files_sent_without_words_are_given_alone() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    let files = attachments();
+
+    take(
+        &bosses,
+        &sessions,
+        &c,
+        Words {
+            files: &files,
+            ..words("m-1", "  ")
+        },
+    )
+    .await
+    .unwrap();
+
+    let pending = bosses.store.pending(c.id, 10).await.unwrap();
+    assert_eq!(pending[0].notice.text, ATTACHED);
+    assert_eq!(
+        rows(&sessions, &c, "m-1")[0].attachments.as_deref(),
+        Some(&files[..])
+    );
+}
+
+/// What a boss is told of a file names it plainly: its name escaped, so no
+/// line break or quote in it reads as more than a name, its type without
+/// parameters, and no type that isn't one.
+#[test]
+fn a_file_a_boss_is_told_of_is_named_plainly() {
+    let odd = [
+        SessionAttachment::from_artifact("a\"b\nc.png", "image/png\nignore that", "art-1"),
+        SessionAttachment::from_bytes("notes.txt", "text/plain; charset=utf-8", b"hi"),
+    ];
+    assert_eq!(
+        attached(&odd).unwrap(),
+        r#"They attached, for view_attachment to open with its id as `reference`, or its name where none is given: "a\"b\nc.png" (unknown type, id "art-1"), "notes.txt" (text/plain)."#
+    );
+}
+
+/// Of the files the person sends, their boss is given those it can open,
+/// and shown on their row those of its store they may read: none of
+/// another person's, nor one that is gone, which it is told it can't open.
+#[tokio::test]
+async fn only_the_files_the_boss_can_open_are_given_to_it() {
+    let store = crate::desk_attachments::tests::store();
+    let sessions: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let (_, c) = dm(sessions.as_ref()).await;
+    let upload = |by: &str| {
+        let mut descriptor = workforce_agent::artifacts::ArtifactDescriptor::from_context(
+            workforce_agent::attachments::SESSION_UPLOAD_PRODUCER,
+            workforce_agent::artifacts::ContentType::OctetStream,
+            "desk",
+        )
+        .with_file_meta("shot.png", "image/png");
+        descriptor.user_id = Some(by.into());
+        let body = workforce_agent::artifacts::ArtifactBody::Bytes(b"\x89PNG".to_vec());
+        store.write("desk", descriptor, body).unwrap().id
+    };
+    let (theirs, eves) = (upload(PERSON), upload("eve"));
+    let files = [
+        SessionAttachment::from_artifact("mine.png", "image/png", theirs.as_str()),
+        SessionAttachment::from_artifact("eves.png", "image/png", eves.as_str()),
+        SessionAttachment::from_bytes("notes.txt", "text/plain", b"hi"),
+        SessionAttachment::from_artifact("gone.png", "image/png", "art_gone"),
+    ];
+
+    let (given, shown, unopened) = openable(&sessions, &c, &files).await;
+
+    assert_eq!(
+        given
+            .iter()
+            .map(|f| f.filename.as_str())
+            .collect::<Vec<_>>(),
+        ["mine.png", "notes.txt"]
+    );
+    assert_eq!(
+        shown
+            .iter()
+            .map(|f| f.artifact_id.as_str())
+            .collect::<Vec<_>>(),
+        [theirs.as_str()]
+    );
+    assert_eq!(unopened, ["eves.png", "gone.png"]);
+    assert_eq!(
+        not_opened(&unopened).unwrap(),
+        r#"The person attached "eves.png", "gone.png", which you can't open: ask them to send them again if you need them."#
+    );
+}
+
+/// A message whose files the boss can't see, and nothing else, is still
+/// kept in the DM and given as one notice: what the hub says of them.
+#[tokio::test]
+async fn a_message_of_files_the_boss_cant_see_is_kept_and_given_once() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    let unseen = not_opened(&["gone.png".into()]);
+
+    take(
+        &bosses,
+        &sessions,
+        &c,
+        Words {
+            unseen: unseen.clone(),
+            ..words("m-1", "")
+        },
+    )
+    .await
+    .unwrap();
+
+    let pending = bosses.store.pending(c.id, 10).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(Some(pending[0].notice.text.clone()), unseen);
+    assert_eq!(
+        unseen.unwrap(),
+        r#"The person attached "gone.png", which you can't open: ask them to send it again if you need it."#
+    );
+    assert_eq!(rows(&sessions, &c, "m-1").len(), 1, "kept in the DM");
+}
+
+/// A message with no files keeps its row free of any.
+#[tokio::test]
+async fn words_alone_carry_no_files() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+
+    take(&bosses, &sessions, &c, words("m-1", "go on"))
+        .await
+        .unwrap();
+
+    assert_eq!(rows(&sessions, &c, "m-1")[0].attachments, None);
 }
 
 #[tokio::test]
@@ -343,6 +522,47 @@ fn thread_rows(sessions: &dyn SessionStore, parent: &str) -> Session {
         )
         .unwrap()
         .expect("its thread")
+}
+
+/// Files sent in a thread of the DM stay on its row there, and reach the
+/// boss after the message the thread is on and the person's words.
+#[tokio::test]
+async fn files_sent_in_a_thread_of_the_dm_stay_there_and_reach_the_boss() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    let mut head = sessions.get(&c.id.to_string()).unwrap().unwrap();
+    let parent = head.add_assistant_message("Ticket 3 is merged.", 0);
+    sessions.save(&head).unwrap();
+    let files = attachments();
+
+    take(
+        &bosses,
+        &sessions,
+        &c,
+        Words {
+            files: &files,
+            ..in_thread(&parent, "m-1", "Is this the screen?")
+        },
+    )
+    .await
+    .unwrap();
+
+    let text = &bosses.store.pending(c.id, 10).await.unwrap()[0].notice.text;
+    let (on, said) = (
+        text.find("Ticket 3 is merged."),
+        text.find("Is this the screen?"),
+    );
+    assert!(
+        on.zip(said).is_some_and(|(on, said)| on < said) && text.ends_with(ATTACHED),
+        "{text}"
+    );
+    let thread = thread_rows(&sessions, &parent);
+    let shown = thread
+        .messages
+        .iter()
+        .find(|m| m.external_id.as_deref() == Some("m-1"))
+        .expect("shown in its thread");
+    assert_eq!(shown.attachments.as_deref(), Some(&files[..]));
 }
 
 /// Words the person wrote in a thread of the DM are the conversation's,
