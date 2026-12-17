@@ -814,25 +814,17 @@ fn thread_talks(
     since: DateTime<Utc>,
     look: usize,
 ) -> Vec<Talk> {
-    // Threads' channels are `desk:thread:<message id>`, all under one prefix.
-    let threads_on = workforce_core::desk::DESK_THREAD_PREFIX.trim_end_matches(':');
-    let mut threads: Vec<_> = match service
-        .sessions
-        .list_for_owner_on(person, threads_on, 2_000)
-    {
-        Ok(all) => all
-            .into_iter()
-            .filter(|s| {
-                !s.is_sealed()
-                    && s.updated_at > since
-                    && workforce_core::desk::dm_thread_parent(&s.channel).is_some()
-            })
-            .collect(),
-        Err(e) => {
-            tracing::info!(error = %e, "the person's DM threads couldn't be listed");
-            return Vec::new();
-        }
-    };
+    let mut threads: Vec<_> =
+        match crate::desk_surface::dm_threads(service.sessions.as_ref(), person, 2_000) {
+            Ok(all) => all
+                .into_iter()
+                .filter(|s| !s.is_sealed() && s.updated_at > since)
+                .collect(),
+            Err(e) => {
+                tracing::info!(error = %e, "the person's DM threads couldn't be listed");
+                return Vec::new();
+            }
+        };
     threads.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     threads
         .into_iter()

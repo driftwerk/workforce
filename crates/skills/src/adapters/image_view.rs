@@ -74,8 +74,9 @@ fn collect_files(messages: &[ChannelMessage]) -> Vec<Candidate> {
 }
 
 /// Resolve `reference` against the recency-ordered candidates. `None` selects
-/// the most recent; a positive integer selects by 1-based recency index; any
-/// other string matches a filename (exact then substring, case-insensitive).
+/// the most recent; a file's own id selects it; a positive integer selects by
+/// 1-based recency index; any other string matches a filename (exact then
+/// substring, case-insensitive).
 fn select<'a>(files: &'a [Candidate], reference: Option<&str>) -> Result<&'a ChannelFile, String> {
     let names = || {
         files
@@ -91,6 +92,9 @@ fn select<'a>(files: &'a [Candidate], reference: Option<&str>) -> Result<&'a Cha
     let Some(reference) = reference.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(&first.file);
     };
+    if let Some(c) = files.iter().find(|c| c.file.id == reference) {
+        return Ok(&c.file);
+    }
     if let Ok(n) = reference.parse::<usize>() {
         if n >= 1 {
             return files
@@ -490,7 +494,8 @@ impl Tool for ViewAttachmentTool {
          since dropped out of your context). It downloads the file with the workspace's own \
          authentication — you do NOT need a personal OAuth token, and Slack files are reachable, \
          not 'behind auth'. Defaults to the most recent file in the current conversation; pass \
-         `reference` to pick by filename or 1-based recency index, or `artifact_id` for a staged \
+         `reference` to pick by filename, a file's id as you were told it, or 1-based recency \
+         index, or `artifact_id` for a staged \
          artifact (a generate_video, compose_video, generate_image or trim_video result). Pass \
          `channel` to read a file from a DIFFERENT channel that YOU are a member of. To EDIT a \
          file or use it in your workspace (Remotion, ffmpeg, a coding session) — a generated or \
@@ -513,8 +518,9 @@ impl Tool for ViewAttachmentTool {
                 "properties": {
                     "reference": {
                         "type": "string",
-                        "description": "Which file to view: a filename, or a 1-based recency \
-                                        index (1 = most recent). Omit for the most recent file."
+                        "description": "Which file to view: a filename, a file's id as you \
+                                        were told it, or a 1-based recency index (1 = most \
+                                        recent). Omit for the most recent file."
                     },
                     "artifact_id": {
                         "type": "string",
@@ -740,6 +746,29 @@ mod tests {
             assert!(!check(&input).problems.is_empty(), "{input}");
             assert!(FrameSelection::from_tool_input(&input).is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn select_by_id_picks_that_file_among_files_of_one_name() {
+        let messages = vec![
+            msg(
+                "100.0",
+                vec![ChannelFile {
+                    id: "F1".into(),
+                    ..image("image.png")
+                }],
+            ),
+            msg(
+                "200.0",
+                vec![ChannelFile {
+                    id: "F2".into(),
+                    ..image("image.png")
+                }],
+            ),
+        ];
+        let files = collect_files(&messages);
+        assert_eq!(select(&files, Some("F1")).unwrap().id, "F1");
+        assert_eq!(select(&files, Some("image.png")).unwrap().id, "F2");
     }
 
     #[test]

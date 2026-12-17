@@ -1047,17 +1047,12 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
             mark: context.turn.mark(),
             trust: None,
             via: crate::boss::person::Via::desk(&context.turn.place),
+            files: &[],
+            unseen: None,
         };
-        let given = crate::boss::person::given(
-            &crew.state,
-            &overseer,
-            &thread.id,
-            PERSON,
-            &context,
-            words,
-            false,
-        )
-        .await;
+        let given =
+            crate::boss::person::given(&crew.state, &overseer, &thread.id, PERSON, &context, words)
+                .await;
         assert_eq!(given, Some(Ok(())), "the conversation's to take");
 
         eventually("the session it started", async || {
@@ -1154,6 +1149,28 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
             json!({ "text": "Two tickets: the login fix and the docs." }),
         )
         .await;
+        let shot = {
+            let mut descriptor = workforce_agent::artifacts::ArtifactDescriptor::from_context(
+                workforce_agent::attachments::SESSION_UPLOAD_PRODUCER,
+                workforce_agent::artifacts::ContentType::OctetStream,
+                "desk",
+            )
+            .with_file_meta("shot.png", "image/png");
+            descriptor.user_id = Some(PERSON.into());
+            crate::desk_attachments::tests::store()
+                .write(
+                    "desk",
+                    descriptor,
+                    workforce_agent::artifacts::ArtifactBody::Bytes(b"\x89PNG".to_vec()),
+                )
+                .unwrap()
+                .id
+        };
+        let attached = [workforce_common::session::SessionAttachment::from_artifact(
+            "shot.png",
+            "image/png",
+            shot.as_str(),
+        )];
         let give = |parent: Uuid, message: Uuid, starts_thread: bool| {
             let channel = dm_thread_channel(&parent.to_string());
             let thread = overseer
@@ -1166,7 +1183,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                 ..DeskTurn::legacy(&channel).unwrap()
             };
             let context = DeskTurnContext::new(turn, &channel, None, false, None, "r-1".into());
-            let (crew, overseer) = (&crew, &overseer);
+            let (crew, overseer, attached) = (&crew, &overseer, &attached);
             async move {
                 let words = crate::boss::person::Words {
                     id: message.to_string(),
@@ -1175,6 +1192,8 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     mark: context.turn.mark(),
                     trust: None,
                     via: crate::boss::person::Via::desk(&context.turn.place),
+                    files: attached,
+                    unseen: None,
                 };
                 crate::boss::person::given(
                     &crew.state,
@@ -1183,7 +1202,6 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     PERSON,
                     &context,
                     words,
-                    false,
                 )
                 .await
             }
@@ -1203,12 +1221,27 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
         assert_eq!(kept.len(), 1, "kept once in the DM, as the thread's parent");
         let mark = kept[0].desk.as_ref().unwrap();
         assert!(mark.starts_thread && !kept[0].is_replayed(), "{mark:?}");
+        assert_eq!(
+            mark.files
+                .iter()
+                .map(|f| (f.filename.as_str(), f.artifact_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("shot.png", shot.as_str())],
+            "its file shown on it in the DM"
+        );
         let channel = dm_thread_channel(&parent);
         let notices = store
             .person_words(c.id, chrono::Utc::now() - chrono::Duration::days(1))
             .await
             .unwrap();
         assert_eq!(notices.len(), 1, "given once: {notices:?}");
+        assert!(
+            notices[0].notice.text.contains(&format!(
+                r#""shot.png" (image/png, id {:?})"#,
+                shot.as_str()
+            )),
+            "given with its file: {notices:?}"
+        );
         let answered = eventually("its answer in the thread", async || {
             overseer
                 .sessions
@@ -1400,8 +1433,9 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     mark: turn.turn.mark(),
                     trust: None,
                     via: Via::Desk,
+                    files: &[],
+                    unseen: None,
                 },
-                false,
             )
         };
         let backs = || async {

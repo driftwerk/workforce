@@ -787,6 +787,88 @@ fn describe_files(
     }
 }
 
+/// `files` a channel gave inline, each kept in `agent`'s store as `owner`'s
+/// download so it rides by reference, named, typed and kept as long as a
+/// Desk upload is:
+/// one that can't be kept stays inline. Off the runtime, as storing is.
+#[cfg(feature = "postgres")]
+pub(crate) async fn by_reference(
+    agent: &str,
+    owner: &str,
+    files: Vec<SessionAttachment>,
+) -> Vec<SessionAttachment> {
+    let Some(store) = global_store() else {
+        return files;
+    };
+    let files = Arc::new(files);
+    let kept: Vec<Option<SessionAttachment>> = {
+        let (files, agent, owner) = (Arc::clone(&files), agent.to_string(), owner.to_string());
+        tokio::task::spawn_blocking(move || {
+            files
+                .iter()
+                .map(|a| kept_under(store.as_ref(), &agent, &owner, a))
+                .collect()
+        })
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "keeping a channel's files by reference failed: they stay inline");
+            Vec::new()
+        })
+    };
+    Arc::unwrap_or_clone(files)
+        .into_iter()
+        .zip(kept.into_iter().chain(std::iter::repeat(None)))
+        .map(|(a, kept)| kept.unwrap_or(a))
+        .collect()
+}
+
+/// `a`, a file a channel gave inline, as kept in `agent`'s store as
+/// `owner`'s download, when it can be. One the channel staged by reference
+/// already is kept as long as a Desk upload is, and stays as it is.
+#[cfg(feature = "postgres")]
+fn kept_under(
+    store: &dyn ArtifactStore,
+    agent: &str,
+    owner: &str,
+    a: &SessionAttachment,
+) -> Option<SessionAttachment> {
+    if let Some(id) = &a.artifact_id {
+        let retained =
+            ArtifactId::parse(id).and_then(|id| store.retain(agent, &id, limits().retention, None));
+        if let Err(e) = retained {
+            warn!(error = %e, file = %a.filename, "a channel's staged file wasn't kept as long as a Desk upload");
+        }
+        return None;
+    }
+    if a.data.is_empty() {
+        return None;
+    }
+    let bytes = match workforce_common::session::is_text_like_mime(&a.mime_type) {
+        true => a.data.as_bytes().to_vec(),
+        false => BASE64.decode(&a.data).ok()?,
+    };
+    let filename = safe_filename(&a.filename);
+    let media_type = sniff_upload(&bytes[..bytes.len().min(IMAGE_HEAD)], &filename);
+    let mut descriptor = workforce_agent::attachments::channel_download(
+        agent,
+        Some(owner),
+        filename.clone(),
+        media_type.clone(),
+    );
+    descriptor.ttl_seconds = limits().retention.as_secs();
+    store
+        .write(
+            agent,
+            descriptor,
+            workforce_agent::artifacts::ArtifactBody::Bytes(bytes),
+        )
+        .inspect_err(|e| {
+            warn!(error = %e, file = %a.filename, "keeping a channel's file by reference failed: it stays inline");
+        })
+        .ok()
+        .map(|handle| SessionAttachment::from_artifact(filename, media_type, handle.id.as_str()))
+}
+
 /// The files `attachments`, on a message `owner` is sending to `agent`, as
 /// its mark carries them, so they stay with the message when the session's
 /// live messages are compacted and rolled over. Only those of `agent`'s store
@@ -1606,8 +1688,8 @@ pub async fn upload(
 
 /// The files of a conversation on the gateway's apps, for `view_attachment`:
 /// what the person attached to their messages (across a rolled-over
-/// conversation's sessions), and in a Desk conversation every file kept for
-/// it. Bytes come from `agent`'s own store.
+/// conversation's sessions, and a boss's DM's threads), and in a Desk
+/// conversation every file kept for it. Bytes come from `agent`'s own store.
 pub(crate) struct SessionFiles {
     agent_id: String,
     sessions: Arc<dyn SessionStore>,
@@ -1637,6 +1719,55 @@ impl SessionFiles {
             chain.push(session);
         }
         Ok(chain)
+    }
+
+    /// The sessions whose files the conversation `session_id` is part of
+    /// holds, newest first: its own, and for a boss's one conversation on
+    /// its DM the DM's threads, whose words it takes in too.
+    fn held(&self, session_id: &str) -> eyre::Result<Vec<Session>> {
+        let chain = self.chain(session_id)?;
+        let threads = match chain.first().filter(|dm| conversing(dm)) {
+            Some(dm) => {
+                let kept_since = chrono::TimeDelta::from_std(limits().retention)
+                    .ok()
+                    .map(|kept| chrono::Utc::now() - kept);
+                crate::desk_surface::dm_threads(self.sessions.as_ref(), &dm.owner, THREADS_HELD)
+                    .unwrap_or_else(|e| {
+                        warn!(error = %format!("{e:#}"), "a boss conversation's threads couldn't be listed for their files");
+                        Vec::new()
+                    })
+                    .into_iter()
+                    .filter(|s| s.agent_id == self.agent_id)
+                    .filter(|s| kept_since.is_none_or(|since| s.updated_at > since))
+                    .filter_map(|s| {
+                        self.sessions
+                            .get(&s.id)
+                            .inspect_err(|e| warn!(thread = %s.id, error = %format!("{e:#}"), "a boss conversation's thread couldn't be read for its files"))
+                            .ok()
+                            .flatten()
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        Ok(chain.into_iter().chain(threads).collect())
+    }
+
+    /// The session `held` of those the conversation `session_id` holds
+    /// ([`SessionFiles::held`]), read alone.
+    fn one_held(&self, session_id: &str, held: &str) -> eyre::Result<Option<Session>> {
+        let chain = self.chain(session_id)?;
+        if let Some(own) = chain.iter().find(|s| s.id == held) {
+            return Ok(Some(own.clone()));
+        }
+        let Some(dm) = chain.first().filter(|dm| conversing(dm)) else {
+            return Ok(None);
+        };
+        Ok(self.sessions.get(held)?.filter(|s| {
+            s.owner == dm.owner
+                && s.agent_id == self.agent_id
+                && workforce_core::desk::dm_thread_parent(&s.channel).is_some()
+        }))
     }
 
     /// Whether `id` names a file `sender` attached to a message in
@@ -1677,6 +1808,17 @@ fn inline_size(attachment: &SessionAttachment) -> u64 {
 
 const INLINE: &str = "inline:";
 
+/// The threads of a boss's DM whose files its conversation holds, at most:
+/// those last written to within the time a Desk conversation's files are
+/// kept, each read whole to list its files. An older thread's files are its
+/// own alone.
+const THREADS_HELD: usize = 50;
+
+/// Whether `dm` is a boss's one conversation on its Desk DM.
+fn conversing(dm: &Session) -> bool {
+    dm.channel == DESK_CHANNEL && dm.is_boss_conversation()
+}
+
 #[async_trait]
 impl workforce_skills::adapters::image_view::ConversationFiles for SessionFiles {
     async fn files(
@@ -1684,12 +1826,12 @@ impl workforce_skills::adapters::image_view::ConversationFiles for SessionFiles 
         session_id: &str,
     ) -> eyre::Result<Vec<workforce_skills::adapters::image_view::ConversationFile>> {
         use workforce_skills::adapters::image_view::ConversationFile;
-        let chain = self.chain(session_id)?;
-        let Some(current) = chain.first() else {
+        let held = self.held(session_id)?;
+        let Some(current) = held.first() else {
             return Ok(Vec::new());
         };
         let mut files: Vec<ConversationFile> = Vec::new();
-        for session in &chain {
+        for session in &held {
             for message in session
                 .messages
                 .iter()
@@ -1754,10 +1896,9 @@ impl workforce_skills::adapters::image_view::ConversationFiles for SessionFiles 
                 eyre::bail!("no such file");
             };
             let i: usize = i.parse()?;
-            let chain = self.chain(session_id)?;
-            let attachment = chain
+            let attachment = self
+                .one_held(session_id, sid)?
                 .iter()
-                .filter(|s| s.id == sid)
                 .flat_map(|s| s.messages.iter())
                 .find(|m| m.id == mid)
                 .and_then(|m| m.attachments.as_ref()?.get(i).cloned())

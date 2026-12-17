@@ -95,7 +95,7 @@ fn limits_come_from_desk_config() {
 
 /// The process-wide artifact store, which the first caller installs for
 /// good; agents keep their writes apart.
-fn store() -> Arc<dyn ArtifactStore> {
+pub(crate) fn store() -> Arc<dyn ArtifactStore> {
     static DIR: std::sync::LazyLock<tempfile::TempDir> = std::sync::LazyLock::new(|| {
         let dir = tempfile::TempDir::new().expect("tempdir");
         workforce_agent::artifacts::set_global_store(
@@ -1342,6 +1342,84 @@ async fn with_the_desk_store_on_kept_files_win_with_no_duplicates() {
         assert_eq!(unique.len(), ids.len(), "{ids:?}");
     })
     .await;
+}
+
+/// Files a channel gave inline are kept in the agent's store as its
+/// person's, by reference; one held there already stays as it is.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_s_inline_files_are_kept_by_reference_as_their_person_s() {
+    let store = store();
+    let held = SessionAttachment::from_artifact("big.mp4", "video/mp4", "held");
+    let kept = by_reference(
+        "scout",
+        "alice",
+        vec![
+            SessionAttachment::from_bytes("shot.png", "image/png", &png(1, 1)),
+            SessionAttachment::from_bytes("notes.txt", "text/plain", b"cut at 0:13"),
+            held.clone(),
+        ],
+    )
+    .await;
+    assert_eq!(kept[2], held);
+    for (a, bytes) in kept[..2].iter().zip([png(1, 1), b"cut at 0:13".to_vec()]) {
+        assert!(a.data.is_empty(), "{a:?}");
+        let id = ArtifactId::parse(a.artifact_id.as_deref().unwrap()).unwrap();
+        let descriptor = store.metadata("scout", &id).unwrap().unwrap();
+        assert!(
+            workforce_agent::attachments::attached_by(&descriptor, Some("alice"), None).is_ok()
+        );
+        assert_eq!(
+            store.read("scout", &id).unwrap().into_bytes().unwrap(),
+            bytes
+        );
+    }
+}
+
+/// A boss's one conversation on its DM takes in the person's words in the
+/// DM's threads, so their files there are its own too; any other DM's
+/// files are those of the DM alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_conversation_holds_the_files_of_its_dm_s_threads() {
+    use workforce_common::session::BOSS_KEY;
+    use workforce_skills::adapters::image_view::ConversationFiles as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (scout, _llm) = agent(dir.path(), "scout", "ok", Duration::ZERO).await;
+    let said = |session: &mut Session, text: &str, file: &str| {
+        let attached = SessionAttachment::from_bytes(file, "text/plain", text.as_bytes());
+        session.add_user_message_with_attachments(text, None, Some(vec![attached]));
+        scout.sessions.save(session).unwrap();
+    };
+    let mut dm = scout
+        .sessions
+        .get_or_create(DESK_CHANNEL, "alice", "scout")
+        .unwrap();
+    said(&mut dm, "in the DM", "dm.txt");
+    let parent = uuid::Uuid::new_v4().to_string();
+    let mut thread = scout
+        .sessions
+        .get_or_create(
+            &workforce_core::desk::dm_thread_channel(&parent),
+            "alice",
+            "scout",
+        )
+        .unwrap();
+    said(&mut thread, "in a thread", "thread.txt");
+    let files = SessionFiles::new("scout", Arc::clone(&scout.sessions));
+    let names = |listed: &[workforce_skills::adapters::image_view::ConversationFile]| {
+        listed.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+    };
+
+    let listed = files.files(&dm.id).await.unwrap();
+    assert_eq!(names(&listed), ["dm.txt"], "an agent's DM holds its own");
+
+    let mut dm = scout.sessions.get(&dm.id).unwrap().unwrap();
+    dm.metadata = json!({ (BOSS_KEY): { "runtime": "conversation" } });
+    scout.sessions.save(&dm).unwrap();
+    let listed = files.files(&dm.id).await.unwrap();
+    assert_eq!(names(&listed), ["dm.txt", "thread.txt"]);
+    let in_thread = listed.iter().find(|f| f.name == "thread.txt").unwrap();
+    assert_eq!(files.read(&dm.id, in_thread).await.unwrap(), b"in a thread");
 }
 
 /// A conversation's files for `view_attachment` are those its people

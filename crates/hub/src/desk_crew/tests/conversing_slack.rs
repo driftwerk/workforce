@@ -4,10 +4,15 @@
 //! the conversation's notices, kept once, and its cards are answered with
 //! only what goes to the boss.
 
+use std::sync::LazyLock;
+
+use futures::future::BoxFuture;
 use uuid::Uuid;
 use workforce_common::channels::desk::DeskMark;
+use workforce_common::session::SessionAttachment;
 use workforce_desk::open_item::{NewItem, OpenKind, OpenState};
 use workforce_postgres::PostgresPool;
+use workforce_skills::adapters::image_view::ConversationFiles;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
@@ -21,6 +26,37 @@ const WORKSPACE: &str = "T1";
 /// store links one.
 const SLACK_USER: &str = PERSON;
 const DM: &str = "D-person-1";
+
+/// Files attached in Slack, fetched as they are after `takes`, those
+/// `missed` not at all, counting how often they are.
+#[derive(Default)]
+struct Files {
+    files: Vec<SessionAttachment>,
+    missed: Vec<String>,
+    takes: Duration,
+    fetched: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl slack::Attached for Files {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.missed.is_empty()
+    }
+
+    fn fetch(&self) -> BoxFuture<'static, slack::Fetched> {
+        let fetched = slack::Fetched {
+            files: self.files.clone(),
+            missed: self.missed.clone(),
+        };
+        let (takes, count) = (self.takes, Arc::clone(&self.fetched));
+        Box::pin(async move {
+            tokio::time::sleep(takes).await;
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            fetched
+        })
+    }
+}
+
+static NO_FILES: LazyLock<Files> = LazyLock::new(Files::default);
 
 /// A boss whose person has it in Slack when `also_to` names `slack`,
 /// running its conversation on its Desk DM, with a Slack that keeps what
@@ -161,6 +197,19 @@ impl Slacked {
         self.notices("person", "slack").await
     }
 
+    /// The files on the DM's row Desk knows as `id`, once it is kept.
+    fn row_files(&self, id: &str) -> Option<Vec<SessionAttachment>> {
+        self.overseer
+            .sessions
+            .get(&self.c.id.to_string())
+            .unwrap()
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|m| m.external_id.as_deref() == Some(id))
+            .map(|m| m.attachments.unwrap_or_default())
+    }
+
     /// The DM's rows Desk knows as `id`.
     fn rows(&self, id: &str) -> Vec<Option<DeskMark>> {
         self.overseer
@@ -237,6 +286,134 @@ async fn the_boss_tells_the_person_in_one_slack_thread_it_opens_once() {
     .await;
 }
 
+/// Files the person sends in the boss's Slack thread reach it with their
+/// words, kept by reference on their row and opened by `view_attachment`,
+/// fetched apart from Slack's events yet given in the order the person
+/// wrote, with what couldn't be fetched said, and fetched once however
+/// often Slack sends them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
+    with_stores(|pool, store| async move {
+        crate::desk_attachments::tests::store();
+        let dir = tempfile::tempdir().unwrap();
+        let s = Slacked::new(
+            dir.path(),
+            pool,
+            store,
+            &oversight("\"conversation\"", "\"slack\""),
+        )
+        .await;
+        s.tell("Ticket 3 is merged.").await;
+        let thread = s.thread().await;
+        let attached = Files {
+            files: vec![
+                SessionAttachment::from_bytes("shot.png", "image/png", b"\x89PNG"),
+                SessionAttachment::from_bytes("figures.csv", "text/csv", b"a,b\n1,2"),
+            ],
+            missed: vec!["The user attached `clip.mov`, but it was not downloaded.".into()],
+            takes: Duration::from_millis(300),
+            ..Files::default()
+        };
+        let with_files = Change::Wrote {
+            text: "see attached",
+            files: &attached,
+        };
+        let then = Change::Wrote {
+            text: "what's wrong in it?",
+            files: &*NO_FILES,
+        };
+
+        assert_eq!(
+            s.heard(&thread, "9.3", SLACK_USER, with_files).await,
+            Some(Ok(()))
+        );
+        assert_eq!(
+            s.heard(&thread, "9.4", SLACK_USER, then).await,
+            Some(Ok(()))
+        );
+        let said = eventually("both given", async || {
+            Some(s.persons().await).filter(|said| said.len() == 2)
+        })
+        .await;
+        assert!(said[0].contains("see attached"), "{said:?}");
+        let (shot, figures) = (
+            said[0].find(r#""shot.png" (image/png, id ""#),
+            said[0].find(r#""figures.csv" (text/csv, id ""#),
+        );
+        assert!(
+            shot.zip(figures)
+                .is_some_and(|(shot, figures)| shot < figures),
+            "named in order, with the ids view_attachment opens them by: {said:?}"
+        );
+        assert!(
+            said[0].contains("`clip.mov`, but it was not downloaded"),
+            "what wasn't fetched is said with the message: {said:?}"
+        );
+        assert!(
+            said[1].contains("what's wrong in it?"),
+            "in the order written: {said:?}"
+        );
+
+        let id = format!("{WORKSPACE}:{DM}:9.3");
+        let kept = s.row_files(&id).expect("shown in the DM");
+        assert_eq!(
+            kept.iter()
+                .map(|f| (
+                    f.filename.as_str(),
+                    f.artifact_id.is_some(),
+                    f.data.is_empty()
+                ))
+                .collect::<Vec<_>>(),
+            [("shot.png", true, true), ("figures.csv", true, true)],
+            "kept by reference"
+        );
+        let mark = s.rows(&id).remove(0).unwrap();
+        assert_eq!(
+            mark.files
+                .iter()
+                .map(|f| f.filename.as_str())
+                .collect::<Vec<_>>(),
+            ["shot.png", "figures.csv"],
+            "shown on it in Desk"
+        );
+        let files =
+            crate::desk_attachments::SessionFiles::new("desk", Arc::clone(&s.overseer.sessions))
+                .files(&s.c.id.to_string())
+                .await
+                .unwrap();
+        assert_eq!(
+            files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["shot.png", "figures.csv"],
+            "the boss opens them"
+        );
+
+        assert_eq!(
+            s.heard(&thread, "9.3", SLACK_USER, with_files).await,
+            Some(Ok(()))
+        );
+        let after = Change::Wrote {
+            text: "any news?",
+            files: &*NO_FILES,
+        };
+        assert_eq!(
+            s.heard(&thread, "9.5", SLACK_USER, after).await,
+            Some(Ok(()))
+        );
+        let said = eventually("given after it", async || {
+            Some(s.persons().await).filter(|said| said.iter().any(|n| n.contains("any news?")))
+        })
+        .await;
+        assert_eq!(said.len(), 3, "sent again, given once: {said:?}");
+        assert_eq!(
+            attached.fetched.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "fetched once"
+        );
+        assert_eq!(s.rows(&id).len(), 1, "shown once");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
     with_stores(|pool, store| async move {
@@ -252,7 +429,7 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
         let thread = s.thread().await;
         let wrote = Change::Wrote {
             text: "Matt owns that fix, don't build your own.",
-            files: false,
+            files: &*NO_FILES,
         };
 
         for _ in 0..2 {
@@ -278,20 +455,6 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
             None,
             "another thread is the DM's"
         );
-        assert_eq!(
-            s.heard(
-                &thread,
-                "9.3",
-                SLACK_USER,
-                Change::Wrote {
-                    text: "see attached",
-                    files: true
-                }
-            )
-            .await,
-            Some(Err(crate::boss::person::NO_FILES.into()))
-        );
-
         let edited = Change::Edited {
             text: "Sam owns that fix, don't build your own.",
             at: "9.5",
@@ -571,7 +734,7 @@ async fn a_thread_is_let_go_once_when_its_person_no_longer_has_the_boss_in_slack
         write_config(&s.overseer, &oversight("\"conversation\"", "\"desk\""));
         let wrote = Change::Wrote {
             text: "How is it going?",
-            files: false,
+            files: &*NO_FILES,
         };
         for _ in 0..2 {
             assert_eq!(s.heard(&thread, "9.1", SLACK_USER, wrote).await, None);
@@ -685,7 +848,7 @@ async fn the_persons_go_on_in_slack_lifts_a_limits_pause_as_in_the_dm() {
         s.store.pause(s.c.id, PauseWhy::Limit, None).await.unwrap();
         let go_on = Change::Wrote {
             text: "Go on.",
-            files: false,
+            files: &*NO_FILES,
         };
         assert_eq!(
             s.heard(&thread, "9.1", SLACK_USER, go_on).await,

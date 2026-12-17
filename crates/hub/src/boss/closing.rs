@@ -1,10 +1,11 @@
 //! How a boss conversation's turn ends toward the person (DW-868): a turn
 //! given the person's own words answers them, whatever else it did. Its
-//! closing words are a working note once it has told them, or when they
-//! say again a word it told them; else they are its answer to them. A turn
-//! that worked on after it last spoke to them and closed with nothing to say
-//! left them unanswered, which its runner sees to.
-
+//! closing words are a working note once it has told them, where they
+//! wrote, that it finished what they asked (DW-884), when it last spoke to
+//! them, or when they say again a word it told them; else they are its
+//! answer to them. A turn that worked on after it last spoke to them and
+//! closed with nothing to say left them unanswered, which its runner sees
+//! to.
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -135,24 +136,44 @@ impl BossTurn {
         }
     }
 
-    /// Whether the turn that left `result` heard the person's own words.
-    fn heard_person(&self, result: &RunResult) -> bool {
-        self.opened_on_person || {
-            let follow_ups = self.person_follow_ups.lock();
-            result
-                .injected_user_messages
-                .iter()
-                .filter_map(|m| m.external_id.as_deref())
-                .any(|id| follow_ups.contains(id))
-        }
+    /// Whether the turn that left `result` took the person's own words in
+    /// a follow-up.
+    fn took_person(&self, result: &RunResult) -> bool {
+        let follow_ups = self.person_follow_ups.lock();
+        result
+            .injected_user_messages
+            .iter()
+            .filter_map(|m| m.external_id.as_deref())
+            .any(|id| follow_ups.contains(id))
     }
 
-    /// How the turn that left `result` closed toward the person.
+    /// Whether `calls` told the person, where it answers them, that it
+    /// finished what they asked: a word told with `done`, as closes their
+    /// asks there.
+    fn finished(&self, calls: &[ToolInvocation]) -> bool {
+        let thread = self.thread();
+        tells(calls)
+            .filter(|call| call.input["done"].as_bool() == Some(true))
+            .any(|call| {
+                call.input["thread"].as_str().is_none_or(|place| {
+                    thread
+                        .as_deref()
+                        .map_or(place == super::person::DM, |t| t == place)
+                })
+            })
+    }
+
+    /// How the turn that left `result` closed toward the person. Where a
+    /// follow-up of theirs came among its calls is unknown, so a word it
+    /// told them finished answers no turn that took one.
     pub(crate) fn closing(&self, result: &RunResult) -> Closing {
         let calls = &result.tool_invocations;
         let said = result.response.trim();
-        match (self.heard_person(result), last_turn(calls), said.is_empty()) {
+        let took = self.took_person(result);
+        let heard = self.opened_on_person || took;
+        match (heard, last_turn(calls), said.is_empty()) {
             (false, ..) | (true, Some(Last::Spoke), _) | (true, None, true) => Closing::Note,
+            (true, ..) if !took && self.finished(calls) => Closing::Note,
             (true, _, false) if told_already(calls, said) => Closing::Note,
             (true, _, false) => Closing::Told,
             (true, Some(Last::Worked), true) => Closing::Unsaid,
@@ -252,12 +273,17 @@ fn last_turn(calls: &[ToolInvocation]) -> Option<Last> {
         )
 }
 
-/// Whether `said` is a word `calls` told the person already, said again.
-fn told_already(calls: &[ToolInvocation], said: &str) -> bool {
-    let said = words(said);
+/// The calls of `calls` that told the person a word and went through.
+fn tells(calls: &[ToolInvocation]) -> impl Iterator<Item = &ToolInvocation> {
     calls
         .iter()
         .filter(|call| call.success && call.tool_name == TELL)
+}
+
+/// Whether `said` is a word `calls` told the person already, said again.
+fn told_already(calls: &[ToolInvocation], said: &str) -> bool {
+    let said = words(said);
+    tells(calls)
         .filter_map(|call| call.input.get("text").and_then(|text| text.as_str()))
         .any(|told| words(told) == said)
 }
@@ -345,6 +371,17 @@ mod tests {
         }
     }
 
+    /// The person's words, said where `dedupe` says.
+    fn said_in(dedupe: &str) -> Notice {
+        Notice {
+            notice: NewNotice {
+                dedupe: dedupe.into(),
+                ..notice(NoticeKind::Person).notice
+            },
+            ..notice(NoticeKind::Person)
+        }
+    }
+
     fn call(tool: &str, success: bool) -> ToolInvocation {
         ToolInvocation {
             tool_name: tool.into(),
@@ -383,22 +420,72 @@ mod tests {
         }
     }
 
+    /// `result`, its tells given with `done`, in `thread` when it names one.
+    fn finishing(mut result: RunResult, thread: Option<&str>) -> RunResult {
+        result
+            .tool_invocations
+            .iter_mut()
+            .filter(|call| call.tool_name == TELL)
+            .for_each(|call| {
+                call.input["done"] = true.into();
+                if let Some(thread) = thread {
+                    call.input["thread"] = thread.into();
+                }
+            });
+        result
+    }
+
     #[test]
-    fn a_turn_the_person_spoke_in_answers_them_whatever_it_told_them_on_the_way() {
+    fn a_turn_the_person_spoke_in_answers_them_once() {
         let asked = BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]);
         let worked_on = [
             ("crew.tell_person", true),
-            ("linear.issue_list", true),
+            ("linear.comment_add", true),
             ("data.query", true),
         ];
         assert_eq!(
+            asked.closing(&finishing(
+                result(
+                    "Two tickets are blocked; I noted it on both.",
+                    &worked_on,
+                    &[]
+                ),
+                None
+            )),
+            Closing::Note,
+            "told them it finished, then worked: its closing words are never told again"
+        );
+        assert_eq!(
+            asked.closing(&finishing(result("", &worked_on, &[]), None)),
+            Closing::Note,
+            "nothing is owed them once it told them it finished"
+        );
+        assert_eq!(
             asked.closing(&result(
-                "Here are the 136 tickets by theme…",
+                "Two tickets are blocked; I noted it on both.",
                 &worked_on,
                 &[]
             )),
             Closing::Told,
             "progress told on the way is no answer"
+        );
+        assert_eq!(
+            asked.closing(&result(
+                "Here are the 136 tickets by theme…",
+                &[("linear.issue_list", true), ("data.query", true)],
+                &[]
+            )),
+            Closing::Told,
+            "nothing reached them: its closing words are its answer"
+        );
+        assert_eq!(
+            asked.closing(&result(
+                "Here are the 136 tickets by theme…",
+                &[("crew.tell_person", false), ("data.query", true)],
+                &[]
+            )),
+            Closing::Told,
+            "a word that wasn't told reached nobody"
         );
         assert_eq!(
             asked.closing(&result("  ", &worked_on, &[])),
@@ -462,6 +549,85 @@ mod tests {
             )),
             Closing::Told,
             "more than it told them is an answer"
+        );
+    }
+
+    #[test]
+    fn a_word_told_them_finished_answers_only_where_they_wrote_and_before_no_follow_up() {
+        let worked_on = [("crew.tell_person", true), ("linear.issue_list", true)];
+        let answer = "And the epics are on track.";
+        let in_thread = BossTurn::new("c:1".into(), &[said_in("thread:p-1:m1")]);
+        let finished_in = |thread| finishing(result(answer, &worked_on, &[]), thread);
+        assert_eq!(in_thread.closing(&finished_in(Some("p-1"))), Closing::Note);
+        assert_eq!(
+            in_thread.closing(&finished_in(Some("dm"))),
+            Closing::Told,
+            "finished where they didn't write"
+        );
+        let in_dm = BossTurn::new("c:1".into(), &[said_in("dm:m1")]);
+        assert_eq!(in_dm.closing(&finished_in(Some("dm"))), Closing::Note);
+        assert_eq!(in_dm.closing(&finished_in(Some("p-1"))), Closing::Told);
+
+        let round = BossTurn::new("c:2".into(), &[notice(NoticeKind::Person)]);
+        round.followed_up("boss:c:2:1", &[notice(NoticeKind::Person)]);
+        let took = ["boss:c:2:1"];
+        assert_eq!(
+            round.closing(&finishing(result(answer, &worked_on, &took), None)),
+            Closing::Told,
+            "its word may have come before their follow-up"
+        );
+        assert_eq!(
+            round.closing(&finishing(
+                result("On it: grouping the board.", &worked_on, &took),
+                None
+            )),
+            Closing::Note,
+            "said again"
+        );
+        assert_eq!(
+            round.closing(&result(
+                answer,
+                &[("linear.issue_list", true), ("crew.tell_person", true)],
+                &took
+            )),
+            Closing::Note,
+            "told last"
+        );
+    }
+
+    #[test]
+    fn the_turn_given_to_answer_what_one_left_unanswered_answers_it_once() {
+        let unanswered = BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]);
+        assert_eq!(
+            unanswered.closing(&result("", &[("data.query", true)], &[])),
+            Closing::Unsaid
+        );
+        let again = BossTurn::answering_for("c:2".into(), &unanswered);
+        let told_then_worked = [("crew.tell_person", true), ("crew.github", true)];
+        assert_eq!(
+            again.closing(&finishing(
+                result("Both wait on review.", &told_then_worked, &[]),
+                None
+            )),
+            Closing::Note,
+            "told them it finished, its closing words are a note"
+        );
+        assert_eq!(
+            again.closing(&result(
+                "Both wait on review.",
+                &[("crew.github", true)],
+                &[]
+            )),
+            Closing::Told
+        );
+        assert_eq!(
+            again.closing(&finishing(result("", &told_then_worked, &[]), None)),
+            Closing::Note
+        );
+        assert_eq!(
+            again.closing(&result("", &told_then_worked, &[])),
+            Closing::Unsaid,
+            "worked on after it told them progress, it still owes them what it found"
         );
     }
 
@@ -545,10 +711,9 @@ mod tests {
             });
             session
         };
-        let kept = |turn: Option<Arc<BossTurn>>| {
+        let kept_after = |turn: Option<Arc<BossTurn>>, answered: RunResult| {
             let mut session = noted();
             async move {
-                let answered = result("Here is the summary.", &[("data.query", true)], &[]);
                 crate::boss::hands::within_boss_turn(turn, async move {
                     keep(&mut session, &answered);
                     session.messages.last().unwrap().desk.clone().unwrap()
@@ -557,8 +722,30 @@ mod tests {
             }
         };
 
+        let kept = |turn: Option<Arc<BossTurn>>| {
+            kept_after(
+                turn,
+                result("Here is the summary.", &[("data.query", true)], &[]),
+            )
+        };
         let told = kept(Some(BossTurn::opened("c:1".into(), true))).await;
         assert!(told.told && !told.note, "{told:?}");
+        let finished_before = kept_after(
+            Some(BossTurn::opened("c:1".into(), true)),
+            finishing(
+                result(
+                    "Here is the summary.",
+                    &[("crew.tell_person", true), ("data.query", true)],
+                    &[],
+                ),
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            finished_before.note && !finished_before.told,
+            "told them it finished already, a note: {finished_before:?}"
+        );
         let crew_only = kept(Some(BossTurn::opened("c:1".into(), false))).await;
         assert!(crew_only.note && !crew_only.told, "{crew_only:?}");
         assert_eq!(
@@ -572,13 +759,6 @@ mod tests {
             outside.note && !outside.told,
             "no boss turn in scope: {outside:?}"
         );
-        let said_in = |dedupe: &str| Notice {
-            notice: NewNotice {
-                dedupe: dedupe.into(),
-                ..notice(NoticeKind::Person).notice
-            },
-            ..notice(NoticeKind::Person)
-        };
         let threaded = BossTurn::new("c:1".into(), &[said_in("dm:m0"), said_in("thread:p-1:m1")]);
         assert_eq!(threaded.thread().as_deref(), Some("p-1"));
         let in_thread = kept(Some(Arc::clone(&threaded))).await;
