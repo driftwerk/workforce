@@ -155,14 +155,18 @@ async fn a_person_with_no_plan_for_the_model_is_told_so_without_asking_it() {
     let service = chatgpt_service(dir.path(), &server, |_| {}).await;
     let spoken = aloud(
         &service,
-        Some("6f1c1c3e-2a51-4a8e-9a57-0d6b1c9f2b11"),
+        Some("alice"),
         "PR merged.",
         &voice("kokoro", None),
         false,
     )
     .await;
     assert_eq!(spoken, Err(Unsaid::NoModel));
-    assert!(asked(&server).await.is_empty());
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty());
 }
 
 #[test]

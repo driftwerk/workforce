@@ -97,6 +97,14 @@ impl Unsaid {
         }
     }
 
+    fn answered(self, status: StatusCode) -> Response {
+        (
+            status,
+            Json(json!({ "error": self.said(), "code": self.code() })),
+        )
+            .into_response()
+    }
+
     pub(crate) const fn said(self) -> &'static str {
         match self {
             Self::Unreadable => "The request to say it aloud couldn't be read.",
@@ -129,16 +137,6 @@ impl From<ErrorKind> for Unsaid {
             | ErrorKind::Unsupported
             | ErrorKind::Unknown => Self::Failed,
         }
-    }
-}
-
-impl Unsaid {
-    fn answered(self, status: StatusCode) -> Response {
-        (
-            status,
-            Json(json!({ "error": self.said(), "code": self.code() })),
-        )
-            .into_response()
     }
 }
 
