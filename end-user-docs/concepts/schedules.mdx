@@ -108,6 +108,25 @@ Reminders are lighter: `set` with a message and a time, once or on a cadence,
 set. Use a reminder when you want a nudge, and a scheduled job when you want the
 agent to do work.
 
+### Reminders made in Desk
+
+You can also make, change and delete reminders yourself in Desk: open an agent's
+settings and, under **Reminders**, choose **New reminder** or one of the
+reminders listed there. Pick whose reminder it is, give it a title and a note,
+and say when it starts. It can go off on time, or 5 or 15 minutes before, and
+it repeats once, daily, on weekdays, weekly, or each time one of your scheduled
+jobs finishes. A reminder that repeats never goes off before the day it starts.
+
+A reminder that follows a job goes off as soon as that job's run ends, whether
+the run worked or not, and whichever agent runs the job.
+
+Desk keeps these through the hub's `/api/agents/{id}/reminders` (list and
+create) and `/api/agents/{id}/reminders/{reminder}` (edit and delete). Each takes
+`title`, `note`, `starts` (your local time, such as `2026-12-16T17:30:00`),
+`timezone`, `early_minutes` (0, 5 or 15), `repeat` (`{"kind": "once"}`,
+`daily`, `weekdays`, `weekly`, or `{"kind": "after_job", "job": "<job id>"}`)
+and an optional `alarm`, as below. Only you see or change your reminders.
+
 ## Alarms in Desk
 
 A reminder or a job set in Desk rings there when it fires: a popup with
@@ -135,3 +154,7 @@ the `reminder` tool's `set` and `update` and the `scheduler` tool's `create` and
 `update` take an `alarm` with `ring`, `position`, `size`, `screen`,
 `over_full_screen`, `sound`, `tone`, `louder`, `says`, `say`, `repeat_minutes`,
 `snooze_minutes` and `snoozes`. Whatever it leaves out rings as its agent does.
+
+In Desk's reminder form, each of these shows the agent's own setting. Change one
+and it applies to that reminder alone, marked **Just this one**, with **Use the
+agent's** to put it back.

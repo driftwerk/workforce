@@ -103,9 +103,25 @@ pub struct ScheduledJob {
     /// field merge clears it as well as sets it.
     #[serde(default)]
     pub alarm: Alarm,
+    /// A reminder's terms as the person set them in Desk, which its
+    /// schedule is made from: absent on every other job. Always written, so
+    /// a shared store's field merge clears it as well as sets it.
+    #[serde(default)]
+    pub reminder: Option<super::reminders::ReminderPlan>,
 }
 
 impl ScheduledJob {
+    /// The scheduled job whose every finished run sets it off, if one does.
+    pub fn follows(&self) -> Option<&str> {
+        self.reminder.as_ref().and_then(|plan| plan.after_job())
+    }
+
+    /// Whether it goes off once and is then done: one that follows a job
+    /// goes off each time the job finishes.
+    pub fn one_shot(&self) -> bool {
+        matches!(self.schedule, Schedule::At { .. }) && self.follows().is_none()
+    }
+
     /// The background work its runs are, as the plan guard reads them.
     pub fn work(&self, agent_id: &str) -> workforce_common::work_use::Work {
         workforce_common::work_use::Work::job(agent_id, &self.id, &self.name).allowing(

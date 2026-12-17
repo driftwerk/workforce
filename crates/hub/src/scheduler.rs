@@ -13,6 +13,7 @@ use workforce_common::channels::OutboundMessage;
 use workforce_common::subscription::{is_automated_source, Payer};
 
 pub(crate) use crate::hub_core::origins::{automated_origin, descending_from};
+use crate::hub_core::reminders::{Reminder, ReminderPlan};
 pub(crate) use crate::hub_core::schedules::continues_conversation;
 pub(crate) use crate::hub_core::schedules::{cron_next_run, next_run_time};
 pub use crate::hub_core::schedules::{
@@ -21,7 +22,7 @@ pub use crate::hub_core::schedules::{
     VISIBILITY_PRIVATE,
 };
 use crate::serve::AgentService;
-use workforce_common::channels::desk::DeliveryKind;
+use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget, DESK_CHANNEL};
 use workforce_core::alarm::Alarm;
 
 use crate::desk_surface::Delivery;
@@ -243,6 +244,37 @@ const HOLD_REVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// The fields of a stored job a run writes. `enabled`, the last, is among
 /// them only when the run left the job switched off: a job its owner paused
 /// on another instance while it ran stays paused.
+/// What a reminder's edit in Desk writes.
+const REMINDER_FIELDS: [&str; 9] = [
+    "name",
+    "payload",
+    "schedule",
+    "next_run",
+    "enabled",
+    "delivery_failures",
+    "alarm",
+    "reminder",
+    "edited_by",
+];
+
+/// Why a reminder that goes off once can't be kept.
+const PASSED: &str = "That time has passed: pick a time still to come";
+
+/// Each job whose run ended in this hub, by id, for the reminders that
+/// follow it on every agent's scheduler.
+fn finished_runs() -> &'static tokio::sync::broadcast::Sender<String> {
+    static FINISHED: OnceLock<tokio::sync::broadcast::Sender<String>> = OnceLock::new();
+    FINISHED.get_or_init(|| tokio::sync::broadcast::channel(256).0)
+}
+
+/// Tell every scheduler that `job`'s run ended; a reminder's own going off
+/// sets nothing off.
+fn announce_finished(job: &ScheduledJob) {
+    if !job.is_reminder {
+        let _ = finished_runs().send(job.id.clone());
+    }
+}
+
 const RUN_BOOKKEEPING: [&str; 5] = [
     "last_run",
     "next_run",
@@ -305,6 +337,9 @@ pub struct Scheduler {
     /// scheduled run is going waits for it instead of joining its session.
     /// Between instances the session's turn claim holds the same line.
     pinned_run: tokio::sync::Mutex<()>,
+    /// The jobs whose runs ended in this hub, heard from every scheduler,
+    /// for the reminders here that follow them.
+    finished: std::sync::Mutex<tokio::sync::broadcast::Receiver<String>>,
 }
 
 impl Scheduler {
@@ -334,6 +369,7 @@ impl Scheduler {
             last_store_refresh: std::sync::Mutex::new(None),
             last_hold_review: std::sync::Mutex::new(None),
             pinned_run: tokio::sync::Mutex::new(()),
+            finished: std::sync::Mutex::new(finished_runs().subscribe()),
         }
     }
 
@@ -487,6 +523,7 @@ impl Scheduler {
             None,
             deliver_to,
             alarm,
+            None,
         )
         .await
     }
@@ -512,8 +549,135 @@ impl Scheduler {
             visibility,
             crate::desk_surface::origin(),
             Alarm::default(),
+            None,
         )
         .await
+    }
+
+    /// Add `reminder` for `owner`, ringing in their Desk DM with this
+    /// scheduler's agent, from the first time its terms make after now.
+    pub async fn add_reminder(
+        &self,
+        owner: &str,
+        reminder: Reminder,
+    ) -> Result<ScheduledJob, String> {
+        reminder.check()?;
+        let now = Utc::now();
+        let schedule = reminder.plan.schedule(now)?;
+        let unfired = reminder.plan.after_job().is_none()
+            && reminder.plan.first_run(now, self.default_tz).is_none();
+        if unfired {
+            return Err(PASSED.into());
+        }
+        let id = self
+            .insert_job(
+                reminder.title.trim(),
+                None,
+                schedule,
+                JobPayload::Reminder {
+                    text: reminder.text(),
+                    user_id: owner.to_string(),
+                },
+                Some(owner.to_string()),
+                Some(VISIBILITY_PRIVATE.to_string()),
+                Some(DeliveryTarget::desk(DeskTarget::of_turn(
+                    &DeskPlace::Dm { thread: None },
+                    DESK_CHANNEL,
+                    None,
+                    false,
+                ))),
+                reminder.alarm.unwrap_or_default(),
+                Some(reminder.plan),
+            )
+            .await?;
+        self.get_job(&id)
+            .await
+            .ok_or_else(|| "The reminder was not kept".to_string())
+    }
+
+    /// Set the reminder `job_id` to `reminder` in place: what it says, its
+    /// terms and how it rings, going off next as they make it from now.
+    /// None when there is no such reminder.
+    pub async fn edit_reminder(
+        &self,
+        job_id: &str,
+        reminder: Reminder,
+        editor: &str,
+    ) -> Result<Option<ScheduledJob>, String> {
+        reminder.check()?;
+        let now = Utc::now();
+        let schedule = reminder.plan.schedule(now)?;
+        let next_run = reminder.plan.first_run(now, self.default_tz);
+        if reminder.plan.after_job().is_none() && next_run.is_none() {
+            return Err(PASSED.into());
+        }
+        let mut jobs = self.jobs.write().await;
+        self.reload_from_shared_store(&mut jobs).await;
+        let Some(job) = jobs.iter_mut().find(|j| j.id == job_id && j.is_reminder) else {
+            return Ok(None);
+        };
+        let JobPayload::Reminder { user_id, .. } = &job.payload else {
+            return Ok(None);
+        };
+        job.payload = JobPayload::Reminder {
+            text: reminder.text(),
+            user_id: user_id.clone(),
+        };
+        job.name = reminder.title.trim().to_string();
+        job.schedule = schedule;
+        job.next_run = next_run;
+        job.enabled = true;
+        job.delivery_failures = 0;
+        job.alarm = reminder.alarm.unwrap_or_default();
+        job.reminder = Some(reminder.plan);
+        job.edited_by = Some(automated_origin().unwrap_or_else(|| editor.to_string()));
+        let updated = job.clone();
+        self.persist_change(
+            &jobs,
+            crate::scheduler_store::JobChange::Fields(&updated, &REMINDER_FIELDS),
+        )
+        .await;
+        drop(jobs);
+        info!(job_id = %job_id, "Reminder updated");
+        Ok(Some(updated))
+    }
+
+    /// Set off this scheduler's reminders that follow the job `finished`,
+    /// whose run just ended: each goes off on the next tick.
+    async fn set_off_followers(&self, finished: &str) {
+        let now = Utc::now();
+        for job in self
+            .rewrite(true, "enabled", |job| {
+                (job.enabled && job.follows() == Some(finished)).then(|| {
+                    job.next_run = Some(now);
+                    let fields: &'static [&'static str] = &["next_run"];
+                    fields
+                })
+            })
+            .await
+        {
+            info!(job_id = %job.id, follows = %finished, "Reminder set off: the job it follows finished");
+        }
+    }
+
+    /// The jobs whose runs ended since the last tick, as every scheduler in
+    /// this hub announced them, each setting off the reminders here that
+    /// follow it.
+    async fn take_finished(&self) {
+        let mut ended = Vec::new();
+        {
+            let mut heard = self.finished.lock().expect("finished mutex poisoned");
+            loop {
+                match heard.try_recv() {
+                    Ok(id) => ended.push(id),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        for id in ended {
+            self.set_off_followers(&id).await;
+        }
     }
 
     /// The `[budget]` ceilings in force for this scheduler's agent.
@@ -543,6 +707,7 @@ impl Scheduler {
         visibility: Option<String>,
         deliver_to: Option<DeliveryTarget>,
         alarm: Alarm,
+        reminder: Option<ReminderPlan>,
     ) -> Result<String, String> {
         let now = Utc::now();
         // Owned jobs (a human or agent principal created them) are floored;
@@ -550,7 +715,10 @@ impl Scheduler {
         if is_owned(creator_identity_id.as_deref()) {
             validate_schedule(&schedule, self.min_interval_secs(), &now, self.default_tz)?;
         }
-        let next = next_run_time(&schedule, &now, self.default_tz);
+        let next = match &reminder {
+            Some(plan) => plan.first_run(now, self.default_tz),
+            None => next_run_time(&schedule, &now, self.default_tz),
+        };
         let is_reminder = matches!(payload, JobPayload::Reminder { .. });
         let caps = self.creation_caps(&schedule, &payload, creator_identity_id.as_deref(), now);
         let job = ScheduledJob {
@@ -580,6 +748,7 @@ impl Scheduler {
             plan_resumed_at: None,
             plan_hourly_limit: None,
             alarm,
+            reminder,
         };
 
         if let Some(why) = personal_refusal(&job) {
@@ -751,6 +920,7 @@ impl Scheduler {
                     plan_resumed_at: None,
                     plan_hourly_limit: None,
                     alarm: Default::default(),
+                    reminder: None,
                 };
                 info!(job_id = %kept.id, key, "Hub job added");
                 jobs.push(kept.clone());
@@ -817,6 +987,7 @@ impl Scheduler {
     pub async fn run_job_now(&self, job_id: &str) -> Option<JobRunRecord> {
         let job = self.get_job(job_id).await?;
         let record = Box::pin(self.execute_job(&job)).await;
+        announce_finished(&job);
         Some(record)
     }
 
@@ -1504,6 +1675,8 @@ impl Scheduler {
             }
         }
 
+        self.take_finished().await;
+
         let holding = self
             .jobs
             .read()
@@ -1580,6 +1753,7 @@ impl Scheduler {
 
             // Add to run history
             self.push_history(record).await;
+            announce_finished(&job);
 
             // Update job state
             let mut disabled: Option<(ScheduledJob, String)> = None;
@@ -1634,7 +1808,7 @@ impl Scheduler {
                     j.next_run = next_run_time(&j.schedule, &now, self.default_tz);
 
                     // Disable one-shot jobs after successful delivery
-                    if matches!(j.schedule, Schedule::At { .. }) {
+                    if j.one_shot() {
                         j.enabled = false;
                     }
 
@@ -1667,7 +1841,7 @@ impl Scheduler {
         let keep = |j: &ScheduledJob| {
             j.enabled
                 || j.paused_by_suspension
-                || !matches!(j.schedule, Schedule::At { .. })
+                || !j.one_shot()
                 || j.last_run.is_none_or(|lr| lr > cutoff)
         };
         let mut jobs = self.jobs.write().await;
@@ -2924,6 +3098,19 @@ pub fn validate_schedule(
 
 #[async_trait::async_trait]
 impl crate::hosts::SchedulerHost for Scheduler {
+    async fn add_reminder(&self, owner: &str, reminder: Reminder) -> Result<ScheduledJob, String> {
+        Scheduler::add_reminder(self, owner, reminder).await
+    }
+
+    async fn edit_reminder(
+        &self,
+        job_id: &str,
+        reminder: Reminder,
+        editor: &str,
+    ) -> Result<Option<ScheduledJob>, String> {
+        Scheduler::edit_reminder(self, job_id, reminder, editor).await
+    }
+
     async fn set_messaging_context(
         &self,
         session_key: &str,
@@ -5734,6 +5921,7 @@ mod tests {
             plan_resumed_at: None,
             plan_hourly_limit: None,
             alarm: Default::default(),
+            reminder: None,
         };
 
         let json = serde_json::to_string(&job).unwrap();
@@ -5785,6 +5973,7 @@ mod tests {
             plan_resumed_at: None,
             plan_hourly_limit: None,
             alarm: Default::default(),
+            reminder: None,
         }
     }
 
@@ -7300,5 +7489,189 @@ mod tests {
             back,
             JobPayload::AgentTurn { tools: Some(ref t), .. } if t == &["github", "messaging.send"]
         ));
+    }
+
+    // ── reminders made and edited in Desk (DW-878) ──────────────────────
+
+    fn desk_reminder(title: &str, starts: &str, repeat: serde_json::Value) -> Reminder {
+        serde_json::from_value(serde_json::json!({
+            "title": title,
+            "note": "A note.",
+            "starts": starts,
+            "timezone": "Europe/London",
+            "early_minutes": 5,
+            "repeat": repeat,
+            "alarm": {"position": "center", "snoozes": 1},
+        }))
+        .unwrap()
+    }
+
+    /// A time a year from now, on the person's clock.
+    fn next_year(time: &str) -> String {
+        use chrono::Datelike as _;
+        format!("{}-06-01T{time}:00", Utc::now().year() + 1)
+    }
+
+    /// A reminder made in Desk is the person's, rings in their Desk DM with
+    /// the agent as its alarm says, and first goes off its lead before it
+    /// is due; one that would go off in the past is refused.
+    #[tokio::test]
+    async fn a_desk_reminder_is_the_persons_rings_in_their_dm_and_goes_off_early() {
+        let sched = test_scheduler().await;
+        let starts = next_year("09:00");
+        let job = sched
+            .add_reminder(
+                "ann",
+                desk_reminder("Render", &starts, serde_json::json!({"kind": "once"})),
+            )
+            .await
+            .unwrap();
+        assert!(job.is_reminder && job.enabled);
+        assert_eq!(job.owner(), Some("ann"));
+        assert_eq!(job.effective_visibility(), VISIBILITY_PRIVATE);
+        let dm = desk_target(&job).expect("rings in Desk");
+        assert_eq!(dm.place, DeskPlace::Dm { thread: None });
+        assert!(
+            matches!(&job.payload, JobPayload::Reminder { text, user_id } if text == "Render\nA note." && user_id == "ann")
+        );
+        assert_eq!(job.alarm.snoozes, Some(1));
+        // June in London is UTC+1: due 09:00 local, off five minutes early.
+        let due: chrono::NaiveDateTime = starts.parse().unwrap();
+        let expected = (due - chrono::Duration::minutes(5) - chrono::Duration::hours(1)).and_utc();
+        assert_eq!(job.next_run, Some(expected));
+        assert!(job.reminder.is_some());
+
+        let past = desk_reminder(
+            "Gone",
+            "2020-01-01T09:00:00",
+            serde_json::json!({"kind": "once"}),
+        );
+        assert_eq!(sched.add_reminder("ann", past).await.unwrap_err(), PASSED);
+    }
+
+    /// An edit sets the reminder whole: what it says, when and how it
+    /// repeats, and how it rings, from now; it is never another's.
+    #[tokio::test]
+    async fn a_desk_reminder_is_edited_whole() {
+        let sched = test_scheduler().await;
+        let job = sched
+            .add_reminder(
+                "ann",
+                desk_reminder(
+                    "Render",
+                    &next_year("09:00"),
+                    serde_json::json!({"kind": "once"}),
+                ),
+            )
+            .await
+            .unwrap();
+        let mut daily = desk_reminder(
+            "Stand-up",
+            &next_year("10:00"),
+            serde_json::json!({"kind": "weekdays"}),
+        );
+        daily.note = String::new();
+        daily.alarm = None;
+        let edited = sched
+            .edit_reminder(&job.id, daily, "ann")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.name, "Stand-up");
+        assert!(
+            matches!(&edited.payload, JobPayload::Reminder { text, user_id } if text == "Stand-up" && user_id == "ann")
+        );
+        assert!(
+            matches!(&edited.schedule, Schedule::Cron { expr, .. } if expr == "55 9 * * 1,2,3,4,5")
+        );
+        assert_eq!(edited.alarm, Alarm::default());
+        assert!(edited.next_run.is_some());
+        assert_eq!(sched.get_job(&job.id).await.unwrap().name, "Stand-up");
+        // A job that is not a reminder is not edited as one.
+        let other = sched
+            .add_job_owned(
+                "nightly",
+                None,
+                Schedule::Cron {
+                    expr: "0 2 * * *".into(),
+                    tz: None,
+                },
+                agent_turn(),
+                Some("ann".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let again = desk_reminder(
+            "x",
+            &next_year("10:00"),
+            serde_json::json!({"kind": "daily"}),
+        );
+        assert!(sched
+            .edit_reminder(&other, again, "ann")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A reminder that follows a job waits with no time of its own, goes
+    /// off once the job's run ends, whichever scheduler ran it, and keeps
+    /// following it after.
+    #[tokio::test]
+    async fn a_reminder_that_follows_a_job_goes_off_when_its_run_ends() {
+        let sched = test_scheduler().await;
+        let elsewhere = test_scheduler().await;
+        let watched = elsewhere
+            .add_job_owned(
+                "nightly",
+                None,
+                Schedule::Cron {
+                    expr: "0 2 * * *".into(),
+                    tz: None,
+                },
+                agent_turn(),
+                Some("ann".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let follower = sched
+            .add_reminder(
+                "ann",
+                desk_reminder(
+                    "Check it",
+                    &next_year("09:00"),
+                    serde_json::json!({"kind": "after_job", "job": watched}),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(follower.follows(), Some(watched.as_str()));
+        assert!(!follower.one_shot());
+        assert_eq!(follower.next_run, None);
+
+        // Another job ending sets nothing off.
+        announce_finished(&ScheduledJob {
+            id: "someone-else".into(),
+            ..elsewhere.get_job(&watched).await.unwrap()
+        });
+        sched.take_finished().await;
+        assert_eq!(sched.get_job(&follower.id).await.unwrap().next_run, None);
+
+        let before = Utc::now();
+        announce_finished(&elsewhere.get_job(&watched).await.unwrap());
+        sched.take_finished().await;
+        let armed = sched.get_job(&follower.id).await.unwrap();
+        assert!(
+            armed.enabled
+                && armed
+                    .next_run
+                    .is_some_and(|t| t >= before && t <= Utc::now())
+        );
+
+        // A reminder going off sets off nothing that follows it.
+        announce_finished(&armed);
+        let heard = sched.finished.lock().unwrap().try_recv();
+        assert!(!matches!(heard, Ok(id) if id == armed.id));
     }
 }

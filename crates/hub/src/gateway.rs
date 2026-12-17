@@ -1255,6 +1255,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         // The person's Desk takes agents' theme and voice calls: on every hub.
         .merge(crate::desk_themes::router(Arc::clone(&state)))
         .merge(crate::desk_voice::router(Arc::clone(&state)))
+        .merge(crate::desk_reminders::router(Arc::clone(&state)))
         .merge(crate::desk_speech::router(Arc::clone(&state)))
         .merge(desk_routes(state))
         .fallback(static_fallback);
@@ -15196,7 +15197,7 @@ struct ScheduleQuery {
 
 /// A job is visible to a caller when they're an admin, they own it, or it's a
 /// non-reminder global job. Reminders are always private to their owner.
-fn schedule_visible(job: &ScheduledJob, caller: &CallerContext) -> bool {
+pub(crate) fn schedule_visible(job: &ScheduledJob, caller: &CallerContext) -> bool {
     caller.is_admin
         || job.owner().is_some_and(|o| caller.owns(o))
         || (!job.is_reminder && job.effective_visibility() == VISIBILITY_GLOBAL)
@@ -15204,7 +15205,7 @@ fn schedule_visible(job: &ScheduledJob, caller: &CallerContext) -> bool {
 
 /// Mutations (edit/delete/run/visibility) require admin or ownership — a global
 /// job is visible to everyone but writable only by its owner.
-fn authorize_schedule_mutation(
+pub(crate) fn authorize_schedule_mutation(
     job: &ScheduledJob,
     caller: &CallerContext,
 ) -> Result<(), StatusCode> {
@@ -15249,7 +15250,7 @@ fn resolve_schedule_visibility(
 }
 
 /// Locate the scheduler holding `id` along with a clone of the job.
-async fn find_scheduled_job(
+pub(crate) async fn find_scheduled_job(
     state: &GatewayState,
     id: &str,
 ) -> Option<(Arc<dyn crate::hosts::SchedulerHost>, ScheduledJob)> {
@@ -15594,6 +15595,7 @@ mod schedule_auth_tests {
             plan_resumed_at: None,
             plan_hourly_limit: None,
             alarm: Default::default(),
+            reminder: None,
         }
     }
 

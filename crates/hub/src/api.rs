@@ -1413,6 +1413,7 @@ pub(crate) fn serialize_job(j: &crate::hub_core::schedules::ScheduledJob) -> ser
         "expires_at": j.expires_at.map(|t| t.to_rfc3339()),
         "deliver_to": j.deliver_to,
         "alarm": j.alarm,
+        "reminder": j.reminder,
     })
 }
 
