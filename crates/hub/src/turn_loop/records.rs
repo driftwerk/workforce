@@ -266,9 +266,10 @@ pub(crate) fn answers_boss_round(session: &Session) -> bool {
             .is_some_and(check_in)
 }
 
-/// What a live Desk turn's `invocations` leave on the answer it just saved
-/// in `session`: the files they delivered, so a Desk that missed them live
-/// reads them with it, and the tools they ran, as steps.
+/// What a live Desk turn's `invocations`, or a boss conversation's, leave
+/// on the answer it just saved in `session`: the files they delivered, so a
+/// Desk that missed them live reads them with it, and the tools they ran,
+/// as steps.
 pub(crate) fn carry_turn(
     session: &mut Session,
     invocations: &[workforce_agent::runner::ToolInvocation],
@@ -406,7 +407,7 @@ pub(crate) fn settle_served(
         add_redacted_assistant_message(session, &result.response, desk);
         crate::boss::closing::keep(session, result);
     }
-    if desk.is_some() {
+    if desk.is_some() || session.is_boss_conversation() {
         carry_turn(session, &result.tool_invocations);
     }
     if !route.is_cli() {

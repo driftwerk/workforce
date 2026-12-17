@@ -10,8 +10,8 @@ use crate::turn_loop::{
     format_pinned_memories, format_thread_history, fuse_recall_query, observe_replay_prefix,
     observe_system_prefix, origin_default_max_rounds, plan_turn_extraction,
     post_answer_reviews_eligible, recall_injection_suppressed, resolve_max_rounds,
-    run_as_principal, should_inject_session_intro, voice_mode_directive, without_request_unless,
-    GroundingOutcome,
+    run_as_principal, settle_served, should_inject_session_intro, voice_mode_directive,
+    without_request_unless, GroundingOutcome,
 };
 use chrono::{TimeZone, Utc};
 use std::collections::HashMap;
@@ -829,6 +829,72 @@ fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_no
             .as_ref()
             .is_some_and(|d| d.note),
         "a compaction on the round's way leaves the reply a note"
+    );
+}
+
+#[test]
+fn a_boss_conversations_closing_row_carries_the_steps_its_turn_ran() {
+    let settled = |boss: bool, response: &str| {
+        let mut session = workforce_common::session::Session::new("desk", "u", "agent");
+        if boss {
+            session.metadata = serde_json::json!({
+                (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+            });
+        }
+        session.add_user_message(
+            &format!("{} [Notices]", crate::desk_surface::CHECK_IN),
+            None,
+        );
+        let result = workforce_agent::runner::RunResult {
+            response: response.into(),
+            total_usage: Default::default(),
+            rounds: 1,
+            tool_invocations: vec![workforce_agent::runner::ToolInvocation {
+                tool_name: "theme.propose".into(),
+                input: serde_json::json!({ "name": "Moss" }),
+                output: serde_json::Value::Null,
+                success: true,
+                policy_decision: "allow".into(),
+                duration_ms: 3,
+                denial_reason: None,
+                error: None,
+            }],
+            round_details: Vec::new(),
+            duration_ms: 0,
+            model: String::new(),
+            model_switches: Vec::new(),
+            budget_capped: false,
+            hit_round_cap: false,
+            injected_user_messages: Vec::new(),
+            gate_notice: None,
+            guard: None,
+        };
+        settle_served(
+            &mut session,
+            &result,
+            crate::agent_turn::RouteTag::Runner,
+            Default::default(),
+            None,
+        );
+        let mark = session.messages.last().unwrap().desk.clone();
+        mark.map(|m| {
+            (
+                m.note,
+                m.steps.into_iter().map(|s| s.tool).collect::<Vec<_>>(),
+            )
+        })
+    };
+    let proposed = Some((true, vec!["theme.propose".to_string()]));
+    assert_eq!(settled(true, "Here is Moss."), proposed);
+    assert_eq!(
+        settled(true, ""),
+        proposed,
+        "closing with no words, its row still carries what the turn ran"
+    );
+    assert_eq!(
+        settled(false, "Here is Moss."),
+        None,
+        "no Desk turn, no boss"
     );
 }
 
