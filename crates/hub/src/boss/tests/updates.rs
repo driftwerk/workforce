@@ -1195,6 +1195,22 @@ async fn each_notice_row_and_working_note_reaches_desk_weighed() {
             "it only read: sessions doing their work"
         );
 
+        let nudged = "Ticket 9 stopped on a question.";
+        hub.calls(
+            nudged,
+            "crew.send",
+            json!({ "session_id": "s-9", "message": "Go on with the retry budget." }),
+        )
+        .await;
+        hub.tell(&c, NoticeKind::TurnEnd, nudged).await;
+        done().await;
+        assert_eq!(marks(&hub, nudged)[0].weight, Some(Weight::Routine));
+        assert_eq!(
+            last_note().weight,
+            Some(Weight::Important),
+            "it acted, even refused"
+        );
+
         let failed = "Ticket 9's session failed: out of disk.";
         hub.tell(&c, NoticeKind::Failed, failed).await;
         done().await;

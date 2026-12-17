@@ -142,6 +142,7 @@ fn a_notice_row_is_weighed_by_its_kind_and_a_watch_by_how_it_ended() {
         NoticeKind::Delivery,
         NoticeKind::PersonElsewhere,
         NoticeKind::Handed,
+        NoticeKind::Person,
     ] {
         assert_eq!(
             weighed(kind, None, "a"),

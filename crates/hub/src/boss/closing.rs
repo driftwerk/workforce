@@ -13,10 +13,12 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use workforce_agent::runner::{RunResult, ToolInvocation};
+use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::Weight;
 use workforce_common::session::{MessageRole, Session};
 
 use super::store::{Notice, NoticeKind};
+use crate::desk_crew::conversing::{route, Call};
 
 /// The tool that tells the person a word.
 const TELL: &str = "crew.tell_person";
@@ -326,13 +328,20 @@ pub(crate) fn keep(session: &mut Session, result: &RunResult) {
 /// given a notice that matters; else it only read and kept its books, and
 /// is routine.
 pub(crate) fn note_weight(turn: &BossTurn, calls: &[ToolInvocation]) -> Weight {
-    use crate::desk_crew::conversing::{route, Call};
-    let acted = calls
-        .iter()
-        .any(|call| matches!(route(&call.tool_name, &call.input), Ok(Call::Act(..))));
+    let acted = calls.iter().any(|call| acts(&call.tool_name, &call.input));
     match acted || turn.given_important.load(Ordering::Relaxed) {
         true => Weight::Important,
         false => Weight::Routine,
+    }
+}
+
+/// Whether a call of `tool` with `input` acts: one of the boss's own tools
+/// as it routes, or any other it has whose calls don't stay with the agent
+/// ([`keeps_its_own`]), which the hub can't tell only read.
+fn acts(tool: &str, input: &serde_json::Value) -> bool {
+    match route(tool, input) {
+        Ok(call) => matches!(call, Call::Act(..)),
+        Err(_) => !super::tools::NAMES.contains(&tool) && !keeps_its_own(tool),
     }
 }
 
@@ -666,9 +675,22 @@ mod tests {
                 serde_json::json!({ "action": "list" }),
             ),
             acting("crew.watch", serde_json::json!({ "action": "list" })),
+            acting("crew.control", serde_json::json!({ "action": "?" })),
+            acting("data.query", serde_json::json!({ "sql": "select 1" })),
         ];
         let quiet = BossTurn::new("c:1".into(), &[notice(NoticeKind::TurnEnd)]);
         assert_eq!(note_weight(&quiet, &read), Weight::Routine, "it only read");
+        assert_eq!(
+            note_weight(
+                &quiet,
+                &[acting(
+                    "linear.issue_update",
+                    serde_json::json!({ "id": "t" })
+                )]
+            ),
+            Weight::Important,
+            "a tool beyond its own may have acted"
+        );
         assert_eq!(
             note_weight(
                 &quiet,
