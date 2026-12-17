@@ -322,8 +322,11 @@ mod tests {
 
         let (_, theirs) = ask(&state, "GET", &list, Some(&alice), None).await;
         assert_eq!(theirs["reminders"].as_array().unwrap().len(), 1);
-        let (_, others) = ask(&state, "GET", &list, Some(&bob), None).await;
-        assert_eq!(others["reminders"], json!([]));
+        // Bob can't reach Alice's agent, nor so any reminder with it.
+        assert_eq!(
+            ask(&state, "GET", &list, Some(&bob), None).await.0,
+            StatusCode::NOT_FOUND
+        );
         let edit = reminder("Render it", json!({"kind": "daily"}));
         assert_eq!(
             ask(&state, "PUT", &one, Some(&bob), Some(edit.clone()))
