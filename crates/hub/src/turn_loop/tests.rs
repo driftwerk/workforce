@@ -889,6 +889,13 @@ async fn a_boss_conversations_closing_row_carries_the_steps_its_turn_ran() {
         Some((true, false, proposed())),
         "closing with no words, its row still carries what the turn ran"
     );
+    let mut spoken = boss_session();
+    spoken.metadata["voice_turn"] = serde_json::json!(true);
+    assert_eq!(
+        settled_proposing(spoken, &round, ""),
+        Some((true, false, proposed())),
+        "a spoken turn closing with no words still keeps the row its card is on"
+    );
     assert_eq!(
         settled_proposing(boss_session(), "make me a theme", "Here is Moss."),
         Some((false, false, proposed())),
