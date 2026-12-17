@@ -928,7 +928,7 @@ fn jsonl_store(
 /// archives nothing.
 #[tokio::test]
 async fn a_boss_conversations_failed_turn_keeps_a_note_of_the_tools_it_ran() {
-    use workforce_common::session::{SessionMessage, SessionStore};
+    use workforce_common::session::SessionMessage;
     let dir = tempfile::tempdir().unwrap();
     let store = jsonl_store(dir.path());
     let proposed = [SessionMessage::tool(
@@ -1888,7 +1888,6 @@ async fn a_stopped_turn_keeps_its_question() {
 #[test]
 fn a_failed_room_turn_adds_no_room_message() {
     use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurn, DeskTurnContext};
-    use workforce_common::session::SessionStore;
     let dir = tempfile::tempdir().unwrap();
     let store = jsonl_store(dir.path());
     let room = uuid::Uuid::new_v4();
@@ -2068,10 +2067,8 @@ async fn a_notice_turn_archives_its_answer_once_beside_anothers_notice() {
 /// another write's that the save merged in among them.
 #[test]
 fn a_turn_learns_from_its_own_messages_when_its_save_merged() {
-    use workforce_common::session::{JsonlSessionStore, SessionStore};
     let tmp = tempfile::tempdir().unwrap();
-    let sessions: std::sync::Arc<dyn SessionStore> =
-        std::sync::Arc::new(JsonlSessionStore::new(tmp.path()).unwrap());
+    let sessions = jsonl_store(tmp.path());
     let mut turn = sessions.get_or_create("cli", "u", "agent-a").unwrap();
     let base = turn.messages.len();
     let asked = turn.add_user_message("I take my tea black", None);
@@ -2106,10 +2103,8 @@ fn a_turn_learns_from_its_own_messages_when_its_save_merged() {
 /// learned as the person's.
 #[test]
 fn a_streamed_turn_learns_from_its_question_and_answer_when_its_save_merged() {
-    use workforce_common::session::{JsonlSessionStore, SessionStore};
     let tmp = tempfile::tempdir().unwrap();
-    let sessions: std::sync::Arc<dyn SessionStore> =
-        std::sync::Arc::new(JsonlSessionStore::new(tmp.path()).unwrap());
+    let sessions = jsonl_store(tmp.path());
     let mut turn = sessions.get_or_create("cli", "u", "agent-a").unwrap();
     let base = turn.messages.len();
     let asked = turn.add_user_message("I take my tea black", None);
@@ -2805,7 +2800,7 @@ fn an_advisor_step_keeps_its_question_and_answer_with_secrets_hidden() {
 
 #[test]
 fn a_turn_that_read_the_person_s_bank_is_never_remembered() {
-    use workforce_common::session::{SessionMessage, SessionStore};
+    use workforce_common::session::SessionMessage;
     let read = |tool: &str| {
         SessionMessage::tool(
             tool,
@@ -3128,9 +3123,7 @@ async fn compacted_by_compactor(meanwhile: Meanwhile) -> (Session, usize) {
         })
     }
     let stored = tempfile::tempdir().unwrap();
-    let sessions: std::sync::Arc<dyn workforce_common::session::SessionStore> = std::sync::Arc::new(
-        workforce_common::session::JsonlSessionStore::new(stored.path()).unwrap(),
-    );
+    let sessions = jsonl_store(stored.path());
     let mut session = Session::new("web", "u", "allan");
     for i in 0..40 {
         session.add_user_message(&format!("Step {i}: {}", "word ".repeat(400)), None);
