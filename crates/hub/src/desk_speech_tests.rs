@@ -5,6 +5,16 @@ use super::*;
 use crate::serve::testing::{mock_llm_config, service_on_mock_llm};
 use crate::serve::Compose as _;
 
+const EVERY: [Unsaid; 7] = [
+    Unsaid::Unreadable,
+    Unsaid::NothingToSay,
+    Unsaid::NoModel,
+    Unsaid::Refused,
+    Unsaid::Busy,
+    Unsaid::Failed,
+    Unsaid::Silent,
+];
+
 fn voice(provider: &str, model: Option<&str>) -> DeskSpeech {
     DeskSpeech {
         provider: provider.into(),
@@ -70,25 +80,132 @@ async fn the_agents_cheap_model_says_them_again_from_at_most_the_words_said() {
     );
 }
 
-#[tokio::test]
-async fn a_model_that_says_nothing_says_nothing_aloud() {
+/// A service whose model answers every call with `status` and `body`, tried
+/// once, and the server answering for it.
+async fn answering(
+    dir: &std::path::Path,
+    status: u16,
+    body: serde_json::Value,
+) -> (Arc<AgentService>, wiremock::MockServer) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    let dir = tempfile::tempdir().unwrap();
-    let (mut config, _) = mock_llm_config(dir.path(), |_| {}).await;
-    let silent = MockServer::start().await;
+    let (mut config, _) = mock_llm_config(dir, |_| {}).await;
+    let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(&server)
+        .await;
+    config.llm.api_key = Some(server.uri());
+    config.llm.retry = Some(workforce_common::settings::RetryConfig {
+        max_retries: 0,
+        initial_backoff_ms: 1,
+        max_backoff_ms: 1,
+        retry_overloaded: false,
+        retry_rate_limited: false,
+        ..Default::default()
+    });
+    let service = AgentService::from_config(config, None).await.unwrap();
+    (service, server)
+}
+
+#[tokio::test]
+async fn a_model_that_says_nothing_says_nothing_aloud() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _model) = answering(
+        dir.path(),
+        200,
+        serde_json::json!({
             "id": "c1", "object": "chat.completion", "model": "mock",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "  "}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11}
-        })))
-        .mount(&silent)
-        .await;
-    config.llm.api_key = Some(silent.uri());
-    let service = AgentService::from_config(config, None).await.unwrap();
+        }),
+    )
+    .await;
     let spoken = aloud(&service, None, "PR merged.", &voice("kokoro", None), false).await;
-    assert!(spoken.is_err(), "{spoken:?}");
+    assert_eq!(spoken, Err(Unsaid::Silent));
+}
+
+#[tokio::test]
+async fn a_failed_model_says_why_by_what_its_provider_answered() {
+    for (status, why) in [
+        (401, Unsaid::Refused),
+        (402, Unsaid::Refused),
+        (429, Unsaid::Busy),
+        (500, Unsaid::Busy),
+        (400, Unsaid::Failed),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _model) = answering(
+            dir.path(),
+            status,
+            serde_json::json!({ "error": { "message": "sk-secret refused" } }),
+        )
+        .await;
+        let spoken = aloud(&service, None, "PR merged.", &voice("kokoro", None), false).await;
+        assert_eq!(spoken, Err(why), "{status}");
+    }
+}
+
+#[test]
+fn every_reason_has_its_own_code_and_plain_words_desk_can_show() {
+    let codes: std::collections::HashSet<_> = EVERY.iter().map(|u| u.code()).collect();
+    assert_eq!(codes.len(), EVERY.len());
+    for unsaid in EVERY {
+        let said = unsaid.said();
+        assert!(said.len() <= 200 && said.ends_with('.'), "{said}");
+        assert!(
+            !said.contains(['_', '{', '}', '`', '\n'])
+                && !said.chars().any(|c| c.is_ascii_digit())
+                && !said.to_lowercase().contains("hub"),
+            "{said}"
+        );
+        let status = unsaid.status();
+        assert!(
+            status.is_client_error() || status.is_server_error(),
+            "{status}"
+        );
+        assert!(
+            ![401, 403, 404, 408, 429].contains(&status.as_u16()),
+            "{unsaid:?} would read as another refusal: {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reason_answers_with_its_words_and_its_code() {
+    for unsaid in EVERY {
+        let response = unsaid.into_response();
+        assert_eq!(response.status(), unsaid.status());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            serde_json::json!({ "error": unsaid.said(), "code": unsaid.code() })
+        );
+    }
+}
+
+#[test]
+fn a_model_failure_is_busy_refused_or_failed_by_its_kind() {
+    use ErrorKind::*;
+    for (kind, why) in [
+        (RateLimited, Unsaid::Busy),
+        (Overloaded, Unsaid::Busy),
+        (ServerError, Unsaid::Busy),
+        (Timeout, Unsaid::Busy),
+        (FirstTokenTimeout, Unsaid::Busy),
+        (StreamStalled, Unsaid::Busy),
+        (Auth, Unsaid::Refused),
+        (Billing, Unsaid::Refused),
+        (SubscriptionUnavailable, Unsaid::Refused),
+        (ContextOverflow, Unsaid::Failed),
+        (ClientError, Unsaid::Failed),
+        (Unsupported, Unsaid::Failed),
+        (Unknown, Unsaid::Failed),
+    ] {
+        assert_eq!(Unsaid::from(kind.clone()), why, "{kind:?}");
+    }
 }

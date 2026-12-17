@@ -18,17 +18,32 @@ const SAID: &str = "Release four is out, and the safe library updates are merged
 
 /// A hub with `scout`, whose model answers every call with [`SAID`].
 async fn hub(data: &std::path::Path) -> (Arc<GatewayState>, wiremock::MockServer) {
+    hub_answering(
+        data,
+        200,
+        json!({
+            "id": "c1", "object": "chat.completion", "model": "mock",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": SAID}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        }),
+    )
+    .await
+}
+
+/// A hub with `scout`, whose model answers every call, once, with `status`
+/// and `body`.
+async fn hub_answering(
+    data: &std::path::Path,
+    status: u16,
+    body: Value,
+) -> (Arc<GatewayState>, wiremock::MockServer) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "c1", "object": "chat.completion", "model": "mock",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": SAID}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-        })))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
         .mount(&server)
         .await;
     let mut config = workforce_common::settings::WorkforceConfig::default();
@@ -37,6 +52,14 @@ async fn hub(data: &std::path::Path) -> (Arc<GatewayState>, wiremock::MockServer
     config.llm.provider = "ollama".into();
     config.llm.api_key = Some(server.uri());
     config.llm.default_model = "mock".into();
+    config.llm.retry = Some(workforce_common::settings::RetryConfig {
+        max_retries: 0,
+        initial_backoff_ms: 1,
+        max_backoff_ms: 1,
+        retry_overloaded: false,
+        retry_rate_limited: false,
+        ..Default::default()
+    });
     let scout = workforce_hub::serve::AgentService::from_config(config, None)
         .await
         .unwrap();
@@ -56,6 +79,15 @@ async fn ask(
     token: Option<&str>,
     body: Value,
 ) -> (StatusCode, Value) {
+    ask_raw(state, agent, token, body.to_string()).await
+}
+
+async fn ask_raw(
+    state: &Arc<GatewayState>,
+    agent: &str,
+    token: Option<&str>,
+    body: String,
+) -> (StatusCode, Value) {
     let request = Request::builder()
         .method("POST")
         .uri(format!("/api/desk/agents/{agent}/speech"))
@@ -66,7 +98,7 @@ async fn ask(
     };
     let (status, _, text) = send(
         router(Arc::clone(state)),
-        request.body(Body::from(body.to_string())).unwrap(),
+        request.body(Body::from(body)).unwrap(),
     )
     .await;
     (status, serde_json::from_str(&text).unwrap_or(Value::Null))
@@ -150,7 +182,7 @@ async fn nothing_is_said_for_no_words_no_agent_or_no_one() {
         (status, body),
         (
             StatusCode::BAD_REQUEST,
-            json!({ "error": "nothing_to_say" })
+            json!({ "error": "There's nothing to say aloud.", "code": "nothing_to_say" })
         )
     );
     let (status, _) = ask(&state, "nobody", Some(GATEWAY_TOKEN), words("Hi.")).await;
@@ -158,4 +190,79 @@ async fn nothing_is_said_for_no_words_no_agent_or_no_one() {
     let (status, _) = ask(&state, "scout", None, words("Hi.")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(asked_to_say(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_request_it_cant_read_is_refused_as_such_after_who_asked() {
+    let data = tempfile::tempdir().unwrap();
+    let (state, server) = hub(data.path()).await;
+    for body in [
+        json!({ "text": "Hi." }).to_string(),
+        json!({ "text": 4, "voice": { "provider": "kokoro" } }).to_string(),
+        "not json".to_string(),
+    ] {
+        let (status, refused) = ask_raw(&state, "scout", Some(GATEWAY_TOKEN), body.clone()).await;
+        assert_eq!(
+            (status, refused),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "The request to say it aloud couldn't be read.",
+                    "code": "bad_request"
+                })
+            ),
+            "{body}"
+        );
+        let (status, _) = ask_raw(&state, "scout", None, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(asked_to_say(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_model_that_fails_says_why_without_its_providers_words() {
+    for (answer, status, code) in [
+        (401, StatusCode::BAD_GATEWAY, "model_refused"),
+        (429, StatusCode::SERVICE_UNAVAILABLE, "model_busy"),
+        (400, StatusCode::BAD_GATEWAY, "model_failed"),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let (state, _model) = hub_answering(
+            data.path(),
+            answer,
+            json!({ "error": { "message": "key sk-live-secret refused for mock" } }),
+        )
+        .await;
+        let (got, body) = ask(&state, "scout", Some(GATEWAY_TOKEN), words("Hi.")).await;
+        assert_eq!(
+            (got, body["code"].as_str()),
+            (status, Some(code)),
+            "{answer}: {body}"
+        );
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.is_empty(), "{answer}");
+        assert!(!body.to_string().contains("sk-live-secret"), "{body}");
+        assert!(!body.to_string().contains("mock"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_says_nothing_is_said_to_have_nothing_to_say() {
+    let data = tempfile::tempdir().unwrap();
+    let (state, _model) = hub_answering(
+        data.path(),
+        200,
+        json!({
+            "id": "c1", "object": "chat.completion", "model": "mock",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": " "}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11}
+        }),
+    )
+    .await;
+    let (status, body) = ask(&state, "scout", Some(GATEWAY_TOKEN), words("Hi.")).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("said_nothing")),
+        "{body}"
+    );
 }

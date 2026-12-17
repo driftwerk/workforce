@@ -8,14 +8,15 @@
 
 use std::sync::Arc;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use eyre::{eyre, Result};
 use serde::Deserialize;
 use serde_json::json;
+use workforce_agent::llm::failover::{classify_error, ErrorKind};
 use workforce_agent::llm::provider::with_reasoning_suppressed;
 use workforce_agent::llm::types::LlmMessage;
 use workforce_agent::runner::with_served_log;
@@ -53,6 +54,94 @@ pub(crate) fn system(voice: &DeskSpeech, brief: bool) -> String {
     }
 }
 
+/// Why an agent's words weren't written to be heard: a stable `code` for
+/// Desk, and a reason in the person's words that never carries the
+/// provider's own text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unsaid {
+    /// The request isn't one this route reads.
+    Unreadable,
+    /// The text to say is blank.
+    NothingToSay,
+    /// No plan or provider runs the agent's cheap model for the person.
+    NoModel,
+    /// The model's provider refused its login, key or billing.
+    Refused,
+    /// The model is rate limited, overloaded or didn't answer in time.
+    Busy,
+    /// The model failed otherwise.
+    Failed,
+    /// The model answered with nothing to say.
+    Silent,
+}
+
+impl Unsaid {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Unreadable => "bad_request",
+            Self::NothingToSay => "nothing_to_say",
+            Self::NoModel => "no_model",
+            Self::Refused => "model_refused",
+            Self::Busy => "model_busy",
+            Self::Failed => "model_failed",
+            Self::Silent => "said_nothing",
+        }
+    }
+
+    pub(crate) const fn status(self) -> StatusCode {
+        match self {
+            Self::Unreadable | Self::NothingToSay => StatusCode::BAD_REQUEST,
+            Self::NoModel => StatusCode::CONFLICT,
+            Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Refused | Self::Failed | Self::Silent => StatusCode::BAD_GATEWAY,
+        }
+    }
+
+    pub(crate) const fn said(self) -> &'static str {
+        match self {
+            Self::Unreadable => "The request to say it aloud couldn't be read.",
+            Self::NothingToSay => "There's nothing to say aloud.",
+            Self::NoModel => "No plan or provider you can use runs this agent's model.",
+            Self::Refused => {
+                "The provider of this agent's model refused its sign-in, key or billing."
+            }
+            Self::Busy => "This agent's model is busy or didn't answer in time. Try again shortly.",
+            Self::Failed => "This agent's model failed while writing it.",
+            Self::Silent => "This agent's model wrote nothing to say.",
+        }
+    }
+}
+
+impl From<ErrorKind> for Unsaid {
+    fn from(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::RateLimited
+            | ErrorKind::Overloaded
+            | ErrorKind::ServerError
+            | ErrorKind::Timeout
+            | ErrorKind::FirstTokenTimeout
+            | ErrorKind::StreamStalled => Self::Busy,
+            ErrorKind::Auth | ErrorKind::Billing | ErrorKind::SubscriptionUnavailable => {
+                Self::Refused
+            }
+            ErrorKind::ContextOverflow
+            | ErrorKind::ClientError
+            | ErrorKind::Unsupported
+            | ErrorKind::Unknown => Self::Failed,
+        }
+    }
+}
+
+impl IntoResponse for Unsaid {
+    fn into_response(self) -> Response {
+        (
+            self.status(),
+            Json(json!({ "error": self.said(), "code": self.code() })),
+        )
+            .into_response()
+    }
+}
+
 /// `text`, `service`'s words to the person `person`, as `voice` is to say
 /// them, in brief when `brief`, written on `person`'s plan.
 pub(crate) async fn aloud(
@@ -61,7 +150,7 @@ pub(crate) async fn aloud(
     text: &str,
     voice: &DeskSpeech,
     brief: bool,
-) -> Result<String> {
+) -> Result<String, Unsaid> {
     let model = crate::turn_loop::cheap_model(service);
     let system = system(voice, brief);
     let messages = [LlmMessage::user(
@@ -79,8 +168,17 @@ pub(crate) async fn aloud(
     let (response, served) = service
         .in_background(&principal, Route::Model(Some(&model)), call)
         .await
-        .ok_or_else(|| eyre!("no plan or provider runs {model} for them"))?;
-    let response = response?;
+        .ok_or(Unsaid::NoModel)?;
+    let response = response.map_err(|e| {
+        let error = format!("{e:#}");
+        tracing::warn!(
+            agent = %service.agent_id,
+            %model,
+            %error,
+            "an agent's words couldn't be written to be said aloud"
+        );
+        Unsaid::from(classify_error(&error))
+    })?;
     service.cost_tracker.record(CostEntry {
         task_type: Some("desk_speech"),
         identity_id: person,
@@ -97,7 +195,7 @@ pub(crate) async fn aloud(
         .all_text()
         .map(|said| said.trim().to_string())
         .filter(|said| !said.is_empty())
-        .ok_or_else(|| eyre!("the model said nothing"))
+        .ok_or(Unsaid::Silent)
 }
 
 #[derive(Deserialize)]
@@ -109,39 +207,43 @@ struct ToSay {
     brief: bool,
 }
 
-fn refusal(status: StatusCode, error: &str) -> Response {
-    (status, Json(json!({ "error": error }))).into_response()
-}
-
 async fn speech(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Query(q): Query<WsQuery>,
     Path(agent): Path<String>,
-    Json(asked): Json<ToSay>,
+    asked: Result<Json<ToSay>, JsonRejection>,
 ) -> Response {
     let (service, caller) =
         match authorise_agent_reader(&state, &headers, q.token.as_deref(), &agent).await {
             Ok(found) => found,
             Err(refused) => return refused.into_response(),
         };
-    let text = asked.text.trim();
-    if text.is_empty() {
-        return refusal(StatusCode::BAD_REQUEST, "nothing_to_say");
-    }
-    match aloud(
-        &service,
-        caller.identity_id.as_deref(),
-        text,
-        &asked.voice,
-        asked.brief,
-    )
-    .await
-    {
+    let said = match asked {
+        Ok(Json(asked)) => match asked.text.trim() {
+            "" => Err(Unsaid::NothingToSay),
+            text => {
+                aloud(
+                    &service,
+                    caller.identity_id.as_deref(),
+                    text,
+                    &asked.voice,
+                    asked.brief,
+                )
+                .await
+            }
+        },
+        Err(_) => Err(Unsaid::Unreadable),
+    };
+    match said {
         Ok(speech) => Json(json!({ "speech": speech })).into_response(),
-        Err(e) => {
-            tracing::warn!(agent, error = %format!("{e:#}"), "an agent's words couldn't be written to be said aloud");
-            refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+        Err(unsaid) => {
+            tracing::warn!(
+                agent,
+                code = unsaid.code(),
+                "an agent's words weren't written to be said aloud"
+            );
+            unsaid.into_response()
         }
     }
 }
