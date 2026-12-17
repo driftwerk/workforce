@@ -207,18 +207,53 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
 
-    /// An agent with a scheduler, as a hub serves one.
-    async fn agent() -> Arc<AgentService> {
+    /// A hub serving an agent of Alice's, with a scheduler, and Alice and
+    /// Bob as members: what signs each in, and who Alice is.
+    async fn hub() -> (Arc<AgentService>, Arc<GatewayState>, String, [String; 2]) {
+        use workforce_identity::store::IdentityStore;
+        use workforce_identity::types::{Identity, IdentityRole};
+        let people = ["Alice", "Bob"].map(|name| Identity::new(name, IdentityRole::Member));
+        let alice_id = people[0].id.to_string();
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = workforce_common::settings::WorkforceConfig::default();
         cfg.hub.data_dir = tmp.path().to_string_lossy().to_string();
         cfg.memory.db_path = tmp.path().join("memory.db").to_string_lossy().into_owned();
         cfg.llm.api_key = Some("test-key".into());
+        cfg.agents = vec![workforce_common::settings::AgentConfig {
+            id: "scout".into(),
+            owner_id: Some(alice_id.clone()),
+            ..Default::default()
+        }];
         std::mem::forget(tmp);
-        AgentService::from_config_with_scheduler(cfg, None)
+        let service = AgentService::from_config_with_scheduler(cfg, None)
             .await
             .unwrap()
-            .0
+            .0;
+        let fixture = crate::remote_mcp::testing::fixture(false);
+        let jwt = crate::jwt::JwtConfig::new("a-test-secret-of-at-least-32-bytes!!".into(), 3600)
+            .unwrap();
+        let tokens = people.map(|person| {
+            fixture.identities.create(&person).unwrap();
+            crate::jwt::generate_token_with_identity(
+                &jwt,
+                &person.display_name,
+                person.role,
+                Some(person.id.to_string()),
+            )
+            .unwrap()
+        });
+        let agent = service.agent_id.to_string();
+        let state = Arc::new(GatewayState {
+            registry: Arc::new(crate::agent_registry::AgentRegistry::from_parts(
+                [(agent.clone(), Arc::clone(&service))].into(),
+                agent,
+            )),
+            jwt_config: Some(jwt),
+            ..Arc::try_unwrap(fixture.state)
+                .ok()
+                .expect("the fixture's only handle")
+        });
+        (service, state, alice_id, tokens)
     }
 
     async fn ask(
@@ -263,9 +298,7 @@ mod tests {
     /// follow a job there is none of.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_person_keeps_their_own_reminders_with_an_agent() {
-        let service = agent().await;
-        let (state, [(alice_id, alice), (_, bob)]) =
-            crate::desk_attachments::tests::gateway(&service);
+        let (service, state, alice_id, [alice, bob]) = hub().await;
         let list = format!("/api/agents/{}/reminders", service.agent_id);
 
         let (status, made) = ask(
