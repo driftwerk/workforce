@@ -1668,14 +1668,16 @@ impl Scheduler {
         // Before the leader gate, so follower API reads stay fresh too.
         self.refresh_from_shared_store().await;
 
+        // Before the leader gate too: a job run by hand on this instance
+        // sets off its followers through the shared store, for the leader.
+        self.take_finished().await;
+
         // In multi-instance mode, only the leader executes jobs.
         if let Some(flag) = self.leader.get() {
             if !flag.load(Ordering::Relaxed) {
                 return;
             }
         }
-
-        self.take_finished().await;
 
         let holding = self
             .jobs
@@ -7673,5 +7675,109 @@ mod tests {
         announce_finished(&armed);
         let heard = sched.finished.lock().unwrap().try_recv();
         assert!(!matches!(heard, Ok(id) if id == armed.id));
+    }
+
+    /// A reminder made in Desk goes off into the person's Desk DM with the
+    /// agent, not Slack, and is then done.
+    #[tokio::test]
+    async fn a_desk_reminder_goes_off_into_the_persons_dm() {
+        let sched = test_scheduler().await;
+        sched.set_ready();
+        let slack = crate::serve::testing::SentToSlack::on(&sched.service()).await;
+        let job = sched
+            .add_reminder(
+                "user-A",
+                desk_reminder(
+                    "Render",
+                    &next_year("09:00"),
+                    serde_json::json!({"kind": "once"}),
+                ),
+            )
+            .await
+            .unwrap();
+        sched.jobs.write().await[0].next_run = Some(Utc::now() - chrono::Duration::seconds(1));
+
+        sched.tick().await;
+
+        let dm = sched
+            .service()
+            .sessions
+            .find(DESK_CHANNEL, "user-A")
+            .unwrap()
+            .expect("the person's DM with the agent");
+        let said = dm.messages.last().unwrap();
+        assert_eq!(said.content, "\u{1f514} Reminder: Render\nA note.");
+        assert_eq!(
+            said.desk.clone().unwrap().delivery,
+            Some(DeliveryKind::Reminder)
+        );
+        assert!(slack.sent().is_empty(), "nothing went to Slack");
+        let done = sched.get_job(&job.id).await.unwrap();
+        assert!(!done.enabled && done.run_count == 1);
+    }
+
+    /// A reminder that follows a job goes off into the person's DM each time
+    /// the job's run ends on another agent's scheduler, and keeps waiting
+    /// between them.
+    #[tokio::test]
+    async fn a_follower_goes_off_each_time_the_job_it_follows_ends() {
+        let sched = test_scheduler().await;
+        let elsewhere = test_scheduler().await;
+        sched.set_ready();
+        elsewhere.set_ready();
+        let watched = elsewhere
+            .add_job(
+                "sweep",
+                Schedule::Cron {
+                    expr: "0 3 * * *".to_string(),
+                    tz: None,
+                },
+                JobPayload::MonitorSweep,
+            )
+            .await
+            .unwrap();
+        let follower = sched
+            .add_reminder(
+                "user-A",
+                desk_reminder(
+                    "Check it",
+                    &next_year("09:00"),
+                    serde_json::json!({"kind": "after_job", "job": watched}),
+                ),
+            )
+            .await
+            .unwrap();
+
+        for runs in 1..=2u64 {
+            sched.tick().await;
+            assert_eq!(
+                sched.get_job(&follower.id).await.unwrap().run_count,
+                runs - 1,
+                "waits for the job"
+            );
+            elsewhere.jobs.write().await[0].next_run =
+                Some(Utc::now() - chrono::Duration::seconds(1));
+            elsewhere.tick().await;
+            sched.tick().await;
+            let after = sched.get_job(&follower.id).await.unwrap();
+            assert_eq!(after.run_count, runs, "went off as the job ended");
+            assert!(
+                after.enabled && after.next_run.is_none(),
+                "still following, with no time of its own"
+            );
+        }
+        let dm = sched
+            .service()
+            .sessions
+            .find(DESK_CHANNEL, "user-A")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dm.messages
+                .iter()
+                .filter(|m| m.content.starts_with("\u{1f514} Reminder: Check it"))
+                .count(),
+            2
+        );
     }
 }
