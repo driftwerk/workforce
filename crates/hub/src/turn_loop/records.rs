@@ -266,9 +266,10 @@ pub(crate) fn answers_boss_round(session: &Session) -> bool {
             .is_some_and(check_in)
 }
 
-/// What a live Desk turn's `invocations` leave on the answer it just saved
-/// in `session`: the files they delivered, so a Desk that missed them live
-/// reads them with it, and the tools they ran, as steps.
+/// What a live Desk turn's `invocations`, or a boss conversation's, leave
+/// on the answer it just saved in `session`: the files they delivered, so a
+/// Desk that missed them live reads them with it, and the tools they ran,
+/// as steps.
 pub(crate) fn carry_turn(
     session: &mut Session,
     invocations: &[workforce_agent::runner::ToolInvocation],
@@ -406,7 +407,7 @@ pub(crate) fn settle_served(
         add_redacted_assistant_message(session, &result.response, desk);
         crate::boss::closing::keep(session, result);
     }
-    if desk.is_some() {
+    if desk.is_some() || session.is_boss_conversation() {
         carry_turn(session, &result.tool_invocations);
     }
     if !route.is_cli() {
@@ -569,9 +570,11 @@ pub(crate) struct FailedTurn<'a> {
 /// archive, so the conversation still reads them after a restart. A DM
 /// turn's failure is archived too, as the agent's row marked failed,
 /// pointing at the message the turn was asked with and carrying the tools it
-/// ran. That row is for the person's DM alone: it never enters the
-/// transcript the model replays, and a room's turn leaves none, since what a
-/// room's conversation keeps is posted to the room as the agent's reply.
+/// ran, and a boss conversation's, when it ran any, as a working note
+/// carrying them ([`failed_note`]). Either row is for the person's DM alone:
+/// it never enters the transcript the model replays, and a room's turn
+/// leaves none, since what a room's conversation keeps is posted to the room
+/// as the agent's reply.
 pub(crate) fn keep_failed_turn(
     sessions: &Arc<dyn workforce_common::session::SessionStore>,
     session: &mut Session,
@@ -606,15 +609,18 @@ pub(crate) fn keep_failed_turn(
             tracing::warn!(error = %e, "Failed to archive a failed turn's message");
         }
     }
-    let Some(desk) = turn.desk.filter(|desk| {
-        matches!(
+    let failure = match turn.desk {
+        Some(desk) => matches!(
             desk.turn.place,
             workforce_common::channels::desk::DeskPlace::Dm { .. }
         )
-    }) else {
+        .then(|| failure_row(desk, turn.error, turn.ran)),
+        None if session.is_boss_conversation() => failed_note(turn.ran),
+        None => None,
+    };
+    let Some(failure) = failure else {
         return;
     };
-    let failure = failure_row(desk, turn.error, turn.ran);
     if let Err(e) = sessions.append_to_archive(&session.id, &failure) {
         tracing::warn!(error = %e, "Failed to archive a turn's failure");
     }
@@ -628,8 +634,46 @@ pub(crate) fn failure_row(
     error: &str,
     ran: &[workforce_common::session::SessionMessage],
 ) -> workforce_common::session::SessionMessage {
-    let steps = ran
-        .iter()
+    archive_row(
+        workforce_common::redact::redact_secrets(error),
+        workforce_common::channels::desk::DeskMark {
+            in_reply_to: desk.turn.message,
+            steps: steps_ran(ran),
+            failed: true,
+            ..desk.turn.place.mark()
+        },
+    )
+}
+
+/// The archive row a boss conversation's failed turn leaves when it ran
+/// tools: a working note saying nothing, with them as its steps, so the
+/// cards they left stay in its DM, weighed important as something went
+/// wrong. Its error is never shown: the boss's runner says in words when its
+/// turns keep failing.
+pub(crate) fn failed_note(
+    ran: &[workforce_common::session::SessionMessage],
+) -> Option<workforce_common::session::SessionMessage> {
+    let steps = steps_ran(ran);
+    (!steps.is_empty()).then(|| {
+        archive_row(
+            String::new(),
+            workforce_common::channels::desk::DeskMark {
+                note: true,
+                turn: crate::boss::hands::boss_turn().map(|turn| turn.id().to_string()),
+                steps,
+                weight: Some(workforce_common::channels::desk::Weight::Important),
+                ..Default::default()
+            },
+        )
+    })
+}
+
+/// The steps the tool rows `ran` make, the first
+/// [`workforce_common::channels::desk::MAX_STEPS`] of them.
+fn steps_ran(
+    ran: &[workforce_common::session::SessionMessage],
+) -> Vec<workforce_common::channels::desk::DeskStep> {
+    ran.iter()
         .filter_map(|row| {
             workforce_common::session::message_to_transcript_entry("", row).tool_metadata
         })
@@ -641,11 +685,18 @@ pub(crate) fn failure_row(
                 tool.duration_ms,
             )
         })
-        .collect();
+        .collect()
+}
+
+/// An agent's row for the person's DM alone, saying `content`, marked `mark`.
+fn archive_row(
+    content: String,
+    mark: workforce_common::channels::desk::DeskMark,
+) -> workforce_common::session::SessionMessage {
     workforce_common::session::SessionMessage {
         id: uuid::Uuid::new_v4().to_string(),
         role: workforce_common::session::MessageRole::Assistant,
-        content: workforce_common::redact::redact_secrets(error),
+        content,
         tool_data: None,
         timestamp: chrono::Utc::now(),
         tokens: 0,
@@ -653,11 +704,6 @@ pub(crate) fn failure_row(
         attachments: None,
         trust_level: None,
         actor: None,
-        desk: Some(workforce_common::channels::desk::DeskMark {
-            in_reply_to: desk.turn.message,
-            steps,
-            failed: true,
-            ..desk.turn.place.mark()
-        }),
+        desk: Some(mark),
     }
 }
