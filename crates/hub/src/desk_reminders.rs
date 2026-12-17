@@ -199,3 +199,140 @@ async fn remove(
     scheduler.remove_job(&id).await;
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::{AgentService, Compose as _};
+    use axum::body::Body;
+    use axum::http::Request;
+
+    /// An agent with a scheduler, as a hub serves one.
+    async fn agent() -> Arc<AgentService> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = workforce_common::settings::WorkforceConfig::default();
+        cfg.hub.data_dir = tmp.path().to_string_lossy().to_string();
+        cfg.memory.db_path = tmp.path().join("memory.db").to_string_lossy().into_owned();
+        cfg.llm.api_key = Some("test-key".into());
+        std::mem::forget(tmp);
+        AgentService::from_config_with_scheduler(cfg, None)
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn ask(
+        state: &Arc<GatewayState>,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())),
+            None => request.body(Body::empty()),
+        }
+        .unwrap();
+        let (status, _, bytes) = crate::desk_attachments::tests::call(state, request).await;
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn reminder(title: &str, repeat: Value) -> Value {
+        json!({
+            "title": title,
+            "note": "A note.",
+            "starts": format!("{}-06-01T09:00:00", chrono::Datelike::year(&chrono::Utc::now()) + 1),
+            "timezone": "Europe/London",
+            "early_minutes": 5,
+            "repeat": repeat,
+            "alarm": {"position": "center"},
+        })
+    }
+
+    /// A person makes, lists, edits and deletes their own reminders with an
+    /// agent; another person neither sees nor changes them, and one can't
+    /// follow a job there is none of.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_person_keeps_their_own_reminders_with_an_agent() {
+        let service = agent().await;
+        let (state, [(alice_id, alice), (_, bob)]) =
+            crate::desk_attachments::tests::gateway(&service);
+        let list = format!("/api/agents/{}/reminders", service.agent_id);
+
+        let (status, made) = ask(
+            &state,
+            "POST",
+            &list,
+            Some(&alice),
+            Some(reminder("Render", json!({"kind": "weekly"}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let made = &made["reminder"];
+        let id = made["id"].as_str().unwrap().to_string();
+        assert_eq!(made["owner"], json!(alice_id));
+        assert_eq!(made["is_reminder"], json!(true));
+        assert_eq!(made["reminder"]["early_minutes"], json!(5));
+        assert_eq!(made["reminder"]["repeat"], json!({"kind": "weekly"}));
+        assert_eq!(made["alarm"], json!({"position": "center"}));
+        assert_eq!(made["message"], json!("Render\nA note."));
+        let one = format!("{list}/{id}");
+
+        let (_, theirs) = ask(&state, "GET", &list, Some(&alice), None).await;
+        assert_eq!(theirs["reminders"].as_array().unwrap().len(), 1);
+        let (_, others) = ask(&state, "GET", &list, Some(&bob), None).await;
+        assert_eq!(others["reminders"], json!([]));
+        let edit = reminder("Render it", json!({"kind": "daily"}));
+        assert_eq!(
+            ask(&state, "PUT", &one, Some(&bob), Some(edit.clone()))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ask(&state, "DELETE", &one, Some(&bob), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ask(&state, "GET", &list, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let (status, edited) = ask(&state, "PUT", &one, Some(&alice), Some(edit)).await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        assert_eq!(edited["reminder"]["name"], json!("Render it"));
+        assert_eq!(
+            edited["reminder"]["reminder"]["repeat"],
+            json!({"kind": "daily"})
+        );
+
+        let nowhere = reminder("Check", json!({"kind": "after_job", "job": "no-such-job"}));
+        assert_eq!(
+            ask(&state, "POST", &list, Some(&alice), Some(nowhere))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let mut late = reminder("Late", json!({"kind": "once"}));
+        late["starts"] = json!("2020-01-01T09:00:00");
+        let (status, refusal) = ask(&state, "POST", &list, Some(&alice), Some(late)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(refusal["error"].as_str().unwrap().contains("passed"));
+
+        assert_eq!(
+            ask(&state, "DELETE", &one, Some(&alice), None).await.0,
+            StatusCode::OK
+        );
+        let (_, gone) = ask(&state, "GET", &list, Some(&alice), None).await;
+        assert_eq!(gone["reminders"], json!([]));
+    }
+}
