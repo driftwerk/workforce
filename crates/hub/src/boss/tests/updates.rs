@@ -542,8 +542,14 @@ async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_sessi
         let late = left_late(&kept, &c).await;
 
         swept_twice(&hub).await;
-        let told = store.roundup_at(c.id, &late).await.unwrap().unwrap();
-        assert_eq!(told.state, RoundupState::Told);
+        let told = eventually("posted, by whichever replica claimed it", async || {
+            store
+                .roundup_at(c.id, &late)
+                .await
+                .unwrap()
+                .filter(|r| r.state == RoundupState::Told)
+        })
+        .await;
         assert!(!told.by_boss, "plainly, by the hub");
         let shards = "A session finished a turn: Rebuilt the shard map.";
         let posted = rows(&hub, shards);
