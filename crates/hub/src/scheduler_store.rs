@@ -210,6 +210,7 @@ mod tests {
             plan_resumed_at: None,
             plan_hourly_limit: None,
             alarm: Default::default(),
+            reminder: None,
         }
     }
 

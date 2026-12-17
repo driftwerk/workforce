@@ -40,6 +40,7 @@ pub mod playbooks;
 pub mod pools;
 pub mod profile;
 pub mod recipients;
+pub mod reminders;
 pub mod resolved_config;
 pub mod resource_audit;
 pub mod roles;

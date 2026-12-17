@@ -465,6 +465,19 @@ pub trait SchedulerHost: Send + Sync {
         edit: JobEdit,
         editor: &str,
     ) -> Result<Option<ScheduledJob>, EditRefused>;
+    /// Add `reminder` for `owner`, ringing in their Desk DM with this agent.
+    async fn add_reminder(
+        &self,
+        owner: &str,
+        reminder: crate::hub_core::reminders::Reminder,
+    ) -> Result<ScheduledJob, String>;
+    /// Set the reminder `job_id` to `reminder`; None when there is none.
+    async fn edit_reminder(
+        &self,
+        job_id: &str,
+        reminder: crate::hub_core::reminders::Reminder,
+        editor: &str,
+    ) -> Result<Option<ScheduledJob>, String>;
     async fn remove_job(&self, job_id: &str) -> bool;
     async fn remove_workflow_start_jobs(&self) -> usize;
     async fn run_job_now(&self, job_id: &str) -> Option<JobRunRecord>;
