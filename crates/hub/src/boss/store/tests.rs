@@ -632,14 +632,25 @@ pub(super) async fn watches(store: &dyn BossStore) {
     assert!(polled[0].polled_at.is_some());
 
     assert!(store
-        .end_watch(due.id, "green", &notice(other, NoticeKind::WatchEnd, "w"))
+        .end_watch(
+            due.id,
+            "green",
+            true,
+            &notice(other, NoticeKind::WatchEnd, "w")
+        )
         .await
         .is_err());
     let ended = notice(c, NoticeKind::WatchEnd, "watch-end");
-    let seq = store.end_watch(due.id, "green", &ended).await.unwrap();
+    let seq = store
+        .end_watch(due.id, "green", true, &ended)
+        .await
+        .unwrap();
     assert!(seq.is_some());
     assert_eq!(
-        store.end_watch(due.id, "green", &ended).await.unwrap(),
+        store
+            .end_watch(due.id, "green", true, &ended)
+            .await
+            .unwrap(),
         None,
         "told once"
     );
@@ -650,6 +661,7 @@ pub(super) async fn watches(store: &dyn BossStore) {
     let recorded = store.pending(c, 40).await.unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!((Some(recorded[0].seq), &recorded[0].notice), (seq, &ended));
+    assert_eq!(recorded[0].ended_well, Some(true), "kept with its notice");
     assert_eq!(store.prune(Utc::now() - minutes(1)).await.unwrap(), 0);
     assert_eq!(
         store.prune(Utc::now() + minutes(1)).await.unwrap(),
@@ -2435,7 +2447,7 @@ mod postgres {
                 move |store, round| {
                     let w = ends[round].id;
                     let told = notice(c, NoticeKind::WatchEnd, &format!("end-{round}"));
-                    async move { store.end_watch(w, "green", &told).await.unwrap() }
+                    async move { store.end_watch(w, "green", true, &told).await.unwrap() }
                 }
             })
             .await;
@@ -2478,7 +2490,7 @@ mod postgres {
                 assert!(once_each(std::slice::from_ref(&opened)), "round {round}");
                 for w in opened.iter().flatten() {
                     let told = notice(c, NoticeKind::WatchEnd, &w.id.to_string());
-                    a.end_watch(w.id, "done", &told).await.unwrap();
+                    a.end_watch(w.id, "done", true, &told).await.unwrap();
                 }
             }
         })

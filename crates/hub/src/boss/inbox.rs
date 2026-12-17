@@ -115,6 +115,7 @@ mod tests {
             note: None,
             waited_at: None,
             wait_claimed_at: None,
+            ended_well: None,
         }
     }
 

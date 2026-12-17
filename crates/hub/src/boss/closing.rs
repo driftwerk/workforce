@@ -7,14 +7,18 @@
 //! closed with nothing to say left them unanswered, which its runner sees
 //! to.
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use workforce_agent::runner::{RunResult, ToolInvocation};
+use workforce_agent::security::monitor::keeps_its_own;
+use workforce_common::channels::desk::Weight;
 use workforce_common::session::{MessageRole, Session};
 
 use super::store::{Notice, NoticeKind};
+use crate::desk_crew::conversing::{route, Call};
 
 /// The tool that tells the person a word.
 const TELL: &str = "crew.tell_person";
@@ -40,6 +44,8 @@ pub(crate) struct BossTurn {
     thread: Mutex<Option<String>>,
     /// When they said the words it was given last.
     heard_at: Mutex<Option<DateTime<Utc>>>,
+    /// Whether it was given a notice that matters ([`super::dm::weight`]).
+    given_important: AtomicBool,
 }
 
 impl BossTurn {
@@ -47,6 +53,7 @@ impl BossTurn {
     pub(crate) fn new(id: String, given: &[Notice]) -> Arc<Self> {
         let turn = Self::opened(id, carries_person(given));
         turn.heard_in(given);
+        turn.weighed(given);
         turn
     }
 
@@ -59,6 +66,7 @@ impl BossTurn {
             person_follow_ups: Mutex::default(),
             thread: Mutex::default(),
             heard_at: Mutex::default(),
+            given_important: AtomicBool::default(),
         })
     }
 
@@ -72,6 +80,7 @@ impl BossTurn {
             person_follow_ups: Mutex::default(),
             thread: Mutex::new(unanswered.thread()),
             heard_at: Mutex::new(unanswered.heard_at()),
+            given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
         })
     }
 
@@ -103,6 +112,17 @@ impl BossTurn {
                 .insert(external_id.to_string());
         }
         self.heard_in(given);
+        self.weighed(given);
+    }
+
+    /// Notes whether `given`, given to it, carries a notice that matters.
+    fn weighed(&self, given: &[Notice]) {
+        if given
+            .iter()
+            .any(|n| super::dm::weight(n) == Weight::Important)
+        {
+            self.given_important.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Answers the person where the last of their words in `given` were
@@ -278,20 +298,50 @@ fn words(text: &str) -> String {
 /// Keeps the closing words of the turn in scope that `result` left, just
 /// saved last in `session` as a working note, as its told answer instead
 /// when they answer the person: one row, never a note beside it. Words
-/// answering them in a thread of the DM stay a note here, told in it.
+/// answering them in a thread of the DM stay a note here, told in it. A
+/// note it stays is weighed ([`note_weight`]).
 pub(crate) fn keep(session: &mut Session, result: &RunResult) {
-    let told = super::hands::boss_turn()
-        .is_some_and(|turn| turn.closing(result) == Closing::Told && turn.thread().is_none());
-    let mark = session
+    let Some(turn) = super::hands::boss_turn() else {
+        return;
+    };
+    let Some(mark) = session
         .messages
         .last_mut()
-        .filter(|m| told && m.role == MessageRole::Assistant)
+        .filter(|m| m.role == MessageRole::Assistant)
         .and_then(|m| m.desk.as_mut())
-        .filter(|mark| mark.note);
-    if let Some(mark) = mark {
-        mark.note = false;
-        mark.told = true;
-        mark.notify = Some(true);
+        .filter(|mark| mark.note)
+    else {
+        return;
+    };
+    match turn.closing(result) == Closing::Told && turn.thread().is_none() {
+        true => {
+            mark.note = false;
+            mark.told = true;
+            mark.notify = Some(true);
+        }
+        false => mark.weight = Some(note_weight(&turn, &result.tool_invocations)),
+    }
+}
+
+/// How much the working note of `turn`, which made `calls`, matters: it
+/// acted (whether what it did ran, was refused or waits as a card), or was
+/// given a notice that matters; else it only read and kept its books, and
+/// is routine.
+pub(crate) fn note_weight(turn: &BossTurn, calls: &[ToolInvocation]) -> Weight {
+    let acted = calls.iter().any(|call| acts(&call.tool_name, &call.input));
+    match acted || turn.given_important.load(Ordering::Relaxed) {
+        true => Weight::Important,
+        false => Weight::Routine,
+    }
+}
+
+/// Whether a call of `tool` with `input` acts: one of the boss's own tools
+/// as it routes, or any other it has whose calls don't stay with the agent
+/// ([`keeps_its_own`]), which the hub can't tell only read.
+fn acts(tool: &str, input: &serde_json::Value) -> bool {
+    match route(tool, input) {
+        Ok(call) => matches!(call, Call::Act(..)),
+        Err(_) => !super::tools::NAMES.contains(&tool) && !keeps_its_own(tool),
     }
 }
 
@@ -326,6 +376,7 @@ mod tests {
             note: None,
             waited_at: None,
             wait_claimed_at: None,
+            ended_well: None,
         }
     }
 
@@ -610,6 +661,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_note_matters_when_its_turn_acted_or_was_given_what_matters() {
+        let acting = |tool: &str, input: serde_json::Value| ToolInvocation {
+            input,
+            ..call(tool, false)
+        };
+        let read = [
+            acting("crew.sessions", serde_json::json!({})),
+            acting("crew.read", serde_json::json!({ "session_id": "s" })),
+            acting(
+                super::super::work::NAME,
+                serde_json::json!({ "action": "list" }),
+            ),
+            acting("crew.watch", serde_json::json!({ "action": "list" })),
+            acting("crew.control", serde_json::json!({ "action": "?" })),
+            acting("data.query", serde_json::json!({ "sql": "select 1" })),
+        ];
+        let quiet = BossTurn::new("c:1".into(), &[notice(NoticeKind::TurnEnd)]);
+        assert_eq!(note_weight(&quiet, &read), Weight::Routine, "it only read");
+        assert_eq!(
+            note_weight(
+                &quiet,
+                &[acting(
+                    "linear.issue_update",
+                    serde_json::json!({ "id": "t" })
+                )]
+            ),
+            Weight::Important,
+            "a tool beyond its own may have acted"
+        );
+        assert_eq!(
+            note_weight(
+                &quiet,
+                &[acting(
+                    "crew.send",
+                    serde_json::json!({ "session_id": "s", "message": "go on" })
+                )]
+            ),
+            Weight::Important,
+            "it acted, even refused"
+        );
+        let failed = BossTurn::new("c:1".into(), &[notice(NoticeKind::Failed)]);
+        assert_eq!(
+            note_weight(&failed, &read),
+            Weight::Important,
+            "a session failed"
+        );
+        quiet.followed_up("f-1", &[notice(NoticeKind::Request)]);
+        assert_eq!(
+            note_weight(&quiet, &read),
+            Weight::Important,
+            "a follow-up asked for a permission"
+        );
+        assert_eq!(
+            note_weight(&BossTurn::answering_for("c:2".into(), &failed), &read),
+            Weight::Important,
+            "answering on, it still carries what it was given"
+        );
+    }
+
     #[tokio::test]
     async fn closing_words_that_answer_are_kept_told_never_as_a_note_beside_them() {
         let noted = || {
@@ -659,6 +770,12 @@ mod tests {
         );
         let crew_only = kept(Some(BossTurn::opened("c:1".into(), false))).await;
         assert!(crew_only.note && !crew_only.told, "{crew_only:?}");
+        assert_eq!(
+            crew_only.weight,
+            Some(Weight::Routine),
+            "weighed as it stays"
+        );
+        assert_eq!(told.weight, None, "a word to the person is never hidden");
         let outside = kept(None).await;
         assert!(
             outside.note && !outside.told,

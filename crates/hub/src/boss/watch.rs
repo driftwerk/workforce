@@ -166,6 +166,31 @@ pub(crate) fn asked(input: &Value) -> Result<Asked, String> {
     }
 }
 
+/// How a watch ended: what its boss is told, and whether it ended as it
+/// was waited for (merged, green, a run's success, its time, a pull
+/// request opened), which leaves the notice of it routine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ended {
+    pub said: String,
+    pub well: bool,
+}
+
+impl Ended {
+    fn well(said: impl Into<String>) -> Self {
+        Self {
+            said: said.into(),
+            well: true,
+        }
+    }
+
+    fn badly(said: impl Into<String>) -> Self {
+        Self {
+            said: said.into(),
+            well: false,
+        }
+    }
+}
+
 /// How a pull request or a run ended, given what GitHub says of it now
 /// (`got`, as the boss reads it), if it did.
 pub(crate) fn ended(
@@ -173,14 +198,14 @@ pub(crate) fn ended(
     until_merged: bool,
     run_id: Option<i64>,
     got: &Value,
-) -> Option<String> {
+) -> Option<Ended> {
     match kind {
         WatchKind::Pr => {
             if got["merged"].as_bool() == Some(true) {
-                return Some("it merged".into());
+                return Some(Ended::well("it merged"));
             }
             if got["state"].as_str() == Some("closed") {
-                return Some("it was closed without merging".into());
+                return Some(Ended::badly("it was closed without merging"));
             }
             if until_merged {
                 return None;
@@ -189,12 +214,15 @@ pub(crate) fn ended(
             let total = c["total"].as_u64().unwrap_or(0);
             let pending = c["pending"].as_u64().unwrap_or(0);
             (total > 0 && pending == 0).then(|| {
-                format!(
-                    "its checks are done: {} ({} passed, {} failed)",
-                    c["overall"].as_str().unwrap_or("?"),
-                    c["success"].as_u64().unwrap_or(0),
-                    c["failure"].as_u64().unwrap_or(0),
-                )
+                let overall = c["overall"].as_str().unwrap_or("?");
+                Ended {
+                    said: format!(
+                        "its checks are done: {overall} ({} passed, {} failed)",
+                        c["success"].as_u64().unwrap_or(0),
+                        c["failure"].as_u64().unwrap_or(0),
+                    ),
+                    well: overall == "success",
+                }
             })
         }
         WatchKind::Run => {
@@ -210,10 +238,13 @@ pub(crate) fn ended(
                     run_id.unwrap_or_default()
                 )
             });
-            Some(format!(
-                "the run completed: {conclusion}{}",
-                lost.unwrap_or_default()
-            ))
+            Some(Ended {
+                said: format!(
+                    "the run completed: {conclusion}{}",
+                    lost.unwrap_or_default()
+                ),
+                well: conclusion == "success",
+            })
         }
         WatchKind::Branch | WatchKind::Time => None,
     }
@@ -232,7 +263,7 @@ fn lost_runner(got: &Value) -> bool {
 /// The pull request opened from `branch`, as GitHub's list of them (`got`,
 /// unfenced) shows it, if there is one: open, or opened since `since`. One
 /// closed before, from a branch of the same name, isn't it.
-fn opened_from(branch: &str, since: DateTime<Utc>, got: &Value) -> Option<String> {
+fn opened_from(branch: &str, since: DateTime<Utc>, got: &Value) -> Option<Ended> {
     let new = |p: &Value| {
         p["created_at"]
             .as_str()
@@ -249,10 +280,10 @@ fn opened_from(branch: &str, since: DateTime<Utc>, got: &Value) -> Option<String
                 true => p["state"].as_str().unwrap_or("?"),
                 false => "merged",
             };
-            format!(
+            Ended::well(format!(
                 "a pull request was opened from it: #{} ({state})",
                 p["number"].as_u64().unwrap_or_default()
-            )
+            ))
         })
 }
 
@@ -317,7 +348,7 @@ impl From<&Watch> for ShownWatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     /// It ended, so.
-    End(String),
+    End(Ended),
     /// Look again at `at`, with `failures` reads in a row failed.
     Again { failures: i32, at: DateTime<Utc> },
 }
@@ -352,10 +383,10 @@ fn again(w: &Watch, failures: i32, at: DateTime<Utc>) -> Step {
 /// What a look at `w` at `now` needs.
 fn look(w: &Watch, now: DateTime<Utc>) -> Look {
     if now >= w.expires_at {
-        return Look::Decided(Step::End(format!(
+        return Look::Decided(Step::End(Ended::badly(format!(
             "stopped waiting after {} hours: it hadn't ended",
             (w.expires_at - w.created_at).num_hours()
-        )));
+        ))));
     }
     let read = |name, input| Look::Read { name, input };
     match w.kind {
@@ -367,7 +398,7 @@ fn look(w: &Watch, now: DateTime<Utc>) -> Look {
         ),
         WatchKind::Time => Look::Decided(match w.due_at.filter(|at| *at > now) {
             Some(at) => again(w, w.failures, at),
-            None => Step::End("the time came".into()),
+            None => Step::End(Ended::well("the time came")),
         }),
     }
 }
@@ -384,17 +415,18 @@ fn judged(
         Ok(got) => got,
         Err(Unread::NoBoss) if w.failures + 1 >= MAX_FAILED_READS => {
             return (
-                Step::End("its boss is no longer on this hub, so it stopped waiting".into()),
+                Step::End(Ended::badly(
+                    "its boss is no longer on this hub, so it stopped waiting",
+                )),
                 None,
             )
         }
         Err(Unread::Github(GithubError::NotConnected)) => {
             return (
-                Step::End(
+                Step::End(Ended::badly(
                     "GitHub isn't connected for the person, so it can't be watched: tell them \
-                     \"Connect GitHub to let me check.\""
-                        .into(),
-                ),
+                     \"Connect GitHub to let me check.\"",
+                )),
                 None,
             )
         }
@@ -407,11 +439,11 @@ fn judged(
         }
         Err(Unread::Github(e)) if w.failures + 1 >= MAX_FAILED_READS => {
             return (
-                Step::End(format!(
+                Step::End(Ended::badly(format!(
                     "GitHub couldn't be read for it {MAX_FAILED_READS} times in a row, so it \
                      stopped waiting (check the repository and number): {}",
                     workforce_desk::crew::one_line(&e.to_string(), 300)
-                )),
+                ))),
                 None,
             )
         }
@@ -566,9 +598,14 @@ impl Poller {
             }
         };
         match step {
-            Step::End(outcome) => {
-                let told = notice(&w, &outcome, said.as_ref(), now);
-                if self.store.end_watch(w.id, &outcome, &told).await?.is_some() {
+            Step::End(ended) => {
+                let told = notice(&w, &ended.said, said.as_ref(), now);
+                if self
+                    .store
+                    .end_watch(w.id, &ended.said, ended.well, &told)
+                    .await?
+                    .is_some()
+                {
                     self.bus.kick(w.conversation).await;
                 }
             }

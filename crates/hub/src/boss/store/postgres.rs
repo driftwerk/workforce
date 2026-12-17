@@ -247,6 +247,7 @@ fn notice_of(row: &Row) -> Result<Notice> {
         note: row.try_get("note")?,
         waited_at: row.try_get("waited_at")?,
         wait_claimed_at: row.try_get("wait_claimed_at")?,
+        ended_well: row.try_get("ended_well")?,
     })
 }
 
@@ -1068,7 +1069,13 @@ impl BossStore for PostgresBossStore {
         .map(|_| ())
     }
 
-    async fn end_watch(&self, id: Uuid, outcome: &str, notice: &NewNotice) -> Result<Option<i64>> {
+    async fn end_watch(
+        &self,
+        id: Uuid,
+        outcome: &str,
+        well: bool,
+        notice: &NewNotice,
+    ) -> Result<Option<i64>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         let Some(ended) = tx
@@ -1085,6 +1092,13 @@ impl BossStore for PostgresBossStore {
             return Err(eyre!("watch {id}'s notice is for another conversation"));
         }
         let seq = record_in(&*tx, notice).await?;
+        if let Some(seq) = seq {
+            tx.execute(
+                "UPDATE inbox SET ended_well = $2 WHERE seq = $1",
+                &[&seq, &well],
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(seq)
     }

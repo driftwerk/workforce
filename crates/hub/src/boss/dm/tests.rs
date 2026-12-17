@@ -26,6 +26,7 @@ fn notice(conversation: Uuid, seq: i64, kind: NoticeKind, text: &str) -> Notice 
         note: None,
         waited_at: None,
         wait_claimed_at: None,
+        ended_well: None,
     }
 }
 
@@ -121,4 +122,62 @@ fn a_notice_row_never_shows_a_secret() {
     .unwrap();
     let row = &shown(&sessions, c)[0].content;
     assert!(!row.contains("ghp_"), "nor any of its prefix: {row}");
+}
+
+#[test]
+fn a_notice_row_is_weighed_by_its_kind_and_a_watch_by_how_it_ended() {
+    let c = Uuid::new_v4();
+    let weighed = |kind, ended_well, dedupe: &str| {
+        let mut n = notice(c, 1, kind, "x");
+        n.ended_well = ended_well;
+        n.notice.dedupe = dedupe.into();
+        row(c, &n).desk.unwrap().weight
+    };
+    for kind in [
+        NoticeKind::Failed,
+        NoticeKind::Asked,
+        NoticeKind::Request,
+        NoticeKind::Limit,
+        NoticeKind::Quiet,
+        NoticeKind::Delivery,
+        NoticeKind::PersonElsewhere,
+        NoticeKind::Handed,
+        NoticeKind::Person,
+    ] {
+        assert_eq!(
+            weighed(kind, None, "a"),
+            Some(Weight::Important),
+            "{kind:?}"
+        );
+    }
+    for kind in [
+        NoticeKind::TurnEnd,
+        NoticeKind::Due,
+        NoticeKind::CarryOn,
+        NoticeKind::Preference,
+        NoticeKind::Roundup,
+    ] {
+        assert_eq!(weighed(kind, None, "a"), Some(Weight::Routine), "{kind:?}");
+    }
+    assert_eq!(
+        weighed(NoticeKind::WatchEnd, Some(true), "a"),
+        Some(Weight::Routine),
+        "merged, green, its time"
+    );
+    for ended in [Some(false), None] {
+        assert_eq!(
+            weighed(NoticeKind::WatchEnd, ended, "a"),
+            Some(Weight::Important),
+            "red, closed, given up, or from before"
+        );
+    }
+    assert_eq!(
+        weighed(
+            NoticeKind::Preference,
+            None,
+            crate::boss::updates::FOLLOWING
+        ),
+        Some(Weight::Important),
+        "the line saying once it follows their settings is seen"
+    );
 }
