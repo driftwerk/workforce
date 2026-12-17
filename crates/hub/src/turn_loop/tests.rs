@@ -757,12 +757,10 @@ fn assistant_message_is_masked_at_rest() {
 #[test]
 fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_not() {
     let note = |boss: bool, asked: &str| {
-        let mut session = workforce_common::session::Session::new("desk", "u", "agent");
-        if boss {
-            session.metadata = serde_json::json!({
-                (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
-            });
-        }
+        let mut session = match boss {
+            true => boss_session(),
+            false => Session::new("desk", "u", "agent"),
+        };
         session.add_user_message(asked, None);
         add_redacted_assistant_message(&mut session, "Ticket 3 is merged.", None);
         session
@@ -781,10 +779,7 @@ fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_no
     assert!(!note(true, "how is ticket 3 going?"));
     assert!(!note(false, &round));
 
-    let mut mid_turn = workforce_common::session::Session::new("desk", "u", "agent");
-    mid_turn.metadata = serde_json::json!({
-        (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
-    });
+    let mut mid_turn = boss_session();
     mid_turn.add_user_message(&round, None);
     mid_turn.push_message(workforce_common::session::SessionMessage {
         desk: Some(workforce_common::channels::desk::DeskMark {
@@ -810,10 +805,7 @@ fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_no
         "the person writing mid-turn leaves the reply a note"
     );
 
-    let mut compacted = workforce_common::session::Session::new("desk", "u", "agent");
-    compacted.metadata = serde_json::json!({
-        (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
-    });
+    let mut compacted = boss_session();
     compacted.add_user_message(&round, None);
     compacted.add_user_message(
         "[System note: context was compacted. 56 messages were summarised.]",
@@ -832,68 +824,155 @@ fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_no
     );
 }
 
-#[test]
-fn a_boss_conversations_closing_row_carries_the_steps_its_turn_ran() {
-    let settled = |boss: bool, response: &str| {
-        let mut session = workforce_common::session::Session::new("desk", "u", "agent");
-        if boss {
-            session.metadata = serde_json::json!({
-                (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
-            });
-        }
-        session.add_user_message(
-            &format!("{} [Notices]", crate::desk_surface::CHECK_IN),
-            None,
-        );
-        let result = workforce_agent::runner::RunResult {
-            response: response.into(),
-            total_usage: Default::default(),
-            rounds: 1,
-            tool_invocations: vec![workforce_agent::runner::ToolInvocation {
-                tool_name: "theme.propose".into(),
-                input: serde_json::json!({ "name": "Moss" }),
-                output: serde_json::Value::Null,
-                success: true,
-                policy_decision: "allow".into(),
-                duration_ms: 3,
-                denial_reason: None,
-                error: None,
-            }],
-            round_details: Vec::new(),
-            duration_ms: 0,
-            model: String::new(),
-            model_switches: Vec::new(),
-            budget_capped: false,
-            hit_round_cap: false,
-            injected_user_messages: Vec::new(),
-            gate_notice: None,
-            guard: None,
-        };
-        settle_served(
-            &mut session,
-            &result,
-            crate::agent_turn::RouteTag::Runner,
-            Default::default(),
-            None,
-        );
-        let mark = session.messages.last().unwrap().desk.clone();
-        mark.map(|m| {
-            (
-                m.note,
-                m.steps.into_iter().map(|s| s.tool).collect::<Vec<_>>(),
-            )
-        })
+/// A session of a boss's one conversation.
+fn boss_session() -> Session {
+    let mut session = Session::new("desk", "u", "agent");
+    session.metadata = serde_json::json!({
+        (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+    });
+    session
+}
+
+/// What `session`'s row answering `asked` keeps once its turn, which
+/// proposed a theme and closed saying `response`, is settled: whether it is
+/// a note, whether it is told, and the tools of its steps.
+fn settled_proposing(
+    mut session: Session,
+    asked: &str,
+    response: &str,
+) -> Option<(bool, bool, Vec<String>)> {
+    session.add_user_message(asked, None);
+    let result = workforce_agent::runner::RunResult {
+        response: response.into(),
+        total_usage: Default::default(),
+        rounds: 1,
+        tool_invocations: vec![invocation(
+            "theme.propose",
+            serde_json::json!({ "name": "Moss" }),
+            serde_json::Value::Null,
+        )],
+        round_details: Vec::new(),
+        duration_ms: 0,
+        model: String::new(),
+        model_switches: Vec::new(),
+        budget_capped: false,
+        hit_round_cap: false,
+        injected_user_messages: Vec::new(),
+        gate_notice: None,
+        guard: None,
     };
-    let proposed = Some((true, vec!["theme.propose".to_string()]));
-    assert_eq!(settled(true, "Here is Moss."), proposed);
+    settle_served(
+        &mut session,
+        &result,
+        crate::agent_turn::RouteTag::Runner,
+        Default::default(),
+        None,
+    );
+    let mark = session.messages.last().unwrap().desk.clone()?;
+    Some((
+        mark.note,
+        mark.told,
+        mark.steps.into_iter().map(|s| s.tool).collect(),
+    ))
+}
+
+#[tokio::test]
+async fn a_boss_conversations_closing_row_carries_the_steps_its_turn_ran() {
+    let round = format!("{} [Notices]", crate::desk_surface::CHECK_IN);
+    let proposed = || vec!["theme.propose".to_string()];
     assert_eq!(
-        settled(true, ""),
-        proposed,
+        settled_proposing(boss_session(), &round, "Here is Moss."),
+        Some((true, false, proposed()))
+    );
+    assert_eq!(
+        settled_proposing(boss_session(), &round, ""),
+        Some((true, false, proposed())),
         "closing with no words, its row still carries what the turn ran"
     );
     assert_eq!(
-        settled(false, "Here is Moss."),
+        settled_proposing(boss_session(), "make me a theme", "Here is Moss."),
+        Some((false, false, proposed())),
+        "a reply to the person's own words carries them too"
+    );
+    let told = crate::boss::hands::within_boss_turn(
+        Some(crate::boss::closing::BossTurn::opened("c:1".into(), true)),
+        async move { settled_proposing(boss_session(), &round, "Here is Moss.") },
+    )
+    .await;
+    assert_eq!(
+        told,
+        Some((false, true, proposed())),
+        "closing words told the person keep the steps"
+    );
+    assert_eq!(
+        settled_proposing(
+            Session::new("desk", "u", "agent"),
+            "make me a theme",
+            "Here is Moss."
+        ),
         None,
+        "no Desk turn, no boss"
+    );
+}
+
+/// A boss conversation's failed turn that ran tools archives a working note
+/// saying nothing, carrying them; one that ran none, or any other session's
+/// turn with no Desk context, archives nothing.
+#[test]
+fn a_boss_conversations_failed_turn_keeps_a_note_of_the_tools_it_ran() {
+    use workforce_common::session::{SessionMessage, SessionStore};
+    let dir = tempfile::tempdir().unwrap();
+    let store: std::sync::Arc<dyn SessionStore> =
+        std::sync::Arc::new(workforce_common::session::JsonlSessionStore::new(dir.path()).unwrap());
+    let proposed = [SessionMessage::tool(
+        "theme.propose",
+        &serde_json::json!({ "name": "Moss" }),
+        &serde_json::json!({ "saved": true }),
+        true,
+        3,
+        None,
+    )];
+    let archived = |mut session: Session, ran: &[SessionMessage]| {
+        store.save(&session).unwrap();
+        let upto = session.messages.len();
+        crate::turn_loop::records::keep_failed_turn(
+            &store,
+            &mut session,
+            crate::turn_loop::records::FailedTurn {
+                archive_base: upto,
+                archived_upto: upto,
+                heard: Vec::new(),
+                trust_level: None,
+                desk: None,
+                asker: None,
+                error: "Agent error: boom",
+                ran,
+            },
+        );
+        store
+            .read_archive_page(&session.id, None, 10)
+            .unwrap()
+            .messages
+    };
+    let kept = archived(boss_session(), &proposed);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (&kept[0].role, kept[0].content.as_str()),
+        (&workforce_common::session::MessageRole::Assistant, "")
+    );
+    let mark = kept[0].desk.clone().unwrap();
+    assert!(mark.note && !mark.failed, "{mark:?}");
+    assert_eq!(
+        mark.steps,
+        [workforce_common::channels::desk::DeskStep::of(
+            "theme.propose",
+            true,
+            3
+        )]
+    );
+    assert!(archived(boss_session(), &[]).is_empty(), "it ran nothing");
+    assert!(
+        archived(Session::new("desk", "u", "agent"), &proposed).is_empty(),
         "no Desk turn, no boss"
     );
 }

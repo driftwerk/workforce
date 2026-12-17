@@ -1103,8 +1103,8 @@ pub(crate) fn shown_to(session: Option<&Session>, file: &GeneratedImageRef) -> G
     }
 }
 
-/// The files a live Desk turn's `invocations` delivered, as its answer in
-/// `session` carries them.
+/// The files a live Desk turn's, or a boss conversation's, `invocations`
+/// delivered, as its answer in `session` carries them.
 pub(crate) fn delivered_in(
     session: &Session,
     invocations: &[workforce_agent::runner::ToolInvocation],
