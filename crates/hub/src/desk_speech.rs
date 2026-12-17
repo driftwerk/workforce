@@ -103,7 +103,7 @@ impl Unsaid {
             Self::NothingToSay => "There's nothing to say aloud.",
             Self::NoModel => "No plan or provider you can use runs this agent's model.",
             Self::Refused => {
-                "The provider of this agent's model refused its sign-in, key or billing."
+                "The provider of this agent's model refused it. Check the sign-in, plan or key."
             }
             Self::Busy => "This agent's model is busy or didn't answer in time. Try again shortly.",
             Self::Failed => "This agent's model failed while writing it.",
@@ -132,13 +132,19 @@ impl From<ErrorKind> for Unsaid {
     }
 }
 
-impl IntoResponse for Unsaid {
-    fn into_response(self) -> Response {
+impl Unsaid {
+    fn answered(self, status: StatusCode) -> Response {
         (
-            self.status(),
+            status,
             Json(json!({ "error": self.said(), "code": self.code() })),
         )
             .into_response()
+    }
+}
+
+impl IntoResponse for Unsaid {
+    fn into_response(self) -> Response {
+        self.answered(self.status())
     }
 }
 
@@ -164,20 +170,24 @@ pub(crate) async fn aloud(
         Some(SPOKEN_TOKENS),
         true,
     )));
+    let unsaid = |why: Unsaid, error: &str| {
+        tracing::warn!(
+            agent = %service.agent_id,
+            %model,
+            code = why.code(),
+            error,
+            "an agent's words couldn't be written to be said aloud"
+        );
+        why
+    };
     let principal = service.background_principal(person);
     let (response, served) = service
         .in_background(&principal, Route::Model(Some(&model)), call)
         .await
-        .ok_or(Unsaid::NoModel)?;
+        .ok_or_else(|| unsaid(Unsaid::NoModel, "no plan or provider runs it for them"))?;
     let response = response.map_err(|e| {
         let error = format!("{e:#}");
-        tracing::warn!(
-            agent = %service.agent_id,
-            %model,
-            %error,
-            "an agent's words couldn't be written to be said aloud"
-        );
-        Unsaid::from(classify_error(&error))
+        unsaid(Unsaid::from(classify_error(&error)), &error)
     })?;
     service.cost_tracker.record(CostEntry {
         task_type: Some("desk_speech"),
@@ -195,7 +205,7 @@ pub(crate) async fn aloud(
         .all_text()
         .map(|said| said.trim().to_string())
         .filter(|said| !said.is_empty())
-        .ok_or(Unsaid::Silent)
+        .ok_or_else(|| unsaid(Unsaid::Silent, "the model said nothing"))
 }
 
 #[derive(Deserialize)]
@@ -219,32 +229,26 @@ async fn speech(
             Ok(found) => found,
             Err(refused) => return refused.into_response(),
         };
-    let said = match asked {
-        Ok(Json(asked)) => match asked.text.trim() {
-            "" => Err(Unsaid::NothingToSay),
-            text => {
-                aloud(
-                    &service,
-                    caller.identity_id.as_deref(),
-                    text,
-                    &asked.voice,
-                    asked.brief,
-                )
-                .await
-            }
-        },
-        Err(_) => Err(Unsaid::Unreadable),
+    let Json(asked) = match asked {
+        Ok(asked) => asked,
+        Err(unread) => return Unsaid::Unreadable.answered(unread.status()),
+    };
+    let said = match asked.text.trim() {
+        "" => Err(Unsaid::NothingToSay),
+        text => {
+            aloud(
+                &service,
+                caller.identity_id.as_deref(),
+                text,
+                &asked.voice,
+                asked.brief,
+            )
+            .await
+        }
     };
     match said {
         Ok(speech) => Json(json!({ "speech": speech })).into_response(),
-        Err(unsaid) => {
-            tracing::warn!(
-                agent,
-                code = unsaid.code(),
-                "an agent's words weren't written to be said aloud"
-            );
-            unsaid.into_response()
-        }
+        Err(unsaid) => unsaid.into_response(),
     }
 }
 

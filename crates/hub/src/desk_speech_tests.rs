@@ -2,7 +2,7 @@ use serde_json::Value;
 use workforce_common::channels::desk::DeskSpeech;
 
 use super::*;
-use crate::serve::testing::{mock_llm_config, service_on_mock_llm};
+use crate::serve::testing::{chatgpt_service, mock_llm_config, service_on_mock_llm};
 use crate::serve::Compose as _;
 
 const EVERY: [Unsaid; 7] = [
@@ -146,6 +146,37 @@ async fn a_failed_model_says_why_by_what_its_provider_answered() {
         let spoken = aloud(&service, None, "PR merged.", &voice("kokoro", None), false).await;
         assert_eq!(spoken, Err(why), "{status}");
     }
+}
+
+#[tokio::test]
+async fn a_person_with_no_plan_for_the_model_is_told_so_without_asking_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = wiremock::MockServer::start().await;
+    let service = chatgpt_service(dir.path(), &server, |_| {}).await;
+    let spoken = aloud(
+        &service,
+        Some("6f1c1c3e-2a51-4a8e-9a57-0d6b1c9f2b11"),
+        "PR merged.",
+        &voice("kokoro", None),
+        false,
+    )
+    .await;
+    assert_eq!(spoken, Err(Unsaid::NoModel));
+    assert!(asked(&server).await.is_empty());
+}
+
+#[test]
+fn every_reason_is_listed_once() {
+    let place = |unsaid: Unsaid| match unsaid {
+        Unsaid::Unreadable => 0,
+        Unsaid::NothingToSay => 1,
+        Unsaid::NoModel => 2,
+        Unsaid::Refused => 3,
+        Unsaid::Busy => 4,
+        Unsaid::Failed => 5,
+        Unsaid::Silent => 6,
+    };
+    assert!(EVERY.iter().copied().map(place).eq(0..EVERY.len()));
 }
 
 #[test]

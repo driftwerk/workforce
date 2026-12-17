@@ -196,16 +196,22 @@ async fn nothing_is_said_for_no_words_no_agent_or_no_one() {
 async fn a_request_it_cant_read_is_refused_as_such_after_who_asked() {
     let data = tempfile::tempdir().unwrap();
     let (state, server) = hub(data.path()).await;
-    for body in [
-        json!({ "text": "Hi." }).to_string(),
-        json!({ "text": 4, "voice": { "provider": "kokoro" } }).to_string(),
-        "not json".to_string(),
+    for (body, unread) in [
+        (
+            json!({ "text": "Hi." }).to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "text": 4, "voice": { "provider": "kokoro" } }).to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("not json".to_string(), StatusCode::BAD_REQUEST),
     ] {
         let (status, refused) = ask_raw(&state, "scout", Some(GATEWAY_TOKEN), body.clone()).await;
         assert_eq!(
             (status, refused),
             (
-                StatusCode::BAD_REQUEST,
+                unread,
                 json!({
                     "error": "The request to say it aloud couldn't be read.",
                     "code": "bad_request"
