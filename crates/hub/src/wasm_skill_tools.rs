@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tracing::info;
 
+use workforce_agent::follow_through::WorkMark;
 use workforce_agent::tools::paths::CanonicalRoots;
 use workforce_agent::tools::{config_guard, Tool, ToolResult};
 use workforce_wasm_runtime::manifest::SkillManifest;
@@ -629,12 +630,32 @@ Deterministic, fast, repeatable — the preferred form for API-shaped automation
 (auth → call → summarize). Author with `wasm_skill.scaffold`, compile+install
 with `wasm_skill.build` (project_path, install=true).
 
+## Done means live
+Asked for a skill, or for something to run on a schedule, the work is done
+when it runs, not when it compiles. Carry it through in one go:
+1. `wasm_skill.build` with install=true, then `wasm_skill.list` shows it.
+2. `wasm_skill.test` its tools against mocks.
+3. For anything recurring, save a `workflow` whose step calls the skill's
+   tool, with a schedule trigger at the times asked for.
+4. Run it once and read the result.
+5. Report what is live: the skill, the workflow, when it next runs.
+Stop short only for what just the person can do: a `cmd: secret` or
+`cmd: skill grant` they type, or an approval. Then finish everything else
+first and name that one step exactly. A prototype, a plan or "not live yet"
+is not an answer to a request to build and schedule.
+
 ## Where a skill project lives
 Every path you give these tools is relative to your persistent workspace —
 the same root `filesystem.*` and `code.*` use. `wasm_skill.scaffold` defaults
 to `wasm-skills/{name}`; keep using that relative form and every tool agrees
 on the location. Absolute paths outside the workspace are refused, and paths
 written anywhere else do not survive a restart.
+
+A skill written in a `coding.session` bench runs on another machine: the
+bench is not your workspace, and it is reclaimed once idle. After every round
+each bench folder holding a Skill.toml is kept at `wasm-skills/{name}` in
+your workspace, and the result's `skill_projects` names its `project_path`.
+Build and install from that path; never from a path inside the bench.
 
 Installing from a project also stores a snapshot of its source
 (Skill.toml, Cargo.toml, src/) beside the installed binary. If the project
@@ -843,8 +864,8 @@ list), outbound HTTP is refused (a host denial in test mode does not mean
 the manifest is missing the host), and vault writes go to a throwaway
 store; only artifact reads/stages use the real session-scoped store. The
 real sandbox still applies, so declaration mistakes surface here. Iterate
-with build → test; ask the user for grants once, when the skill is ready
-to run for real.
+with build → test, then carry on to live (see "Done means live"): grants
+are asked for once, with everything else already in place.
 
 ## Tool invocation limits
 Each `tools::invoke` passes the calling user's capability limits and the
@@ -1696,6 +1717,7 @@ impl Tool for WasmSkillInstallTool {
             }),
             duration(),
         )
+        .marking([skill_mark(&skill_name, &tool_names)])
         .loading(tool_names);
         match project_source {
             Some(ref project_dir) => record_source_snapshot(
@@ -2872,7 +2894,11 @@ impl Tool for WasmSkillBuildTool {
                 "output": find_wasm_output(project_dir, &skill_name),
             }),
             duration(),
-        );
+        )
+        .marking([WorkMark::staged(
+            skill_work(&skill_name),
+            "built, not installed: wasm_skill.build with install=true installs it",
+        )]);
         note_project_location(project_dir, self.ctx.workspace_root(), false, &mut result);
         Ok(result)
     }
@@ -2984,12 +3010,7 @@ impl Tool for WasmSkillScaffoldTool {
         let duration = || start.elapsed().as_millis() as u64;
 
         // Validate name
-        if params.name.is_empty()
-            || !params
-                .name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        {
+        if !workforce_wasm_runtime::manifest::is_skill_name(&params.name) {
             return Ok(ToolResult::failure(
                 "Skill name must be kebab-case (lowercase letters, digits, hyphens)".to_string(),
                 duration(),
@@ -3290,7 +3311,28 @@ jobs:
                 ),
             }),
             duration(),
-        ))
+        )
+        .marking([WorkMark::staged(
+            skill_work(&params.name),
+            "scaffolded, not built or installed",
+        )]))
+    }
+}
+
+/// The work a skill is, to [`WorkMark`]s.
+pub(crate) fn skill_work(name: &str) -> String {
+    format!("skill:{name}")
+}
+
+/// What installing a skill whose tools `loaded` left: live, or staged while
+/// none of its tools is loaded for the agent.
+fn skill_mark(name: &str, loaded: &[String]) -> WorkMark {
+    match loaded.is_empty() {
+        true => WorkMark::staged(
+            skill_work(name),
+            "installed, but none of its tools is loaded for this agent",
+        ),
+        false => WorkMark::live(skill_work(name)),
     }
 }
 
@@ -3912,6 +3954,15 @@ pub(crate) mod tests {
     use super::*;
     use crate::hub_core::skill_builds::github_ref_builds_from_source;
 
+    #[test]
+    fn an_installed_skill_is_live_only_with_a_tool_loaded() {
+        assert_eq!(
+            skill_mark("watch", &["watch_scan".into()]),
+            WorkMark::live("skill:watch")
+        );
+        assert!(skill_mark("watch", &[]).left.is_some());
+    }
+
     struct MapVault(parking_lot::Mutex<HashMap<String, String>>);
 
     impl MapVault {
@@ -4504,6 +4555,8 @@ description = "ping"
             "replaces the skill's config",
             "skills/github/workspaces/<owner>/token",
             "system.publish_external_skill",
+            "## Done means live",
+            "schedule trigger at the times asked for",
         ] {
             assert!(AUTHORING_GUIDE.contains(phrase), "guide lost: {phrase}");
         }
