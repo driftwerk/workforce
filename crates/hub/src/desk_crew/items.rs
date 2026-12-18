@@ -53,7 +53,7 @@ use workforce_desk::Speaker;
 use super::tools::Bound;
 use super::waiting;
 use super::CrewHub;
-use crate::boss::deliver::Delivered;
+use crate::boss::deliver::{unsent_answer, Delivered};
 
 pub const ASK: &str = "crew.ask_person";
 pub const CLOSE: &str = "crew.close_item";
@@ -646,10 +646,7 @@ impl CrewHub {
                     .filter(|_| !classic)
                     .and_then(|d| d.card_unsent(tz))
                 {
-                    return Ok(crate::boss::deliver::unsent_answer(format!(
-                        "Asked, as item {}. {unsent}",
-                        i.id
-                    )));
+                    return Ok(unsent_answer(format!("Asked, as item {}. {unsent}", i.id)));
                 }
                 let asked = format!("Asked: it is with the person now, as item {}.", i.id);
                 let slack = if classic {
@@ -660,7 +657,7 @@ impl CrewHub {
                 };
                 Ok(json!(crate::boss::slack::said_with(&asked, slack)))
             }
-            Opened::Again(i) => Ok(crate::boss::deliver::unsent_answer(format!(
+            Opened::Again(i) => Ok(unsent_answer(format!(
                 "You already asked this at {} (item {}), so nothing new was said; it is updated.",
                 i.opened_at.with_timezone(&tz).format("%H:%M"),
                 i.id
