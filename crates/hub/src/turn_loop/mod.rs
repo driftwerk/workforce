@@ -2814,16 +2814,19 @@ pub(crate) async fn commitment_caveat_block(
 }
 
 /// The follow-through check `[tools.follow_through]` gives a turn `user`
-/// takes in `session`: only one a person asked for, never a heartbeat,
-/// schedule or other automated turn, nor a boss conversation's, whose
-/// answers report on work others are still doing. `None` when it is off.
+/// takes on `message` in `session`: only one a person asked for
+/// ([`crate::desk_floor::asked_by_person`]), never a heartbeat, schedule,
+/// check-in or resumed turn, nor a boss conversation's, whose answers report
+/// on work others are still doing. `None` when it is off.
 pub(crate) fn follow_through(
     service: &AgentService,
     user: &str,
+    message: &str,
+    desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
     session: &Session,
 ) -> Option<Arc<dyn workforce_agent::follow_through::FollowThrough>> {
     let config = &service.config.tools.follow_through;
-    let asked = !is_automated_source(user)
+    let asked = crate::desk_floor::asked_by_person(desk, user, message)
         && !session.is_boss_conversation()
         && !session.claims_desk_boss();
     (config.enabled && asked).then(|| {
@@ -3980,7 +3983,7 @@ pub(crate) async fn process_admitted(
         interactive: !is_automated_source(user),
         self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
         compile_gate: service.compile_gate(),
-        follow_through: follow_through(service, user, &session),
+        follow_through: follow_through(service, user, message, None, &session),
     };
 
     let runner = runner_on(
@@ -5601,7 +5604,7 @@ pub(crate) async fn stream_admitted(
         interactive: !is_automated_source(user),
         self_serve,
         compile_gate: service.compile_gate(),
-        follow_through: follow_through(service, user, &session),
+        follow_through: follow_through(service, user, message, desk, &session),
     };
 
     let runner = runner_on(
