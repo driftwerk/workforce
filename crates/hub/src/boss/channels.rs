@@ -1,0 +1,199 @@
+//! A conversation beside the person's main one with their boss (DW-927): a
+//! channel for one piece of work, or a thread of main's DM. Each is a child
+//! conversation with its own turns, inbox and transcript, so none of them
+//! waits on another; its Desk view is the thread on a row of main's DM.
+
+use eyre::{eyre, Result};
+use uuid::Uuid;
+use workforce_common::channels::desk::{dm_thread_channel, DeskMark, CONTEXT_LINES};
+use workforce_common::oversight::Oversight;
+use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
+
+use super::store::{BossStore, Conversation, NewNotice, NoticeKind, WorkItem};
+use super::{dm, work, Bosses};
+use crate::conversation_seed::{render, SeedLine, SeedScope};
+
+/// The id of the row of main's DM the channel for `item` hangs on.
+fn anchor_of(main: Uuid, item: Uuid) -> String {
+    Uuid::new_v5(&main, format!("channel:{item}").as_bytes()).to_string()
+}
+
+/// The channel of `main`, a main conversation, for its top-level work
+/// `item`, opened when it has none: the thread on a row of main's DM
+/// naming it, the item and its sessions handed to it, its brief its first
+/// notice and main told it opened. Each step is idempotent, so a replica
+/// that stops half way is finished by the next caller.
+pub(crate) async fn open(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+    item: &WorkItem,
+) -> Result<Conversation> {
+    if item.conversation != main.id || item.parent.is_some() {
+        return Err(eyre!(
+            "a channel is for a piece of work at the top of its main conversation's list"
+        ));
+    }
+    let anchor = anchor_of(main.id, item.id);
+    let child = child_on(bosses, sessions, main, Some(item.id), &anchor).await?;
+    dm::keep_once(sessions, main.id, &anchor_row(&anchor, &child, &item.title))?;
+    bosses.store.hand(item.id, child.id).await?;
+    let items = bosses.store.items(main.id, false).await?;
+    let brief = [
+        Some(work::read_whole(&items, item)),
+        earlier(sessions, main.id)?,
+    ];
+    begun(bosses, main, &child, &item.title, brief).await?;
+    Ok(child)
+}
+
+/// The thread of `main`'s DM on its row `anchor`, kept in the session
+/// `session`, as a conversation of its own: made, briefed and main told of
+/// it the first time.
+pub(crate) async fn thread(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+    session: Uuid,
+    anchor: &str,
+) -> Result<Conversation> {
+    let child = bosses
+        .store
+        .ensure_child(session, main, None, anchor)
+        .await?;
+    let brief = [None, earlier(sessions, main.id)?];
+    begun(bosses, main, &child, "a thread of your DM", brief).await?;
+    Ok(child)
+}
+
+/// The child of `main` for `item`, or the thread on `anchor`, in the
+/// thread session of main's DM on `anchor`.
+async fn child_on(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+    item: Option<Uuid>,
+    anchor: &str,
+) -> Result<Conversation> {
+    let session =
+        sessions.get_or_create(&dm_thread_channel(anchor), &main.key.person, &main.key.agent)?;
+    let id = session
+        .id
+        .parse()
+        .map_err(|_| eyre!("the thread session {} has no id a conversation can take", session.id))?;
+    bosses.store.ensure_child(id, main, item, anchor).await
+}
+
+/// Gives `child` its brief, once, and tells `main` it opened, once; wakes
+/// the child.
+async fn begun(
+    bosses: &Bosses,
+    main: &Conversation,
+    child: &Conversation,
+    title: &str,
+    brief: [Option<String>; 2],
+) -> Result<()> {
+    let store = bosses.store.as_ref();
+    let at = store.now().await?;
+    let brief: Vec<String> = brief.into_iter().flatten().collect();
+    if !brief.is_empty() {
+        store
+            .record(&NewNotice {
+                conversation: child.id,
+                kind: NoticeKind::Handed,
+                source: "hub".into(),
+                about: child.child.as_ref().and_then(|c| c.item).map(|i| format!("item:{i}")),
+                dedupe: "channel:brief".into(),
+                text: brief.join("\n\n"),
+                at,
+            })
+            .await?;
+    }
+    store
+        .record(&NewNotice {
+            conversation: main.id,
+            kind: NoticeKind::Channel,
+            source: "hub".into(),
+            about: Some(about(child.id)),
+            dedupe: format!("channel:{}:opened", child.id),
+            text: format!("Opened: {title}. It runs beside you as a conversation of its own."),
+            at,
+        })
+        .await?;
+    bosses.bus.kick(child.id).await;
+    Ok(())
+}
+
+/// What a notice about the child `child` is about.
+pub(crate) fn about(child: Uuid) -> String {
+    format!("conversation:{child}")
+}
+
+/// The row of main's DM the channel `child` hangs on, its id `anchor`.
+fn anchor_row(anchor: &str, child: &Conversation, title: &str) -> SessionMessage {
+    let text = format!("#{title}");
+    SessionMessage {
+        id: anchor.to_string(),
+        role: MessageRole::Assistant,
+        tokens: estimate_tokens(&text),
+        content: text,
+        desk: Some(DeskMark {
+            noticed: true,
+            channel: Some(child.id.to_string()),
+            ..DeskMark::default()
+        }),
+        ..SessionMessage::user("", None, None, None)
+    }
+}
+
+/// The last lines said between the person and the boss in the DM of
+/// conversation `main`, as a child is given them to orient by.
+fn earlier(sessions: &dyn SessionStore, main: Uuid) -> Result<Option<String>> {
+    let Some(dm) = sessions.get(&main.to_string())? else {
+        return Ok(None);
+    };
+    let said: Vec<&SessionMessage> = dm
+        .messages
+        .iter()
+        .filter(|m| m.desk.as_ref().is_none_or(|d| !d.is_aside() && !d.is_shown_only()))
+        .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+        .collect();
+    let last = &said[said.len().saturating_sub(CONTEXT_LINES)..];
+    Ok(render(
+        last.iter().map(|m| SeedLine {
+            who: match m.role {
+                MessageRole::User => "the person",
+                _ => "you",
+            },
+            text: &m.content,
+        }),
+        SeedScope::Main,
+    ))
+}
+
+/// The system prompt of every turn of `c`, whose boss oversees as `o`: the
+/// boss's own, and for a child what it is.
+pub(crate) async fn system(store: &dyn BossStore, o: &Oversight, c: &Conversation) -> Result<String> {
+    let boss = super::prompt::system(o);
+    let Some(child) = &c.child else {
+        return Ok(boss);
+    };
+    let title = match child.item {
+        Some(item) => store.item(item).await?.map(|i| i.title),
+        None => None,
+    };
+    Ok(format!("{boss}\n\n{}", told(title.as_deref())))
+}
+
+/// What a child is told of itself in every turn, beside the boss's own
+/// prompt: the piece of work it is for, or that it is a thread.
+fn told(title: Option<&str>) -> String {
+    let place = match title {
+        Some(title) => format!("the channel for “{title}”, a conversation of its own beside your main one with the person. Post here about this work"),
+        None => "a thread of your DM with the person, a conversation of its own beside your main one. Answer here about what the thread is on".into(),
+    };
+    format!("You are {place}; your main conversation and the person's other channels go on at the same time.")
+}
+
+#[cfg(test)]
+mod tests;

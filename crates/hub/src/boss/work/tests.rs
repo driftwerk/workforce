@@ -544,8 +544,8 @@ async fn asked(store: &dyn BossStore, c: &Conversation, id: &str, words: &str) -
         .unwrap();
     let given = store.pending(c.id, 40).await.unwrap();
     let given: Vec<Notice> = given.into_iter().filter(|n| n.seq == seq).collect();
-    asks::track(store, &given).await.unwrap();
-    asks::track(store, &given).await.unwrap();
+    asks::track(store, &c, &given).await.unwrap();
+    asks::track(store, &c, &given).await.unwrap();
     store
         .item(asks::ask_id(c.id, &format!("dm:{id}")))
         .await
@@ -684,7 +684,7 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
         )
         .await
         .unwrap();
-    asks::answered(store.as_ref(), c.id, "dm:m2", "Reacted 👍")
+    asks::answered(store.as_ref(), &c, "dm:m2", "Reacted 👍")
         .await
         .unwrap();
     assert!(

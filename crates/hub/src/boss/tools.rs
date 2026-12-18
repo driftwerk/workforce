@@ -145,7 +145,7 @@ impl BossTool {
         };
         let scope = self.scope.group().unwrap_or(BossKey::MAIN);
         found
-            .filter(|c| c.key.agent == self.agent && c.key.scope == scope)
+            .filter(|c| c.key.agent == self.agent && c.key.family() == scope)
             .ok_or_else(|| "Nothing was done: this turn isn't one of your conversation's.".into())
     }
 }

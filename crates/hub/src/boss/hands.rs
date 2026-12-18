@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::runner::{InjectedMessage, ProgressEvent};
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, TurnEnd};
+use workforce_common::channels::desk::{DeskScope, DeskTarget, TurnEnd};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Cadence, Oversight};
 use workforce_common::session::{CompactionConfig, ReservedContext, Session};
@@ -108,7 +108,7 @@ impl HubHands {
                 continue;
             }
             let left = crew.overseer_named(&c.key.agent).is_some_and(|(_, o)| {
-                BossKey::of(&c.key.agent, person, &o.scope).scope != c.key.scope
+                BossKey::of(&c.key.agent, person, &o.scope).scope != c.key.family()
             });
             conversation::switched_off(&self.bosses, &c, left).await?;
         }
@@ -334,21 +334,20 @@ impl Hands for HubHands {
         let Some((crew, service, o)) = self.boss(c) else {
             return Ended::Failed(format!("the boss {} is gone", c.key.agent));
         };
+        let system = match super::channels::system(self.bosses.store.as_ref(), &o, c).await {
+            Ok(system) => system,
+            Err(e) => return Ended::Failed(format!("{e:#}")),
+        };
         let seat = Seat {
             channel: DESK_CHANNEL.to_string(),
             desk: Some(DeskScope {
-                target: DeskTarget::of_turn(
-                    &DeskPlace::Dm { thread: None },
-                    DESK_CHANNEL,
-                    None,
-                    false,
-                ),
+                target: super::person::told_in(c, None),
                 owner: c.key.person.clone(),
                 attended: true,
                 relayed: true,
                 relayed_by: None,
             }),
-            system: super::prompt::system(&o),
+            system,
             trust: Some(TrustLevel::Paired),
             origin: None,
             broadcast: crew.broadcast_tx(),
@@ -492,17 +491,13 @@ impl Hands for HubHands {
         let Some((crew, service, _)) = self.boss(c) else {
             return;
         };
-        match &reply.thread {
-            None => {
-                let target =
-                    DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
-                tell(&service, c, &target, reply).await;
-            }
+        match reply.thread.as_deref().filter(|_| c.child.is_none()) {
+            None => tell(&service, c, &super::person::told_in(c, None), reply).await,
             Some(thread) => {
                 let delivery =
                     crate::desk_surface::Delivery::told(&reply.text, Some(c.latest_turn()))
                         .stamped(crate::desk_surface::Stamp::ANSWER);
-                let target = super::person::told_target(Some(thread.clone()));
+                let target = super::person::told_target(Some(thread.to_string()));
                 if let Err(e) =
                     crate::desk_surface::deliver(&service, &c.key.person, &target, delivery).await
                 {

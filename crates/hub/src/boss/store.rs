@@ -139,6 +139,18 @@ impl Conversation {
     pub fn root(&self) -> Uuid {
         self.child.as_ref().map_or(self.id, |c| c.parent)
     }
+
+    /// The row of its main conversation's DM it is the thread of, when it
+    /// is a child: where Desk shows it.
+    pub fn anchor(&self) -> Option<&str> {
+        self.child.as_ref().map(|c| c.anchor.as_str())
+    }
+
+    /// The child acting on what it adds to its family's work: itself, when
+    /// it is one.
+    pub fn holds(&self) -> Option<Uuid> {
+        self.child.as_ref().map(|_| self.id)
+    }
 }
 
 text_enum!(ChannelState {
@@ -197,6 +209,7 @@ text_enum!(NoticeKind {
     Quiet => "quiet",
     CarryOn => "carry_on",
     Roundup => "roundup",
+    Channel => "channel",
 });
 
 impl NoticeKind {
@@ -216,9 +229,12 @@ impl NoticeKind {
             | Self::Handed
             | Self::WatchEnd
             | Self::Person => Weight::Important,
-            Self::TurnEnd | Self::Due | Self::CarryOn | Self::Preference | Self::Roundup => {
-                Weight::Routine
-            }
+            Self::TurnEnd
+            | Self::Due
+            | Self::CarryOn
+            | Self::Preference
+            | Self::Roundup
+            | Self::Channel => Weight::Routine,
         }
     }
 

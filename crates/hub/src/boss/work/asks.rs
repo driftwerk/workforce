@@ -66,7 +66,7 @@ pub fn ask_handle(n: &Notice) -> Option<String> {
 
 /// The ask of `n`, when it is the person's words, made at `now`: open, the
 /// boss's, titled by their first line with all of them in its detail.
-fn ask_of(n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> {
+fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> {
     let words = (n.notice.kind == NoticeKind::Person).then(|| words_of(&n.notice.text))?;
     let dedupe = &n.notice.dedupe;
     Some(WorkItem {
@@ -76,20 +76,17 @@ fn ask_of(n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> {
             .map(|w| clip(&w, TEXT_MAX))
             .unwrap_or_default(),
         source: Some(format!("{SOURCE}{dedupe}")),
-        ..blank(
-            ask_id(n.notice.conversation, dedupe),
-            n.notice.conversation,
-            n.notice.at,
-            now,
-        )
+        held_by: c.holds(),
+        ..blank(ask_id(c.id, dedupe), c.root(), n.notice.at, now)
     })
 }
 
-/// Puts the ask of each of the person's words in `given` on its work list,
-/// once however often they are given and by whichever replica.
-pub async fn track(store: &dyn BossStore, given: &[Notice]) -> Result<()> {
+/// Puts the ask of each of the person's words in `given`, notices of `c`,
+/// on its family's work list, held by `c`, once however often they are
+/// given and by whichever replica.
+pub async fn track(store: &dyn BossStore, c: &Conversation, given: &[Notice]) -> Result<()> {
     let now = store.now().await?;
-    for ask in given.iter().filter_map(|n| ask_of(n, now)) {
+    for ask in given.iter().filter_map(|n| ask_of(c, n, now)) {
         store.add_item(&ask).await?;
     }
     Ok(())
@@ -103,17 +100,17 @@ fn the_boss_holds(item: &WorkItem) -> bool {
 }
 
 /// Marks done, shown by `evidence`, the ask of the person's words whose
-/// notice in `conversation` is keyed `dedupe`, while the boss holds it.
+/// notice in `c` is keyed `dedupe`, while the boss holds it.
 pub async fn answered(
     store: &dyn BossStore,
-    conversation: Uuid,
+    c: &Conversation,
     dedupe: &str,
     evidence: &str,
 ) -> Result<()> {
     let open = store
-        .item(ask_id(conversation, dedupe))
+        .item(ask_id(c.id, dedupe))
         .await?
-        .filter(|i| i.conversation == conversation && the_boss_holds(i));
+        .filter(|i| i.conversation == c.root() && the_boss_holds(i));
     if let Some(ask) = open {
         close(store, ask, evidence, store.now().await?).await?;
     }
@@ -194,7 +191,7 @@ async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> R
         let open = store
             .item(ask_id(c.id, &n.notice.dedupe))
             .await?
-            .filter(|i| i.conversation == c.id && the_boss_holds(i));
+            .filter(|i| i.conversation == c.root() && the_boss_holds(i));
         if let Some(ask) = open {
             closed.push(handle(ask.id));
             close(store, ask, ANSWERED, now).await?;
@@ -300,7 +297,7 @@ pub async fn tell_carried(
 /// in its time, and one that came back its most times left waiting on the
 /// person; those, to tell the person of.
 pub async fn after_turn(store: &dyn BossStore, c: &Conversation) -> Result<Vec<WorkItem>> {
-    let items = store.items(c.id, false).await?;
+    let items = super::held(store, c).await?;
     let now = store.now().await?;
     for item in super::stale::archived(&items, c.imported_at, now) {
         store.save_item(&item).await?;

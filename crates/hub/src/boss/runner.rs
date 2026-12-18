@@ -434,11 +434,11 @@ impl Runner {
         let mark = self.hands.context(c).await?;
         let owed = c.reseed || self.hands.kept_context(c).await?.as_ref() != Some(&mark);
         let regiven = match owed {
-            true => Some(owed_again(store, c.id, self.hands.timezone()).await?),
+            true => Some(owed_again(store, c, self.hands.timezone()).await?),
             false => None,
         };
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
-        let batch = self.give(c.id, pending, &turn).await?;
+        let batch = self.give(c, pending, &turn).await?;
         if batch.is_empty() {
             return Ok(true);
         }
@@ -669,9 +669,10 @@ impl Runner {
     /// Gives as many of `pending` as one round holds to `give`, the
     /// person's words among them on the work list as asks first; those it
     /// gave, oldest first.
-    async fn give(&self, id: Uuid, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
+    async fn give(&self, c: &Conversation, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
+        let id = c.id;
         let batch = &pending[..next_batch(pending)];
-        work::asks::track(self.bosses.store.as_ref(), batch).await?;
+        work::asks::track(self.bosses.store.as_ref(), c, batch).await?;
         let seqs: Vec<i64> = batch.iter().map(|n| n.seq).collect();
         let given: HashSet<i64> = self
             .bosses
@@ -712,7 +713,7 @@ impl Runner {
         };
         let pending = store.pending(id, ROUND_NOTICES).await?;
         let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
-        let batch = self.give(id, &pending, &give).await?;
+        let batch = self.give(&c, &pending, &give).await?;
         if batch.is_empty() {
             return Ok(());
         }
@@ -737,7 +738,7 @@ pub(crate) async fn owed_again(
     conversation: Uuid,
     tz: Tz,
 ) -> Result<String> {
-    let items = store.items(conversation, false).await?;
+    let items = store.items(root, false).await?;
     let watches = store.watches(conversation).await?;
     let open = match watches.is_empty() {
         true => "No watch is open.".to_string(),

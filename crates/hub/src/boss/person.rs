@@ -1,7 +1,8 @@
 //! The person's own words to a boss that runs its DM as one conversation
-//! (DW-868 §8.1, §9.4), in that DM or in its Slack thread: one input to that
-//! conversation, recorded as a `person` notice its running turn takes in or
-//! its next turn starts on, never a turn of their own beside the boss's.
+//! (DW-868 §8.1, §9.4), in that DM, a thread of it or its Slack thread: one
+//! input to that conversation, or the thread's own, recorded as a `person`
+//! notice its running turn takes in or its next turn starts on, never a turn
+//! of their own beside the boss's.
 //! Shown in the DM as they sent them, and kept once however often Desk or
 //! Slack sends them again.
 
@@ -119,6 +120,12 @@ pub(crate) fn told_target(thread: Option<String>) -> DeskTarget {
     DeskTarget::of_turn(&DeskPlace::Dm { thread }, DESK_CHANNEL, None, false)
 }
 
+/// Where the words of `c`'s boss go in Desk: `thread` of its main DM, by
+/// default the one `c` is when it is a child.
+pub(crate) fn told_in(c: &Conversation, thread: Option<String>) -> DeskTarget {
+    told_target(thread.or_else(|| c.anchor().map(str::to_string)))
+}
+
 /// What a boss names its DM by where it may name one of its threads.
 pub(crate) const DM: &str = "dm";
 
@@ -152,9 +159,10 @@ pub(crate) struct Words<'a> {
     pub unseen: Option<String>,
 }
 
-/// Gives the person's DM message to the conversation `session_id` is, or
-/// whose DM holds the message the thread `session_id` is on, when the boss
-/// of `service` runs that DM as one now and `owner` is its person: the DM
+/// Gives the person's DM message to the conversation `session_id` is: the
+/// boss's main one, or for a thread of its DM the thread's own beside it
+/// ([`super::channels`]), when the boss of `service` runs that DM as one
+/// now and `owner` is its person: the DM
 /// of a boss of this hub's Desk, or the boss conversation of their Desk
 /// group elsewhere that a boss here runs. `None` when it isn't such a DM,
 /// or the message is a command or another agent's hand-off, so it runs as
@@ -207,28 +215,32 @@ pub(crate) async fn given(
             return Some(Err(UNKEPT.into()));
         }
     };
-    let c = found.filter(|c| c.key.person == owner && c.key.agent == service.agent_id.as_str())?;
+    let main = found
+        .filter(|c| c.key.person == owner && c.key.agent == service.agent_id.as_str())?;
     let here = crew
         .as_deref()
-        .filter(|crew| conversation::running(crew, &c).is_some());
-    if here.is_none() && !super::remote::conversing(state, service, &c) {
+        .filter(|crew| conversation::running(crew, &main).is_some());
+    if here.is_none() && !super::remote::conversing(state, service, &main) {
         return None;
     }
     let started = desk.turn.thread_started();
-    if let (Via::Thread(parent), None) = (words.via, &started) {
-        match crate::desk_conversations::parent_in_dm(service.sessions.as_ref(), &dm, owner, parent)
-        {
-            Ok(true) => {}
-            Ok(false) => return Some(Err(NO_PARENT.into())),
-            Err(e) => {
-                tracing::warn!(session = session_id, error = %format!("{e:#}"), "the message the person's thread is on couldn't be read");
-                return Some(Err(UNKEPT.into()));
-            }
-        }
-    }
     if desk.turn.edit.is_some() {
         return Some(Err(NO_EDITS.into()));
     }
+    let c = match words.via {
+        Via::Thread(parent) => {
+            let opened = beside(&bosses, service, &main, session_id, &dm, parent, started.is_some());
+            match opened.await {
+                Ok(Some(c)) => c,
+                Ok(None) => return Some(Err(NO_PARENT.into())),
+                Err(e) => {
+                    tracing::warn!(session = session_id, error = %format!("{e:#}"), "the person's thread couldn't be given its own conversation");
+                    return Some(Err(UNKEPT.into()));
+                }
+            }
+        }
+        Via::Desk | Via::Slack => main,
+    };
     let (files, shown, unopened) = openable(&service.sessions, &c, words.files).await;
     let words = Words {
         files: &files,
@@ -257,6 +269,36 @@ pub(crate) async fn given(
         }
     }
     Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
+}
+
+/// The conversation of the thread of `main`'s DM `dm` on its row `parent`,
+/// kept in the session `session`: the one it has, or one made for it when
+/// the thread was just `started` or is on a row the DM holds. `None` for a
+/// thread on no row of it.
+async fn beside(
+    bosses: &Bosses,
+    service: &AgentService,
+    main: &Conversation,
+    session: &str,
+    dm: &str,
+    parent: &str,
+    started: bool,
+) -> Result<Option<Conversation>> {
+    let Ok(id) = session.parse::<Uuid>() else {
+        return Ok(None);
+    };
+    let sessions = service.sessions.as_ref();
+    if let Some(c) = bosses.store.conversation(id).await? {
+        return Ok(c.child.as_ref().is_some_and(|child| child.parent == main.id).then_some(c));
+    }
+    let on_a_row = started
+        || crate::desk_conversations::parent_in_dm(sessions, dm, &main.key.person, parent)?;
+    match on_a_row {
+        true => super::channels::thread(bosses, sessions, main, id, parent)
+            .await
+            .map(Some),
+        false => Ok(None),
+    }
 }
 
 /// Of `files` the person sent `c`, those its boss can open, in order and
@@ -360,7 +402,7 @@ pub(crate) async fn take(
 ) -> Result<bool> {
     let on = match words.via {
         Via::Thread(parent) if parent != words.id => {
-            crate::desk_surface::message_in_chain(sessions, &c.id.to_string(), parent)?
+            crate::desk_surface::message_in_chain(sessions, &c.root().to_string(), parent)?
                 .map(|(_, entry)| quoted_on(&entry))
         }
         _ => None,

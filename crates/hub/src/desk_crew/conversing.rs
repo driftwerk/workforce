@@ -869,7 +869,7 @@ impl CrewHub {
                 crate::desk_surface::deliver(
                     &b.service,
                     &c.key.person,
-                    &person::told_target(thread.clone()),
+                    &person::told_in(c, thread.clone()),
                     delivery,
                 )
                 .await
@@ -930,7 +930,7 @@ impl CrewHub {
                 crate::desk_surface::signal(
                     (&b.service).into(),
                     &c.key.person,
-                    &person::told_target(thread),
+                    &person::told_in(c, thread),
                     &delivered,
                     DeliveryKind::Update,
                 )

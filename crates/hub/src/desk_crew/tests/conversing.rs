@@ -968,9 +968,10 @@ async fn a_turn_that_heard_the_person_keeps_its_closing_words_as_its_answer() {
     .await;
 }
 
-/// The person's reply in a thread of the boss's DM is its conversation's:
-/// the turn it wakes acts as the conversation, starting the session they
-/// asked for, and its answer goes into their thread.
+/// The person's reply in a thread of the boss's DM is the thread's own
+/// conversation's, beside the main one: the turn it wakes acts as the boss,
+/// starting the session they asked for, and its answer goes into their
+/// thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there() {
     use crate::boss::runner::Hands as _;
@@ -1114,8 +1115,9 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
 
 /// With "Always reply in a thread", the person's message starts the thread
 /// on itself: kept in the DM as its parent, out of the model's history, it
-/// is the conversation's once, answered in its thread; a reply in a thread
-/// on a message no longer in the DM is refused, never run on its own.
+/// is the thread's own conversation's once, beside main, answered in its
+/// thread; a reply in a thread on a message no longer in the DM is refused,
+/// never run on its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_there() {
     use crate::boss::runner::Hands as _;
@@ -1230,10 +1232,30 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
             "its file shown on it in the DM"
         );
         let channel = dm_thread_channel(&parent);
-        let notices = store
-            .person_words(c.id, chrono::Utc::now() - chrono::Duration::days(1))
-            .await
+        let own: Uuid = overseer
+            .sessions
+            .find(&channel, PERSON)
+            .unwrap()
+            .unwrap()
+            .id
+            .parse()
             .unwrap();
+        let words_of = |id: Uuid| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .person_words(id, chrono::Utc::now() - chrono::Duration::days(1))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(
+            words_of(c.id).await.is_empty(),
+            "main goes on, never given the thread's words"
+        );
+        let thread = store.conversation(own).await.unwrap().unwrap();
+        assert_eq!(thread.root(), c.id, "the thread is a conversation of its own");
+        let notices = words_of(own).await;
         assert_eq!(notices.len(), 1, "given once: {notices:?}");
         assert!(
             notices[0].notice.text.contains(&format!(
@@ -1268,14 +1290,8 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
             Some(Err(crate::boss::person::NO_PARENT.to_string())),
             "a thread on no message of the DM"
         );
-        assert_eq!(
-            store
-                .person_words(c.id, chrono::Utc::now() - chrono::Duration::days(1))
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(words_of(own).await.len(), 1);
+        assert!(words_of(c.id).await.is_empty());
     })
     .await;
 }

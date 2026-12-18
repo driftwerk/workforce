@@ -868,8 +868,19 @@ fn read_list(items: &[WorkItem], all: bool) -> String {
     }
 }
 
+/// The items of `c`'s family's list that `c` acts on, ordered as the list
+/// is.
+pub(crate) async fn held(store: &dyn BossStore, c: &Conversation) -> Result<Vec<WorkItem>> {
+    Ok(store
+        .items(c.root(), false)
+        .await?
+        .into_iter()
+        .filter(|i| i.held_by == c.holds())
+        .collect())
+}
+
 /// `item` whole, with everything under it, open and closed.
-fn read_whole(items: &[WorkItem], item: &WorkItem) -> String {
+pub(crate) fn read_whole(items: &[WorkItem], item: &WorkItem) -> String {
     let whole: Vec<WorkItem> = std::iter::once(item)
         .chain(under(items, item.id))
         .cloned()
@@ -1125,7 +1136,7 @@ impl WorkTool {
         let conversation = self.conversation().await?;
         let items = self
             .store
-            .items(conversation.id, false)
+            .items(conversation.root(), false)
             .await
             .map_err(unread)?;
         let now = self.store.now().await.map_err(unread)?;
@@ -1137,9 +1148,13 @@ impl WorkTool {
             .into_iter()
             .map(|w| w.id)
             .collect();
-        let change = change(conversation.id, &items, &watches, act, input, now)?;
+        let change = change(conversation.root(), &items, &watches, act, input, now)?;
         for item in &change.add {
-            self.store.add_item(item).await.map_err(unkept)?;
+            let held = WorkItem {
+                held_by: conversation.holds(),
+                ..item.clone()
+            };
+            self.store.add_item(&held).await.map_err(unkept)?;
         }
         for item in &change.save {
             self.store

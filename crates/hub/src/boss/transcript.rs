@@ -147,7 +147,13 @@ impl TranscriptKeeper for KeptTranscripts {
         if task.contains(super::work::INDEX) {
             return Ok(None);
         }
-        super::runner::owed_again(self.store.as_ref(), conversation_of(session)?, self.tz)
+        let id = conversation_of(session)?;
+        let c = self
+            .store
+            .conversation(id)
+            .await?
+            .ok_or_else(|| eyre!("no boss conversation {id}"))?;
+        super::runner::owed_again(self.store.as_ref(), &c, self.tz)
             .await
             .map(Some)
     }

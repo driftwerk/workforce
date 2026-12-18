@@ -785,6 +785,10 @@ pub struct DeskMark {
     /// everything else, which is never hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<Weight>,
+    /// A row of a boss's main DM that a work channel hangs on: the
+    /// channel's conversation, opened as the thread on this row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 /// How much a row of a boss's conversation beside its words to the person
