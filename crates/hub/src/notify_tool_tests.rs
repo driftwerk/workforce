@@ -411,13 +411,16 @@ async fn two_replicas_running_the_same_job_notify_once() {
             };
             let (a, b) = (replica(pool.clone()).await, replica(pool).await);
             let input = json!({ "title": "All merged", "key": "prs-merged:412-413" });
-            let run = |tool: &NotifyTool| {
+            let (first, second) = tokio::join!(
                 CURRENT_USER_ID.scope(
                     "ann".into(),
-                    with_desk(Some(dm_scope("ann")), tool.execute(input.clone())),
-                )
-            };
-            let (first, second) = tokio::join!(run(&a), run(&b));
+                    with_desk(Some(dm_scope("ann")), a.execute(input.clone())),
+                ),
+                CURRENT_USER_ID.scope(
+                    "ann".into(),
+                    with_desk(Some(dm_scope("ann")), b.execute(input.clone())),
+                ),
+            );
             let mut said: Vec<String> = [first.unwrap(), second.unwrap()]
                 .iter()
                 .map(|r| status(r).0.to_string())
