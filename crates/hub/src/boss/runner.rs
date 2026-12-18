@@ -412,7 +412,9 @@ impl Runner {
         };
         let ran = self.holding(id, gives).await;
         drop(claim);
-        self.freed(&c).await?;
+        if let Err(e) = self.freed(&c).await {
+            tracing::warn!(conversation = %id, error = %format!("{e:#}"), "the channels waiting for a boss's slot weren't woken: the sweep wakes them");
+        }
         ran
     }
 

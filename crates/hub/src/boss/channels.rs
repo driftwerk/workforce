@@ -196,10 +196,10 @@ pub(crate) async fn spread(
         .iter()
         .filter(|i| i.parent.is_none() && i.held_by.is_none() && taken_up(i))
     {
-        if !room(bosses.store.as_ref(), main).await? {
-            return kept_in_main(bosses.store.as_ref(), main, top).await;
+        match room(bosses.store.as_ref(), main).await? {
+            true => open(bosses, sessions, main, top).await.map(drop)?,
+            false => kept_in_main(bosses.store.as_ref(), main, top).await?,
         }
-        open(bosses, sessions, main, top).await?;
     }
     Ok(())
 }
