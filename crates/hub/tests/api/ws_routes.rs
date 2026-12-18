@@ -339,6 +339,7 @@ async fn a_desk_connection_sends_turns_the_agent_reads_in_their_place() {
             "desk.dm_threads",
             "desk.thread_starts",
             "desk.deliveries",
+            "desk.notices",
         ]
     } else {
         &[]
