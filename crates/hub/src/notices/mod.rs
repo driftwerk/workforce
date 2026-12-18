@@ -388,8 +388,9 @@ pub trait NoticeStore: Send + Sync {
     async fn states(&self, owner: &str, ids: &[Uuid]) -> Result<Vec<Notice>>;
     /// A page of `owner`'s notifications, newest first.
     async fn list(&self, owner: &str, filter: &Filter) -> Result<Vec<Notice>>;
-    /// How many of `owner`'s notifications wait for them.
-    async fn unseen(&self, owner: &str) -> Result<u64>;
+    /// How many of `owner`'s notifications (from `agent`, when one is
+    /// given) wait for them.
+    async fn unseen(&self, owner: &str, agent: Option<&str>) -> Result<u64>;
     /// Notes what `owner` did with notification `id`, on computer `on`:
     /// it as it now stands, and whether it moved; `None` when it is none of
     /// theirs.
