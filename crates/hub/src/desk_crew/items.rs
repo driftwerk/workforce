@@ -403,12 +403,11 @@ impl CrewHub {
                 .map(str::to_string)
         };
         let cant_decide = some_of("cant_decide");
-        // A boss that runs as one conversation asks at every level, and
-        // keeps no plans to ask about: its goals are on its work list.
+        // A boss that runs as one conversation asks at every level.
         let classic = b.oversight.runtime != workforce_common::oversight::Runtime::Conversation;
         // Whether to end or remove a plan of its own: asked in Desk's words,
         // on Desk's buttons, and done by the person's answer there alone.
-        if let Some(ending) = input["proposal"]["ending"].as_str().filter(|_| classic) {
+        if let Some(ending) = input["proposal"]["ending"].as_str() {
             let ending = workforce_desk::plan::Ending::parse(ending.trim())
                 .ok_or("proposal.ending is end or remove.")?;
             let id: Uuid = input["plan_id"]
@@ -421,7 +420,7 @@ impl CrewHub {
         }
         // A question about a goal of its own: what it proposes is checked
         // now, so the person's answer applies only that.
-        let about_goal = match input["plan_id"].as_str().filter(|_| classic) {
+        let about_goal = match input["plan_id"].as_str() {
             Some(id) => {
                 let id: Uuid = id
                     .trim()
@@ -434,7 +433,7 @@ impl CrewHub {
                 };
                 Some((plan, proposal))
             }
-            None if classic && input.get("proposal").is_some_and(|p| !p.is_null()) => {
+            None if input.get("proposal").is_some_and(|p| !p.is_null()) => {
                 return Err("A proposal is about a plan's goal: give its plan_id too.".into())
             }
             None => None,
