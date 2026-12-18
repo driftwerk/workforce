@@ -1000,13 +1000,15 @@ impl CrewHub {
     }
 
     /// Tells the conversation of the boss `agent`, when it runs as one, of
-    /// the person's doing elsewhere: which conversation was told. Only when
-    /// one person has a running conversation with it here: what they do on
-    /// Desk's buttons doesn't say whose it is, so with two it is told to
-    /// neither.
+    /// the person's doing elsewhere: which conversation was told, the one of
+    /// its family that asked `asked`, or acts on what it is `about`. Only
+    /// when one person has a running conversation with it here: what they
+    /// do on Desk's buttons doesn't say whose it is, so with two it is told
+    /// to neither.
     pub(crate) async fn notice_conversing(
         &self,
         agent: &str,
+        asked: Option<Uuid>,
         about: Option<String>,
         dedupe: String,
         text: String,
@@ -1017,10 +1019,20 @@ impl CrewHub {
             Untold::Unreached
         })?;
         match running.as_slice() {
-            [c] => match self.notice(c.id, about, dedupe, text).await {
-                true => Ok(c.id),
-                false => Err(Untold::Unreached),
-            },
+            [c] => {
+                let asked = asked.map(crate::boss::channels::ask_key);
+                let abouts = asked.as_deref().into_iter().chain(about.as_deref());
+                let to = crate::boss::channels::acting_on(bosses.store.as_ref(), c.id, abouts)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "who asked couldn't be read: main is told");
+                        c.id
+                    });
+                match self.notice(to, about, dedupe, text).await {
+                    true => Ok(to),
+                    false => Err(Untold::Unreached),
+                }
+            }
             [] => Err(Untold::Unreached),
             _ => Err(Untold::Whose),
         }
@@ -1112,6 +1124,24 @@ impl CrewHub {
             );
         }
         Ok(running)
+    }
+
+    /// Keeps that the conversation whose turn this is asked the person the
+    /// Desk item `item`, so their answer goes back to it.
+    pub(crate) async fn asked_in_turn(&self, item: Uuid) {
+        let Some(bosses) = self.state.boss.as_ref() else {
+            return;
+        };
+        let store = bosses.store.as_ref();
+        let kept = async {
+            match crate::boss::this_turns(store).await? {
+                Some(c) => crate::boss::channels::asked(store, &c, item).await,
+                None => Ok(()),
+            }
+        };
+        if let Err(e) = kept.await {
+            tracing::warn!(%item, error = %format!("{e:#}"), "who asked the person wasn't kept: their answer goes to main");
+        }
     }
 
     /// Records the person's doing elsewhere in `conversation`: whether it

@@ -138,7 +138,9 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
         .get_or_create(&dm_thread_channel("row-1"), "kingsley", "desk")
         .unwrap();
     let id: Uuid = session.id.parse().unwrap();
-    let thread = thread(&bosses, &sessions, &main, id, "row-1").await.unwrap();
+    let thread = thread(&bosses, &sessions, &main, id, "row-1")
+        .await
+        .unwrap();
     assert_eq!(thread.id, id);
     assert_eq!(thread.anchor(), Some("row-1"));
     assert_eq!(thread.child.as_ref().and_then(|c| c.item), None);

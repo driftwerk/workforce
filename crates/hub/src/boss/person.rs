@@ -215,8 +215,8 @@ pub(crate) async fn given(
             return Some(Err(UNKEPT.into()));
         }
     };
-    let main = found
-        .filter(|c| c.key.person == owner && c.key.agent == service.agent_id.as_str())?;
+    let main =
+        found.filter(|c| c.key.person == owner && c.key.agent == service.agent_id.as_str())?;
     let here = crew
         .as_deref()
         .filter(|crew| conversation::running(crew, &main).is_some());
@@ -229,7 +229,15 @@ pub(crate) async fn given(
     }
     let c = match words.via {
         Via::Thread(parent) => {
-            let opened = beside(&bosses, service, &main, session_id, &dm, parent, started.is_some());
+            let opened = beside(
+                &bosses,
+                service,
+                &main,
+                session_id,
+                &dm,
+                parent,
+                started.is_some(),
+            );
             match opened.await {
                 Ok(Some(c)) => c,
                 Ok(None) => return Some(Err(NO_PARENT.into())),
@@ -289,10 +297,14 @@ async fn beside(
     };
     let sessions = service.sessions.as_ref();
     if let Some(c) = bosses.store.conversation(id).await? {
-        return Ok(c.child.as_ref().is_some_and(|child| child.parent == main.id).then_some(c));
+        return Ok(c
+            .child
+            .as_ref()
+            .is_some_and(|child| child.parent == main.id)
+            .then_some(c));
     }
-    let on_a_row = started
-        || crate::desk_conversations::parent_in_dm(sessions, dm, &main.key.person, parent)?;
+    let on_a_row =
+        started || crate::desk_conversations::parent_in_dm(sessions, dm, &main.key.person, parent)?;
     match on_a_row {
         true => super::channels::thread(bosses, sessions, main, id, parent)
             .await
