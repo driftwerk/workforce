@@ -117,6 +117,10 @@ pub enum Command {
     /// `create`, `add`, `remove`, `delete`). Human-only: the agent cannot emit a
     /// `cmd:`, so it can never switch or weaken an environment itself.
     Env { args: Option<String> },
+    /// `/asks [on|off]` — whether the agent asks first (`on`) or acts on its
+    /// own (`off`), or, bare, which it does. Its owner or an admin flips it
+    /// ([`crate::sentinel_switch`]); the agent cannot emit a `cmd:`.
+    Asks { args: Option<String> },
     /// `/skills` — the agent's skills and whether each is ready, as
     /// `system.list_skills` reads them.
     Skills,
@@ -236,6 +240,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Who else can reach a playbook of yours, or who owns it (`workflow` and `monitor` take the same)",
     ),
     info(
+        "asks",
+        "[on|off]",
+        &[],
+        "Whether the agent asks you first (`on`) or acts on its own (`off`); owner or admin",
+    ),
+    info(
         "remote-mcp",
         "token [label]|tokens|token revoke <id|label>",
         &[],
@@ -293,6 +303,7 @@ const KNOWN: &[&str] = &[
     "mcp",
     "remote-mcp",
     "env",
+    "asks",
 ];
 
 /// The edits (insert, delete, substitute, swap two neighbours) from `a` to `b`.
@@ -659,6 +670,7 @@ pub fn parse_command(message: &str) -> Option<Command> {
         }
         "/remote-mcp" => Some(Command::RemoteMcp { args }),
         "/env" => Some(Command::Env { args }),
+        "/asks" => Some(Command::Asks { args }),
         // A lone unknown word is answered; anything else goes to the agent.
         other => unknown_command(other, args.as_deref()),
     }
@@ -813,11 +825,44 @@ pub async fn execute_command(
             crate::remote_mcp::command::execute(service, user, args.as_deref()).await
         }
         Command::Env { args } => execute_env(service, channel, user, args.as_deref()).await,
+        Command::Asks { args } => {
+            let person = crate::user_config::current_identity_id();
+            execute_asks(service, person.as_deref().unwrap_or(user), args.as_deref()).await
+        }
         Command::Skills => execute_skills(service),
         Command::Unknown { near } => CommandResult::info(format!(
             "Unknown command. Did you mean `/{near}`? Type `/help` for what this agent \
              understands."
         )),
+    }
+}
+
+/// `cmd: asks [on|off]`: show or flip whether the agent asks first.
+async fn execute_asks(service: &AgentService, person: &str, args: Option<&str>) -> CommandResult {
+    use crate::sentinel_switch::{flip, said, By};
+    use workforce_common::sentinel_asks::Asks;
+    let store = crate::serve::shared_workflow_store(&service.config).await;
+    let to =
+        match args.map(str::trim).unwrap_or("").to_lowercase().as_str() {
+            "" | "status" => {
+                let asks = crate::sentinel_asks::asks_in(service, store.as_deref()).await;
+                return CommandResult::info(said(asks));
+            }
+            "on" | "first" => Asks::Risky,
+            "off" | "own" => Asks::Dangerous,
+            _ => return CommandResult::info(
+                "Usage: `cmd: asks on` to have the agent ask you first, `cmd: asks off` to have \
+                 it act on its own, or `cmd: asks` to see which it does.",
+            ),
+        };
+    let by = By {
+        person,
+        admin: false,
+        via: "slack",
+    };
+    match flip(service, store.as_deref(), to, by).await {
+        Ok(asks) => CommandResult::info(said(asks)),
+        Err(e) => CommandResult::info(e.to_string()),
     }
 }
 
@@ -2259,6 +2304,37 @@ fn resolve_model_name(service: &AgentService, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_is_a_command_with_its_words() {
+        assert_eq!(
+            parse_command("cmd: asks off"),
+            Some(Command::Asks {
+                args: Some("off".into())
+            })
+        );
+        assert_eq!(parse_command("/asks"), Some(Command::Asks { args: None }));
+    }
+
+    /// `cmd: asks` says what the agent does; someone not its owner changes
+    /// nothing; a word it doesn't take gets the usage.
+    #[tokio::test]
+    async fn asks_shows_and_refuses_whoever_isn_t_its_owner() {
+        let data = tempfile::tempdir().unwrap();
+        let service = crate::serve::testing::plain_service(data.path()).await;
+        let someone = "6a1f4e22-8f0a-4c2f-9d44-3c1e0b7f3d52";
+        let said = execute_asks(&service, someone, None).await.text;
+        assert!(said.starts_with("It acts on its own."), "{said}");
+        let refused = execute_asks(&service, someone, Some("on")).await.text;
+        assert!(
+            refused.starts_with("Only this agent's owner or an admin"),
+            "{refused}"
+        );
+        assert!(execute_asks(&service, someone, Some("maybe"))
+            .await
+            .text
+            .starts_with("Usage:"));
+    }
 
     use workforce_common::settings::EnvironmentDef;
 

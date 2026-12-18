@@ -38,7 +38,7 @@ pub async fn asks(service: &AgentService) -> Asks {
 
 /// What `service`'s agent asks about first, as `store`'s history says, or
 /// its file on a hub that keeps none.
-async fn asks_in(service: &AgentService, store: Option<&WorkflowStore>) -> Asks {
+pub(crate) async fn asks_in(service: &AgentService, store: Option<&WorkflowStore>) -> Asks {
     let hub = service.config.sentinel.asks;
     match store {
         Some(store) => saved(store, service.agent_id.as_str(), hub).await,
