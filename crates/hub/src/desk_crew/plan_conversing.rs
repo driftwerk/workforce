@@ -75,7 +75,7 @@ impl CrewHub {
             .noticed(c.id, &settled_dedupe(p))
             .await
             .inspect_err(|e| tracing::warn!(plan = %p.id, error = %format!("{e:#}"), "whether a settled plan's boss was told wasn't read"))
-            .unwrap_or(true)
+            .map_or(true, |told| told.is_some())
     }
 
     /// What plan `detail`'s boss, overseeing as `o` in one conversation, is
@@ -109,7 +109,7 @@ impl CrewHub {
                     return;
                 }
                 (
-                    format!("plan_done:{id}"),
+                    done_dedupe(id),
                     format!(
                         "Your plan “{}” (plan_id {id}) is finished. {ended} Desk told the person so in your DM: don't tell them again. Keep your work list current, and tell them only what they still need to know of it.",
                         crew::one_line(&p.goal, 200)
@@ -202,6 +202,12 @@ impl CrewHub {
 
 /// What the notice telling plan `p`'s boss it is settled with its goal not
 /// read met is known by: once a revision.
-fn settled_dedupe(p: &Plan) -> String {
+pub(super) fn settled_dedupe(p: &Plan) -> String {
     format!("plan_settled:{}:{}", p.id, p.revision)
+}
+
+/// What the notice telling plan `id`'s boss that Desk finished it is known
+/// by.
+pub(super) fn done_dedupe(id: Uuid) -> String {
+    format!("plan_done:{id}")
 }

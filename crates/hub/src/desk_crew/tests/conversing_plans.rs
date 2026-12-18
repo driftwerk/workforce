@@ -14,6 +14,7 @@ use super::conversing::{conversing, with_stores, Boss};
 use super::plans::{judged, person_says, proposed, started};
 use super::*;
 use crate::boss::store::NoticeKind;
+use crate::desk_crew::plan_conversing::{done_dedupe, settled_dedupe};
 
 const ACTS: &str = "hand_out_work = true";
 
@@ -60,6 +61,16 @@ async fn plan_cards(b: &Boss, id: uuid::Uuid) -> usize {
         .values()
         .filter(|e| e.plan.as_ref().is_some_and(|p| p.id == id))
         .count()
+}
+
+/// The notice the boss's conversation was given known by `dedupe`, whether
+/// or not a turn took it since.
+async fn told(b: &Boss, dedupe: &str) -> Option<crate::boss::store::NewNotice> {
+    b.store
+        .noticed(b.conversation, dedupe)
+        .await
+        .unwrap()
+        .map(|n| n.notice)
 }
 
 /// The `plan` notices waiting for the boss's conversation that say `said`.
@@ -236,12 +247,11 @@ async fn a_plan_with_nothing_left_to_do_is_finished_by_desk_and_its_boss_told_on
         b.crew
             .plan_turn(id, vec!["Every ticket is done.".into()])
             .await;
-        let told = plan_notices(&b, "is finished").await;
-        assert_eq!(told.len(), 1, "told once: {told:?}");
+        let finished = told(&b, &done_dedupe(id)).await.expect("told");
         assert!(
-            told[0].text.contains("don't tell them again"),
+            finished.text.contains("don't tell them again"),
             "{}",
-            told[0].text
+            finished.text
         );
     })
     .await;
@@ -273,8 +283,14 @@ async fn a_conversation_boss_finishes_only_a_plan_settled_with_its_goal_not_read
         all_moved(&b.d, id, TicketState::Dropped).await;
         b.crew.plan_turn(id, vec!["Every ticket is settled.".into()]).await;
         b.crew.plan_turn(id, vec!["Every ticket is settled.".into()]).await;
-        let told = plan_notices(&b, "crew.plan (action finish)").await;
-        assert_eq!(told.len(), 1, "told once a revision: {told:?}");
+        let p = b.d.plan(id).await.unwrap().summary.plan;
+        let settled = told(&b, &settled_dedupe(&p)).await.expect("told");
+        assert!(
+            settled.text.contains("crew.plan (action finish)"),
+            "{}",
+            settled.text
+        );
+        assert!(b.crew.settled_told(&p).await);
         assert_ne!(
             b.d.plan(id).await.unwrap().summary.plan.state,
             PlanState::Done,
@@ -369,7 +385,8 @@ async fn a_settled_plan_whose_goal_is_met_later_is_finished_by_desk() {
         b.crew
             .plan_turn(id, vec!["Every ticket is settled.".into()])
             .await;
-        assert_eq!(plan_notices(&b, "crew.plan (action finish)").await.len(), 1);
+        let p = b.d.plan(id).await.unwrap().summary.plan;
+        assert!(told(&b, &settled_dedupe(&p)).await.is_some());
 
         let met = workforce_desk::goal::Met {
             at: chrono::Utc::now(),
@@ -381,7 +398,7 @@ async fn a_settled_plan_whose_goal_is_met_later_is_finished_by_desk() {
             (b.d.plan(id).await.ok()?.summary.plan.state == PlanState::Done).then_some(())
         })
         .await;
-        assert_eq!(plan_notices(&b, "is finished").await.len(), 1);
+        eventually("its boss told", async || told(&b, &done_dedupe(id)).await).await;
     })
     .await;
 }

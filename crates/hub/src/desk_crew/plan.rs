@@ -3982,6 +3982,7 @@ pub(super) fn plan_loop(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
                 () = cancel.cancelled() => return,
                 received = events.recv() => match received {
                     Ok(DeskEvent::Ticket { ticket }) => {

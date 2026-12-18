@@ -379,3 +379,14 @@ fn every_acting_call_is_said_in_plain_words() {
         assert!(!said.contains("crew."), "{call}: {said}");
     }
 }
+
+#[test]
+fn a_crew_calls_name_is_said_as_the_tool_and_word_that_make_it_once() {
+    let said = in_its_words("Finish it with crew.plan_finish, or change it with crew.plan_update.");
+    assert_eq!(
+        said,
+        "Finish it with crew.plan (action finish), or change it with crew.plan (action update)."
+    );
+    assert_eq!(in_its_words(&said), said, "said once");
+    assert_eq!(in_its_words("crew.no_such_call"), "crew.no_such_call");
+}

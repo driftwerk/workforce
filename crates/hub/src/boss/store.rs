@@ -604,9 +604,9 @@ pub trait BossStore: Send + Sync {
 
     /// Records a notice; its `seq`, or `None` when its `dedupe` was there.
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>>;
-    /// Whether a notice known by `dedupe` was recorded for `conversation`
-    /// and not pruned since.
-    async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<bool>;
+    /// The notice recorded for `conversation` known by `dedupe`, whatever
+    /// became of it since, until it is pruned.
+    async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>>;
     /// The oldest `limit` pending notices.
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>>;
     /// Marks those of `seqs` still pending as given to `turn`; those it marked.
