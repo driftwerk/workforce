@@ -73,28 +73,6 @@ async fn charged(store: &dyn BossStore, main: Uuid, key: &str) -> Result<Option<
         .map(|c| c.conversation))
 }
 
-/// `notice`, for a main conversation, for the conversation of its family
-/// that acts on what it is about ([`acting_on`]); main's own when that
-/// can't be read, which is said.
-pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotice {
-    match acting_on(
-        store,
-        notice.conversation,
-        notice.about.as_deref().as_slice(),
-    )
-    .await
-    {
-        Ok(conversation) => NewNotice {
-            conversation,
-            ..notice
-        },
-        Err(e) => {
-            tracing::warn!(about = ?notice.about, error = %format!("{e:#}"), "who acts on what a notice is about couldn't be read: it goes to main");
-            notice
-        }
-    }
-}
-
 /// The id of the row of main's DM the channel for `item` hangs on.
 fn anchor_of(main: Uuid, item: Uuid) -> String {
     Uuid::new_v5(&main, format!("channel:{item}").as_bytes()).to_string()

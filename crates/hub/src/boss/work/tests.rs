@@ -756,7 +756,7 @@ pub(super) async fn an_ask_is_closed_only_when_the_boss_says_it_is_done(store: A
         .person_words(c.id, Utc::now() - Duration::hours(1))
         .await
         .unwrap();
-    asks::track(store.as_ref(), &given).await.unwrap();
+    asks::track(store.as_ref(), &c, &given).await.unwrap();
     let ask = |id: &str| asks::ask_id(c.id, &format!("dm:{id}"));
     let sweep = store.item(ask("m3")).await.unwrap().unwrap();
     store
