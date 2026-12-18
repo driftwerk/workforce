@@ -524,7 +524,22 @@ pub fn is_read(tool: &str) -> bool {
     if let Some((_, read)) = NAMED.iter().find(|(name, _)| *name == tool) {
         return *read;
     }
-    let words: Vec<&str> = action.split(['.', '_']).collect();
+    reads_by_words(action.split(['.', '_']))
+}
+
+/// [`is_read`] for any tool, a connector's or an MCP server's
+/// (`stripe_list_refunds`): a name with no connector before a dot is read
+/// by its words alone.
+pub fn reads_only(tool: &str) -> bool {
+    match tool.contains('.') {
+        true => is_read(tool),
+        false => reads_by_words(tool.split(['_', '-'])),
+    }
+}
+
+/// Whether `words` name a read and no change.
+fn reads_by_words<'a>(words: impl Iterator<Item = &'a str>) -> bool {
+    let words: Vec<&str> = words.collect();
     words.iter().any(|w| READS.contains(w))
         && !words.iter().any(|w| WRITES.contains(w) || *w == "api")
 }
@@ -656,6 +671,25 @@ mod tests {
             "nameless",
         ] {
             assert!(!is_read(write), "{write} writes");
+        }
+    }
+
+    #[test]
+    fn an_mcp_tool_with_no_connector_is_read_by_its_words() {
+        for read in [
+            "stripe_list_refunds",
+            "xero-get-payments",
+            "linear.issue_list",
+        ] {
+            assert!(reads_only(read), "{read} reads");
+        }
+        for write in [
+            "stripe_create_refund",
+            "xero_payments_api",
+            "nameless",
+            "xero.payment_create",
+        ] {
+            assert!(!reads_only(write), "{write} writes");
         }
     }
 

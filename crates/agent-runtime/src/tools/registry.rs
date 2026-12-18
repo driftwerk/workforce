@@ -102,6 +102,10 @@ impl Tool for ConnectionWrite {
         self.inner.approval_requirement_for(input)
     }
 
+    fn approval_requirement_kind(&self, input: &serde_json::Value) -> crate::tools::Requirement {
+        self.inner.approval_requirement_kind(input)
+    }
+
     crate::delegate_call_facts!(inner);
 
     async fn collect(
