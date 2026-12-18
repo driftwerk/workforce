@@ -321,8 +321,12 @@ impl ConfigTool {
         }
     }
 
-    /// Save `body` over the file this tool read as `read`.
+    /// Save `body` over the file this tool read as `read`, never with a
+    /// `[sentinel]` other than the one last saved.
     async fn save(&self, read: Option<&str>, body: &str) -> Result<serde_json::Value, String> {
+        if crate::sentinel_asks::changed_by(&self.service, self.revisions.as_deref(), body).await {
+            return Err(SENTINEL.to_string());
+        }
         let actor = crate::user_config::current_identity_id();
         let edit = workforce_orchestrator::workflow_store::EditContext::new(
             "agent_tool",
@@ -361,6 +365,11 @@ fn key_path(key: &str) -> Result<Vec<&str>, String> {
     Ok(path)
 }
 
+/// Why the agent can't change `[sentinel]`, by key or by a save carrying a
+/// change made to the file.
+const SENTINEL: &str = "sentinel is human-only: you can't change what you ask the person \
+                        about. Tell them plainly; they change it in your settings";
+
 /// Refuse the settings only a human changes: the agent's environments decide
 /// which instances it may reach, `[oversight]` what it oversees and may do
 /// there, and `[desk_boss]` whether a Desk may make it a boss, so it never
@@ -379,6 +388,7 @@ fn human_only(path: &[&str]) -> Result<(), String> {
              agent's settings"
                 .to_string(),
         ),
+        Some(&"sentinel") => Err(SENTINEL.to_string()),
         Some(&"desk_boss") => Err(
             "desk_boss is human-only: an admin decides whether this agent takes boss work \
              from Desk"
@@ -640,6 +650,9 @@ voice_model = \"gemini-3.8-flash\" # spoken turns\n";
             // Whether it may be made a Desk group's boss.
             "desk_boss",
             "desk_boss.accept",
+            // What it asks the person about first.
+            "sentinel",
+            "sentinel.asks",
         ] {
             assert!(
                 human_only(&key_path(key).unwrap()).is_err(),
