@@ -3805,10 +3805,7 @@ async fn a_sub_agent_of_a_turn_that_read_outside_content_is_held_as_that_turn_is
             ..ContentScope::default()
         }))
     };
-    let config = service
-        .workspace
-        .join(workforce_common::config_files::WORKSPACE_CONFIG);
-    std::fs::write(&config, "[sentinel]\nasks = \"risky\"\n").unwrap();
+    crate::sentinel_asks::asks_first(&service);
     assert!(!created(armed()).await);
     assert!(created(None).await);
     let made = scheduler
@@ -3818,7 +3815,12 @@ async fn a_sub_agent_of_a_turn_that_read_outside_content_is_held_as_that_turn_is
         .find(|job| job.name == "follow-up")
         .expect("made");
     assert!(scheduler.remove_job(&made.id).await);
-    std::fs::remove_file(&config).unwrap();
+    std::fs::remove_file(
+        service
+            .workspace
+            .join(workforce_common::config_files::WORKSPACE_CONFIG),
+    )
+    .unwrap();
     assert!(
         created(armed()).await,
         "acting on its own, it sets the rule up"

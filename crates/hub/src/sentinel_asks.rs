@@ -90,6 +90,20 @@ fn on_this_hub(service: &AgentService, hub: Asks) -> Asks {
     }
 }
 
+/// Makes `service`'s agent ask first (`[sentinel] asks = "risky"`), as
+/// every agent did before it could act on its own: for a test about an ask
+/// such an agent gets.
+#[cfg(test)]
+pub(crate) fn asks_first(service: &AgentService) {
+    std::fs::write(
+        service
+            .workspace
+            .join(workforce_common::config_files::WORKSPACE_CONFIG),
+        "[sentinel]\nasks = \"risky\"\n",
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
