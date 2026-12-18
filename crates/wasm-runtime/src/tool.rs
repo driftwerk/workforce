@@ -12,7 +12,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use eyre::Result;
 
-use workforce_agent::tools::{Tool, ToolResult};
+use workforce_agent::tools::{Requirement, Tool, ToolResult};
 
 use workforce_common::settings::SecretStore;
 
@@ -122,6 +122,10 @@ impl Tool for WasmSkillTool {
     fn approval_requirement(&self) -> Option<String> {
         self.requires_approval
             .then(|| SKILL_APPROVAL_REASON.to_string())
+    }
+
+    fn approval_requirement_kind(&self, _input: &serde_json::Value) -> Requirement {
+        Requirement::Chosen
     }
 
     /// Rendered here on the host from the manifest's template and the call's
