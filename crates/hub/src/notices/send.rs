@@ -1,0 +1,223 @@
+//! Sending a notification, as `notify` does: the person's mute and quiet
+//! hours, the ledger (its key and the hourly limits), then their Desk
+//! conversation with the agent (the durable outbox their Desks drain), the
+//! voice device the turn came from, and a Slack copy when they asked for
+//! one or have no Desk. Nothing is held in a process: a replica that dies
+//! after saving loses nothing, and one that runs it twice notifies once.
+
+use chrono::{DateTime, Utc};
+use eyre::Result;
+use uuid::Uuid;
+use workforce_common::channels::desk::{
+    DeskNotification, DeskPlace, DeskSignal, DeskTarget, DESK_CHANNEL,
+};
+use workforce_core::desk::{Importance, NoticeOpen};
+
+use super::{held_by, key_of, Admitted, Held, NewNotice, NoticeStore};
+use crate::desk_surface::Delivery;
+use crate::serve::AgentService;
+use crate::voice_announce::VoiceAnnouncer;
+
+/// A notification an agent asked to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sending {
+    pub title: String,
+    pub body: String,
+    pub open: Option<NoticeOpen>,
+    pub importance: Importance,
+    pub key: Option<String>,
+}
+
+/// Where a notification reached the person.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Reached {
+    pub desk: bool,
+    pub voice: bool,
+    pub slack: bool,
+}
+
+impl Reached {
+    fn anywhere(self) -> bool {
+        self.desk || self.voice || self.slack
+    }
+}
+
+/// What became of a notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Sent {
+    Delivered(Uuid, Reached),
+    /// Kept for the person's history, unshown, as `Held` says.
+    Held(Uuid, Held),
+    /// The same was sent already.
+    Duplicate(Uuid),
+}
+
+/// What reaches the person: the agent, how to speak, and where Slack is.
+pub(crate) struct Reach<'a> {
+    pub service: &'a AgentService,
+    pub voice: Option<&'a VoiceAnnouncer>,
+}
+
+/// Sends `sending` from `reach`'s agent to `owner`, at `at`.
+pub(crate) async fn send(
+    store: &dyn NoticeStore,
+    reach: Reach<'_>,
+    owner: &str,
+    sending: Sending,
+    at: DateTime<Utc>,
+) -> Result<Sent> {
+    let service = reach.service;
+    let agent_id = service.agent_id.as_str();
+    let title = workforce_common::redact::redact_secrets(sending.title.trim());
+    let body = workforce_common::redact::redact_secrets(sending.body.trim());
+    let prefs = store.prefs(owner, agent_id).await?;
+    let tz = prefs
+        .time_zone
+        .as_deref()
+        .and_then(|tz| tz.parse::<chrono_tz::Tz>().ok())
+        .unwrap_or_else(|| service.config.user_timezone());
+    let (key, holds) = key_of(sending.key.as_deref(), &title, &body, sending.open.as_ref());
+    let notice = NewNotice {
+        owner: owner.to_string(),
+        agent_id: agent_id.to_string(),
+        key,
+        holds,
+        title,
+        body,
+        open: sending.open,
+        importance: sending.importance,
+        held: held_by(&prefs, sending.importance, at.with_timezone(&tz).time()),
+        at,
+    };
+    let taken = match store.admit(&notice, prefs.limits()).await? {
+        Admitted::Duplicate(id) => return Ok(Sent::Duplicate(id)),
+        Admitted::Taken(taken) => taken,
+    };
+    let sent = match taken.held {
+        Some(held) => Sent::Held(taken.id, held),
+        None => {
+            let shown = DeskNotification {
+                id: taken.id,
+                title: taken.title,
+                body: taken.body,
+                open: taken.open,
+                importance: taken.importance,
+            };
+            let reached = deliver(store, &reach, owner, &shown, &prefs).await;
+            if !reached.anywhere() {
+                store.withdraw(owner, taken.id).await?;
+                eyre::bail!(
+                    "the notification reached them nowhere: they have no Desk conversation with \
+                     you here, and no Slack this hub can message"
+                );
+            }
+            Sent::Delivered(taken.id, reached)
+        }
+    };
+    if let Some(push) = crate::session_push::installed() {
+        push.signal(DeskSignal::Notices, Some(owner)).await;
+    }
+    Ok(sent)
+}
+
+/// Delivers `shown` to `owner` everywhere `prefs` and the turn say.
+async fn deliver(
+    store: &dyn NoticeStore,
+    reach: &Reach<'_>,
+    owner: &str,
+    shown: &DeskNotification,
+    prefs: &super::NoticePrefs,
+) -> Reached {
+    let service = reach.service;
+    let desk = match desk_target(service, owner) {
+        Some(target) => {
+            let delivered = crate::desk_surface::deliver(
+                service,
+                owner,
+                &target,
+                Delivery::notification(shown.clone()),
+            )
+            .await;
+            match delivered {
+                Ok(delivered) => {
+                    if let Err(e) = store
+                        .placed(shown.id, &delivered.session_id, &delivered.message_id)
+                        .await
+                    {
+                        tracing::warn!(target: "notices", error = %format!("{e:#}"), "noting where a notification was saved");
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(target: "notices", error = %format!("{e:#}"), "saving a notification in Desk");
+                    false
+                }
+            }
+        }
+        None => false,
+    };
+    let voice = match (prefs.voice_copy, voice_channel(), reach.voice) {
+        (true, Some(channel), Some(announcer)) => announcer
+            .announce(
+                &channel,
+                owner,
+                &crate::formatting::normalize_for_tts(&shown.title),
+            )
+            .await
+            .inspect_err(|e| tracing::warn!(target: "notices", error = %format!("{e:#}"), "saying a notification on a voice device"))
+            .is_ok(),
+        _ => false,
+    };
+    let slack = match prefs.slack_copy || !desk {
+        true => crate::scheduler::slack_dm(service, owner, slack_text(shown))
+            .await
+            .inspect_err(|e| tracing::info!(target: "notices", error = %format!("{e:#}"), "no Slack copy of a notification"))
+            .is_ok(),
+        false => false,
+    };
+    Reached { desk, voice, slack }
+}
+
+/// Where in `owner`'s Desk a notification goes: the conversation the turn
+/// answers to, when the turn is theirs; else their DM with the agent, when
+/// they have one. A job's turn has a Desk place only when it was made in a
+/// Desk conversation, so one made elsewhere, or run as someone else, falls
+/// to the DM.
+fn desk_target(service: &AgentService, owner: &str) -> Option<DeskTarget> {
+    let dm = || DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+    workforce_agent::runner::current_desk()
+        .filter(|scope| scope.owner == owner)
+        .map(|scope| scope.target)
+        .or_else(|| {
+            service
+                .sessions
+                .find(DESK_CHANNEL, owner)
+                .inspect_err(
+                    |e| tracing::warn!(target: "notices", error = %e, "looking for a Desk DM"),
+                )
+                .ok()
+                .flatten()
+                .map(|_| dm())
+        })
+}
+
+/// The voice bridge the turn came from, if it came from one.
+fn voice_channel() -> Option<String> {
+    workforce_agent::runner::CURRENT_VOICE_CHANNEL
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|channel| !channel.is_empty())
+}
+
+/// A notification as a Slack message: its title, body and address in words.
+fn slack_text(shown: &DeskNotification) -> String {
+    let open = match &shown.open {
+        Some(NoticeOpen::Url(url)) => Some(url.as_str()),
+        _ => None,
+    };
+    std::iter::once(format!("\u{1f514} *Notification:* {}", shown.title))
+        .chain(Some(shown.body.clone()).filter(|b| !b.is_empty()))
+        .chain(open.map(str::to_string))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
