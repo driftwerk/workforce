@@ -41,6 +41,23 @@ pub(crate) async fn room(store: &dyn BossStore, main: &Conversation) -> Result<b
     Ok(open < MAX_OPEN)
 }
 
+/// Tells `main`, once, that `item` stays with it, its family being full.
+async fn kept_in_main(store: &dyn BossStore, main: &Conversation, item: &WorkItem) -> Result<()> {
+    let notice = NewNotice {
+        conversation: main.id,
+        kind: NoticeKind::Channel,
+        source: "hub".into(),
+        about: Some(format!("item:{}", item.id)),
+        dedupe: format!("channels-full:{}", item.id),
+        text: format!(
+            "“{}” stays with you, not in a channel of its own: {FULL}",
+            item.title
+        ),
+        at: store.now().await?,
+    };
+    store.record(&notice).await.map(|_| ())
+}
+
 /// The claim on the `n`th of the slots `root`'s children run their turns in.
 pub(crate) fn slot_key(root: Uuid, n: usize) -> String {
     format!("boss-slot:{root}:{n}")
@@ -180,8 +197,7 @@ pub(crate) async fn spread(
         .filter(|i| i.parent.is_none() && i.held_by.is_none() && taken_up(i))
     {
         if !room(bosses.store.as_ref(), main).await? {
-            tracing::info!(conversation = %main.id, "a boss's family is full: its work goes on in main");
-            break;
+            return kept_in_main(bosses.store.as_ref(), main, top).await;
         }
         open(bosses, sessions, main, top).await?;
     }

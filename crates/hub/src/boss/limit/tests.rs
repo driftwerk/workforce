@@ -756,6 +756,8 @@ async fn going_on_in_one_conversation_lifts_its_whole_family() {
     read(&a, 96.0);
     assert_eq!(limits.before_round(&main).await.unwrap(), Round::Held);
     assert_eq!(limits.before_round(&channel).await.unwrap(), Round::Held);
+    assert_eq!(install.told.said().len(), 1, "main speaks for its family");
+    assert_eq!(install.told.cards.lock().len(), 1);
 
     limits.go_on(channel.id).await.unwrap();
     for c in [main.id, channel.id] {
@@ -763,4 +765,5 @@ async fn going_on_in_one_conversation_lifts_its_whole_family() {
         assert!(c.pause.is_none(), "{:?}", c.pause);
         assert!(c.go_on_until.is_some_and(|u| u > Utc::now()));
     }
+    assert_eq!(install.told.said().len(), 2, "{:?}", install.told.said());
 }
