@@ -52,6 +52,8 @@ pub struct ToolGates {
     /// What the agent may do on the person's computer; wired only on a hub
     /// with `[desk]` ([`crate::tools::computer`]).
     pub computer_gate: Option<Arc<dyn ComputerGate>>,
+    /// The agent acts on its own ([`crate::runner::acting_on_its_own`]).
+    pub on_its_own: bool,
     pub arguments: ArgumentValidation,
     pub content_guard: Option<Arc<ContentGuard>>,
 }
@@ -66,6 +68,7 @@ impl From<&RunnerConfig> for ToolGates {
             permission_gate: config.permission_gate.clone(),
             surface_allows: config.surface_allows.clone(),
             computer_gate: config.computer_gate.clone(),
+            on_its_own: crate::runner::acting_on_its_own(),
             arguments: config.arguments,
             content_guard: None,
         }
@@ -694,6 +697,7 @@ fn guarded_call<'a>(
 ) -> crate::security::monitor::Call<'a> {
     let call = crate::security::monitor::Call::new(tool_name, input, effect.as_ref())
         .acting_fully(acts_fully(gates))
+        .acting_on_its_own(gates.on_its_own)
         .on_this_computer(&here.change, &here.own);
     tools
         .get(tool_name)
@@ -1245,6 +1249,7 @@ mod tests {
                 state: cascade,
             })),
             surface_allows: None,
+            on_its_own: false,
             computer_gate: None,
             arguments: ArgumentValidation::default(),
             content_guard: None,

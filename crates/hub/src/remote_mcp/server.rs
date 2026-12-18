@@ -1039,6 +1039,7 @@ mod tests {
                     }),
                     permission_gate: Some(Arc::new(FixedCascade(cascade))),
                     surface_allows: None,
+                    on_its_own: false,
                     computer_gate: None,
                     arguments: workforce_agent::tools::arguments::ArgumentValidation::default(),
                     content_guard: None,

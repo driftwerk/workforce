@@ -52,10 +52,11 @@ pub(crate) const NAMES: [&str; 11] = [
 const PICKS: [&str; 3] = ["action", "decision", "kind"];
 
 /// The fields of a local boss's tools that reach what a Desk elsewhere
-/// keeps for itself: another agent, the person's logins, tickets, a
-/// session handed between engines, a thread of its DM.
-const LOCAL_ONLY: [&str; 8] = [
-    "agent_id", "logins", "ticket", "from", "take_on", "to", "account", "thread",
+/// keeps for itself: another agent, the person's logins, tickets, Desk
+/// plans, a session handed between engines, a thread of its DM.
+const LOCAL_ONLY: [&str; 10] = [
+    "agent_id", "logins", "ticket", "plan_id", "proposal", "from", "take_on", "to", "account",
+    "thread",
 ];
 
 /// The fields of a local boss's waits a boss of a Desk elsewhere isn't

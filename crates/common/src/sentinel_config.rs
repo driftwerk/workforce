@@ -13,6 +13,10 @@ pub struct SentinelConfig {
     /// Gating of Slack senders from outside the bot's home workspace.
     #[serde(default)]
     pub external_users: ExternalUsersConfig,
+    /// What an agent asks the person about first, unless its own
+    /// `[sentinel]` says ([`crate::sentinel_asks`]).
+    #[serde(default)]
+    pub asks: crate::sentinel_asks::Asks,
 }
 
 /// `[sentinel.external_users]`: how to treat Slack senders from outside the
