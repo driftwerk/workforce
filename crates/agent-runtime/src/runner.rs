@@ -17,6 +17,7 @@ use workforce_common::subscription::Served;
 
 use crate::compaction::CompactionEngine;
 use crate::compile_gate::{with_notice, GateTurn, Verdict};
+use crate::follow_through::FollowTurn;
 use crate::llm::anthropic::CACHE_BREAK_MARKER;
 use crate::llm::failover::classify_error;
 use crate::llm::prefix::PrefixFingerprint;
@@ -1379,6 +1380,9 @@ pub struct RunnerConfig {
     /// Checks that code the turn edited builds before it answers; `None`
     /// checks nothing.
     pub compile_gate: Option<crate::compile_gate::CompileGateSettings>,
+    /// Checks that an answer does not leave what was asked undone while the
+    /// agent could still carry it through; `None` checks nothing.
+    pub follow_through: Option<Arc<dyn crate::follow_through::FollowThrough>>,
 }
 
 impl std::fmt::Debug for RunnerConfig {
@@ -1428,6 +1432,7 @@ impl Default for RunnerConfig {
             interactive: false,
             self_serve: crate::tools::approval::SelfServe::Answerable,
             compile_gate: None,
+            follow_through: None,
         }
     }
 }
@@ -4392,6 +4397,8 @@ impl AgentRunner {
     ) -> Result<RunResult> {
         let prior_len = prior_messages.len();
         let mut messages = prior_messages;
+        let mut follow_through =
+            FollowTurn::new(self.config.follow_through.as_ref(), &messages, &content);
         messages.push(LlmMessage {
             role: Role::User,
             content,
@@ -4810,7 +4817,26 @@ impl AgentRunner {
                         messages.push(LlmMessage::user(note));
                         continue;
                     }
-                    Verdict::Finish(notice) => (with_notice(text, notice.as_deref()).0, notice),
+                    Verdict::Finish(notice) => {
+                        if let Some(note) = self
+                            .follow_up(
+                                &mut follow_through,
+                                &text,
+                                &tool_invocations,
+                                rounds,
+                                stop_after_next_round,
+                            )
+                            .await
+                        {
+                            messages.push(LlmMessage {
+                                role: Role::Assistant,
+                                content: vec![ContentBlock::Text { text }],
+                            });
+                            messages.push(LlmMessage::user(note));
+                            continue;
+                        }
+                        (with_notice(text, notice.as_deref()).0, notice)
+                    }
                     Verdict::Cancelled => (text, None),
                 };
 
@@ -5475,6 +5501,11 @@ impl AgentRunner {
     ) -> Result<RunResult> {
         let prior_len = prior_messages.len();
         let mut messages = prior_messages;
+        let mut follow_through = FollowTurn::new(
+            self.config.follow_through.as_ref(),
+            &messages,
+            &task_content,
+        );
         messages.push(LlmMessage {
             role: Role::User,
             content: task_content,
@@ -6116,6 +6147,24 @@ impl AgentRunner {
                         break;
                     }
                     Verdict::Finish(notice) => {
+                        if let Some(note) = self
+                            .follow_up(
+                                &mut follow_through,
+                                &text,
+                                &tool_invocations,
+                                rounds,
+                                stop_after_next_round,
+                            )
+                            .await
+                        {
+                            let _ = progress_tx
+                                .send(ProgressEvent::StreamDiscard {
+                                    reason: StreamDiscardReason::Superseded,
+                                })
+                                .await;
+                            messages.push(LlmMessage::user(note));
+                            continue;
+                        }
                         let (answer, added) = with_notice(text, notice.as_deref());
                         if let Some(added) = added {
                             stream_text_segment(&progress_tx, &added).await;
@@ -6888,6 +6937,27 @@ impl AgentRunner {
             gate.observe(&call.tool_name, &call.input, &call.output, call.success);
         }
         Some(gate)
+    }
+
+    /// The note to carry on with when the answer a turn would give in round
+    /// `rounds` leaves what was asked undone; `None` to answer. A turn asked
+    /// to stop, or with no round after this one, answers.
+    async fn follow_up(
+        &self,
+        turn: &mut Option<FollowTurn>,
+        answer: &str,
+        calls: &[ToolInvocation],
+        rounds: u32,
+        stopping: bool,
+    ) -> Option<String> {
+        let room = !stopping && rounds + 1 < self.config.max_rounds;
+        let note = turn.as_mut()?.note(answer, calls, room).await?;
+        info!(
+            agent = %self.config.agent_id,
+            rounds,
+            "the answer leaves what was asked undone; carrying on"
+        );
+        Some(note)
     }
 
     /// What a turn about to answer in round `rounds` does about the code it
@@ -9552,6 +9622,7 @@ mod tests {
             interactive: false,
             self_serve: crate::tools::approval::SelfServe::Answerable,
             compile_gate: None,
+            follow_through: None,
         };
         let policy = Arc::new(
             workforce_policy::engine::PolicyEngine::from_yaml(policy_yaml).expect("policy parse"),
@@ -9601,6 +9672,7 @@ mod tests {
             interactive: false,
             self_serve: crate::tools::approval::SelfServe::Answerable,
             compile_gate: None,
+            follow_through: None,
         };
         let tools = Arc::new(ToolRegistry::new());
         let policy = Arc::new(
@@ -16230,6 +16302,7 @@ issue?"#;
             interactive: false,
             self_serve: crate::tools::approval::SelfServe::Answerable,
             compile_gate: None,
+            follow_through: None,
         };
         let tools = Arc::new(registry_with(names));
         let policy = Arc::new(
@@ -18057,26 +18130,26 @@ issue?"#;
         use crate::compile_gate::testing::{failed, settings, ScriptedGate, BUILD};
         use crate::compile_gate::CheckReport;
 
-        enum Step {
+        pub(super) enum Step {
             Edit(&'static str),
             Answer(&'static str),
         }
 
         /// Plays `steps` one per model call, recording each call's messages.
-        struct Script {
+        pub(super) struct Script {
             steps: std::sync::Mutex<std::collections::VecDeque<Step>>,
-            seen: std::sync::Mutex<Vec<Vec<LlmMessage>>>,
+            pub(super) seen: std::sync::Mutex<Vec<Vec<LlmMessage>>>,
         }
 
         impl Script {
-            fn new(steps: Vec<Step>) -> Arc<Self> {
+            pub(super) fn new(steps: Vec<Step>) -> Arc<Self> {
                 Arc::new(Self {
                     steps: std::sync::Mutex::new(steps.into()),
                     seen: std::sync::Mutex::default(),
                 })
             }
 
-            fn prompt_text(&self, call: usize) -> String {
+            pub(super) fn prompt_text(&self, call: usize) -> String {
                 self.seen.lock().unwrap()[call]
                     .iter()
                     .flat_map(|m| m.content.iter())
@@ -18135,7 +18208,7 @@ issue?"#;
             }
         }
 
-        struct Named(&'static str);
+        pub(super) struct Named(pub(super) &'static str);
 
         #[async_trait]
         impl Tool for Named {
@@ -18359,6 +18432,206 @@ issue?"#;
 
             assert_eq!(result.response, "done");
             assert_eq!(gate.checks(), 0);
+        }
+    }
+
+    mod follow_through {
+        use super::compile_gate::{Named, Script, Step};
+        use super::*;
+        use crate::follow_through::{FollowThrough, WorkMark};
+
+        /// An `edit` that leaves what it edits staged.
+        struct Stages;
+
+        #[async_trait]
+        impl Tool for Stages {
+            fn name(&self) -> &str {
+                "edit"
+            }
+            fn description(&self) -> &str {
+                "test tool"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(&self, input: serde_json::Value) -> Result<crate::tools::ToolResult> {
+                let work = format!("file:{}", input["path"].as_str().unwrap_or_default());
+                Ok(
+                    crate::tools::ToolResult::success(serde_json::json!({"ok": true}), 0)
+                        .marking([WorkMark::staged(work, "written, not live")]),
+                )
+            }
+        }
+
+        /// Says the first answer it is shown leaves `left` undone.
+        struct FirstStopsShort {
+            left: &'static str,
+            shown: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl FollowThrough for FirstStopsShort {
+            async fn left_undone(
+                &self,
+                request: &[String],
+                answer: &str,
+                staged: &[String],
+            ) -> Option<String> {
+                assert_eq!(request.first().unwrap(), "build it and schedule it");
+                assert!(!staged.is_empty());
+                let mut shown = self.shown.lock().unwrap();
+                shown.push(answer.to_string());
+                (shown.len() == 1).then(|| self.left.to_string())
+            }
+        }
+
+        fn runner(script: &Arc<Script>, check: &Arc<FirstStopsShort>) -> AgentRunner {
+            on(script, check, Arc::new(Stages))
+        }
+
+        fn on(
+            script: &Arc<Script>,
+            check: &Arc<FirstStopsShort>,
+            edit: Arc<dyn Tool>,
+        ) -> AgentRunner {
+            let tools = Arc::new(ToolRegistry::new());
+            tools.register(edit);
+            let config = RunnerConfig {
+                agent_id: workforce_core::types::AgentId::new("test"),
+                model: Some("mock".to_string()),
+                max_rounds: 10,
+                follow_through: Some(Arc::clone(check) as Arc<dyn FollowThrough>),
+                ..Default::default()
+            };
+            AgentRunner::new(
+                config,
+                Arc::clone(script) as Arc<dyn LlmProvider>,
+                tools,
+                Arc::new(
+                    workforce_policy::engine::PolicyEngine::from_yaml(
+                        "rules:\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
+                    )
+                    .expect("policy parse"),
+                ),
+            )
+        }
+
+        fn check() -> Arc<FirstStopsShort> {
+            Arc::new(FirstStopsShort {
+                left: "the schedule is not saved",
+                shown: std::sync::Mutex::default(),
+            })
+        }
+
+        #[tokio::test]
+        async fn an_answer_that_stops_short_takes_one_more_round_to_carry_it_through() {
+            let script = Script::new(vec![
+                Step::Edit("skill/src/lib.rs"),
+                Step::Answer("built and tested; not live yet"),
+                Step::Edit("workflow.toml"),
+                Step::Answer("live: runs at 08:00 and 16:00"),
+            ]);
+            let check = check();
+            let result = runner(&script, &check)
+                .run("build it and schedule it")
+                .await
+                .unwrap();
+
+            assert_eq!(result.response, "live: runs at 08:00 and 16:00");
+            let carried_on = script.prompt_text(2);
+            assert!(
+                carried_on.contains("the schedule is not saved"),
+                "{carried_on}"
+            );
+            assert!(carried_on.contains("built and tested; not live yet"));
+            assert_eq!(check.shown.lock().unwrap().len(), 1, "asked once a turn");
+        }
+
+        #[tokio::test]
+        async fn the_streaming_loop_keeps_the_draft_in_view_and_carries_on() {
+            let script = Script::new(vec![
+                Step::Edit("skill/src/lib.rs"),
+                Step::Answer("not live yet"),
+                Step::Answer("live now"),
+            ]);
+            let (tx, mut rx) = mpsc::channel(1024);
+            let result = runner(&script, &check())
+                .run_with_progress("build it and schedule it", tx)
+                .await
+                .unwrap();
+
+            assert_eq!(result.response, "live now");
+            let carried_on = script.prompt_text(2);
+            assert!(carried_on.contains("not live yet"), "{carried_on}");
+            assert!(
+                carried_on.contains("the schedule is not saved"),
+                "{carried_on}"
+            );
+            let mut superseded = 0;
+            while let Ok(event) = rx.try_recv() {
+                if let ProgressEvent::StreamDiscard { reason } = event {
+                    assert_eq!(reason, StreamDiscardReason::Superseded);
+                    superseded += 1;
+                }
+            }
+            assert_eq!(superseded, 1);
+        }
+
+        #[tokio::test]
+        async fn a_go_ahead_after_the_request_is_held_to_that_request() {
+            let script = Script::new(vec![
+                Step::Edit("skill/src/lib.rs"),
+                Step::Answer("prototype built; not live yet"),
+                Step::Answer("live: runs at 08:00 and 16:00"),
+            ]);
+            let check = check();
+            let result = runner(&script, &check)
+                .run_with_history(
+                    "go ahead",
+                    vec![
+                        LlmMessage::user("build it and schedule it"),
+                        LlmMessage {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::Text {
+                                text: "researched; shall I build it?".into(),
+                            }],
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(result.response, "live: runs at 08:00 and 16:00");
+            assert_eq!(check.shown.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_turn_whose_calls_left_nothing_staged_is_not_asked() {
+            let script = Script::new(vec![
+                Step::Edit("notes.md"),
+                Step::Answer("noted; not live yet"),
+            ]);
+            let check = check();
+            let result = on(&script, &check, Arc::new(Named("edit")))
+                .run("build it and schedule it")
+                .await
+                .unwrap();
+
+            assert_eq!(result.response, "noted; not live yet");
+            assert!(check.shown.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_turn_that_used_no_tools_is_not_asked() {
+            let script = Script::new(vec![Step::Answer("here is the plan")]);
+            let check = check();
+            let result = runner(&script, &check)
+                .run("build it and schedule it")
+                .await
+                .unwrap();
+
+            assert_eq!(result.response, "here is the plan");
+            assert!(check.shown.lock().unwrap().is_empty());
         }
     }
 }

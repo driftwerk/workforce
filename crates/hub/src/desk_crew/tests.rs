@@ -1144,7 +1144,14 @@ pub(crate) async fn overseeing_conversing(
     oversight: &str,
     store: Arc<dyn crate::boss::BossStore>,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
-    overseeing_conversing_on(dir, desk(pool, dir).await, oversight, store).await
+    overseeing_conversing_on(
+        dir,
+        desk(pool, dir).await,
+        oversight,
+        store,
+        CancellationToken::new(),
+    )
+    .await
 }
 
 /// [`overseeing_conversing`] over the desk `d`.
@@ -1153,6 +1160,7 @@ pub(crate) async fn overseeing_conversing_on(
     d: Desk,
     oversight: &str,
     store: Arc<dyn crate::boss::BossStore>,
+    stop: CancellationToken,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let (overseer, llm) = agent(dir, "desk", "ok").await;
     write_config(&overseer, oversight);
@@ -1160,7 +1168,7 @@ pub(crate) async fn overseeing_conversing_on(
         std::slice::from_ref(&overseer),
         Some(crate::boss::Bosses::local(store)),
     );
-    let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+    let crew = CrewHub::start(state, d.clone(), FAST, stop);
     crew.tooled(&overseer).await;
     (overseer, crew, d, llm)
 }
