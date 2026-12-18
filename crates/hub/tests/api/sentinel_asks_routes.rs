@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use workforce_common::settings::{AgentConfig, WorkforceConfig};
 use workforce_hub::gateway::router;
-use workforce_hub::serve::AgentService;
+use workforce_hub::serve::{AgentService, Compose as _};
 use workforce_identity::types::{Identity, IdentityRole};
 
 use crate::support::{send, token_for, Gateway, GATEWAY_TOKEN};

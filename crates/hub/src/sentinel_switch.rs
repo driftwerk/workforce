@@ -257,7 +257,7 @@ mod tests {
 
     const OWNER: &str = "0b7f3d52-8f0a-4c2f-9d44-3c1e6a1f4e22";
 
-    fn by(person: &str, via: &'static str) -> By<'_> {
+    fn by<'a>(person: &'a str, via: &'static str) -> By<'a> {
         By {
             person: Some(person),
             admin: false,
