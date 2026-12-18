@@ -12,7 +12,7 @@ use workforce_core::desk::Importance;
 
 use super::{
     Action, Admitted, Filter, Held, Limits, NewNotice, Notice, NoticePrefs, NoticeStore, State,
-    LIMIT_WINDOW,
+    KEPT, LIMIT_WINDOW,
 };
 
 type Pair = (String, String);
@@ -59,28 +59,11 @@ impl NoticeStore for MemoryNotices {
                     important + u64::from(n.importance == Importance::Important),
                 )
             });
-        let held = new.held.or_else(|| {
-            limits
-                .exceeded(new.importance, sent, important)
-                .then_some(Held::Limited)
-        });
-        let notice = Notice {
-            id: Uuid::new_v4(),
-            owner: new.owner.clone(),
-            agent_id: new.agent_id.clone(),
-            title: new.title.clone(),
-            body: new.body.clone(),
-            open: new.open.clone(),
-            importance: new.importance,
-            held,
-            state: State::Unseen,
-            acted_at: None,
-            acted_on: None,
-            session_id: None,
-            message_id: None,
-            created_at: new.at,
-        };
-        kept.keys.insert(key, (notice.id, new.at + new.holds));
+        let held = new.held_after(limits, sent, important);
+        let notice = new.kept(held);
+        if held.is_none_or(Held::keyed) {
+            kept.keys.insert(key, (notice.id, new.at + new.holds));
+        }
         kept.notices.push(notice.clone());
         Ok(Admitted::Taken(Box::new(notice)))
     }
@@ -124,12 +107,12 @@ impl NoticeStore for MemoryNotices {
         Ok(theirs)
     }
 
-    async fn unseen(&self, owner: &str) -> Result<u64> {
+    async fn unseen(&self, owner: &str, agent: Option<&str>) -> Result<u64> {
         Ok(self
             .kept()
             .notices
             .iter()
-            .filter(|n| n.owner == owner && n.unseen())
+            .filter(|n| n.owner == owner && agent.is_none_or(|a| n.agent_id == a) && n.unseen())
             .count() as u64)
     }
 
@@ -191,11 +174,11 @@ impl NoticeStore for MemoryNotices {
         Ok(())
     }
 
-    async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
+    async fn prune(&self, now: DateTime<Utc>) -> Result<u64> {
         let mut kept = self.kept();
         let had = kept.notices.len();
-        kept.notices.retain(|n| n.created_at >= before);
-        kept.keys.retain(|_, (_, until)| *until > before);
+        kept.notices.retain(|n| n.created_at >= now - KEPT);
+        kept.keys.retain(|_, (_, until)| *until > now);
         Ok((had - kept.notices.len()) as u64)
     }
 

@@ -3821,6 +3821,7 @@ rules:
                 interactive: false,
                 self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
                 compile_gate: None,
+                follow_through: None,
             };
 
             let runner =

@@ -332,6 +332,15 @@ struct RawNetwork {
     allowed_hosts: Vec<String>,
 }
 
+/// Whether `name` is a skill's name: kebab-case, lowercase letters, digits
+/// and hyphens.
+pub fn is_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 impl SkillManifest {
     /// Parse a manifest from TOML string content.
     pub fn from_toml(toml_str: &str) -> Result<Self> {
@@ -383,11 +392,7 @@ impl SkillManifest {
         if self.name.is_empty() {
             bail!("Skill name cannot be empty");
         }
-        if !self
-            .name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        {
+        if !is_skill_name(&self.name) {
             bail!(
                 "Skill name '{}' must be kebab-case (lowercase letters, digits, hyphens)",
                 self.name

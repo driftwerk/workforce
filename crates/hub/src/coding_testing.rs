@@ -20,11 +20,13 @@ use crate::coding_sandbox::{
 use crate::projects::setup::SetupReport;
 
 /// A workspace of its own in the temp dir, placed on a worker that keeps its jobs
-/// through a restart, or one that does not. It is never fresh, as the
-/// workspace of a thread that has run before.
+/// through a restart, or one that does not. It is fresh when its seats are
+/// made so; otherwise it stands for the workspace of a thread that has run
+/// before.
 pub(crate) struct Seat {
     inner: Arc<dyn CodingSandbox>,
     kept: bool,
+    fresh: bool,
 }
 
 #[async_trait]
@@ -39,7 +41,7 @@ impl CodingSandbox for Seat {
         self.inner.hub_tool_patterns()
     }
     fn fresh(&self) -> bool {
-        false
+        self.fresh
     }
     async fn exec(&self, command: SandboxCommand) -> Result<ExecOutcome> {
         self.inner.exec(command).await
@@ -80,6 +82,9 @@ pub(crate) struct Seats {
     pub(crate) closed: Mutex<Vec<String>>,
     pub(crate) ended: Mutex<Vec<(String, String)>>,
     pub(crate) unkept: bool,
+    /// Whether every workspace it seats is made afresh, as a worker's is
+    /// once it reclaimed the last.
+    pub(crate) fresh: bool,
     pub(crate) on_disk: Vec<String>,
     pub(crate) reaped: Mutex<Vec<String>>,
 }
@@ -102,6 +107,7 @@ impl SandboxLauncher for Seats {
             false => Arc::new(Seat {
                 inner,
                 kept: !self.unkept,
+                fresh: self.fresh,
             }),
         })
     }

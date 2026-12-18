@@ -11,8 +11,8 @@
 //! per repo, where `origin` is an authenticated GitHub remote and `gh` is
 //! authenticated (via the injected `GH_TOKEN`) so `git push` / `gh pr create`
 //! / `gh pr checkout` work with no setup — or, when no project is named, the
-//! agent's bench: an empty persistent workspace with the same credentials,
-//! which Claude Code clones into itself. The
+//! agent's bench: a workspace kept across calls with the same credentials,
+//! which Claude Code clones into itself, reclaimed once idle. The
 //! transcript persists across calls via a driver-specific session UUID on the
 //! workforce [`Session`] (distinct from the slot `/cc` uses). Each call runs
 //! a bounded number of turns then returns control to the driver.
@@ -40,11 +40,13 @@ use crate::claude_code::{self, transcript_lost, Resume, RoundJobs, RoundKey};
 use crate::coding_engine::{
     CliRoundResult, CodingEngine, CodingRound, Continuity, MemoryLoad, RoundContext,
 };
+use crate::coding_sandbox::skill_projects::{self, SkillProject};
 use crate::coding_sandbox::{CodingSandbox, HomeSpec, SandboxLauncher, WorkspaceSpec};
 use crate::projects::setup::{SetupReport, SetupRunner};
 use crate::projects::{sandbox_git, work_session, workspace_scope};
 use crate::serve::AgentService;
 use crate::vault::Vault;
+use workforce_agent::follow_through::WorkMark;
 
 /// What one coding round is allowed to spend, so control returns to the driver
 /// after a focused chunk of work rather than the subprocess running open-endedly.
@@ -194,18 +196,22 @@ token is read-only or lacks access to that repo — return BLOCKED and say the t
 repo's owner needs write scope, rather than retrying or trying to reconfigure auth."
             }
             Self::Bench { github: true } => {
-                "Environment: an open bench — an empty directory that persists across rounds of this \
-session, with `git` and `gh` authenticated. Start new work here, or bring in existing code \
+                "Environment: an open bench — a directory kept across rounds of this session, with \
+`git` and `gh` authenticated. Start new work here, or bring in existing code \
 yourself with `gh repo clone <owner>/<name>` (several side by side is fine); anything you clone \
 can be pushed and turned into a PR as normal. Nothing is pre-cloned, so read the instruction for \
 which code it means and clone it before looking for it. The bench is working space, not \
 long-term storage — it is reclaimed once left idle for long enough, so push anything that \
-matters. If a clone or push is rejected with a permission/403 error, the configured GitHub token \
+matters. Write a WASM skill project at `wasm-skills/<skill-name>`: every folder holding a \
+`Skill.toml` is kept for the agent driving you, which builds and installs it, and put back here \
+if the bench is reclaimed. If a clone or push is rejected with a permission/403 error, the configured GitHub token \
 lacks access — return BLOCKED and say so rather than retrying or reconfiguring auth."
             }
             Self::Bench { github: false } => {
-                "Environment: an open bench — an empty directory that persists across rounds of this \
-session, though it is reclaimed once left idle for long enough. No GitHub token is configured, \
+                "Environment: an open bench — a directory kept across rounds of this session, though it \
+is reclaimed once left idle for long enough. Write a WASM skill project at \
+`wasm-skills/<skill-name>`: every folder holding a `Skill.toml` is kept for the agent driving \
+you, which builds and installs it, and put back here if the bench is reclaimed. No GitHub token is configured, \
 so `git clone`/`gh` cannot reach remote repositories: work locally in this directory, and if the \
 instruction needs a repo you cannot reach, return BLOCKED saying a GitHub token needs \
 configuring rather than retrying. The deliverable is the files you leave here plus your reply."
@@ -369,6 +375,10 @@ struct RoundPlan {
     project: String,
     uuid: Uuid,
     resumed: bool,
+    /// Whether an earlier round of this thread ran, so a workspace made
+    /// afresh for this one was reset rather than new.
+    #[serde(default)]
+    continues: bool,
     /// Who the round runs as, which a later turn collecting it may not be.
     identity: Option<String>,
     /// Whom the round bills apart from who it runs as, whose plan pays.
@@ -399,6 +409,7 @@ struct Leg<'a> {
     workspace: Workspace,
     uuid: Uuid,
     resumed: bool,
+    continues: bool,
     input: &'a Input,
     jobs: RoundJobs,
     /// The plan to journal once the leg's sandbox turns out to keep its jobs
@@ -415,6 +426,107 @@ struct Ran {
     sandbox: Arc<dyn CodingSandbox>,
     before: Option<Vec<sandbox_git::Revision>>,
     result: Result<CliRoundResult>,
+    upkeep: BenchUpkeep,
+}
+
+/// What a bench round did with the skill projects kept beside it in the
+/// agent's workspace: put back into a bench made afresh, and kept after.
+#[derive(Debug, Default)]
+struct BenchUpkeep {
+    /// The bench was made afresh though the thread had run in one before.
+    reset: bool,
+    restored: Vec<SkillProject>,
+    kept: Vec<SkillProject>,
+}
+
+impl BenchUpkeep {
+    /// This leg's upkeep followed by a `later` leg's in the same round.
+    fn then(self, later: Self) -> Self {
+        Self {
+            reset: self.reset || later.reset,
+            restored: match later.restored.is_empty() {
+                true => self.restored,
+                false => later.restored,
+            },
+            kept: later.kept,
+        }
+    }
+
+    fn reset_note(&self) -> Option<String> {
+        self.reset.then(|| {
+            let back: Vec<&str> = self
+                .restored
+                .iter()
+                .filter(|p| p.error.is_none())
+                .map(|p| p.project_path.as_str())
+                .collect();
+            let restored = match back.as_slice() {
+                [] => "No kept skill project was put back.".to_string(),
+                paths => format!(
+                    "Put back from your kept skill projects: {}.",
+                    paths.join(", ")
+                ),
+            };
+            format!(
+                "Your bench was made afresh, as a reclaimed one is, so this round ran without \
+                 its earlier files or conversation. {restored}"
+            )
+        })
+    }
+
+    fn kept_note(&self) -> Option<String> {
+        self.kept.iter().any(|p| p.error.is_none()).then(|| {
+            "Each skill project is kept in your workspace at its project_path, past the bench: \
+             build and install it from there with wasm_skill.build (project_path, install=true)."
+                .to_string()
+        })
+    }
+
+    fn report(&self, result: &mut serde_json::Value) {
+        if let Some(note) = self.reset_note() {
+            result["bench_reset"] = serde_json::json!(note);
+        }
+        if !self.kept.is_empty() {
+            result["skill_projects"] = serde_json::json!(self.kept);
+        }
+        if let Some(note) = self.kept_note() {
+            result["skill_projects_note"] = serde_json::json!(note);
+        }
+        workforce_agent::follow_through::mark(
+            result,
+            self.kept
+                .iter()
+                .filter(|project| project.changed)
+                .map(|project| {
+                    WorkMark::staged(
+                        crate::wasm_skill_tools::skill_work(&project.name),
+                        format!(
+                            "written in a coding round, kept at {}, not built or installed",
+                            project.project_path
+                        ),
+                    )
+                }),
+        );
+    }
+
+    /// The upkeep as lines after a failed round's reason.
+    fn lines(&self) -> String {
+        let kept: Vec<&str> = self
+            .kept
+            .iter()
+            .filter(|p| p.error.is_none())
+            .map(|p| p.project_path.as_str())
+            .collect();
+        [
+            self.reset_note(),
+            (!kept.is_empty()).then(|| format!("Skill projects kept: {}.", kept.join(", "))),
+            self.kept_note(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|line| format!("\n{line}"))
+        .collect()
+    }
 }
 
 impl Ran {
@@ -659,6 +771,7 @@ impl CodingSessionTool {
         };
         let github = !project.repos.is_empty();
         let mut session = self.session(session_id)?;
+        let continues = session.driver_claude_session_uuid(&project.name).is_some();
         if input.new_session {
             session.clear_driver_claude_session_uuid(&project.name);
         }
@@ -727,6 +840,7 @@ impl CodingSessionTool {
             uuid: Uuid::parse_str(&uuid)
                 .map_err(|e| format!("Invalid driver session UUID: {e}"))?,
             resumed,
+            continues,
             identity: principal.run_as,
             bill_to: principal.bill_to,
             engine,
@@ -812,6 +926,7 @@ impl CodingSessionTool {
             workspace,
             uuid,
             resumed,
+            continues: plan.continues,
             input,
             jobs,
             journal,
@@ -840,11 +955,12 @@ impl CodingSessionTool {
         let (uuid, resumed, ran) = match first {
             Some(ran) if !transcript_lost(&ran.result) => (plan.uuid, plan.resumed, ran),
             first => {
+                let earlier = first.map(|first| first.upkeep);
                 // Session-lost recovery: Claude Code's on-disk transcript is
                 // gone (e.g. a redeploy wiped ~/.claude). Resuming the same
                 // UUID fails forever, so reset the session + worktree and
                 // retry the instruction once cold.
-                if first.is_some() {
+                if earlier.is_some() {
                     warn!(target: "coding_session", session = %session_id, stale_uuid = %plan.uuid, "Claude Code transcript missing — restarting fresh");
                     self.discard_transcript_workspace(&project.name, &plan.uuid.to_string())
                         .await;
@@ -866,7 +982,14 @@ impl CodingSessionTool {
                     .run_leg(round(uuid, false, jobs, None), ctx, &engine)
                     .await
                 {
-                    Ok(ran) => (uuid, false, ran),
+                    Ok(ran) => (
+                        uuid,
+                        false,
+                        Ran {
+                            upkeep: earlier.unwrap_or_default().then(ran.upkeep),
+                            ..ran
+                        },
+                    ),
                     Err(e) => return ToolResult::failure(e, elapsed()),
                 }
             }
@@ -920,6 +1043,7 @@ impl CodingSessionTool {
                 if !changed.is_empty() {
                     result[CHANGED_FILES] = serde_json::json!(changed);
                 }
+                ran.upkeep.report(&mut result);
                 ToolResult::success(result, elapsed())
             }
             _ => {
@@ -929,7 +1053,7 @@ impl CodingSessionTool {
                     _ => engine.label().to_string(),
                 };
                 let reason = crate::coding_engine::round_failure(&label, &ran.result);
-                ToolResult::failure(reason, elapsed())
+                ToolResult::failure(format!("{reason}{}", ran.upkeep.lines()), elapsed())
             }
         }
     }
@@ -947,6 +1071,15 @@ impl CodingSessionTool {
             &leg.uuid.to_string(),
         );
         let sandbox = self.provision(leg.project, &scope, leg.tokens).await?;
+        let bench = matches!(leg.workspace, Workspace::Bench { .. });
+        let reset = bench && sandbox.fresh() && leg.continues;
+        let restored = match reset {
+            true => {
+                skill_projects::restore(sandbox.as_ref(), &self.service.workspace, leg.session_id)
+                    .await
+            }
+            false => Vec::new(),
+        };
         let kept = sandbox.placement().is_some_and(|placement| placement.jobs);
         if let (Some(plan), true, Some(call)) = (leg.journal, kept, ToolCall::current()) {
             let plan = serde_json::to_value(plan).map_err(|e| e.to_string())?;
@@ -971,10 +1104,22 @@ impl CodingSessionTool {
         let result = engine
             .run(Arc::clone(&sandbox), &round, ctx, None, None)
             .await;
+        let kept = match bench {
+            true => {
+                skill_projects::keep(sandbox.as_ref(), &self.service.workspace, leg.session_id)
+                    .await
+            }
+            false => Vec::new(),
+        };
         Ok(Ran {
             sandbox,
             before,
             result,
+            upkeep: BenchUpkeep {
+                reset,
+                restored,
+                kept,
+            },
         })
     }
 
@@ -1011,10 +1156,14 @@ impl Tool for CodingSessionTool {
     }
 
     fn description(&self) -> &str {
-        "Drive Claude Code in a persistent workspace. Omit `project` and you get your bench: a \
-         private workspace that persists across calls, with git and gh authenticated, where \
-         Claude Code can build something new (a prototype, a script, a WASM skill) or clone any \
-         repo you have access to and work on it — nothing has to be set up first. Name a \
+        "Drive Claude Code in a workspace kept across calls. Omit `project` and you get your \
+         bench: a private workspace with git and gh authenticated, where Claude Code can build \
+         something new (a prototype, a script, a WASM skill) or clone any repo you have access to \
+         and work on it — nothing has to be set up first. A bench left idle is reclaimed, and the \
+         result's `bench_reset` says when a round started in a fresh one: push what matters. A \
+         WASM skill project it writes (a folder with a Skill.toml) is kept in your own workspace \
+         after every round and put back into a fresh bench; the result's `skill_projects` gives \
+         each one's `project_path`, which wasm_skill.build installs from. Name a \
          `project` instead when you want its repos pre-cloned side by side. Either way, when you \
          ask it to open a PR it pushes and runs `gh pr create` itself and returns `pr_url` — you \
          do NOT need github.* tools or code.git for that. Say in plain language what you want \
@@ -1729,6 +1878,102 @@ mod tests {
         );
     }
 
+    const SKILL: &str = "[skill]\nname = \"feed-watch\"\nversion = \"0.1.0\"\n\
+                         description = \"d\"\n\n[[tools]]\nname = \"scan\"\ndescription = \"d\"\n";
+
+    fn skill_writing(failing: bool) -> Rounds {
+        Rounds {
+            writes: vec![
+                ("wasm-skills/feed-watch/Skill.toml", SKILL),
+                ("wasm-skills/feed-watch/src/lib.rs", "pub fn scan() {}"),
+            ],
+            failing,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skill_project_a_bench_round_wrote_is_kept_where_it_is_built_from() {
+        let b = bench_with(skill_writing(false), Seats::default()).await;
+        let ran = b.run().await;
+        assert!(ran.success, "{:?}", ran.error);
+        assert_eq!(
+            ran.output["skill_projects"],
+            serde_json::json!([{"name": "feed-watch", "project_path": "wasm-skills/feed-watch"}])
+        );
+        assert!(ran.output["skill_projects_note"]
+            .as_str()
+            .unwrap()
+            .contains("wasm_skill.build"));
+        assert_eq!(
+            workforce_agent::follow_through::staged(&[workforce_agent::runner::ToolInvocation {
+                tool_name: "coding.session".into(),
+                input: serde_json::Value::Null,
+                output: ran.output.clone(),
+                success: true,
+                policy_decision: "allow".into(),
+                duration_ms: 0,
+                denial_reason: None,
+                error: None,
+            }]),
+            [
+                "skill:feed-watch: written in a coding round, kept at wasm-skills/feed-watch, not \
+              built or installed"
+            ]
+        );
+        assert!(ran.output.get("bench_reset").is_none());
+        assert_eq!(
+            std::fs::read_to_string(
+                b.tool
+                    .service
+                    .workspace
+                    .join("wasm-skills/feed-watch/src/lib.rs")
+            )
+            .unwrap(),
+            "pub fn scan() {}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_round_still_keeps_its_skill_project_and_says_where() {
+        let b = bench_with(skill_writing(true), Seats::default()).await;
+        let ran = b.run().await;
+        assert!(!ran.success);
+        assert!(ran
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Skill projects kept: wasm-skills/feed-watch."));
+        assert!(b
+            .tool
+            .service
+            .workspace
+            .join("wasm-skills/feed-watch/Skill.toml")
+            .is_file());
+    }
+
+    #[tokio::test]
+    async fn a_reclaimed_bench_is_said_to_be_reset_and_gets_its_kept_projects_back() {
+        let b = bench_with(
+            skill_writing(false),
+            Seats {
+                fresh: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let first = b.run().await;
+        assert!(
+            first.output.get("bench_reset").is_none(),
+            "a thread's first bench is new, not reset"
+        );
+
+        let again = b.run().await;
+        let note = again.output["bench_reset"].as_str().unwrap();
+        assert!(note.contains("made afresh"), "{note}");
+        assert!(note.contains("wasm-skills/feed-watch"), "{note}");
+    }
+
     #[tokio::test]
     async fn a_round_on_this_host_reports_the_files_it_changed_for_the_compile_gate() {
         let writing = || Rounds {
@@ -2026,7 +2271,9 @@ mod tests {
         // nothing is pre-cloned, and that is the whole point of it.
         let bench = prompt_for(Workspace::Bench { github: true });
         assert!(bench.contains("gh repo clone"));
-        assert!(bench.contains("persists across rounds"));
+        assert!(bench.contains("kept across rounds"));
+        // A skill it writes is kept for the driver only where it is looked for.
+        assert!(bench.contains("`wasm-skills/<skill-name>`"));
         // The sweeper reclaims idle benches, so the driver must not treat one
         // as permanent storage — the /cc card makes the same disclosure.
         assert!(bench.contains("reclaimed once left idle"));
@@ -2049,6 +2296,8 @@ mod tests {
             "a bench that cannot push must not be told to"
         );
         assert!(!offline.contains("gh repo clone"));
+        assert!(offline.contains("`wasm-skills/<skill-name>`"));
+        assert!(!repos.contains("wasm-skills"));
         assert!(!offline.contains("gh pr create"));
         assert!(!offline.contains("pull request"));
     }

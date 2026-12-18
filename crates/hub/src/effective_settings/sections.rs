@@ -209,6 +209,7 @@ fn tables(service: &AgentService, resolved: &ResolvedConfig) -> Vec<Layered> {
         programs: install_programs,
         compile_gate: install_compile_gate,
         refactor: install_refactor,
+        follow_through,
     } = &install.tools;
     let AttachmentsConfig {
         video: install_video,
@@ -389,6 +390,14 @@ fn tables(service: &AgentService, resolved: &ResolvedConfig) -> Vec<Layered> {
         Layered::new("tools", "validation", &tools_default.validation, validation)
             .effective(validation)
             .install_wide(),
+        Layered::new(
+            "tools",
+            "follow_through",
+            &tools_default.follow_through,
+            follow_through,
+        )
+        .effective(follow_through)
+        .install_wide(),
         Layered::new(
             "decision",
             "records",
@@ -866,7 +875,7 @@ fn tools(ctx: &Ctx) -> Vec<Row> {
         .chain(
             rows.iter()
                 .filter(|row| {
-                    ["loading", "validation"]
+                    ["loading", "validation", "follow_through"]
                         .iter()
                         .any(|t| within(&row.key, t))
                 })

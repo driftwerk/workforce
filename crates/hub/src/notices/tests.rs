@@ -209,12 +209,51 @@ async fn over_the_hourly_limit_one_is_held_and_an_important_one_counts_toward_bo
             Some(Held::Limited),
             "three an hour, the important one too"
         );
-        // An hour on, the agent may notify again.
-        let later = NewNotice {
-            at: Utc::now() + LIMIT_WINDOW + TimeDelta::minutes(1),
-            ..send("e", Importance::Important)
+        assert_eq!(
+            (d.title.as_str(), d.body.as_str(), &d.open),
+            ("d landed", "", &None),
+            "one held over the limit keeps its title alone"
+        );
+        // Quiet hours don't lift the limit, and a mute still says it is one.
+        let quiet = NewNotice {
+            held: Some(Held::Quiet),
+            ..send("q2", Importance::Normal)
         };
-        assert_eq!(taken(store.admit(&later, LIMITS).await.unwrap()).held, None);
+        assert_eq!(
+            taken(store.admit(&quiet, LIMITS).await.unwrap()).held,
+            Some(Held::Limited)
+        );
+        let muted = NewNotice {
+            held: Some(Held::Muted),
+            ..send("m2", Importance::Normal)
+        };
+        assert_eq!(
+            taken(store.admit(&muted, LIMITS).await.unwrap()).held,
+            Some(Held::Muted)
+        );
+        // An hour on, the agent may notify again, and the one held over the
+        // limit, which reached nobody, is no duplicate.
+        let later = |key: &str, importance| NewNotice {
+            at: Utc::now() + LIMIT_WINDOW + TimeDelta::minutes(1),
+            ..send(key, importance)
+        };
+        assert_eq!(
+            taken(
+                store
+                    .admit(&later("e", Importance::Important), LIMITS)
+                    .await
+                    .unwrap()
+            )
+            .held,
+            None
+        );
+        let again = taken(
+            store
+                .admit(&later("d", Importance::Normal), LIMITS)
+                .await
+                .unwrap(),
+        );
+        assert_eq!((again.held, again.id == d.id), (None, false));
     })
     .await;
 }
@@ -314,7 +353,8 @@ async fn the_history_pages_newest_first_and_counts_only_what_waits() {
             [sent[3].id, sent[1].id, sent[0].id],
             "a muted one waits for nobody"
         );
-        assert_eq!(store.unseen("p1").await.unwrap(), 3);
+        assert_eq!(store.unseen("p1", None).await.unwrap(), 3);
+        assert_eq!(store.unseen("p1", Some("scout")).await.unwrap(), 1);
         assert_eq!(
             store
                 .seen_all("p1", Some("scout"), Utc::now())
@@ -322,8 +362,8 @@ async fn the_history_pages_newest_first_and_counts_only_what_waits() {
                 .unwrap(),
             1
         );
-        assert_eq!(store.unseen("p1").await.unwrap(), 2);
-        assert_eq!(store.unseen("p2").await.unwrap(), 1);
+        assert_eq!(store.unseen("p1", None).await.unwrap(), 2);
+        assert_eq!(store.unseen("p2", None).await.unwrap(), 1);
     })
     .await;
 }
@@ -455,7 +495,7 @@ async fn old_notifications_and_spent_keys_are_pruned() {
                 .await
                 .unwrap(),
         );
-        assert_eq!(store.prune(Utc::now() - KEPT).await.unwrap(), 1);
+        assert_eq!(store.prune(Utc::now()).await.unwrap(), 1);
         assert!(store.states("p1", &[old.id]).await.unwrap().is_empty());
         assert_eq!(store.states("p1", &[fresh.id]).await.unwrap().len(), 1);
         assert_eq!(
