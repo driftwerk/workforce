@@ -681,6 +681,27 @@ impl CrewHub {
         b: &Bound,
         input: &Value,
     ) -> Result<Option<Value>, String> {
+        let Some((key, through)) = self.plan_edit(b, input).await? else {
+            return Ok(None);
+        };
+        let mut out = self.plan_tool(super::plan::UPDATE, b, &through).await?;
+        let note = out["note"].as_str().unwrap_or_default().to_string();
+        out["note"] = json!(format!(
+            "{key} is a ticket of your plan, so this went through the plan. {note}"
+        )
+        .trim()
+        .to_string());
+        Ok(Some(out))
+    }
+
+    /// The ticket `crew.edit_ticket`'s `input` changes, by its key, and the
+    /// `crew.plan_update` it makes of the change when it is one of an open
+    /// plan's ([`Self::edit_by_plan`]).
+    pub(super) async fn plan_edit(
+        &self,
+        b: &Bound,
+        input: &Value,
+    ) -> Result<Option<(String, Value)>, String> {
         let key = super::actions::ticket_key(input["ticket"].as_str().map(str::to_string))?;
         let t = self.ticket_named(&key, None, Some(&b.seen)).await?;
         let key = t.key.clone().unwrap_or(key);
@@ -777,14 +798,7 @@ impl CrewHub {
             "tickets_edit": [Value::Object(edit)],
             "why": why,
         });
-        let mut out = self.plan_tool(super::plan::UPDATE, b, &through).await?;
-        let note = out["note"].as_str().unwrap_or_default().to_string();
-        out["note"] = json!(format!(
-            "{key} is a ticket of your plan, so this went through the plan. {note}"
-        )
-        .trim()
-        .to_string());
-        Ok(Some(out))
+        Ok(Some((key, through)))
     }
 
     /// Fills in the ticket a change is about, and what it names: with

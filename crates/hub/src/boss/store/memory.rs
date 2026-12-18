@@ -630,6 +630,16 @@ impl BossStore for MemoryBossStore {
         self.rows.lock().record(notice)
     }
 
+    async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .inbox
+            .values()
+            .find(|n| n.notice.conversation == conversation && n.notice.dedupe == dedupe)
+            .cloned())
+    }
+
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
         Ok(self
             .rows

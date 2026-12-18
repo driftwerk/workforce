@@ -184,7 +184,11 @@ pub(crate) async fn bring_classic(crew: &CrewHub, bosses: &Bosses, c: &Conversat
         true => {
             let desk = crew.desk();
             let moved = super::watch::adopt(store, desk.store(), c).await?;
-            let classic = Classic::read(desk, &c.key.agent).await?;
+            let mut classic = Classic::read(desk, &c.key.agent).await?;
+            // A plan made since it began is its own, never the classic boss's.
+            classic
+                .plans
+                .retain(|p| p.summary.plan.created_at < c.created_at);
             let again = Conversation {
                 imported_at: None,
                 ..c.clone()

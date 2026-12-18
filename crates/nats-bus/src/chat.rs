@@ -212,8 +212,12 @@ pub enum ChatProgress {
     TurnEnd(workforce_core::desk::TurnEnd),
     /// A turn begun at `since` still runs: said on a beat while it does,
     /// between its answers too, so Desk shows it working until it ends.
+    /// A boss's own turn names the `thread` of the person's DM it answers
+    /// them in, where Desk shows it working instead.
     Alive {
         since: chrono::DateTime<chrono::Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
     },
 }
 
