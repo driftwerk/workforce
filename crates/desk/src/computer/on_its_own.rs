@@ -203,29 +203,6 @@ fn offer(p: &AgentPolicy, call: &CallFacts, reach: &Reach) -> Option<Scope> {
     }
 }
 
-/// Whether an agent that acts on its own runs what `why` would ask, on its
-/// person's or its own jobs' work at Full access: every ask but those it
-/// keeps. "Do anything" asks nothing already.
-fn acts_on_its_own(p: &AgentPolicy, call: &CallFacts, why: Why) -> bool {
-    call.acts_on_its_own
-        && call.own_work
-        && p.access.access == Access::Full
-        && p.access.asks == Asking::Irreversible
-        && !why.kept_on_its_own()
-}
-
-/// `ask`, as "On its own, anywhere" for every kind decides it: it runs, and
-/// a command's delete goes to the Trash instead; with no Trash, that delete
-/// still asks.
-fn anywhere(p: &AgentPolicy, call: &CallFacts, ask: Verdict) -> Verdict {
-    let reaches = reach_of(p, call);
-    match (reaches.iter().any(|r| r.by_command), p.trash) {
-        (false, _) => Verdict::Run { by: By::OnItsOwn },
-        (true, true) => to_trash(p, &reaches),
-        (true, false) => ask,
-    }
-}
-
 fn to_trash(p: &AgentPolicy, reaches: &[Reach]) -> Verdict {
     let named = reaches
         .iter()
@@ -254,24 +231,22 @@ fn to_trash(p: &AgentPolicy, reaches: &[Reach]) -> Verdict {
 /// Full access asking before irreversible things, on the person's own work.
 /// Using the person's own Chrome is never offered.
 pub fn lift(p: &AgentPolicy, call: &CallFacts, verdict: Verdict) -> Verdict {
-    let verdict = match verdict {
-        Verdict::Ask { choices, why } if acts_on_its_own(p, call, why) => {
-            return anywhere(p, call, Verdict::Ask { choices, why })
-        }
-        other => other,
-    };
     let applies =
         call.own_work && p.access.access == Access::Full && p.access.asks == Asking::Irreversible;
+    let lifts = |why: Why| match call.acts_on_its_own {
+        true => !why.kept_on_its_own(),
+        false => !why.held(),
+    };
     let (mut choices, why) = match verdict {
-        Verdict::Ask { choices, why } if applies && !why.held() => (choices, why),
+        Verdict::Ask { choices, why } if applies && lifts(why) => (choices, why),
         other => return other,
     };
     let reaches = reach_of(p, call);
     let deletes = reaches.iter().any(|r| r.by_command);
-    if reaches.is_empty() || (deletes && !p.trash) {
+    if (reaches.is_empty() && !call.acts_on_its_own) || (deletes && !p.trash) {
         return Verdict::Ask { choices, why };
     }
-    if reaches.iter().all(|r| covers(p, r)) {
+    if call.acts_on_its_own || reaches.iter().all(|r| covers(p, r)) {
         return match deletes {
             true => to_trash(p, &reaches),
             false => Verdict::Run { by: By::OnItsOwn },

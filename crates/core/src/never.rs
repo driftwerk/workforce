@@ -87,9 +87,7 @@ impl Never {
             Self::Registry => "judge: cargo, npm, yarn, uv publish and twine, gem refuse",
             Self::Secrets => "judge: boss::secret withholds where secrets are kept",
             Self::WaysOut => "judge: remote, config and curl uploads refuse",
-            Self::Permissionless => {
-                "a session a boss starts opens in auto at most, only while it acts on its own; bypass is an unbound boss's alone"
-            }
+            Self::Permissionless => "crew.start_session takes the engine's default mode only",
             Self::Accounts => "judge: an unknown program or subcommand is the person's",
             Self::Records => "no crew tool forgets memory; Always is the person's (boss_decides)",
         }
