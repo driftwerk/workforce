@@ -685,6 +685,9 @@ pub enum DeliveryKind {
     /// What one of the person's monitors saw, told in their DM with the
     /// agent that owns it.
     Monitor,
+    /// What an agent's `notify` pops up for the person, now
+    /// ([`DeskMark::notification`]).
+    Notification,
     /// One a newer hub or Desk names, read by one that doesn't know it.
     #[serde(other)]
     Other,
@@ -785,6 +788,85 @@ pub struct DeskMark {
     /// everything else, which is never hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<Weight>,
+    /// What an agent's `notify` pops up, as it sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<DeskNotification>,
+}
+
+/// A notification an agent sent the person with `notify`: plain text, its
+/// row in the hub's ledger, and where Open goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskNotification {
+    /// Its row in the ledger of the hub that sent it, which Desk acts on.
+    pub id: Uuid,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    /// Where Open goes; the conversation it is in when unsaid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<NoticeOpen>,
+    #[serde(default)]
+    pub importance: Importance,
+}
+
+/// Where a notification's Open goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeOpen {
+    /// An `https` or `http` address, shown before it is opened.
+    Url(String),
+    /// A Desk session.
+    Session(String),
+    /// A Desk room.
+    Room(Uuid),
+}
+
+impl NoticeOpen {
+    /// Why it can't be where a notification's Open goes: an address that is
+    /// not `https` or `http`, or one with nothing in it.
+    pub fn refused(&self) -> Option<&'static str> {
+        match self {
+            Self::Url(url) => {
+                let lower = url.trim().to_ascii_lowercase();
+                let rest = lower
+                    .strip_prefix("https://")
+                    .or_else(|| lower.strip_prefix("http://"));
+                match rest {
+                    Some(host) if !host.is_empty() && !url.chars().any(char::is_whitespace) => None,
+                    _ => Some("`open.url` must be an https or http address"),
+                }
+            }
+            Self::Session(id) if id.trim().is_empty() => Some("`open.session` names no session"),
+            Self::Session(_) | Self::Room(_) => None,
+        }
+    }
+}
+
+/// How much a notification matters: an important one has a tighter hourly
+/// limit, looks it, and may pass the person's quiet hours.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Importance {
+    #[default]
+    Normal,
+    Important,
+}
+
+impl Importance {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Important => "important",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "normal" => Some(Self::Normal),
+            "important" => Some(Self::Important),
+            _ => None,
+        }
+    }
 }
 
 /// How much a row of a boss's conversation beside its words to the person
@@ -1046,6 +1128,9 @@ pub enum DeskSignal {
     /// How far the person has read one of their conversations moved; its
     /// frame names the conversation.
     Read,
+    /// One of the person's notifications was sent, held, opened, dismissed
+    /// or seen: their Desks read its state again.
+    Notices,
 }
 
 impl DeskSignal {
@@ -1055,6 +1140,7 @@ impl DeskSignal {
             Self::Floor => "floor_changed",
             Self::Usage => "usage_changed",
             Self::Read => "read_changed",
+            Self::Notices => "notices_changed",
         }
     }
 
@@ -1064,12 +1150,19 @@ impl DeskSignal {
             Self::Floor => "desk.floor",
             Self::Usage => "desk.usage",
             Self::Read => "desk.reads",
+            Self::Notices => "desk.notices",
         }
+    }
+
+    /// Whether it is about one person's own things, so only their links
+    /// hear it.
+    pub fn personal(self) -> bool {
+        matches!(self, Self::Read | Self::Notices)
     }
 
     /// The signal a frame is, if it is one.
     pub fn of_frame(frame: &str) -> Option<Self> {
-        [Self::Floor, Self::Usage, Self::Read]
+        [Self::Floor, Self::Usage, Self::Read, Self::Notices]
             .into_iter()
             .find(|s| s.frame() == frame)
     }
@@ -1380,6 +1473,75 @@ mod tests {
 
     fn room_id() -> Uuid {
         Uuid::parse_str(ROOM).unwrap()
+    }
+
+    #[test]
+    fn a_notification_rides_its_mark_and_an_older_reader_sees_a_plain_delivery() {
+        let mark = DeskMark {
+            delivery: Some(DeliveryKind::Notification),
+            notification: Some(DeskNotification {
+                id: room_id(),
+                title: "All three PRs are merged".into(),
+                body: String::new(),
+                open: Some(NoticeOpen::Url(
+                    "https://github.com/acme/web/pull/412".into(),
+                )),
+                importance: Importance::Important,
+            }),
+            ..DeskMark::default()
+        };
+        let sent = serde_json::to_value(&mark).unwrap();
+        assert_eq!(
+            sent,
+            json!({
+                "delivery": "notification",
+                "notification": {
+                    "id": ROOM,
+                    "title": "All three PRs are merged",
+                    "open": { "url": "https://github.com/acme/web/pull/412" },
+                    "importance": "important"
+                }
+            })
+        );
+        assert_eq!(serde_json::from_value::<DeskMark>(sent).unwrap(), mark);
+        let older: DeliveryKind = serde_json::from_value(json!("notification_v2")).unwrap();
+        assert_eq!(older, DeliveryKind::Other);
+    }
+
+    #[test]
+    fn open_goes_only_to_a_web_address_a_session_or_a_room() {
+        for fine in [
+            NoticeOpen::Url("https://example.com/x".into()),
+            NoticeOpen::Url("HTTP://example.com".into()),
+            NoticeOpen::Session("s-1".into()),
+            NoticeOpen::Room(room_id()),
+        ] {
+            assert_eq!(fine.refused(), None, "{fine:?}");
+        }
+        for refused in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "slack://open",
+            "https://",
+            "https://exa mple.com",
+            "example.com",
+        ] {
+            assert!(
+                NoticeOpen::Url(refused.into()).refused().is_some(),
+                "{refused}"
+            );
+        }
+        assert!(NoticeOpen::Session(" ".into()).refused().is_some());
+    }
+
+    #[test]
+    fn a_notices_signal_is_its_persons_alone() {
+        assert_eq!(
+            DeskSignal::of_frame("notices_changed"),
+            Some(DeskSignal::Notices)
+        );
+        assert!(DeskSignal::Notices.personal() && DeskSignal::Read.personal());
+        assert!(!DeskSignal::Floor.personal() && !DeskSignal::Usage.personal());
     }
 
     #[test]
