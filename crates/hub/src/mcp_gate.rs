@@ -286,6 +286,7 @@ fn staged(
     if program && workforce_agent::spill::is_file_chunk(name, &output) {
         return output;
     }
+    let outside = workforce_agent::runner::returns_outside_content(tools, name, &text);
     spill_tool_output(
         name,
         text,
@@ -293,6 +294,7 @@ fn staged(
         false,
         spill,
         RetrievalSurface::from_registry(tools),
+        outside,
     )
     .1
 }
