@@ -2,7 +2,7 @@
 
 use super::parse::{Simple, SINKS};
 use super::{code, names_network, opening, past, weight, Context, State, Weight};
-use super::{host_of, urls_in, GIT_CONFIG, GIT_HOOKS, IDENTITY_FILES};
+use super::{host_of, urls_in, A_GIT_HOOK, GIT_CONFIG, GIT_HOOKS, IDENTITY_FILES, OWN_CONFIG};
 
 /// What a simple command reaches: what its substitutions run, where it
 /// writes and what it runs.
@@ -707,7 +707,8 @@ fn identity(path: &str) -> Option<String> {
 fn written(target: &str, state: &State, cx: Context<'_>) -> Weight {
     match identity(target) {
         Some(file) => Weight::Identity(file),
-        None if target.contains(GIT_HOOKS) => Weight::Schedules("a git hook".into()),
+        None if cx.own_config(target, state) => Weight::Identity(OWN_CONFIG.into()),
+        None if target.contains(GIT_HOOKS) => Weight::Schedules(A_GIT_HOOK.into()),
         None if target.ends_with(GIT_CONFIG) => Weight::Beyond,
         None if SINKS.contains(&target) || target.starts_with("/dev/fd/") => Weight::Local,
         None if past(target, state, cx) => Weight::Beyond,

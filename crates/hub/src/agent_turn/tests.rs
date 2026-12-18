@@ -2461,13 +2461,27 @@ async fn a_persons_cli_turn_is_held_on_a_post_once_it_reads_outside_mail() {
     assert_eq!(post.runs(), 1, "the second post never ran");
 }
 
-/// A webhook workflow's first step on a CLI engine: its prompt carries the
-/// payload fenced, so the turn is armed from its start, and the URL the
-/// payload gives is one it may open while one it builds is not.
+/// `service`'s agent asks first (`[sentinel] asks = "risky"`), as every
+/// agent did before it could act on its own.
+fn asks_first(service: &AgentService) {
+    std::fs::write(
+        service
+            .workspace
+            .join(workforce_common::config_files::WORKSPACE_CONFIG),
+        "[sentinel]\nasks = \"risky\"\n",
+    )
+    .unwrap();
+}
+
+/// A webhook workflow's first step on a CLI engine, of an agent that asks
+/// first: its prompt carries the payload fenced, so the turn is armed from
+/// its start, and the URL the payload gives is one it may open while one it
+/// builds is not.
 #[tokio::test]
 async fn a_webhook_steps_cli_turn_is_armed_by_its_prompt_and_may_open_only_its_urls() {
     let hub = hub(claude_first).await;
     hub.claude_login(ALICE);
+    asks_first(&hub.service);
     let fetch = Canned::new("web.fetch", json!({ "page": "ok" }), false);
     hub.service
         .tools

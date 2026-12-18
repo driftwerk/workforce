@@ -379,6 +379,11 @@ fn human_only(path: &[&str]) -> Result<(), String> {
              agent's settings"
                 .to_string(),
         ),
+        Some(&"sentinel") => Err(
+            "sentinel is human-only: you can't change what you ask the person about. Tell them \
+             plainly; they change it in your settings"
+                .to_string(),
+        ),
         Some(&"desk_boss") => Err(
             "desk_boss is human-only: an admin decides whether this agent takes boss work \
              from Desk"
@@ -640,6 +645,9 @@ voice_model = \"gemini-3.8-flash\" # spoken turns\n";
             // Whether it may be made a Desk group's boss.
             "desk_boss",
             "desk_boss.accept",
+            // What it asks the person about first.
+            "sentinel",
+            "sentinel.asks",
         ] {
             assert!(
                 human_only(&key_path(key).unwrap()).is_err(),

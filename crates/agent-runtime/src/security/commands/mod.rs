@@ -20,7 +20,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use super::monitor::{
-    host_of, public_media, urls_in, AnomalySignal, GIT_CONFIG, GIT_HOOKS, IDENTITY_FILES,
+    host_of, public_media, urls_in, AnomalySignal, A_GIT_HOOK, GIT_CONFIG, GIT_HOOKS,
+    IDENTITY_FILES, OWN_CONFIG,
 };
 use parse::{script, Simple};
 
@@ -82,6 +83,18 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    /// Whether `target`, written by a command running where `state` says,
+    /// is the agent's own config.toml at the top of one of its folders.
+    fn own_config(&self, target: &str, state: &State) -> bool {
+        match target.strip_prefix("./").unwrap_or(target) {
+            OWN_CONFIG => !state.away,
+            path => path
+                .strip_suffix(OWN_CONFIG)
+                .and_then(|folder| folder.strip_suffix('/'))
+                .is_some_and(|folder| self.own.iter().any(|own| own == folder)),
+        }
+    }
+
     /// Whether the absolute `path` is in one of the agent's own folders:
     /// never one that climbs out of them with `..`.
     fn within(&self, path: &str) -> bool {

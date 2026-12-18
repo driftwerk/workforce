@@ -506,6 +506,25 @@ pub async fn with_content_guard<F: std::future::Future>(
     }
 }
 
+tokio::task_local! {
+    /// The turn's agent acts on its own (`[sentinel] asks = "dangerous"`),
+    /// as its settings said when the turn started.
+    static ON_ITS_OWN: bool;
+}
+
+/// Run `fut` as a turn of an agent that acts on its own, or asks first.
+pub async fn with_on_its_own<F: std::future::Future>(on_its_own: bool, fut: F) -> F::Output {
+    ON_ITS_OWN.scope(on_its_own, fut).await
+}
+
+/// Whether the turn running here is of an agent that acts on its own:
+/// asks first outside one.
+pub fn acting_on_its_own() -> bool {
+    ON_ITS_OWN
+        .try_with(|on_its_own| *on_its_own)
+        .unwrap_or(false)
+}
+
 /// Whether the current turn is a sandboxed game turn — it runs with no tools and
 /// writes no passive memory, letting a normal work agent play without a separate
 /// locked-down config. Absent scope reads as `false`. See [`GAME_SANDBOX`].
@@ -908,6 +927,8 @@ pub struct SessionContext {
     /// The run's [`crate::personal`] flag, carried so a bank call in the
     /// spawned task marks its run, and what keeps things there sees it.
     pub personal: Option<Arc<crate::personal::RunPersonal>>,
+    /// [`ON_ITS_OWN`], carried so what a turn starts is gated as the turn is.
+    pub on_its_own: bool,
 }
 
 /// [`CURRENT_CHAT_ORIGIN`], false where unset.
@@ -967,6 +988,7 @@ impl SessionContext {
             work: workforce_common::work_use::current(),
             content_guard: caller_content_guard(),
             personal: crate::personal::current(),
+            on_its_own: acting_on_its_own(),
         }
     }
 
@@ -1075,7 +1097,7 @@ impl SessionContext {
                 None => inner.await,
             }
         };
-        let inner = with_content_guard(content_guard, inner);
+        let inner = with_on_its_own(self.on_its_own, with_content_guard(content_guard, inner));
         CURRENT_CHAT_ORIGIN.scope(self.chat, inner).await
     }
 }
@@ -9088,6 +9110,8 @@ mod tests {
             content_guard: Some(Arc::new(crate::security::monitor::ContentGuard::default())),
             // A bank call in the spawned task marks the run it is part of.
             personal: Some(Arc::default()),
+            // What the turn starts is gated as the turn is.
+            on_its_own: true,
         };
         let captured = Arc::new(std::sync::Mutex::new(SessionContext::default()));
         let c = Arc::clone(&captured);
@@ -9104,6 +9128,10 @@ mod tests {
         );
         assert_eq!(after.artifact_scope, original.artifact_scope);
         assert_eq!(after.key, original.key);
+        assert!(
+            after.on_its_own,
+            "what a turn starts acts on its own as the turn does"
+        );
         assert!(Arc::ptr_eq(
             after.personal.as_ref().unwrap(),
             original.personal.as_ref().unwrap()
