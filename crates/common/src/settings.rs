@@ -9865,6 +9865,7 @@ impl RemoteMcpConfig {
         "playbook",
         "scheduler",
         "reminder",
+        "notify",
         "wasm_skill.*",
         "vault.*",
         "secret.list",

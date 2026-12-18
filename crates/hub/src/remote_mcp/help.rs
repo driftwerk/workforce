@@ -24,6 +24,7 @@ const FAMILY_TOPICS: &[(&str, &str)] = &[
     ("playbook", "concepts/playbooks"),
     ("scheduler", "concepts/schedules"),
     ("reminder", "concepts/schedules"),
+    ("notify", "concepts/notifications"),
     ("wasm_skill", "concepts/skills"),
     ("skills", "concepts/skills"),
     ("skill", "concepts/skills"),
