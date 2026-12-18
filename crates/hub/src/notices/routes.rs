@@ -167,6 +167,10 @@ async fn history(
                 ))
             }
         };
+        let unseen = store
+            .unseen(&owner, q.agent.as_deref())
+            .await
+            .map_err(failed)?;
         let filter = Filter {
             agent: q.agent,
             show: q.show,
@@ -174,7 +178,6 @@ async fn history(
             limit: q.limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX),
         };
         let notices = store.list(&owner, &filter).await.map_err(failed)?;
-        let unseen = store.unseen(&owner).await.map_err(failed)?;
         Ok::<_, ConversationError>(Json(json!({ "notices": notices, "unseen": unseen })))
     }
     .await
