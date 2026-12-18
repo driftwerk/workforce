@@ -651,6 +651,12 @@ to `wasm-skills/{name}`; keep using that relative form and every tool agrees
 on the location. Absolute paths outside the workspace are refused, and paths
 written anywhere else do not survive a restart.
 
+A skill written in a `coding.session` bench runs on another machine: the
+bench is not your workspace, and it is reclaimed once idle. After every round
+each bench folder holding a Skill.toml is kept at `wasm-skills/{name}` in
+your workspace, and the result's `skill_projects` names its `project_path`.
+Build and install from that path; never from a path inside the bench.
+
 Installing from a project also stores a snapshot of its source
 (Skill.toml, Cargo.toml, src/) beside the installed binary. If the project
 directory is ever missing or stale, `wasm_skill.restore_source` brings the
@@ -3004,12 +3010,7 @@ impl Tool for WasmSkillScaffoldTool {
         let duration = || start.elapsed().as_millis() as u64;
 
         // Validate name
-        if params.name.is_empty()
-            || !params
-                .name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        {
+        if !workforce_wasm_runtime::manifest::is_skill_name(&params.name) {
             return Ok(ToolResult::failure(
                 "Skill name must be kebab-case (lowercase letters, digits, hyphens)".to_string(),
                 duration(),
