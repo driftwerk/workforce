@@ -652,6 +652,9 @@ impl Turns {
     }
 }
 
+/// How many of a turn's progress events wait for its forwarder once heard.
+const HEARD_BUFFER: usize = 64;
+
 /// A conversation's own turn live here, for as long as it is.
 struct Own(Arc<Mutex<HashSet<Uuid>>>, Uuid);
 
@@ -728,7 +731,7 @@ async fn attempt(
     let shown = Shown::of(&seat.broadcast, service, &session_id);
     shown.say(&session_id, ChatProgress::Typing).await;
     let alive = shown.alive(&session_id, Arc::clone(turn));
-    let forward = shown.forward(&session_id);
+    let forward = heard_by(Arc::clone(turn), shown.forward(&session_id));
     let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
     alive.abort();
     let _ = alive.await;
@@ -740,6 +743,7 @@ async fn attempt(
                 .filter_map(|m| m.external_id.clone())
                 .collect(),
             closing: turn.closing(result),
+            answers: turn.take_answers(),
             reply: service
                 .sessions
                 .get(&session_id)
@@ -772,6 +776,41 @@ async fn attempt(
     }
     drop(live);
     Ok(ended)
+}
+
+/// `forward`, its progress heard by `turn` first, which notes what it says
+/// between its calls ([`BossTurn::hear`]) as it comes, never held up by
+/// `forward`.
+fn heard_by(
+    turn: Arc<BossTurn>,
+    forward: impl FnOnce(tokio::sync::mpsc::Receiver<ProgressEvent>) -> BoxFuture<'static, ()>
+        + Send
+        + 'static,
+) -> impl FnOnce(tokio::sync::mpsc::Receiver<ProgressEvent>) -> BoxFuture<'static, ()> {
+    move |mut rx| {
+        let (queued, mut queue) = tokio::sync::mpsc::unbounded_channel();
+        let (relay, relayed) = tokio::sync::mpsc::channel(HEARD_BUFFER);
+        let heard = async move {
+            while let Some(event) = rx.recv().await {
+                turn.hear(&event);
+                if queued.send(event).is_err() {
+                    break;
+                }
+            }
+        };
+        let passed = async move {
+            while let Some(event) = queue.recv().await {
+                if relay.send(event).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let forwarded = forward(relayed);
+        async move {
+            futures::join!(heard, passed, forwarded);
+        }
+        .boxed()
+    }
 }
 
 /// Tells whoever watches `c`'s conversation at `target`, and the person's
