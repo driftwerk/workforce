@@ -6382,7 +6382,8 @@ async fn an_approval_resumes_on_the_model_of_the_turn_that_asked() {
 
 /// An ask of an agent acting on its own that nobody answers is declined:
 /// the turn is told so and finishes without it, and the ask is offered to
-/// its person again to be done now. That offer lapsing resumes nothing.
+/// its person again to be done now. That offer lapsing, or turned down,
+/// resumes nothing.
 #[tokio::test]
 async fn an_ask_on_its_own_nobody_answers_is_declined_and_offered_again() {
     use crate::approvals::store::{Kept, PendingApprovalStore, SqlitePendingApprovalStore};
@@ -6454,6 +6455,18 @@ async fn an_ask_on_its_own_nobody_answers_is_declined_and_offered_again() {
         "expired"
     );
     assert_eq!(turns().await, before, "a lapsed offer resumes nothing");
+    crate::approvals::resume::launch_resume(
+        &registry,
+        again,
+        crate::approvals::ApprovalOutcome::Denied,
+        "you",
+    )
+    .await;
+    assert_eq!(
+        turns().await,
+        before,
+        "an offer turned down resumes nothing"
+    );
 }
 
 /// The card of an ask routed durably stays answerable in the conversation
