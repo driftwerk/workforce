@@ -906,3 +906,42 @@ async fn a_promise_made_before_a_restart_is_kept_after_it() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_promises_ending_is_never_limited_so_its_key_always_holds() {
+    each_store(|store| async move {
+        let limits = crate::notices::Limits {
+            per_hour: 1,
+            important_per_hour: 1,
+        };
+        let notice = |key: &str, exempt| NewNotice {
+            owner: OWNER.into(),
+            agent_id: "sage".into(),
+            key: key.into(),
+            holds: crate::notices::NAMED_KEY_HOLDS,
+            title: "Merged".into(),
+            body: String::new(),
+            open: None,
+            importance: Importance::Important,
+            held: None,
+            exempt,
+            at: Utc::now(),
+        };
+        store
+            .admit(&notice("key:spent", false), limits)
+            .await
+            .unwrap();
+        let ending = notice(&format!("key:{}", key(Uuid::new_v4())), true);
+        let crate::notices::Admitted::Taken(told) = store.admit(&ending, limits).await.unwrap()
+        else {
+            panic!("an ending is taken")
+        };
+        assert_eq!(told.held, None, "over the limit, an ending still pops up");
+        assert_eq!(
+            store.admit(&ending, limits).await.unwrap(),
+            crate::notices::Admitted::Duplicate(told.id),
+            "told twice, it is one notification"
+        );
+    })
+    .await;
+}
