@@ -249,6 +249,58 @@ async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_
     .await;
 }
 
+/// With working notes off, what the boss closes its turn on reaches the
+/// person as its answer when the card it asked them in that turn was held
+/// for their roundup: a held card never answered them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_closing_words_answer_the_person_when_the_card_asked_them_was_held() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let quiet = Cadence {
+            needs_you: Route::Roundup,
+            working_notes: WorkingNotes::Off,
+            ..all_day(Cadence::default())
+        };
+        let hub = Hub::start(dir.path(), pool, &kept, &written(&quiet)).await;
+        let c = hub.conversation().await;
+        let asked = "Close the export ticket and start the billing one.";
+        hub.calls(
+            asked,
+            "crew.ask_person",
+            json!({ "text": "Start the billing ticket past the plan limit?" }),
+        )
+        .await;
+        let answer = "The export ticket is closed; the billing one waits on your go-ahead.";
+        crate::desk_crew::tests::says_once(&hub.llm, "Kept for the person", answer).await;
+        hub.tell(&c, NoticeKind::Person, asked).await;
+        eventually("the answer is told", async || {
+            marks(&hub, answer)
+                .into_iter()
+                .any(|m| m.told)
+                .then_some(())
+        })
+        .await;
+        let told = marks(&hub, answer);
+        assert_eq!(
+            told.iter().map(|m| (m.told, m.note)).collect::<Vec<_>>(),
+            [(true, false)],
+            "one row, told, never a note"
+        );
+        assert_eq!(
+            kept.store
+                .held(c.id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|h| h.kind)
+                .collect::<Vec<_>>(),
+            [HeldKind::NeedsYou],
+            "the card still waits for the roundup"
+        );
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_boss_stopping_is_said_as_its_row_says_and_held_once() {
     on_postgres(|pool, kept| async move {

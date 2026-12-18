@@ -882,7 +882,7 @@ impl CrewHub {
             UNTOLD.to_string()
         })?;
         if let Some(unsent) = delivered.unsent(tz) {
-            return Ok(json!(unsent));
+            return Ok(deliver::unsent_answer(unsent));
         }
         let told = match thread {
             Some(_) => "Told the person, in their thread.",

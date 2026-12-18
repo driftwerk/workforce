@@ -233,7 +233,7 @@ impl RemoteTool {
                 .await
                 .map_err(unposted)?;
                 if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
-                    return Ok(json!(unsent));
+                    return Ok(deliver::unsent_answer(unsent));
                 }
                 Ok(json!(
                     crate::boss::work::asks::told_with(

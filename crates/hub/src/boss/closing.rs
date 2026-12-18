@@ -186,9 +186,10 @@ impl BossTurn {
 /// What a turn last turned to, its own books aside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Last {
-    /// The person, in a call that went through.
+    /// The person, in a call that reached them now.
     Spoke,
-    /// Its work, or a word to the person that didn't go through.
+    /// Its work, or a word to the person that didn't reach them now:
+    /// refused, held for the roundup or kept for when they ask.
     Worked,
 }
 
@@ -268,18 +269,24 @@ fn last_turn(calls: &[ToolInvocation]) -> Option<Last> {
         .rev()
         .find(|call| !KEEPS.contains(&call.tool_name.as_str()))
         .map(
-            |call| match call.success && SPEAKS.contains(&call.tool_name.as_str()) {
+            |call| match reached(call) && SPEAKS.contains(&call.tool_name.as_str()) {
                 true => Last::Spoke,
                 false => Last::Worked,
             },
         )
 }
 
-/// The calls of `calls` that told the person a word and went through.
+/// Whether `call` went through and put what it was given before the
+/// person now.
+fn reached(call: &ToolInvocation) -> bool {
+    call.success && !super::deliver::went_unsent(&call.output)
+}
+
+/// The calls of `calls` that told the person a word and reached them now.
 fn tells(calls: &[ToolInvocation]) -> impl Iterator<Item = &ToolInvocation> {
     calls
         .iter()
-        .filter(|call| call.success && call.tool_name == TELL)
+        .filter(|call| call.tool_name == TELL && reached(call))
 }
 
 /// Whether `said` is a word `calls` told the person already, said again.
@@ -522,6 +529,61 @@ mod tests {
             asked.closing(&result("", &[("crew.tell_person", false)], &[])),
             Closing::Unsaid,
             "a word that wasn't told answers nothing"
+        );
+    }
+
+    /// A word or card the person's settings held for the roundup or kept
+    /// for when they ask never reached them: what the turn closes on is
+    /// its answer, said once, and with nothing to close on it is owed one.
+    #[test]
+    fn a_word_or_card_their_settings_held_answers_nothing() {
+        let asked = BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]);
+        let held = |r: RunResult| RunResult {
+            tool_invocations: r
+                .tool_invocations
+                .into_iter()
+                .map(|call| ToolInvocation {
+                    output: super::super::deliver::unsent_answer(
+                        "Held for the 09:00 roundup.".into(),
+                    ),
+                    ..call
+                })
+                .collect(),
+            ..r
+        };
+        let closed = "MAN-662 is closed; MAN-904 waits on your plan: say go on.";
+        for speaking in ["crew.tell_person", "crew.ask_person"] {
+            let spoke = [("data.query", true), (speaking, true), ("crew.work", true)];
+            assert_eq!(
+                asked.closing(&result(closed, &spoke, &[])),
+                Closing::Note,
+                "{speaking} reached them"
+            );
+            assert_eq!(
+                asked.closing(&held(result(closed, &spoke, &[]))),
+                Closing::Told,
+                "{speaking} held: its closing words are its answer"
+            );
+            assert_eq!(
+                asked.closing(&held(result("", &spoke, &[]))),
+                Closing::Unsaid,
+                "{speaking} held, and nothing to close on"
+            );
+        }
+        let worked_on = [("crew.tell_person", true), ("linear.issue_list", true)];
+        assert_eq!(
+            asked.closing(&held(finishing(result(closed, &worked_on, &[]), None))),
+            Closing::Told,
+            "a held word said finished finishes nothing"
+        );
+        assert_eq!(
+            asked.closing(&held(result(
+                " On it: grouping the board. ",
+                &worked_on,
+                &[]
+            ))),
+            Closing::Told,
+            "closing words that say again a held word are the first to reach them"
         );
     }
 

@@ -646,7 +646,10 @@ impl CrewHub {
                     .filter(|_| !classic)
                     .and_then(|d| d.card_unsent(tz))
                 {
-                    return Ok(json!(format!("Asked, as item {}. {unsent}", i.id)));
+                    return Ok(crate::boss::deliver::unsent_answer(format!(
+                        "Asked, as item {}. {unsent}",
+                        i.id
+                    )));
                 }
                 let asked = format!("Asked: it is with the person now, as item {}.", i.id);
                 let slack = if classic {
