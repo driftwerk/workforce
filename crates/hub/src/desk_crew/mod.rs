@@ -76,6 +76,7 @@ mod orchestrator;
 mod own_settings;
 mod picture;
 mod plan;
+mod plan_conversing;
 pub(crate) mod plan_limit;
 mod plan_watch;
 mod preferences;
