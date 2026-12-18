@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use eyre::Result;
 use serde::Deserialize;
+use workforce_agent::follow_through::WorkMark;
 use workforce_agent::tools::{Tool, ToolResult};
 
 use crate::authz::{always_admin, IsAdminFn};
@@ -192,6 +193,20 @@ fn schedule_of(input: &SchedulerInput) -> Result<Option<Schedule>, String> {
                 tz: input.timezone.clone(),
             })
         }))
+}
+
+/// The work a job is, to [`WorkMark`]s.
+fn job_work(id: &str) -> String {
+    format!("job:{id}")
+}
+
+/// What an edit left `job`: live while it runs on its schedule, staged
+/// while it is paused.
+fn job_mark(job: &ScheduledJob) -> WorkMark {
+    match job.enabled {
+        true => WorkMark::live(job_work(&job.id)),
+        false => WorkMark::staged(job_work(&job.id), "paused: it does not run until enabled"),
+    }
 }
 
 /// What `list` and `update` say of one job.
@@ -693,7 +708,8 @@ impl SchedulerTool {
                 "status": "created"
             }),
             start.elapsed().as_millis() as u64,
-        ))
+        )
+        .marking([WorkMark::live(job_work(&job_id))]))
     }
 
     async fn handle_list(&self, start: Instant) -> Result<ToolResult> {
@@ -807,7 +823,7 @@ impl SchedulerTool {
                                 .await
                         );
                     }
-                    ToolResult::success(summary, elapsed())
+                    ToolResult::success(summary, elapsed()).marking([job_mark(&job)])
                 }
                 Ok(None) => ToolResult::failure(NOT_YOURS, elapsed()),
                 Err(EditRefused::NeedsConfirmation(cost)) => ToolResult::success(
@@ -1396,6 +1412,11 @@ mod tests {
         .await;
         assert!(out.success, "{:?}", out.error);
         assert_eq!(out.output["tools"], serde_json::json!(["github"]));
+        assert_eq!(
+            out.output[workforce_agent::follow_through::WORK_MARKS],
+            serde_json::json!([{"work": format!("job:{id}"),
+                                "left": "paused: it does not run until enabled"}])
+        );
         let job = sched.get_job(&id).await.unwrap();
         assert_eq!((job.name.as_str(), job.enabled), ("nightly", false));
         assert_eq!(job.effective_visibility(), VISIBILITY_GLOBAL);
