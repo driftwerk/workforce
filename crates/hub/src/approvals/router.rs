@@ -24,7 +24,7 @@ use workforce_identity::types::IdentityRole;
 use workforce_permissions::store::PermissionStore;
 use workforce_permissions::types::{ApproverRef, PermissionScope};
 
-use super::store::PendingApprovalStore;
+use super::store::{Kept, PendingApprovalStore};
 
 /// Same short TTL the cascade gate uses for its team-membership cache —
 /// long enough that a multi-turn conversation doesn't hammer the
@@ -41,8 +41,16 @@ pub struct HubApprovalRouter {
     pending: Arc<dyn PendingApprovalStore>,
     /// Lifetime of a routed approval before the sweeper expires it.
     default_ttl: Duration,
+    /// Lifetime of an ask of an agent that acts on its own before it is
+    /// declined (`[sentinel] ask_ttl_minutes`).
+    ask_ttl: Duration,
+    /// The person who owns an agent, asked on a turn that isn't a person's.
+    owner_of: OwnerOf,
     team_cache: Mutex<HashMap<Uuid, (Vec<String>, Instant)>>,
 }
+
+/// The identity id of the person who owns an agent, by the agent's id.
+pub type OwnerOf = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 impl HubApprovalRouter {
     pub fn new(
@@ -57,8 +65,24 @@ impl HubApprovalRouter {
             team_store: None,
             pending,
             default_ttl,
+            ask_ttl: default_ttl,
+            owner_of: Arc::new(|_| None),
             team_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How long an ask of an agent that acts on its own waits for the
+    /// person before it is declined.
+    pub fn with_ask_ttl(mut self, ask_ttl: Duration) -> Self {
+        self.ask_ttl = ask_ttl;
+        self
+    }
+
+    /// Who owns each agent, for what an agent acting on its own asks on a
+    /// turn that isn't a person's (a system job's).
+    pub fn with_owners(mut self, owner_of: OwnerOf) -> Self {
+        self.owner_of = owner_of;
+        self
     }
 
     pub fn with_team_store(mut self, team_store: Arc<dyn TeamStore>) -> Self {
@@ -207,6 +231,35 @@ fn for_boss_wake(decision: ApprovalDecision, requester: &str, ttl: Duration) -> 
     }
 }
 
+/// What an agent that acts on its own still asks never waits on a prompt
+/// in one process: it is asked durably of `asked`, the person whose turn
+/// it is or else the agent's owner, answered from wherever they are, and
+/// waits `ttl` before it is declined. With nobody to ask it is asked as
+/// before. A rule that routes it to someone else still
+/// stands, on the same wait.
+fn for_on_its_own(
+    decision: ApprovalDecision,
+    asked: Option<&str>,
+    ttl: Duration,
+) -> ApprovalDecision {
+    match (decision, asked) {
+        (ApprovalDecision::SelfServe, Some(asked)) => ApprovalDecision::Routed(ApprovalRoute {
+            approver_user_ids: vec![asked.to_string()],
+            allow_self_approval: true,
+            ttl,
+        }),
+        (ApprovalDecision::Routed(route), _) => {
+            ApprovalDecision::Routed(ApprovalRoute { ttl, ..route })
+        }
+        (decision, _) => decision,
+    }
+}
+
+/// `id` when it names a person (an identity), not a system caller.
+fn person(id: &str) -> Option<String> {
+    Uuid::from_str(id).is_ok().then(|| id.to_string())
+}
+
 impl ApprovalRouter for HubApprovalRouter {
     fn route(&self, ctx: &ApprovalRouteCtx<'_>) -> ApprovalDecision {
         let decision = for_unattended_desk(
@@ -215,11 +268,34 @@ impl ApprovalRouter for HubApprovalRouter {
             workforce_agent::runner::current_desk().as_ref(),
             self.default_ttl,
         );
-        for_boss_wake(decision, ctx.user_id, self.default_ttl)
+        let decision = for_boss_wake(decision, ctx.user_id, self.default_ttl);
+        match workforce_agent::runner::acting_on_its_own() {
+            true => {
+                let asked = person(ctx.user_id)
+                    .or_else(|| (self.owner_of)(ctx.agent_id).and_then(|owner| person(&owner)));
+                for_on_its_own(decision, asked.as_deref(), self.ask_ttl)
+            }
+            false => decision,
+        }
     }
 
+    /// An ask of an agent that acts on its own is its approvers' at once,
+    /// on Desk's floor and their phone, kept reminded until it is answered,
+    /// and declined, said, when it lapses.
     fn defer(&self, record: &PendingApprovalCore) -> eyre::Result<()> {
-        self.defer_core(record)
+        self.defer_core(record)?;
+        if !workforce_agent::runner::acting_on_its_own() {
+            return Ok(());
+        }
+        let targeted = self.pending.targets(&record.request_id)?;
+        for approver in &record.approver_user_ids {
+            if !targeted.iter().any(|t| &t.approver_id == approver) {
+                self.pending.add_target(&record.request_id, approver, "")?;
+            }
+        }
+        self.pending.keep(&record.request_id, Kept::Reminded)?;
+        super::approvers_changed(record.approver_user_ids.iter().map(String::as_str));
+        Ok(())
     }
 }
 
@@ -687,6 +763,162 @@ mod tests {
         assert_eq!(row.thread_ts.as_deref(), Some("THREAD9"));
         assert_eq!(row.channel_id.as_deref(), Some("C456"));
         assert!(row.expires_at > Utc::now());
+    }
+
+    /// What an agent that acts on its own asks goes to the person whose
+    /// turn it is, on the shorter wait, and is kept reminded; a rule's route
+    /// keeps its approvers on that wait; one that asks first is asked as
+    /// ever.
+    #[tokio::test]
+    async fn an_ask_on_its_own_is_routed_to_its_person_and_kept_reminded() {
+        let person = Uuid::new_v4().to_string();
+        let f = fixture(vec![]);
+        let router = f.router.with_ask_ttl(Duration::from_secs(240 * 60));
+        async fn on_its_own<T>(future: impl std::future::Future<Output = T>) -> T {
+            workforce_agent::runner::with_on_its_own(
+                Some(Arc::new(workforce_agent::runner::KeptInMemory::default())),
+                future,
+            )
+            .await
+        }
+        let routed = on_its_own(async { router.route(&ctx(&person, "atlas", "vault.get")) }).await;
+        match routed {
+            ApprovalDecision::Routed(route) => {
+                assert_eq!(route.approver_user_ids, vec![person.clone()]);
+                assert!(route.allow_self_approval);
+                assert_eq!(route.ttl, Duration::from_secs(240 * 60));
+            }
+            _ => panic!("routed to the person"),
+        }
+        assert!(matches!(
+            router.route(&ctx(&person, "atlas", "vault.get")),
+            ApprovalDecision::SelfServe
+        ));
+        let ruled = ApprovalRoute {
+            approver_user_ids: vec!["bob".into()],
+            allow_self_approval: false,
+            ttl: Duration::from_secs(3600),
+        };
+        match for_on_its_own(
+            ApprovalDecision::Routed(ruled),
+            Some(&person),
+            Duration::from_secs(60),
+        ) {
+            ApprovalDecision::Routed(route) => {
+                assert_eq!(route.approver_user_ids, vec!["bob".to_string()]);
+                assert_eq!(route.ttl, Duration::from_secs(60));
+            }
+            _ => panic!("the rule's route stands"),
+        }
+        assert!(matches!(
+            for_on_its_own(ApprovalDecision::SelfServe, None, Duration::from_secs(60)),
+            ApprovalDecision::SelfServe
+        ));
+
+        let core = |id: &str| PendingApprovalCore {
+            request_id: id.to_string(),
+            agent_id: "atlas".to_string(),
+            session_key: "desk:s1".to_string(),
+            channel_id: String::new(),
+            requester_user_id: person.clone(),
+            tool_name: "vault.get".to_string(),
+            tool_input: serde_json::json!({}),
+            reason: "a secret".to_string(),
+            allow_self_approval: true,
+            approver_user_ids: vec![person.clone()],
+            ttl: Duration::from_secs(60),
+            chat: false,
+            origin: None,
+            content_scope: None,
+        };
+        let (kept, asked_first) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        on_its_own(async { router.defer(&core(&kept)).unwrap() }).await;
+        router.defer(&core(&asked_first)).unwrap();
+        assert_eq!(router.pending.kept(&kept).unwrap(), Some(Kept::Reminded));
+        assert_eq!(router.pending.kept(&asked_first).unwrap(), None);
+        let approvers = |id: &str| {
+            router
+                .pending
+                .targets(id)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.approver_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            approvers(&kept),
+            std::slice::from_ref(&person),
+            "on the floor at once"
+        );
+        assert!(approvers(&asked_first).is_empty());
+    }
+
+    /// On a turn that isn't a person's (a system job's), the agent's owner
+    /// is asked; with no owner, it is asked as before.
+    #[tokio::test]
+    async fn a_system_turn_s_ask_goes_to_the_agent_s_owner() {
+        let owner = Uuid::new_v4().to_string();
+        let known = owner.clone();
+        let router = fixture(vec![]).router.with_owners(Arc::new(move |agent| {
+            (agent == "atlas").then(|| known.clone())
+        }));
+        let routed = |agent: &'static str| {
+            let router = &router;
+            workforce_agent::runner::with_on_its_own(
+                Some(Arc::new(workforce_agent::runner::KeptInMemory::default())),
+                async move { router.route(&ctx("system", agent, "vault.get")) },
+            )
+        };
+        match routed("atlas").await {
+            ApprovalDecision::Routed(route) => assert_eq!(route.approver_user_ids, vec![owner]),
+            _ => panic!("routed to the owner"),
+        }
+        assert!(matches!(
+            routed("orphan").await,
+            ApprovalDecision::SelfServe
+        ));
+    }
+
+    /// The runner's own routing, from a turn acting on its own, writes the
+    /// row kept reminded and asked of the turn's person.
+    #[tokio::test]
+    async fn the_runner_routes_what_an_agent_on_its_own_asks() {
+        use workforce_agent::runner::{
+            route_approval, with_on_its_own, KeptInMemory, RouteResolution, CURRENT_SESSION_KEY,
+            CURRENT_USER_ID,
+        };
+        let person = Uuid::new_v4().to_string();
+        let f = fixture(vec![]);
+        let resolved = with_on_its_own(
+            Some(Arc::new(KeptInMemory::default())),
+            CURRENT_USER_ID.scope(
+                person.clone(),
+                CURRENT_SESSION_KEY.scope("desk:s1".into(), async {
+                    route_approval(
+                        Some(&f.router),
+                        "atlas",
+                        "vault.get",
+                        "a secret",
+                        &serde_json::json!({}),
+                        None,
+                    )
+                }),
+            ),
+        )
+        .await;
+        let RouteResolution::Routed {
+            request_id,
+            approver_user_ids,
+            ..
+        } = resolved
+        else {
+            panic!("routed durably");
+        };
+        assert_eq!(approver_user_ids, vec![person]);
+        assert_eq!(
+            f.router.pending.kept(&request_id).unwrap(),
+            Some(Kept::Reminded)
+        );
     }
 
     #[test]

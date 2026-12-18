@@ -40,6 +40,7 @@ enum LinkFrame<'a> {
     FloorChanged,
     UsageChanged,
     ReadChanged { agent_id: &'a str, channel: &'a str },
+    NoticesChanged,
     Pong,
 }
 
@@ -53,6 +54,7 @@ impl<'a> LinkFrame<'a> {
                 agent_id: msg.agent_id.as_deref().unwrap_or_default(),
                 channel: &msg.content,
             },
+            DeskSignal::Notices => Self::NoticesChanged,
         }
     }
 }
@@ -76,7 +78,7 @@ enum LinkRequest {
 fn admitted<'a>(msg: &'a BroadcastMessage, listener: &Listener) -> Option<LinkFrame<'a>> {
     let theirs = msg.target_identity.as_deref() == Some(listener.identity.as_str());
     match DeskSignal::of_frame(&msg.msg_type) {
-        Some(DeskSignal::Read) => theirs.then(|| LinkFrame::signal(DeskSignal::Read, msg)),
+        Some(signal) if signal.personal() => theirs.then(|| LinkFrame::signal(signal, msg)),
         Some(signal) => (theirs || (msg.target_identity.is_none() && listener.holds))
             .then(|| LinkFrame::signal(signal, msg)),
         None => (msg.msg_type == DESK_DELIVERED && theirs)
@@ -291,6 +293,18 @@ mod tests {
                 "a hub's own change is only its holder's"
             );
         }
+    }
+
+    #[test]
+    fn a_link_hears_only_its_own_persons_notices() {
+        let theirs = BroadcastMessage::desk_signal(DeskSignal::Notices, Some("person-1"));
+        let hubs = BroadcastMessage::desk_signal(DeskSignal::Notices, None);
+        assert_eq!(
+            heard(&theirs, &listener("person-1", false)),
+            Some(serde_json::json!({ "type": "notices_changed" }))
+        );
+        assert_eq!(heard(&theirs, &listener("person-2", true)), None);
+        assert_eq!(heard(&hubs, &listener("person-1", true)), None);
     }
 
     #[test]

@@ -102,6 +102,9 @@ pub enum Category {
     /// What agents did on the person's computer through Desk, and the
     /// browser screenshots that activity names.
     DeskActivity,
+    /// What agents notified the person of, and how they want each agent's
+    /// notifications.
+    Notifications,
     CostLedger,
     ConfigReferences,
     AuditRecords,
@@ -109,7 +112,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 36] = [
+    pub const ALL: [Category; 37] = [
         Self::IdentityRecord,
         Self::RemoteMcpTokens,
         Self::Devices,
@@ -142,6 +145,7 @@ impl Category {
         Self::MailJobs,
         Self::Signals,
         Self::DeskActivity,
+        Self::Notifications,
         Self::CostLedger,
         Self::ConfigReferences,
         Self::AuditRecords,
@@ -184,7 +188,7 @@ impl Category {
                 },
             ),
             Self::Skills => (M::Move, D::Transfer),
-            Self::Signals | Self::DeskActivity => (M::Move, D::Erase),
+            Self::Signals | Self::DeskActivity | Self::Notifications => (M::Move, D::Erase),
             Self::Pictures | Self::MailJobs => (M::Move, D::Erase),
             Self::CostLedger => (M::Move, D::Keep),
             Self::AuditRecords => (M::Keep, D::Keep),
@@ -204,6 +208,7 @@ impl Category {
             | Self::MailJobs
             | Self::Signals
             | Self::DeskActivity
+            | Self::Notifications
             | Self::CostLedger => OrphanRule::Personal,
             Self::IdentityRecord
             | Self::RemoteMcpTokens
@@ -259,6 +264,7 @@ impl Category {
             | Self::MailJobs
             | Self::Signals
             | Self::DeskActivity
+            | Self::Notifications
             | Self::CostLedger
             | Self::ConfigReferences
             | Self::AuditRecords
@@ -306,6 +312,7 @@ impl Category {
             Self::MailJobs => "mail_jobs",
             Self::Signals => "signals",
             Self::DeskActivity => "desk_activity",
+            Self::Notifications => "notifications",
             Self::CostLedger => "cost_ledger",
             Self::ConfigReferences => "config_references",
             Self::AuditRecords => "audit_records",
@@ -665,6 +672,8 @@ pub struct Lifecycle {
     /// What Desk keeps of agents' work on the person's computer, on a hub
     /// that runs Desk.
     pub desk_activity: Option<Arc<dyn DeskActivityStore>>,
+    /// What agents notified people of, and their settings for it.
+    pub notices: Option<Arc<dyn crate::notices::NoticeStore>>,
     pub external_skills: Arc<crate::external_skills::ExternalSkills>,
     pub data_dir: PathBuf,
     pub runs: Runs,
@@ -889,6 +898,7 @@ pub fn pausable(category: Category) -> Option<&'static dyn Pausable> {
         | Category::MailJobs
         | Category::Signals
         | Category::DeskActivity
+        | Category::Notifications
         | Category::CostLedger
         | Category::ConfigReferences
         | Category::AuditRecords
@@ -925,6 +935,7 @@ pub fn holding(category: Category) -> &'static dyn Holding {
         Category::MailJobs => &records::MailJobs,
         Category::Signals => &conversations::Signals,
         Category::DeskActivity => &records::DeskActivity,
+        Category::Notifications => &records::Notifications,
         Category::CostLedger => &conversations::CostLedger,
         Category::Vault => &records::Vault,
         Category::KnowHow => &records::KnowHow,
