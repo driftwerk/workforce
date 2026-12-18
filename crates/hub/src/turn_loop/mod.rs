@@ -2813,6 +2813,83 @@ pub(crate) async fn commitment_caveat_block(
     }
 }
 
+/// The follow-through check `[tools.follow_through]` gives a turn from
+/// `origin`; `None` when it is off.
+pub(crate) fn follow_through(
+    service: &AgentService,
+    origin: Origin,
+) -> Option<Arc<dyn workforce_agent::follow_through::FollowThrough>> {
+    let config = &service.config.tools.follow_through;
+    config.enabled.then(|| {
+        Arc::new(LeftUndone {
+            llm: Arc::clone(&service.llm),
+            costs: Arc::clone(&service.cost_tracker),
+            agent: service.agent_id.as_str().to_string(),
+            model: config.model.clone().or_else(|| light_model(service)),
+            origin,
+        }) as Arc<dyn workforce_agent::follow_through::FollowThrough>
+    })
+}
+
+/// Asks the agent's light model whether an answer leaves the request undone.
+struct LeftUndone {
+    llm: Arc<dyn workforce_agent::llm::provider::LlmProvider>,
+    costs: Arc<workforce_common::cost::CostTracker>,
+    agent: String,
+    model: Option<String>,
+    origin: Origin,
+}
+
+#[async_trait::async_trait]
+impl workforce_agent::follow_through::FollowThrough for LeftUndone {
+    async fn left_undone(
+        &self,
+        request: &str,
+        answer: &str,
+        calls: &[ToolInvocation],
+    ) -> Option<String> {
+        let prompt = crate::commitments::left_undone_prompt(request, answer, calls);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(COMMITMENT_CHECK_TIMEOUT_SECS),
+            with_served_log(with_reasoning_suppressed(self.llm.create_message(
+                Some(crate::commitments::LEFT_UNDONE_SYSTEM),
+                &[LlmMessage::user(prompt)],
+                &[],
+                self.model.as_deref(),
+                Some(300),
+                true,
+            ))),
+        )
+        .await;
+        match outcome {
+            Ok((Ok(response), served)) => {
+                let billed_to = crate::user_config::current_billing_identity_id();
+                self.costs.record(CostEntry {
+                    task_type: Some("follow_through_check"),
+                    identity_id: billed_to.as_deref(),
+                    description: Some("tools:follow_through"),
+                    served,
+                    ..CostEntry::new(
+                        &self.agent,
+                        &response.model,
+                        TokenCounts::from(&response.usage),
+                        self.origin,
+                    )
+                });
+                crate::commitments::parse_left_undone(&response.all_text().unwrap_or_default())
+            }
+            Ok((Err(e), _)) => {
+                tracing::warn!(target: "follow_through", agent = %self.agent, error = %e, "follow-through check failed");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(target: "follow_through", agent = %self.agent, timeout_secs = COMMITMENT_CHECK_TIMEOUT_SECS, "follow-through check timed out");
+                None
+            }
+        }
+    }
+}
+
 /// What a run in the session `session_key` says of itself in its trace
 /// header. Nothing without a trace to write it to. What was asked is
 /// kept only while this agent's decisions are recorded: it is there for
@@ -3892,6 +3969,10 @@ pub(crate) async fn process_admitted(
         interactive: !is_automated_source(user),
         self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
         compile_gate: service.compile_gate(),
+        follow_through: follow_through(
+            service,
+            Origin::of_session_turn(user, &session, session.is_voice_turn()),
+        ),
     };
 
     let runner = runner_on(
@@ -4488,6 +4569,7 @@ pub(crate) async fn run_isolated(
         compile_gate: matches!(profile, AgentProfile::Full)
             .then(|| service.compile_gate())
             .flatten(),
+        follow_through: None,
     };
 
     // A worker sees only the read-only research subset; a full agent sees
@@ -5511,6 +5593,10 @@ pub(crate) async fn stream_admitted(
         interactive: !is_automated_source(user),
         self_serve,
         compile_gate: service.compile_gate(),
+        follow_through: follow_through(
+            service,
+            Origin::of_session_turn(user, &session, session.is_voice_turn()),
+        ),
     };
 
     let runner = runner_on(

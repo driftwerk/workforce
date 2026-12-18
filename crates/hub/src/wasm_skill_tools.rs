@@ -629,6 +629,20 @@ Deterministic, fast, repeatable — the preferred form for API-shaped automation
 (auth → call → summarize). Author with `wasm_skill.scaffold`, compile+install
 with `wasm_skill.build` (project_path, install=true).
 
+## Done means live
+Asked for a skill, or for something to run on a schedule, the work is done
+when it runs, not when it compiles. Carry it through in one go:
+1. `wasm_skill.build` with install=true, then `wasm_skill.list` shows it.
+2. `wasm_skill.test` its tools against mocks.
+3. For anything recurring, save a `workflow` whose step calls the skill's
+   tool, with a schedule trigger at the times asked for.
+4. Run it once and read the result.
+5. Report what is live: the skill, the workflow, when it next runs.
+Stop short only for what just the person can do: a `cmd: secret` or
+`cmd: skill grant` they type, or an approval. Then finish everything else
+first and name that one step exactly. A prototype, a plan or "not live yet"
+is not an answer to a request to build and schedule.
+
 ## Where a skill project lives
 Every path you give these tools is relative to your persistent workspace —
 the same root `filesystem.*` and `code.*` use. `wasm_skill.scaffold` defaults
@@ -843,8 +857,8 @@ list), outbound HTTP is refused (a host denial in test mode does not mean
 the manifest is missing the host), and vault writes go to a throwaway
 store; only artifact reads/stages use the real session-scoped store. The
 real sandbox still applies, so declaration mistakes surface here. Iterate
-with build → test; ask the user for grants once, when the skill is ready
-to run for real.
+with build → test, then carry on to live (see "Done means live"): grants
+are asked for once, with everything else already in place.
 
 ## Tool invocation limits
 Each `tools::invoke` passes the calling user's capability limits and the
@@ -4504,6 +4518,8 @@ description = "ping"
             "replaces the skill's config",
             "skills/github/workspaces/<owner>/token",
             "system.publish_external_skill",
+            "## Done means live",
+            "schedule trigger at the times asked for",
         ] {
             assert!(AUTHORING_GUIDE.contains(phrase), "guide lost: {phrase}");
         }
