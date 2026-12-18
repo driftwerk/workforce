@@ -16,6 +16,7 @@ use super::store::{maybe_store, ArtifactStore, DEFAULT_TTL};
 use super::types::{
     value_kind, ArtifactBody, ArtifactDescriptor, ArtifactId, ContentType, MaybeArtifact,
 };
+use crate::security::external_content::Fence;
 
 pub const TABULAR_ARTIFACT_KIND: &str = "tabular_artifact";
 
@@ -199,11 +200,18 @@ pub fn stage_table_with_ttl(
 /// string. Producers whose cell values cross the trust boundary (query
 /// results, external APIs) call this before the envelope reaches the model.
 pub fn wrap_envelope_preview(envelope: &mut Value, source: &str) {
+    fence_envelope_preview(
+        envelope,
+        source,
+        crate::security::external_content::wrap_external_content,
+    );
+}
+
+/// Re-render a staged envelope's `preview` rows as a string fenced by
+/// `fence`, as what `source` returned is.
+pub fn fence_envelope_preview(envelope: &mut Value, source: &str, fence: Fence) {
     if let Some(preview) = envelope.get("preview") {
-        let wrapped =
-            crate::security::external_content::wrap_external_content(&preview.to_string(), source)
-                .wrapped_content;
-        envelope["preview"] = Value::String(wrapped);
+        envelope["preview"] = Value::String(fence(&preview.to_string(), source).wrapped_content);
     }
 }
 
