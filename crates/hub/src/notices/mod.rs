@@ -8,6 +8,7 @@
 mod memory;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub(crate) mod send;
 
 #[cfg(test)]
 mod tests;
@@ -281,6 +282,39 @@ impl NoticePrefs {
         Limits {
             per_hour: self.per_hour,
             important_per_hour: self.important_per_hour,
+        }
+    }
+}
+
+/// What holds a notification of `importance` back at `local`, the person's
+/// own time, as `prefs` say: their mute, else their quiet hours, which an
+/// important one passes when they let it.
+pub fn held_by(prefs: &NoticePrefs, importance: Importance, local: NaiveTime) -> Option<Held> {
+    let passes = importance == Importance::Important && prefs.quiet_important_through;
+    match prefs.quiet {
+        _ if prefs.muted => Some(Held::Muted),
+        Some(quiet) if quiet.contains(local) && !passes => Some(Held::Quiet),
+        _ => None,
+    }
+}
+
+/// What makes a notification sent again the same, and for how long: the
+/// key the agent named, else what it says and where it opens.
+pub fn key_of(
+    named: Option<&str>,
+    title: &str,
+    body: &str,
+    open: Option<&NoticeOpen>,
+) -> (String, TimeDelta) {
+    match named.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(key) => (format!("key:{key}"), NAMED_KEY_HOLDS),
+        None => {
+            let open = open.map(|o| serde_json::to_string(o).unwrap_or_default());
+            let said = format!("{title}\n{body}\n{}", open.unwrap_or_default());
+            (
+                format!("same:{}", blake3::hash(said.as_bytes()).to_hex()),
+                SAME_HOLDS,
+            )
         }
     }
 }

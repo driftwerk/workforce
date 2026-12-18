@@ -68,6 +68,13 @@ const DELIVERIES: &[(&[&str], &[Pick])] = &[
     ),
     (&["email.forward"], &[field(&[Source::Text("comment")])]),
     (
+        &["notify"],
+        &[
+            field(&[Source::Text("title")]),
+            field(&[Source::Text("body")]),
+        ],
+    ),
+    (
         &["google.gmail.send", "google.gmail.draft_create"],
         &[
             field(&[Source::Text("subject")]),
@@ -248,6 +255,14 @@ mod tests {
         assert_eq!(
             delivered_text("reminder", &json!({"action": "set", "message": "call mum"})).as_deref(),
             Some("call mum")
+        );
+        assert_eq!(
+            delivered_text(
+                "notify",
+                &json!({"title": "PRs merged", "body": "All three landed."})
+            )
+            .as_deref(),
+            Some("PRs merged\n\nAll three landed.")
         );
         assert_eq!(
             delivered_text(
