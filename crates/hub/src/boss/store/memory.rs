@@ -9,9 +9,9 @@ use uuid::Uuid;
 use workforce_common::session::reassigned_channel;
 
 use super::{
-    owned_by, BossStore, Conversation, Held, HeldKind, NewNotice, Notice, NoticeKind, NoticeState,
-    Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally,
-    Transcript, UpdateSettings, Watch, WorkItem,
+    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
+    NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
+    RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -52,6 +52,7 @@ struct Rows {
     seq: i64,
     watches: BTreeMap<Uuid, Watch>,
     items: BTreeMap<Uuid, WorkItem>,
+    charges: HashMap<String, Charge>,
     transcripts: HashMap<(Uuid, CliKind), Transcript>,
     slack_threads: HashMap<Uuid, SlackThread>,
     update_settings: HashMap<Uuid, UpdateSettings>,
@@ -173,7 +174,20 @@ impl Rows {
     }
 
     fn drop_conversation(&mut self, id: Uuid) {
+        let children: Vec<Uuid> = self
+            .conversations
+            .values()
+            .filter(|c| c.child.as_ref().is_some_and(|child| child.parent == id))
+            .map(|c| c.id)
+            .collect();
+        children.iter().for_each(|c| self.drop_conversation(*c));
         self.conversations.remove(&id);
+        self.items
+            .values_mut()
+            .filter(|i| i.held_by == Some(id))
+            .for_each(|i| i.held_by = None);
+        self.charges
+            .retain(|_, c| c.conversation != id && c.root != id);
         self.inbox.retain(|_, n| n.notice.conversation != id);
         self.watches.retain(|_, w| w.conversation != id);
         self.items.retain(|_, i| i.conversation != id);
@@ -220,10 +234,186 @@ impl BossStore for MemoryBossStore {
             last_failure: None,
             reseed: false,
             imported_at: None,
+            child: None,
         };
         rows.conversations.insert(id, made);
         rows.stop_kept(&key.person);
         Ok(rows.conversation(id)?.clone())
+    }
+
+    async fn ensure_child(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        item: Option<Uuid>,
+        anchor: &str,
+    ) -> Result<Conversation> {
+        if parent.child.is_some() {
+            return Err(eyre!("boss conversation {} is a child itself", parent.id));
+        }
+        let key = parent.key.child(item, anchor);
+        let child = Child {
+            parent: parent.id,
+            item,
+            anchor: anchor.into(),
+            state: ChannelState::Open,
+            done_at: None,
+            archived_at: None,
+        };
+        let mut rows = self.rows.lock();
+        rows.conversation(parent.id)?;
+        let there = rows.of(&key).or_else(|| {
+            item.and_then(|item| {
+                rows.conversations.values().find(|c| {
+                    c.child
+                        .as_ref()
+                        .is_some_and(|c| c.parent == parent.id && c.item == Some(item))
+                })
+            })
+        });
+        if let Some(there) = there {
+            return match there.child.as_ref().map(|c| c.parent) == Some(parent.id) {
+                true => Ok(there.clone()),
+                false => Err(eyre!("boss conversation {} is another's child", there.id)),
+            };
+        }
+        if rows.conversations.contains_key(&id) {
+            return Err(eyre!("boss conversation {id} is another key's"));
+        }
+        let made = Conversation {
+            id,
+            key: key.clone(),
+            created_at: Utc::now(),
+            turns: 0,
+            pause: None,
+            beneath: None,
+            go_on_until: None,
+            failures: 0,
+            last_failure: None,
+            reseed: false,
+            imported_at: None,
+            child: Some(child),
+        };
+        rows.conversations.insert(id, made);
+        rows.stop_kept(&key.person);
+        Ok(rows.conversation(id)?.clone())
+    }
+
+    async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>> {
+        Ok(self.rows.lock().sorted(|c| {
+            c.child.as_ref().is_some_and(|child| {
+                child.parent == parent && (archived || child.state != ChannelState::Archived)
+            })
+        }))
+    }
+
+    async fn set_channel_state(
+        &self,
+        id: Uuid,
+        state: ChannelState,
+    ) -> Result<Option<Conversation>> {
+        let mut rows = self.rows.lock();
+        let Some(c) = rows.conversations.get_mut(&id) else {
+            return Ok(None);
+        };
+        let Some(child) = c.child.as_mut() else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        *child = Child {
+            state,
+            done_at: match state {
+                ChannelState::Open => None,
+                ChannelState::Done | ChannelState::Archived => child.done_at.or(Some(now)),
+            },
+            archived_at: match state {
+                ChannelState::Archived => child.archived_at.or(Some(now)),
+                ChannelState::Open | ChannelState::Done => None,
+            },
+            ..child.clone()
+        };
+        Ok(Some(c.clone()))
+    }
+
+    async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let Some(root) = rows.items.get(&item).map(|i| i.conversation) else {
+            return Ok(false);
+        };
+        let taker = rows.conversations.get(&to).is_some_and(|c| {
+            c.id == root
+                || c.child
+                    .as_ref()
+                    .is_some_and(|c| c.parent == root && c.state == ChannelState::Open)
+        });
+        if !taker {
+            return Ok(false);
+        }
+        let mut under = vec![item];
+        let mut at = 0;
+        while let Some(parent) = under.get(at).copied() {
+            under.extend(
+                rows.items
+                    .values()
+                    .filter(|i| i.conversation == root && i.parent == Some(parent))
+                    .map(|i| i.id),
+            );
+            at += 1;
+        }
+        let sessions: Vec<String> = under
+            .iter()
+            .filter_map(|i| match rows.items[i].holder {
+                Holder::Session(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        for i in under {
+            if let Some(i) = rows.items.get_mut(&i) {
+                i.held_by = (to != root).then_some(to);
+            }
+        }
+        let now = Utc::now();
+        for session in sessions {
+            match rows.charges.get_mut(&session) {
+                Some(charge) if charge.root != root => {}
+                Some(charge) => {
+                    charge.conversation = to;
+                    charge.since = now;
+                }
+                None => {
+                    rows.charges.insert(
+                        session.clone(),
+                        Charge {
+                            session,
+                            conversation: to,
+                            root,
+                            since: now,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge> {
+        let mut rows = self.rows.lock();
+        rows.conversation(conversation)?;
+        rows.conversation(root)?;
+        Ok(rows
+            .charges
+            .entry(session.into())
+            .or_insert_with(|| Charge {
+                session: session.into(),
+                conversation,
+                root,
+                since: Utc::now(),
+            })
+            .clone())
+    }
+
+    async fn charged_to(&self, session: &str) -> Result<Option<Charge>> {
+        Ok(self.rows.lock().charges.get(session).cloned())
     }
 
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
@@ -235,7 +425,10 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>> {
-        Ok(self.rows.lock().sorted(|c| c.key.person == person))
+        Ok(self
+            .rows
+            .lock()
+            .sorted(|c| c.key.person == person && c.child.is_none()))
     }
 
     async fn begin_turn(&self, id: Uuid) -> Result<i64> {
@@ -340,7 +533,15 @@ impl BossStore for MemoryBossStore {
         if rows.of(&key).is_some_and(|c| c.id != id) {
             return Err(eyre!("another boss conversation has the scope {scope}"));
         }
-        rows.conversation(id)?.key = key;
+        let was = std::mem::replace(&mut rows.conversation(id)?.key, key).scope;
+        rows.conversations
+            .values_mut()
+            .filter(|c| c.child.as_ref().is_some_and(|child| child.parent == id))
+            .for_each(|c| {
+                if let Some(place) = c.key.scope.strip_prefix(&was) {
+                    c.key.scope = format!("{scope}{place}");
+                }
+            });
         Ok(())
     }
 
@@ -379,7 +580,9 @@ impl BossStore for MemoryBossStore {
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         let mut people = BTreeMap::<String, u64>::new();
         for c in self.rows.lock().conversations.values() {
-            *people.entry(c.key.person.clone()).or_default() += 1;
+            if c.child.is_none() {
+                *people.entry(c.key.person.clone()).or_default() += 1;
+            }
         }
         Ok(people.into_iter().collect())
     }
@@ -826,8 +1029,14 @@ impl BossStore for MemoryBossStore {
             return owned_by(there.clone(), item.conversation, |i| i.conversation);
         }
         rows.parent_kept(item)?;
-        rows.items.insert(item.id, item.clone());
-        Ok(item.clone())
+        let added = WorkItem {
+            held_by: item
+                .parent
+                .map_or(item.held_by, |parent| rows.items[&parent].held_by),
+            ..item.clone()
+        };
+        rows.items.insert(item.id, added.clone());
+        Ok(added)
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
@@ -854,6 +1063,7 @@ impl BossStore for MemoryBossStore {
             carry_at: kept.carry_at,
             created_at: kept.created_at,
             updated_at: Utc::now(),
+            held_by: kept.held_by,
             ..item.clone()
         };
         Ok(Some(kept.clone()))
@@ -1196,6 +1406,9 @@ impl BossStore for MemoryBossStore {
     async fn owing_roundups(&self) -> Result<Vec<Conversation>> {
         let rows = self.rows.lock();
         Ok(rows.sorted(|c| {
+            if c.child.is_some() {
+                return false;
+            }
             let last = rows
                 .roundups
                 .values()

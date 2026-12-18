@@ -359,6 +359,7 @@ pub(crate) fn blank(
         created_at,
         updated_at: now,
         done_at: None,
+        held_by: None,
     }
 }
 

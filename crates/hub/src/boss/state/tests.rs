@@ -32,6 +32,7 @@ fn conversation(pause: Option<(PauseWhy, Option<DateTime<Utc>>)>) -> Conversatio
         last_failure: None,
         reseed: false,
         imported_at: None,
+        child: None,
     }
 }
 
