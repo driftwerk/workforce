@@ -267,16 +267,61 @@ pub fn is_destructive(tool_name: &str) -> bool {
         "teardown",
         "overwrite",
     ];
-    tool_name.split(['_', '.', '-', ':', '/']).any(|token| {
-        DESTRUCTIVE_VERBS
-            .iter()
-            .any(|verb| token.eq_ignore_ascii_case(verb))
-    })
+    names_a_verb(tool_name, DESTRUCTIVE_VERBS)
+}
+
+/// Best-effort classifier, as [`is_destructive`] is, for tool calls that
+/// move money: paying, refunding, charging, paying out, transferring.
+pub fn is_money(tool_name: &str) -> bool {
+    const MONEY_VERBS: &[&str] = &[
+        "pay",
+        "payment",
+        "payments",
+        "refund",
+        "refunds",
+        "charge",
+        "charges",
+        "payout",
+        "payouts",
+        "transfer",
+        "transfers",
+    ];
+    names_a_verb(tool_name, MONEY_VERBS)
+}
+
+/// Whether a token of `tool_name`, split on `_ . - : /`, is one of `verbs`.
+fn names_a_verb(tool_name: &str, verbs: &[&str]) -> bool {
+    tool_name
+        .split(['_', '.', '-', ':', '/'])
+        .any(|token| verbs.iter().any(|verb| token.eq_ignore_ascii_case(verb)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn money_is_known_by_its_verbs() {
+        for tool in [
+            "xero.payment_create",
+            "stripe.payment_create",
+            "stripe.refund_create",
+            "stripe.charges.create",
+            "wise.transfer",
+            "stripe.payout_create",
+        ] {
+            assert!(is_money(tool), "{tool}");
+        }
+        for tool in [
+            "xero.invoice_list",
+            "linear.issue_create",
+            "stripe.customer_get",
+            "payroll.summary",
+            "exec.run",
+        ] {
+            assert!(!is_money(tool), "{tool}");
+        }
+    }
 
     #[test]
     fn tool_matching_exact() {

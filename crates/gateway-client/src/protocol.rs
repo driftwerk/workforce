@@ -456,6 +456,10 @@ pub struct ServerMessage {
     /// On a `turn_snapshot`: when the turn began, RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
+    /// On a Desk connection's `turn_alive` of a boss's own turn: the thread
+    /// of the DM it answers the person in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
     /// On a `turn_snapshot`: what the turn has streamed of its answer so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -605,6 +609,7 @@ impl ServerMessage {
             turn_ref: None,
             status: None,
             since: None,
+            thread: None,
             text: None,
             command: false,
             progress: None,

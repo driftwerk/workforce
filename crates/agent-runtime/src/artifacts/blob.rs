@@ -12,6 +12,7 @@ use workforce_common::text::truncate_str;
 
 use super::store::ArtifactStore;
 use super::types::{value_kind, ArtifactBody, ArtifactDescriptor, ContentType};
+use crate::security::external_content::Fence;
 
 pub const CLIPPED_ARTIFACT_KIND: &str = "clipped_artifact";
 
@@ -32,21 +33,19 @@ pub fn value_to_text(value: &Value) -> String {
 /// Stage an oversized non-tabular tool output as an opaque JSON artifact and
 /// return the model-facing digest envelope. Callers stage only past the spill
 /// threshold, so this always writes; `artifact_id` sorts first in the
-/// serialised envelope so a later prune-clip preserves the handle.
+/// serialised envelope so a later prune-clip preserves the handle. The
+/// preview is fenced by `fence`, as what `producer` returned is.
 pub fn stage_blob(
     store: &dyn ArtifactStore,
     agent_id: &str,
     producer: &str,
     value: Value,
+    fence: Fence,
 ) -> Result<Value> {
     let shape = value_kind(&value);
     let rendered = value_to_text(&value);
     let preview_truncated = rendered.len() > PREVIEW_MAX_BYTES;
-    let preview = crate::security::external_content::wrap_external_content(
-        truncate_str(&rendered, PREVIEW_MAX_BYTES),
-        producer,
-    )
-    .wrapped_content;
+    let preview = fence(truncate_str(&rendered, PREVIEW_MAX_BYTES), producer).wrapped_content;
     // The in-context size being staged out: the compact serialised form the
     // spill backstop measured, so the envelope and the trace agree.
     let bytes = serde_json::to_string(&value).map_or(rendered.len(), |s| s.len());
@@ -81,6 +80,7 @@ mod tests {
     use super::*;
     use crate::artifacts::store::FsArtifactStore;
     use crate::artifacts::types::ArtifactId;
+    use crate::security::external_content::{wrap_external_content, wrap_own_content};
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -103,8 +103,14 @@ mod tests {
     fn stage_blob_object_roundtrips_and_describes() {
         let (store, _g) = fresh_store();
         let value = json!({ "data": { "rows": (0..2000).collect::<Vec<_>>() } });
-        let envelope =
-            stage_blob(&*store, "agent-a", "datadog.logs_aggregate", value.clone()).expect("stage");
+        let envelope = stage_blob(
+            &*store,
+            "agent-a",
+            "datadog.logs_aggregate",
+            value.clone(),
+            wrap_external_content,
+        )
+        .expect("stage");
 
         assert_eq!(envelope["kind"], CLIPPED_ARTIFACT_KIND);
         assert_eq!(envelope["shape"], "object");
@@ -122,7 +128,14 @@ mod tests {
     fn stage_blob_string_preview_is_inner_text() {
         let (store, _g) = fresh_store();
         let text = format!("error trace head\n{}", "frame line\n".repeat(2000));
-        let envelope = stage_blob(&*store, "agent-a", "datadog.api", json!(text)).expect("stage");
+        let envelope = stage_blob(
+            &*store,
+            "agent-a",
+            "datadog.api",
+            json!(text),
+            wrap_external_content,
+        )
+        .expect("stage");
 
         assert_eq!(envelope["shape"], "string");
         let preview = envelope["preview"].as_str().unwrap();
@@ -144,7 +157,14 @@ mod tests {
     #[test]
     fn stage_blob_small_value_is_not_marked_truncated() {
         let (store, _g) = fresh_store();
-        let envelope = stage_blob(&*store, "agent-a", "t", json!({ "k": "small" })).expect("stage");
+        let envelope = stage_blob(
+            &*store,
+            "agent-a",
+            "t",
+            json!({ "k": "small" }),
+            wrap_own_content,
+        )
+        .expect("stage");
         assert_eq!(envelope["preview_truncated"], false);
     }
 }

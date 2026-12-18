@@ -336,6 +336,7 @@ mod tests {
     use workforce_agent::artifacts::stage_blob;
     use workforce_agent::artifacts::store::{set_global_store, FsArtifactStore};
     use workforce_agent::runner::{CURRENT_SESSION_ID, CURRENT_SESSION_KEY};
+    use workforce_agent::security::external_content::wrap_external_content;
     use workforce_common::session::{InMemorySessionStore, Session};
 
     /// Install a process-global store backed by a kept-alive TempDir, mirroring
@@ -362,7 +363,13 @@ mod tests {
         let store = install_store();
         let envelope = CURRENT_AGENT_ID.sync_scope(agent.to_string(), || {
             CURRENT_SESSION_ID.sync_scope(session.to_string(), || {
-                stage_blob(store.as_ref(), agent, producer, value)
+                stage_blob(
+                    store.as_ref(),
+                    agent,
+                    producer,
+                    value,
+                    wrap_external_content,
+                )
             })
         });
         envelope.expect("stage_blob")["artifact_id"]

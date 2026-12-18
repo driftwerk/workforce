@@ -7,8 +7,18 @@ use crate::desk_crew::CrewHub;
 
 /// The system prompt of every turn of a boss overseeing as `o`.
 pub(crate) fn system(o: &Oversight) -> String {
-    format!("{}\n\n{LOOP} {REACT} {UPDATES}", CrewHub::standing(o))
+    format!(
+        "{}\n\n{LOOP} {REACT} {UPDATES} {PLANS}",
+        CrewHub::standing(o)
+    )
 }
+
+/// How a boss with its crew on this hub runs work as a Desk plan.
+const PLANS: &str = "11. When the person asks for a plan, a Desk plan, or a piece of work of \
+several tickets to be run for them, make it with crew.plan propose: they review and approve it on \
+the board, Desk starts its ready tickets for you as their needs are met, and its moves reach you \
+here as plan notices to act on. Keep it current with crew.plan update, and hold it on your work \
+list as one goal. Making the tickets alone is not a Desk plan.";
 
 /// How the boss's words reach the person by their update settings (DW-871 §8).
 pub const UPDATES: &str = "10. Every crew.tell_person that isn't your answer to the person names \

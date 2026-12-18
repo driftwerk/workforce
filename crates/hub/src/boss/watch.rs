@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_agent::runner::CURRENT_USER_ID;
-use workforce_agent::security::external_content::wrap_external_content;
+use workforce_agent::security::external_content::{wrap_external_content, wrap_own_content};
 use workforce_desk::store::DeskStore;
 
 use super::store::{BossStore, Conversation, NewNotice, NoticeKind, Opened, Watch, WatchKind};
@@ -465,17 +465,22 @@ fn judged(
     }
 }
 
-/// The notice of `w`'s end, `outcome`, with what GitHub said (`said`).
+/// The notice of `w`'s end, `outcome`, with what GitHub said (`said`): the
+/// boss's own note fenced as its own data, GitHub's word as outside content.
 fn notice(w: &Watch, outcome: &str, said: Option<&Value>, at: DateTime<Utc>) -> NewNotice {
-    let fenced = |text: &str, from: &str| wrap_external_content(text, from).wrapped_content;
     let text = [
         Some(format!(
             "Your watch on {} (watch_id {}) ended: {outcome}. Your note when you started it: {}",
             what(w),
             w.id,
-            fenced(&w.note, "your own watch note"),
+            wrap_own_content(&w.note, "your own watch note").wrapped_content,
         )),
-        said.map(|s| format!(" GitHub now: {}", fenced(&s.to_string(), "GitHub"))),
+        said.map(|s| {
+            format!(
+                " GitHub now: {}",
+                wrap_external_content(&s.to_string(), "GitHub").wrapped_content
+            )
+        }),
         w.session.map(|s| format!(" (for session_id {s})")),
         w.item.map(|i| format!(" (for work item {i})")),
     ]

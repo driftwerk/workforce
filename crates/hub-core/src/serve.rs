@@ -2858,6 +2858,7 @@ impl AgentService {
             capability_gate: self.capability_gate.read().clone(),
             permission_gate: self.permission_gate.read().clone(),
             surface_allows,
+            on_its_own: workforce_agent::runner::acting_on_its_own(),
             computer_gate: self.computer_gate(),
             arguments: self.config.tools.validation.mode,
             // The turn's guard when a guarded turn (a monitor's, a
