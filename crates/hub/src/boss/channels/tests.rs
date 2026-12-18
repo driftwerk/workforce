@@ -166,6 +166,117 @@ fn a_child_is_told_what_it_is_for() {
 }
 
 #[tokio::test]
+async fn each_piece_of_work_a_session_took_up_gets_one_channel_of_its_own() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let add = |title: &str, parent: Option<Uuid>, holder: Holder| WorkItem {
+        title: title.into(),
+        parent,
+        holder,
+        ..work::blank(Uuid::new_v4(), main.id, now, now)
+    };
+    let goal = store
+        .add_item(&add("Billing export", None, Holder::Boss))
+        .await
+        .unwrap();
+    store
+        .add_item(&add(
+            "CSV writer",
+            Some(goal.id),
+            Holder::Session(Uuid::new_v4()),
+        ))
+        .await
+        .unwrap();
+    let idle = store
+        .add_item(&add("Tidy the docs", None, Holder::Boss))
+        .await
+        .unwrap();
+
+    spread(&bosses, &sessions, &main).await.unwrap();
+    spread(&bosses, &sessions, &main).await.unwrap();
+    let children = store.children(main.id, false).await.unwrap();
+    assert_eq!(children.len(), 1, "one channel, opened once");
+    assert_eq!(
+        children[0].child.as_ref().and_then(|c| c.item),
+        Some(goal.id)
+    );
+    assert_eq!(store.item(idle.id).await.unwrap().unwrap().held_by, None);
+}
+
+#[tokio::test]
+async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let session = Uuid::new_v4();
+    let billing = store
+        .add_item(&WorkItem {
+            title: "Billing export".into(),
+            holder: Holder::Session(session),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let docs = store
+        .add_item(&WorkItem {
+            title: "Docs".into(),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &billing).await.unwrap();
+    let thread_session = sessions
+        .get_or_create(&dm_thread_channel("row-9"), "kingsley", "desk")
+        .unwrap();
+    let thread = thread(
+        &bosses,
+        &sessions,
+        &main,
+        thread_session.id.parse().unwrap(),
+        "row-9",
+    )
+    .await
+    .unwrap();
+    let billing = store.item(billing.id).await.unwrap().unwrap();
+
+    assert_eq!(item_held(store, &channel, &billing).await.unwrap(), None);
+    assert_eq!(item_held(store, &main, &billing).await.unwrap(), None);
+    assert_eq!(item_held(store, &main, &docs).await.unwrap(), None);
+    assert_eq!(
+        item_held(store, &thread, &billing).await.unwrap(),
+        Some("Not changed: #Billing export acts on “Billing export”; tell it there.".into())
+    );
+    assert_eq!(
+        item_held(store, &channel, &docs).await.unwrap(),
+        Some("Not changed: main acts on “Docs”; tell it there.".into())
+    );
+
+    let session = session.to_string();
+    assert_eq!(session_held(store, &channel, &session).await.unwrap(), None);
+    assert_eq!(session_held(store, &main, &session).await.unwrap(), None);
+    assert_eq!(
+        session_held(store, &thread, &session).await.unwrap(),
+        Some("Not done: #Billing export acts on that session; tell it there.".into())
+    );
+    assert_eq!(
+        session_held(store, &channel, &Uuid::new_v4().to_string())
+            .await
+            .unwrap(),
+        Some("Not done: main acts on that session; tell it there.".into()),
+        "a session with no charge is main's"
+    );
+    assert_eq!(
+        name_of(store, thread.id).await.unwrap(),
+        "a thread of your DM"
+    );
+}
+
+#[tokio::test]
 async fn what_a_child_acts_on_or_asked_is_told_to_it_and_the_rest_to_main() {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();

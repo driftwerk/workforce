@@ -798,7 +798,7 @@ pub async fn tell_due(
 }
 
 /// Every item under `id`, at any depth.
-fn under(items: &[WorkItem], id: Uuid) -> Vec<&WorkItem> {
+pub(crate) fn under(items: &[WorkItem], id: Uuid) -> Vec<&WorkItem> {
     let mut found = Vec::new();
     let mut seen = HashSet::from([id]);
     let mut next = vec![id];
@@ -1149,6 +1149,22 @@ impl WorkTool {
             .map(|w| w.id)
             .collect();
         let change = change(conversation.root(), &items, &watches, act, input, now)?;
+        let touched = change
+            .save
+            .iter()
+            .map(|i| i.id)
+            .chain(change.add.iter().filter_map(|i| i.parent));
+        for id in touched {
+            let Some(item) = items.iter().find(|i| i.id == id) else {
+                continue;
+            };
+            let held = super::channels::item_held(self.store.as_ref(), &conversation, item)
+                .await
+                .map_err(unread)?;
+            if let Some(why) = held {
+                return Err(why);
+            }
+        }
         for item in &change.add {
             let held = WorkItem {
                 held_by: conversation.holds(),

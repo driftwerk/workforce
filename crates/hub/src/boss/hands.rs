@@ -512,6 +512,15 @@ impl Hands for HubHands {
         }
     }
 
+    async fn spread(&self, c: &Conversation) {
+        let Some((_, service, _)) = self.boss(c) else {
+            return;
+        };
+        if let Err(e) = super::channels::spread(&self.bosses, service.sessions.as_ref(), c).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels of a boss's work couldn't be opened");
+        }
+    }
+
     async fn compact(&self, c: &Conversation) {
         compact_idle(self.session(c), c).await;
     }

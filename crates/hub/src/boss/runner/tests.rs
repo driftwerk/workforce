@@ -258,6 +258,8 @@ impl Hands for Fake {
         self.told_in.lock().push(reply.thread.clone());
     }
 
+    async fn spread(&self, _: &Conversation) {}
+
     async fn compact(&self, _: &Conversation) {
         let gate = self.compaction_gate.notified();
         *self.compactions.lock() += 1;
