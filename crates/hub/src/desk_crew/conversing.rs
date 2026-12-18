@@ -38,7 +38,7 @@ use crate::boss::store::{BossStore, Conversation, SetBy};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 use crate::boss::{newer_word, person, slack};
 
-pub(crate) use route::{plainly, route, schema, Call};
+pub(crate) use route::{all_in_its_words, in_its_words, plainly, route, schema, Call, PLANNED};
 
 /// A boss's call read into what it would do, and what the level table
 /// weighs it by.
@@ -71,7 +71,8 @@ pub(crate) enum Doing {
         input: Value,
     },
     /// A crew tool whose own code does it, once its level is weighed: a
-    /// new board, a folder or a check on one of the person's machines.
+    /// new board, a Desk plan or a change of one of its tickets, a folder
+    /// or a check on one of the person's machines.
     Tool { tool: &'static str, input: Value },
 }
 
@@ -156,7 +157,24 @@ impl CrewHub {
         if let Some(weighed) = self.weigh_machine(b, tool, input)? {
             return Ok(weighed);
         }
+        // A ticket of an open plan changes through its plan.
+        if tool == super::tickets::EDIT {
+            if let Some((key, _)) = self.plan_edit(b, input).await? {
+                return Ok(Weighed {
+                    acting: Acting::Plan,
+                    about: vec![format!("ticket:{key}")],
+                    rules: None,
+                    doing: Doing::Tool {
+                        tool,
+                        input: input.clone(),
+                    },
+                });
+            }
+        }
         let acting = match tool {
+            super::plan::NAME | super::plan::UPDATE | super::plan_conversing::FINISH => {
+                Some(Acting::Plan)
+            }
             super::plan::BOARD_CREATE => Some(Acting::Ticket(Ticket::Write)),
             super::machines::MAKE_FOLDER => Some(Acting::MakeFolder),
             super::machines::RUN => Some(Acting::MachineRun),
@@ -658,6 +676,9 @@ impl CrewHub {
         match tool {
             super::machines::RUN => self.machine_run_tool(b, input, Some((gate, c))).await,
             super::machines::MAKE_FOLDER => self.machine_tool(tool, b, input).await,
+            super::tickets::EDIT => self.edit_by_plan(b, input).await?.ok_or_else(|| {
+                "Not changed: its plan finished meanwhile. Read the ticket again and change it on its board.".into()
+            }),
             _ => self.plan_tool(tool, b, input).await,
         }
     }

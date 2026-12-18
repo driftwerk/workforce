@@ -690,7 +690,7 @@ async fn attempt(
     c: &Conversation,
     sid: &str,
     input: &str,
-    turn: &BossTurn,
+    turn: &Arc<BossTurn>,
 ) -> Result<Ended> {
     let (mut live, inbox) = service
         .begin_live_turn(sid, SelfServe::answerable_if(false), None)
@@ -739,7 +739,7 @@ async fn attempt(
     let session_id = progress.session_id.clone();
     let shown = Shown::of(&seat.broadcast, service, &session_id);
     shown.say(&session_id, ChatProgress::Typing).await;
-    let alive = shown.alive(&session_id);
+    let alive = shown.alive(&session_id, Arc::clone(turn));
     let forward = shown.forward(&session_id);
     let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
     alive.abort();
@@ -851,17 +851,19 @@ impl Shown {
         }
     }
 
-    /// Says every [`ALIVE`] that the turn begun now still runs, until
+    /// Says every [`ALIVE`] that `turn`, begun now, still runs, and the
+    /// thread of the DM it answers the person in as it stands, until
     /// dropped: Desk shows it working from that alone, between its answers
-    /// and through its longest calls.
-    fn alive(&self, sid: &str) -> tokio_util::task::AbortOnDropHandle<()> {
+    /// and through its longest calls, where it answers.
+    fn alive(&self, sid: &str, turn: Arc<BossTurn>) -> tokio_util::task::AbortOnDropHandle<()> {
         let (shown, sid, since) = (self.clone(), sid.to_string(), chrono::Utc::now());
         tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             let mut beat = tokio::time::interval(ALIVE);
             beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 beat.tick().await;
-                shown.say(&sid, ChatProgress::Alive { since }).await;
+                let thread = turn.thread();
+                shown.say(&sid, ChatProgress::Alive { since, thread }).await;
             }
         }))
     }
@@ -888,6 +890,29 @@ mod tests {
     use workforce_common::session::{CompactionKind, EngineSlot};
 
     use super::*;
+    use crate::boss::closing::tests::said_in;
+
+    #[tokio::test(start_paused = true)]
+    async fn each_beat_names_the_thread_the_turn_answers_in_as_it_stands() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let turn = BossTurn::new("c:1".into(), &[said_in("thread:p-1:m1")]);
+        let beats = Shown::Here(tx).alive("s1", Arc::clone(&turn));
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first.msg_type, crate::broadcast::TURN_ALIVE);
+        assert_eq!(
+            first.session_id, "s1",
+            "beats go to the DM, whose turn it is"
+        );
+        assert_eq!(first.thread.as_deref(), Some("p-1"));
+        turn.followed_up("f-1", &[said_in("dm:m2")]);
+        let next = rx.recv().await.unwrap();
+        assert_eq!(
+            next.thread, None,
+            "they wrote in the DM last: it answers there"
+        );
+        assert_eq!(next.since, first.since);
+        drop(beats);
+    }
 
     #[test]
     fn every_compaction_of_the_session_starts_its_context_over_on_any_engine() {

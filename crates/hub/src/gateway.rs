@@ -1956,6 +1956,7 @@ fn server_frame(mut msg: BroadcastMessage, declared: bool) -> Option<ServerMessa
             .map(|s| s.since)
             .or(msg.since)
             .map(|since| since.to_rfc3339()),
+        thread: msg.thread.filter(|_| declared),
         text: snapshot.map(|s| s.text),
         command: msg.command && declared,
         progress,
@@ -2208,6 +2209,37 @@ mod desk_frame_tests {
                 "type": "turn_end", "content": "", "session_id": "s1", "speakable": false,
                 "turn_ref": "ref-2", "command": true,
             })
+        );
+    }
+
+    #[test]
+    fn a_boss_turn_s_beat_reaches_desk_with_the_thread_it_answers_in() {
+        let since: chrono::DateTime<chrono::Utc> = "2026-12-18T09:00:00Z".parse().unwrap();
+        let beat = |wire: serde_json::Value| {
+            let progress: ChatProgress = serde_json::from_value(wire).unwrap();
+            serde_json::to_value(
+                server_frame(chat_progress_to_broadcast(progress, "s1").unwrap(), true).unwrap(),
+            )
+            .unwrap()
+        };
+        let threaded = ChatProgress::Alive {
+            since,
+            thread: Some("p-1".into()),
+        };
+        assert_eq!(
+            beat(serde_json::to_value(&threaded).unwrap()),
+            serde_json::json!({
+                "type": "turn_alive", "content": "", "session_id": "s1", "speakable": false,
+                "since": "2026-12-18T09:00:00+00:00", "thread": "p-1",
+            })
+        );
+        assert_eq!(
+            beat(serde_json::json!({"type": "alive", "since": "2026-12-18T09:00:00Z"})),
+            serde_json::json!({
+                "type": "turn_alive", "content": "", "session_id": "s1", "speakable": false,
+                "since": "2026-12-18T09:00:00+00:00",
+            }),
+            "a beat from a replica that names no thread answers in the DM"
         );
     }
 
@@ -2656,6 +2688,7 @@ async fn handle_ws(
         turn_ref: None,
         status: None,
         since: None,
+        thread: None,
         text: None,
         command: false,
         progress: None,
@@ -4740,7 +4773,9 @@ pub(crate) fn chat_progress_to_broadcast(
             file.caption.clone(),
         )),
         ChatProgress::TurnEnd(end) => Some(BroadcastMessage::turn_end(session_id, end)),
-        ChatProgress::Alive { since } => Some(BroadcastMessage::turn_alive(session_id, since)),
+        ChatProgress::Alive { since, thread } => {
+            Some(BroadcastMessage::turn_alive(session_id, since, thread))
+        }
     }
 }
 

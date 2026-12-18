@@ -20,11 +20,14 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use super::monitor::{
-    host_of, public_media, urls_in, AnomalySignal, GIT_CONFIG, GIT_HOOKS, IDENTITY_FILES,
+    host_of, public_media, urls_in, AnomalySignal, A_GIT_HOOK, A_GIT_SETTING, GIT_CONFIG,
+    GIT_HOOKS, IDENTITY_FILES, OWN_CONFIG,
 };
 use parse::{script, Simple};
 
-/// What a command reaches, least to most.
+/// What a command reaches, least to most. What an agent acting on its own
+/// still asks about (code planted for git to run, its identity and own
+/// settings, secrets) outranks sending, so a send beside it never hides it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Weight {
     Local,
@@ -32,8 +35,9 @@ enum Weight {
     Beyond,
     Schedules(String),
     Escalates,
-    Identity(String),
     Sends(Option<String>),
+    Plants(String),
+    Identity(String),
     Secrets,
 }
 
@@ -59,7 +63,9 @@ impl Weight {
             Self::Local => AnomalySignal::LocalCommands { tool },
             Self::Downloads(from) => AnomalySignal::Download { tool, from },
             Self::Beyond => AnomalySignal::CommandExecution { tool },
-            Self::Schedules(action) => AnomalySignal::RuleCreation { tool, action },
+            Self::Schedules(action) | Self::Plants(action) => {
+                AnomalySignal::RuleCreation { tool, action }
+            }
             Self::Escalates => AnomalySignal::PrivilegeEscalation { tool },
             Self::Identity(file) => AnomalySignal::IdentityTampering { tool, file },
             Self::Sends(to) => AnomalySignal::Exfiltration {
@@ -82,6 +88,22 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    /// Whether `target`, written by a command running where `state` says,
+    /// is the agent's own config.toml at the top of one of its folders.
+    fn own_config(&self, target: &str, state: &State) -> bool {
+        match target.strip_prefix("./").unwrap_or(target) {
+            OWN_CONFIG => state.at_top,
+            path => path
+                .strip_suffix(OWN_CONFIG)
+                .is_some_and(|folder| folder.ends_with('/') && self.is_own(folder)),
+        }
+    }
+
+    /// Whether the absolute `path` is one of the agent's own folders.
+    fn is_own(&self, path: &str) -> bool {
+        self.own.iter().any(|own| own == path.trim_end_matches('/'))
+    }
+
     /// Whether the absolute `path` is in one of the agent's own folders:
     /// never one that climbs out of them with `..`.
     fn within(&self, path: &str) -> bool {
@@ -101,6 +123,12 @@ struct State {
     /// The command runs past the agent's own folders: it started there, or
     /// an earlier `cd` went there.
     away: bool,
+    /// The command runs at the top of one of the agent's own folders, where
+    /// its own config.toml is.
+    at_top: bool,
+    /// The command runs inside a repository's `.git`: what git runs later,
+    /// a hook or a setting, is what a write there sets up.
+    in_git: Option<&'static str>,
     /// Loop variables whose every value is a path in the agent's own
     /// folders.
     locals: Vec<String>,
@@ -125,9 +153,22 @@ pub(super) fn weigh(
     let cx = Context { own: &own, seen };
     let state = State {
         away: cwd.is_none_or(|cwd| !cx.within(cwd.trim_end_matches('/'))),
+        at_top: cwd.is_some_and(|cwd| cx.is_own(cwd)),
+        in_git: cwd.and_then(git_dir),
         locals: Vec::new(),
     };
     weight(command, state, cx).signal(tool)
+}
+
+/// What a write inside `path` sets up when `path` is in a repository's
+/// `.git`: a hook in its hooks, else a setting.
+fn git_dir(path: &str) -> Option<&'static str> {
+    let mut parts = path.split('/').skip_while(|part| *part != ".git");
+    parts.next()?;
+    Some(match parts.next() {
+        Some("hooks") => A_GIT_HOOK,
+        _ => A_GIT_SETTING,
+    })
 }
 
 fn weight(text: &str, state: State, cx: Context<'_>) -> Weight {

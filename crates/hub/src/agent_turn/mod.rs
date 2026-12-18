@@ -736,13 +736,17 @@ impl TurnChain {
         // The routes are boxed before the layers nest them, which would
         // otherwise overflow a worker thread's stack.
         let read_personal = turn.session.read_personal();
+        let on_its_own = crate::sentinel_asks::on_its_own(service).await;
         let routes = Box::pin(workforce_agent::personal::scoped(
             read_personal,
             workforce_agent::runner::with_guard_keeper(
                 Some(keeps),
                 workforce_agent::runner::with_content_guard(
                     Some(Arc::clone(&guard)),
-                    Box::pin(self.run_routes(service, turn)),
+                    workforce_agent::runner::with_on_its_own(
+                        on_its_own,
+                        Box::pin(self.run_routes(service, turn)),
+                    ),
                 ),
             ),
         ));
