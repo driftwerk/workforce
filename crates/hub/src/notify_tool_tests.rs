@@ -178,6 +178,34 @@ async fn the_same_key_notifies_once() {
 }
 
 #[tokio::test]
+async fn a_hub_restarted_after_saving_notifies_once_and_desk_drains_what_was_saved() {
+    let fx = fixture().await;
+    let input = json!({ "title": "Merged", "key": "prs:412" });
+    let (_, id) = status(&fx.send("ann", input.clone()).await);
+    let id = id.to_string();
+    let restarted = NotifyTool::new(
+        Arc::new(Scheduler::new(Arc::clone(&fx.service))),
+        Arc::clone(&fx.store),
+    );
+    let again = CURRENT_USER_ID
+        .scope(
+            "ann".into(),
+            with_desk(Some(dm_scope("ann")), restarted.execute(input)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status(&again), ("duplicate", id.as_str()));
+    let [saved] = fx.notifications("ann").try_into().unwrap();
+    assert_eq!(
+        saved
+            .desk
+            .and_then(|d| d.notification)
+            .map(|n| n.id.to_string()),
+        Some(id)
+    );
+}
+
+#[tokio::test]
 async fn a_muted_agent_is_told_and_nothing_pops_up_but_history_keeps_it() {
     let fx = fixture().await;
     fx.prefer(
@@ -297,6 +325,10 @@ async fn with_no_desk_it_goes_to_slack_and_a_copy_goes_there_when_asked() {
         )
         .await;
     assert_eq!(status(&result).0, "delivered");
+    assert!(result.output["message"]
+        .as_str()
+        .unwrap()
+        .contains("another way"));
     assert!(fx.dm("ann").is_none());
     let [(_, _, text)] = slack.sent().try_into().unwrap();
     assert_eq!(
@@ -379,13 +411,16 @@ async fn two_replicas_running_the_same_job_notify_once() {
             };
             let (a, b) = (replica(pool.clone()).await, replica(pool).await);
             let input = json!({ "title": "All merged", "key": "prs-merged:412-413" });
-            let run = |tool: &NotifyTool| {
+            let (first, second) = tokio::join!(
                 CURRENT_USER_ID.scope(
                     "ann".into(),
-                    with_desk(Some(dm_scope("ann")), tool.execute(input.clone())),
-                )
-            };
-            let (first, second) = tokio::join!(run(&a), run(&b));
+                    with_desk(Some(dm_scope("ann")), a.execute(input.clone())),
+                ),
+                CURRENT_USER_ID.scope(
+                    "ann".into(),
+                    with_desk(Some(dm_scope("ann")), b.execute(input.clone())),
+                ),
+            );
             let mut said: Vec<String> = [first.unwrap(), second.unwrap()]
                 .iter()
                 .map(|r| status(r).0.to_string())
