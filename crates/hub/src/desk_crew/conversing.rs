@@ -1021,8 +1021,12 @@ impl CrewHub {
         match running.as_slice() {
             [c] => {
                 let asked = asked.map(crate::boss::channels::ask_key);
-                let abouts = asked.as_deref().into_iter().chain(about.as_deref());
-                let to = crate::boss::channels::acting_on(bosses.store.as_ref(), c.id, abouts)
+                let abouts: Vec<&str> = asked
+                    .iter()
+                    .map(String::as_str)
+                    .chain(about.as_deref())
+                    .collect();
+                let to = crate::boss::channels::acting_on(bosses.store.as_ref(), c.id, &abouts)
                     .await
                     .unwrap_or_else(|e| {
                         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "who asked couldn't be read: main is told");

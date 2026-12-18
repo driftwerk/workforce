@@ -188,9 +188,8 @@ async fn what_a_child_acts_on_or_asked_is_told_to_it_and_the_rest_to_main() {
         .await
         .unwrap();
     let acting = |abouts: Vec<String>| async move {
-        acting_on(store, main.id, abouts.iter().map(String::as_str))
-            .await
-            .unwrap()
+        let abouts: Vec<&str> = abouts.iter().map(String::as_str).collect();
+        acting_on(store, main.id, &abouts).await.unwrap()
     };
 
     assert_eq!(acting(vec![format!("session:{session}")]).await, channel.id);

@@ -31,12 +31,8 @@ pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -
 /// The conversation of `main`'s family that acts on the first of `abouts`
 /// one of it acts on: a session or ask charged to it, or a work item it
 /// holds. `main` when none is.
-pub(crate) async fn acting_on<'a>(
-    store: &dyn BossStore,
-    main: Uuid,
-    abouts: impl IntoIterator<Item = &'a str>,
-) -> Result<Uuid> {
-    for about in abouts {
+pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
+    for &about in abouts {
         let acting = match about.split_once(':') {
             Some(("session", on)) => {
                 charged(store, main, on.rsplit('/').next().unwrap_or(on)).await?
@@ -72,7 +68,13 @@ async fn charged(store: &dyn BossStore, main: Uuid, key: &str) -> Result<Option<
 /// that acts on what it is about ([`acting_on`]); main's own when that
 /// can't be read, which is said.
 pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotice {
-    match acting_on(store, notice.conversation, notice.about.as_deref()).await {
+    match acting_on(
+        store,
+        notice.conversation,
+        notice.about.as_deref().as_slice(),
+    )
+    .await
+    {
         Ok(conversation) => NewNotice {
             conversation,
             ..notice
