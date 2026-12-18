@@ -827,7 +827,10 @@ pub async fn execute_command(
         Command::Env { args } => execute_env(service, channel, user, args.as_deref()).await,
         Command::Asks { args } => {
             let person = crate::user_config::current_identity_id();
-            execute_asks(service, person.as_deref().unwrap_or(user), args.as_deref()).await
+            let automated = workforce_common::subscription::is_automated_source(user)
+                || crate::hub_core::origins::automated_origin().is_some();
+            let person = (!automated).then(|| person.as_deref().unwrap_or(user));
+            execute_asks(service, person, args.as_deref()).await
         }
         Command::Skills => execute_skills(service),
         Command::Unknown { near } => CommandResult::info(format!(
@@ -837,8 +840,15 @@ pub async fn execute_command(
     }
 }
 
-/// `cmd: asks [on|off]`: show or flip whether the agent asks first.
-async fn execute_asks(service: &AgentService, person: &str, args: Option<&str>) -> CommandResult {
+/// `cmd: asks [on|off]`: show or flip whether the agent asks first, as
+/// `person`. Only a person's own message flips it (`Some`): never automated
+/// work (a job's prompt, a heartbeat, a monitor), whose words the agent may
+/// have written.
+async fn execute_asks(
+    service: &AgentService,
+    person: Option<&str>,
+    args: Option<&str>,
+) -> CommandResult {
     use crate::sentinel_switch::{flip, said, By};
     use workforce_common::sentinel_asks::Asks;
     let store = crate::serve::shared_workflow_store(&service.config).await;
@@ -855,6 +865,11 @@ async fn execute_asks(service: &AgentService, person: &str, args: Option<&str>) 
                  it act on its own, or `cmd: asks` to see which it does.",
             ),
         };
+    let Some(person) = person else {
+        return CommandResult::info(
+            "Not changed: only a person's own message changes what the agent asks you about.",
+        );
+    };
     let by = By {
         person: Some(person),
         admin: false,
@@ -2323,17 +2338,48 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let service = crate::serve::testing::plain_service(data.path()).await;
         let someone = "6a1f4e22-8f0a-4c2f-9d44-3c1e0b7f3d52";
-        let said = execute_asks(&service, someone, None).await.text;
+        let said = execute_asks(&service, Some(someone), None).await.text;
         assert!(said.starts_with("It acts on its own."), "{said}");
-        let refused = execute_asks(&service, someone, Some("on")).await.text;
+        let refused = execute_asks(&service, Some(someone), Some("on")).await.text;
         assert!(
             refused.starts_with("Only this agent's owner or an admin"),
             "{refused}"
         );
-        assert!(execute_asks(&service, someone, Some("maybe"))
+        assert!(execute_asks(&service, Some(someone), Some("maybe"))
             .await
             .text
             .starts_with("Usage:"));
+    }
+
+    /// Automated work never flips it, even run as the agent's owner: a
+    /// job's prompt may be the agent's own words.
+    #[tokio::test]
+    async fn asks_is_never_flipped_by_automated_work() {
+        let data = tempfile::tempdir().unwrap();
+        let service = crate::serve::testing::plain_service(data.path()).await;
+        let owner = "0b7f3d52-8f0a-4c2f-9d44-3c1e6a1f4e22";
+        *service.owner_override.write() = Some((
+            Some(owner.into()),
+            workforce_common::settings::OwnerType::User,
+        ));
+        let job = parse_command("cmd: asks on").unwrap();
+        let ran = crate::user_config::as_principal(
+            &workforce_common::session::TurnPrincipal {
+                run_as: Some(owner.to_string()),
+                bill_to: None,
+            },
+            execute_command(&job, &service, "scheduler:j1:1", "scheduler"),
+        )
+        .await
+        .text;
+        assert!(
+            ran.starts_with("Not changed: only a person's own message"),
+            "{ran}"
+        );
+        assert_eq!(
+            crate::sentinel_asks::asks_in(&service, None).await,
+            workforce_common::sentinel_asks::Asks::Dangerous
+        );
     }
 
     use workforce_common::settings::EnvironmentDef;

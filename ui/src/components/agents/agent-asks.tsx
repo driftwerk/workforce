@@ -20,7 +20,12 @@ export function AgentAsks({ agentId }: { agentId: string }) {
 
   return (
     <div className="space-y-3 rounded-lg border p-4">
-      <div className="inline-flex rounded-md border p-0.5" role="radiogroup">
+      <h3 className="text-lg font-semibold">What it asks you about</h3>
+      <div
+        className="inline-flex rounded-md border p-0.5"
+        role="radiogroup"
+        aria-label="What it asks you about"
+      >
         {CHOICES.map(({ asks, label }) => (
           <Button
             key={asks}
@@ -28,7 +33,7 @@ export function AgentAsks({ agentId }: { agentId: string }) {
             role="radio"
             aria-checked={data.asks === asks}
             variant={data.asks === asks ? "default" : "ghost"}
-            disabled={set.isPending}
+            disabled={!data.can_change || set.isPending}
             onClick={() => data.asks !== asks && set.mutate(asks)}
           >
             {label}
@@ -52,6 +57,11 @@ export function AgentAsks({ agentId }: { agentId: string }) {
             ))}
           </ul>
         </div>
+      )}
+      {!data.can_change && (
+        <p className="text-xs text-muted-foreground">
+          Only this agent's owner or an admin can change this.
+        </p>
       )}
       {set.error && (
         <p className="text-sm text-destructive">{apiErrorMessage(set.error)}</p>
