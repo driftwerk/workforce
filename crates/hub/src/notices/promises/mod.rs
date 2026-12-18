@@ -527,6 +527,13 @@ pub(crate) async fn settled(p: &Promise, jobs: Option<&dyn SchedulerHost>) {
 /// The promises `agent_id` waits on for `owner`, a line each, for the
 /// boss's every round: what it promised, what it waits on, since and until
 /// when, in `tz`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the boss's per-round context lists them once its runner takes them"
+    )
+)]
 pub(crate) async fn open_lines(
     store: &dyn NoticeStore,
     agent_id: &str,
