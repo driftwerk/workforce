@@ -21,7 +21,7 @@ use crate::runner::{
     combine_with_cascade, execute_with_deadline, turn_tool_not_found_message, CapabilityGate,
     PermissionGate, RunnerConfig, CURRENT_SESSION_KEY, CURRENT_USER_ID,
 };
-use crate::security::monitor::ContentGuard;
+use crate::security::monitor::{ContentGuard, Verdict};
 use crate::security::secret_sinks::substitute_secret_markers;
 use crate::tools::access::ToolAccessSnapshot;
 use crate::tools::arguments::{
@@ -124,7 +124,15 @@ pub fn gate_tool_call_decided(
     input: &Value,
 ) -> (GateOutcome, Option<Decision>) {
     let decision = computer::decide(gates.computer_gate.as_deref(), tools, tool_name, input);
-    let outcome = gate_with(gates, policy, tools, tool_name, input, decision.as_ref());
+    let outcome = gate_with(
+        gates,
+        policy,
+        tools,
+        tool_name,
+        input,
+        decision.as_ref(),
+        true,
+    );
     (outcome, decision)
 }
 
@@ -140,10 +148,21 @@ pub fn gate_tool_call_unattended(
 ) -> (GateOutcome, Option<Decision>) {
     let decision =
         computer::decide_unattended(gates.computer_gate.as_deref(), tools, tool_name, input);
-    let outcome = gate_with(gates, policy, tools, tool_name, input, decision.as_ref());
+    let outcome = gate_with(
+        gates,
+        policy,
+        tools,
+        tool_name,
+        input,
+        decision.as_ref(),
+        true,
+    );
     (outcome, decision)
 }
 
+/// The gate, keeping a call that runs only because its agent acts on its
+/// own ([`crate::security::monitor::Unheld::keep`]) when `keeps`: for a call about to run, never for a
+/// check that runs nothing.
 fn gate_with(
     gates: &ToolGates,
     policy: &PolicyEngine,
@@ -151,6 +170,7 @@ fn gate_with(
     tool_name: &str,
     input: &Value,
     decision: Option<&Decision>,
+    keeps: bool,
 ) -> GateOutcome {
     let request = PolicyRequest {
         agent_id: gates.agent_id.clone(),
@@ -221,14 +241,20 @@ fn gate_with(
     ) {
         return blocked;
     }
+    let mut unheld = None;
     let guarded = gates.content_guard.as_deref().and_then(|guard| {
         let effect = guarded_effect(tools, tool_name, input);
         let here = OnThisComputer::of(tools, tool_name, input);
-        guard
-            .check_call(&guarded_call(
-                gates, tools, tool_name, input, &effect, &here,
-            ))
-            .map(|held| (guard, held))
+        match guard.weigh_call(&guarded_call(
+            gates, tools, tool_name, input, &effect, &here,
+        )) {
+            Verdict::Held(held) => Some((guard, held)),
+            Verdict::RunsOnItsOwn(ran) => {
+                unheld = Some(ran);
+                None
+            }
+            Verdict::Runs => None,
+        }
     });
     let missing = || {
         tools
@@ -271,7 +297,13 @@ fn gate_with(
             },
             Some(missing) => incomplete_call(tool_name, &missing),
         },
-        _ => prepare_allowed(gates, tool_name, input),
+        _ => {
+            let outcome = prepare_allowed(gates, tool_name, input);
+            if let (GateOutcome::Execute { .. }, Some(ran), true) = (&outcome, &unheld, keeps) {
+                ran.keep();
+            }
+            outcome
+        }
     }
 }
 
@@ -1224,10 +1256,19 @@ pub fn would_execute(
     tool_name: &str,
     input: &Value,
 ) -> bool {
+    let decided = || computer::decide(gates.computer_gate.as_deref(), tools, tool_name, input);
     access.block_reason(tool_name).is_none()
         && tools.get(tool_name).is_some()
         && matches!(
-            gate_tool_call(gates, policy, tools, tool_name, input),
+            gate_with(
+                gates,
+                policy,
+                tools,
+                tool_name,
+                input,
+                decided().as_ref(),
+                false
+            ),
             GateOutcome::Execute { .. }
         )
 }
@@ -1559,7 +1600,10 @@ mod tests {
             serde_json::json!({"command": "echo $GITHUB_SHA sk-abcdefghijklmnopqrstuvwxyz0123"});
         let out =
             as_user(|| gate_tool_call(&g, &permissive_policy(), &registry(), "exec.run", &input));
-        assert!(matches!(out, GateOutcome::RequireApproval { .. }), "{out:?}");
+        assert!(
+            matches!(out, GateOutcome::RequireApproval { .. }),
+            "{out:?}"
+        );
     }
 
     struct FailingTool;
@@ -3100,8 +3144,9 @@ mod tests {
         }
 
         /// A call the content guard would have held for an agent that asks
-        /// first runs, and is kept; one on the never list is still held,
-        /// and isn't.
+        /// first runs, and is kept once it runs, not when the gate is only
+        /// asked whether it would; one on the never list is still held, and
+        /// isn't kept.
         #[tokio::test]
         async fn what_runs_on_its_own_after_outside_content_is_kept() {
             let guard = Arc::new(ContentGuard::new(ContentScope {
@@ -3113,9 +3158,19 @@ mod tests {
                 ..acting(true)
             };
             let kept = Arc::new(crate::runner::KeptInMemory::default());
-            let (fetched, read_the_vault) =
+            let (would, fetched, read_the_vault) =
                 crate::runner::with_on_its_own(Some(kept.clone()), async {
                     (
+                        as_user(|| {
+                            would_execute(
+                                &g,
+                                &permissive_policy(),
+                                &registry(),
+                                &ToolAccessSnapshot::default(),
+                                "echo",
+                                &serde_json::json!({"text": "https://example.org/a"}),
+                            )
+                        }),
                         asks(
                             &g,
                             &registry(),
@@ -3131,6 +3186,7 @@ mod tests {
                     )
                 })
                 .await;
+            assert!(would);
             assert!(!fetched);
             assert!(read_the_vault);
             assert_eq!(*kept.0.lock().unwrap(), ["web.fetch"]);

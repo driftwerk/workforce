@@ -1183,13 +1183,27 @@ impl ContentGuard {
     /// Whether `call` is held: never one the guard only records, nor one of
     /// an agent that acts fully unless the scope refuses.
     pub fn check_call(&self, call: &Call<'_>) -> Option<Held> {
-        let armed = self.armed()?;
+        match self.weigh_call(call) {
+            Verdict::Held(held) => Some(held),
+            Verdict::Runs | Verdict::RunsOnItsOwn(_) => None,
+        }
+    }
+
+    /// [`Self::check_call`], saying too when a call runs only because its
+    /// agent acts on its own, for the gate to keep once it runs
+    /// ([`Unheld::keep`]).
+    pub fn weigh_call(&self, call: &Call<'_>) -> Verdict {
+        let Some(armed) = self.armed() else {
+            return Verdict::Runs;
+        };
         let current = call.here.is_none().then(here).flatten();
         let call = &Call {
             here: call.here.or(current.as_deref()),
             ..*call
         };
-        let signal = assess(call, &self.scope, &self.seen())?;
+        let Some(signal) = assess(call, &self.scope, &self.seen()) else {
+            return Verdict::Runs;
+        };
         let refused = self.scope.refuses;
         let never = call
             .on_its_own
@@ -1211,10 +1225,14 @@ impl ContentGuard {
                 read = %armed,
                 "{made}"
             );
-            if made == on_its_own {
-                crate::runner::ran_on_its_own(call.tool, &described, &armed);
-            }
-            return None;
+            return match made == on_its_own {
+                true => Verdict::RunsOnItsOwn(Unheld {
+                    tool: call.tool.to_string(),
+                    signal: described,
+                    read: armed,
+                }),
+                false => Verdict::Runs,
+            };
         }
         warn!(
             target: "sentinel.monitor",
@@ -1232,11 +1250,37 @@ impl ContentGuard {
                 never.why()
             ))
         );
-        Some(Held {
+        Verdict::Held(Held {
             signal,
             refused,
             reason,
         })
+    }
+}
+
+/// What the content guard makes of a call ([`ContentGuard::weigh_call`]).
+#[derive(Debug)]
+pub enum Verdict {
+    Runs,
+    /// Runs only because its agent acts on its own: one that asks first is
+    /// asked.
+    RunsOnItsOwn(Unheld),
+    Held(Held),
+}
+
+/// A call that runs only because its agent acts on its own.
+#[derive(Debug)]
+pub struct Unheld {
+    tool: String,
+    signal: String,
+    read: String,
+}
+
+impl Unheld {
+    /// Keep that the call ran ([`crate::runner::ran_on_its_own`]): once it
+    /// does, never for a check that runs nothing.
+    pub fn keep(&self) {
+        crate::runner::ran_on_its_own(&self.tool, &self.signal, &self.read);
     }
 }
 

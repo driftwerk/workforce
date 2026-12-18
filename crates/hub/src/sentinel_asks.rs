@@ -229,13 +229,17 @@ mod tests {
                 keeper.ran("web.fetch", "a URL the turn wasn't given", "web.search");
             })
             .await;
-        let kept = loop {
-            let rows = service.telemetry_store.recent_audit(10).unwrap();
-            if let Some(row) = rows.into_iter().find(|row| row.action == RAN_ON_ITS_OWN) {
-                break row;
+        let kept = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let rows = service.telemetry_store.recent_audit(10).unwrap();
+                if let Some(row) = rows.into_iter().find(|row| row.action == RAN_ON_ITS_OWN) {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        };
+        })
+        .await
+        .expect("kept within 5 s");
         assert_eq!(kept.actor, service.agent_id.as_str());
         assert_eq!(kept.resource, "web.fetch");
         let detail: serde_json::Value =
