@@ -1,4 +1,4 @@
-//! A boss that runs as one conversation acts with its fifteen tools
+//! A boss that runs as one conversation acts with its seventeen tools
 //! (DW-868 §5): what it may do is said in each result, by its level and
 //! the person's switches, nothing it sends is dropped unseen, and the
 //! person's newer word holds what it would do on an old picture.
@@ -79,8 +79,20 @@ impl Boss {
         oversight: &str,
         scope: &str,
     ) -> Self {
+        let d = desk(pool, dir).await;
+        Self::over(dir, d, store, oversight, scope).await
+    }
+
+    /// [`Boss::in_scope`], over the desk `d`.
+    pub(super) async fn over(
+        dir: &Path,
+        d: Desk,
+        store: Arc<dyn BossStore>,
+        oversight: &str,
+        scope: &str,
+    ) -> Self {
         let (overseer, crew, d, _llm) =
-            overseeing_conversing(dir, pool, oversight, Arc::clone(&store)).await;
+            overseeing_conversing_on(dir, d, oversight, Arc::clone(&store)).await;
         let key = BossKey {
             scope: scope.into(),
             ..BossKey::main("desk", PERSON)
@@ -183,14 +195,20 @@ impl Boss {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_conversation_boss_has_its_sixteen_tools_and_none_of_the_classic_ones() {
+async fn a_conversation_boss_has_its_seventeen_tools_and_none_of_the_classic_ones() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
         for name in crate::boss::tools::NAMES {
             assert!(b.overseer.tools.get(name).is_some(), "{name}");
         }
-        for gone in ["crew.nudge", "crew.overview", "crew.approve", "crew.plan"] {
+        for gone in [
+            "crew.nudge",
+            "crew.overview",
+            "crew.approve",
+            "crew.plan_update",
+            "crew.board",
+        ] {
             assert!(b.overseer.tools.get(gone).is_none(), "{gone}");
         }
     })
