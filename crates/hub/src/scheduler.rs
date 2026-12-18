@@ -53,6 +53,41 @@ fn named_channel(job: &ScheduledJob) -> Option<&str> {
     }
 }
 
+/// `user_id`'s Slack id, when they have one linked.
+fn slack_user(service: &AgentService, user_id: &str) -> Option<String> {
+    Some(service.resolve_platform_user_id(user_id)).filter(|s| !s.is_empty())
+}
+
+/// Send `text` to `user_id`'s Slack DM with `service`'s agent.
+pub(crate) async fn slack_dm(
+    service: &AgentService,
+    user_id: &str,
+    text: String,
+) -> eyre::Result<()> {
+    let slack_uid = slack_user(service, user_id)
+        .ok_or_else(|| eyre::eyre!("'{user_id}' has no linked Slack id"))?;
+    let registry = service.surface_registry.read().await;
+    let (surface, dm_channel) = registry
+        .resolve_user_dm(
+            "slack",
+            &slack_uid,
+            workforce_common::channels::ChannelHint::default(),
+        )
+        .await?;
+    surface
+        .send_message(&OutboundMessage {
+            channel: dm_channel,
+            text,
+            thread_id: None,
+            username: None,
+            icon_url: None,
+            blocks: None,
+            outside: false,
+        })
+        .await?;
+    Ok(())
+}
+
 /// The Desk conversation `job` was made in, which its output goes to unless
 /// it names a Slack channel of its own.
 pub(crate) fn desk_target(
@@ -388,6 +423,11 @@ impl Scheduler {
         if self.voice_announcer.set(announcer).is_err() {
             warn!("Voice announcer already set");
         }
+    }
+
+    /// What speaks on a voice bridge, once the gateway set it.
+    pub(crate) fn voice_announcer(&self) -> Option<&Arc<crate::voice_announce::VoiceAnnouncer>> {
+        self.voice_announcer.get()
     }
 
     /// Signal that all messaging surfaces are ready and the scheduler may
@@ -1996,7 +2036,7 @@ impl Scheduler {
     /// Slack link, so a DM cannot be opened and callers must fall back to the
     /// stored channel without a doomed Slack call.
     fn slack_user_for_dm(&self, user_id: &str) -> Option<String> {
-        Some(self.service().resolve_platform_user_id(user_id)).filter(|s| !s.is_empty())
+        slack_user(&self.service(), user_id)
     }
 
     /// Try to speak `text` on the job's voice target. `false` means nothing
@@ -2189,61 +2229,22 @@ impl Scheduler {
 
     /// Send a reminder's `text` to `user_id`'s Slack DM. Whether it went.
     async fn deliver_via_slack_dm(&self, job: &ScheduledJob, user_id: &str, text: &str) -> bool {
-        let service = self.service();
-        let registry = service.surface_registry.read().await;
-        let dm_result = match self.slack_user_for_dm(user_id) {
-            Some(slack_uid) => {
-                registry
-                    .resolve_user_dm(
-                        "slack",
-                        &slack_uid,
-                        workforce_common::channels::ChannelHint::default(),
-                    )
-                    .await
-            }
-            None => Err(eyre::eyre!(
-                "reminder owner '{user_id}' has no linked Slack id"
-            )),
-        };
-        match dm_result {
-            Ok((surface, dm_channel)) => {
-                let reminder_text = format!("\u{1f514} *Reminder:* {}", text);
-                match surface
-                    .send_message(&OutboundMessage {
-                        channel: dm_channel,
-                        text: reminder_text,
-                        thread_id: None,
-                        username: None,
-                        icon_url: None,
-                        blocks: None,
-                        outside: false,
-                    })
-                    .await
-                {
-                    Ok(_) => {
-                        info!(
-                            job_id = %job.id,
-                            user_id = %user_id,
-                            "Reminder delivered via DM"
-                        );
-                        true
-                    }
-                    Err(e) => {
-                        error!(
-                            job_id = %job.id,
-                            error = %e,
-                            "Failed to deliver reminder"
-                        );
-                        false
-                    }
-                }
+        let reminder_text = format!("\u{1f514} *Reminder:* {}", text);
+        match slack_dm(&self.service(), user_id, reminder_text).await {
+            Ok(()) => {
+                info!(
+                    job_id = %job.id,
+                    user_id = %user_id,
+                    "Reminder delivered via DM"
+                );
+                true
             }
             Err(e) => {
                 error!(
                     job_id = %job.id,
                     user_id = %user_id,
-                    error = %e,
-                    "Failed to open DM for reminder"
+                    error = %format!("{e:#}"),
+                    "Failed to deliver reminder"
                 );
                 false
             }
