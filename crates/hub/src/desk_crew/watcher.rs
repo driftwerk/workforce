@@ -548,7 +548,7 @@ impl CrewHub {
         }
     }
 
-    /// The tools the overseer `agent` acts with under `o`: the fifteen of
+    /// The tools the overseer `agent` acts with under `o`: the seventeen of
     /// a boss that runs as one conversation, where its store is kept, or
     /// the crew's classic ones for its level.
     fn tools_of(&self, agent: &str, o: &Oversight) -> Vec<Arc<dyn Tool>> {

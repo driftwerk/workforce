@@ -1298,6 +1298,7 @@ mod tests {
             capability_gate: None,
             permission_gate: None,
             surface_allows: None,
+            on_its_own: false,
             computer_gate: gate,
             arguments: Default::default(),
             content_guard: None,
