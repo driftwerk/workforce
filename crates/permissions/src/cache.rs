@@ -33,6 +33,9 @@ struct CacheKey {
     user_id: String,
     agent_id: String,
     tool_name: String,
+    /// Whether the hub's system rules (the `@destructive` baseline) were
+    /// folded in.
+    system: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,17 +132,40 @@ impl PermissionEvaluator {
     /// (one DB lookup of the generation counter), one round-trip per
     /// scope on cache miss.
     pub fn evaluate(&self, request: &CascadeRequest<'_>) -> Result<PermissionState> {
+        self.evaluate_folding(request, true)
+    }
+
+    /// [`Self::evaluate`] with only the rules people added: the hub's
+    /// system rules (the `@destructive` baseline) left out, for an agent
+    /// that acts on its own.
+    pub fn evaluate_without_system_rules(
+        &self,
+        request: &CascadeRequest<'_>,
+    ) -> Result<PermissionState> {
+        self.evaluate_folding(request, false)
+    }
+
+    fn evaluate_folding(
+        &self,
+        request: &CascadeRequest<'_>,
+        system: bool,
+    ) -> Result<PermissionState> {
         let generation = self.store.current_generation()?;
         let key = CacheKey {
             user_id: request.user_id.to_string(),
             agent_id: request.agent_id.to_string(),
             tool_name: request.tool_name.to_string(),
+            system,
         };
         if let Some(state) = self.cache.lookup(&key, generation) {
             return Ok(state);
         }
         let db_rules = self.load_db_rules(request)?;
-        let state = cascade::evaluate(request, &self.system_rules, &db_rules);
+        let system_rules: &[SystemRule] = match system {
+            true => &self.system_rules,
+            false => &[],
+        };
+        let state = cascade::evaluate(request, system_rules, &db_rules);
         self.cache.insert(key, state, generation);
         Ok(state)
     }
@@ -316,6 +342,42 @@ mod tests {
             tool_name: "vault.delete",
         };
         assert_eq!(evaluator.evaluate(&request).unwrap(), PermissionState::Deny);
+    }
+
+    /// The hub's system rules are left out for an agent that acts on its
+    /// own; a rule an admin added still holds, and the two answers are
+    /// cached apart.
+    #[test]
+    fn only_the_rules_people_added_hold_without_system_rules() {
+        let store: Arc<dyn PermissionStore> = store();
+        let team = "team-a";
+        store
+            .upsert_rule(&admin_team_rule(team, "jira.*", PermissionState::Ask))
+            .unwrap();
+        let evaluator = PermissionEvaluator::new(store).with_system_rules(vec![SystemRule {
+            tool_pattern: workforce_policy::rules::DESTRUCTIVE_PATTERN.to_string(),
+            state: PermissionState::Ask,
+        }]);
+        let teams = vec![team.to_string()];
+        let request = |tool_name| CascadeRequest {
+            user_id: "u",
+            agent_id: "a",
+            team_ids: &teams,
+            tool_name,
+        };
+        let deleting = request("linear.issue_delete");
+        assert_eq!(evaluator.evaluate(&deleting).unwrap(), PermissionState::Ask);
+        assert_eq!(
+            evaluator.evaluate_without_system_rules(&deleting).unwrap(),
+            PermissionState::Allow
+        );
+        assert_eq!(evaluator.evaluate(&deleting).unwrap(), PermissionState::Ask);
+        assert_eq!(
+            evaluator
+                .evaluate_without_system_rules(&request("jira.issue_delete"))
+                .unwrap(),
+            PermissionState::Ask
+        );
     }
 
     #[test]
