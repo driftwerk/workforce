@@ -66,12 +66,13 @@ GitHub, Linear and Jira are read as you, with your own connections.
 
 A promise always ends with a notification, so you are never left guessing:
 
-- When the condition is met, you get the agent's notification. It doesn't count
-  against the hourly limit, because you asked for it.
+- When the condition is met, you get the agent's notification.
 - When it can't be met (a pull request closed without merging, GitHub not
   connected, the condition can't be read), you get **"I couldn't tell you: …"**
   with the reason.
 - When it runs out of time, you get **"Stopped waiting: …"**.
+
+None of these count against the hourly limit, so an ending is never held back by it.
 
 `action: "promises"` lists the agent's promises to you. `action: "cancel"` with a
 `promise_id` cancels one. Desk's Notifications history shows them all under
