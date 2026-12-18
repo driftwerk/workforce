@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tracing::info;
 
+use workforce_agent::follow_through::WorkMark;
 use workforce_agent::tools::paths::CanonicalRoots;
 use workforce_agent::tools::{config_guard, Tool, ToolResult};
 use workforce_wasm_runtime::manifest::SkillManifest;
@@ -1710,6 +1711,7 @@ impl Tool for WasmSkillInstallTool {
             }),
             duration(),
         )
+        .marking([skill_mark(&skill_name, &tool_names)])
         .loading(tool_names);
         match project_source {
             Some(ref project_dir) => record_source_snapshot(
@@ -2886,7 +2888,11 @@ impl Tool for WasmSkillBuildTool {
                 "output": find_wasm_output(project_dir, &skill_name),
             }),
             duration(),
-        );
+        )
+        .marking([WorkMark::staged(
+            skill_work(&skill_name),
+            "built, not installed: wasm_skill.build with install=true installs it",
+        )]);
         note_project_location(project_dir, self.ctx.workspace_root(), false, &mut result);
         Ok(result)
     }
@@ -3304,7 +3310,28 @@ jobs:
                 ),
             }),
             duration(),
-        ))
+        )
+        .marking([WorkMark::staged(
+            skill_work(&params.name),
+            "scaffolded, not built or installed",
+        )]))
+    }
+}
+
+/// The work a skill is, to [`WorkMark`]s.
+pub(crate) fn skill_work(name: &str) -> String {
+    format!("skill:{name}")
+}
+
+/// What installing a skill whose tools `loaded` left: live, or staged while
+/// none of its tools is loaded for the agent.
+fn skill_mark(name: &str, loaded: &[String]) -> WorkMark {
+    match loaded.is_empty() {
+        true => WorkMark::staged(
+            skill_work(name),
+            "installed, but none of its tools is loaded for this agent",
+        ),
+        false => WorkMark::live(skill_work(name)),
     }
 }
 
@@ -3925,6 +3952,15 @@ pub async fn load_installed_wasm_skills(
 pub(crate) mod tests {
     use super::*;
     use crate::hub_core::skill_builds::github_ref_builds_from_source;
+
+    #[test]
+    fn an_installed_skill_is_live_only_with_a_tool_loaded() {
+        assert_eq!(
+            skill_mark("watch", &["watch_scan".into()]),
+            WorkMark::live("skill:watch")
+        );
+        assert!(skill_mark("watch", &[]).left.is_some());
+    }
 
     struct MapVault(parking_lot::Mutex<HashMap<String, String>>);
 

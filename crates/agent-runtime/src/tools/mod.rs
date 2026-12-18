@@ -520,6 +520,16 @@ impl ToolResult {
             ..self
         }
     }
+
+    /// This result, saying what its call left staged or put live
+    /// ([`crate::follow_through::WorkMark`]).
+    pub fn marking(
+        mut self,
+        marks: impl IntoIterator<Item = crate::follow_through::WorkMark>,
+    ) -> Self {
+        crate::follow_through::mark(&mut self.output, marks);
+        self
+    }
 }
 
 /// Whether `tool`'s call, `success`ful or not, returning `output` brought

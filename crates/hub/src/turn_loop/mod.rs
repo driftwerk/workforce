@@ -2770,15 +2770,51 @@ pub(crate) async fn commitment_caveat_block(
     if crate::commitments::has_backing_call(invocations) {
         return None;
     }
+    let reply = light_check(
+        service.llm.as_ref(),
+        &service.cost_tracker,
+        service.agent_id.as_str(),
+        origin,
+        LightCheck {
+            system: crate::commitments::COMMITMENT_SYSTEM,
+            prompt: crate::commitments::answer_tail(answer).to_string(),
+            model: snapshot.claim_grounding.model.as_deref(),
+            timeout_secs: COMMITMENT_CHECK_TIMEOUT_SECS,
+            task: "commitment_check",
+            description: "claim_grounding:commitments",
+        },
+    )
+    .await?;
+    crate::commitments::parse_commitment(&reply).map(|c| crate::commitments::caveat_block(&c))
+}
+
+/// A light model's check at the end of a turn: `prompt` under `system`,
+/// billed as `task`.
+struct LightCheck<'a> {
+    system: &'static str,
+    prompt: String,
+    model: Option<&'a str>,
+    timeout_secs: u64,
+    task: &'static str,
+    description: &'static str,
+}
+
+/// The text of `check`'s reply; `None` when it failed or did not answer in
+/// time, so a check never holds a turn back.
+async fn light_check(
+    llm: &dyn workforce_agent::llm::provider::LlmProvider,
+    costs: &workforce_common::cost::CostTracker,
+    agent: &str,
+    origin: Origin,
+    check: LightCheck<'_>,
+) -> Option<String> {
     let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(COMMITMENT_CHECK_TIMEOUT_SECS),
-        with_served_log(with_reasoning_suppressed(service.llm.create_message(
-            Some(crate::commitments::COMMITMENT_SYSTEM),
-            &[LlmMessage::user(
-                crate::commitments::answer_tail(answer).to_string(),
-            )],
+        std::time::Duration::from_secs(check.timeout_secs),
+        with_served_log(with_reasoning_suppressed(llm.create_message(
+            Some(check.system),
+            &[LlmMessage::user(check.prompt)],
             &[],
-            snapshot.claim_grounding.model.as_deref(),
+            check.model,
             Some(300),
             true,
         ))),
@@ -2787,27 +2823,26 @@ pub(crate) async fn commitment_caveat_block(
     match outcome {
         Ok((Ok(response), served)) => {
             let billed_to = crate::user_config::current_billing_identity_id();
-            service.cost_tracker.record(CostEntry {
-                task_type: Some("commitment_check"),
+            costs.record(CostEntry {
+                task_type: Some(check.task),
                 identity_id: billed_to.as_deref(),
-                description: Some("claim_grounding:commitments"),
+                description: Some(check.description),
                 served,
                 ..CostEntry::new(
-                    service.agent_id.as_str(),
+                    agent,
                     &response.model,
                     TokenCounts::from(&response.usage),
                     origin,
                 )
             });
-            crate::commitments::parse_commitment(&response.all_text().unwrap_or_default())
-                .map(|c| crate::commitments::caveat_block(&c))
+            Some(response.all_text().unwrap_or_default())
         }
         Ok((Err(e), _)) => {
-            tracing::warn!(target: "commitments", agent = %service.agent_id, error = %e, "commitment classifier failed");
+            tracing::warn!(target: "turn_checks", check = check.task, agent, error = %e, "the check failed");
             None
         }
         Err(_) => {
-            tracing::warn!(target: "commitments", agent = %service.agent_id, timeout_secs = COMMITMENT_CHECK_TIMEOUT_SECS, "commitment classifier timed out");
+            tracing::warn!(target: "turn_checks", check = check.task, agent, timeout_secs = check.timeout_secs, "the check timed out");
             None
         }
     }
@@ -2860,47 +2895,24 @@ impl workforce_agent::follow_through::FollowThrough for LeftUndone {
         &self,
         request: &[String],
         answer: &str,
-        calls: &[ToolInvocation],
+        staged: &[String],
     ) -> Option<String> {
-        let prompt = crate::commitments::left_undone_prompt(request, answer, calls);
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(FOLLOW_THROUGH_TIMEOUT_SECS),
-            with_served_log(with_reasoning_suppressed(self.llm.create_message(
-                Some(crate::commitments::LEFT_UNDONE_SYSTEM),
-                &[LlmMessage::user(prompt)],
-                &[],
-                self.model.as_deref(),
-                Some(300),
-                true,
-            ))),
+        let reply = light_check(
+            self.llm.as_ref(),
+            &self.costs,
+            &self.agent,
+            self.origin,
+            LightCheck {
+                system: crate::commitments::LEFT_UNDONE_SYSTEM,
+                prompt: crate::commitments::left_undone_prompt(request, answer, staged),
+                model: self.model.as_deref(),
+                timeout_secs: FOLLOW_THROUGH_TIMEOUT_SECS,
+                task: "follow_through_check",
+                description: "tools:follow_through",
+            },
         )
-        .await;
-        match outcome {
-            Ok((Ok(response), served)) => {
-                let billed_to = crate::user_config::current_billing_identity_id();
-                self.costs.record(CostEntry {
-                    task_type: Some("follow_through_check"),
-                    identity_id: billed_to.as_deref(),
-                    description: Some("tools:follow_through"),
-                    served,
-                    ..CostEntry::new(
-                        &self.agent,
-                        &response.model,
-                        TokenCounts::from(&response.usage),
-                        self.origin,
-                    )
-                });
-                crate::commitments::parse_left_undone(&response.all_text().unwrap_or_default())
-            }
-            Ok((Err(e), _)) => {
-                tracing::warn!(target: "follow_through", agent = %self.agent, error = %e, "follow-through check failed");
-                None
-            }
-            Err(_) => {
-                tracing::warn!(target: "follow_through", agent = %self.agent, timeout_secs = FOLLOW_THROUGH_TIMEOUT_SECS, "follow-through check timed out");
-                None
-            }
-        }
+        .await?;
+        crate::commitments::parse_left_undone(&reply)
     }
 }
 

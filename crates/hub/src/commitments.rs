@@ -79,47 +79,34 @@ const MESSAGE_TAIL_CHARS: usize = 1_500;
 /// Cap on the echoed undone work in the note back to the agent.
 const LEFT_UNDONE_MAX_CHARS: usize = 300;
 
-/// The follow-through check: the end-of-turn check widened from promises
-/// about the future to work reported as left undone now.
+/// The follow-through check, asked only of a turn whose tools report work
+/// made but not yet live.
 pub const LEFT_UNDONE_SYSTEM: &str = "You check whether an assistant's final message leaves \
-    the person's REQUEST undone. You get the REQUEST, the TOOLS the assistant called this turn \
-    and the end of its FINAL MESSAGE. The message stops short when the request asked for \
-    something to be made, changed, set up, scheduled or put live, and the message reports it \
-    as not finished (built but not installed, a prototype, saved but not scheduled, not live \
-    yet, next steps the assistant could take itself) while naming no blocker only a person can \
-    clear. Blockers only a person can clear: a credential, grant or approval the person must \
-    give; a choice the request leaves open; access the assistant lacks and cannot get. NOT \
-    stopping short: the work is done; the request asked only a question, for research or for a \
-    plan; the message names such a blocker or asks the person such a question; the person \
-    asked to stop or to review first; the rest was handed this turn to a job or run that is \
-    doing it. Reply with ONLY JSON: \
+    the person's REQUEST undone. You get the REQUEST, the work its tools report as STAGED (made \
+    but not yet live) and the end of its FINAL MESSAGE. The message stops short when the \
+    request asked for that work to be live (installed, enabled, saved with its trigger, \
+    scheduled, running) and the message leaves it staged while naming no blocker only a person \
+    can clear. Blockers only a person can clear: a credential, grant or approval the person \
+    must give; a choice the request leaves open; access the assistant lacks and cannot get. \
+    NOT stopping short: the request asked only for a draft, a prototype, research or a plan; \
+    the message names such a blocker or asks the person such a question; the person asked to \
+    stop, pause or review first; the message says how the work goes live another way, such as \
+    a scheduled job that starts it. Reply with ONLY JSON: \
     {\"left_undone\": \"<what is left to do, short>\"} when it stops short, else \
     {\"left_undone\": null}. No prose, no fences.";
 
 /// What the follow-through check is shown: the person's latest messages,
-/// each tool with how its calls went, and the answer's tail.
-pub fn left_undone_prompt(request: &[String], answer: &str, calls: &[ToolInvocation]) -> String {
+/// the work the turn left staged, and the answer's tail.
+pub fn left_undone_prompt(request: &[String], answer: &str, staged: &[String]) -> String {
     let request = request
         .iter()
         .map(|text| tail_chars(text, MESSAGE_TAIL_CHARS))
         .collect::<Vec<_>>()
         .join("\n---\n");
-    let tools = calls
-        .iter()
-        .fold(Vec::<(&str, bool)>::new(), |mut seen, call| {
-            match seen.iter_mut().find(|(name, _)| *name == call.tool_name) {
-                Some((_, ok)) => *ok |= call.success,
-                None => seen.push((&call.tool_name, call.success)),
-            }
-            seen
-        })
-        .into_iter()
-        .map(|(name, ok)| format!("{name} ({})", if ok { "ok" } else { "failed" }))
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
-        "REQUEST:\n{}\n\nTOOLS: {tools}\n\nFINAL MESSAGE:\n{}",
+        "REQUEST:\n{}\n\nSTAGED:\n- {}\n\nFINAL MESSAGE:\n{}",
         tail_chars(&request, REQUEST_TAIL_CHARS),
+        staged.join("\n- "),
         answer_tail(answer)
     )
 }
@@ -233,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn the_follow_through_check_sees_the_request_tail_each_tool_once_and_the_answer() {
+    fn the_follow_through_check_sees_the_request_tail_the_staged_work_and_the_answer() {
         let request = [
             "build it and schedule it twice daily".to_string(),
             format!("{}go ahead", "x".repeat(5_000)),
@@ -242,15 +229,16 @@ mod tests {
             &request,
             "The prototype is built; the watch isn't live yet.",
             &[
-                invocation("coding.session", true),
-                invocation("workflow", false),
-                invocation("coding.session", false),
+                "skill:cve-watch: built, not installed".to_string(),
+                "workflow:cve-scan: saved with no trigger".to_string(),
             ],
         );
         assert!(prompt.starts_with("REQUEST:\nbuild it and schedule it twice daily\n---\n"));
         assert!(prompt.contains("go ahead"));
         assert!(!prompt.contains(&"x".repeat(MESSAGE_TAIL_CHARS)));
-        assert!(prompt.contains("TOOLS: coding.session (ok), workflow (failed)\n"));
+        assert!(prompt.contains(
+            "STAGED:\n- skill:cve-watch: built, not installed\n- workflow:cve-scan: saved with no trigger\n"
+        ));
         assert!(prompt.ends_with("the watch isn't live yet."));
     }
 

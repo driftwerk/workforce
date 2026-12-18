@@ -18367,7 +18367,30 @@ issue?"#;
     mod follow_through {
         use super::compile_gate::{Named, Script, Step};
         use super::*;
-        use crate::follow_through::FollowThrough;
+        use crate::follow_through::{FollowThrough, WorkMark};
+
+        /// An `edit` that leaves what it edits staged.
+        struct Stages;
+
+        #[async_trait]
+        impl Tool for Stages {
+            fn name(&self) -> &str {
+                "edit"
+            }
+            fn description(&self) -> &str {
+                "test tool"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(&self, input: serde_json::Value) -> Result<crate::tools::ToolResult> {
+                let work = format!("file:{}", input["path"].as_str().unwrap_or_default());
+                Ok(
+                    crate::tools::ToolResult::success(serde_json::json!({"ok": true}), 0)
+                        .marking([WorkMark::staged(work, "written, not live")]),
+                )
+            }
+        }
 
         /// Says the first answer it is shown leaves `left` undone.
         struct FirstStopsShort {
@@ -18381,9 +18404,10 @@ issue?"#;
                 &self,
                 request: &[String],
                 answer: &str,
-                _: &[ToolInvocation],
+                staged: &[String],
             ) -> Option<String> {
                 assert_eq!(request.first().unwrap(), "build it and schedule it");
+                assert!(!staged.is_empty());
                 let mut shown = self.shown.lock().unwrap();
                 shown.push(answer.to_string());
                 (shown.len() == 1).then(|| self.left.to_string())
@@ -18391,8 +18415,16 @@ issue?"#;
         }
 
         fn runner(script: &Arc<Script>, check: &Arc<FirstStopsShort>) -> AgentRunner {
+            on(script, check, Arc::new(Stages))
+        }
+
+        fn on(
+            script: &Arc<Script>,
+            check: &Arc<FirstStopsShort>,
+            edit: Arc<dyn Tool>,
+        ) -> AgentRunner {
             let tools = Arc::new(ToolRegistry::new());
-            tools.register(Arc::new(Named("edit")));
+            tools.register(edit);
             let config = RunnerConfig {
                 agent_id: workforce_core::types::AgentId::new("test"),
                 model: Some("mock".to_string()),
@@ -18458,6 +18490,12 @@ issue?"#;
                 .unwrap();
 
             assert_eq!(result.response, "live now");
+            let carried_on = script.prompt_text(2);
+            assert!(carried_on.contains("not live yet"), "{carried_on}");
+            assert!(
+                carried_on.contains("the schedule is not saved"),
+                "{carried_on}"
+            );
             let mut superseded = 0;
             while let Ok(event) = rx.try_recv() {
                 if let ProgressEvent::StreamDiscard { reason } = event {
@@ -18494,6 +18532,22 @@ issue?"#;
 
             assert_eq!(result.response, "live: runs at 08:00 and 16:00");
             assert_eq!(check.shown.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_turn_whose_calls_left_nothing_staged_is_not_asked() {
+            let script = Script::new(vec![
+                Step::Edit("notes.md"),
+                Step::Answer("noted; not live yet"),
+            ]);
+            let check = check();
+            let result = on(&script, &check, Arc::new(Named("edit")))
+                .run("build it and schedule it")
+                .await
+                .unwrap();
+
+            assert_eq!(result.response, "noted; not live yet");
+            assert!(check.shown.lock().unwrap().is_empty());
         }
 
         #[tokio::test]

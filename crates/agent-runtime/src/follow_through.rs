@@ -1,33 +1,99 @@
 //! Follow-through: a turn does not end on an answer that leaves what was
 //! asked undone while the agent could still do the rest itself.
 //!
-//! When the agent would answer after working with its tools, the
-//! [`FollowThrough`] check reads the request beside the answer. An answer
-//! that reports the request unfinished (built but not installed, saved but
-//! not scheduled, "not live yet") and names no blocker only a person can
-//! clear goes back to the agent once, as a note to carry it through or name
-//! that blocker. Which answers stop short is the check's business; when to
-//! ask, and how often, is the loop's, here.
+//! A tool that makes something says in its output, as [`WorkMark`]s, what
+//! it left staged (a skill built but not installed, a workflow saved with no
+//! trigger, a job paused) and what it put live. Only a turn that would answer
+//! with staged work no later call put live is held: the [`FollowThrough`]
+//! check reads the request beside the answer, and one that leaves that work
+//! as it is while naming no blocker only a person can clear goes back to the
+//! agent once, as a note to carry it through or name that blocker. Every
+//! other turn ends as it would have, without the check.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::llm::types::{ContentBlock, LlmMessage, Role};
 use crate::runner::ToolInvocation;
 use crate::turn_event::is_notice_block;
 
+/// The key of a tool's output that holds its [`WorkMark`]s.
+pub const WORK_MARKS: &str = "work_marks";
+
+/// What a call did to a piece of work the turn is making.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkMark {
+    /// The work, as `kind:name` (`skill:cve-watch`, `workflow:cve-scan`).
+    pub work: String,
+    /// What is left before it is live; `None` once it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+}
+
+impl WorkMark {
+    pub fn staged(work: impl Into<String>, left: impl Into<String>) -> Self {
+        Self {
+            work: work.into(),
+            left: Some(left.into()),
+        }
+    }
+
+    pub fn live(work: impl Into<String>) -> Self {
+        Self {
+            work: work.into(),
+            left: None,
+        }
+    }
+}
+
+/// Add `marks` to a tool's `output`, when it is an object.
+pub fn mark(output: &mut serde_json::Value, marks: impl IntoIterator<Item = WorkMark>) {
+    let Some(object) = output.as_object_mut() else {
+        return;
+    };
+    let added = marks
+        .into_iter()
+        .filter_map(|m| serde_json::to_value(m).ok());
+    if let serde_json::Value::Array(held) = object
+        .entry(WORK_MARKS)
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+    {
+        held.extend(added);
+    }
+}
+
+/// The work the turn's `calls` left staged, as `work: what is left`: each
+/// piece of work as its last successful call left it.
+pub fn staged(calls: &[ToolInvocation]) -> Vec<String> {
+    calls
+        .iter()
+        .filter(|call| call.success)
+        .filter_map(|call| call.output.get(WORK_MARKS))
+        .filter_map(|marks| Vec::<WorkMark>::deserialize(marks).ok())
+        .flatten()
+        .fold(BTreeMap::new(), |mut last, mark| {
+            last.insert(mark.work, mark.left);
+            last
+        })
+        .into_iter()
+        .filter_map(|(work, left)| Some(format!("{work}: {}", left?)))
+        .collect()
+}
+
 /// Decides whether an answer stops short of the request it answers.
 #[async_trait]
 pub trait FollowThrough: Send + Sync {
     /// What `answer` leaves undone of `request`, the text of the person's
-    /// latest messages oldest first, given the calls the turn made; `None`
-    /// when it does not stop short, or when that cannot be told.
+    /// latest messages oldest first, given the work the turn left `staged`;
+    /// `None` when it does not stop short, or when that cannot be told.
     async fn left_undone(
         &self,
         request: &[String],
         answer: &str,
-        calls: &[ToolInvocation],
+        staged: &[String],
     ) -> Option<String>;
 }
 
@@ -96,20 +162,24 @@ impl FollowTurn {
     }
 
     /// The note to take another round with, when `answer` stops short. Asked
-    /// once a turn, only of a turn that worked with its tools and has a round
-    /// left to carry on in.
+    /// once a turn, only of a turn whose calls left work staged and that has
+    /// a round left to carry on in.
     pub(crate) async fn note(
         &mut self,
         answer: &str,
         calls: &[ToolInvocation],
         room: bool,
     ) -> Option<String> {
-        if self.asked || !room || calls.is_empty() || answer.trim().is_empty() {
+        if self.asked || !room || answer.trim().is_empty() {
+            return None;
+        }
+        let staged = staged(calls);
+        if staged.is_empty() {
             return None;
         }
         self.asked = true;
         self.check
-            .left_undone(&self.request, answer, calls)
+            .left_undone(&self.request, answer, &staged)
             .await
             .map(|left| carry_on_note(&left))
     }
@@ -132,25 +202,35 @@ mod tests {
             &self,
             request: &[String],
             _: &str,
-            _: &[ToolInvocation],
+            staged: &[String],
         ) -> Option<String> {
+            assert!(!staged.is_empty(), "asked only with work staged");
             *self.shown.lock().unwrap() = request.to_vec();
             self.asked.fetch_add(1, Ordering::SeqCst);
             self.left.map(str::to_string)
         }
     }
 
-    fn call() -> ToolInvocation {
+    fn marked(marks: Vec<WorkMark>) -> ToolInvocation {
+        let mut output = serde_json::json!({});
+        mark(&mut output, marks);
         ToolInvocation {
-            tool_name: "workflow".into(),
+            tool_name: "wasm_skill.build".into(),
             input: serde_json::Value::Null,
-            output: serde_json::Value::Null,
+            output,
             success: true,
             policy_decision: "allow".into(),
             duration_ms: 1,
             denial_reason: None,
             error: None,
         }
+    }
+
+    fn call() -> ToolInvocation {
+        marked(vec![WorkMark::staged(
+            "skill:watch",
+            "built, not installed",
+        )])
     }
 
     fn text(text: &str) -> ContentBlock {
@@ -222,11 +302,51 @@ mod tests {
         assert_eq!(turn.note("live and scheduled", &[call()], true).await, None);
     }
 
+    #[test]
+    fn work_is_staged_as_its_last_successful_call_left_it() {
+        let installed = marked(vec![WorkMark::live("skill:watch")]);
+        let failed = ToolInvocation {
+            success: false,
+            ..marked(vec![WorkMark::live("workflow:scan")])
+        };
+        let calls = [
+            marked(vec![
+                WorkMark::staged("skill:watch", "built, not installed"),
+                WorkMark::staged("workflow:scan", "saved with no trigger"),
+            ]),
+            installed,
+            failed,
+            marked(vec![WorkMark::staged("job:1", "paused")]),
+        ];
+        assert_eq!(
+            staged(&calls),
+            ["job:1: paused", "workflow:scan: saved with no trigger"]
+        );
+        assert!(staged(&calls[..2]).len() == 1);
+        assert!(staged(&[]).is_empty());
+    }
+
+    #[test]
+    fn marks_are_added_only_to_an_object_output() {
+        let mut output = serde_json::json!({"installed": true});
+        mark(&mut output, [WorkMark::live("skill:a")]);
+        mark(&mut output, [WorkMark::staged("skill:b", "built")]);
+        assert_eq!(
+            output[WORK_MARKS],
+            serde_json::json!([{"work": "skill:a"}, {"work": "skill:b", "left": "built"}])
+        );
+        let mut text = serde_json::json!("done");
+        mark(&mut text, [WorkMark::live("skill:a")]);
+        assert_eq!(text, serde_json::json!("done"));
+    }
+
     #[tokio::test]
-    async fn nothing_is_asked_without_tools_used_a_round_left_or_words_to_judge() {
+    async fn nothing_is_asked_without_work_staged_a_round_left_or_words_to_judge() {
         let says = says(Some("x"));
         let mut follow = turn(&says, &[], &[text("build it")]).unwrap();
         assert_eq!(follow.note("hello", &[], true).await, None);
+        let live = marked(vec![WorkMark::live("skill:watch")]);
+        assert_eq!(follow.note("hello", &[call(), live], true).await, None);
         assert_eq!(follow.note("hello", &[call()], false).await, None);
         assert_eq!(follow.note("  ", &[call()], true).await, None);
         assert_eq!(says.asked.load(Ordering::SeqCst), 0);
