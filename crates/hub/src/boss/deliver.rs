@@ -79,6 +79,23 @@ impl Delivered {
     }
 }
 
+/// The key of a tool's answer that says nothing new was put before the
+/// person now.
+const UNSENT: &str = "unsent";
+
+/// A tool's answer that `said` nothing new was put before the person now,
+/// as [`went_unsent`] knows it.
+pub(crate) fn unsent_answer(said: String) -> Value {
+    serde_json::json!({ UNSENT: said })
+}
+
+/// Whether `output`, a tool's answer, says nothing new was put before the
+/// person now: held for the roundup, kept for when they ask, or asked
+/// already.
+pub(crate) fn went_unsent(output: &Value) -> bool {
+    output.get(UNSENT).is_some()
+}
+
 /// How a hub's word about the person's words of `heard_at` is weighed at
 /// `now`: their answer while they are likely still there, a problem after.
 pub(crate) fn answering(heard_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Saying {
@@ -605,6 +622,21 @@ mod tests {
             2,
             "put again once settled, it is held anew"
         );
+    }
+
+    #[test]
+    fn an_answer_says_unsent_only_when_nothing_was_put_before_the_person() {
+        assert!(went_unsent(&unsent_answer(
+            "Held for the next roundup.".into()
+        )));
+        for sent in [
+            serde_json::json!("Told the person."),
+            serde_json::json!("Held for the next roundup."),
+            serde_json::json!({ "id": "s-1" }),
+            Value::Null,
+        ] {
+            assert!(!went_unsent(&sent), "{sent}");
+        }
     }
 
     #[test]

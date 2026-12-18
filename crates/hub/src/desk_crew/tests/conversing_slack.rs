@@ -774,7 +774,8 @@ async fn a_report_held_for_the_roundup_is_posted_neither_in_desk_nor_in_slack_an
         for _ in 0..2 {
             let told = s.call("crew.tell_person", merged.clone()).await.unwrap();
             assert!(
-                told.as_str()
+                told["unsent"]
+                    .as_str()
                     .is_some_and(|t| t.starts_with("Held for the") && t.contains("send it again")),
                 "{told}"
             );

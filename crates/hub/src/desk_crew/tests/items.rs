@@ -105,6 +105,11 @@ async fn an_ask_is_one_item_posted_at_once_and_survives_a_rollover() {
         again["text"] = json!("Can acme-web merge #14 with CI red?");
         let r = call(&crew, super::super::items::ASK, again.clone()).await;
         assert!(r.output.to_string().contains("already asked"), "{}", r.output);
+        assert!(
+            crate::boss::deliver::went_unsent(&r.output),
+            "nothing new reached the person: {}",
+            r.output
+        );
         // The check-in's mark is the boss's alone, never said to the person.
         let items: Vec<_> = d
             .store()
