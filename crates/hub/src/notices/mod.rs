@@ -8,6 +8,8 @@
 mod memory;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "postgres")]
+pub(crate) mod routes;
 pub(crate) mod send;
 
 #[cfg(test)]
