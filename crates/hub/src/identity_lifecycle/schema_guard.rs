@@ -509,6 +509,12 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         "scope",
         NotPersonal("what a boss oversees: `main`, or a bossed group's key"),
     ),
+    (
+        "hub",
+        "work_items",
+        "held_by",
+        NotPersonal("the conversation of a boss's family that acts on a work item, by its id"),
+    ),
     // The person's stop of all their bosses' conversations, forgotten and
     // moved with them.
     ("hub", "stops", "person", By(C::Sessions)),

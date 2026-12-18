@@ -100,6 +100,7 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         created_at: now,
         updated_at: now,
         done_at: None,
+        held_by: None,
     }
 }
 
@@ -2088,6 +2089,287 @@ pub(super) async fn owing_roundups(store: &dyn BossStore) {
     );
 }
 
+pub(super) async fn children(store: &dyn BossStore) {
+    let person = unique("kingsley");
+    let main = conversation(store, &person, "g-acme").await;
+    let work = Uuid::new_v4();
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(work), "row-1")
+        .await
+        .unwrap();
+    assert_eq!(channel.key.scope, format!("g-acme/w:{work}"));
+    assert_eq!(channel.key.family(), "g-acme");
+    assert_eq!(channel.root(), main.id);
+    assert_eq!(main.root(), main.id);
+    assert_eq!(
+        channel.child,
+        Some(Child {
+            parent: main.id,
+            item: Some(work),
+            anchor: "row-1".into(),
+            state: ChannelState::Open,
+            done_at: None,
+            archived_at: None,
+        })
+    );
+    assert_eq!(
+        store
+            .ensure_child(Uuid::new_v4(), &main, Some(work), "row-2")
+            .await
+            .unwrap(),
+        channel,
+        "one channel per piece of work"
+    );
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-3")
+        .await
+        .unwrap();
+    assert_eq!(thread.key.scope, "g-acme/t:row-3");
+    assert_eq!(thread.key.family(), "g-acme");
+    assert!(
+        store
+            .ensure_child(Uuid::new_v4(), &channel, None, "row-4")
+            .await
+            .is_err(),
+        "families are one level deep"
+    );
+    assert!(
+        store
+            .ensure_child(channel.id, &main, None, "row-5")
+            .await
+            .is_err(),
+        "an id is one key's"
+    );
+
+    assert_eq!(
+        store.children(main.id, false).await.unwrap(),
+        [channel.clone(), thread.clone()]
+    );
+    let done = store
+        .set_channel_state(channel.id, ChannelState::Done)
+        .await
+        .unwrap()
+        .unwrap()
+        .child
+        .unwrap();
+    assert_eq!(done.state, ChannelState::Done);
+    let done_at = done.done_at.expect("done from now");
+    let archived = store
+        .set_channel_state(channel.id, ChannelState::Archived)
+        .await
+        .unwrap()
+        .unwrap()
+        .child
+        .unwrap();
+    assert_eq!(
+        (archived.done_at, archived.archived_at.is_some()),
+        (Some(done_at), true),
+        "done from when it was done first"
+    );
+    assert_eq!(
+        store.children(main.id, false).await.unwrap(),
+        std::slice::from_ref(&thread)
+    );
+    assert_eq!(store.children(main.id, true).await.unwrap().len(), 2);
+    let reopened = store
+        .set_channel_state(channel.id, ChannelState::Open)
+        .await
+        .unwrap()
+        .unwrap()
+        .child
+        .unwrap();
+    assert_eq!((reopened.done_at, reopened.archived_at), (None, None));
+    assert_eq!(
+        store
+            .set_channel_state(main.id, ChannelState::Done)
+            .await
+            .unwrap(),
+        None,
+        "a main conversation is no channel"
+    );
+
+    store.rescope(main.id, "g-acme#left-1").await.unwrap();
+    let moved = store.conversation(channel.id).await.unwrap().unwrap();
+    assert_eq!(moved.key.scope, format!("g-acme#left-1/w:{work}"));
+    assert_eq!(moved.key.family(), "g-acme#left-1");
+    let main = store.conversation(main.id).await.unwrap().unwrap();
+    let fresh = conversation(store, &person, "g-acme").await;
+    let theirs = store
+        .ensure_child(Uuid::new_v4(), &fresh, Some(work), "row-1")
+        .await
+        .unwrap();
+    assert_ne!(theirs.id, channel.id, "a main set aside keeps its children");
+    assert_eq!(
+        store
+            .ensure_child(Uuid::new_v4(), &main, Some(work), "row-1")
+            .await
+            .unwrap()
+            .id,
+        channel.id
+    );
+
+    store.stop_person(&person, true).await.unwrap();
+    let stopped = store
+        .ensure_child(Uuid::new_v4(), &fresh, None, "row-9")
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped.pause.map(|p| p.why),
+        Some(PauseWhy::GlobalStop),
+        "a child made while the person stopped all is stopped too"
+    );
+    assert_eq!(store.forget_person(&person).await.unwrap(), 6);
+    assert_eq!(store.conversation(theirs.id).await.unwrap(), None);
+}
+
+pub(super) async fn families(store: &dyn BossStore) {
+    let person = unique("kingsley");
+    let main = conversation(store, &person, "main").await;
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.of_person(&person).await.unwrap(),
+        std::slice::from_ref(&main),
+        "a person's conversations are their main ones"
+    );
+    assert!(store.people().await.unwrap().contains(&(person.clone(), 1)));
+    store
+        .record(&notice(channel.id, NoticeKind::TurnEnd, "t1"))
+        .await
+        .unwrap();
+    assert!(
+        owing(store, &[main.id, channel.id]).await.is_empty(),
+        "a child's roundup is its main's"
+    );
+}
+
+async fn held_by(store: &dyn BossStore, item: Uuid) -> Option<Uuid> {
+    store.item(item).await.unwrap().unwrap().held_by
+}
+
+pub(super) async fn charges(store: &dyn BossStore) {
+    let person = unique("kingsley");
+    let main = conversation(store, &person, "main").await;
+    let other = conversation(store, &unique("sam"), "main").await;
+    let session = Uuid::new_v4();
+    let goal = store
+        .add_item(&WorkItem {
+            holder: Holder::Session(session),
+            ..item(main.id, "Billing export", 0)
+        })
+        .await
+        .unwrap();
+    let other_goal = store.add_item(&item(main.id, "Invoices", 3)).await.unwrap();
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-1")
+        .await
+        .unwrap();
+
+    assert_eq!(store.charged_to(&session.to_string()).await.unwrap(), None);
+    let charged = store
+        .charge(&session.to_string(), main.id, main.id)
+        .await
+        .unwrap();
+    assert_eq!((charged.conversation, charged.root), (main.id, main.id));
+    assert_eq!(
+        store
+            .charge(&session.to_string(), channel.id, main.id)
+            .await
+            .unwrap(),
+        charged,
+        "a session is charged to one conversation"
+    );
+
+    assert!(
+        !store.hand(goal.id, other.id).await.unwrap(),
+        "another family's"
+    );
+    assert!(!store.hand(Uuid::new_v4(), channel.id).await.unwrap());
+    assert!(store.hand(goal.id, channel.id).await.unwrap());
+    assert_eq!(held_by(store, goal.id).await, Some(channel.id));
+    assert_eq!(
+        store
+            .charged_to(&session.to_string())
+            .await
+            .unwrap()
+            .map(|c| c.conversation),
+        Some(channel.id),
+        "its session goes with it"
+    );
+    let task = store
+        .add_item(&WorkItem {
+            parent: Some(goal.id),
+            holder: Holder::Session(Uuid::new_v4()),
+            ..item(main.id, "Semicolons for DE", 1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        held_by(store, task.id).await,
+        Some(channel.id),
+        "work under it is acted on where it is"
+    );
+    assert_eq!(
+        store
+            .save_item(&WorkItem {
+                title: "Billing export v2".into(),
+                ..goal.clone()
+            })
+            .await
+            .unwrap()
+            .map(|i| i.title),
+        Some("Billing export v2".into())
+    );
+    assert_eq!(
+        held_by(store, goal.id).await,
+        Some(channel.id),
+        "a save never moves who acts on it"
+    );
+
+    let ask = store
+        .add_item(&WorkItem {
+            held_by: Some(channel.id),
+            ..item(main.id, "Asked in the channel", 2)
+        })
+        .await
+        .unwrap();
+    assert_eq!(ask.held_by, Some(channel.id), "added where it is acted on");
+    let under_main = store
+        .add_item(&WorkItem {
+            parent: Some(other_goal.id),
+            held_by: Some(channel.id),
+            ..item(main.id, "Under main's", 4)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        under_main.held_by, None,
+        "work under another is acted on where its parent is"
+    );
+
+    assert!(store.hand(goal.id, main.id).await.unwrap());
+    assert_eq!(held_by(store, goal.id).await, None);
+    assert_eq!(held_by(store, task.id).await, None);
+    assert_eq!(
+        store
+            .charged_to(&session.to_string())
+            .await
+            .unwrap()
+            .map(|c| c.conversation),
+        Some(main.id)
+    );
+    store
+        .set_channel_state(channel.id, ChannelState::Done)
+        .await
+        .unwrap();
+    assert!(
+        !store.hand(goal.id, channel.id).await.unwrap(),
+        "only an open channel takes work"
+    );
+}
+
 mod memory {
     use super::*;
 
@@ -2118,7 +2400,10 @@ mod memory {
         heard,
         holds,
         roundups,
-        owing_roundups
+        owing_roundups,
+        children,
+        families,
+        charges
     );
 
     #[tokio::test]
@@ -2223,8 +2508,40 @@ mod postgres {
         heard,
         holds,
         roundups,
-        owing_roundups
+        owing_roundups,
+        children,
+        families,
+        charges
     );
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_make_one_child_and_charge_one_conversation() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let work = Some(Uuid::new_v4());
+            let (one, two) = tokio::join!(
+                a.ensure_child(Uuid::new_v4(), &main, work, "row-1"),
+                b.ensure_child(Uuid::new_v4(), &main, work, "row-2"),
+            );
+            assert_eq!(one.unwrap(), two.unwrap(), "one channel");
+            let (x, y) = (
+                a.ensure_child(Uuid::new_v4(), &main, None, "row-3")
+                    .await
+                    .unwrap(),
+                a.ensure_child(Uuid::new_v4(), &main, None, "row-4")
+                    .await
+                    .unwrap(),
+            );
+            let (one, two) = tokio::join!(
+                a.charge("session-1", x.id, main.id),
+                b.charge("session-1", y.id, main.id),
+            );
+            let (one, two) = (one.unwrap(), two.unwrap());
+            assert_eq!(one, two, "one conversation acts on a session");
+            assert!([x.id, y.id].contains(&one.conversation));
+        })
+        .await;
+    }
 
     /// Owes `conversation` `what` in `pool`'s store, as V011 owes those
     /// made before it.
