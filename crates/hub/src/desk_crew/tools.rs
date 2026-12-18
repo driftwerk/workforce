@@ -1444,6 +1444,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
         super::plan::NAME => super::plan::schema(),
         super::plan::UPDATE => super::plan::update_schema(),
         super::plan::BOARD_CREATE => super::plan::board_create_schema(),
+        super::plan_conversing::FINISH => super::plan_conversing::finish_schema(),
         super::handover::NAME => super::handover::schema(),
         super::own_settings::NAME => super::own_settings::schema(),
         super::machines::MACHINES | super::machines::FOLDERS | super::machines::MAKE_FOLDER => {

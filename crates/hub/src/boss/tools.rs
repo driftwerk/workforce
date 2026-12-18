@@ -1,8 +1,8 @@
-//! The tools of a boss that runs as one conversation (DW-868 §5.1):
-//! seventeen, registered for the boss alone and bound to its scope. Each is
-//! written once over the crew; what it may do is weighed at each call by
-//! the level table ([`allowed`]), and every answer is said in its result,
-//! so nothing it sends is dropped unseen (§5.2).
+//! The tools of a boss that runs as one conversation (DW-868 §5.1): eighteen,
+//! registered for the boss alone and bound to its scope. Each is written
+//! once over the crew; what it may do is weighed at each call by the level
+//! table ([`allowed`]), and every answer is said in its result, so nothing
+//! it sends is dropped unseen (§5.2).
 
 pub mod allowed;
 
@@ -20,15 +20,15 @@ use workforce_core::scope::Scope;
 use super::store::{BossStore, Conversation};
 use super::work::WorkTool;
 use super::BossKey;
-use crate::desk_crew::conversing::{route, schema, Call};
+use crate::desk_crew::conversing::{all_in_its_words, in_its_words, route, schema, Call, PLANNED};
 use crate::desk_crew::CrewHub;
 
 /// The key a suggestion card keeps its boss's conversation under, so its
 /// answer is told back there.
 pub(crate) const CONVERSATION: &str = "conversation";
 
-/// The seventeen tools' names.
-pub const NAMES: [&str; 17] = [
+/// The eighteen tools' names.
+pub const NAMES: [&str; 18] = [
     "crew.sessions",
     "crew.read",
     "crew.start",
@@ -37,6 +37,7 @@ pub const NAMES: [&str; 17] = [
     "crew.decide",
     "crew.tickets",
     "crew.ticket_edit",
+    "crew.plan",
     "crew.watch",
     super::work::NAME,
     super::channels::NAME,
@@ -184,6 +185,15 @@ impl Tool for BossTool {
     async fn execute(&self, input: Value) -> Result<ToolResult> {
         let started = Instant::now();
         let ran = self.run(&input).await;
+        let ran = match PLANNED.contains(&self.name) {
+            true => ran
+                .map(|mut said| {
+                    all_in_its_words(&mut said);
+                    said
+                })
+                .map_err(|e| in_its_words(&e).into_owned()),
+            false => ran,
+        };
         let ms = started.elapsed().as_millis() as u64;
         Ok(match ran {
             Ok(v) => ToolResult::success(v, ms),
@@ -216,7 +226,8 @@ fn describe(name: &str) -> &'static str {
         "crew.control" => "Act on a session (session_id): stop, interrupt, resume, restart (prompt optional), close, set_mode (mode), switch_login (login) or release (let the person run it). close takes several at once in session_ids. When the person asked you to close sessions or clean them up, close with person_asked: true (and no session_id or session_ids, every one you run whose turn is over): each closes now, or by itself once its turn ends, and what it waited on them for closes with it. Never ask the person to close one themselves. The result says what Desk did, or why not.",
         "crew.decide" => "Answer a session's permission request (session_id, approval_id): allow or deny, with reason. always allows what is like it for the rest of the session, where its engine offers that. What stays the person's is refused, and it waits for them.",
         "crew.tickets" => "Tickets on the person's boards: ticket reads one in full (its key, like ACM-12); without it, find them by board, state, label, type, epic or when made.",
-        "crew.ticket_edit" => "Change the person's boards: create, edit, move, assign (to a session, an agent or a new session), comment, link or delete a ticket, or create_board. Each with reason.",
+        "crew.ticket_edit" => "Change the person's boards: create, edit, move, assign (to a session, an agent or a new session), comment, link or delete a ticket, or create_board. Each with reason. A ticket of an open Desk plan changes through its plan.",
+        "crew.plan" => "Desk plans: a goal the person gave you, as tickets on a board, each a piece of work a real session does in a project folder, with what it needs done first (needs: places, from 0, of earlier tickets). propose makes one (goal, result: how done is measured, tickets; adopt: a key from crew.tickets runs a ticket already on a board, a synced Linear or Jira issue too, as it is). It is a draft: the person reviews it on the board and approves it, and nothing runs before. Then Desk starts its ready tickets for you, up to your limit at once, holding each session for you, and tells you here as the plan moves on. Asked for a plan, make it and say it is ready for review; start it now (start_now, their words quoted) only when their own words ask you to run it. update keeps one current (plan_id, revision, why); a change of scope waits for their approval. read lists your plans, or one's tickets with briefs. finish ends one whose tickets are all settled while its goal isn't read met, or one from before your conversation began with nothing left to do, with your closing summary.",
         "crew.watch" => "Your background waits: start one on a pull request, a run, a branch or a time (with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
         "crew.ask_person" => "Ask the person something as a card in Desk, with options: their answer comes back to you as a notice. For what only they can decide. Once they answered it any other way (here, in Slack, in a session) or it no longer applies, settle it (action settle, item_id, with answer or why): action open lists what you asked that is still open.",
         "crew.tell_person" => "Tell the person something in your Desk conversation with them, in your own words (text): what finished, what you decided, what waits on them. Words they wrote in a thread of it are answered there. done: true when it finishes what they asked in this turn where it is told, which closes their asks given in it there as answered; leave it out for progress, and the asks stay open.",

@@ -27,7 +27,7 @@ use workforce_desk::model::SessionView;
 
 use super::orchestrator::Notice;
 use super::tools::Bound;
-use super::watcher::reported;
+use super::watcher::{own, reported};
 use super::CrewHub;
 use crate::boss::watch::MAX_FAILED_READS;
 
@@ -354,7 +354,7 @@ impl CrewHub {
             .collect();
         Some(format!(
             "Your open waits (you're told here when each ends):\n{}",
-            reported(&lines.join("\n"), "your own watch notes")
+            own(&lines.join("\n"), "your own watch notes")
         ))
     }
 
@@ -528,7 +528,7 @@ fn watch_notice(w: &Watch, read: Option<&Value>) -> String {
         w.what(),
         w.id,
         w.outcome.as_deref().unwrap_or("it ended"),
-        reported(&w.note, "your own watch note"),
+        own(&w.note, "your own watch note"),
     );
     if let Some(read) = read {
         text.push_str(&format!(

@@ -58,6 +58,7 @@ pub mod secret_marker;
 pub mod secret_policy;
 pub mod security_audit;
 pub mod security_scanner;
+pub mod sentinel_asks;
 pub mod sentinel_config;
 pub mod session;
 #[cfg(feature = "postgres")]
