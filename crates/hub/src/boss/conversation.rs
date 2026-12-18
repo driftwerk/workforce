@@ -205,12 +205,13 @@ pub(crate) async fn bring_classic(crew: &CrewHub, bosses: &Bosses, c: &Conversat
     Ok(())
 }
 
-/// The boss of `c` and how it oversees, while it runs `c` as its one
-/// conversation: as one conversation, over the scope `c` is of.
+/// The boss of `c` and how it oversees, while it runs `c` and its family
+/// as one conversation each: as one conversation, over the scope `c`'s
+/// family is of.
 pub(crate) fn running(crew: &CrewHub, c: &Conversation) -> Option<(Arc<AgentService>, Oversight)> {
     crew.overseer_named(&c.key.agent).filter(|(_, o)| {
         o.runtime == Runtime::Conversation
-            && BossKey::of(&c.key.agent, &c.key.person, &o.scope).scope == c.key.scope
+            && BossKey::of(&c.key.agent, &c.key.person, &o.scope).scope == c.key.family()
     })
 }
 

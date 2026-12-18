@@ -13,7 +13,7 @@ use workforce_postgres::{
 };
 
 use super::{
-    owned_by, BossStore, Conversation, Held, HeldKind, Holder, ItemKind, ItemState, Keeping,
+    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder, ItemKind, ItemState, Keeping,
     NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
     RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WatchKind,
     WorkItem,
@@ -214,6 +214,31 @@ fn conversation_of(row: &Row) -> Result<Conversation> {
         last_failure: row.try_get("last_failure")?,
         reseed: row.try_get("reseed")?,
         imported_at: row.try_get("imported_at")?,
+        child: child_of(row)?,
+    })
+}
+
+fn child_of(row: &Row) -> Result<Option<Child>> {
+    row.try_get::<_, Option<Uuid>>("parent")?
+        .map(|parent| {
+            Ok(Child {
+                parent,
+                item: row.try_get("item")?,
+                anchor: row.try_get("anchor")?,
+                state: ChannelState::parse(row.try_get("channel_state")?)?,
+                done_at: row.try_get("done_at")?,
+                archived_at: row.try_get("archived_at")?,
+            })
+        })
+        .transpose()
+}
+
+fn charge_of(row: &Row) -> Result<Charge> {
+    Ok(Charge {
+        session: row.try_get("session")?,
+        conversation: row.try_get("conversation")?,
+        root: row.try_get("root")?,
+        since: row.try_get("since")?,
     })
 }
 
@@ -458,6 +483,163 @@ impl BossStore for PostgresBossStore {
         Ok(made)
     }
 
+    async fn ensure_child(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        item: Option<Uuid>,
+        anchor: &str,
+    ) -> Result<Conversation> {
+        if parent.child.is_some() {
+            return Err(eyre!("boss conversation {} is a child itself", parent.id));
+        }
+        let key = parent.key.child(item, anchor);
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        stops_locked(&tx, &key.person).await?;
+        tx.execute(
+            "INSERT INTO conversations (id, agent, person, scope, parent, item, anchor, \
+                 channel_state) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, 'open' \
+             WHERE EXISTS (SELECT 1 FROM conversations WHERE id = $5 AND parent IS NULL) \
+             ON CONFLICT DO NOTHING",
+            &[
+                &id,
+                &key.agent,
+                &key.person,
+                &key.scope,
+                &parent.id,
+                &item,
+                &anchor,
+            ],
+        )
+        .await?;
+        stop_kept(&tx, &key.person).await?;
+        let made = tx
+            .query_opt(
+                "SELECT * FROM conversations WHERE (agent = $1 AND person = $2 AND scope = $3) \
+                     OR (parent = $4 AND item = $5) \
+                 ORDER BY scope = $3 DESC LIMIT 1",
+                &[&key.agent, &key.person, &key.scope, &parent.id, &item],
+            )
+            .await?
+            .ok_or_else(|| missing(parent.id))
+            .and_then(|row| conversation_of(&row))?;
+        tx.commit().await?;
+        match made.child.as_ref().map(|c| c.parent) == Some(parent.id) {
+            true => Ok(made),
+            false => Err(eyre!("boss conversation {} is another's child", made.id)),
+        }
+    }
+
+    async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>> {
+        self.many(
+            "SELECT * FROM conversations \
+             WHERE parent = $1 AND ($2 OR channel_state <> 'archived') \
+             ORDER BY created_at, id",
+            &[&parent, &archived],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn set_channel_state(
+        &self,
+        id: Uuid,
+        state: ChannelState,
+    ) -> Result<Option<Conversation>> {
+        self.first(
+            "UPDATE conversations SET channel_state = $2, \
+                 done_at = CASE WHEN $2 = 'open' THEN NULL ELSE COALESCE(done_at, now()) END, \
+                 archived_at = CASE WHEN $2 = 'archived' THEN COALESCE(archived_at, now()) END \
+             WHERE id = $1 AND parent IS NOT NULL RETURNING *",
+            &[&id, &state.as_str()],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let Some(root) = tx
+            .query_opt(
+                "SELECT w.conversation FROM work_items w JOIN conversations c \
+                     ON c.id = $2 AND (c.id = w.conversation \
+                         OR (c.parent = w.conversation AND c.channel_state = 'open')) \
+                 WHERE w.id = $1 FOR NO KEY UPDATE OF w",
+                &[&item, &to],
+            )
+            .await?
+            .map(|row| row.try_get::<_, Uuid>(0))
+            .transpose()?
+        else {
+            return Ok(false);
+        };
+        let held_by = (to != root).then_some(to);
+        let sessions: Vec<String> = tx
+            .query(
+                "WITH RECURSIVE under AS ( \
+                     SELECT id FROM work_items WHERE id = $1 \
+                     UNION SELECT w.id FROM work_items w JOIN under ON w.parent = under.id \
+                         AND w.conversation = $2) \
+                 UPDATE work_items SET held_by = $3 WHERE id IN (SELECT id FROM under) \
+                 RETURNING CASE WHEN holder LIKE 'session:%' THEN substr(holder, 9) END",
+                &[&item, &root, &held_by],
+            )
+            .await?
+            .iter()
+            .filter_map(|row| row.get::<_, Option<String>>(0))
+            .collect();
+        tx.execute(
+            "INSERT INTO charges (session, conversation, root) \
+             SELECT unnest($1::text[]), $2, $3 \
+             ON CONFLICT (session) DO UPDATE SET conversation = EXCLUDED.conversation, \
+                 since = now() \
+             WHERE charges.root = EXCLUDED.root",
+            &[&sessions, &to, &root],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn holding(&self, item: Uuid) -> Result<Option<Uuid>> {
+        Ok(self
+            .first(
+                "SELECT held_by FROM work_items WHERE id = $1",
+                &[&item],
+                |row| Ok(row.try_get::<_, Option<Uuid>>(0)?),
+            )
+            .await?
+            .flatten())
+    }
+
+    async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO charges (session, conversation, root) VALUES ($1, $2, $3) \
+                 ON CONFLICT (session) DO NOTHING",
+                &[&session, &conversation, &root],
+            )
+            .await?;
+        client
+            .query_one("SELECT * FROM charges WHERE session = $1", &[&session])
+            .await
+            .map_err(eyre::Report::from)
+            .and_then(|row| charge_of(&row))
+    }
+
+    async fn charged_to(&self, session: &str) -> Result<Option<Charge>> {
+        self.first(
+            "SELECT * FROM charges WHERE session = $1",
+            &[&session],
+            charge_of,
+        )
+        .await
+    }
+
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
         self.first(
             "SELECT * FROM conversations WHERE id = $1",
@@ -620,13 +802,29 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn rescope(&self, id: Uuid, scope: &str) -> Result<()> {
-        self.one(
-            id,
-            "UPDATE conversations SET scope = $2 WHERE id = $1 RETURNING id",
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let was: String = tx
+            .query_opt(
+                "SELECT scope FROM conversations WHERE id = $1 FOR NO KEY UPDATE",
+                &[&id],
+            )
+            .await?
+            .ok_or_else(|| missing(id))?
+            .try_get(0)?;
+        tx.execute(
+            "UPDATE conversations SET scope = $2 WHERE id = $1",
             &[&id, &scope],
         )
-        .await
-        .map(|_| ())
+        .await?;
+        tx.execute(
+            "UPDATE conversations SET scope = $2 || substr(scope, length($3) + 1) \
+             WHERE parent = $1 AND starts_with(scope, $3)",
+            &[&id, &scope, &was],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32> {
@@ -1119,9 +1317,10 @@ impl BossStore for PostgresBossStore {
             .query_opt(
                 "INSERT INTO work_items (id, conversation, parent, position, kind, title, \
                      detail, state, holder, ticket, pr, watch, waits_on, due_at, due_told_at, \
-                     evidence, source, created_at, updated_at, done_at) \
+                     evidence, source, created_at, updated_at, done_at, held_by) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                     $16, $17, $18, $19, $20) \
+                     $16, $17, $18, $19, $20, (SELECT held_by FROM work_items \
+                         WHERE id = $3 AND conversation = $2)) \
                  ON CONFLICT DO NOTHING RETURNING *",
                 &[
                     &item.id,
