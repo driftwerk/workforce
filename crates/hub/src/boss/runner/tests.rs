@@ -17,6 +17,9 @@ enum Turn {
     Kept,
     /// Kept, its closing words its answer to the person.
     Told,
+    /// Kept, having answered the person between its calls and closed on a
+    /// working note.
+    AnsweredBetween,
     /// Kept, having heard the person and said nothing to them.
     Unsaid,
     /// Kept, the engine having compacted its context on the way.
@@ -205,11 +208,13 @@ impl Hands for Fake {
         if *self.held.lock() {
             gate.await;
         }
-        let kept = |closing, reply| Ended::Kept {
+        let kept_with = |closing, reply, answers| Ended::Kept {
             took: self.follow_ups.lock().drain(..).collect(),
             closing,
             reply,
+            answers,
         };
+        let kept = |closing, reply| kept_with(closing, reply, Vec::new());
         match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
             Turn::Kept => kept(Closing::Note, None),
             Turn::Told => kept(
@@ -219,6 +224,15 @@ impl Hands for Fake {
                     text: "Here they are, by theme.".into(),
                     thread: turn.thread(),
                 }),
+            ),
+            Turn::AnsweredBetween => kept_with(
+                Closing::Note,
+                None,
+                vec![Reply {
+                    id: format!("answer-{}", turn.id()),
+                    text: "The tickets, by theme:\n- Billing: 4".into(),
+                    thread: turn.thread(),
+                }],
             ),
             Turn::Unsaid => kept(Closing::Unsaid, None),
             Turn::Compacted => {
@@ -231,6 +245,7 @@ impl Hands for Fake {
                     took: HashSet::new(),
                     closing: Closing::Note,
                     reply: None,
+                    answers: Vec::new(),
                 }
             }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
@@ -1081,6 +1096,25 @@ pub(super) async fn a_turn_s_closing_words_that_answer_the_person_are_told_them(
     assert!(fake.said.lock().is_empty());
 }
 
+pub(super) async fn what_a_turn_said_between_its_calls_that_answers_the_person_is_told_them(
+    store: Arc<dyn BossStore>,
+) {
+    for (thread, place) in [(None, "dm:m1"), (Some("p-1".to_string()), "thread:p-1:m1")] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, [Turn::AnsweredBetween]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, place, "Draw me the work by status.").await;
+        notice(store.as_ref(), &c, "Watch ended: PR #12 merged.").await;
+        r.woken(c.id).await.unwrap();
+
+        assert_eq!(fake.inputs().len(), 1, "no turn more: it answered them");
+        assert_eq!(fake.told.lock().clone(), [format!("answer-{}:1", c.id)]);
+        assert_eq!(*fake.told_in.lock(), [thread]);
+        assert!(fake.said.lock().is_empty());
+    }
+}
+
 pub(super) async fn a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them(
     store: Arc<dyn BossStore>,
 ) {
@@ -1198,6 +1232,7 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
 
 contract!(
     a_turn_s_closing_words_that_answer_the_person_are_told_them,
+    what_a_turn_said_between_its_calls_that_answers_the_person_is_told_them,
     a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,
     a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish,
     an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more,

@@ -102,13 +102,19 @@ pub(crate) fn place_of(o: &Origin<'_>) -> Place {
 /// hand-off, Desk's own check-in, a turn resumed after a restart, or one
 /// resumed once an approval it asked for was decided.
 pub(crate) fn by_person_of(o: &Origin<'_>) -> bool {
-    o.desk.is_none_or(|d| d.turn.speaker == DeskSpeaker::Person)
-        && !is_automated_source(o.user)
-        && !o.user.starts_with("agent:")
-        && !o.user.starts_with("system")
-        && !o.message.starts_with(RESUME_PROMPT)
-        && !o.message.starts_with(APPROVAL_DIRECTIVE)
-        && !o.message.starts_with(CHECK_IN)
+    asked_by_person(o.desk, o.user, o.message)
+}
+
+/// [`by_person_of`] for a turn `user` takes on `message`, in the Desk turn
+/// `desk` when Desk asked it.
+pub(crate) fn asked_by_person(desk: Option<&DeskTurnContext>, user: &str, message: &str) -> bool {
+    desk.is_none_or(|d| d.turn.speaker == DeskSpeaker::Person)
+        && !is_automated_source(user)
+        && !user.starts_with("agent:")
+        && !user.starts_with("system")
+        && !message.starts_with(RESUME_PROMPT)
+        && !message.starts_with(APPROVAL_DIRECTIVE)
+        && !message.starts_with(CHECK_IN)
 }
 
 /// Whether `identity` holds this hub: on a hub running Desk, its sessions
