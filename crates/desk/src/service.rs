@@ -187,6 +187,10 @@ pub enum RestorePolicy {
 /// Whether the agent with this id runs in Fast mode (`[llm] fast`).
 pub type AgentFast = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Whether the agent with this id acts on its own (`[sentinel] asks =
+/// "dangerous"`), as its settings say now.
+pub type AgentOnItsOwn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Each engine's program, as a path or a name looked up on `PATH`. An
@@ -1424,6 +1428,7 @@ struct Inner {
     /// Whether an agent runs in Fast mode (its `[llm] fast`), by its id:
     /// the Codex sessions it starts do too. None until the hub says.
     agent_fast: Mutex<Option<AgentFast>>,
+    agent_on_its_own: Mutex<Option<AgentOnItsOwn>>,
     /// Whose scope each row is: members' groups and the bosses there are.
     /// Nothing is held under it, so events are stamped wherever noted.
     scopes: Mutex<scopes::Scopes>,
@@ -2258,6 +2263,7 @@ impl Desk {
             line_crew: Mutex::new(None),
             boss_bounds: Mutex::new(None),
             agent_fast: Mutex::new(None),
+            agent_on_its_own: Mutex::new(None),
             scopes: Mutex::default(),
             group_spend: Mutex::default(),
             group_counted: Arc::new(tokio::sync::Notify::new()),
@@ -4060,6 +4066,33 @@ impl Desk {
         *self.0.agent_fast.lock() = Some(fast);
     }
 
+    /// Say whether an agent acts on its own, by its id: a Claude Code session
+    /// it starts opens in auto, and a Codex one with Approve for me.
+    pub fn agent_on_its_own_with(&self, on_its_own: AgentOnItsOwn) {
+        *self.0.agent_on_its_own.lock() = Some(on_its_own);
+    }
+
+    /// Whether boss `boss`, the hub's own (never one served from a grant),
+    /// acts on its own now; no until the hub says.
+    pub(crate) fn acts_on_its_own(&self, boss: &str) -> bool {
+        !crate::grant::is_served(boss)
+            && self
+                .0
+                .agent_on_its_own
+                .lock()
+                .as_ref()
+                .is_some_and(|alone| alone(boss))
+    }
+
+    /// Whether a session `party` starts doesn't ask it: an agent's, as it
+    /// acts on its own; never the person's or Desk's.
+    pub(crate) fn starts_alone(&self, party: &crew::Party) -> bool {
+        matches!(
+            party.kind,
+            crew::PartyKind::Agent | crew::PartyKind::Manager
+        ) && self.acts_on_its_own(&party.id)
+    }
+
     /// Whether a Codex session `party` starts runs in Fast mode: an agent's
     /// own `[llm] fast`; never for the person or Desk, who choose it per
     /// session.
@@ -4194,6 +4227,9 @@ impl Desk {
                 "only Codex sessions run in Fast mode".into(),
             ));
         }
+        // An agent that acts on its own starts what doesn't ask it: Claude
+        // Code in auto, Codex with Approve for me; never bypass.
+        let alone = boss.is_some_and(|b| self.starts_alone(b));
         let model = session_model(new.engine, new.model.as_deref())?;
         let account = self.account_for(new.engine, new.account)?;
         if new.engine == Engine::Claude {
@@ -4281,7 +4317,7 @@ impl Desk {
             engine: new.engine,
             view,
             engine_version: self.version_of(new.engine),
-            approve_for_me: new.approve_for_me && new.engine == Engine::Codex,
+            approve_for_me: (new.approve_for_me || alone) && new.engine == Engine::Codex,
             fast: new.fast && new.engine == Engine::Codex,
             model,
             account,
@@ -4348,6 +4384,9 @@ impl Desk {
                 .put_session_start(id, outside.as_deref())
                 .await
                 .map_err(DeskError::Internal);
+        }
+        if let (Ok(()), Some(b), true) = (&placed, boss, alone && new.engine == Engine::Claude) {
+            placed = self.start_in_auto(id, &b.id).await;
         }
         let launched = match placed {
             Ok(()) => self.launch(&record, false, prompt.as_deref()).await,

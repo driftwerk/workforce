@@ -117,6 +117,7 @@ async fn save_over(
         }
     }
     let saved = saved?;
+    crate::sentinel_asks::asks_in(service, store).await;
     if service.config.desk.enabled {
         let after = crate::connector_pins::binding_in(&service.workspace);
         crate::connector_pins::rebind(service, &before, &after).await;
