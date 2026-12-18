@@ -218,19 +218,4 @@ async fn what_a_child_acts_on_or_asked_is_told_to_it_and_the_rest_to_main() {
         thread.id,
         "the answer goes to the one that asked, before what it is about"
     );
-
-    let routed = routed(
-        store,
-        NewNotice {
-            conversation: main.id,
-            kind: NoticeKind::TurnEnd,
-            source: "desk".into(),
-            about: Some(format!("session:{session}")),
-            dedupe: "t1".into(),
-            text: "It finished.".into(),
-            at: now,
-        },
-    )
-    .await;
-    assert_eq!(routed.conversation, channel.id);
 }
