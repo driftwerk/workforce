@@ -10,6 +10,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
+use workforce_agent::follow_through::WorkMark;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::persistence::WorkflowInstanceRow;
 use workforce_common::settings::DecisionUse;
@@ -209,6 +210,11 @@ struct WorkflowInput {
     run_as: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+}
+
+/// The work a workflow is, to [`WorkMark`]s.
+fn workflow_work(key: &str) -> String {
+    format!("workflow:{key}")
 }
 
 /// The first `limit` of `instances` (the store lists newest-updated first),
@@ -543,7 +549,8 @@ impl WorkflowTool {
                     )
                 }),
                 start.elapsed().as_millis() as u64,
-            )),
+            )
+            .marking([WorkMark::live(workflow_work(&key))])),
             Err(e) => Ok(ToolResult::failure(
                 format!("Failed to start workflow: {}", e),
                 start.elapsed().as_millis() as u64,
@@ -950,6 +957,9 @@ impl WorkflowTool {
                         &trigger_urls,
                     )
                     .await;
+                let mark = self
+                    .saved_mark(&key, automated_runs_blocked.as_deref())
+                    .await;
                 Ok(ToolResult::success(
                     self.runtime
                         .with_trigger_urls(
@@ -968,12 +978,34 @@ impl WorkflowTool {
                         )
                         .await,
                     elapsed(),
-                ))
+                )
+                .marking([mark]))
             }
             Err(e) => Ok(ToolResult::failure(
                 format!("Failed to save workflow: {:#}", e),
                 elapsed(),
             )),
+        }
+    }
+
+    /// What a save left the workflow `key`: live once a trigger starts it and
+    /// its automated runs may fire, else staged.
+    async fn saved_mark(&self, key: &str, blocked: Option<&str>) -> WorkMark {
+        let triggered = self
+            .runtime
+            .get_definition(key)
+            .await
+            .is_some_and(|definition| !definition.triggers.is_empty());
+        match (triggered, blocked) {
+            (false, _) => WorkMark::staged(
+                workflow_work(key),
+                "saved with no trigger: it runs only when started",
+            ),
+            (true, Some(why)) => WorkMark::staged(
+                workflow_work(key),
+                format!("saved, but its triggers cannot fire: {why}"),
+            ),
+            (true, None) => WorkMark::live(workflow_work(key)),
         }
     }
 
@@ -3040,6 +3072,30 @@ mod write_auth_tests {
         assert_eq!(res.output["visibility"], "global");
         assert_eq!(res.output["key"], "demo");
         assert_eq!(std::fs::read_to_string(demo_file(&dir)).unwrap(), DEMO);
+    }
+
+    #[tokio::test]
+    async fn a_save_with_no_trigger_leaves_the_workflow_staged_and_one_with_a_trigger_puts_it_live()
+    {
+        let (runtime, _dir) = fs_runtime().await;
+        let admin = tool(&runtime, true);
+        let marks =
+            |res: ToolResult| res.output[workforce_agent::follow_through::WORK_MARKS].clone();
+
+        let untriggered = admin.execute(save(DEMO)).await.unwrap();
+        assert_eq!(
+            marks(untriggered),
+            serde_json::json!([{"work": "workflow:demo",
+                                "left": "saved with no trigger: it runs only when started"}])
+        );
+        let scheduled =
+            format!("{DEMO}\n[[trigger]]\ntype = \"schedule\"\ncron = \"0 8,16 * * *\"\n");
+        let triggered = admin.execute(save(&scheduled)).await.unwrap();
+        assert!(triggered.success, "{triggered:?}");
+        assert_eq!(
+            marks(triggered),
+            serde_json::json!([{"work": "workflow:demo"}])
+        );
     }
 
     /// A member's save is placed on their own row, never the system one — on a
