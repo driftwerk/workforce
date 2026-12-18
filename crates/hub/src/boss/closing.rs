@@ -393,7 +393,6 @@ pub(super) mod tests {
         }
     }
 
-    /// The person's words, said where `dedupe` says.
     /// The person's words, in the place their notice's key `dedupe` names.
     pub(crate) fn said_in(dedupe: &str) -> Notice {
         Notice {
