@@ -290,14 +290,17 @@ impl NoticeStore for PostgresNotices {
             .collect()
     }
 
-    async fn unseen(&self, owner: &str) -> Result<u64> {
+    async fn unseen(&self, owner: &str, agent: Option<&str>) -> Result<u64> {
         let count: i64 = self
             .pool
             .get()
             .await?
             .query_one(
-                &format!("SELECT count(*) FROM notices WHERE owner = $1 AND {UNSEEN}"),
-                &[&owner],
+                &format!(
+                    "SELECT count(*) FROM notices \
+                     WHERE owner = $1 AND ($2::TEXT IS NULL OR agent_id = $2) AND {UNSEEN}"
+                ),
+                &[&owner, &agent],
             )
             .await?
             .get(0);

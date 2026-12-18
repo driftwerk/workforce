@@ -315,7 +315,8 @@ async fn the_history_pages_newest_first_and_counts_only_what_waits() {
             [sent[3].id, sent[1].id, sent[0].id],
             "a muted one waits for nobody"
         );
-        assert_eq!(store.unseen("p1").await.unwrap(), 3);
+        assert_eq!(store.unseen("p1", None).await.unwrap(), 3);
+        assert_eq!(store.unseen("p1", Some("scout")).await.unwrap(), 1);
         assert_eq!(
             store
                 .seen_all("p1", Some("scout"), Utc::now())
@@ -323,8 +324,8 @@ async fn the_history_pages_newest_first_and_counts_only_what_waits() {
                 .unwrap(),
             1
         );
-        assert_eq!(store.unseen("p1").await.unwrap(), 2);
-        assert_eq!(store.unseen("p2").await.unwrap(), 1);
+        assert_eq!(store.unseen("p1", None).await.unwrap(), 2);
+        assert_eq!(store.unseen("p2", None).await.unwrap(), 1);
     })
     .await;
 }

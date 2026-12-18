@@ -150,6 +150,22 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
         (mine["notices"][0]["id"].as_str(), &mine["unseen"]),
         (Some(id.as_str()), &json!(1))
     );
+    let (_, elsewhere) = call(
+        addr,
+        &token,
+        get.clone(),
+        "/api/desk/notices?agent=atlas",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (
+            elsewhere["notices"].as_array().unwrap().len(),
+            &elsewhere["unseen"]
+        ),
+        (0, &json!(0)),
+        "counted for one agent"
+    );
     let (_, others) = call(addr, &theirs, get.clone(), "/api/desk/notices", None).await;
     assert_eq!(
         (

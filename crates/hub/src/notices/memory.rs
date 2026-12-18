@@ -148,12 +148,12 @@ impl NoticeStore for MemoryNotices {
         Ok(theirs)
     }
 
-    async fn unseen(&self, owner: &str) -> Result<u64> {
+    async fn unseen(&self, owner: &str, agent: Option<&str>) -> Result<u64> {
         Ok(self
             .kept()
             .notices
             .iter()
-            .filter(|n| n.owner == owner && n.unseen())
+            .filter(|n| n.owner == owner && agent.is_none_or(|a| n.agent_id == a) && n.unseen())
             .count() as u64)
     }
 
