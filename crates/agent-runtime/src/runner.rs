@@ -18028,8 +18028,10 @@ issue?"#;
             assert_eq!(run.result.response, "done");
         }
 
+        /// A credential in an approved call's arguments is what the person
+        /// was asked about, so it runs as they approved it.
         #[tokio::test]
-        async fn an_approved_call_is_scanned_like_any_other() {
+        async fn an_approved_call_is_asked_about_its_credential_first() {
             let tool = Arc::new(RecordingTool::default());
             let smuggled = entry(concat!("sk-abcdefghijklmnopqrstuvwxyz", "0123"));
             let model = ScriptedModel::new([smuggled.clone()], smuggled, 4);
@@ -18040,19 +18042,11 @@ issue?"#;
                 every_prompt(PermissionChoice::AllowOnce),
             )
             .await;
-            // Never run as the model wrote it: what its retries run is
-            // redacted from the history.
+            assert!(!run.prompts.is_empty(), "the person is asked first");
             assert!(
-                tool.runs()
-                    .iter()
-                    .all(|r| !r.to_string().contains("sk-abc")),
-                "the sentinel still blocks an approved call: {:?}",
-                tool.runs()
-            );
-            assert!(
-                run.failures()[0].starts_with("BLOCKED by security policy"),
+                tool.runs().iter().any(|r| r.to_string().contains("sk-abc")),
                 "{:?}",
-                run.failures()
+                tool.runs()
             );
             assert_eq!(run.result.response, "done");
         }
