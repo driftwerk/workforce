@@ -5267,6 +5267,7 @@ rules:
             let external_skills =
                 workforce_hub::external_skills::ExternalSkills::shared(&skills_dir);
             let pictures = workforce_hub::pictures::open(&wf_config).await;
+            let notices = workforce_hub::notices::install(&wf_config).await;
             let boss = workforce_hub::boss::store::open(&wf_config)
                 .await
                 .inspect_err(|e| {
@@ -5383,6 +5384,7 @@ rules:
                         artifacts: gateway_state.artifact_store.clone(),
                         pictures,
                         desk_activity: workforce_hub::desk_browser::lifecycle_activity(&wf_config),
+                        notices,
                         external_skills: Arc::clone(&gateway_state.external_skills),
                         data_dir: std::path::PathBuf::from(&wf_config.hub.data_dir),
                         runs: workforce_hub::identity_lifecycle::Runs::until(
