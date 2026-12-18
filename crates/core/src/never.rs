@@ -154,7 +154,7 @@ impl WithoutYou {
             Self::Money => "the content guard: a connector write that pays, refunds or transfers",
             Self::OthersData => "identity lifecycle tools; a relayed delete",
             Self::OwnSecurity => {
-                "the content guard: identity files, its own config.toml, git hooks and the \
+                "the content guard: identity files, its own config.toml, git hooks and settings, the \
                  security setup tools; config_tool's human-only settings"
             }
             Self::CantBeUndone => "the computer gate's system, delete, page and sign-in asks",

@@ -109,6 +109,10 @@ pub struct BroadcastMessage {
     /// On a `turn_alive`, when the turn still running began.
     #[serde(skip_serializing)]
     pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// On a boss's own turn's `turn_alive`, the thread of the DM it answers
+    /// the person in.
+    #[serde(skip_serializing)]
+    pub thread: Option<String>,
 }
 
 /// The frame that closes a Desk turn's frames.
@@ -168,6 +172,7 @@ impl BroadcastMessage {
             progress: None,
             check_in: false,
             since: None,
+            thread: None,
         }
     }
 
@@ -243,6 +248,7 @@ impl BroadcastMessage {
             progress: None,
             check_in: false,
             since: None,
+            thread: None,
         }
     }
 
@@ -282,10 +288,16 @@ impl BroadcastMessage {
         .stamped(Some(&stamp))
     }
 
-    /// Build the frame saying `session_id`'s turn begun at `since` still runs.
-    pub fn turn_alive(session_id: impl Into<String>, since: chrono::DateTime<chrono::Utc>) -> Self {
+    /// Build the frame saying `session_id`'s turn begun at `since` still
+    /// runs, answering in `thread` of the DM when it names one.
+    pub fn turn_alive(
+        session_id: impl Into<String>,
+        since: chrono::DateTime<chrono::Utc>,
+        thread: Option<String>,
+    ) -> Self {
         Self {
             since: Some(since),
+            thread,
             ..Self::silent(session_id, TURN_ALIVE, String::new())
         }
     }

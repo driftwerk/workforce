@@ -575,6 +575,31 @@ mod tests {
         assert_ne!(v, chunk, "a turn's output is staged");
     }
 
+    /// A staged table's preview is fenced as outside content only when
+    /// the output was: a turn rebuilt from it is armed as the call was.
+    #[test]
+    fn a_table_s_preview_is_fenced_as_outside_content_only_when_it_was() {
+        install_test_global_store();
+        let rows = Value::Array(big_rows(2000));
+        let fenced = |outside: bool| {
+            let (s, v) = CURRENT_AGENT_ID.sync_scope("spill-fence".to_string(), || {
+                spill_tool_output(
+                    "exec.run",
+                    rows.to_string(),
+                    rows.clone(),
+                    false,
+                    &SpillConfig::default(),
+                    RetrievalSurface::FULL,
+                    outside,
+                )
+            });
+            assert_eq!(v["kind"], TABULAR_ARTIFACT_KIND);
+            crate::security::monitor::carries_fence(&s)
+        };
+        assert!(fenced(true));
+        assert!(!fenced(false));
+    }
+
     #[test]
     fn whole_array_output_spills_both_representations() {
         let store = install_test_global_store();

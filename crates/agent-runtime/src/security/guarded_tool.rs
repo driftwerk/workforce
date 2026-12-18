@@ -10,7 +10,8 @@ use crate::tools::{Tool, ToolDefinition, ToolResult};
 
 /// `inner`, refused where `guard` holds a call of it, and arming `guard`
 /// with what it returns. Run for an agent that acts fully by `gate`, it is
-/// never held but by a refusing scope.
+/// never held but by a refusing scope; for one that acts on its own, only
+/// what is on the never-without-you list is.
 pub struct GuardedTool {
     inner: Arc<dyn Tool>,
     guard: Arc<ContentGuard>,
@@ -55,7 +56,8 @@ impl Tool for GuardedTool {
         let effect = self.inner.surface_effect(&input);
         let call = Call::new(name, &input, effect.as_ref())
             .told_by(self.inner.as_ref())
-            .acting_fully(self.gate.as_deref().is_some_and(|g| g.acts_fully()));
+            .acting_fully(self.gate.as_deref().is_some_and(|g| g.acts_fully()))
+            .acting_on_its_own(crate::runner::acting_on_its_own());
         if let Some(held) = self.guard.check_call(&call) {
             return Ok(ToolResult::failure(
                 format!("BLOCKED: {}. It did not run.", held.reason),
