@@ -4326,7 +4326,8 @@ impl AgentRunner {
     ) -> Result<RunResult> {
         let prior_len = prior_messages.len();
         let mut messages = prior_messages;
-        let mut follow_through = FollowTurn::new(self.config.follow_through.as_ref(), &content);
+        let mut follow_through =
+            FollowTurn::new(self.config.follow_through.as_ref(), &messages, &content);
         messages.push(LlmMessage {
             role: Role::User,
             content,
@@ -5429,8 +5430,11 @@ impl AgentRunner {
     ) -> Result<RunResult> {
         let prior_len = prior_messages.len();
         let mut messages = prior_messages;
-        let mut follow_through =
-            FollowTurn::new(self.config.follow_through.as_ref(), &task_content);
+        let mut follow_through = FollowTurn::new(
+            self.config.follow_through.as_ref(),
+            &messages,
+            &task_content,
+        );
         messages.push(LlmMessage {
             role: Role::User,
             content: task_content,
@@ -18375,11 +18379,11 @@ issue?"#;
         impl FollowThrough for FirstStopsShort {
             async fn left_undone(
                 &self,
-                request: &str,
+                request: &[String],
                 answer: &str,
                 _: &[ToolInvocation],
             ) -> Option<String> {
-                assert_eq!(request, "build it and schedule it");
+                assert_eq!(request.first().unwrap(), "build it and schedule it");
                 let mut shown = self.shown.lock().unwrap();
                 shown.push(answer.to_string());
                 (shown.len() == 1).then(|| self.left.to_string())
@@ -18462,6 +18466,34 @@ issue?"#;
                 }
             }
             assert_eq!(superseded, 1);
+        }
+
+        #[tokio::test]
+        async fn a_go_ahead_after_the_request_is_held_to_that_request() {
+            let script = Script::new(vec![
+                Step::Edit("skill/src/lib.rs"),
+                Step::Answer("prototype built; not live yet"),
+                Step::Answer("live: runs at 08:00 and 16:00"),
+            ]);
+            let check = check();
+            let result = runner(&script, &check)
+                .run_with_history(
+                    "go ahead",
+                    vec![
+                        LlmMessage::user("build it and schedule it"),
+                        LlmMessage {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::Text {
+                                text: "researched; shall I build it?".into(),
+                            }],
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(result.response, "live: runs at 08:00 and 16:00");
+            assert_eq!(check.shown.lock().unwrap().len(), 1);
         }
 
         #[tokio::test]

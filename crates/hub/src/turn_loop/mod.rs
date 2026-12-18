@@ -2831,6 +2831,10 @@ pub(crate) fn follow_through(
     })
 }
 
+/// How long a turn about to answer waits on the follow-through check; one
+/// that does not answer in time lets the turn end as it would have.
+const FOLLOW_THROUGH_TIMEOUT_SECS: u64 = 10;
+
 /// Asks the agent's light model whether an answer leaves the request undone.
 struct LeftUndone {
     llm: Arc<dyn workforce_agent::llm::provider::LlmProvider>,
@@ -2844,13 +2848,13 @@ struct LeftUndone {
 impl workforce_agent::follow_through::FollowThrough for LeftUndone {
     async fn left_undone(
         &self,
-        request: &str,
+        request: &[String],
         answer: &str,
         calls: &[ToolInvocation],
     ) -> Option<String> {
         let prompt = crate::commitments::left_undone_prompt(request, answer, calls);
         let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(COMMITMENT_CHECK_TIMEOUT_SECS),
+            std::time::Duration::from_secs(FOLLOW_THROUGH_TIMEOUT_SECS),
             with_served_log(with_reasoning_suppressed(self.llm.create_message(
                 Some(crate::commitments::LEFT_UNDONE_SYSTEM),
                 &[LlmMessage::user(prompt)],
@@ -2883,7 +2887,7 @@ impl workforce_agent::follow_through::FollowThrough for LeftUndone {
                 None
             }
             Err(_) => {
-                tracing::warn!(target: "follow_through", agent = %self.agent, timeout_secs = COMMITMENT_CHECK_TIMEOUT_SECS, "follow-through check timed out");
+                tracing::warn!(target: "follow_through", agent = %self.agent, timeout_secs = FOLLOW_THROUGH_TIMEOUT_SECS, "follow-through check timed out");
                 None
             }
         }

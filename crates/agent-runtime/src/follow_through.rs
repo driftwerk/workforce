@@ -13,17 +13,19 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::llm::types::ContentBlock;
+use crate::llm::types::{ContentBlock, LlmMessage, Role};
 use crate::runner::ToolInvocation;
+use crate::turn_event::is_notice_block;
 
 /// Decides whether an answer stops short of the request it answers.
 #[async_trait]
 pub trait FollowThrough: Send + Sync {
-    /// What `answer` leaves undone of `request`, given the calls the turn
-    /// made; `None` when it does not stop short, or when that cannot be told.
+    /// What `answer` leaves undone of `request`, the text of the person's
+    /// latest messages oldest first, given the calls the turn made; `None`
+    /// when it does not stop short, or when that cannot be told.
     async fn left_undone(
         &self,
-        request: &str,
+        request: &[String],
         answer: &str,
         calls: &[ToolInvocation],
     ) -> Option<String>;
@@ -40,32 +42,55 @@ pub fn carry_on_note(left: &str) -> String {
     )
 }
 
+/// How many of the person's messages before this turn's a request is read
+/// from: a turn is often a bare "go ahead" to what was asked earlier.
+const EARLIER_MESSAGES: usize = 3;
+
 /// A turn's follow-through check, asked at most once.
 pub(crate) struct FollowTurn {
     check: Arc<dyn FollowThrough>,
-    request: String,
+    request: Vec<String>,
     asked: bool,
 }
 
+/// The person's words in `content`, block by block: never a notice the
+/// runner or the hub put there.
+fn said(content: &[ContentBlock]) -> Vec<String> {
+    content
+        .iter()
+        .filter(|block| !is_notice_block(block))
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 impl FollowTurn {
-    /// The check for a turn asked `task`; `None` when the agent runs none or
-    /// the task has no words to hold an answer to.
+    /// The check for a turn asked `task` after `earlier`; `None` when the
+    /// agent runs none or the task has no words to hold an answer to.
     pub(crate) fn new(
         check: Option<&Arc<dyn FollowThrough>>,
+        earlier: &[LlmMessage],
         task: &[ContentBlock],
     ) -> Option<Self> {
         let check = Arc::clone(check?);
-        let request = task
+        let now = said(task);
+        if now.is_empty() {
+            return None;
+        }
+        let mut before: Vec<Vec<String>> = earlier
             .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        (!request.trim().is_empty()).then_some(Self {
+            .rev()
+            .filter(|message| message.role == Role::User)
+            .map(|message| said(&message.content))
+            .filter(|words| !words.is_empty())
+            .take(EARLIER_MESSAGES)
+            .collect();
+        before.reverse();
+        Some(Self {
             check,
-            request,
+            request: before.into_iter().flatten().chain(now).collect(),
             asked: false,
         })
     }
@@ -98,17 +123,18 @@ mod tests {
     struct Says {
         left: Option<&'static str>,
         asked: AtomicUsize,
+        shown: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait]
     impl FollowThrough for Says {
         async fn left_undone(
             &self,
-            request: &str,
+            request: &[String],
             _: &str,
             _: &[ToolInvocation],
         ) -> Option<String> {
-            assert_eq!(request, "context\nbuild it and schedule it");
+            *self.shown.lock().unwrap() = request.to_vec();
             self.asked.fetch_add(1, Ordering::SeqCst);
             self.left.map(str::to_string)
         }
@@ -127,53 +153,86 @@ mod tests {
         }
     }
 
-    fn turn(left: Option<&'static str>) -> (Arc<Says>, FollowTurn) {
-        let says = Arc::new(Says {
+    fn text(text: &str) -> ContentBlock {
+        ContentBlock::Text { text: text.into() }
+    }
+
+    fn says(left: Option<&'static str>) -> Arc<Says> {
+        Arc::new(Says {
             left,
             asked: AtomicUsize::new(0),
-        });
+            shown: std::sync::Mutex::default(),
+        })
+    }
+
+    fn turn(says: &Arc<Says>, earlier: &[LlmMessage], task: &[ContentBlock]) -> Option<FollowTurn> {
         let check: Arc<dyn FollowThrough> = says.clone();
-        let task = [
-            ContentBlock::Text {
-                text: "context".into(),
-            },
-            ContentBlock::Text {
-                text: "build it and schedule it".into(),
-            },
-        ];
-        (says, FollowTurn::new(Some(&check), &task).unwrap())
+        FollowTurn::new(Some(&check), earlier, task)
     }
 
     #[tokio::test]
     async fn an_answer_that_stops_short_goes_back_once() {
-        let (says, mut turn) = turn(Some("the schedule is not saved"));
+        let says = says(Some("the schedule is not saved"));
+        let mut turn = turn(&says, &[], &[text("build it and schedule it")]).unwrap();
         let note = turn
             .note("built, not live yet", &[call()], true)
             .await
             .unwrap();
         assert!(note.contains("the schedule is not saved"));
-        assert!(note.contains("name that one blocker"));
+        assert!(note.contains("name that one"));
         assert_eq!(turn.note("still not live", &[call()], true).await, None);
         assert_eq!(says.asked.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
+    async fn a_bare_go_ahead_is_read_with_what_was_asked_before_it() {
+        let says = says(None);
+        let earlier = [
+            LlmMessage::user("an old question"),
+            LlmMessage::user("build a scan and run it twice daily"),
+            LlmMessage {
+                role: Role::Assistant,
+                content: vec![text("research done; shall I build it?")],
+            },
+            LlmMessage::user("yes"),
+            LlmMessage::user("and keep it small"),
+        ];
+        let mut turn = turn(
+            &says,
+            &earlier,
+            &[text("[SYSTEM CONTEXT] the hub's context"), text("go ahead")],
+        )
+        .unwrap();
+        turn.note("done", &[call()], true).await;
+        assert_eq!(
+            *says.shown.lock().unwrap(),
+            [
+                "build a scan and run it twice daily",
+                "yes",
+                "and keep it small",
+                "go ahead"
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_finished_answer_ends_the_turn() {
-        let (_, mut turn) = turn(None);
+        let says = says(None);
+        let mut turn = turn(&says, &[], &[text("build it")]).unwrap();
         assert_eq!(turn.note("live and scheduled", &[call()], true).await, None);
     }
 
     #[tokio::test]
     async fn nothing_is_asked_without_tools_used_a_round_left_or_words_to_judge() {
-        let (says, mut turn) = turn(Some("x"));
-        assert_eq!(turn.note("hello", &[], true).await, None);
-        assert_eq!(turn.note("hello", &[call()], false).await, None);
-        assert_eq!(turn.note("  ", &[call()], true).await, None);
+        let says = says(Some("x"));
+        let mut follow = turn(&says, &[], &[text("build it")]).unwrap();
+        assert_eq!(follow.note("hello", &[], true).await, None);
+        assert_eq!(follow.note("hello", &[call()], false).await, None);
+        assert_eq!(follow.note("  ", &[call()], true).await, None);
         assert_eq!(says.asked.load(Ordering::SeqCst), 0);
 
-        let check: Arc<dyn FollowThrough> = says;
-        let image_only = [ContentBlock::Text { text: " ".into() }];
-        assert!(FollowTurn::new(Some(&check), &image_only).is_none());
-        assert!(FollowTurn::new(None, &image_only).is_none());
+        let earlier = [LlmMessage::user("build it")];
+        assert!(turn(&says, &earlier, &[text(" ")]).is_none());
+        assert!(FollowTurn::new(None, &earlier, &[text("build it")]).is_none());
     }
 }

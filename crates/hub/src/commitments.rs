@@ -72,9 +72,10 @@ pub fn caveat_block(commitment: &str) -> String {
     )
 }
 
-/// Chars of the request given to the follow-through check: the person's
-/// words come last, after any context the hub put before them.
+/// Chars of the person's latest messages given to the follow-through check,
+/// the latest last, and of any one of them.
 const REQUEST_TAIL_CHARS: usize = 4_000;
+const MESSAGE_TAIL_CHARS: usize = 1_500;
 /// Cap on the echoed undone work in the note back to the agent.
 const LEFT_UNDONE_MAX_CHARS: usize = 300;
 
@@ -90,13 +91,19 @@ pub const LEFT_UNDONE_SYSTEM: &str = "You check whether an assistant's final mes
     give; a choice the request leaves open; access the assistant lacks and cannot get. NOT \
     stopping short: the work is done; the request asked only a question, for research or for a \
     plan; the message names such a blocker or asks the person such a question; the person \
-    asked to stop or to review first. Reply with ONLY JSON: \
+    asked to stop or to review first; the rest was handed this turn to a job or run that is \
+    doing it. Reply with ONLY JSON: \
     {\"left_undone\": \"<what is left to do, short>\"} when it stops short, else \
     {\"left_undone\": null}. No prose, no fences.";
 
-/// What the follow-through check is shown: the request's tail, each tool
-/// with how its calls went, and the answer's tail.
-pub fn left_undone_prompt(request: &str, answer: &str, calls: &[ToolInvocation]) -> String {
+/// What the follow-through check is shown: the person's latest messages,
+/// each tool with how its calls went, and the answer's tail.
+pub fn left_undone_prompt(request: &[String], answer: &str, calls: &[ToolInvocation]) -> String {
+    let request = request
+        .iter()
+        .map(|text| tail_chars(text, MESSAGE_TAIL_CHARS))
+        .collect::<Vec<_>>()
+        .join("\n---\n");
     let tools = calls
         .iter()
         .fold(Vec::<(&str, bool)>::new(), |mut seen, call| {
@@ -112,7 +119,7 @@ pub fn left_undone_prompt(request: &str, answer: &str, calls: &[ToolInvocation])
         .join(", ");
     format!(
         "REQUEST:\n{}\n\nTOOLS: {tools}\n\nFINAL MESSAGE:\n{}",
-        tail_chars(request, REQUEST_TAIL_CHARS),
+        tail_chars(&request, REQUEST_TAIL_CHARS),
         answer_tail(answer)
     )
 }
@@ -227,7 +234,10 @@ mod tests {
 
     #[test]
     fn the_follow_through_check_sees_the_request_tail_each_tool_once_and_the_answer() {
-        let request = format!("{}build it and schedule it twice daily", "x".repeat(5_000));
+        let request = [
+            "build it and schedule it twice daily".to_string(),
+            format!("{}go ahead", "x".repeat(5_000)),
+        ];
         let prompt = left_undone_prompt(
             &request,
             "The prototype is built; the watch isn't live yet.",
@@ -237,8 +247,9 @@ mod tests {
                 invocation("coding.session", false),
             ],
         );
-        assert!(prompt.contains("schedule it twice daily"));
-        assert!(!prompt.contains(&"x".repeat(REQUEST_TAIL_CHARS)));
+        assert!(prompt.starts_with("REQUEST:\nbuild it and schedule it twice daily\n---\n"));
+        assert!(prompt.contains("go ahead"));
+        assert!(!prompt.contains(&"x".repeat(MESSAGE_TAIL_CHARS)));
         assert!(prompt.contains("TOOLS: coding.session (ok), workflow (failed)\n"));
         assert!(prompt.ends_with("the watch isn't live yet."));
     }
