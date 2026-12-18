@@ -544,8 +544,8 @@ async fn asked(store: &dyn BossStore, c: &Conversation, id: &str, words: &str) -
         .unwrap();
     let given = store.pending(c.id, 40).await.unwrap();
     let given: Vec<Notice> = given.into_iter().filter(|n| n.seq == seq).collect();
-    asks::track(store, &c, &given).await.unwrap();
-    asks::track(store, &c, &given).await.unwrap();
+    asks::track(store, c, &given).await.unwrap();
+    asks::track(store, c, &given).await.unwrap();
     store
         .item(asks::ask_id(c.id, &format!("dm:{id}")))
         .await
