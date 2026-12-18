@@ -845,7 +845,11 @@ mod tests {
                 .map(|t| t.approver_id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(approvers(&kept), [person.clone()], "on the floor at once");
+        assert_eq!(
+            approvers(&kept),
+            std::slice::from_ref(&person),
+            "on the floor at once"
+        );
         assert!(approvers(&asked_first).is_empty());
     }
 
