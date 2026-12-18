@@ -13,6 +13,12 @@ use super::store::{BossStore, Conversation, Holder, NewNotice, NoticeKind, WorkI
 use super::{dm, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
+/// Whether a boss opens a channel on its own for the work it starts a
+/// session for (`boss.work_channels`): off until Desk shows channels and
+/// the hub routes their sessions' notices to them, weighs and limits them.
+/// Threads of the DM are children whatever it says.
+pub(crate) const WORK_CHANNELS: bool = false;
+
 /// What a conversation's ask of the person, the Desk item `item`, is
 /// charged as: its answer goes to the conversation that asked.
 pub(crate) fn ask_key(item: Uuid) -> String {
@@ -35,7 +41,7 @@ pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]
     for &about in abouts {
         let acting = match about.split_once(':') {
             Some(("session", on)) => {
-                charged(store, main, on.rsplit('/').next().unwrap_or(on)).await?
+                charged(store, main, on.rsplit_once('/').map_or(on, |(_, id)| id)).await?
             }
             Some(("ask", _)) => charged(store, main, about).await?,
             Some(("item", item)) => match item.parse() {
@@ -163,8 +169,9 @@ async fn child_on(
     bosses.store.ensure_child(id, main, item, anchor).await
 }
 
-/// Gives `child` its brief, once, and tells `main` it opened, once; wakes
-/// the child.
+/// Gives `child` its brief, once, and tells `main` once that it opened
+/// when it is a channel, a thread being the person's own doing; wakes the
+/// child.
 async fn begun(
     bosses: &Bosses,
     main: &Conversation,
@@ -192,17 +199,19 @@ async fn begun(
             })
             .await?;
     }
-    store
-        .record(&NewNotice {
-            conversation: main.id,
-            kind: NoticeKind::Channel,
-            source: "hub".into(),
-            about: Some(about(child.id)),
-            dedupe: format!("channel:{}:opened", child.id),
-            text: format!("Opened: {title}. It runs beside you as a conversation of its own."),
-            at,
-        })
-        .await?;
+    if child.child.as_ref().is_some_and(|c| c.item.is_some()) {
+        store
+            .record(&NewNotice {
+                conversation: main.id,
+                kind: NoticeKind::Channel,
+                source: "hub".into(),
+                about: Some(about(child.id)),
+                dedupe: format!("channel:{}:opened", child.id),
+                text: format!("Opened: {title}. It runs beside you as a conversation of its own."),
+                at,
+            })
+            .await?;
+    }
     bosses.bus.kick(child.id).await;
     Ok(())
 }
@@ -223,8 +232,8 @@ pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
     })
 }
 
-/// Why `c` may not act on `item`, which `holder` of its family acts on:
-/// only main acts on anything.
+/// Why `c` may not act on `item`, which another conversation of its family
+/// acts on: main acts on anything.
 pub(crate) async fn item_held(
     store: &dyn BossStore,
     c: &Conversation,

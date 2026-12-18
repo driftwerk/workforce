@@ -152,10 +152,14 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
             .unwrap(),
         thread
     );
+    assert!(
+        bosses.store.pending(main.id, 10).await.unwrap().is_empty(),
+        "main takes no turn for a thread the person opened"
+    );
     assert_eq!(
-        bosses.store.pending(main.id, 10).await.unwrap().len(),
+        bosses.store.pending(id, 10).await.unwrap().len(),
         1,
-        "main told once"
+        "briefed once"
     );
 }
 
