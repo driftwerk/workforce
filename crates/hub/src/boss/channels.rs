@@ -3,6 +3,7 @@
 //! conversation with its own turns, inbox and transcript, so none of them
 //! waits on another; its Desk view is the thread on a row of main's DM.
 
+use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_common::channels::desk::{dm_thread_channel, DeskMark, CONTEXT_LINES};
@@ -123,7 +124,7 @@ pub(crate) async fn open(
     let items = bosses.store.items(main.id, false).await?;
     let brief = [
         Some(work::read_whole(&items, item)),
-        earlier(sessions, main.id)?,
+        said(sessions, main.id, None, SeedScope::Main)?,
     ];
     begun(bosses, &child, brief).await?;
     Ok(child)
@@ -166,7 +167,7 @@ pub(crate) async fn thread(
         .store
         .ensure_child(session, main, None, anchor)
         .await?;
-    let brief = [None, earlier(sessions, main.id)?];
+    let brief = [None, said(sessions, main.id, None, SeedScope::Main)?];
     begun(bosses, &child, brief).await?;
     Ok(child)
 }
@@ -233,6 +234,8 @@ pub(crate) enum Event {
     Closed,
     /// Its turns keep failing.
     Failing,
+    /// It told main something with `crew.channel tell`, said whole.
+    Says,
 }
 
 impl Event {
@@ -242,6 +245,7 @@ impl Event {
             Self::Told => "told",
             Self::Closed => "closed",
             Self::Failing => "failing",
+            Self::Says => "tell_main",
         }
     }
 
@@ -251,12 +255,22 @@ impl Event {
             Self::Told => "told the person",
             Self::Closed => "closed its work",
             Self::Failing => "keeps failing",
+            Self::Says => "tells you",
+        }
+    }
+
+    /// How much of what it said main is given: all it told main, else the
+    /// first line.
+    fn shown(self, text: &str) -> String {
+        match self {
+            Self::Says => work::clip(text, SAYS_SHOWN),
+            _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         }
     }
 }
 
-/// Tells `child`'s main `event`, once for `key`, with the first line of
-/// `text`; main is woken for it.
+/// Tells `child`'s main `event`, once for `key`, with what of `text` it
+/// shows; main is woken for it.
 pub(crate) async fn tell_main(
     bosses: &Bosses,
     child: &Conversation,
@@ -269,7 +283,6 @@ pub(crate) async fn tell_main(
     }
     let store = bosses.store.as_ref();
     let name = name_of(store, child.id).await?;
-    let line = text.lines().next().unwrap_or_default();
     let notice = NewNotice {
         conversation: child.root(),
         kind: NoticeKind::Channel,
@@ -279,7 +292,7 @@ pub(crate) async fn tell_main(
         text: format!(
             "{name}, beside you, {}: {}",
             event.says(),
-            crate::boss::notices::quoted_own(&work::clip(line, LINE_SHOWN), &name)
+            crate::boss::notices::quoted_own(&event.shown(text), &name)
         ),
         at: store.now().await?,
     };
@@ -322,6 +335,8 @@ pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
 
 /// The most characters of a child's words its notice in main quotes.
 const LINE_SHOWN: usize = 200;
+/// The most characters of what a child tells main it is given.
+const SAYS_SHOWN: usize = 2000;
 
 /// The Channels block of a round of `main`: each of its children not
 /// archived, by name, and where it stands. `None` when it has none.
@@ -329,26 +344,41 @@ pub(crate) async fn index(store: &dyn BossStore, main: &Conversation) -> Result<
     if main.child.is_some() {
         return Ok(None);
     }
-    let children = store.children(main.id, false).await?;
+    listed(store, main.id, false).await
+}
+
+/// `main`'s children, the archived too when `archived`, a line each: its
+/// name, conversation, work and where it stands. `None` when it has none.
+pub(crate) async fn listed(
+    store: &dyn BossStore,
+    main: Uuid,
+    archived: bool,
+) -> Result<Option<String>> {
+    let children = store.children(main, archived).await?;
     let mut lines = Vec::with_capacity(children.len());
     for c in &children {
         let tally = store.tally(c.id).await?;
         let stands = match (c.child.as_ref().map(|c| c.state), c.pause.as_ref()) {
-            (Some(ChannelState::Done), _) => "done".to_string(),
+            (Some(ChannelState::Archived), _) => "archived".to_string(),
+            (Some(ChannelState::Done), _) => "done".into(),
             (_, Some(p)) => format!("paused ({})", p.why.as_str()),
             _ if tally.given > 0 => "working".into(),
             _ if tally.pending > 0 => format!("{} new for it", tally.pending),
             _ => "idle".into(),
         };
+        let work = match c.child.as_ref().and_then(|c| c.item) {
+            Some(item) => format!(", item {}", work::handle(item)),
+            None => String::new(),
+        };
         lines.push(format!(
-            "- {} (conversation {}): {stands}",
+            "- {} (channel {}{work}): {stands}",
             name_of(store, c.id).await?,
             c.id
         ));
     }
     Ok((!lines.is_empty()).then(|| {
         format!(
-            "[Your channels, each a conversation of its own beside you]\n{}",
+            "[Your channels, each a conversation of its own beside you, named to crew.channel by its channel id]\n{}",
             lines.join("\n")
         )
     }))
@@ -370,6 +400,10 @@ pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
     })
 }
 
+/// What a child refused for what another acts on is told to do instead.
+const ASK_MAIN: &str =
+    "tell main with crew.channel tell, which can hand it to you or tell the one acting on it.";
+
 /// Why `c` may not act on `item`, which `holder` of its family acts on:
 /// only main acts on anything.
 pub(crate) async fn item_held(
@@ -382,7 +416,7 @@ pub(crate) async fn item_held(
         false => {
             let holder = name_of(store, item.held_by.unwrap_or(c.root())).await?;
             Ok(Some(format!(
-                "Not changed: {holder} acts on “{}”; tell it there.",
+                "Not changed: {holder} acts on “{}”; {ASK_MAIN}",
                 item.title
             )))
         }
@@ -408,7 +442,7 @@ pub(crate) async fn session_held(
     match holder == c.id {
         true => Ok(None),
         false => Ok(Some(format!(
-            "Not done: {} acts on that session; tell it there.",
+            "Not done: {} acts on that session; {ASK_MAIN}",
             name_of(store, holder).await?
         ))),
     }
@@ -436,10 +470,16 @@ fn anchor_row(anchor: &str, child: &Conversation, title: &str) -> SessionMessage
     }
 }
 
-/// The last lines said between the person and the boss in the DM of
-/// conversation `main`, as a child is given them to orient by.
-fn earlier(sessions: &dyn SessionStore, main: Uuid) -> Result<Option<String>> {
-    let Some(dm) = sessions.get(&main.to_string())? else {
+/// What the person and the boss said lately in the conversation kept in
+/// `session`, since `since` when given, as a block headed as `scope` says:
+/// what a child is briefed with of main, and what `crew.channel read` gives.
+pub(crate) fn said(
+    sessions: &dyn SessionStore,
+    session: Uuid,
+    since: Option<DateTime<Utc>>,
+    scope: SeedScope,
+) -> Result<Option<String>> {
+    let Some(dm) = sessions.get(&session.to_string())? else {
         return Ok(None);
     };
     let said: Vec<&SessionMessage> = dm
@@ -451,17 +491,19 @@ fn earlier(sessions: &dyn SessionStore, main: Uuid) -> Result<Option<String>> {
                 .is_none_or(|d| !d.is_aside() && !d.is_shown_only())
         })
         .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+        .filter(|m| since.is_none_or(|since| m.timestamp > since))
         .collect();
     let last = &said[said.len().saturating_sub(CONTEXT_LINES)..];
     Ok(render(
         last.iter().map(|m| SeedLine {
-            who: match m.role {
-                MessageRole::User => "the person",
+            who: match (&m.role, scope) {
+                (MessageRole::User, _) => "the person",
+                (_, SeedScope::Beside) => "the boss there",
                 _ => "you",
             },
             text: &m.content,
         }),
-        SeedScope::Main,
+        scope,
     ))
 }
 
@@ -490,8 +532,11 @@ fn told(title: Option<&str>) -> String {
         Some(title) => format!("the channel for “{title}”, a conversation of its own beside your main one with the person. Post here about this work"),
         None => "a thread of your DM with the person, a conversation of its own beside your main one. Answer here about what the thread is on".into(),
     };
-    format!("You are {place}; your main conversation and the person's other channels go on at the same time.")
+    format!("You are {place}; your main conversation and the person's other channels go on at the same time. What spans other work belongs to main: tell it with crew.channel tell.")
 }
 
 #[cfg(test)]
 mod tests;
+mod tool;
+
+pub(crate) use tool::{ChannelTool, NAME};

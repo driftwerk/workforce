@@ -544,6 +544,37 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "SELECT 1 FROM conversations m JOIN conversations t ON t.parent = m.id \
+             WHERE t.id = $1 FOR UPDATE OF m",
+            &[&thread],
+        )
+        .await?;
+        let promoted = tx
+            .query_opt(
+                &format!(
+                    "UPDATE conversations c SET item = $2 \
+                     WHERE c.id = $1 AND c.parent IS NOT NULL AND c.item IS NULL \
+                       AND c.channel_state = 'open' \
+                       AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = $2 \
+                           AND w.conversation = c.parent AND w.parent IS NULL AND {OPEN_ITEM}) \
+                       AND NOT EXISTS (SELECT 1 FROM conversations o \
+                           WHERE o.parent = c.parent AND o.item = $2) \
+                     RETURNING *"
+                ),
+                &[&thread, &item],
+            )
+            .await?
+            .as_ref()
+            .map(conversation_of)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(promoted)
+    }
+
     async fn set_channel_state(
         &self,
         id: Uuid,

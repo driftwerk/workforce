@@ -629,6 +629,10 @@ pub trait BossStore: Send + Sync {
     /// `parent`'s children, oldest first: those archived too when
     /// `archived`.
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
+    /// Makes the open thread `thread` the channel for `item`, an open piece
+    /// of work at the top of its main's list that has no channel yet: the
+    /// thread as it is now, or `None` when it can't be.
+    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>>;
     /// Moves the child `id` to `state`, from when it is done or archived
     /// first: the child as it is now, or `None` when there is no such child.
     async fn set_channel_state(

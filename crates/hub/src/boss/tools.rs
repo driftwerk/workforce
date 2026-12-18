@@ -1,8 +1,8 @@
-//! The tools of a boss that runs as one conversation (DW-868 §5.1): sixteen,
-//! registered for the boss alone and bound to its scope. Each is written
-//! once over the crew; what it may do is weighed at each call by the level
-//! table ([`allowed`]), and every answer is said in its result, so nothing
-//! it sends is dropped unseen (§5.2).
+//! The tools of a boss that runs as one conversation (DW-868 §5.1):
+//! seventeen, registered for the boss alone and bound to its scope. Each is
+//! written once over the crew; what it may do is weighed at each call by
+//! the level table ([`allowed`]), and every answer is said in its result,
+//! so nothing it sends is dropped unseen (§5.2).
 
 pub mod allowed;
 
@@ -27,8 +27,8 @@ use crate::desk_crew::CrewHub;
 /// answer is told back there.
 pub(crate) const CONVERSATION: &str = "conversation";
 
-/// The sixteen tools' names.
-pub const NAMES: [&str; 16] = [
+/// The seventeen tools' names.
+pub const NAMES: [&str; 17] = [
     "crew.sessions",
     "crew.read",
     "crew.start",
@@ -39,6 +39,7 @@ pub const NAMES: [&str; 16] = [
     "crew.ticket_edit",
     "crew.watch",
     super::work::NAME,
+    super::channels::NAME,
     "crew.ask_person",
     "crew.tell_person",
     "crew.react",
@@ -60,6 +61,11 @@ pub fn for_boss(
         .map(|&name| -> Arc<dyn Tool> {
             match name {
                 super::work::NAME => Arc::new(WorkTool::new(store.clone(), agent)),
+                super::channels::NAME => Arc::new(super::channels::ChannelTool::new(
+                    crew,
+                    store.clone(),
+                    agent,
+                )),
                 _ => Arc::new(BossTool {
                     name,
                     crew: Arc::downgrade(crew),

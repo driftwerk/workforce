@@ -307,6 +307,36 @@ impl BossStore for MemoryBossStore {
         }))
     }
 
+    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>> {
+        let mut rows = self.rows.lock();
+        let Some(parent) = rows
+            .conversations
+            .get(&thread)
+            .and_then(|c| c.child.as_ref())
+            .filter(|c| c.item.is_none() && c.state == ChannelState::Open)
+            .map(|c| c.parent)
+        else {
+            return Ok(None);
+        };
+        let top = rows
+            .items
+            .get(&item)
+            .is_some_and(|i| i.conversation == parent && i.parent.is_none() && i.state.is_open());
+        let taken = rows.conversations.values().any(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|c| c.parent == parent && c.item == Some(item))
+        });
+        if !top || taken {
+            return Ok(None);
+        }
+        let c = rows.conversation(thread)?;
+        if let Some(child) = c.child.as_mut() {
+            child.item = Some(item);
+        }
+        Ok(Some(c.clone()))
+    }
+
     async fn set_channel_state(
         &self,
         id: Uuid,

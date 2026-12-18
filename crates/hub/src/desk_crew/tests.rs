@@ -2406,6 +2406,7 @@ mod inside;
 mod close_asked;
 mod closing;
 mod conversing;
+mod conversing_channels;
 mod conversing_machines;
 mod conversing_slack;
 

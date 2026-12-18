@@ -2222,6 +2222,61 @@ pub(super) async fn children(store: &dyn BossStore) {
     assert_eq!(store.conversation(theirs.id).await.unwrap(), None);
 }
 
+pub(super) async fn promotions(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let goal = store
+        .add_item(&item(main.id, "Billing export", 0))
+        .await
+        .unwrap();
+    let task = store
+        .add_item(&WorkItem {
+            parent: Some(goal.id),
+            ..item(main.id, "CSV writer", 0)
+        })
+        .await
+        .unwrap();
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    let other = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-2")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.promote(thread.id, task.id).await.unwrap(),
+        None,
+        "only work at the top of the list"
+    );
+    assert_eq!(
+        store.promote(main.id, goal.id).await.unwrap(),
+        None,
+        "only a thread"
+    );
+    let channel = store.promote(thread.id, goal.id).await.unwrap().unwrap();
+    assert_eq!(channel.child.as_ref().and_then(|c| c.item), Some(goal.id));
+    assert_eq!(channel.key, thread.key, "it keeps its place");
+    assert_eq!(
+        store.promote(other.id, goal.id).await.unwrap(),
+        None,
+        "one channel per piece of work"
+    );
+    assert_eq!(
+        store.promote(thread.id, goal.id).await.unwrap(),
+        None,
+        "a channel already"
+    );
+    assert_eq!(
+        store
+            .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-3")
+            .await
+            .unwrap()
+            .id,
+        thread.id
+    );
+}
+
 pub(super) async fn families(store: &dyn BossStore) {
     let person = unique("kingsley");
     let to = unique("sam");
@@ -2439,6 +2494,7 @@ mod memory {
         owing_roundups,
         children,
         families,
+        promotions,
         charges
     );
 
@@ -2547,6 +2603,7 @@ mod postgres {
         owing_roundups,
         children,
         families,
+        promotions,
         charges
     );
 

@@ -19,6 +19,7 @@ pub(crate) enum SeedScope {
     Call,
     Conversation,
     Main,
+    Beside,
 }
 
 impl SeedScope {
@@ -30,6 +31,7 @@ impl SeedScope {
             Self::Call => "## Earlier in this call",
             Self::Conversation => "## Earlier in this conversation",
             Self::Main => "## Earlier in your main conversation with the person",
+            Self::Beside => "## Lately in that conversation beside yours",
         }
     }
 }

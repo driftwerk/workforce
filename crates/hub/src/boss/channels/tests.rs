@@ -100,8 +100,9 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
     let index = index(store, &main).await.unwrap().unwrap();
     assert!(
         index.contains(&format!(
-            "- #Billing export (conversation {}): 1 new for it",
-            channel.id
+            "- #Billing export (channel {}, item {}): 1 new for it",
+            channel.id,
+            work::handle(goal.id)
         )),
         "{index}"
     );
@@ -253,11 +254,13 @@ async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
     assert_eq!(item_held(store, &main, &docs).await.unwrap(), None);
     assert_eq!(
         item_held(store, &thread, &billing).await.unwrap(),
-        Some("Not changed: #Billing export acts on “Billing export”; tell it there.".into())
+        Some(format!(
+            "Not changed: #Billing export acts on “Billing export”; {ASK_MAIN}"
+        ))
     );
     assert_eq!(
         item_held(store, &channel, &docs).await.unwrap(),
-        Some("Not changed: main acts on “Docs”; tell it there.".into())
+        Some(format!("Not changed: main acts on “Docs”; {ASK_MAIN}"))
     );
 
     let session = session.to_string();
@@ -265,13 +268,15 @@ async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
     assert_eq!(session_held(store, &main, &session).await.unwrap(), None);
     assert_eq!(
         session_held(store, &thread, &session).await.unwrap(),
-        Some("Not done: #Billing export acts on that session; tell it there.".into())
+        Some(format!(
+            "Not done: #Billing export acts on that session; {ASK_MAIN}"
+        ))
     );
     assert_eq!(
         session_held(store, &channel, &Uuid::new_v4().to_string())
             .await
             .unwrap(),
-        Some("Not done: main acts on that session; tell it there.".into()),
+        Some(format!("Not done: main acts on that session; {ASK_MAIN}")),
         "a session with no charge is main's"
     );
     assert_eq!(

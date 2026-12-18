@@ -26,7 +26,7 @@ const TELL: &str = "crew.tell_person";
 const SPEAKS: [&str; 3] = [TELL, "crew.ask_person", "crew.react"];
 /// The tools that keep the boss's own books, which a turn may call after it
 /// has spoken without leaving the person anything more to hear.
-const KEEPS: [&str; 2] = [super::work::NAME, "crew.watch"];
+const KEEPS: [&str; 3] = [super::work::NAME, super::channels::NAME, "crew.watch"];
 
 /// A turn of a boss's conversation: its id, and whether it was given the
 /// person's own words, at its start or in a follow-up it took.
