@@ -29,9 +29,16 @@ static READ: LazyLock<Mutex<HashMap<String, (String, Asks)>>> = LazyLock::new(De
 /// What `service`'s agent asks about first, as its latest saved settings
 /// say on this hub.
 pub async fn asks(service: &AgentService) -> Asks {
+    let store = crate::serve::shared_workflow_store(&service.config).await;
+    asks_in(service, store.as_deref()).await
+}
+
+/// What `service`'s agent asks about first, as `store`'s history says, or
+/// its file on a hub that keeps none.
+async fn asks_in(service: &AgentService, store: Option<&WorkflowStore>) -> Asks {
     let hub = service.config.sentinel.asks;
-    match crate::serve::shared_workflow_store(&service.config).await {
-        Some(store) => saved(&store, service.agent_id.as_str(), hub).await,
+    match store {
+        Some(store) => saved(store, service.agent_id.as_str(), hub).await,
         None => on_this_hub(service, hub),
     }
 }
@@ -42,19 +49,21 @@ pub async fn on_its_own(service: &AgentService) -> bool {
 }
 
 /// What agent `id` asks about first as its latest recorded config.toml
-/// says, on a hub whose default is `hub`. History that can't be read asks
-/// first.
+/// says, on a hub whose default is `hub`. History that can't be read keeps
+/// the answer last read, or asks first.
 pub(crate) async fn saved(store: &WorkflowStore, id: &str, hub: Asks) -> Asks {
+    let unread = |e: eyre::Report| {
+        let last = READ.lock().get(id).map(|(_, asks)| *asks);
+        tracing::warn!(agent_id = id, error = %format!("{e:#}"), kept = ?last, "Could not read config.toml's history; the agent keeps what it last read, or asks first");
+        last.unwrap_or(Asks::Risky)
+    };
     let hash = match store
         .latest_revision_hash(KIND_AGENT_CONFIG, id, None)
         .await
     {
         Ok(Some(hash)) => hash,
         Ok(None) => return hub,
-        Err(e) => {
-            tracing::warn!(agent_id = id, error = %format!("{e:#}"), "Could not read config.toml's history; the agent asks first");
-            return Asks::Risky;
-        }
+        Err(e) => return unread(e),
     };
     let key = format!("{hash}:{}", hub.as_str());
     if let Some(asks) = READ
@@ -68,13 +77,21 @@ pub(crate) async fn saved(store: &WorkflowStore, id: &str, hub: Asks) -> Asks {
     let asks = match store.revision_content(KIND_AGENT_CONFIG, &hash).await {
         Ok(Some(body)) => of_config(&body, hub),
         Ok(None) => hub,
-        Err(e) => {
-            tracing::warn!(agent_id = id, error = %format!("{e:#}"), "Could not read config.toml's latest revision; the agent asks first");
-            return Asks::Risky;
-        }
+        Err(e) => return unread(e),
     };
     READ.lock().insert(id.to_string(), (key, asks));
     asks
+}
+
+/// Whether saving `body` as `service`'s config.toml, kept in `store`,
+/// would change what its agent asks about first: what only a person's save
+/// does.
+pub(crate) async fn changed_by(
+    service: &AgentService,
+    store: Option<&WorkflowStore>,
+    body: &str,
+) -> bool {
+    of_config(body, service.config.sentinel.asks) != asks_in(service, store).await
 }
 
 /// What `service`'s agent asks about first as its config.toml reads on a
@@ -124,7 +141,8 @@ mod tests {
 
     /// Two replicas share one Postgres: what the owner saves on one is what
     /// the other's next turn reads, and a write to the file that isn't a
-    /// save (by hand, or the agent's own) changes nothing.
+    /// save (by hand, or the agent's own) changes nothing, nor does the
+    /// agent's own save of a file carrying it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_flip_on_one_replica_is_read_on_the_other_and_only_a_save_flips_it() {
         workforce_postgres::test_support::with_test_pool(
@@ -155,6 +173,28 @@ mod tests {
                     saved(&other, &id, Asks::Dangerous).await,
                     Asks::Risky,
                     "a write that isn't a save changes nothing"
+                );
+                let one = std::sync::Arc::new(one);
+                let tool = crate::config_tool::ConfigTool::new(
+                    std::sync::Arc::clone(&service),
+                    Some(std::sync::Arc::clone(&one)),
+                );
+                let set = workforce_agent::tools::Tool::execute(
+                    &tool,
+                    serde_json::json!({ "action": "set", "key": "llm.max_rounds", "value": 9 }),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    set.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("sentinel is human-only")),
+                    "{set:?}"
+                );
+                assert_eq!(
+                    saved(&other, &id, Asks::Dangerous).await,
+                    Asks::Risky,
+                    "the agent's own save doesn't carry the write in"
                 );
 
                 save(&service, &one, "[llm]\nmax_rounds = 9\n").await;
