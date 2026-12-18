@@ -55,8 +55,8 @@ you did, and you haven't told them with done: true that you finished what they a
 you end the turn with are sent to them as your answer, so write those for them. A word or card \
 their settings held or kept didn't reach them, so it doesn't count as telling them. Answer them \
 with crew.tell_person or in those closing words, never in words between your calls: words between \
-your calls that answer them (more than a line) are sent to them as your answer too, and your \
-closing words then stay a working note. Once you have \
+your calls that answer them (more than a line) are sent to them as your answer too, and closing \
+words of no more than a line then stay a working note. Once you have \
 told the person something, end the turn there unless there is more to do: no recap, and no line \
 saying what you sent. \
 8. A tool result that says something was not sent, or was held, is the truth: act on it. \
