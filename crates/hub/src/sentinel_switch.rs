@@ -111,10 +111,15 @@ fn still_asked_by(service: &AgentService) -> Vec<StillAsked> {
     policy.chain(rules).collect()
 }
 
-/// Whether `person` may flip `service`'s switch: its owner, a member of the
-/// team that owns it, or an admin.
+/// The audit actor of a flip by the hub's own token, which names no person.
+const TOKEN_ACTOR: &str = "rest:owner-token";
+
+/// Whether `by` may flip `service`'s switch: its owner, a member of the team
+/// that owns it, or an admin.
 pub fn may_flip(service: &AgentService, by: &By<'_>) -> bool {
-    let person = by.person;
+    let Some(person) = by.person else {
+        return by.admin;
+    };
     by.admin
         || crate::authz::is_admin(service, person)
         || match service.effective_owner() {
@@ -131,10 +136,10 @@ pub fn may_flip(service: &AgentService, by: &By<'_>) -> bool {
 /// Who flips the switch, and where from.
 #[derive(Debug, Clone, Copy)]
 pub struct By<'a> {
-    /// Their identity id.
-    pub person: &'a str,
+    /// Their identity id; none for the hub's own token.
+    pub person: Option<&'a str>,
     /// Whether the way they came in already makes them an admin (an admin's
-    /// token); an admin's identity is one too.
+    /// token, the hub's own); an admin's identity is one too.
     pub admin: bool,
     /// `web` or `slack`.
     pub via: &'static str,
@@ -164,7 +169,7 @@ pub async fn flip(
         agent,
         store,
         &body,
-        EditContext::new(via, Some(person)),
+        EditContext::new(via, person),
         |now| now.unwrap_or_default() == current,
     )
     .await
@@ -172,7 +177,7 @@ pub async fn flip(
     let detail = serde_json::json!({ "from": was, "to": asks, "via": via }).to_string();
     let (telemetry, person, agent) = (
         std::sync::Arc::clone(&service.telemetry_store),
-        person.to_string(),
+        person.unwrap_or(TOKEN_ACTOR).to_string(),
         agent.to_string(),
     );
     let kept = tokio::task::spawn_blocking(move || {
@@ -251,7 +256,7 @@ mod tests {
 
     fn by(person: &str, via: &'static str) -> By<'_> {
         By {
-            person,
+            person: Some(person),
             admin: false,
             via,
         }

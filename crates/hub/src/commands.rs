@@ -856,7 +856,7 @@ async fn execute_asks(service: &AgentService, person: &str, args: Option<&str>) 
             ),
         };
     let by = By {
-        person,
+        person: Some(person),
         admin: false,
         via: "slack",
     };

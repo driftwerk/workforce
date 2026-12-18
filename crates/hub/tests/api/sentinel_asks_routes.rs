@@ -1,5 +1,6 @@
 //! `GET`/`PUT /api/agents/{id}/sentinel-asks`: its owner and admins see and
-//! flip whether the agent acts on its own; anyone else finds no agent.
+//! flip whether the agent acts on its own, as does the hub's own token;
+//! anyone else finds no agent.
 
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use workforce_hub::gateway::router;
 use workforce_hub::serve::AgentService;
 use workforce_identity::types::{Identity, IdentityRole};
 
-use crate::support::{send, token_for, Gateway};
+use crate::support::{send, token_for, Gateway, GATEWAY_TOKEN};
 
 const PATH: &str = "/api/agents/scout/sentinel-asks";
 
@@ -102,6 +103,17 @@ async fn its_owner_and_an_admin_see_and_flip_it_and_no_one_else_does() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, shown) = fx.call(Method::GET, &owner, None).await;
     assert_eq!(shown["asks"], "dangerous");
+
+    let (status, _) = fx
+        .call(Method::PUT, GATEWAY_TOKEN, Some(json!({"asks": "risky"})))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "the hub's own token flips it"
+    );
+    let (_, shown) = fx.call(Method::GET, &owner, None).await;
+    assert_eq!(shown["asks"], "risky");
 
     let (status, _) = fx
         .call(Method::PUT, &owner, Some(json!({"asks": "sometimes"})))

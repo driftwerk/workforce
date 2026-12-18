@@ -35,7 +35,8 @@ pub async fn get_sentinel_asks(
 }
 
 /// `PUT /api/agents/{id}/sentinel-asks` with `{asks}`: 204 for its owner or
-/// an admin, 403 for a person who can see it but may not change it.
+/// an admin (the hub's own token too), 403 for a caller who can see it but
+/// may not change it.
 pub async fn put_sentinel_asks(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
@@ -45,12 +46,8 @@ pub async fn put_sentinel_asks(
 ) -> Result<StatusCode, Rejection> {
     let (service, caller) =
         authorise_agent_reader(&state, &headers, query.token.as_deref(), &id).await?;
-    let person = caller
-        .identity_id
-        .as_deref()
-        .ok_or_else(|| err(StatusCode::FORBIDDEN, &Unflipped::NotYours.to_string()))?;
     let by = By {
-        person,
+        person: caller.identity_id.as_deref(),
         admin: caller.is_admin,
         via: "web",
     };
