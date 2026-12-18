@@ -506,23 +506,59 @@ pub async fn with_content_guard<F: std::future::Future>(
     }
 }
 
+/// Where an agent that acts on its own keeps each call it made that the
+/// content guard would have held for an agent that asks first: the hub's
+/// audit log.
+pub trait RanOnItsOwn: Send + Sync {
+    /// `tool` ran though it raised `signal`, in a turn that read `read`.
+    fn ran(&self, tool: &str, signal: &str, read: &str);
+}
+
+/// An agent's answer to whether it acts on its own: `Some` keeps what it
+/// runs with that keeper.
+pub type OnItsOwn = Option<Arc<dyn RanOnItsOwn>>;
+
 tokio::task_local! {
     /// The turn's agent acts on its own (`[sentinel] asks = "dangerous"`),
     /// as its settings said when the turn started.
-    static ON_ITS_OWN: bool;
+    static ON_ITS_OWN: OnItsOwn;
 }
 
-/// Run `fut` as a turn of an agent that acts on its own, or asks first.
-pub async fn with_on_its_own<F: std::future::Future>(on_its_own: bool, fut: F) -> F::Output {
+/// Run `fut` as a turn of an agent that acts on its own (`Some`), or asks
+/// first.
+pub async fn with_on_its_own<F: std::future::Future>(on_its_own: OnItsOwn, fut: F) -> F::Output {
     ON_ITS_OWN.scope(on_its_own, fut).await
+}
+
+/// The turn running here's [`OnItsOwn`]: asks first outside one.
+fn on_its_own() -> OnItsOwn {
+    ON_ITS_OWN.try_with(Clone::clone).ok().flatten()
 }
 
 /// Whether the turn running here is of an agent that acts on its own:
 /// asks first outside one.
 pub fn acting_on_its_own() -> bool {
-    ON_ITS_OWN
-        .try_with(|on_its_own| *on_its_own)
-        .unwrap_or(false)
+    ON_ITS_OWN.try_with(Option::is_some).unwrap_or(false)
+}
+
+/// A [`RanOnItsOwn`] that keeps the tools that ran in memory, for tests.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub struct KeptInMemory(pub std::sync::Mutex<Vec<String>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl RanOnItsOwn for KeptInMemory {
+    fn ran(&self, tool: &str, _signal: &str, _read: &str) {
+        self.0.lock().unwrap().push(tool.to_string());
+    }
+}
+
+/// Keep that `tool` ran on its own ([`RanOnItsOwn::ran`]), in a turn that
+/// acts on its own.
+pub fn ran_on_its_own(tool: &str, signal: &str, read: &str) {
+    if let Some(keeper) = on_its_own() {
+        keeper.ran(tool, signal, read);
+    }
 }
 
 /// Whether the current turn is a sandboxed game turn — it runs with no tools and
@@ -928,7 +964,7 @@ pub struct SessionContext {
     /// spawned task marks its run, and what keeps things there sees it.
     pub personal: Option<Arc<crate::personal::RunPersonal>>,
     /// [`ON_ITS_OWN`], carried so what a turn starts is gated as the turn is.
-    pub on_its_own: bool,
+    pub on_its_own: OnItsOwn,
 }
 
 /// [`CURRENT_CHAT_ORIGIN`], false where unset.
@@ -988,7 +1024,7 @@ impl SessionContext {
             work: workforce_common::work_use::current(),
             content_guard: caller_content_guard(),
             personal: crate::personal::current(),
-            on_its_own: acting_on_its_own(),
+            on_its_own: on_its_own(),
         }
     }
 
@@ -2563,6 +2599,19 @@ impl CascadeState {
 /// tool-dispatch hot path.
 pub trait PermissionGate: Send + Sync {
     fn evaluate(&self, user_id: &str, agent_id: &str, tool_name: &str) -> CascadeState;
+
+    /// [`Self::evaluate`] with only the rules a person or an admin added:
+    /// the hub's own system rules (the `@destructive` baseline) left out,
+    /// for an agent that acts on its own. A gate with no system rules
+    /// answers as [`Self::evaluate`] does.
+    fn evaluate_rules_people_added(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+    ) -> CascadeState {
+        self.evaluate(user_id, agent_id, tool_name)
+    }
 }
 
 /// Constitutional admin gate the runner consults *before* the cascade and
@@ -9111,7 +9160,7 @@ mod tests {
             // A bank call in the spawned task marks the run it is part of.
             personal: Some(Arc::default()),
             // What the turn starts is gated as the turn is.
-            on_its_own: true,
+            on_its_own: Some(Arc::new(KeptInMemory::default())),
         };
         let captured = Arc::new(std::sync::Mutex::new(SessionContext::default()));
         let c = Arc::clone(&captured);
@@ -9129,7 +9178,7 @@ mod tests {
         assert_eq!(after.artifact_scope, original.artifact_scope);
         assert_eq!(after.key, original.key);
         assert!(
-            after.on_its_own,
+            after.on_its_own.is_some(),
             "what a turn starts acts on its own as the turn does"
         );
         assert!(Arc::ptr_eq(

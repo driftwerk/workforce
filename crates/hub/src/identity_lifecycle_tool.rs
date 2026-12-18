@@ -17,7 +17,8 @@ use eyre::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_agent::tools::{Tool, ToolResult};
+use workforce_agent::tools::{Requirement, Tool, ToolResult};
+use workforce_core::never::WithoutYou;
 
 use crate::identity_lifecycle::{
     Actor, DeletePlan, Item, Launched, Lifecycle, LifecycleError, Request,
@@ -267,6 +268,10 @@ impl Tool for IdentityLifecycleTool {
              so a person approves every call"
                 .to_string(),
         )
+    }
+
+    fn approval_requirement_kind(&self, _input: &Value) -> Requirement {
+        Requirement::Never(WithoutYou::OthersData)
     }
 
     fn approval_summary(&self, input: &Value) -> Option<String> {

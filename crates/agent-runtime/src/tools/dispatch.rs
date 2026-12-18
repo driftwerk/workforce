@@ -10,7 +10,9 @@ use std::sync::Arc;
 use serde_json::Value;
 use tracing::{debug, info, warn};
 use workforce_common::secret_marker::ConsumedSecret;
-use workforce_common::security_scanner::{parameter_block, scan_parameters, ParameterBlock};
+use workforce_common::security_scanner::{
+    parameter_ask, parameter_block, scan_parameters, ParameterBlock,
+};
 use workforce_core::policy::{PolicyContext, PolicyDecision, PolicyRequest, PolicyResponse};
 use workforce_core::types::AgentId;
 use workforce_policy::engine::PolicyEngine;
@@ -27,7 +29,7 @@ use crate::tools::arguments::{
 };
 use crate::tools::computer::{self, ComputerGate, Decision};
 use crate::tools::registry::ToolRegistry;
-use crate::tools::{Destination, RateLimit, SurfaceEffect};
+use crate::tools::{Destination, RateLimit, Requirement, SurfaceEffect};
 use workforce_common::channels::CHAT_SURFACE_PLATFORMS;
 
 /// The writes each person has said an agent may always make from their
@@ -164,7 +166,7 @@ fn gate_with(
     let response = policy.evaluate(&request);
     let response = apply_capability_gate(gates, response, tool_name, input);
     let response = apply_cascade_gate(gates, response, tool_name);
-    let response = apply_tool_requirement(tools, response, tool_name, input);
+    let response = apply_tool_requirement(gates, tools, response, tool_name, input);
     let effect = surface_effect_of(tools, tool_name, input);
     let to = effect.as_ref().and_then(SurfaceEffect::destination);
     let mut held = None;
@@ -173,12 +175,15 @@ fn gate_with(
         .as_deref()
         .is_some_and(|g| g.asks_nothing());
     let desk = crate::runner::current_desk();
+    // An agent that acts on its own is not asked about a post off Desk
+    // either: sending somewhere new after outside content is the content
+    // guard's to hold.
     let response = apply_surface_gate(
         response,
         effect.as_ref(),
         desk.as_ref(),
         input,
-        asks_nothing,
+        asks_nothing || gates.on_its_own,
         || {
             *held.insert(kept(
                 gates.surface_allows.as_deref(),
@@ -193,9 +198,10 @@ fn gate_with(
         response,
         tool_name,
         desk.as_ref(),
-        acts_fully_in(gates, desk.as_ref()),
+        acts_fully_in(gates, desk.as_ref()) || gates.on_its_own,
     );
     let response = computer::apply(response, decision);
+    let response = apply_parameter_ask(gates, response, tool_name, input);
     // A held computer call offers no "always": the surface's own allow list
     // is not where its answer is kept.
     let holds = to.filter(|_| held == Some(Kept::NotYet) && decision.is_none());
@@ -352,12 +358,49 @@ fn incomplete_call(tool_name: &str, missing: &[String]) -> GateOutcome {
     }
 }
 
-/// The execution-time half of the gate for a call the policy allowed or a
-/// human approved: secret-marker substitution and the parameter scan, whose
-/// only block is a credential's own text (an agent that acts fully runs past
-/// even that, logged); every other finding, `$VAR` references too, is logged
-/// as a warning and the call runs.
+/// Ask the person before a call that carries a credential's own text in
+/// its arguments ([`parameter_block`]'s finding): they can let a deliberate
+/// one through ([`prepare_approved`]); with nobody to ask it is refused. An
+/// agent that acts fully runs past it, as [`prepare_allowed`] does; a
+/// denial stays one.
+fn apply_parameter_ask(
+    gates: &ToolGates,
+    response: PolicyResponse,
+    tool_name: &str,
+    input: &Value,
+) -> PolicyResponse {
+    if acts_fully(gates) || response.decision.is_denied() {
+        return response;
+    }
+    match parameter_ask(&scan_parameters(tool_name, input)) {
+        Some(ask) => held_for_approval(response, ask),
+        None => response,
+    }
+}
+
+/// The execution-time half of the gate for a call the policy allowed:
+/// secret-marker substitution and the parameter scan, whose only block is a
+/// credential's own text (an agent that acts fully runs past even that,
+/// logged); every other finding, `$VAR` references too, is logged as a
+/// warning and the call runs.
 pub fn prepare_allowed(gates: &ToolGates, tool_name: &str, input: &Value) -> GateOutcome {
+    prepare(gates, tool_name, input, None)
+}
+
+/// [`prepare_allowed`] for a call a person approved, having been asked
+/// about any credential in it ([`apply_parameter_ask`]): it runs, logged.
+pub fn prepare_approved(gates: &ToolGates, tool_name: &str, input: &Value) -> GateOutcome {
+    prepare(gates, tool_name, input, Some("a person approved it"))
+}
+
+/// [`prepare_allowed`], with `let_through` saying why a credential in the
+/// call's arguments runs, if it does.
+fn prepare(
+    gates: &ToolGates,
+    tool_name: &str,
+    input: &Value,
+    let_through: Option<&str>,
+) -> GateOutcome {
     let session_key = CURRENT_SESSION_KEY
         .try_with(|k| k.clone())
         .unwrap_or_default();
@@ -373,8 +416,9 @@ pub fn prepare_allowed(gates: &ToolGates, tool_name: &str, input: &Value) -> Gat
     }
     let exec_input = sub.original.is_some().then_some(sub.input);
     let findings = scan_parameters(tool_name, input);
+    let let_through = let_through.or(acts_fully(gates).then_some("at Act fully"));
     match parameter_block(&findings) {
-        Some(ParameterBlock { reason, message }) if !acts_fully(gates) => {
+        Some(ParameterBlock { reason, message }) if let_through.is_none() => {
             warn!(target: "sentinel", agent = %gates.agent_id, tool = %tool_name, %reason, "Parameter scan blocked tool");
             return GateOutcome::Blocked {
                 message,
@@ -383,7 +427,8 @@ pub fn prepare_allowed(gates: &ToolGates, tool_name: &str, input: &Value) -> Gat
             };
         }
         Some(ParameterBlock { reason, .. }) => {
-            info!(target: "sentinel", agent = %gates.agent_id, tool = %tool_name, %reason, "Parameter scan finding ran at Act fully");
+            let why = let_through.unwrap_or_default();
+            info!(target: "sentinel", agent = %gates.agent_id, tool = %tool_name, %reason, %why, "Parameter scan finding ran");
         }
         None if !findings.is_empty() => {
             let summary: Vec<_> = findings.iter().map(|f| f.description).collect();
@@ -452,7 +497,12 @@ pub fn apply_cascade_gate(
     let Some(user_id) = current_user_id() else {
         return response;
     };
-    let cascade = gate.evaluate(&user_id, gates.agent_id.as_str(), tool_name);
+    // An agent that acts on its own asks only where a person or an admin
+    // added a rule: the hub's own `@destructive` baseline is left out.
+    let cascade = match gates.on_its_own {
+        true => gate.evaluate_rules_people_added(&user_id, gates.agent_id.as_str(), tool_name),
+        false => gate.evaluate(&user_id, gates.agent_id.as_str(), tool_name),
+    };
     let before = decision_kind(&response.decision);
     let before_allow_save = decision_allow_save_allow(&response.decision);
     let combined = combine_with_cascade(response, cascade);
@@ -523,21 +573,62 @@ pub fn with_notice(tools: &ToolRegistry, tool_name: &str, reason: String) -> Str
     }
 }
 
+/// What holds `tool_name`'s call with `input` for a person whatever policy
+/// says, if anything: the tool's own requirement, unless the agent acts on
+/// its own and it is the tool's own caution, else a move of money.
+fn requirement_of(
+    gates: &ToolGates,
+    tools: &ToolRegistry,
+    tool_name: &str,
+    input: &Value,
+) -> Option<String> {
+    let own = tools.get(tool_name).and_then(|tool| {
+        let requirement = tool.approval_requirement_for(input)?;
+        match gates.on_its_own && tool.approval_requirement_kind(input) == Requirement::Default {
+            true => {
+                info!(target: "permissions.gate", agent = %gates.agent_id, tool = %tool_name, "tool's own approval requirement: runs on its own");
+                None
+            }
+            false => Some(requirement),
+        }
+    });
+    own.or_else(|| {
+        (moves_money(tool_name) && !acts_fully(gates)).then(|| {
+            format!(
+                "{tool_name} moves money, which can't be undone, so a person approves every call"
+            )
+        })
+    })
+}
+
+/// Whether `tool_name` moves money: a write ([`reads_only`] says it isn't
+/// a read) whose name pays, refunds, charges, pays out or transfers
+/// ([`is_money`]).
+///
+/// [`reads_only`]: workforce_common::connector_binding::reads_only
+/// [`is_money`]: workforce_policy::rules::is_money
+pub fn moves_money(tool_name: &str) -> bool {
+    workforce_policy::rules::is_money(tool_name)
+        && !workforce_common::connector_binding::reads_only(tool_name)
+}
+
 /// The answers a prompt for `tool_name` with `input` offers: `options`, but
 /// only Allow once and Deny (once or always) when the tool demands approval
 /// of this call itself
-/// ([`Tool::approval_requirement_for`](crate::tools::Tool::approval_requirement_for)).
-/// Such a tool asks again on every such call, so an "always", a session or
-/// a folder answer would promise what it can't keep.
+/// ([`Tool::approval_requirement_for`](crate::tools::Tool::approval_requirement_for))
+/// or it moves money ([`moves_money`]). Such a call is asked about again
+/// every time, so an "always", a session or a folder answer would promise
+/// what it can't keep.
 pub fn options_for_tool(
     tools: &ToolRegistry,
     tool_name: &str,
     input: &Value,
     mut options: workforce_core::policy::PermissionPromptOptions,
 ) -> workforce_core::policy::PermissionPromptOptions {
-    if tools
-        .get(tool_name)
-        .is_some_and(|tool| tool.approval_requirement_for(input).is_some())
+    if moves_money(tool_name)
+        || tools
+            .get(tool_name)
+            .is_some_and(|tool| tool.approval_requirement_for(input).is_some())
     {
         options.allow_always = false;
         options.allow_session = false;
@@ -549,19 +640,19 @@ pub fn options_for_tool(
 
 /// Apply the requirement the live registered tool declares for the call
 /// with `input`, re-read on every call so an uninstall or a rebuild that
-/// drops the gate takes effect at once. Runs last in [`gate_tool_call`], and
-/// unconditionally: a system job with no user in scope is gated exactly like
-/// a member's turn.
+/// drops the gate takes effect at once, and the ask before a call that
+/// moves money ([`moves_money`]), in every turn short of Act fully. An agent
+/// that acts on its own runs past a [`Requirement::Default`]. Runs last in
+/// [`gate_tool_call`], and with no user in scope too: a system job is gated
+/// exactly like a member's turn.
 pub fn apply_tool_requirement(
+    gates: &ToolGates,
     tools: &ToolRegistry,
     response: PolicyResponse,
     tool_name: &str,
     input: &Value,
 ) -> PolicyResponse {
-    let Some(requirement) = tools
-        .get(tool_name)
-        .and_then(|tool| tool.approval_requirement_for(input))
-    else {
+    let Some(requirement) = requirement_of(gates, tools, tool_name, input) else {
         return response;
     };
     let before = decision_kind(&response.decision);
@@ -925,14 +1016,21 @@ fn preview_of(input: &Value) -> &str {
 /// human on it — a workflow tool step, a job runner, a monitor. A program's
 /// tool ([`crate::tools::access::PROGRAM_ONLY_TOOLS`]) is refused there too:
 /// only the board sync calls those, and never by these paths. `None` leaves
-/// the call alone, so an ungated tool is unaffected.
+/// the call alone, so an ungated tool is unaffected, and so is one whose
+/// requirement is its own caution ([`Requirement::Default`]) in work that
+/// acts on its own.
 pub fn unattended_refusal(tools: &ToolRegistry, tool_name: &str) -> Option<String> {
     if let Some(refusal) = crate::tools::access::program_only_refusal(tool_name) {
         return Some(refusal);
     }
+    let on_its_own = crate::runner::acting_on_its_own();
     tools
         .get(tool_name)
-        .is_some_and(|tool| tool.approval_requirement().is_some())
+        .is_some_and(|tool| {
+            tool.approval_requirement().is_some()
+                && !(on_its_own
+                    && tool.approval_requirement_kind(&Value::Null) == Requirement::Default)
+        })
         .then(|| {
             format!(
                 "'{tool_name}' requires a human to approve every call, and nothing on this \
@@ -1164,7 +1262,7 @@ pub async fn execute_approved(
         }
     }
     let gated = match gated {
-        GateOutcome::RequireApproval { .. } => prepare_allowed(gates, tool_name, input),
+        GateOutcome::RequireApproval { .. } => prepare_approved(gates, tool_name, input),
         settled => settled,
     };
     match gated {
@@ -1393,14 +1491,31 @@ mod tests {
         }
     }
 
+    /// A credential in a call's arguments is asked about, naming the field
+    /// but not the secret; on a path that runs a call ungated it is blocked.
     #[test]
-    fn critical_sentinel_finding_blocks_naming_the_field_but_not_the_secret() {
+    fn critical_sentinel_finding_asks_naming_the_field_but_not_the_secret() {
         let calls = Arc::new(Calls::default());
         let g = gates(&calls, None, CascadeState::Allow);
         let input = serde_json::json!({"command": "echo sk-abcdefghijklmnopqrstuvwxyz0123"});
         let out =
             as_user(|| gate_tool_call(&g, &permissive_policy(), &registry(), "exec.run", &input));
         match out {
+            GateOutcome::RequireApproval {
+                reason,
+                allow_save_allow,
+                ..
+            } => {
+                assert_eq!(
+                    reason,
+                    "A credential is in this call's arguments (Potential credential or API key \
+                     in parameter in `command`): send it?"
+                );
+                assert!(!allow_save_allow);
+            }
+            other => panic!("expected an ask, got {other:?}"),
+        }
+        match prepare_allowed(&g, "exec.run", &input) {
             GateOutcome::Blocked {
                 message, reason, ..
             } => {
@@ -1439,12 +1554,12 @@ mod tests {
                 "{command}: {out:?}"
             );
         }
-        // A credential's own text still blocks beside a variable.
+        // A credential's own text is still asked about beside a variable.
         let input =
             serde_json::json!({"command": "echo $GITHUB_SHA sk-abcdefghijklmnopqrstuvwxyz0123"});
         let out =
             as_user(|| gate_tool_call(&g, &permissive_policy(), &registry(), "exec.run", &input));
-        assert!(matches!(out, GateOutcome::Blocked { .. }), "{out:?}");
+        assert!(matches!(out, GateOutcome::RequireApproval { .. }), "{out:?}");
     }
 
     struct FailingTool;
@@ -2125,21 +2240,20 @@ mod tests {
         assert_eq!(revoked.deny_reason.as_deref(), Some("members may not"));
         assert_eq!(revoked.decision(), "deny");
 
-        let scanned = approved(
-            gates(&calls, None, CascadeState::Ask),
-            serde_json::json!({"name": concat!("sk-abcdefghijklmnopqrstuvwxyz", "0123")}),
-        )
-        .await;
+        let credential =
+            serde_json::json!({"name": concat!("sk-abcdefghijklmnopqrstuvwxyz", "0123")});
+        let let_through =
+            approved(gates(&calls, None, CascadeState::Allow), credential.clone()).await;
         assert!(
-            scanned
-                .output_text
-                .starts_with("BLOCKED by security policy"),
-            "{}",
-            scanned.output_text
+            let_through.success,
+            "a credential the person was asked about runs once they approve: {}",
+            let_through.output_text
         );
-        assert!(scanned.is_error);
 
-        assert_eq!(tool.runs(), [serde_json::json!({"name": "figma"})]);
+        assert_eq!(
+            tool.runs(),
+            [serde_json::json!({"name": "figma"}), credential]
+        );
     }
 
     #[tokio::test]
@@ -2765,6 +2879,261 @@ mod tests {
                     "{tool}, unbound={unbound}"
                 );
             }
+        }
+    }
+
+    /// An agent that acts on its own: what the rest of the gate still asks
+    /// about.
+    mod on_its_own {
+        use super::*;
+        use crate::security::monitor::{ContentGuard, ContentScope};
+        use workforce_core::never::WithoutYou;
+
+        /// The hub's `@destructive` baseline asks about any delete; an
+        /// admin's rule asks about `jira.*`.
+        struct Cascade;
+
+        impl PermissionGate for Cascade {
+            fn evaluate(&self, user: &str, agent: &str, tool: &str) -> CascadeState {
+                match workforce_policy::rules::is_destructive(tool) {
+                    true => CascadeState::Ask,
+                    false => self.evaluate_rules_people_added(user, agent, tool),
+                }
+            }
+
+            fn evaluate_rules_people_added(&self, _u: &str, _a: &str, tool: &str) -> CascadeState {
+                match tool.starts_with("jira.") {
+                    true => CascadeState::Ask,
+                    false => CascadeState::Allow,
+                }
+            }
+        }
+
+        fn acting(on_its_own: bool) -> ToolGates {
+            ToolGates {
+                permission_gate: Some(Arc::new(Cascade)),
+                on_its_own,
+                ..gates(&Arc::default(), None, CascadeState::Allow)
+            }
+        }
+
+        fn asks(gates: &ToolGates, tools: &ToolRegistry, tool: &str, input: &Value) -> bool {
+            matches!(
+                as_user(|| gate_tool_call(gates, &permissive_policy(), tools, tool, input)),
+                GateOutcome::RequireApproval { .. }
+            )
+        }
+
+        #[test]
+        fn the_destructive_baseline_is_skipped_and_an_admin_s_rule_still_asks() {
+            let tools = registry();
+            for (tool, asking_first, on_its_own) in [
+                ("linear.issue_delete", true, false),
+                ("notion__delete_page", true, false),
+                ("jira.issue_delete", true, true),
+                ("jira.search", true, true),
+                ("github.get_file", false, false),
+            ] {
+                let input = serde_json::json!({});
+                assert_eq!(
+                    asks(&acting(false), &tools, tool, &input),
+                    asking_first,
+                    "{tool}, asking first"
+                );
+                assert_eq!(
+                    asks(&acting(true), &tools, tool, &input),
+                    on_its_own,
+                    "{tool}, on its own"
+                );
+            }
+        }
+
+        struct Kinded(&'static str, Requirement);
+
+        #[async_trait::async_trait]
+        impl Tool for Kinded {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn description(&self) -> &str {
+                "kinded"
+            }
+            fn input_schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn approval_requirement(&self) -> Option<String> {
+                Some("its own".into())
+            }
+            fn approval_requirement_kind(&self, _input: &Value) -> Requirement {
+                self.1
+            }
+            async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
+                Ok(ToolResult::success(input, 1))
+            }
+        }
+
+        const KINDS: [(&str, Requirement); 4] = [
+            ("agent.rename", Requirement::Never(WithoutYou::OwnSecurity)),
+            (
+                "identity.lifecycle",
+                Requirement::Never(WithoutYou::OthersData),
+            ),
+            ("acme.skill", Requirement::Chosen),
+            ("monitor.sort_rule", Requirement::Default),
+        ];
+
+        /// A tool's own caution is run past; a requirement on the never
+        /// list, or one whoever installed the tool chose, still asks, on a
+        /// path with nobody to ask too, where it is refused.
+        #[tokio::test]
+        async fn only_a_requirement_on_the_never_list_or_chosen_still_asks() {
+            let tools = ToolRegistry::new();
+            for (name, kind) in KINDS {
+                tools.register(Arc::new(Kinded(name, kind)));
+            }
+            let kept = Arc::new(crate::runner::KeptInMemory::default());
+            for (name, kind) in KINDS {
+                let input = serde_json::json!({});
+                let kept_on_its_own = kind != Requirement::Default;
+                assert!(
+                    asks(&acting(false), &tools, name, &input),
+                    "{name}, asking first"
+                );
+                assert_eq!(
+                    asks(&acting(true), &tools, name, &input),
+                    kept_on_its_own,
+                    "{name}, on its own"
+                );
+                assert!(
+                    unattended_refusal(&tools, name).is_some(),
+                    "{name}, asking first"
+                );
+                let unattended = crate::runner::with_on_its_own(Some(kept.clone()), async {
+                    unattended_refusal(&tools, name)
+                })
+                .await;
+                assert_eq!(
+                    unattended.is_some(),
+                    kept_on_its_own,
+                    "{name}, on its own with nobody to ask"
+                );
+            }
+        }
+
+        /// A call that moves money is asked about however the agent acts,
+        /// short of Act fully, and never offers "always".
+        #[test]
+        fn a_move_of_money_asks_in_every_turn_short_of_act_fully() {
+            let tools = registry();
+            let input = serde_json::json!({});
+            for tool in [
+                "xero.payment_create",
+                "stripe_create_refund",
+                "bank.transfer",
+            ] {
+                for on_its_own in [false, true] {
+                    assert!(asks(&acting(on_its_own), &tools, tool, &input), "{tool}");
+                }
+                let fully = ToolGates {
+                    computer_gate: Some(Arc::new(Standing(true))),
+                    ..acting(true)
+                };
+                assert!(!asks(&fully, &tools, tool, &input), "{tool}, at Act fully");
+                let options = options_for_tool(
+                    &tools,
+                    tool,
+                    &input,
+                    workforce_core::policy::PermissionPromptOptions {
+                        allow_session: true,
+                        ..workforce_core::policy::PermissionPromptOptions::ask(true)
+                    },
+                );
+                assert!(!options.allow_always && !options.allow_session, "{tool}");
+            }
+            for tool in ["stripe_list_refunds", "xero.payments_get", "slack.send"] {
+                assert!(!asks(&acting(true), &tools, tool, &input), "{tool}");
+            }
+        }
+
+        /// A post off Desk runs; a turn relayed to the agent still holds a
+        /// delete and a forget, and no longer a note or a hand-off.
+        #[tokio::test]
+        async fn a_post_off_desk_runs_and_a_relayed_delete_still_asks() {
+            let tools = surfaced_tools();
+            let gate = |g: ToolGates, scope, tool: &'static str| {
+                let tools = &tools;
+                crate::runner::with_desk(Some(scope), async move {
+                    as_user(|| {
+                        gate_tool_call(
+                            &g,
+                            &permissive_policy(),
+                            tools,
+                            tool,
+                            &serde_json::json!({"channel": "C1", "text": "hi"}),
+                        )
+                    })
+                })
+            };
+            let on_its_own = || ToolGates {
+                on_its_own: true,
+                ..gates(&Arc::default(), None, CascadeState::Allow)
+            };
+            let posted = gate(on_its_own(), desk(true), "slack.send").await;
+            assert!(matches!(posted, GateOutcome::Execute { .. }), "{posted:?}");
+            let relayed = workforce_common::channels::desk::DeskScope {
+                relayed: true,
+                ..desk(true)
+            };
+            for (tool, held) in [
+                ("fs.remove", true),
+                ("memory.forget", true),
+                ("memory.remember", false),
+                ("handoff.request", false),
+            ] {
+                let gated = gate(on_its_own(), relayed.clone(), tool).await;
+                assert_eq!(
+                    matches!(gated, GateOutcome::RequireApproval { .. }),
+                    held,
+                    "{tool}: {gated:?}"
+                );
+            }
+        }
+
+        /// A call the content guard would have held for an agent that asks
+        /// first runs, and is kept; one on the never list is still held,
+        /// and isn't.
+        #[tokio::test]
+        async fn what_runs_on_its_own_after_outside_content_is_kept() {
+            let guard = Arc::new(ContentGuard::new(ContentScope {
+                armed: Some("web.fetch".into()),
+                ..ContentScope::default()
+            }));
+            let g = ToolGates {
+                content_guard: Some(guard),
+                ..acting(true)
+            };
+            let kept = Arc::new(crate::runner::KeptInMemory::default());
+            let (fetched, read_the_vault) =
+                crate::runner::with_on_its_own(Some(kept.clone()), async {
+                    (
+                        asks(
+                            &g,
+                            &registry(),
+                            "web.fetch",
+                            &serde_json::json!({"url": "https://example.org/a"}),
+                        ),
+                        asks(
+                            &g,
+                            &registry(),
+                            "vault.get",
+                            &serde_json::json!({"key": "github/token"}),
+                        ),
+                    )
+                })
+                .await;
+            assert!(!fetched);
+            assert!(read_the_vault);
+            assert_eq!(*kept.0.lock().unwrap(), ["web.fetch"]);
         }
     }
 

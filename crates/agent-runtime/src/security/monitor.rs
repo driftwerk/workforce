@@ -1195,22 +1195,25 @@ impl ContentGuard {
             .on_its_own
             .then(|| signal.never_without_you(call, &self.scope))
             .flatten();
+        let on_its_own = "Call made after outside content, on its own";
         let made = match (signal.tier(), call.acts_fully && !refused) {
             (Tier::Recorded, _) => Some("Call made after outside content"),
             (Tier::Held, true) => Some("Call made after outside content, at Act fully"),
-            (Tier::Held, false) if call.on_its_own && never.is_none() => {
-                Some("Call made after outside content, on its own")
-            }
+            (Tier::Held, false) if call.on_its_own && never.is_none() => Some(on_its_own),
             (Tier::Held, false) => None,
         };
         if let Some(made) = made {
+            let described = signal.description();
             info!(
                 target: "sentinel.monitor",
                 tool = %call.tool,
-                signal = %signal.description(),
+                signal = %described,
                 read = %armed,
                 "{made}"
             );
+            if made == on_its_own {
+                crate::runner::ran_on_its_own(call.tool, &described, &armed);
+            }
             return None;
         }
         warn!(
