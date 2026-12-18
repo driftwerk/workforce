@@ -2288,6 +2288,7 @@ pub(super) async fn charges(store: &dyn BossStore) {
         store
             .save_item(&WorkItem {
                 title: "Billing export v2".into(),
+                held_by: Some(channel.id),
                 ..goal.clone()
             })
             .await
@@ -2299,6 +2300,11 @@ pub(super) async fn charges(store: &dyn BossStore) {
         held_by(store, goal.id).await,
         Some(channel.id),
         "a save never moves who acts on it"
+    );
+    assert_eq!(
+        store.save_item(&goal).await.unwrap(),
+        None,
+        "nor goes through once another conversation took it meanwhile"
     );
 
     let ask = store

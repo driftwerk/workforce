@@ -115,6 +115,9 @@ pub(crate) trait Hands: Send + Sync {
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;
+    /// Opens a channel beside `c`, a main conversation, for each piece of
+    /// its work a session took up that has none yet.
+    async fn spread(&self, c: &Conversation);
     /// Compacts `c`'s context ahead of its next turn, now that it is idle,
     /// when it has grown enough to: apart from its turns, which run
     /// meanwhile as ever.
@@ -605,6 +608,9 @@ impl Runner {
     /// ([`work::asks::after_turn`]), and tells the person of each ask the
     /// boss stalled on, where they asked it.
     async fn carry_on(&self, c: &Conversation) {
+        if c.child.is_none() {
+            self.hands.spread(c).await;
+        }
         match work::asks::after_turn(self.bosses.store.as_ref(), c).await {
             Ok(stuck) => {
                 for ask in &stuck {

@@ -9,7 +9,7 @@ use workforce_common::channels::desk::{dm_thread_channel, DeskMark, CONTEXT_LINE
 use workforce_common::oversight::Oversight;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 
-use super::store::{BossStore, Conversation, NewNotice, NoticeKind, WorkItem};
+use super::store::{BossStore, Conversation, Holder, NewNotice, NoticeKind, WorkItem};
 use super::{dm, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
@@ -45,6 +45,29 @@ pub(crate) async fn open(
     ];
     begun(bosses, main, &child, &item.title, brief).await?;
     Ok(child)
+}
+
+/// Opens a channel beside `main` for each open piece of work at the top of
+/// its list that main acts on and that a session holds, or holds a part
+/// of: the work a boss starts a session for gets a channel of its own.
+pub(crate) async fn spread(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+) -> Result<()> {
+    let items = bosses.store.items(main.id, true).await?;
+    let taken_up = |top: &WorkItem| {
+        std::iter::once(top)
+            .chain(work::under(&items, top.id))
+            .any(|i| matches!(i.holder, Holder::Session(_)))
+    };
+    for top in items
+        .iter()
+        .filter(|i| i.parent.is_none() && i.held_by.is_none() && taken_up(i))
+    {
+        open(bosses, sessions, main, top).await?;
+    }
+    Ok(())
 }
 
 /// The thread of `main`'s DM on its row `anchor`, kept in the session
@@ -122,6 +145,66 @@ async fn begun(
         .await?;
     bosses.bus.kick(child.id).await;
     Ok(())
+}
+
+/// How a boss names the conversation `id` of its family: main, a channel
+/// by its work's title, or a thread.
+pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
+    let item = match store.conversation(id).await?.and_then(|c| c.child) {
+        None => return Ok("main".into()),
+        Some(child) => child.item,
+    };
+    Ok(match item {
+        Some(item) => store
+            .item(item)
+            .await?
+            .map_or_else(|| "a channel".into(), |i| format!("#{}", i.title)),
+        None => "a thread of your DM".into(),
+    })
+}
+
+/// Why `c` may not act on `item`, which `holder` of its family acts on:
+/// only main acts on anything.
+pub(crate) async fn item_held(
+    store: &dyn BossStore,
+    c: &Conversation,
+    item: &WorkItem,
+) -> Result<Option<String>> {
+    match c.child.is_none() || item.held_by == c.holds() {
+        true => Ok(None),
+        false => {
+            let holder = name_of(store, item.held_by.unwrap_or(c.root())).await?;
+            Ok(Some(format!(
+                "Not changed: {holder} acts on “{}”; tell it there.",
+                item.title
+            )))
+        }
+    }
+}
+
+/// Why `c` may not act on the crew session `session`: another of its
+/// family is charged with it, or main is, having no charge on it. Main
+/// acts on any.
+pub(crate) async fn session_held(
+    store: &dyn BossStore,
+    c: &Conversation,
+    session: &str,
+) -> Result<Option<String>> {
+    if c.child.is_none() {
+        return Ok(None);
+    }
+    let holder = store
+        .charged_to(session)
+        .await?
+        .filter(|charge| charge.root == c.root())
+        .map_or(c.root(), |charge| charge.conversation);
+    match holder == c.id {
+        true => Ok(None),
+        false => Ok(Some(format!(
+            "Not done: {} acts on that session; tell it there.",
+            name_of(store, holder).await?
+        ))),
+    }
 }
 
 /// What a notice about the child `child` is about.

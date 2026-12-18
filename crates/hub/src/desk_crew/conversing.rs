@@ -446,6 +446,16 @@ impl CrewHub {
             self.record_refused(b, &w, &refused).await;
             return Err(refused.into());
         }
+        if let Some(session) = input["session_id"].as_str() {
+            match crate::boss::channels::session_held(store, c, session).await {
+                Ok(None) => {}
+                Ok(Some(why)) => return Err(why),
+                Err(e) => {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "who acts on a session couldn't be read");
+                    return Err("Not done: Desk couldn't read who acts on that session; try again in a moment.".into());
+                }
+            }
+        }
         let o = &b.oversight;
         let done = match verdict(allowed(level, &o.act, o.work.style, &w.acting), w.rules.as_ref()) {
             Allowed::Refuse(why) => Err(Refused::other(why.into_owned())),
@@ -578,6 +588,15 @@ impl CrewHub {
             } => {
                 let by = self.by_at_level(self.conversing_by(b, prepared), &b.oversight);
                 let done = Box::pin(self.perform_conversing(&prepared.action, by, order)).await?;
+                if let (Some(started), Some(bosses)) = (done.started, self.bosses()) {
+                    let charged = bosses
+                        .store
+                        .charge(&started.to_string(), c.id, c.root())
+                        .await;
+                    if let Err(e) = charged {
+                        tracing::warn!(conversation = %c.id, session = %started, error = %format!("{e:#}"), "the session a boss started wasn't charged to its conversation");
+                    }
+                }
                 Ok(match (&prepared.action, done.line) {
                     (
                         Action::Nudge {

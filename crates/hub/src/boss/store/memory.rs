@@ -1035,7 +1035,7 @@ impl BossStore for MemoryBossStore {
         let Some(kept) = rows
             .items
             .get_mut(&item.id)
-            .filter(|i| i.conversation == item.conversation)
+            .filter(|i| i.conversation == item.conversation && i.held_by == item.held_by)
         else {
             return Ok(None);
         };

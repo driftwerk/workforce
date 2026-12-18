@@ -769,7 +769,9 @@ pub trait BossStore: Send + Sync {
     /// An item under another is acted on by whoever acts on its parent;
     /// one under none by the child it says, or its conversation.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
-    /// Saves `item`'s changes; `None` when there is no such item.
+    /// Saves `item`'s changes while the conversation acting on it is still
+    /// the one it says; `None` when there is no such item, or another
+    /// conversation of its family took it meanwhile.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
     /// The conversation's items, ordered by position, then age.
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>>;
