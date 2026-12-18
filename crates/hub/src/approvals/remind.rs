@@ -78,14 +78,18 @@ pub(crate) async fn remind_once(
     }
 }
 
-/// Whether it is the quiet hours of the person `svc`'s agent answers to.
+/// Whether it is the quiet hours of the person `svc`'s agent answers to,
+/// as Desk's cadence for them says; with no Desk, never.
 fn quiet(svc: &AgentService, now: DateTime<Utc>) -> bool {
-    let oversight = crate::sessions_only::oversight_of(&svc.workspace);
-    workforce_desk::update_cadence::quiet_now(
-        &oversight.updates.cadence,
-        now,
-        &svc.config.user_timezone(),
-    )
+    #[cfg(feature = "postgres")]
+    {
+        crate::desk_crew::for_service(svc).is_some_and(|crew| crew.needs_you_held(svc, now))
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (svc, now);
+        false
+    }
 }
 
 /// The ask's card in a Slack DM to each approver it hasn't reached in

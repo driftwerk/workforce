@@ -90,9 +90,7 @@ async fn finalise_expired(
             }
         }
     }
-    if kept != Some(Kept::Redo) {
-        launch_resume(registry, row, ApprovalOutcome::Expired, "the request").await;
-    }
+    launch_resume(registry, row, ApprovalOutcome::Expired, "the request").await;
 }
 
 /// On boot, rewrite DMs for rows resolved before the restart whose

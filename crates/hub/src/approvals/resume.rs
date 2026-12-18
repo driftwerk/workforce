@@ -51,13 +51,18 @@ pub async fn launch_resume(
         return;
     };
     let svc = &svc;
-    let declined = outcome == ApprovalOutcome::Expired
-        && svc
-            .pending_approval_store
-            .read()
-            .clone()
-            .and_then(|store| store.kept(&row.request_id).ok().flatten())
-            == Some(super::store::Kept::Reminded);
+    let kept = svc
+        .pending_approval_store
+        .read()
+        .clone()
+        .and_then(|store| store.kept(&row.request_id).ok().flatten());
+    // A declined ask offered again that isn't taken up: the turn that asked
+    // already finished without it and said so.
+    if kept == Some(super::store::Kept::Redo) && outcome != ApprovalOutcome::Approved {
+        return;
+    }
+    let declined =
+        outcome == ApprovalOutcome::Expired && kept == Some(super::store::Kept::Reminded);
     let directive = directive_for(row, outcome, resolver_display, declined);
     let channel_id = row.channel_id.clone().unwrap_or_default();
     // The thread its answer goes to, so what the turn says beside it (a
