@@ -2813,14 +2813,21 @@ pub(crate) async fn commitment_caveat_block(
     }
 }
 
-/// The follow-through check `[tools.follow_through]` gives a turn from
-/// `origin`; `None` when it is off.
+/// The follow-through check `[tools.follow_through]` gives a turn `user`
+/// takes in `session`: only one a person asked for, never a heartbeat,
+/// schedule or other automated turn, nor a boss conversation's, whose
+/// answers report on work others are still doing. `None` when it is off.
 pub(crate) fn follow_through(
     service: &AgentService,
-    origin: Origin,
+    user: &str,
+    session: &Session,
 ) -> Option<Arc<dyn workforce_agent::follow_through::FollowThrough>> {
     let config = &service.config.tools.follow_through;
-    config.enabled.then(|| {
+    let asked = !is_automated_source(user)
+        && !session.is_boss_conversation()
+        && !session.claims_desk_boss();
+    (config.enabled && asked).then(|| {
+        let origin = Origin::of_session_turn(user, session, session.is_voice_turn());
         Arc::new(LeftUndone {
             llm: Arc::clone(&service.llm),
             costs: Arc::clone(&service.cost_tracker),
@@ -3973,10 +3980,7 @@ pub(crate) async fn process_admitted(
         interactive: !is_automated_source(user),
         self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
         compile_gate: service.compile_gate(),
-        follow_through: follow_through(
-            service,
-            Origin::of_session_turn(user, &session, session.is_voice_turn()),
-        ),
+        follow_through: follow_through(service, user, &session),
     };
 
     let runner = runner_on(
@@ -5597,10 +5601,7 @@ pub(crate) async fn stream_admitted(
         interactive: !is_automated_source(user),
         self_serve,
         compile_gate: service.compile_gate(),
-        follow_through: follow_through(
-            service,
-            Origin::of_session_turn(user, &session, session.is_voice_turn()),
-        ),
+        follow_through: follow_through(service, user, &session),
     };
 
     let runner = runner_on(
