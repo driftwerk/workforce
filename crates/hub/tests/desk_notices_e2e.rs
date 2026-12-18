@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use workforce_common::session_postgres::PostgresSessionStore;
 use workforce_core::desk::Importance;
 use workforce_hub::notices::{Admitted, Limits, NewNotice, NAMED_KEY_HOLDS};
-use workforce_hub::serve::AgentService;
+use workforce_hub::serve::{AgentService, Compose};
 use workforce_hub::session_push::SessionPush;
 use workforce_identity::types::{Identity, IdentityRole};
 use workforce_postgres::test_support::with_test_pool;
@@ -104,7 +104,13 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
         gateway.state.broadcast_tx.clone(),
     ));
     let other = Identity::new("Other", IdentityRole::Member);
-    gateway.state.identity_store.create(&other).unwrap();
+    gateway
+        .state
+        .identity_store
+        .as_ref()
+        .expect("the gateway's identities")
+        .create(&other)
+        .unwrap();
     let (person, token, theirs) = (
         gateway.admin.id.to_string(),
         token_for(&gateway.admin),

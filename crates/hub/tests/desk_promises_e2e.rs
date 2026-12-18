@@ -21,7 +21,7 @@ use workforce_core::desk::Importance;
 use workforce_hub::notices::promises::poll::{GithubRead, JobSeen, Poller, Readers, Unread};
 use workforce_hub::notices::promises::{Condition, Tracker};
 use workforce_hub::notices::{Made, NewPromise, PromiseState};
-use workforce_hub::serve::AgentService;
+use workforce_hub::serve::{AgentService, Compose};
 use workforce_identity::types::{Identity, IdentityRole};
 use workforce_postgres::test_support::with_test_pool;
 
@@ -100,7 +100,13 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     let agent = scout.agent_id.as_str().to_string();
     let gateway = Gateway::new(vec![(agent.as_str(), Arc::clone(&scout))], None);
     let other = Identity::new("Other", IdentityRole::Member);
-    gateway.state.identity_store.create(&other).unwrap();
+    gateway
+        .state
+        .identity_store
+        .as_ref()
+        .expect("the gateway's identities")
+        .create(&other)
+        .unwrap();
     let (person, token, theirs) = (
         gateway.admin.id.to_string(),
         token_for(&gateway.admin),
