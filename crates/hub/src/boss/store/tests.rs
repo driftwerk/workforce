@@ -100,6 +100,7 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         created_at: now,
         updated_at: now,
         done_at: None,
+        held_by: None,
     }
 }
 
@@ -2221,6 +2222,10 @@ pub(super) async fn children(store: &dyn BossStore) {
     assert_eq!(store.conversation(theirs.id).await.unwrap(), None);
 }
 
+async fn held_by(store: &dyn BossStore, item: Uuid) -> Option<Uuid> {
+    store.item(item).await.unwrap().unwrap().held_by
+}
+
 pub(super) async fn charges(store: &dyn BossStore) {
     let person = unique("kingsley");
     let main = conversation(store, &person, "main").await;
@@ -2256,7 +2261,7 @@ pub(super) async fn charges(store: &dyn BossStore) {
     assert!(!store.hand(goal.id, other.id).await.unwrap(), "another family's");
     assert!(!store.hand(Uuid::new_v4(), channel.id).await.unwrap());
     assert!(store.hand(goal.id, channel.id).await.unwrap());
-    assert_eq!(store.holding(goal.id).await.unwrap(), Some(channel.id));
+    assert_eq!(held_by(store, goal.id).await, Some(channel.id));
     assert_eq!(
         store
             .charged_to(&session.to_string())
@@ -2275,7 +2280,7 @@ pub(super) async fn charges(store: &dyn BossStore) {
         .await
         .unwrap();
     assert_eq!(
-        store.holding(task.id).await.unwrap(),
+        held_by(store, task.id).await,
         Some(channel.id),
         "work under it is acted on where it is"
     );
@@ -2291,14 +2296,23 @@ pub(super) async fn charges(store: &dyn BossStore) {
         Some("Billing export v2".into())
     );
     assert_eq!(
-        store.holding(goal.id).await.unwrap(),
+        held_by(store, goal.id).await,
         Some(channel.id),
         "a save never moves who acts on it"
     );
 
+    let ask = store
+        .add_item(&WorkItem {
+            held_by: Some(channel.id),
+            ..item(main.id, "Asked in the channel", 2)
+        })
+        .await
+        .unwrap();
+    assert_eq!(ask.held_by, Some(channel.id), "added where it is acted on");
+
     assert!(store.hand(goal.id, main.id).await.unwrap());
-    assert_eq!(store.holding(goal.id).await.unwrap(), None);
-    assert_eq!(store.holding(task.id).await.unwrap(), None);
+    assert_eq!(held_by(store, goal.id).await, None);
+    assert_eq!(held_by(store, task.id).await, None);
     assert_eq!(
         store
             .charged_to(&session.to_string())

@@ -52,8 +52,6 @@ struct Rows {
     seq: i64,
     watches: BTreeMap<Uuid, Watch>,
     items: BTreeMap<Uuid, WorkItem>,
-    /// The child acting on each item a child acts on.
-    held_by: HashMap<Uuid, Uuid>,
     charges: HashMap<String, Charge>,
     transcripts: HashMap<(Uuid, CliKind), Transcript>,
     slack_threads: HashMap<Uuid, SlackThread>,
@@ -184,9 +182,10 @@ impl Rows {
             .collect();
         children.iter().for_each(|c| self.drop_conversation(*c));
         self.conversations.remove(&id);
-        let items = &self.items;
-        self.held_by
-            .retain(|item, by| *by != id && items.get(item).is_some_and(|i| i.conversation != id));
+        self.items
+            .values_mut()
+            .filter(|i| i.held_by == Some(id))
+            .for_each(|i| i.held_by = None);
         self.charges
             .retain(|_, c| c.conversation != id && c.root != id);
         self.inbox.retain(|_, n| n.notice.conversation != id);
@@ -369,10 +368,9 @@ impl BossStore for MemoryBossStore {
             })
             .collect();
         for i in under {
-            match to == root {
-                true => rows.held_by.remove(&i),
-                false => rows.held_by.insert(i, to),
-            };
+            if let Some(i) = rows.items.get_mut(&i) {
+                i.held_by = (to != root).then_some(to);
+            }
         }
         let now = Utc::now();
         for session in sessions {
@@ -393,10 +391,6 @@ impl BossStore for MemoryBossStore {
             }
         }
         Ok(true)
-    }
-
-    async fn holding(&self, item: Uuid) -> Result<Option<Uuid>> {
-        Ok(self.rows.lock().held_by.get(&item).copied())
     }
 
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge> {
@@ -1017,11 +1011,15 @@ impl BossStore for MemoryBossStore {
             return owned_by(there.clone(), item.conversation, |i| i.conversation);
         }
         rows.parent_kept(item)?;
-        if let Some(by) = item.parent.and_then(|p| rows.held_by.get(&p).copied()) {
-            rows.held_by.insert(item.id, by);
-        }
-        rows.items.insert(item.id, item.clone());
-        Ok(item.clone())
+        let added = WorkItem {
+            held_by: match item.parent {
+                Some(parent) => rows.items[&parent].held_by.or(item.held_by),
+                None => item.held_by,
+            },
+            ..item.clone()
+        };
+        rows.items.insert(item.id, added.clone());
+        Ok(added)
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
@@ -1048,6 +1046,7 @@ impl BossStore for MemoryBossStore {
             carry_at: kept.carry_at,
             created_at: kept.created_at,
             updated_at: Utc::now(),
+            held_by: kept.held_by,
             ..item.clone()
         };
         Ok(Some(kept.clone()))

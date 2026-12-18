@@ -422,6 +422,10 @@ pub struct WorkItem {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub done_at: Option<DateTime<Utc>>,
+    /// The child of its family's main conversation that acts on it: none
+    /// when the main one does. Set when it is added and by
+    /// [`BossStore::hand`] alone.
+    pub held_by: Option<Uuid>,
 }
 
 impl WorkItem {
@@ -614,9 +618,6 @@ pub trait BossStore: Send + Sync {
     /// once. Whether it did: not when there is no such item, or `to` is
     /// neither.
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool>;
-    /// The child acting on `item`: `None` when its root does, or there is no
-    /// such item.
-    async fn holding(&self, item: Uuid) -> Result<Option<Uuid>>;
     /// Charges `conversation` of the family of `root` with `session` unless
     /// one is already: the charge that holds now.
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge>;
@@ -749,7 +750,8 @@ pub trait BossStore: Send + Sync {
 
     /// Adds `item`; the one there already when its id or its `source` is in
     /// its conversation. An id another conversation's item has is an error.
-    /// An item under another is acted on by whoever acts on its parent.
+    /// An item under another is acted on by whoever acts on its parent;
+    /// one under none by the child it says, or its conversation.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
     /// Saves `item`'s changes; `None` when there is no such item.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;

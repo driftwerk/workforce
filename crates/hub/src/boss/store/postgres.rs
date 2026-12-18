@@ -324,6 +324,7 @@ fn item_of(row: &Row) -> Result<WorkItem> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         done_at: row.try_get("done_at")?,
+        held_by: row.try_get("held_by")?,
     })
 }
 
@@ -602,17 +603,6 @@ impl BossStore for PostgresBossStore {
         .await?;
         tx.commit().await?;
         Ok(true)
-    }
-
-    async fn holding(&self, item: Uuid) -> Result<Option<Uuid>> {
-        Ok(self
-            .first(
-                "SELECT held_by FROM work_items WHERE id = $1",
-                &[&item],
-                |row| Ok(row.try_get::<_, Option<Uuid>>(0)?),
-            )
-            .await?
-            .flatten())
     }
 
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge> {
@@ -1319,8 +1309,8 @@ impl BossStore for PostgresBossStore {
                      detail, state, holder, ticket, pr, watch, waits_on, due_at, due_told_at, \
                      evidence, source, created_at, updated_at, done_at, held_by) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                     $16, $17, $18, $19, $20, (SELECT held_by FROM work_items \
-                         WHERE id = $3 AND conversation = $2)) \
+                     $16, $17, $18, $19, $20, COALESCE((SELECT held_by FROM work_items \
+                         WHERE id = $3 AND conversation = $2), $21)) \
                  ON CONFLICT DO NOTHING RETURNING *",
                 &[
                     &item.id,
@@ -1343,6 +1333,7 @@ impl BossStore for PostgresBossStore {
                     &item.created_at,
                     &item.updated_at,
                     &item.done_at,
+                    &item.held_by,
                 ],
             )
             .await?;
