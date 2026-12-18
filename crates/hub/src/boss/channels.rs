@@ -13,6 +13,77 @@ use super::store::{BossStore, Conversation, Holder, NewNotice, NoticeKind, WorkI
 use super::{dm, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
+/// What a conversation's ask of the person, the Desk item `item`, is
+/// charged as: its answer goes to the conversation that asked.
+pub(crate) fn ask_key(item: Uuid) -> String {
+    format!("ask:{item}")
+}
+
+/// Keeps that `c` asked the person the Desk item `item`, when it is a
+/// child: an answer to one of main's needs nothing kept.
+pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -> Result<()> {
+    if c.child.is_some() {
+        store.charge(&ask_key(item), c.id, c.root()).await?;
+    }
+    Ok(())
+}
+
+/// The conversation of `main`'s family that acts on the first of `abouts`
+/// one of it acts on: a session or ask charged to it, or a work item it
+/// holds. `main` when none is.
+pub(crate) async fn acting_on<'a>(
+    store: &dyn BossStore,
+    main: Uuid,
+    abouts: impl IntoIterator<Item = &'a str>,
+) -> Result<Uuid> {
+    for about in abouts {
+        let acting = match about.split_once(':') {
+            Some(("session", on)) => {
+                charged(store, main, on.rsplit('/').next().unwrap_or(on)).await?
+            }
+            Some(("ask", _)) => charged(store, main, about).await?,
+            Some(("item", item)) => match item.parse() {
+                Ok(item) => store
+                    .item(item)
+                    .await?
+                    .filter(|i| i.conversation == main)
+                    .and_then(|i| i.held_by),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        if let Some(acting) = acting {
+            return Ok(acting);
+        }
+    }
+    Ok(main)
+}
+
+/// The conversation of `main`'s family `key` is charged to.
+async fn charged(store: &dyn BossStore, main: Uuid, key: &str) -> Result<Option<Uuid>> {
+    Ok(store
+        .charged_to(key)
+        .await?
+        .filter(|c| c.root == main)
+        .map(|c| c.conversation))
+}
+
+/// `notice`, for a main conversation, for the conversation of its family
+/// that acts on what it is about ([`acting_on`]); main's own when that
+/// can't be read, which is said.
+pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotice {
+    match acting_on(store, notice.conversation, notice.about.as_deref()).await {
+        Ok(conversation) => NewNotice {
+            conversation,
+            ..notice
+        },
+        Err(e) => {
+            tracing::warn!(about = ?notice.about, error = %format!("{e:#}"), "who acts on what a notice is about couldn't be read: it goes to main");
+            notice
+        }
+    }
+}
+
 /// The id of the row of main's DM the channel for `item` hangs on.
 fn anchor_of(main: Uuid, item: Uuid) -> String {
     Uuid::new_v5(&main, format!("channel:{item}").as_bytes()).to_string()
@@ -98,12 +169,17 @@ async fn child_on(
     item: Option<Uuid>,
     anchor: &str,
 ) -> Result<Conversation> {
-    let session =
-        sessions.get_or_create(&dm_thread_channel(anchor), &main.key.person, &main.key.agent)?;
-    let id = session
-        .id
-        .parse()
-        .map_err(|_| eyre!("the thread session {} has no id a conversation can take", session.id))?;
+    let session = sessions.get_or_create(
+        &dm_thread_channel(anchor),
+        &main.key.person,
+        &main.key.agent,
+    )?;
+    let id = session.id.parse().map_err(|_| {
+        eyre!(
+            "the thread session {} has no id a conversation can take",
+            session.id
+        )
+    })?;
     bosses.store.ensure_child(id, main, item, anchor).await
 }
 
@@ -125,7 +201,11 @@ async fn begun(
                 conversation: child.id,
                 kind: NoticeKind::Handed,
                 source: "hub".into(),
-                about: child.child.as_ref().and_then(|c| c.item).map(|i| format!("item:{i}")),
+                about: child
+                    .child
+                    .as_ref()
+                    .and_then(|c| c.item)
+                    .map(|i| format!("item:{i}")),
                 dedupe: "channel:brief".into(),
                 text: brief.join("\n\n"),
                 at,
@@ -238,7 +318,11 @@ fn earlier(sessions: &dyn SessionStore, main: Uuid) -> Result<Option<String>> {
     let said: Vec<&SessionMessage> = dm
         .messages
         .iter()
-        .filter(|m| m.desk.as_ref().is_none_or(|d| !d.is_aside() && !d.is_shown_only()))
+        .filter(|m| {
+            m.desk
+                .as_ref()
+                .is_none_or(|d| !d.is_aside() && !d.is_shown_only())
+        })
         .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
         .collect();
     let last = &said[said.len().saturating_sub(CONTEXT_LINES)..];
@@ -256,7 +340,11 @@ fn earlier(sessions: &dyn SessionStore, main: Uuid) -> Result<Option<String>> {
 
 /// The system prompt of every turn of `c`, whose boss oversees as `o`: the
 /// boss's own, and for a child what it is.
-pub(crate) async fn system(store: &dyn BossStore, o: &Oversight, c: &Conversation) -> Result<String> {
+pub(crate) async fn system(
+    store: &dyn BossStore,
+    o: &Oversight,
+    c: &Conversation,
+) -> Result<String> {
     let boss = super::prompt::system(o);
     let Some(child) = &c.child else {
         return Ok(boss);

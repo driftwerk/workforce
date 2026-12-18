@@ -13,10 +13,10 @@ use workforce_postgres::{
 };
 
 use super::{
-    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder, ItemKind, ItemState, Keeping,
-    NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
-    RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WatchKind,
-    WorkItem,
+    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
+    ItemKind, ItemState, Keeping, NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause,
+    PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally, Transcript,
+    UpdateSettings, Watch, WatchKind, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -650,7 +650,8 @@ impl BossStore for PostgresBossStore {
 
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>> {
         self.many(
-            "SELECT * FROM conversations WHERE person = $1 ORDER BY created_at, id",
+            "SELECT * FROM conversations WHERE person = $1 AND parent IS NULL \
+             ORDER BY created_at, id",
             &[&person],
             conversation_of,
         )
@@ -867,7 +868,7 @@ impl BossStore for PostgresBossStore {
 
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         self.many(
-            "SELECT person, COUNT(*) FROM conversations \
+            "SELECT person, COUNT(*) FROM conversations WHERE parent IS NULL \
              GROUP BY person ORDER BY person COLLATE \"C\"",
             &[],
             |row| Ok((row.try_get(0)?, u64::try_from(row.try_get::<_, i64>(1)?)?)),
@@ -900,9 +901,12 @@ impl BossStore for PostgresBossStore {
             stops_locked(&tx, person).await?;
         }
         tx.execute(
-            "UPDATE conversations a SET scope = a.scope || $3 \
-             WHERE a.person = $1 AND EXISTS (SELECT 1 FROM conversations b \
-                 WHERE b.person = $2 AND b.agent = a.agent AND b.scope = a.scope)",
+            "UPDATE conversations a \
+             SET scope = m.scope || $3 || substr(a.scope, length(m.scope) + 1) \
+             FROM conversations m \
+             WHERE a.person = $1 AND m.id = COALESCE(a.parent, a.id) \
+               AND EXISTS (SELECT 1 FROM conversations b \
+                 WHERE b.person = $2 AND b.agent = m.agent AND b.scope = m.scope)",
             &[&from, &to, &reassigned_channel("", tag)],
         )
         .await?;
@@ -1752,12 +1756,12 @@ impl BossStore for PostgresBossStore {
 
     async fn owing_roundups(&self) -> Result<Vec<Conversation>> {
         self.many(
-            "SELECT * FROM conversations c \
-             WHERE EXISTS (SELECT 1 FROM held h WHERE h.conversation = c.id \
+            "SELECT * FROM conversations c WHERE c.parent IS NULL \
+             AND (EXISTS (SELECT 1 FROM held h WHERE h.conversation = c.id \
                  AND h.roundup IS NULL AND h.settled_at IS NULL) \
              OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.kind = ANY($1) \
                  AND i.recorded_at > COALESCE((SELECT max(r.due_at) FROM roundups r \
-                     WHERE r.conversation = c.id), '-infinity')) \
+                     WHERE r.conversation = c.id), '-infinity'))) \
              ORDER BY c.created_at, c.id",
             &[&kinds(&NoticeKind::ACTIVITY)],
             conversation_of,

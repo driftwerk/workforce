@@ -627,8 +627,11 @@ pub trait BossStore: Send + Sync {
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
     /// Moves the child `id` to `state`, from when it is done or archived
     /// first: the child as it is now, or `None` when there is no such child.
-    async fn set_channel_state(&self, id: Uuid, state: ChannelState)
-        -> Result<Option<Conversation>>;
+    async fn set_channel_state(
+        &self,
+        id: Uuid,
+        state: ChannelState,
+    ) -> Result<Option<Conversation>>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
     /// once. Whether it did: not when there is no such item, or `to` is
@@ -639,6 +642,8 @@ pub trait BossStore: Send + Sync {
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge>;
     /// The charge on `session`, if any.
     async fn charged_to(&self, session: &str) -> Result<Option<Charge>>;
+    /// `person`'s main conversations; their children are each one's
+    /// [`children`](Self::children).
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>>;
     /// Counts a turn begun; its number.
     async fn begin_turn(&self, id: Uuid) -> Result<i64>;
@@ -672,7 +677,7 @@ pub trait BossStore: Send + Sync {
     async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Conversation>>;
     /// Since when `person` has stopped all their conversations.
     async fn person_stopped(&self, person: &str) -> Result<Option<DateTime<Utc>>>;
-    /// Everyone with a conversation, and how many each has.
+    /// Everyone with a conversation, and how many main ones each has.
     async fn people(&self) -> Result<Vec<(String, u64)>>;
     /// Removes the person's conversations and all they hold.
     async fn forget_person(&self, person: &str) -> Result<u64>;
@@ -894,8 +899,9 @@ pub trait BossStore: Send + Sync {
     async fn roundup_at(&self, conversation: Uuid, slot: &str) -> Result<Option<RoundupSlot>>;
     /// The conversation's last `limit` roundups, latest due first.
     async fn roundups(&self, conversation: Uuid, limit: usize) -> Result<Vec<RoundupSlot>>;
-    /// The conversations with a held row open, or a notice of
-    /// [`NoticeKind::ACTIVITY`] recorded since their last roundup was due.
+    /// The main conversations with a held row open, or a notice of
+    /// [`NoticeKind::ACTIVITY`] recorded since their last roundup was due:
+    /// a child's roundup is its main's.
     async fn owing_roundups(&self) -> Result<Vec<Conversation>>;
     /// The conversation's notices of [`NoticeKind::ACTIVITY`] recorded after
     /// `since` and by `until`, oldest first.

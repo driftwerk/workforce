@@ -736,16 +736,12 @@ impl Runner {
     }
 }
 
-/// What is owed again to a round of `conversation` when its context
-/// started over: the index of its work list and its open watches, their
-/// times read in `tz`.
-pub(crate) async fn owed_again(
-    store: &dyn BossStore,
-    conversation: Uuid,
-    tz: Tz,
-) -> Result<String> {
-    let items = store.items(root, false).await?;
-    let watches = store.watches(conversation).await?;
+/// What is owed again to a round of `c` when its context
+/// started over: the index of its family's work list and its open watches,
+/// their times read in `tz`.
+pub(crate) async fn owed_again(store: &dyn BossStore, c: &Conversation, tz: Tz) -> Result<String> {
+    let items = store.items(c.root(), false).await?;
+    let watches = store.watches(c.id).await?;
     let open = match watches.is_empty() {
         true => "No watch is open.".to_string(),
         false => watches

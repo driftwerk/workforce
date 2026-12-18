@@ -130,13 +130,16 @@ pub(crate) fn compaction_key(conversation: Uuid) -> String {
 }
 
 /// Readies `c`, which its boss runs as one conversation now: the pause a
-/// switch to classic left is lifted, and what its classic boss held is
+/// switch to classic left is lifted, its children's too, and what its
+/// classic boss held is
 /// brought to it until [`CLASSIC_SETTLES`] after it first was, for what a
 /// classic turn still running at the switch leaves.
 pub(crate) async fn readied(crew: &CrewHub, bosses: &Bosses, c: &Conversation) -> Result<()> {
     let store = bosses.store.as_ref();
-    if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config) {
-        store.resume(c.id, &[PauseWhy::Config]).await?;
+    for c in std::iter::once(c.clone()).chain(store.children(c.id, false).await?) {
+        if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config) {
+            store.resume(c.id, &[PauseWhy::Config]).await?;
+        }
     }
     let settling = match c.imported_at {
         None => true,
@@ -150,10 +153,17 @@ pub(crate) async fn readied(crew: &CrewHub, bosses: &Bosses, c: &Conversation) -
 
 /// Hands `c` back, its boss no longer running it as one conversation: what
 /// waits for it is left done, it pauses, and what its classic boss holds is
-/// owed to it again should it run so once more. One of a scope its boss
-/// left is set aside, out of its key's way for the scope's next one.
+/// owed to it again should it run so once more, and its children with it.
+/// One of a scope its boss left is set aside, out of its key's way for the
+/// scope's next one, its children moving with it.
 pub(crate) async fn switched_off(bosses: &Bosses, c: &Conversation, left: bool) -> Result<()> {
     let store = bosses.store.as_ref();
+    for child in store.children(c.id, false).await? {
+        store.hand_back(child.id, HANDED_BACK).await?;
+        if PauseWhy::Config.over(child.pause.as_ref().map(|p| p.why)) == Pausing::Paused {
+            store.pause(child.id, PauseWhy::Config, None).await?;
+        }
+    }
     store.hand_back(c.id, HANDED_BACK).await?;
     let paused = PauseWhy::Config.over(c.pause.as_ref().map(|p| p.why)) != Pausing::Paused;
     if !paused || c.imported_at.is_some() {
@@ -304,6 +314,29 @@ mod tests {
             store.conversation(made.id).await.unwrap().unwrap().key,
             aside.key,
             "set aside once"
+        );
+    }
+    #[tokio::test]
+    async fn a_conversations_children_pause_with_it_and_stay_its_own() {
+        let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+        let store = bosses.store.as_ref();
+        let main = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .await
+            .unwrap();
+        let thread = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+
+        switched_off(&bosses, &main, true).await.unwrap();
+        let off = store.conversation(thread.id).await.unwrap().unwrap();
+        assert_eq!(off.pause.as_ref().map(|p| p.why), Some(PauseWhy::Config));
+        let main = store.conversation(main.id).await.unwrap().unwrap();
+        assert_eq!(
+            off.key.family(),
+            main.key.scope,
+            "set aside with its main, never under the next one"
         );
     }
 }

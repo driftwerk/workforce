@@ -9,9 +9,9 @@ use uuid::Uuid;
 use workforce_common::session::reassigned_channel;
 
 use super::{
-    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder, NewNotice,
-    Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState,
-    SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WorkItem,
+    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
+    NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
+    RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -422,7 +422,10 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>> {
-        Ok(self.rows.lock().sorted(|c| c.key.person == person))
+        Ok(self
+            .rows
+            .lock()
+            .sorted(|c| c.key.person == person && c.child.is_none()))
     }
 
     async fn begin_turn(&self, id: Uuid) -> Result<i64> {
@@ -574,7 +577,9 @@ impl BossStore for MemoryBossStore {
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         let mut people = BTreeMap::<String, u64>::new();
         for c in self.rows.lock().conversations.values() {
-            *people.entry(c.key.person.clone()).or_default() += 1;
+            if c.child.is_none() {
+                *people.entry(c.key.person.clone()).or_default() += 1;
+            }
         }
         Ok(people.into_iter().collect())
     }
@@ -597,19 +602,37 @@ impl BossStore for MemoryBossStore {
             return Ok(0);
         }
         let mut rows = self.rows.lock();
-        let theirs: Vec<Uuid> = rows
+        let theirs: Vec<Conversation> = rows
             .conversations
             .values()
             .filter(|c| c.key.person == from)
+            .cloned()
+            .collect();
+        let taken: HashSet<Uuid> = theirs
+            .iter()
+            .filter(|c| {
+                c.child.is_none()
+                    && rows
+                        .of(&BossKey {
+                            person: to.into(),
+                            ..c.key.clone()
+                        })
+                        .is_some()
+            })
             .map(|c| c.id)
             .collect();
-        for id in &theirs {
-            let mut key = rows.conversations[id].key.clone();
+        for c in &theirs {
+            let mut key = c.key.clone();
             key.person = to.into();
-            if rows.of(&key).is_some() {
-                key.scope = reassigned_channel(&key.scope, tag);
+            if taken.contains(&c.root()) {
+                let family = c.key.family();
+                key.scope = format!(
+                    "{}{}",
+                    reassigned_channel(family, tag),
+                    &c.key.scope[family.len()..]
+                );
             }
-            rows.conversation(*id)?.key = key;
+            rows.conversation(c.id)?.key = key;
         }
         rows.stops.remove(from);
         rows.stop_kept(to);
@@ -1389,6 +1412,9 @@ impl BossStore for MemoryBossStore {
     async fn owing_roundups(&self) -> Result<Vec<Conversation>> {
         let rows = self.rows.lock();
         Ok(rows.sorted(|c| {
+            if c.child.is_some() {
+                return false;
+            }
             let last = rows
                 .roundups
                 .values()

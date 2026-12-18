@@ -1254,7 +1254,11 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
             "main goes on, never given the thread's words"
         );
         let thread = store.conversation(own).await.unwrap().unwrap();
-        assert_eq!(thread.root(), c.id, "the thread is a conversation of its own");
+        assert_eq!(
+            thread.root(),
+            c.id,
+            "the thread is a conversation of its own"
+        );
         let notices = words_of(own).await;
         assert_eq!(notices.len(), 1, "given once: {notices:?}");
         assert!(
