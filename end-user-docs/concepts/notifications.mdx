@@ -1,6 +1,6 @@
 ---
 title: Notifications
-description: Let an agent pop up a notification on your Desk, now or when something you are waiting for happens.
+description: Let an agent pop up a notification on your Desk the moment something you asked about happens.
 ---
 
 # Notifications
@@ -11,17 +11,17 @@ snooze. It is also kept in the agent's conversation and in the Notifications
 history. It is available in chat and over [remote MCP](/docs/reference/remote-mcp)
 as `wf_notify`.
 
-Ask in plain words: "notify me when all three PRs are merged", "tell me when CI on
-main is green", "let me know when DW-932 is Done". The agent sends one now, or
-leaves the hub a promise to send one when the condition is met.
+It reaches only you, the person the agent is working for. An agent can't notify
+anyone else.
 
 ## Sending one now
 
 `notify` with `action: "send"` (the default) takes:
 
-- **`title`**: what it says, up to 120 characters.
-- **`body`**: optional detail, up to 1000 characters.
-- **`open`**: where **Open** goes. That is one of `{"url": "https://…"}`,
+- **`title`**: what it says, up to 120 characters, plain text.
+- **`body`**: optional detail, up to 1000 characters, plain text.
+- **`open`**: where **Open** goes. That is one of `{"url": "https://…"}` (an
+  `https` or `http` address only, shown before it is opened),
   `{"session": "…"}` (a Desk session) or `{"room": "…"}` (a room's id). Without
   one, **Open** goes to the agent's conversation.
 - **`importance`**: `normal` (the default) or `important`. An important one looks
@@ -34,10 +34,10 @@ It answers with what became of the notification:
 
 | Status | Meaning |
 |---|---|
-| `delivered` | It popped up, and it is saved in your conversation with the agent. |
+| `delivered` | It popped up, and it is saved in your conversation with the agent. With no Desk conversation with the agent, it went to your Slack DM instead. |
 | `held` | It's your quiet hours. It is kept in your history, silent. |
 | `muted` | You muted this agent's notifications. It is kept in your history. |
-| `limited` | The agent is over your hourly limit. It is kept in your history. |
+| `limited` | The agent is over your hourly limit. Its title is kept in your history. |
 | `duplicate` | The same one was sent already. |
 
 `action: "list"` shows the agent its last notifications to you, and what you did
@@ -45,38 +45,10 @@ with each one.
 
 ## Notify me when…
 
-`action: "when"` leaves the hub a **promise**: a notification to send when a
-condition is met. The hub keeps it in its database and checks it itself, so it
-survives restarts and does not rely on the agent remembering. The agent gives the
-same `title`, `body`, `open` and `importance` as above, plus:
-
-- **`when`**: one of these.
-  - `{"prs": {"repo": "owner/name", "numbers": [412, 413]}}`: every pull request
-    merged.
-  - `{"ci": {"repo": "owner/name", "run_id": 123}}` or `{"ci": {"repo", "branch"}}`:
-    the run finished. The notification says whether it passed.
-  - `{"ticket": {"tracker": "linear", "id": "DW-932", "state": "Done"}}`: the ticket
-    reached that state (Linear or Jira).
-  - `{"job": {"job_id": "…"}}`: the job's next run finished.
-  - `{"check": {"prompt": "…", "every_minutes": 15}}`: anything else. The agent
-    checks it on a schedule and notifies you when it is true.
-- **`hours`**: how long to wait, 72 by default and at most two weeks.
-
-GitHub, Linear and Jira are read as you, with your own connections.
-
-A promise always ends with a notification, so you are never left guessing:
-
-- When the condition is met, you get the agent's notification.
-- When it can't be met (a pull request closed without merging, GitHub not
-  connected, the condition can't be read), you get **"I couldn't tell you: …"**
-  with the reason.
-- When it runs out of time, you get **"Stopped waiting: …"**.
-
-None of these count against the hourly limit, so an ending is never held back by it.
-
-`action: "promises"` lists the agent's promises to you. `action: "cancel"` with a
-`promise_id` cancels one. Desk's Notifications history shows them all under
-**Waiting to tell you**, each with a **Cancel** button.
+Ask in plain words: "notify me when all three PRs are merged". The agent sets up a
+recurring [scheduled job](/docs/concepts/schedules) that checks, as you, and calls
+`notify` once the answer is yes, with a `key` so a retried check notifies you
+once. Give the job `max_runs` or `expires_in` so it stops on its own.
 
 ## Your settings
 
@@ -87,7 +59,7 @@ These are kept on the agent's hub, so they hold on every computer:
 - Let the agent notify you, or mute it.
 - Quiet hours, and whether important ones pass them.
 - The hourly limit: 10 an hour and 3 important ones by default, up to 60 and 10.
-- A copy to Slack, and on voice.
+- A copy to your Slack DM, and saying it on the voice device you asked from.
 
 These are kept on each computer:
 
