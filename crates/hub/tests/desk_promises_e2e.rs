@@ -141,6 +141,16 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     let (status, mine) = call(addr, &token, get.clone(), "/api/desk/promises").await;
     assert_eq!(status, 200, "{mine}");
     assert_eq!(mine["promises"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        (
+            &mine["promises"][0]["condition"],
+            &mine["promises"][0]["state"]
+        ),
+        (
+            &json!({ "prs": { "repo": "acme/web", "numbers": [412, 413] } }),
+            &json!("waiting")
+        )
+    );
     let (_, others) = call(addr, &theirs, get.clone(), "/api/desk/promises").await;
     assert_eq!(others["promises"], json!([]));
     let cancel = |id: uuid::Uuid| format!("/api/desk/promises/{id}/cancel");

@@ -260,9 +260,7 @@ async fn promises(
             .promises(&owner, None, PROMISES_MAX)
             .await
             .map_err(failed)?;
-        Ok::<_, ConversationError>(Json(json!({
-            "promises": kept.iter().map(super::Promise::listed).collect::<Vec<_>>()
-        })))
+        Ok::<_, ConversationError>(Json(json!({ "promises": kept })))
     }
     .await
     .into_response()
@@ -286,7 +284,7 @@ async fn cancel_promise(
             .get(&p.agent_id)
             .and_then(|service| service.scheduler.clone());
         super::promises::settled(&p, jobs.as_deref()).await;
-        Ok::<_, ConversationError>(Json(json!({ "promise": p.listed() })))
+        Ok::<_, ConversationError>(Json(json!({ "promise": p })))
     }
     .await
     .into_response()
