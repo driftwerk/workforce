@@ -231,6 +231,7 @@ pub mod monitor;
 pub mod node_invoke_tool;
 pub mod node_presence;
 pub mod notes_tool;
+pub mod notices;
 #[cfg(feature = "oidc")]
 pub mod oidc;
 pub mod pairing_tool;
