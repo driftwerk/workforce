@@ -265,8 +265,39 @@ fn each_tool_takes_its_crew_calls_fields_and_the_word_that_picks_one() {
     for f in ["text", "options", "question", "session_id"] {
         assert!(ask["properties"].get(f).is_some(), "ask_person: {f}");
     }
-    for f in ["cant_decide", "plan_id", "proposal"] {
-        assert!(ask["properties"].get(f).is_none(), "ask_person: {f}");
+    assert!(ask["properties"].get("cant_decide").is_none());
+    for f in ["plan_id", "proposal"] {
+        assert!(ask["properties"].get(f).is_some(), "ask_person: {f}");
+    }
+    let plan = schema("crew.plan", engines);
+    assert_eq!(plan["required"], json!(["action"]));
+    for f in [
+        "goal",
+        "result",
+        "tickets",
+        "agreed",
+        "start_now",
+        "plan_id",
+        "revision",
+        "why",
+        "tickets_edit",
+        "facts",
+        "checkpoint",
+        "met",
+        "end",
+        "briefs",
+        "summary",
+    ] {
+        assert!(plan["properties"].get(f).is_some(), "plan: {f}");
+    }
+    let said = plan.to_string();
+    for classic in [
+        "crew.plan_update",
+        "crew.find_tickets",
+        "crew.board",
+        "crew.nudge",
+    ] {
+        assert!(!said.contains(classic), "plan: {classic}");
     }
     for f in ["action", "item_id", "answer", "why"] {
         assert!(ask["properties"].get(f).is_some(), "ask_person: {f}");

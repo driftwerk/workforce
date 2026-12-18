@@ -294,6 +294,7 @@ async fn a_plan_its_conversation_took_onto_its_work_list_is_left_to_it() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
         let id = proposed(&b.d, dir.path(), 2).await.summary.plan.id;
         b.d.approve_plan(id, 1, &By::you()).await.unwrap();
         let p = b.d.plan(id).await.unwrap().summary.plan;
@@ -391,7 +392,7 @@ async fn a_goal_the_person_agreed_is_kept_with_its_facts_and_checkpoints() {
             )
             .await
             .unwrap_err();
-        assert!(unshown.starts_with("A checkpoint shows what moved the goal on"), "{unshown}");
+        assert!(unshown.starts_with("A checkpoint shows its evidence"), "{unshown}");
     })
     .await;
 }
