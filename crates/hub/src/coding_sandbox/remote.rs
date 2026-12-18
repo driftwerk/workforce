@@ -235,8 +235,11 @@ impl SandboxLauncher for RemoteLauncher {
         }
     }
 
-    /// The worker recreates a reclaimed scope on the next prepare; a transcript
-    /// lost with it surfaces as a session the round cannot resume.
+    /// The worker cannot be asked whether it still holds a scope, so this
+    /// answers as if it did: the prepare that follows recreates a reclaimed
+    /// one and says so through the sandbox's [`CodingSandbox::fresh`], which
+    /// is what a round reports a reset by, and a transcript lost with it
+    /// surfaces as a session the round cannot resume.
     async fn exists(&self, _agent_id: &str, _project: &str, _scope: &str) -> bool {
         true
     }
