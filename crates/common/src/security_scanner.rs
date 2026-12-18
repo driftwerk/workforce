@@ -516,24 +516,39 @@ pub struct ParameterBlock {
 /// Names each critical finding's field and what it matched, and tells the
 /// agent what it may do next.
 pub fn parameter_block(findings: &[ParameterFinding]) -> Option<ParameterBlock> {
-    let critical: Vec<&ParameterFinding> = findings
-        .iter()
-        .filter(|f| f.severity == Severity::Critical)
-        .collect();
-    if critical.is_empty() {
-        return None;
-    }
-    let reason = format!(
-        "Sentinel blocked: {}",
-        summarise(
-            &critical.iter().map(|f| describe(f)).collect::<Vec<_>>(),
-            "; "
-        )
-    );
+    let critical = critical(findings);
+    let reason = format!("Sentinel blocked: {}", described(&critical)?);
     let remedies = distinct(critical.iter().map(|f| f.remedy.unwrap_or(STOP_REMEDY))).join(" ");
     Some(ParameterBlock {
         message: format!("BLOCKED by security policy: {reason}. {remedies}"),
         reason,
+    })
+}
+
+/// What a person is asked before a call [`parameter_block`] would block
+/// runs: `None` unless a finding is critical.
+pub fn parameter_ask(findings: &[ParameterFinding]) -> Option<String> {
+    let found = described(&critical(findings))?;
+    Some(format!(
+        "A credential is in this call's arguments ({found}): send it?"
+    ))
+}
+
+fn critical(findings: &[ParameterFinding]) -> Vec<&ParameterFinding> {
+    findings
+        .iter()
+        .filter(|f| f.severity == Severity::Critical)
+        .collect()
+}
+
+/// Each of `critical` named by its field and what it matched; `None` for
+/// none.
+fn described(critical: &[&ParameterFinding]) -> Option<String> {
+    (!critical.is_empty()).then(|| {
+        summarise(
+            &critical.iter().map(|f| describe(f)).collect::<Vec<_>>(),
+            "; ",
+        )
     })
 }
 

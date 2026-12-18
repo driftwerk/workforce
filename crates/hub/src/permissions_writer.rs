@@ -158,8 +158,16 @@ impl CascadePermissionGate {
     }
 }
 
-impl PermissionGate for CascadePermissionGate {
-    fn evaluate(&self, user_id: &str, agent_id: &str, tool_name: &str) -> CascadeState {
+impl CascadePermissionGate {
+    /// The cascade's state for a call, by `evaluate` (with or without the
+    /// hub's system rules); Allow when it can't be read.
+    fn state_by(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+        evaluate: impl Fn(&PermissionEvaluator, &CascadeRequest<'_>) -> Result<PermissionState>,
+    ) -> CascadeState {
         let teams = self.team_ids_for(user_id);
         let request = CascadeRequest {
             user_id,
@@ -167,7 +175,7 @@ impl PermissionGate for CascadePermissionGate {
             team_ids: &teams,
             tool_name,
         };
-        match self.evaluator.evaluate(&request) {
+        match evaluate(&self.evaluator, &request) {
             Ok(state) => permission_state_to_cascade(state),
             Err(e) => {
                 tracing::warn!(
@@ -180,6 +188,26 @@ impl PermissionGate for CascadePermissionGate {
                 CascadeState::Allow
             }
         }
+    }
+}
+
+impl PermissionGate for CascadePermissionGate {
+    fn evaluate(&self, user_id: &str, agent_id: &str, tool_name: &str) -> CascadeState {
+        self.state_by(user_id, agent_id, tool_name, PermissionEvaluator::evaluate)
+    }
+
+    fn evaluate_rules_people_added(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+    ) -> CascadeState {
+        self.state_by(
+            user_id,
+            agent_id,
+            tool_name,
+            PermissionEvaluator::evaluate_without_system_rules,
+        )
     }
 }
 
