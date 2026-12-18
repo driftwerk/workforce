@@ -164,3 +164,74 @@ fn a_child_is_told_what_it_is_for() {
     assert!(told(Some("Billing export")).contains("the channel for “Billing export”"));
     assert!(told(None).contains("a thread of your DM"));
 }
+
+#[tokio::test]
+async fn what_a_child_acts_on_or_asked_is_told_to_it_and_the_rest_to_main() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let session = Uuid::new_v4();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&WorkItem {
+            kind: ItemKind::Goal,
+            title: "Billing export".into(),
+            holder: Holder::Session(session),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    let acting = |abouts: Vec<String>| async move {
+        acting_on(store, main.id, abouts.iter().map(String::as_str))
+            .await
+            .unwrap()
+    };
+
+    assert_eq!(acting(vec![format!("session:{session}")]).await, channel.id);
+    assert_eq!(
+        acting(vec![format!("session:mac-mini/{session}")]).await,
+        channel.id,
+        "a session on a machine is named by its machine too"
+    );
+    assert_eq!(acting(vec![format!("item:{}", goal.id)]).await, channel.id);
+    assert_eq!(
+        acting(vec![format!("session:{}", Uuid::new_v4())]).await,
+        main.id
+    );
+    assert_eq!(acting(vec!["card:1".into()]).await, main.id);
+
+    let ask = Uuid::new_v4();
+    asked(store, &main, ask).await.unwrap();
+    assert_eq!(
+        acting(vec![ask_key(ask)]).await,
+        main.id,
+        "main's own asks are main's"
+    );
+    asked(store, &thread, ask).await.unwrap();
+    assert_eq!(
+        acting(vec![ask_key(ask), format!("session:{session}")]).await,
+        thread.id,
+        "the answer goes to the one that asked, before what it is about"
+    );
+
+    let routed = routed(
+        store,
+        NewNotice {
+            conversation: main.id,
+            kind: NoticeKind::TurnEnd,
+            source: "desk".into(),
+            about: Some(format!("session:{session}")),
+            dedupe: "t1".into(),
+            text: "It finished.".into(),
+            at: now,
+        },
+    )
+    .await;
+    assert_eq!(routed.conversation, channel.id);
+}

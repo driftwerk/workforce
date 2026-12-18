@@ -316,4 +316,27 @@ mod tests {
             "set aside once"
         );
     }
+    #[tokio::test]
+    async fn a_conversations_children_pause_with_it_and_stay_its_own() {
+        let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+        let store = bosses.store.as_ref();
+        let main = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .await
+            .unwrap();
+        let thread = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+
+        switched_off(&bosses, &main, true).await.unwrap();
+        let off = store.conversation(thread.id).await.unwrap().unwrap();
+        assert_eq!(off.pause.as_ref().map(|p| p.why), Some(PauseWhy::Config));
+        let main = store.conversation(main.id).await.unwrap().unwrap();
+        assert_eq!(
+            off.key.family(),
+            main.key.scope,
+            "set aside with its main, never under the next one"
+        );
+    }
 }

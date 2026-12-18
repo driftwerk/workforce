@@ -2222,6 +2222,41 @@ pub(super) async fn children(store: &dyn BossStore) {
     assert_eq!(store.conversation(theirs.id).await.unwrap(), None);
 }
 
+pub(super) async fn families(store: &dyn BossStore) {
+    let person = unique("kingsley");
+    let to = unique("sam");
+    let main = conversation(store, &person, "main").await;
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.of_person(&person).await.unwrap(),
+        std::slice::from_ref(&main),
+        "a person's conversations are their main ones"
+    );
+    assert!(store.people().await.unwrap().contains(&(person.clone(), 1)));
+    store
+        .record(&notice(channel.id, NoticeKind::TurnEnd, "t1"))
+        .await
+        .unwrap();
+    assert!(
+        owing(store, &[main.id, channel.id]).await.is_empty(),
+        "a child's roundup is its main's"
+    );
+
+    conversation(store, &to, "main").await;
+    store.reassign_person(&person, &to, "t1").await.unwrap();
+    let main = store.conversation(main.id).await.unwrap().unwrap();
+    let moved = store.conversation(channel.id).await.unwrap().unwrap();
+    assert_eq!(main.key.scope, reassigned_channel("main", "t1"));
+    assert_eq!(
+        (moved.key.person.as_str(), moved.key.family()),
+        (to.as_str(), main.key.scope.as_str()),
+        "a child stays in its main's family"
+    );
+}
+
 async fn held_by(store: &dyn BossStore, item: Uuid) -> Option<Uuid> {
     store.item(item).await.unwrap().unwrap().held_by
 }
@@ -2366,6 +2401,7 @@ mod memory {
         roundups,
         owing_roundups,
         children,
+        families,
         charges
     );
 
@@ -2473,6 +2509,7 @@ mod postgres {
         roundups,
         owing_roundups,
         children,
+        families,
         charges
     );
 
