@@ -2258,7 +2258,10 @@ pub(super) async fn charges(store: &dyn BossStore) {
         "a session is charged to one conversation"
     );
 
-    assert!(!store.hand(goal.id, other.id).await.unwrap(), "another family's");
+    assert!(
+        !store.hand(goal.id, other.id).await.unwrap(),
+        "another family's"
+    );
     assert!(!store.hand(Uuid::new_v4(), channel.id).await.unwrap());
     assert!(store.hand(goal.id, channel.id).await.unwrap());
     assert_eq!(held_by(store, goal.id).await, Some(channel.id));

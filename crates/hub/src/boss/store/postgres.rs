@@ -13,10 +13,10 @@ use workforce_postgres::{
 };
 
 use super::{
-    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder, ItemKind, ItemState, Keeping,
-    NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
-    RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WatchKind,
-    WorkItem,
+    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
+    ItemKind, ItemState, Keeping, NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause,
+    PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally, Transcript,
+    UpdateSettings, Watch, WatchKind, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;

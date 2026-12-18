@@ -627,8 +627,11 @@ pub trait BossStore: Send + Sync {
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
     /// Moves the child `id` to `state`, from when it is done or archived
     /// first: the child as it is now, or `None` when there is no such child.
-    async fn set_channel_state(&self, id: Uuid, state: ChannelState)
-        -> Result<Option<Conversation>>;
+    async fn set_channel_state(
+        &self,
+        id: Uuid,
+        state: ChannelState,
+    ) -> Result<Option<Conversation>>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
     /// once. Whether it did: not when there is no such item, or `to` is
