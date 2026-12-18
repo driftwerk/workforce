@@ -1150,6 +1150,7 @@ impl ContentGuard {
             target: "sentinel.monitor",
             tool = %call.tool,
             signal = %signal.description(),
+            read = %armed,
             refused,
             "Call held after outside content"
         );

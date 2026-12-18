@@ -14,10 +14,11 @@ use workforce_common::session::SpillConfig;
 
 use crate::artifacts::blob::stage_blob;
 use crate::artifacts::store::{global_store, ArtifactStore, DEFAULT_INLINE_THRESHOLD};
-use crate::artifacts::tabular::{stage_table, wrap_envelope_preview, StagedTable};
+use crate::artifacts::tabular::{fence_envelope_preview, stage_table, StagedTable};
 use crate::artifacts::{CLIPPED_ARTIFACT_KIND, TABULAR_ARTIFACT_KIND};
 use crate::data::estimate_json_bytes;
 use crate::runner::CURRENT_AGENT_ID;
+use crate::security::external_content::{fence_of, Fence};
 use crate::tools::image_gen::GENERATED_IMAGES_KEY;
 
 const VIEWED_IMAGES_KEY: &str = "viewed_images";
@@ -137,7 +138,9 @@ impl InlineReason {
 /// tool this surface registers. Returns the (possibly replaced)
 /// `(output_str, output)` pair; on any miss — too small, error, content tool,
 /// already staged, no store/agent, or the contract unmet — both values pass
-/// through unchanged, so data is never lost.
+/// through unchanged, so data is never lost. The handle's preview is fenced
+/// as outside content only when the output is (`outside`), so a turn
+/// rebuilt from it is armed exactly as the call armed it.
 pub fn spill_tool_output(
     tool_name: &str,
     output_str: String,
@@ -145,6 +148,7 @@ pub fn spill_tool_output(
     is_error: bool,
     config: &SpillConfig,
     surface: RetrievalSurface,
+    outside: bool,
 ) -> (String, Value) {
     if !config.enabled || is_error || output_str.len() < config.threshold_bytes {
         return (output_str, output);
@@ -176,6 +180,7 @@ pub fn spill_tool_output(
     // against that rule in one place; if none satisfies it the output stays
     // inline, because data the model can still read beats a handle it cannot.
     let original_len = output_str.len();
+    let fence = fence_of(outside);
 
     if surface.tables {
         if let Some(rows_at) = locate_rows(&output) {
@@ -185,6 +190,7 @@ pub fn spill_tool_output(
                 tool_name,
                 output.clone(),
                 rows_at,
+                fence,
             );
             if let Some((serialised, staged)) = accept_if_smaller(candidate, original_len) {
                 record_spill(tool_name, original_len);
@@ -200,7 +206,8 @@ pub fn spill_tool_output(
     }
 
     if surface.blobs {
-        let candidate = stage_blob_candidate(store.as_ref(), &agent_id, tool_name, output.clone());
+        let candidate =
+            stage_blob_candidate(store.as_ref(), &agent_id, tool_name, output.clone(), fence);
         if let Some((serialised, staged)) = accept_if_smaller(candidate, original_len) {
             record_spill(tool_name, original_len);
             tracing::debug!(
@@ -272,6 +279,7 @@ fn stage_tabular_candidate(
     tool_name: &str,
     output: Value,
     rows_at: RowsAt,
+    fence: Fence,
 ) -> Option<(String, Value)> {
     let rows = match &rows_at {
         RowsAt::Whole => output.as_array().cloned().unwrap_or_default(),
@@ -289,7 +297,7 @@ fn stage_tabular_candidate(
         DEFAULT_INLINE_THRESHOLD,
     ) {
         Ok(StagedTable::Staged { mut envelope, .. }) => {
-            wrap_envelope_preview(&mut envelope, tool_name);
+            fence_envelope_preview(&mut envelope, tool_name, fence);
             let new_output = match rows_at {
                 RowsAt::Whole => envelope,
                 RowsAt::Path(path) => {
@@ -316,8 +324,9 @@ fn stage_blob_candidate(
     agent_id: &str,
     tool_name: &str,
     output: Value,
+    fence: Fence,
 ) -> Option<(String, Value)> {
-    match stage_blob(store, agent_id, tool_name, output) {
+    match stage_blob(store, agent_id, tool_name, output, fence) {
         Ok(envelope) => Some((envelope.to_string(), envelope)),
         Err(e) => {
             warn!(tool = tool_name, error = %e, "blob staging failed; leaving inline");
@@ -497,6 +506,7 @@ mod tests {
                     is_error,
                     config,
                     surface,
+                    true,
                 )
             })
         })
@@ -558,6 +568,7 @@ mod tests {
                     false,
                     &SpillConfig::default(),
                     RetrievalSurface::FULL,
+                    true,
                 )
             })
         });
@@ -700,6 +711,7 @@ mod tests {
                     false,
                     &cfg,
                     RetrievalSurface::FULL,
+                    true,
                 )
             });
             assert_eq!(v, big, "{tool} output is content, must pass through");
@@ -724,6 +736,7 @@ mod tests {
                 false,
                 &cfg,
                 RetrievalSurface::FULL,
+                true,
             )
         });
         assert_eq!(v, big, "tool.retrieve output must pass through unchanged");
@@ -753,6 +766,7 @@ mod tests {
                     false,
                     &cfg,
                     RetrievalSurface::FULL,
+                    true,
                 )
             })
         });
@@ -814,6 +828,7 @@ mod tests {
             false,
             &SpillConfig::default(),
             RetrievalSurface::FULL,
+            true,
         );
         assert_eq!(v, rows);
     }
@@ -952,6 +967,7 @@ mod tests {
                             false,
                             &SpillConfig::default(),
                             RetrievalSurface::FULL,
+                            true,
                         );
                         let artifact_id = v["rows"]["artifact_id"].as_str().unwrap().to_string();
                         let input = json!({ "artifact_id": artifact_id, "filename": "report.xlsx" });
