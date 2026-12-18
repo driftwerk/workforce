@@ -82,7 +82,7 @@ impl NoticeStore for MemoryNotices {
         };
         kept.keys.insert(key, (notice.id, new.at + new.holds));
         kept.notices.push(notice.clone());
-        Ok(Admitted::Taken(notice))
+        Ok(Admitted::Taken(Box::new(notice)))
     }
 
     async fn placed(&self, id: Uuid, session_id: &str, message_id: &str) -> Result<()> {

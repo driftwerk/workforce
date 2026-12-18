@@ -197,7 +197,7 @@ impl Limits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admitted {
     /// Taken, held as it says.
-    Taken(Notice),
+    Taken(Box<Notice>),
     /// The same was taken already, as this one.
     Duplicate(Uuid),
 }
