@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use eyre::{bail, eyre, Result};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use workforce_wasm_runtime::manifest::is_skill_name;
 use workforce_wasm_runtime::store::{
     is_project_source, project_source_files, SOURCE_SNAPSHOT_MAX_BYTES,
@@ -20,8 +21,9 @@ use super::{CodingSandbox, SandboxCommand};
 /// Where skill projects live, in the agent's workspace and in a bench alike.
 pub(crate) const SKILL_PROJECTS: &str = "wasm-skills";
 
-/// Marks a project in the agent's workspace as one a coding round wrote, so
-/// a fresh bench gets it back. Hidden, so no source scan ever takes it.
+/// Marks a project in the agent's workspace as one a coding round wrote:
+/// what it kept and for which thread ([`Mark`]). Hidden, so no source scan
+/// ever takes it.
 const KEPT_MARK: &str = ".kept-from-coding-session";
 
 const MANIFEST: &str = "Skill.toml";
@@ -40,6 +42,18 @@ pub(crate) struct SkillProject {
     pub error: Option<String>,
 }
 
+/// What a project's [`KEPT_MARK`] holds: the digest of the source a round
+/// kept, so an edit made in the workspace since is never written over, and
+/// the thread whose bench it came from, the one a reset bench gets it back.
+#[derive(Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+struct Mark {
+    digest: String,
+    thread: String,
+}
+
+/// A project's source files, by path relative to it.
+type Source = Vec<(PathBuf, Vec<u8>)>;
+
 impl SkillProject {
     fn new(name: &str, outcome: Result<()>) -> Self {
         Self {
@@ -50,8 +64,13 @@ impl SkillProject {
     }
 }
 
-/// Keep every skill project in the bench in `workspace`, by its skill's name.
-pub(crate) async fn keep(sandbox: &dyn CodingSandbox, workspace: &Path) -> Vec<SkillProject> {
+/// Keep every skill project in the bench of `thread` in `workspace`, by its
+/// skill's name.
+pub(crate) async fn keep(
+    sandbox: &dyn CodingSandbox,
+    workspace: &Path,
+    thread: &str,
+) -> Vec<SkillProject> {
     let found = match manifests(sandbox).await {
         Ok(found) => found,
         Err(e) => {
@@ -81,7 +100,15 @@ pub(crate) async fn keep(sandbox: &dyn CodingSandbox, workspace: &Path) -> Vec<S
             continue;
         }
         let outcome = match fetch(sandbox, &dir).await {
-            Ok(files) => store(workspace.to_path_buf(), name.clone(), files).await,
+            Ok(files) => {
+                store(
+                    workspace.to_path_buf(),
+                    name.clone(),
+                    thread.to_string(),
+                    files,
+                )
+                .await
+            }
             Err(e) => Err(e),
         };
         kept.push(SkillProject::new(&name, outcome));
@@ -90,10 +117,16 @@ pub(crate) async fn keep(sandbox: &dyn CodingSandbox, workspace: &Path) -> Vec<S
     kept
 }
 
-/// Put the projects kept from coding rounds back into a fresh bench.
-pub(crate) async fn restore(sandbox: &dyn CodingSandbox, workspace: &Path) -> Vec<SkillProject> {
+/// Put the projects kept from the bench of `thread` back into it, made
+/// afresh after it was reclaimed.
+pub(crate) async fn restore(
+    sandbox: &dyn CodingSandbox,
+    workspace: &Path,
+    thread: &str,
+) -> Vec<SkillProject> {
     let root = workspace.join(SKILL_PROJECTS);
-    let read = tokio::task::spawn_blocking(move || kept_projects(&root))
+    let thread = thread.to_string();
+    let read = tokio::task::spawn_blocking(move || kept_projects(&root, &thread))
         .await
         .map_err(eyre::Report::from)
         .and_then(|projects| projects);
@@ -112,7 +145,7 @@ pub(crate) async fn restore(sandbox: &dyn CodingSandbox, workspace: &Path) -> Ve
     restored
 }
 
-async fn put(sandbox: &dyn CodingSandbox, name: &str, files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+async fn put(sandbox: &dyn CodingSandbox, name: &str, files: &Source) -> Result<()> {
     for (relative, bytes) in files {
         let path = Path::new(SKILL_PROJECTS).join(name).join(relative);
         sandbox.write_bytes(&path, bytes).await?;
@@ -193,7 +226,7 @@ async fn project_name(sandbox: &dyn CodingSandbox, dir: &Path) -> Result<String>
 }
 
 /// The source files of the project at `dir` in the bench, read whole.
-async fn fetch(sandbox: &dyn CodingSandbox, dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+async fn fetch(sandbox: &dyn CodingSandbox, dir: &Path) -> Result<Source> {
     let shown = match dir.as_os_str().is_empty() {
         true => ".".to_string(),
         false => dir.display().to_string(),
@@ -244,18 +277,37 @@ async fn fetch(sandbox: &dyn CodingSandbox, dir: &Path) -> Result<Vec<(PathBuf, 
     Ok(files)
 }
 
-async fn store(workspace: PathBuf, name: String, files: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
-    tokio::task::spawn_blocking(move || mirror(&workspace, &name, &files)).await?
+async fn store(workspace: PathBuf, name: String, thread: String, files: Source) -> Result<()> {
+    tokio::task::spawn_blocking(move || mirror(&workspace, &name, &thread, &files)).await?
 }
 
-/// Make the project `name` in `workspace` hold exactly `files` as its source,
-/// leaving what is not source (its build output) as it is. Each file is
-/// replaced whole, so a reader on another replica never sees half of one.
-fn mirror(workspace: &Path, name: &str, files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
-    let dir = real_dir(
-        &real_dir(workspace, Path::new(SKILL_PROJECTS))?,
-        Path::new(name),
-    )?;
+/// Make the project `name` in `workspace` hold exactly `files` as its
+/// source, leaving what is not source (its build output) as it is. Each file
+/// is replaced whole, so a reader on another replica never sees half of one.
+/// A project there that no round kept, or that was changed since one did, is
+/// the agent's own work and is left as it is.
+fn mirror(workspace: &Path, name: &str, thread: &str, files: &Source) -> Result<()> {
+    let root = real_dir(workspace, Path::new(SKILL_PROJECTS))?;
+    let shown = format!("{SKILL_PROJECTS}/{name}");
+    match std::fs::symlink_metadata(root.join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_dir() => bail!("{shown} in your workspace is not a directory"),
+        Ok(_) => match read_mark(&root.join(name)) {
+            None => bail!(
+                "{shown} in your workspace holds a project no coding round wrote, so it was left \
+                 as it is: give the skill in the bench another name, or move that folder aside, \
+                 and run another round"
+            ),
+            Some(mark) if mark.digest != digest(&source(&root.join(name))?) => bail!(
+                "{shown} in your workspace was changed since a coding round kept it, so it was \
+                 left as it is: bring the bench copy in line with it, or move it aside, and run \
+                 another round"
+            ),
+            Some(_) => {}
+        },
+    }
+    let dir = real_dir(&root, Path::new(name))?;
     let wanted: BTreeSet<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
     for (stale, _) in project_source_files(&dir)? {
         if !wanted.contains(stale.as_path()) {
@@ -276,7 +328,45 @@ fn mirror(workspace: &Path, name: &str, files: &[(PathBuf, Vec<u8>)]) -> Result<
             replace(&target, bytes)?;
         }
     }
-    replace(&dir.join(KEPT_MARK), b"")
+    let mark = Mark {
+        digest: digest(files),
+        thread: thread.to_string(),
+    };
+    replace(&dir.join(KEPT_MARK), &serde_json::to_vec(&mark)?)
+}
+
+/// The mark a round left on the project at `dir`, if it carries one.
+fn read_mark(dir: &Path) -> Option<Mark> {
+    let path = dir.join(KEPT_MARK);
+    std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// The source of the project at `dir` in the workspace, read whole.
+fn source(dir: &Path) -> Result<Source> {
+    project_source_files(dir)?
+        .into_iter()
+        .map(|(relative, _)| {
+            let bytes = std::fs::read(dir.join(&relative))?;
+            Ok((relative, bytes))
+        })
+        .collect()
+}
+
+/// One digest over a project's source: every path and its bytes, in order.
+fn digest(files: &Source) -> String {
+    let mut sorted: Vec<&(PathBuf, Vec<u8>)> = files.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let hasher = sorted.iter().fold(Sha256::new(), |hasher, (path, bytes)| {
+        hasher
+            .chain_update(path.to_string_lossy().as_bytes())
+            .chain_update([0])
+            .chain_update((bytes.len() as u64).to_le_bytes())
+            .chain_update(bytes)
+    });
+    hex::encode(hasher.finalize())
 }
 
 /// `base/relative` as a directory, made where missing, refusing any part of
@@ -317,8 +407,8 @@ fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// Every project under `root` a coding round wrote, with its source.
-fn kept_projects(root: &Path) -> Result<Vec<(String, Vec<(PathBuf, Vec<u8>)>)>> {
+/// Every project under `root` a round of `thread` kept, with its source.
+fn kept_projects(root: &Path, thread: &str) -> Result<Vec<(String, Source)>> {
     match std::fs::symlink_metadata(root) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => bail!("{} is not a directory", root.display()),
@@ -332,20 +422,12 @@ fn kept_projects(root: &Path) -> Result<Vec<(String, Vec<(PathBuf, Vec<u8>)>)>> 
             continue;
         };
         let dir = entry.path();
-        let kept = is_skill_name(&name)
+        let ours = is_skill_name(&name)
             && entry.file_type()?.is_dir()
-            && std::fs::symlink_metadata(dir.join(KEPT_MARK)).is_ok_and(|meta| meta.is_file());
-        if !kept {
-            continue;
+            && read_mark(&dir).is_some_and(|mark| mark.thread == thread);
+        if ours {
+            projects.push((name, source(&dir)?));
         }
-        let files = project_source_files(&dir)?
-            .into_iter()
-            .map(|(relative, _)| {
-                let bytes = std::fs::read(dir.join(&relative))?;
-                Ok((relative, bytes))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        projects.push((name, files));
     }
     projects.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(projects)
@@ -357,6 +439,8 @@ mod tests {
 
     use super::*;
     use crate::coding_sandbox::adopt_workdir;
+
+    const THREAD: &str = "thread-1";
 
     fn write(root: &Path, files: &[(&str, &str)]) {
         for (path, text) in files {
@@ -395,7 +479,7 @@ mod tests {
             ],
         );
 
-        let kept = keep(bench.as_ref(), workspace.path()).await;
+        let kept = keep(bench.as_ref(), workspace.path(), THREAD).await;
 
         assert_eq!(
             kept,
@@ -432,13 +516,13 @@ mod tests {
                 ("wasm-skills/watch/src/old.rs", "gone next round"),
             ],
         );
-        keep(bench.as_ref(), workspace.path()).await;
+        keep(bench.as_ref(), workspace.path(), THREAD).await;
         let project = workspace.path().join("wasm-skills/watch");
         write(&project, &[("target/wasm/watch.wasm", "built")]);
 
         std::fs::remove_file(bench_dir.path().join("wasm-skills/watch/src/old.rs")).unwrap();
         write(bench_dir.path(), &[("wasm-skills/watch/src/lib.rs", "v2")]);
-        keep(bench.as_ref(), workspace.path()).await;
+        keep(bench.as_ref(), workspace.path(), THREAD).await;
 
         assert_eq!(
             std::fs::read_to_string(project.join("src/lib.rs")).unwrap(),
@@ -465,7 +549,7 @@ mod tests {
             ],
         );
 
-        let kept = keep(bench.as_ref(), workspace.path()).await;
+        let kept = keep(bench.as_ref(), workspace.path(), THREAD).await;
 
         assert_eq!(kept.len(), 2);
         assert_eq!(kept.iter().filter(|p| p.error.is_none()).count(), 1);
@@ -486,7 +570,7 @@ mod tests {
             ],
         );
 
-        let kept = keep(bench.as_ref(), workspace.path()).await;
+        let kept = keep(bench.as_ref(), workspace.path(), THREAD).await;
 
         assert_eq!(
             kept.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
@@ -505,7 +589,9 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         write(bench_dir.path(), &[("Bad_Dir/Skill.toml", "not toml [")]);
 
-        assert!(keep(bench.as_ref(), workspace.path()).await.is_empty());
+        assert!(keep(bench.as_ref(), workspace.path(), THREAD)
+            .await
+            .is_empty());
         assert!(!workspace.path().join("wasm-skills").exists());
     }
 
@@ -518,14 +604,14 @@ mod tests {
         std::os::unix::fs::symlink(elsewhere.path(), workspace.path().join("wasm-skills")).unwrap();
         write(bench_dir.path(), &[("w/Skill.toml", &manifest("w"))]);
 
-        let kept = keep(bench.as_ref(), workspace.path()).await;
+        let kept = keep(bench.as_ref(), workspace.path(), THREAD).await;
 
         assert!(kept[0].error.is_some());
         assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
-    async fn a_fresh_bench_gets_back_only_the_projects_rounds_wrote() {
+    async fn a_reset_bench_gets_back_only_the_projects_its_own_thread_kept() {
         let workspace = tempfile::tempdir().unwrap();
         let (bench_dir, bench) = bench();
         write(
@@ -535,14 +621,20 @@ mod tests {
                 ("wasm-skills/watch/src/lib.rs", "kept"),
             ],
         );
-        keep(bench.as_ref(), workspace.path()).await;
+        keep(bench.as_ref(), workspace.path(), THREAD).await;
+        let (other_dir, other) = bench();
+        write(
+            other_dir.path(),
+            &[("wasm-skills/theirs/Skill.toml", &manifest("theirs"))],
+        );
+        keep(other.as_ref(), workspace.path(), "thread-2").await;
         write(
             workspace.path(),
             &[("wasm-skills/scaffolded/Skill.toml", &manifest("scaffolded"))],
         );
 
         let (fresh_dir, fresh) = bench();
-        let restored = restore(fresh.as_ref(), workspace.path()).await;
+        let restored = restore(fresh.as_ref(), workspace.path(), THREAD).await;
 
         assert_eq!(
             restored,
@@ -556,12 +648,76 @@ mod tests {
             std::fs::read_to_string(fresh_dir.path().join("wasm-skills/watch/src/lib.rs")).unwrap(),
             "kept"
         );
+        assert!(!fresh_dir.path().join("wasm-skills/theirs").exists());
         assert!(!fresh_dir.path().join("wasm-skills/scaffolded").exists());
         assert!(!fresh_dir
             .path()
             .join("wasm-skills/watch")
             .join(KEPT_MARK)
             .exists());
+    }
+
+    #[tokio::test]
+    async fn the_agents_own_project_of_the_same_name_is_never_written_over() {
+        let workspace = tempfile::tempdir().unwrap();
+        write(
+            workspace.path(),
+            &[
+                ("wasm-skills/watch/Skill.toml", &manifest("watch")),
+                ("wasm-skills/watch/src/lib.rs", "scaffolded here"),
+            ],
+        );
+        let (bench_dir, bench) = bench();
+        write(
+            bench_dir.path(),
+            &[
+                ("wasm-skills/watch/Skill.toml", &manifest("watch")),
+                ("wasm-skills/watch/src/lib.rs", "from the bench"),
+            ],
+        );
+
+        let kept = keep(bench.as_ref(), workspace.path(), THREAD).await;
+
+        assert!(kept[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("no coding round wrote"));
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("wasm-skills/watch/src/lib.rs")).unwrap(),
+            "scaffolded here"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_made_in_the_workspace_since_a_round_kept_it_is_never_written_over() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (bench_dir, bench) = bench();
+        write(
+            bench_dir.path(),
+            &[
+                ("wasm-skills/watch/Skill.toml", &manifest("watch")),
+                ("wasm-skills/watch/src/lib.rs", "v1"),
+            ],
+        );
+        keep(bench.as_ref(), workspace.path(), THREAD).await;
+        write(
+            workspace.path(),
+            &[("wasm-skills/watch/src/lib.rs", "fixed here")],
+        );
+        write(bench_dir.path(), &[("wasm-skills/watch/src/lib.rs", "v2")]);
+
+        let kept = keep(bench.as_ref(), workspace.path(), THREAD).await;
+
+        assert!(kept[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("changed since a coding round kept it"));
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("wasm-skills/watch/src/lib.rs")).unwrap(),
+            "fixed here"
+        );
     }
 
     #[test]

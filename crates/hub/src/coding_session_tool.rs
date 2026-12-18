@@ -1056,9 +1056,12 @@ impl CodingSessionTool {
         );
         let sandbox = self.provision(leg.project, &scope, leg.tokens).await?;
         let bench = matches!(leg.workspace, Workspace::Bench { .. });
-        let made = bench && sandbox.fresh();
-        let restored = match made {
-            true => skill_projects::restore(sandbox.as_ref(), &self.service.workspace).await,
+        let reset = bench && sandbox.fresh() && leg.continues;
+        let restored = match reset {
+            true => {
+                skill_projects::restore(sandbox.as_ref(), &self.service.workspace, leg.session_id)
+                    .await
+            }
             false => Vec::new(),
         };
         let kept = sandbox.placement().is_some_and(|placement| placement.jobs);
@@ -1086,7 +1089,10 @@ impl CodingSessionTool {
             .run(Arc::clone(&sandbox), &round, ctx, None, None)
             .await;
         let kept = match bench {
-            true => skill_projects::keep(sandbox.as_ref(), &self.service.workspace).await,
+            true => {
+                skill_projects::keep(sandbox.as_ref(), &self.service.workspace, leg.session_id)
+                    .await
+            }
             false => Vec::new(),
         };
         Ok(Ran {
@@ -1094,7 +1100,7 @@ impl CodingSessionTool {
             before,
             result,
             upkeep: BenchUpkeep {
-                reset: made && leg.continues,
+                reset,
                 restored,
                 kept,
             },
@@ -1862,8 +1868,8 @@ mod tests {
     fn skill_writing(failing: bool) -> Rounds {
         Rounds {
             writes: vec![
-                ("proto/feed/Skill.toml", SKILL),
-                ("proto/feed/src/lib.rs", "pub fn scan() {}"),
+                ("wasm-skills/feed-watch/Skill.toml", SKILL),
+                ("wasm-skills/feed-watch/src/lib.rs", "pub fn scan() {}"),
             ],
             failing,
             ..Default::default()
