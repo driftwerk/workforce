@@ -236,7 +236,7 @@ async fn its_plan_moving_on_reaches_its_conversation_as_a_notice_in_its_own_word
 async fn a_plan_with_nothing_left_to_do_is_finished_by_desk_and_its_boss_told_once() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", ACTS)).await;
         b.open_dm();
         let id = proposed(&b.d, dir.path(), 2).await.summary.plan.id;
         b.d.approve_plan(id, 1, &By::you()).await.unwrap();
@@ -266,7 +266,7 @@ async fn a_plan_with_nothing_left_to_do_is_finished_by_desk_and_its_boss_told_on
 async fn a_conversation_boss_finishes_only_a_plan_settled_with_its_goal_not_read_met() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", ACTS)).await;
         b.open_dm();
         let folder = dir.path().to_string_lossy().into_owned();
         let made = b
@@ -384,7 +384,7 @@ async fn a_plan_made_before_its_conversation_began_is_left_to_it_and_one_made_si
 async fn a_settled_plan_whose_goal_is_met_later_is_finished_by_desk() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", ACTS)).await;
         b.open_dm();
         let folder = dir.path().to_string_lossy().into_owned();
         let made = b
@@ -411,6 +411,7 @@ async fn a_settled_plan_whose_goal_is_met_later_is_finished_by_desk() {
         };
         b.crew.goal_met(id, met).await.unwrap();
         eventually("the plan finished", async || {
+            b.crew.run_plans().await;
             (b.d.plan(id).await.ok()?.summary.plan.state == PlanState::Done).then_some(())
         })
         .await;
