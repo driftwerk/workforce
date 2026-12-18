@@ -42,13 +42,31 @@ pub(crate) struct SkillProject {
     pub error: Option<String>,
 }
 
-/// What a project's [`KEPT_MARK`] holds: the digest of the source a round
-/// kept, so an edit made in the workspace since is never written over, and
-/// the thread whose bench it came from, the one a reset bench gets it back.
+/// What a project's [`KEPT_MARK`] holds: the thread whose bench it came
+/// from, the one a reset bench gets it back, and the digest of each file a
+/// round kept, so an edit made in the workspace since is never written over
+/// while a file the workspace added, such as the `Cargo.lock` a build
+/// writes, is not taken for one.
 #[derive(Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 struct Mark {
-    digest: String,
     thread: String,
+    files: BTreeMap<String, String>,
+}
+
+impl Mark {
+    fn new(thread: &str, files: &Source) -> Self {
+        Self {
+            thread: thread.to_string(),
+            files: digests(files),
+        }
+    }
+
+    /// Whether every file it kept is still in `current` as it was kept.
+    fn holds(&self, current: &BTreeMap<String, String>) -> bool {
+        self.files
+            .iter()
+            .all(|(path, digest)| current.get(path) == Some(digest))
+    }
 }
 
 /// A project's source files, by path relative to it.
@@ -281,16 +299,18 @@ async fn store(workspace: PathBuf, name: String, thread: String, files: Source) 
     tokio::task::spawn_blocking(move || mirror(&workspace, &name, &thread, &files)).await?
 }
 
-/// Make the project `name` in `workspace` hold exactly `files` as its
-/// source, leaving what is not source (its build output) as it is. Each file
+/// Make the project `name` in `workspace` hold `files` as the round left
+/// them, dropping a file an earlier round kept that this one no longer has,
+/// and leaving whatever else the workspace holds (a build's output, its
+/// `Cargo.lock`) as it is. Each file
 /// is replaced whole, so a reader on another replica never sees half of one.
 /// A project there that no round kept, or that was changed since one did, is
 /// the agent's own work and is left as it is.
 fn mirror(workspace: &Path, name: &str, thread: &str, files: &Source) -> Result<()> {
     let root = real_dir(workspace, Path::new(SKILL_PROJECTS))?;
     let shown = format!("{SKILL_PROJECTS}/{name}");
-    match std::fs::symlink_metadata(root.join(name)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    let previous = match std::fs::symlink_metadata(root.join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e.into()),
         Ok(meta) if !meta.is_dir() => bail!("{shown} in your workspace is not a directory"),
         Ok(_) => match read_mark(&root.join(name)) {
@@ -299,18 +319,19 @@ fn mirror(workspace: &Path, name: &str, thread: &str, files: &Source) -> Result<
                  as it is: give the skill in the bench another name, or move that folder aside, \
                  and run another round"
             ),
-            Some(mark) if mark.digest != digest(&source(&root.join(name))?) => bail!(
+            Some(mark) if !mark.holds(&digests(&source(&root.join(name))?)) => bail!(
                 "{shown} in your workspace was changed since a coding round kept it, so it was \
                  left as it is: bring the bench copy in line with it, or move it aside, and run \
                  another round"
             ),
-            Some(_) => {}
+            Some(mark) => mark.files,
         },
-    }
+    };
     let dir = real_dir(&root, Path::new(name))?;
-    let wanted: BTreeSet<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
+    let wanted = digests(files);
     for (stale, _) in project_source_files(&dir)? {
-        if !wanted.contains(stale.as_path()) {
+        let key = stale.to_string_lossy();
+        if previous.contains_key(key.as_ref()) && !wanted.contains_key(key.as_ref()) {
             std::fs::remove_file(dir.join(&stale))?;
         }
     }
@@ -328,11 +349,10 @@ fn mirror(workspace: &Path, name: &str, thread: &str, files: &Source) -> Result<
             replace(&target, bytes)?;
         }
     }
-    let mark = Mark {
-        digest: digest(files),
-        thread: thread.to_string(),
-    };
-    replace(&dir.join(KEPT_MARK), &serde_json::to_vec(&mark)?)
+    replace(
+        &dir.join(KEPT_MARK),
+        &serde_json::to_vec(&Mark::new(thread, files))?,
+    )
 }
 
 /// The mark a round left on the project at `dir`, if it carries one.
@@ -355,18 +375,17 @@ fn source(dir: &Path) -> Result<Source> {
         .collect()
 }
 
-/// One digest over a project's source: every path and its bytes, in order.
-fn digest(files: &Source) -> String {
-    let mut sorted: Vec<&(PathBuf, Vec<u8>)> = files.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    let hasher = sorted.iter().fold(Sha256::new(), |hasher, (path, bytes)| {
-        hasher
-            .chain_update(path.to_string_lossy().as_bytes())
-            .chain_update([0])
-            .chain_update((bytes.len() as u64).to_le_bytes())
-            .chain_update(bytes)
-    });
-    hex::encode(hasher.finalize())
+/// Each file's digest, by its path in the project.
+fn digests(files: &Source) -> BTreeMap<String, String> {
+    files
+        .iter()
+        .map(|(path, bytes)| {
+            (
+                path.to_string_lossy().into_owned(),
+                hex::encode(Sha256::digest(bytes)),
+            )
+        })
+        .collect()
 }
 
 /// `base/relative` as a directory, made where missing, refusing any part of
@@ -532,6 +551,36 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(project.join("target/wasm/watch.wasm")).unwrap(),
             "built"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_file_a_build_wrote_in_the_workspace_never_holds_back_the_next_round() {
+        let (bench_dir, bench) = bench();
+        let workspace = tempfile::tempdir().unwrap();
+        write(
+            bench_dir.path(),
+            &[
+                ("wasm-skills/watch/Skill.toml", &manifest("watch")),
+                ("wasm-skills/watch/Cargo.toml", "[package]"),
+                ("wasm-skills/watch/src/lib.rs", "v1"),
+            ],
+        );
+        keep(bench.as_ref(), workspace.path(), THREAD).await;
+        let project = workspace.path().join("wasm-skills/watch");
+        write(&project, &[("Cargo.lock", "# built in the workspace")]);
+
+        write(bench_dir.path(), &[("wasm-skills/watch/src/lib.rs", "v2")]);
+        let kept = keep(bench.as_ref(), workspace.path(), THREAD).await;
+
+        assert_eq!(kept[0].error, None);
+        assert_eq!(
+            std::fs::read_to_string(project.join("src/lib.rs")).unwrap(),
+            "v2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join("Cargo.lock")).unwrap(),
+            "# built in the workspace"
         );
     }
 

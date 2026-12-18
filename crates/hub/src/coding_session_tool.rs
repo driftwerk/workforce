@@ -467,8 +467,8 @@ impl BenchUpkeep {
                 ),
             };
             format!(
-                "Your bench was reclaimed after sitting idle, so this round ran in a fresh one \
-                 without its earlier files or conversation. {restored}"
+                "Your bench was made afresh, as a reclaimed one is, so this round ran without \
+                 its earlier files or conversation. {restored}"
             )
         })
     }
@@ -1938,7 +1938,7 @@ mod tests {
 
         let again = b.run().await;
         let note = again.output["bench_reset"].as_str().unwrap();
-        assert!(note.contains("reclaimed"), "{note}");
+        assert!(note.contains("made afresh"), "{note}");
         assert!(note.contains("wasm-skills/feed-watch"), "{note}");
     }
 
