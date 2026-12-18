@@ -547,7 +547,7 @@ mod tests {
                     .into_iter()
                     .map(|(row, _)| row.request_id)
                     .collect();
-                assert_eq!(pending, [reminded.request_id.clone()]);
+                assert_eq!(pending, std::slice::from_ref(&reminded.request_id));
             },
         )
         .await;
