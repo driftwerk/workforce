@@ -46,6 +46,7 @@ use crate::projects::setup::{SetupReport, SetupRunner};
 use crate::projects::{sandbox_git, work_session, workspace_scope};
 use crate::serve::AgentService;
 use crate::vault::Vault;
+use workforce_agent::follow_through::WorkMark;
 
 /// What one coding round is allowed to spend, so control returns to the driver
 /// after a focused chunk of work rather than the subprocess running open-endedly.
@@ -491,6 +492,21 @@ impl BenchUpkeep {
         if let Some(note) = self.kept_note() {
             result["skill_projects_note"] = serde_json::json!(note);
         }
+        workforce_agent::follow_through::mark(
+            result,
+            self.kept
+                .iter()
+                .filter(|project| project.changed)
+                .map(|project| {
+                    WorkMark::staged(
+                        crate::wasm_skill_tools::skill_work(&project.name),
+                        format!(
+                            "written in a coding round, kept at {}, not built or installed",
+                            project.project_path
+                        ),
+                    )
+                }),
+        );
     }
 
     /// The upkeep as lines after a failed round's reason.
@@ -1889,6 +1905,22 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("wasm_skill.build"));
+        assert_eq!(
+            workforce_agent::follow_through::staged(&[workforce_agent::runner::ToolInvocation {
+                tool_name: "coding.session".into(),
+                input: serde_json::Value::Null,
+                output: ran.output.clone(),
+                success: true,
+                policy_decision: "allow".into(),
+                duration_ms: 0,
+                denial_reason: None,
+                error: None,
+            }]),
+            [
+                "skill:feed-watch: written in a coding round, kept at wasm-skills/feed-watch, not \
+              built or installed"
+            ]
+        );
         assert!(ran.output.get("bench_reset").is_none());
         assert_eq!(
             std::fs::read_to_string(

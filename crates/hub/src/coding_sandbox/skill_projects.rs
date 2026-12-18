@@ -40,6 +40,9 @@ pub(crate) struct SkillProject {
     pub project_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether the round changed its source from what was kept before.
+    #[serde(skip)]
+    pub changed: bool,
 }
 
 /// What a project's [`KEPT_MARK`] holds: the thread whose bench it came
@@ -73,10 +76,11 @@ impl Mark {
 type Source = Vec<(PathBuf, Vec<u8>)>;
 
 impl SkillProject {
-    fn new(name: &str, outcome: Result<()>) -> Self {
+    fn new(name: &str, outcome: Result<bool>) -> Self {
         Self {
             name: name.to_string(),
             project_path: format!("{SKILL_PROJECTS}/{name}"),
+            changed: matches!(outcome, Ok(true)),
             error: outcome.err().map(|e| e.to_string()),
         }
     }
@@ -157,7 +161,7 @@ pub(crate) async fn restore(
     };
     let mut restored = Vec::with_capacity(projects.len());
     for (name, files) in projects {
-        let outcome = put(sandbox, &name, &files).await;
+        let outcome = put(sandbox, &name, &files).await.map(|()| false);
         restored.push(SkillProject::new(&name, outcome));
     }
     restored
@@ -295,7 +299,7 @@ async fn fetch(sandbox: &dyn CodingSandbox, dir: &Path) -> Result<Source> {
     Ok(files)
 }
 
-async fn store(workspace: PathBuf, name: String, thread: String, files: Source) -> Result<()> {
+async fn store(workspace: PathBuf, name: String, thread: String, files: Source) -> Result<bool> {
     tokio::task::spawn_blocking(move || mirror(&workspace, &name, &thread, &files)).await?
 }
 
@@ -305,8 +309,9 @@ async fn store(workspace: PathBuf, name: String, thread: String, files: Source) 
 /// `Cargo.lock`) as it is. Each file
 /// is replaced whole, so a reader on another replica never sees half of one.
 /// A project there that no round kept, or that was changed since one did, is
-/// the agent's own work and is left as it is.
-fn mirror(workspace: &Path, name: &str, thread: &str, files: &Source) -> Result<()> {
+/// the agent's own work and is left as it is. Whether the round changed what
+/// was kept before.
+fn mirror(workspace: &Path, name: &str, thread: &str, files: &Source) -> Result<bool> {
     let root = real_dir(workspace, Path::new(SKILL_PROJECTS))?;
     let shown = format!("{SKILL_PROJECTS}/{name}");
     let previous = match std::fs::symlink_metadata(root.join(name)) {
@@ -352,7 +357,8 @@ fn mirror(workspace: &Path, name: &str, thread: &str, files: &Source) -> Result<
     replace(
         &dir.join(KEPT_MARK),
         &serde_json::to_vec(&Mark::new(thread, files))?,
-    )
+    )?;
+    Ok(previous != wanted)
 }
 
 /// The mark a round left on the project at `dir`, if it carries one.
@@ -506,6 +512,7 @@ mod tests {
                 name: "cve-watch".into(),
                 project_path: "wasm-skills/cve-watch".into(),
                 error: None,
+                changed: true,
             }]
         );
         let project = workspace.path().join("wasm-skills/cve-watch");
@@ -538,10 +545,12 @@ mod tests {
         keep(bench.as_ref(), workspace.path(), THREAD).await;
         let project = workspace.path().join("wasm-skills/watch");
         write(&project, &[("target/wasm/watch.wasm", "built")]);
+        let unchanged = keep(bench.as_ref(), workspace.path(), THREAD).await;
+        assert!(!unchanged[0].changed, "a round that left it as it was");
 
         std::fs::remove_file(bench_dir.path().join("wasm-skills/watch/src/old.rs")).unwrap();
         write(bench_dir.path(), &[("wasm-skills/watch/src/lib.rs", "v2")]);
-        keep(bench.as_ref(), workspace.path(), THREAD).await;
+        assert!(keep(bench.as_ref(), workspace.path(), THREAD).await[0].changed);
 
         assert_eq!(
             std::fs::read_to_string(project.join("src/lib.rs")).unwrap(),
@@ -691,6 +700,7 @@ mod tests {
                 name: "watch".into(),
                 project_path: "wasm-skills/watch".into(),
                 error: None,
+                changed: false,
             }]
         );
         assert_eq!(
