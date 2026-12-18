@@ -893,7 +893,7 @@ pub(crate) struct HubConversations(pub(crate) Arc<GatewayState>);
 impl HubConversations {
     /// The person a request is from, when they may read their
     /// conversations.
-    async fn person(
+    pub(crate) async fn person(
         &self,
         headers: &HeaderMap,
         token: Option<&str>,
@@ -935,7 +935,10 @@ impl HubConversations {
         Ok(owner)
     }
 
-    fn agent(&self, agent: &str) -> Result<Arc<crate::serve::AgentService>, ConversationError> {
+    pub(crate) fn agent(
+        &self,
+        agent: &str,
+    ) -> Result<Arc<crate::serve::AgentService>, ConversationError> {
         self.0
             .registry
             .get(agent)
