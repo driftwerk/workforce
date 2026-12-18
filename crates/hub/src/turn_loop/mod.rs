@@ -2770,15 +2770,51 @@ pub(crate) async fn commitment_caveat_block(
     if crate::commitments::has_backing_call(invocations) {
         return None;
     }
+    let reply = light_check(
+        service.llm.as_ref(),
+        &service.cost_tracker,
+        service.agent_id.as_str(),
+        origin,
+        LightCheck {
+            system: crate::commitments::COMMITMENT_SYSTEM,
+            prompt: crate::commitments::answer_tail(answer).to_string(),
+            model: snapshot.claim_grounding.model.as_deref(),
+            timeout_secs: COMMITMENT_CHECK_TIMEOUT_SECS,
+            task: "commitment_check",
+            description: "claim_grounding:commitments",
+        },
+    )
+    .await?;
+    crate::commitments::parse_commitment(&reply).map(|c| crate::commitments::caveat_block(&c))
+}
+
+/// A light model's check at the end of a turn: `prompt` under `system`,
+/// billed as `task`.
+struct LightCheck<'a> {
+    system: &'static str,
+    prompt: String,
+    model: Option<&'a str>,
+    timeout_secs: u64,
+    task: &'static str,
+    description: &'static str,
+}
+
+/// The text of `check`'s reply; `None` when it failed or did not answer in
+/// time, so a check never holds a turn back.
+async fn light_check(
+    llm: &dyn workforce_agent::llm::provider::LlmProvider,
+    costs: &workforce_common::cost::CostTracker,
+    agent: &str,
+    origin: Origin,
+    check: LightCheck<'_>,
+) -> Option<String> {
     let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(COMMITMENT_CHECK_TIMEOUT_SECS),
-        with_served_log(with_reasoning_suppressed(service.llm.create_message(
-            Some(crate::commitments::COMMITMENT_SYSTEM),
-            &[LlmMessage::user(
-                crate::commitments::answer_tail(answer).to_string(),
-            )],
+        std::time::Duration::from_secs(check.timeout_secs),
+        with_served_log(with_reasoning_suppressed(llm.create_message(
+            Some(check.system),
+            &[LlmMessage::user(check.prompt)],
             &[],
-            snapshot.claim_grounding.model.as_deref(),
+            check.model,
             Some(300),
             true,
         ))),
@@ -2787,29 +2823,96 @@ pub(crate) async fn commitment_caveat_block(
     match outcome {
         Ok((Ok(response), served)) => {
             let billed_to = crate::user_config::current_billing_identity_id();
-            service.cost_tracker.record(CostEntry {
-                task_type: Some("commitment_check"),
+            costs.record(CostEntry {
+                task_type: Some(check.task),
                 identity_id: billed_to.as_deref(),
-                description: Some("claim_grounding:commitments"),
+                description: Some(check.description),
                 served,
                 ..CostEntry::new(
-                    service.agent_id.as_str(),
+                    agent,
                     &response.model,
                     TokenCounts::from(&response.usage),
                     origin,
                 )
             });
-            crate::commitments::parse_commitment(&response.all_text().unwrap_or_default())
-                .map(|c| crate::commitments::caveat_block(&c))
+            Some(response.all_text().unwrap_or_default())
         }
         Ok((Err(e), _)) => {
-            tracing::warn!(target: "commitments", agent = %service.agent_id, error = %e, "commitment classifier failed");
+            tracing::warn!(target: "turn_checks", check = check.task, agent, error = %e, "the check failed");
             None
         }
         Err(_) => {
-            tracing::warn!(target: "commitments", agent = %service.agent_id, timeout_secs = COMMITMENT_CHECK_TIMEOUT_SECS, "commitment classifier timed out");
+            tracing::warn!(target: "turn_checks", check = check.task, agent, timeout_secs = check.timeout_secs, "the check timed out");
             None
         }
+    }
+}
+
+/// The follow-through check `[tools.follow_through]` gives a turn `user`
+/// takes on `message` in `session`: only one a person asked for
+/// ([`crate::desk_floor::asked_by_person`]), never a heartbeat, schedule,
+/// check-in or resumed turn, nor a boss conversation's, whose answers report
+/// on work others are still doing. `None` when it is off.
+pub(crate) fn follow_through(
+    service: &AgentService,
+    user: &str,
+    message: &str,
+    desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    session: &Session,
+) -> Option<Arc<dyn workforce_agent::follow_through::FollowThrough>> {
+    let config = &service.config.tools.follow_through;
+    let asked = crate::desk_floor::asked_by_person(desk, user, message)
+        && !session.is_boss_conversation()
+        && !session.claims_desk_boss();
+    (config.enabled && asked).then(|| {
+        let origin = Origin::of_session_turn(user, session, session.is_voice_turn());
+        Arc::new(LeftUndone {
+            llm: Arc::clone(&service.llm),
+            costs: Arc::clone(&service.cost_tracker),
+            agent: service.agent_id.as_str().to_string(),
+            model: config.model.clone().or_else(|| light_model(service)),
+            origin,
+        }) as Arc<dyn workforce_agent::follow_through::FollowThrough>
+    })
+}
+
+/// How long a turn about to answer waits on the follow-through check; one
+/// that does not answer in time lets the turn end as it would have.
+const FOLLOW_THROUGH_TIMEOUT_SECS: u64 = 10;
+
+/// Asks the agent's light model whether an answer leaves the request undone.
+struct LeftUndone {
+    llm: Arc<dyn workforce_agent::llm::provider::LlmProvider>,
+    costs: Arc<workforce_common::cost::CostTracker>,
+    agent: String,
+    model: Option<String>,
+    origin: Origin,
+}
+
+#[async_trait::async_trait]
+impl workforce_agent::follow_through::FollowThrough for LeftUndone {
+    async fn left_undone(
+        &self,
+        request: &[String],
+        answer: &str,
+        staged: &[String],
+    ) -> Option<String> {
+        let reply = light_check(
+            self.llm.as_ref(),
+            &self.costs,
+            &self.agent,
+            self.origin,
+            LightCheck {
+                system: crate::commitments::LEFT_UNDONE_SYSTEM,
+                prompt: crate::commitments::left_undone_prompt(request, answer, staged),
+                model: self.model.as_deref(),
+                timeout_secs: FOLLOW_THROUGH_TIMEOUT_SECS,
+                task: "follow_through_check",
+                description: "tools:follow_through",
+            },
+        )
+        .await?;
+        crate::commitments::parse_left_undone(&reply)
     }
 }
 
@@ -3892,6 +3995,7 @@ pub(crate) async fn process_admitted(
         interactive: !is_automated_source(user),
         self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
         compile_gate: service.compile_gate(),
+        follow_through: follow_through(service, user, message, None, &session),
     };
 
     let runner = runner_on(
@@ -4488,6 +4592,7 @@ pub(crate) async fn run_isolated(
         compile_gate: matches!(profile, AgentProfile::Full)
             .then(|| service.compile_gate())
             .flatten(),
+        follow_through: None,
     };
 
     // A worker sees only the read-only research subset; a full agent sees
@@ -5511,6 +5616,7 @@ pub(crate) async fn stream_admitted(
         interactive: !is_automated_source(user),
         self_serve,
         compile_gate: service.compile_gate(),
+        follow_through: follow_through(service, user, message, desk, &session),
     };
 
     let runner = runner_on(
@@ -5856,14 +5962,9 @@ pub(crate) async fn stream_admitted(
                 // afterwards as its own follow-up stream segment on this real
                 // sender.
                 let grounding_progress = progress_tx.clone();
-                // Editor mode hides the draft: the runner streams into a
-                // filter that drops the answer-text events and relays the
-                // agent's tool activity to the real sender, so there is no
-                // dead air while the editor runs. The forwarder ends when the
-                // runner drops `filtered_tx`, so nothing else may hold it.
-                // Installed only when the editor can actually run (source-read
-                // tools exist) — otherwise the draft streams live as today.
-                let runner_tx = progress_tx;
+                // A boss turn hears what it says between its calls on the
+                // way, caught up with before its answer is kept.
+                let (runner_tx, hearing) = crate::boss::closing::Hearing::tap(progress_tx);
                 // Set the requester's platform id for the cross-channel read
                 // gate, around the run so `SessionContext::capture` carries it
                 // into the runner's tool-execution spawns.
@@ -5943,6 +6044,8 @@ pub(crate) async fn stream_admitted(
                         return Err(e);
                     }
                 };
+
+                hearing.caught_up().await;
 
                 // If cancelled after completion, skip session save. A
                 // shutdown-cancel is NOT that case: the answer is finished

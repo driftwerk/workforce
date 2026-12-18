@@ -7,6 +7,7 @@ pub mod consolidation;
 pub mod data;
 pub mod export;
 pub mod ffmpeg;
+pub mod follow_through;
 pub mod llm;
 pub mod model_router;
 pub mod personal;

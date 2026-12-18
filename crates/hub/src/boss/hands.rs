@@ -744,6 +744,7 @@ async fn attempt(
                 .filter_map(|m| m.external_id.clone())
                 .collect(),
             closing: turn.closing(result),
+            answers: turn.told_between(),
             reply: service
                 .sessions
                 .get(&session_id)

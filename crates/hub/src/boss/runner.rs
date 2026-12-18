@@ -135,6 +135,9 @@ pub(crate) enum Ended {
         took: HashSet<String>,
         closing: Closing,
         reply: Option<Reply>,
+        /// What it said between its calls that answers the person, kept as
+        /// its told answers.
+        answers: Vec<Reply>,
     },
     /// The person stopped it: the conversation pauses, its notices wait.
     Stopped,
@@ -457,9 +460,14 @@ impl Runner {
         let turn = BossTurn::new(turn, &batch);
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         match &ended {
-            Ended::Kept { closing, reply, .. } => {
+            Ended::Kept {
+                closing,
+                reply,
+                answers,
+                ..
+            } => {
                 let stopped = self
-                    .closed(c, &turn, *closing, reply.as_ref(), gives, work)
+                    .closed(c, &turn, *closing, reply.as_ref(), answers, gives, work)
                     .await?;
                 let after = self.hands.context(c).await?;
                 self.hands.keep_context(c, &after).await?;
@@ -535,11 +543,12 @@ impl Runner {
         turn: &BossTurn,
         closing: Closing,
         reply: Option<&Reply>,
+        answers: &[Reply],
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
     ) -> Result<bool> {
         if closing != Closing::Unsaid {
-            self.answered(c, closing, reply).await;
+            self.answered(c, closing, reply, answers).await;
             return Ok(false);
         }
         let store = self.bosses.store.as_ref();
@@ -559,7 +568,12 @@ impl Runner {
                 closing: Closing::Unsaid,
                 ..
             } => self.unfinished(c, &again).await,
-            Ended::Kept { closing, reply, .. } => self.answered(c, closing, reply.as_ref()).await,
+            Ended::Kept {
+                closing,
+                reply,
+                answers,
+                ..
+            } => self.answered(c, closing, reply.as_ref(), &answers).await,
             Ended::Stopped => {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
                 return Ok(true);
@@ -575,9 +589,19 @@ impl Runner {
         Ok(false)
     }
 
-    /// Tells `c`'s person the closing words of a turn that closed on
-    /// `closing` with `reply`, when they are its answer to them.
-    async fn answered(&self, c: &Conversation, closing: Closing, reply: Option<&Reply>) {
+    /// Tells `c`'s person what a turn said between its calls that answers
+    /// them, `answers`, and its closing words, `reply`, when it closed on
+    /// `closing` with them as its answer to them.
+    async fn answered(
+        &self,
+        c: &Conversation,
+        closing: Closing,
+        reply: Option<&Reply>,
+        answers: &[Reply],
+    ) {
+        for answer in answers {
+            self.hands.told(c, answer).await;
+        }
         match (closing, reply) {
             (Closing::Told, Some(reply)) => self.hands.told(c, reply).await,
             (Closing::Told, None) => {
