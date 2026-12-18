@@ -175,10 +175,12 @@ async fn remind(
     };
     let text = reminder(row, waited, Utc::now());
     for target in targets.iter().filter(|t| !t.slack_user_id.is_empty()) {
-        let channel = match target.dm_channel.clone() {
-            Some(dm) => dm,
+        // Under the card when its DM is known; a card elsewhere (a channel)
+        // has no thread in the DM, so the line starts one.
+        let (channel, thread) = match target.dm_channel.clone() {
+            Some(dm) => (dm, target.message_ts.clone()),
             None => match surface.open_conversation(&target.slack_user_id).await {
-                Ok(dm) => dm,
+                Ok(dm) => (dm, None),
                 Err(e) => {
                     tracing::warn!(error = %e, request = %row.request_id, "approval reminders: opening the DM failed");
                     continue;
@@ -186,7 +188,7 @@ async fn remind(
             },
         };
         let message = OutboundMessage {
-            thread_id: target.message_ts.clone(),
+            thread_id: thread,
             ..OutboundMessage::text(channel, text.clone())
         };
         if let Err(e) = surface.send_message(&message).await {
