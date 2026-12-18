@@ -501,7 +501,8 @@ impl Limits {
 
     /// The person said go on to conversation `id`: it starts new sessions
     /// past their limit until the window holding it lapses, and a pause for
-    /// their limit or a runaway lifts. What they are told.
+    /// their limit or a runaway lifts, on the rest of its family too, as
+    /// their turns are counted together. What they are told.
     pub async fn go_on(&self, id: Uuid) -> Result<String> {
         let c = self
             .store
@@ -534,6 +535,20 @@ impl Limits {
         }
         let c = self.store.conversation(id).await?.unwrap_or(c);
         let lifted = self.lift(&c, &[PauseWhy::Limit, PauseWhy::Runaway]).await?;
+        for other in self.family_of(&c).await? {
+            if let Some(until) = until {
+                self.store.go_on(other.id, Some(until)).await?;
+            }
+            if other
+                .pause
+                .as_ref()
+                .is_some_and(|p| p.why == PauseWhy::Runaway)
+            {
+                self.hub.release(&other, &r.work);
+            }
+            self.lift(&other, &[PauseWhy::Limit, PauseWhy::Runaway])
+                .await?;
+        }
         let going = until.map(|u| {
             format!(
                 "New work starts past your limit until {}.",
@@ -552,6 +567,21 @@ impl Limits {
             (None, None) if lifted => "Going on.".into(),
             (None, None) => "Nothing holds it now.".into(),
         })
+    }
+
+    /// The rest of `c`'s family: its main and the children beside it.
+    async fn family_of(&self, c: &Conversation) -> Result<Vec<Conversation>> {
+        let root = c.root();
+        let main = match root == c.id {
+            true => None,
+            false => self.store.conversation(root).await?,
+        };
+        let children = self.store.children(root, false).await?;
+        Ok(main
+            .into_iter()
+            .chain(children)
+            .filter(|o| o.id != c.id)
+            .collect())
     }
 
     /// The person wrote `words` to the boss of the conversation keyed

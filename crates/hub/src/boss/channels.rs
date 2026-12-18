@@ -16,6 +16,36 @@ use super::store::{
 use super::{dm, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
+/// How many of a family's children run a turn at once; main never waits
+/// for one.
+pub(crate) const MAX_PARALLEL: usize = 3;
+
+/// How many children a family keeps open at once.
+pub(crate) const MAX_OPEN: usize = 30;
+
+/// Why a family with [`MAX_OPEN`] children open opens no more.
+pub(crate) const FULL: &str = "Thirty conversations are open beside your main one already: close one first (its work done, or taken back into main).";
+
+/// Whether `main` has room for one more open child.
+pub(crate) async fn room(store: &dyn BossStore, main: &Conversation) -> Result<bool> {
+    let open = store
+        .children(main.id, false)
+        .await?
+        .iter()
+        .filter(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|c| c.state == ChannelState::Open)
+        })
+        .count();
+    Ok(open < MAX_OPEN)
+}
+
+/// The claim on the `n`th of the slots `root`'s children run their turns in.
+pub(crate) fn slot_key(root: Uuid, n: usize) -> String {
+    format!("boss-slot:{root}:{n}")
+}
+
 /// What a conversation's ask of the person, the Desk item `item`, is
 /// charged as: its answer goes to the conversation that asked.
 pub(crate) fn ask_key(item: Uuid) -> String {
@@ -132,7 +162,8 @@ pub(crate) async fn open(
 
 /// Opens a channel beside `main` for each open piece of work at the top of
 /// its list that main acts on and that a session holds, or holds a part
-/// of: the work a boss starts a session for gets a channel of its own.
+/// of: the work a boss starts a session for gets a channel of its own,
+/// while the family has room.
 pub(crate) async fn spread(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -148,6 +179,10 @@ pub(crate) async fn spread(
         .iter()
         .filter(|i| i.parent.is_none() && i.held_by.is_none() && taken_up(i))
     {
+        if !room(bosses.store.as_ref(), main).await? {
+            tracing::info!(conversation = %main.id, "a boss's family is full: its work goes on in main");
+            break;
+        }
         open(bosses, sessions, main, top).await?;
     }
     Ok(())

@@ -532,16 +532,24 @@ impl Hands for HubHands {
     }
 }
 
-/// The claim on `c`'s turns, among `service`'s sessions; `None` while
-/// another holds it.
+/// The claim on `c`'s turns, among `service`'s sessions, and for a child
+/// one of its family's slots too; `None` while another holds it, or every
+/// slot is taken.
 pub(crate) fn claim(
     service: &AgentService,
     c: &Conversation,
 ) -> Result<Option<Box<dyn Send + Sync>>> {
-    Ok(
-        SessionTurnClaim::try_acquire(&service.sessions, &conversation::claim_key(c.id))?
-            .map(|claim| Box::new(claim) as Box<dyn Send + Sync>),
-    )
+    let take = |key: &str| SessionTurnClaim::try_acquire(&service.sessions, key);
+    let Some(own) = take(&conversation::claim_key(c.id))? else {
+        return Ok(None);
+    };
+    if c.child.is_none() {
+        return Ok(Some(Box::new(own)));
+    }
+    let slot = (0..super::channels::MAX_PARALLEL)
+        .find_map(|n| take(&super::channels::slot_key(c.root(), n)).transpose())
+        .transpose()?;
+    Ok(slot.map(|slot| Box::new((own, slot)) as Box<dyn Send + Sync>))
 }
 
 /// Where `session`'s context stood when its last kept turn ended.

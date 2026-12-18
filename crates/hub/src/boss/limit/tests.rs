@@ -742,3 +742,25 @@ async fn a_budget_past_its_warning_is_told_once_and_the_boss_goes_on() {
     ));
     assert_eq!(install.told.said().len(), 1);
 }
+
+#[tokio::test]
+async fn going_on_in_one_conversation_lifts_its_whole_family() {
+    let install = Install::new(memory(), Some((95.0, Some(false))));
+    let (a, limits) = install.replica();
+    let main = install.conversation().await;
+    let channel = install
+        .store
+        .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-1")
+        .await
+        .unwrap();
+    read(&a, 96.0);
+    assert_eq!(limits.before_round(&main).await.unwrap(), Round::Held);
+    assert_eq!(limits.before_round(&channel).await.unwrap(), Round::Held);
+
+    limits.go_on(channel.id).await.unwrap();
+    for c in [main.id, channel.id] {
+        let c = install.now(c).await;
+        assert!(c.pause.is_none(), "{:?}", c.pause);
+        assert!(c.go_on_until.is_some_and(|u| u > Utc::now()));
+    }
+}
