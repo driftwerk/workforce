@@ -660,7 +660,7 @@ impl CrewHub {
                 };
                 Ok(json!(crate::boss::slack::said_with(&asked, slack)))
             }
-            Opened::Again(i) => Ok(json!(format!(
+            Opened::Again(i) => Ok(crate::boss::deliver::unsent_answer(format!(
                 "You already asked this at {} (item {}), so nothing new was said; it is updated.",
                 i.opened_at.with_timezone(&tz).format("%H:%M"),
                 i.id

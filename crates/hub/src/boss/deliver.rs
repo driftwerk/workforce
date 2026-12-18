@@ -79,18 +79,19 @@ impl Delivered {
     }
 }
 
-/// The key of a tool's answer that says what it was given wasn't put
-/// before the person now.
+/// The key of a tool's answer that says nothing new was put before the
+/// person now.
 const UNSENT: &str = "unsent";
 
-/// A tool's answer that `said` what it was given wasn't put before the
-/// person now, as [`went_unsent`] knows it.
+/// A tool's answer that `said` nothing new was put before the person now,
+/// as [`went_unsent`] knows it.
 pub(crate) fn unsent_answer(said: String) -> Value {
     serde_json::json!({ UNSENT: said })
 }
 
-/// Whether `output`, a tool's answer, says what it was given wasn't put
-/// before the person now: held for the roundup or kept for when they ask.
+/// Whether `output`, a tool's answer, says nothing new was put before the
+/// person now: held for the roundup, kept for when they ask, or asked
+/// already.
 pub(crate) fn went_unsent(output: &Value) -> bool {
     output.get(UNSENT).is_some()
 }

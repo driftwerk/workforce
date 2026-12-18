@@ -189,7 +189,8 @@ enum Last {
     /// The person, in a call that reached them now.
     Spoke,
     /// Its work, or a word to the person that didn't reach them now:
-    /// refused, held for the roundup or kept for when they ask.
+    /// refused, held for the roundup, kept for when they ask, or asked
+    /// already.
     Worked,
 }
 
@@ -268,16 +269,21 @@ fn last_turn(calls: &[ToolInvocation]) -> Option<Last> {
         .iter()
         .rev()
         .find(|call| !KEEPS.contains(&call.tool_name.as_str()))
-        .map(
-            |call| match reached(call) && SPEAKS.contains(&call.tool_name.as_str()) {
-                true => Last::Spoke,
-                false => Last::Worked,
-            },
-        )
+        .map(|call| match speaks(call) && reached(call) {
+            true => Last::Spoke,
+            false => Last::Worked,
+        })
 }
 
-/// Whether `call` went through and put what it was given before the
-/// person now.
+/// Whether `call` is to the person: a word, a reaction or a card asking
+/// them, never a look over or settling of what it asked.
+fn speaks(call: &ToolInvocation) -> bool {
+    SPEAKS.contains(&call.tool_name.as_str())
+        && matches!(call.input["action"].as_str(), None | Some("ask"))
+}
+
+/// Whether `call` went through and put something new before the person
+/// now.
 fn reached(call: &ToolInvocation) -> bool {
     call.success && !super::deliver::went_unsent(&call.output)
 }
@@ -543,7 +549,7 @@ mod tests {
                 .tool_invocations
                 .into_iter()
                 .map(|call| ToolInvocation {
-                    output: super::super::deliver::unsent_answer(
+                    output: crate::boss::deliver::unsent_answer(
                         "Held for the 09:00 roundup.".into(),
                     ),
                     ..call
@@ -585,6 +591,25 @@ mod tests {
             Closing::Told,
             "closing words that say again a held word are the first to reach them"
         );
+    }
+
+    /// Looking over or settling what it asked the person says nothing to
+    /// them: only a card asked of them does.
+    #[test]
+    fn a_look_over_its_asks_answers_nothing() {
+        let asked = BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]);
+        let closed = "Nothing of yours is still open.";
+        let after = |action: Option<&str>| {
+            let mut r = result(closed, &[("crew.ask_person", true)], &[]);
+            if let Some(action) = action {
+                r.tool_invocations[0].input["action"] = action.into();
+            }
+            asked.closing(&r)
+        };
+        assert_eq!(after(None), Closing::Note, "asked them");
+        assert_eq!(after(Some("ask")), Closing::Note, "asked them");
+        assert_eq!(after(Some("open")), Closing::Told, "looked over its asks");
+        assert_eq!(after(Some("settle")), Closing::Told, "settled one");
     }
 
     #[test]
