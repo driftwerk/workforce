@@ -9,9 +9,9 @@ use uuid::Uuid;
 use workforce_common::session::reassigned_channel;
 
 use super::{
-    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder, NewNotice,
-    Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState,
-    SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WorkItem,
+    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
+    NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
+    RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WorkItem,
 };
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
