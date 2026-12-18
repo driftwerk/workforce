@@ -2,14 +2,18 @@
 //! (DW-868 §5.1), and the input it takes: the crew calls' own, under the
 //! word that picks one.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
 use workforce_desk::update_write::EventKind;
 
 use crate::boss::roundup::{Line, Written};
 
 use super::super::{
-    closing, directives, find, github, inside, items, machines, plan, preferences, tickets, tools,
-    watches,
+    board, closing, directives, find, github, inside, items, machines, plan, plan_conversing,
+    preferences, tickets, tools, watches,
 };
 
 /// What a tool's call is, as the crew does it.
@@ -123,9 +127,20 @@ const WATCH: Routes = Routes {
     ],
 };
 
+const PLAN: Routes = Routes {
+    pick: "action",
+    calls: &[
+        ("read", board::NAME, Kind::Read),
+        ("propose", plan::NAME, Kind::Act),
+        ("update", plan::UPDATE, Kind::Act),
+        ("finish", plan_conversing::FINISH, Kind::Act),
+    ],
+};
+
 /// The routes of the tools that pick between crew calls by one word.
 fn routes(tool: &str) -> Option<&'static Routes> {
     Some(match tool {
+        plan_conversing::TOOL => &PLAN,
         "crew.control" => &CONTROL,
         "crew.decide" => &DECIDE,
         "crew.ticket_edit" => &TICKET_EDIT,
@@ -199,6 +214,14 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             ("crew.watch", "end") => json!({
                 "end": text(input, "watch_id").ok_or("Say which watch: its watch_id from crew.watch list.")?
             }),
+            // A plan's calls weigh every field they are given.
+            (plan_conversing::TOOL, _) => {
+                let mut out = input.clone();
+                if let Some(o) = out.as_object_mut() {
+                    o.remove(r.pick);
+                }
+                out
+            }
             _ => input.clone(),
         };
         return Ok(match kind {
@@ -377,6 +400,9 @@ pub(crate) fn plainly(call: &str) -> &'static str {
         tickets::LINK => "link tickets",
         tickets::DELETE => "delete a ticket",
         plan::BOARD_CREATE => "create a board",
+        plan::NAME => "make a Desk plan",
+        plan::UPDATE => "change a Desk plan",
+        plan_conversing::FINISH => "finish a Desk plan",
         machines::MAKE_FOLDER => "make a folder on a machine",
         machines::RUN => "run a check on a machine",
         preferences::PREFER => "add to the person's preferences",
@@ -408,6 +434,10 @@ pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
     for (k, v) in own_fields(tool) {
         properties.insert(k.into(), v);
     }
+    let mut properties = Value::Object(properties);
+    if PLANNED.contains(&tool) {
+        all_in_its_words(&mut properties);
+    }
     let required: Vec<Value> = match (routes(tool), calls.as_slice()) {
         (Some(r), _) => {
             let acts = r.calls.iter().all(|(_, _, k)| *k == Kind::Act);
@@ -434,12 +464,56 @@ fn required_of(tool: &str) -> &'static [&'static str] {
 }
 
 /// The fields of `tool`'s crew calls only a classic boss takes: one
-/// conversation asks at every level, and keeps no plans.
+/// conversation asks at every level.
 fn classic_only(tool: &str) -> &'static [&'static str] {
     match tool {
-        "crew.ask_person" => &["cant_decide", "plan_id", "proposal"],
+        "crew.ask_person" => &["cant_decide"],
         _ => &[],
     }
+}
+
+/// The tools whose inputs and answers speak of Desk plans in the crew
+/// calls' names: read in the conversing boss's own ([`all_in_its_words`]).
+pub(crate) const PLANNED: [&str; 2] = [plan_conversing::TOOL, "crew.ask_person"];
+
+/// `text`, written with the crew calls' names, in the words of a conversing
+/// boss's tools: each call named as the tool, and the word in it, that
+/// makes it. A name no tool of its makes stays as it is.
+pub(crate) fn in_its_words(text: &str) -> Cow<'_, str> {
+    static CALL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"crew\.[a-z_]+").expect("a crew call's name"));
+    CALL.replace_all(text, |c: &Captures| {
+        its_name(&c[0]).unwrap_or_else(|| c[0].to_string())
+    })
+}
+
+/// [`in_its_words`], for every string in `v`.
+pub(crate) fn all_in_its_words(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            if let Cow::Owned(said) = in_its_words(s) {
+                *s = said;
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(all_in_its_words),
+        Value::Object(o) => o.values_mut().for_each(all_in_its_words),
+        _ => {}
+    }
+}
+
+/// The conversing boss's tool that makes the crew call `call`, with the
+/// word that picks it there.
+fn its_name(call: &str) -> Option<String> {
+    crate::boss::tools::NAMES
+        .iter()
+        .find_map(|tool| match routes(tool) {
+            Some(r) => r
+                .calls
+                .iter()
+                .find(|(_, c, _)| *c == call)
+                .map(|(word, _, _)| format!("{tool} ({} {word})", r.pick)),
+            None => crew_calls(tool).contains(&call).then(|| tool.to_string()),
+        })
 }
 
 /// Where the boss's words to the person go: the thread their words came
@@ -543,6 +617,38 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "string", "description": "One emoji, like 👍" }),
             ),
             answered_in(),
+        ],
+        plan_conversing::TOOL => vec![
+            picked(&PLAN, "read your plans, or one with plan_id; propose a new one; update one of yours; or finish one whose tickets are all settled while its goal isn't read met"),
+            (
+                "plan_id",
+                json!({ "type": "string", "description": "The plan: read its tickets (with briefs), update it, or finish it" }),
+            ),
+            (
+                "summary",
+                json!({ "type": "string", "description": format!("finish: your {}", plan::UNMET_SUMMARY) }),
+            ),
+            ("tickets", {
+                let mut tickets = plan::schema()["properties"]["tickets"].clone();
+                tickets["description"] = json!("propose: the plan's tickets in order. update: every ticket it is to have, in order, each it has by its id or key (leave both out to add one); not with tickets_edit");
+                tickets
+            }),
+            (
+                "board",
+                json!({ "type": "string", "description": "A board of yours by its prefix, like ACM. propose: where its tickets go (its group's board when not said). update: moves the whole plan there, each ticket re-filed under a new key" }),
+            ),
+            (
+                "group",
+                json!({ "type": "string", "description": "A sidebar group, by name, or Ungrouped. propose: where its sessions start (Desk picks one when not said). update: moves the plan there at once, its running sessions too; not with board" }),
+            ),
+            (
+                "machine",
+                json!({ "type": "string", "description": "The machine its tickets run on, like devbox, with that machine's own folder paths. propose: for every ticket that doesn't say. update: for new tickets only" }),
+            ),
+            (
+                "model",
+                json!({ "type": "string", "description": "The model its sessions run, only when the person named one. propose: for every ticket that doesn't say. update: for new tickets only" }),
+            ),
         ],
         "crew.preferences" => vec![(
             "of",

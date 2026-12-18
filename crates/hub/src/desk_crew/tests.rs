@@ -1136,7 +1136,7 @@ async fn overseeing_on(
 }
 
 /// [`overseeing`], its boss's conversations kept in `store`: one that
-/// runs as one conversation acts with the boss's fifteen tools; and its
+/// runs as one conversation acts with the boss's seventeen tools; and its
 /// model.
 pub(crate) async fn overseeing_conversing(
     dir: &Path,
@@ -1144,7 +1144,16 @@ pub(crate) async fn overseeing_conversing(
     oversight: &str,
     store: Arc<dyn crate::boss::BossStore>,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
-    let d = desk(pool, dir).await;
+    overseeing_conversing_on(dir, desk(pool, dir).await, oversight, store).await
+}
+
+/// [`overseeing_conversing`] over the desk `d`.
+pub(crate) async fn overseeing_conversing_on(
+    dir: &Path,
+    d: Desk,
+    oversight: &str,
+    store: Arc<dyn crate::boss::BossStore>,
+) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let (overseer, llm) = agent(dir, "desk", "ok").await;
     write_config(&overseer, oversight);
     let state = hub_with(
@@ -2407,6 +2416,7 @@ mod close_asked;
 mod closing;
 mod conversing;
 mod conversing_machines;
+mod conversing_plans;
 mod conversing_slack;
 
 mod decisions;

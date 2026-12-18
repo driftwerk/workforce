@@ -91,6 +91,9 @@ pub(crate) struct GoalChecks {
     looking: bool,
     /// The plans whose closing turn was started.
     closing: HashSet<Uuid>,
+    /// The plans, by revision, whose boss running as one conversation was
+    /// told that every ticket is settled with the goal not read met.
+    settled: HashSet<(Uuid, i32)>,
     /// Each running goal's heads as it was agreed: kept (none), or last
     /// tried at, as GitHub couldn't be asked.
     heads: HashMap<Uuid, Option<DateTime<Utc>>>,
@@ -783,10 +786,23 @@ impl CrewHub {
         self.goal_checks.lock().closing.remove(&id);
     }
 
+    /// Notes that plan `id`'s conversing boss was told at `revision` that
+    /// it is settled with its goal not read met.
+    pub(crate) fn settled_told(&self, id: Uuid, revision: i32) {
+        self.goal_checks.lock().settled.insert((id, revision));
+    }
+
+    /// Whether plan `id`'s conversing boss was told at `revision` that it
+    /// is settled with its goal not read met: it is the boss's to move on.
+    pub(crate) fn was_settled_told(&self, id: Uuid, revision: i32) -> bool {
+        self.goal_checks.lock().settled.contains(&(id, revision))
+    }
+
     /// Forgets what the goal checks keep of plan `id`, ended or removed.
     pub(crate) fn goal_checks_forget(&self, id: Uuid) {
         let mut c = self.goal_checks.lock();
         c.closing.remove(&id);
+        c.settled.retain(|(plan, _)| *plan != id);
         c.pulled.remove(&id);
         c.heads.remove(&id);
         c.pulls.retain(|(plan, _, _), _| *plan != id);

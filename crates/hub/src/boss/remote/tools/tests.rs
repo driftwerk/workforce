@@ -101,6 +101,9 @@ fn a_remote_boss_is_offered_only_what_an_engine_serves_with_sessions_named_by_en
     assert!(sessions["properties"].get("logins").is_none());
     let ask = input_schema("crew.ask_person", &engines);
     assert_eq!(enum_of(&ask, "on"), engines);
+    for plans in ["plan_id", "proposal"] {
+        assert!(ask["properties"].get(plans).is_none(), "{plans}");
+    }
     for name in NAMES.iter().filter(|n| **n != work::NAME) {
         assert!(!describe(name).is_empty(), "{name}");
     }

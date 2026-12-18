@@ -161,12 +161,14 @@ text_enum!(NoticeKind {
     Quiet => "quiet",
     CarryOn => "carry_on",
     Roundup => "roundup",
+    Plan => "plan",
 });
 
 impl NoticeKind {
     /// How much a row of this kind matters in the boss's DM: what went
     /// wrong, waits on the person or was handed to them is important; its
-    /// sessions' turns, its own books and its roundups are routine. A
+    /// sessions' turns, its own books, its plans' moves and its roundups
+    /// are routine. A
     /// watch's end is weighed by how it ended ([`super::dm::weight`]).
     pub fn weight(self) -> Weight {
         match self {
@@ -180,9 +182,12 @@ impl NoticeKind {
             | Self::Handed
             | Self::WatchEnd
             | Self::Person => Weight::Important,
-            Self::TurnEnd | Self::Due | Self::CarryOn | Self::Preference | Self::Roundup => {
-                Weight::Routine
-            }
+            Self::TurnEnd
+            | Self::Due
+            | Self::CarryOn
+            | Self::Preference
+            | Self::Roundup
+            | Self::Plan => Weight::Routine,
         }
     }
 

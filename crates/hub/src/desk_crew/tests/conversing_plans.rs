@@ -1,0 +1,449 @@
+//! A boss that runs as one conversation makes Desk plans with `crew.plan`
+//! and keeps them current, a ticket of one changing through it; its plan
+//! moving on reaches it as a `plan` notice in its own tools' words; a plan
+//! with nothing left to do is finished by Desk and the boss told once; one
+//! settled with its goal not read met is finished by the boss, or by Desk
+//! once the goal is met; a goal the person agreed is kept with its facts
+//! and checkpoints; an approved plan's tickets start, held for the boss;
+//! and a plan its conversation took onto its work list when it began is
+//! left to it, never run.
+
+use workforce_desk::board::TicketState;
+use workforce_desk::plan::{Paused, PlanState};
+
+use super::conversing::{conversing, with_stores, Boss};
+use super::plans::{judged, person_says, proposed, started};
+use super::*;
+use crate::boss::store::NoticeKind;
+use crate::boss::work::import::{work_of, Classic};
+
+const ACTS: &str = "hand_out_work = true";
+
+/// The plan of `made`, a `crew.plan` propose, and its tickets' keys.
+fn made_plan(made: &Value) -> (uuid::Uuid, Vec<String>) {
+    let plan = &made["proposed"];
+    let keys = plan["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["key"].as_str().unwrap().to_string())
+        .collect();
+    (plan["plan_id"].as_str().unwrap().parse().unwrap(), keys)
+}
+
+/// Every ticket of plan `id` moved to `state`.
+async fn all_moved(d: &Desk, id: uuid::Uuid, state: TicketState) {
+    for t in d.plan(id).await.unwrap().tickets {
+        let mv = workforce_desk::Move {
+            state,
+            before: None,
+            after: None,
+        };
+        d.move_ticket(t.ticket.ticket.id, mv, &By::you())
+            .await
+            .unwrap();
+    }
+}
+
+/// How many rows of the person's DM carry plan `id`'s card.
+async fn plan_cards(b: &Boss, id: uuid::Uuid) -> usize {
+    let sessions = &b.overseer.sessions;
+    let rows = sessions
+        .find(DESK_CHANNEL, PERSON)
+        .unwrap()
+        .and_then(|head| sessions.get(&head.id).unwrap())
+        .map(|s| s.messages)
+        .unwrap_or_default();
+    let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+    b.d.store()
+        .extras(&ids)
+        .await
+        .unwrap()
+        .values()
+        .filter(|e| e.plan.as_ref().is_some_and(|p| p.id == id))
+        .count()
+}
+
+/// The `plan` notices waiting for the boss's conversation that say `said`.
+async fn plan_notices(b: &Boss, said: &str) -> Vec<crate::boss::store::NewNotice> {
+    b.notices()
+        .await
+        .into_iter()
+        .filter(|n| n.kind == NoticeKind::Plan && n.text.contains(said))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_boss_makes_a_desk_plan_of_tickets_and_keeps_it_current() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let tickets: Vec<Value> = (1..=3)
+            .map(|i| json!({ "title": format!("Fix flaky test {i}"), "folder": folder }))
+            .collect();
+        let made = b
+            .call(
+                "crew.plan",
+                json!({ "action": "propose", "goal": "Make the suite green", "result": judged(),
+                        "tickets": tickets, "parallel": 1 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(made["proposed"]["state"], "proposed", "{made}");
+        let (id, keys) = made_plan(&made);
+        assert_eq!(keys.len(), 3, "{made}");
+        let plan = b.d.plan(id).await.unwrap();
+        assert_eq!(plan.summary.plan.boss, "desk");
+        assert_eq!(plan.tickets.len(), 3);
+        assert_eq!(b.d.plan_needs().len(), 1, "the person is asked to approve it");
+        eventually("its card in the DM", async || {
+            (plan_cards(&b, id).await > 0).then_some(())
+        })
+        .await;
+        assert!(
+            !made.to_string().contains("crew.plan_update"),
+            "said in its own tools' words: {made}"
+        );
+
+        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        b.d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
+        let reordered = b
+            .call(
+                "crew.plan",
+                json!({ "action": "update", "plan_id": id.to_string(), "why": "The third unblocks the rest.",
+                        "tickets": [
+                            { "key": keys[2], "title": "Fix flaky test 3", "folder": folder },
+                            { "key": keys[0], "title": "Fix flaky test 1", "folder": folder, "needs": [0] },
+                            { "key": keys[1], "title": "Fix flaky test 2", "folder": folder, "needs": [0] },
+                        ] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reordered["change"], "minor", "{reordered}");
+        assert_eq!(reordered["applied"], true, "{reordered}");
+        let renamed = b
+            .call(
+                "crew.ticket_edit",
+                json!({ "action": "edit", "ticket": keys[0], "title": "Fix the flaky login test",
+                        "reason": "It is the login test that flakes." }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            renamed["note"].as_str().unwrap().contains("went through the plan"),
+            "{renamed}"
+        );
+
+        let read = b
+            .call(
+                "crew.plan",
+                json!({ "action": "read", "plan_id": id.to_string(), "briefs": true }),
+            )
+            .await
+            .unwrap();
+        for key in &keys {
+            assert!(read.to_string().contains(key.as_str()), "{key}: {read}");
+        }
+        assert!(read.to_string().contains("Fix the flaky login test"), "{read}");
+        let added = b
+            .call(
+                "crew.plan",
+                json!({ "action": "update", "plan_id": id.to_string(), "why": "The docs are stale too.",
+                        "tickets": [
+                            { "key": keys[2], "title": "Fix flaky test 3", "folder": folder },
+                            { "key": keys[0], "title": "Fix flaky test 1", "folder": folder, "needs": [0] },
+                            { "key": keys[1], "title": "Fix flaky test 2", "folder": folder, "needs": [0] },
+                            { "title": "Update the docs", "folder": folder },
+                        ] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(added["change"], "scope", "{added}");
+        assert_eq!(added["applied"], false, "a change of scope waits for the person");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_watch_a_conversation_boss_makes_no_plan() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("watch", ACTS)).await;
+        let refused = b
+            .call(
+                "crew.plan",
+                json!({ "action": "propose", "goal": "Make the suite green", "result": judged(),
+                        "tickets": [{ "title": "Fix it", "folder": dir.path().to_string_lossy() }] }),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.starts_with("At Watch I only look"), "{refused}");
+        assert!(b.d.plan_needs().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn its_plan_moving_on_reaches_its_conversation_as_a_notice_in_its_own_words() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        let id = proposed(&b.d, dir.path(), 2).await.summary.plan.id;
+        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        b.d.pause_plan(id, Paused::Person, &By::you())
+            .await
+            .unwrap();
+        let p = b.d.plan(id).await.unwrap().summary.plan;
+        assert!(b.crew.runs_plan(&p).await, "a plan it made is run for it");
+
+        b.crew
+            .plan_turn(id, vec!["DES-1 “Fix flaky test 1” is in Review".into()])
+            .await;
+        let told = plan_notices(&b, "is in Review").await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        let n = &told[0];
+        assert_eq!(n.about.as_deref(), Some(format!("plan:{id}").as_str()));
+        assert!(n.text.contains("crew.plan (action update)"), "{}", n.text);
+        assert!(n.text.contains("crew.send"), "{}", n.text);
+        assert!(!n.text.contains("crew.plan_update"), "{}", n.text);
+        assert!(!n.text.contains("crew.nudge"), "{}", n.text);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_with_nothing_left_to_do_is_finished_by_desk_and_its_boss_told_once() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        let id = proposed(&b.d, dir.path(), 2).await.summary.plan.id;
+        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        all_moved(&b.d, id, TicketState::Done).await;
+
+        b.crew
+            .plan_turn(id, vec!["Every ticket is done.".into()])
+            .await;
+        assert_eq!(
+            b.d.plan(id).await.unwrap().summary.plan.state,
+            PlanState::Done
+        );
+        b.crew
+            .plan_turn(id, vec!["Every ticket is done.".into()])
+            .await;
+        let told = plan_notices(&b, "is finished").await;
+        assert_eq!(told.len(), 1, "told once: {told:?}");
+        assert!(
+            told[0].text.contains("don't tell them again"),
+            "{}",
+            told[0].text
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_boss_finishes_only_a_plan_settled_with_its_goal_not_read_met() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let made = b
+            .call(
+                "crew.plan",
+                json!({ "action": "propose", "goal": "Make the suite green", "result": judged(),
+                        "tickets": [{ "title": "Fix flaky test 1", "folder": folder },
+                                    { "title": "Fix flaky test 2", "folder": folder }] }),
+            )
+            .await
+            .unwrap();
+        let (id, _) = made_plan(&made);
+        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let finish = json!({ "action": "finish", "plan_id": id.to_string(),
+                             "summary": "Not read met: the suite still flakes. Both fixes landed." });
+        let early = b.call("crew.plan", finish.clone()).await.unwrap_err();
+        assert!(early.contains("still has tickets"), "{early}");
+
+        all_moved(&b.d, id, TicketState::Dropped).await;
+        b.crew.plan_turn(id, vec!["Every ticket is settled.".into()]).await;
+        b.crew.plan_turn(id, vec!["Every ticket is settled.".into()]).await;
+        let told = plan_notices(&b, "crew.plan (action finish)").await;
+        assert_eq!(told.len(), 1, "told once a revision: {told:?}");
+        assert_ne!(
+            b.d.plan(id).await.unwrap().summary.plan.state,
+            PlanState::Done,
+            "left for its boss to add work, ask, or finish"
+        );
+
+        let finished = b.call("crew.plan", finish).await.unwrap();
+        assert_eq!(finished["finished"], id.to_string(), "{finished}");
+        assert_eq!(
+            b.d.plan(id).await.unwrap().summary.plan.state,
+            PlanState::Done
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_its_conversation_took_onto_its_work_list_is_left_to_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        let id = proposed(&b.d, dir.path(), 2).await.summary.plan.id;
+        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let p = b.d.plan(id).await.unwrap().summary.plan;
+        assert!(b.crew.runs_plan(&p).await);
+
+        let classic = Classic::read(&b.d, "desk").await.unwrap();
+        for item in work_of(b.conversation, &classic, chrono::Utc::now()) {
+            b.store.add_item(&item).await.unwrap();
+        }
+        assert!(
+            !b.crew.runs_plan(&p).await,
+            "its work is the boss's own now"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_plan_whose_goal_is_met_later_is_finished_by_desk() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let made = b
+            .call(
+                "crew.plan",
+                json!({ "action": "propose", "goal": "Make the suite green", "result": judged(),
+                        "tickets": [{ "title": "Fix flaky test 1", "folder": folder }] }),
+            )
+            .await
+            .unwrap();
+        let (id, _) = made_plan(&made);
+        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        all_moved(&b.d, id, TicketState::Dropped).await;
+        b.crew
+            .plan_turn(id, vec!["Every ticket is settled.".into()])
+            .await;
+        assert_eq!(plan_notices(&b, "crew.plan (action finish)").await.len(), 1);
+
+        let met = workforce_desk::goal::Met {
+            at: chrono::Utc::now(),
+            by: workforce_desk::goal::MetBy::Person,
+            why: "The person says the suite is green.".into(),
+        };
+        b.crew.goal_met(id, met).await.unwrap();
+        eventually("the plan finished", async || {
+            (b.d.plan(id).await.ok()?.summary.plan.state == PlanState::Done).then_some(())
+        })
+        .await;
+        assert_eq!(plan_notices(&b, "is finished").await.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_the_person_agreed_is_kept_with_its_facts_and_checkpoints() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        person_says(&b.overseer, "Yes please, make the suite green today");
+        let folder = dir.path().to_string_lossy().into_owned();
+        let made = b
+            .call(
+                "crew.plan",
+                json!({ "action": "propose", "goal": "Make the suite green", "result": judged(),
+                        "agreed": { "person_said": "make the suite green today" },
+                        "tickets": [{ "title": "Fix flaky test 1", "folder": folder }] }),
+            )
+            .await
+            .unwrap();
+        let (id, _) = made_plan(&made);
+        let p = b.d.plan(id).await.unwrap().summary.plan;
+        assert_eq!(p.state, PlanState::Running, "agreed, so approved");
+        assert_eq!(p.agreed.as_deref(), Some("make the suite green today"));
+
+        let facts = b
+            .call(
+                "crew.plan",
+                json!({ "action": "update", "plan_id": id.to_string(), "why": "Reported.",
+                        "facts": [{ "said": "The flaky test is quarantined." }] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(facts["facts"][0]["checked"], false, "{facts}");
+        let block = b.crew.goals_block("desk").await.unwrap();
+        assert!(block.contains("The flaky test is quarantined. (unchecked)"), "{block}");
+
+        let unshown = b
+            .call(
+                "crew.plan",
+                json!({ "action": "update", "plan_id": id.to_string(), "why": "Showing the work.",
+                        "checkpoint": { "part": 1, "said": "Half the suite is green", "evidence": [] } }),
+            )
+            .await
+            .unwrap_err();
+        assert!(unshown.starts_with("A checkpoint shows what moved the goal on"), "{unshown}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_plan_starts_its_tickets_held_for_the_conversation_boss() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk_running(
+            pool,
+            dir.path(),
+            Default::default(),
+            installed_cli(dir.path()),
+            not_installed(dir.path()),
+        )
+        .await;
+        let b = Boss::over(
+            dir.path(),
+            d,
+            store,
+            &conversing("act", ACTS),
+            crate::boss::BossKey::MAIN,
+        )
+        .await;
+        b.open_dm();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let made = b
+            .call(
+                "crew.plan",
+                json!({ "action": "propose", "goal": "Make the suite green", "result": judged(),
+                        "parallel": 1,
+                        "tickets": [{ "title": "Fix flaky test 1", "folder": folder },
+                                    { "title": "Fix flaky test 2", "folder": folder }] }),
+            )
+            .await
+            .unwrap();
+        let (id, _) = made_plan(&made);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            started(&b.d).is_empty(),
+            "nothing runs before the person approves it"
+        );
+
+        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let first = eventually("its first ticket's session", async || {
+            started(&b.d).into_iter().next()
+        })
+        .await;
+        let c = b.d.charge_of(first.id).unwrap();
+        assert_eq!(c.boss, "desk", "held for the boss");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(started(&b.d).len(), 1, "its limit holds");
+    })
+    .await;
+}
