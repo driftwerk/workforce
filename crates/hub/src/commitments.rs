@@ -1,4 +1,5 @@
-//! Post-turn commitment enforcement (P1).
+//! Post-turn commitment enforcement (P1), and the follow-through check that
+//! sends a turn back when its answer leaves what was asked undone.
 //!
 //! A turn can end on "I'll post the report at 5pm" with nothing scheduled to
 //! make that happen — the promise silently dies with the turn. These pure
@@ -34,15 +35,7 @@ const COMMITMENT_MAX_CHARS: usize = 200;
 
 /// The char-safe last [`CLASSIFIER_TAIL_CHARS`] characters of the answer.
 pub fn answer_tail(answer: &str) -> &str {
-    let n_chars = answer.chars().count();
-    if n_chars <= CLASSIFIER_TAIL_CHARS {
-        return answer;
-    }
-    let skip = n_chars - CLASSIFIER_TAIL_CHARS;
-    match answer.char_indices().nth(skip) {
-        Some((idx, _)) => &answer[idx..],
-        None => answer,
-    }
+    tail_chars(answer, CLASSIFIER_TAIL_CHARS)
 }
 
 pub const COMMITMENT_SYSTEM: &str = "You check an assistant's final message for an \
@@ -77,6 +70,67 @@ pub fn caveat_block(commitment: &str) -> String {
          make that happen. Say 'do it now' or ask me to schedule it — otherwise it \
          likely won't happen."
     )
+}
+
+/// Chars of the person's latest messages given to the follow-through check,
+/// the latest last, and of any one of them.
+const REQUEST_TAIL_CHARS: usize = 4_000;
+const MESSAGE_TAIL_CHARS: usize = 1_500;
+/// Cap on the echoed undone work in the note back to the agent.
+const LEFT_UNDONE_MAX_CHARS: usize = 300;
+
+/// The follow-through check, asked only of a turn whose tools report work
+/// made but not yet live.
+pub const LEFT_UNDONE_SYSTEM: &str = "You check whether an assistant's final message leaves \
+    the person's REQUEST undone. You get the REQUEST, the work its tools report as STAGED (made \
+    but not yet live) and the end of its FINAL MESSAGE. The message stops short when the \
+    request asked for that work to be live (installed, enabled, saved with its trigger, \
+    scheduled, running) and the message leaves it staged while naming no blocker only a person \
+    can clear. Blockers only a person can clear: a credential, grant or approval the person \
+    must give; a choice the request leaves open; access the assistant lacks and cannot get. \
+    NOT stopping short: the request asked only for a draft, a prototype, research or a plan; \
+    the message names such a blocker or asks the person such a question; the person asked to \
+    stop, pause or review first; the message says how the work goes live another way, such as \
+    a scheduled job that starts it. Reply with ONLY JSON: \
+    {\"left_undone\": \"<what is left to do, short>\"} when it stops short, else \
+    {\"left_undone\": null}. No prose, no fences.";
+
+/// What the follow-through check is shown: the person's latest messages,
+/// the work the turn left staged, and the answer's tail.
+pub fn left_undone_prompt(request: &[String], answer: &str, staged: &[String]) -> String {
+    let request = request
+        .iter()
+        .map(|text| tail_chars(text, MESSAGE_TAIL_CHARS))
+        .collect::<Vec<_>>()
+        .join("\n---\n");
+    format!(
+        "REQUEST:\n{}\n\nSTAGED:\n- {}\n\nFINAL MESSAGE:\n{}",
+        tail_chars(&request, REQUEST_TAIL_CHARS),
+        staged.join("\n- "),
+        answer_tail(answer)
+    )
+}
+
+#[derive(Deserialize)]
+struct RawLeftUndone {
+    left_undone: Option<String>,
+}
+
+/// Parse the check's reply into what is left undone. Every failure reads as
+/// "nothing left", so a confused check never holds a turn back.
+pub fn parse_left_undone(text: &str) -> Option<String> {
+    let raw: RawLeftUndone = serde_json::from_str(strip_code_fence(text.trim())).ok()?;
+    let left = raw.left_undone?;
+    let trimmed = left.trim();
+    (!trimmed.is_empty()).then(|| truncate_with_ellipsis(trimmed, LEFT_UNDONE_MAX_CHARS))
+}
+
+/// The char-safe last `most` characters of `text`.
+fn tail_chars(text: &str, most: usize) -> &str {
+    let skip = text.chars().count().saturating_sub(most);
+    text.char_indices()
+        .nth(skip)
+        .map_or(text, |(idx, _)| &text[idx..])
 }
 
 #[cfg(test)]
@@ -163,6 +217,46 @@ mod tests {
         let parsed = parse_commitment(&long).unwrap();
         assert!(parsed.ends_with('…'));
         assert!(parsed.len() <= COMMITMENT_MAX_CHARS + '…'.len_utf8());
+    }
+
+    #[test]
+    fn the_follow_through_check_sees_the_request_tail_the_staged_work_and_the_answer() {
+        let request = [
+            "build it and schedule it twice daily".to_string(),
+            format!("{}go ahead", "x".repeat(5_000)),
+        ];
+        let prompt = left_undone_prompt(
+            &request,
+            "The prototype is built; the watch isn't live yet.",
+            &[
+                "skill:cve-watch: built, not installed".to_string(),
+                "workflow:cve-scan: saved with no trigger".to_string(),
+            ],
+        );
+        assert!(prompt.starts_with("REQUEST:\nbuild it and schedule it twice daily\n---\n"));
+        assert!(prompt.contains("go ahead"));
+        assert!(!prompt.contains(&"x".repeat(MESSAGE_TAIL_CHARS)));
+        assert!(prompt.contains(
+            "STAGED:\n- skill:cve-watch: built, not installed\n- workflow:cve-scan: saved with no trigger\n"
+        ));
+        assert!(prompt.ends_with("the watch isn't live yet."));
+    }
+
+    #[test]
+    fn parse_left_undone_reads_json_and_reads_anything_else_as_nothing_left() {
+        assert_eq!(
+            parse_left_undone("{\"left_undone\": \"install and schedule the scan\"}").as_deref(),
+            Some("install and schedule the scan")
+        );
+        assert_eq!(
+            parse_left_undone("```json\n{\"left_undone\": \"save the workflow\"}\n```").as_deref(),
+            Some("save the workflow")
+        );
+        assert_eq!(parse_left_undone("{\"left_undone\": null}"), None);
+        assert_eq!(parse_left_undone("{\"left_undone\": \"  \"}"), None);
+        assert_eq!(parse_left_undone("it is done"), None);
+        let long = format!("{{\"left_undone\": \"{}\"}}", "y".repeat(900));
+        assert!(parse_left_undone(&long).unwrap().ends_with('…'));
     }
 
     #[test]

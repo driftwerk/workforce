@@ -83,6 +83,20 @@ impl Boss {
         Self::over(dir, d, store, oversight, scope).await
     }
 
+    /// [`Boss::new`], its plan runner stopped: no pass starts a ticket or
+    /// finishes a plan, so a test drives `plan_turn` and `run_plans` itself.
+    pub(super) async fn stopped(
+        dir: &Path,
+        pool: PostgresPool,
+        store: Arc<dyn BossStore>,
+        oversight: &str,
+    ) -> Self {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let d = desk(pool, dir).await;
+        Self::running(dir, d, store, oversight, BossKey::MAIN, stop).await
+    }
+
     /// [`Boss::in_scope`], over the desk `d`.
     pub(super) async fn over(
         dir: &Path,
@@ -91,8 +105,20 @@ impl Boss {
         oversight: &str,
         scope: &str,
     ) -> Self {
+        Self::running(dir, d, store, oversight, scope, CancellationToken::new()).await
+    }
+
+    /// [`Boss::over`], its plan runner stopped by `stop`.
+    async fn running(
+        dir: &Path,
+        d: Desk,
+        store: Arc<dyn BossStore>,
+        oversight: &str,
+        scope: &str,
+        stop: CancellationToken,
+    ) -> Self {
         let (overseer, crew, d, _llm) =
-            overseeing_conversing_on(dir, d, oversight, Arc::clone(&store)).await;
+            overseeing_conversing_on(dir, d, oversight, Arc::clone(&store), stop).await;
         let key = BossKey {
             scope: scope.into(),
             ..BossKey::main("desk", PERSON)

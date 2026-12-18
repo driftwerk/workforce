@@ -305,10 +305,7 @@ async fn a_merge_moves_promises_without_doubling_one_and_ended_ones_are_pruned()
             .await
             .unwrap()
             .unwrap();
-        store
-            .prune(Utc::now() - crate::notices::KEPT)
-            .await
-            .unwrap();
+        store.prune(Utc::now()).await.unwrap();
         assert_eq!(
             store
                 .promises("new", None, 10)

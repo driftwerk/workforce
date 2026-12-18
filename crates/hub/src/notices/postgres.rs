@@ -13,7 +13,7 @@ use workforce_postgres::{
 
 use super::{
     Action, Admitted, Filter, Held, Limits, Made, NewNotice, NewPromise, Notice, NoticePrefs,
-    NoticeStore, Promise, PromiseState, QuietHours, Show, State, LIMIT_WINDOW,
+    NoticeStore, Promise, PromiseState, QuietHours, Show, State, KEPT, LIMIT_WINDOW,
 };
 
 // Own directory, never a subdir of another embed root — refinery's
@@ -155,29 +155,16 @@ impl NoticeStore for PostgresNotices {
             &[&new.owner, &new.agent_id],
         )
         .await?;
-        let id = Uuid::new_v4();
-        let until = new.at + new.holds;
-        let taken = tx
+        let earlier = tx
             .query_opt(
-                "INSERT INTO notice_keys (owner, agent_id, key, notice_id, until) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (owner, agent_id, key) DO UPDATE \
-                   SET notice_id = EXCLUDED.notice_id, until = EXCLUDED.until \
-                   WHERE notice_keys.until <= $6 \
-                 RETURNING notice_id",
-                &[&new.owner, &new.agent_id, &new.key, &id, &until, &new.at],
+                "SELECT notice_id FROM notice_keys \
+                 WHERE owner = $1 AND agent_id = $2 AND key = $3 AND until > $4",
+                &[&new.owner, &new.agent_id, &new.key, &new.at],
             )
             .await?;
-        if taken.is_none() {
-            let earlier: Uuid = tx
-                .query_one(
-                    "SELECT notice_id FROM notice_keys WHERE owner = $1 AND agent_id = $2 AND key = $3",
-                    &[&new.owner, &new.agent_id, &new.key],
-                )
-                .await?
-                .get(0);
+        if let Some(earlier) = earlier {
             tx.commit().await?;
-            return Ok(Admitted::Duplicate(earlier));
+            return Ok(Admitted::Duplicate(earlier.get(0)));
         }
         let since = new.at - LIMIT_WINDOW;
         let counted = tx
@@ -189,16 +176,13 @@ impl NoticeStore for PostgresNotices {
             )
             .await?;
         let (sent, important): (i64, i64) = (counted.get(0), counted.get(1));
-        let held = new.held.or_else(|| {
-            (!new.exempt
-                && limits.exceeded(
-                    new.importance,
-                    u64::try_from(sent).unwrap_or_default(),
-                    u64::try_from(important).unwrap_or_default(),
-                ))
-            .then_some(Held::Limited)
-        });
-        let open = new.open.as_ref().map(serde_json::to_value).transpose()?;
+        let held = new.held_after(
+            limits,
+            u64::try_from(sent).unwrap_or_default(),
+            u64::try_from(important).unwrap_or_default(),
+        );
+        let kept = new.kept(held);
+        let open = kept.open.as_ref().map(serde_json::to_value).transpose()?;
         let row = tx
             .query_one(
                 &format!(
@@ -207,18 +191,34 @@ impl NoticeStore for PostgresNotices {
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'unseen', $9) RETURNING {COLUMNS}"
                 ),
                 &[
-                    &id,
-                    &new.owner,
-                    &new.agent_id,
-                    &new.title,
-                    &new.body,
+                    &kept.id,
+                    &kept.owner,
+                    &kept.agent_id,
+                    &kept.title,
+                    &kept.body,
                     &open,
-                    &new.importance.as_str(),
+                    &kept.importance.as_str(),
                     &held.map(Held::as_str),
-                    &new.at,
+                    &kept.created_at,
                 ],
             )
             .await?;
+        if held.is_none_or(Held::keyed) {
+            tx.execute(
+                "INSERT INTO notice_keys (owner, agent_id, key, notice_id, until) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (owner, agent_id, key) DO UPDATE \
+                   SET notice_id = EXCLUDED.notice_id, until = EXCLUDED.until",
+                &[
+                    &new.owner,
+                    &new.agent_id,
+                    &new.key,
+                    &kept.id,
+                    &(new.at + new.holds),
+                ],
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(Admitted::Taken(Box::new(notice(&row)?)))
     }
@@ -424,17 +424,20 @@ impl NoticeStore for PostgresNotices {
         Ok(())
     }
 
-    async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
+    async fn prune(&self, now: DateTime<Utc>) -> Result<u64> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        tx.execute("DELETE FROM notice_keys WHERE until <= $1", &[&before])
+        tx.execute("DELETE FROM notice_keys WHERE until <= $1", &[&now])
             .await?;
         let gone = tx
-            .execute("DELETE FROM notices WHERE created_at < $1", &[&before])
+            .execute(
+                "DELETE FROM notices WHERE created_at < $1",
+                &[&(now - KEPT)],
+            )
             .await?;
         tx.execute(
             "DELETE FROM promises WHERE state <> 'waiting' AND ended_at < $1",
-            &[&before],
+            &[&(now - KEPT)],
         )
         .await?;
         tx.commit().await?;

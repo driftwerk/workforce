@@ -12,7 +12,7 @@ use workforce_core::desk::Importance;
 
 use super::{
     Action, Admitted, Filter, Held, Limits, Made, NewNotice, NewPromise, Notice, NoticePrefs,
-    NoticeStore, Promise, PromiseState, State, LIMIT_WINDOW,
+    NoticeStore, Promise, PromiseState, State, KEPT, LIMIT_WINDOW,
 };
 
 type Pair = (String, String);
@@ -84,27 +84,11 @@ impl NoticeStore for MemoryNotices {
                     important + u64::from(n.importance == Importance::Important),
                 )
             });
-        let held = new.held.or_else(|| {
-            (!new.exempt && limits.exceeded(new.importance, sent, important))
-                .then_some(Held::Limited)
-        });
-        let notice = Notice {
-            id: Uuid::new_v4(),
-            owner: new.owner.clone(),
-            agent_id: new.agent_id.clone(),
-            title: new.title.clone(),
-            body: new.body.clone(),
-            open: new.open.clone(),
-            importance: new.importance,
-            held,
-            state: State::Unseen,
-            acted_at: None,
-            acted_on: None,
-            session_id: None,
-            message_id: None,
-            created_at: new.at,
-        };
-        kept.keys.insert(key, (notice.id, new.at + new.holds));
+        let held = new.held_after(limits, sent, important);
+        let notice = new.kept(held);
+        if held.is_none_or(Held::keyed) {
+            kept.keys.insert(key, (notice.id, new.at + new.holds));
+        }
         kept.notices.push(notice.clone());
         Ok(Admitted::Taken(Box::new(notice)))
     }
@@ -215,13 +199,13 @@ impl NoticeStore for MemoryNotices {
         Ok(())
     }
 
-    async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
+    async fn prune(&self, now: DateTime<Utc>) -> Result<u64> {
         let mut kept = self.kept();
         let had = kept.notices.len();
-        kept.notices.retain(|n| n.created_at >= before);
-        kept.keys.retain(|_, (_, until)| *until > before);
+        kept.notices.retain(|n| n.created_at >= now - KEPT);
+        kept.keys.retain(|_, (_, until)| *until > now);
         kept.promises
-            .retain(|p| p.ended_at.is_none_or(|ended| ended >= before));
+            .retain(|p| p.ended_at.is_none_or(|ended| ended >= now - KEPT));
         Ok((had - kept.notices.len()) as u64)
     }
 
