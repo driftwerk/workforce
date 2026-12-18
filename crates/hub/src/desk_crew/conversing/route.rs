@@ -623,14 +623,14 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             answered_in(),
         ],
         plan_conversing::TOOL => vec![
-            picked(&PLAN, "read your plans, or one with plan_id; propose a new one; update one of yours; or finish one whose tickets are all settled while its goal isn't read met"),
+            picked(&PLAN, "read your plans, or one with plan_id; propose a new one; update one of yours; or finish one whose tickets are all settled while its goal isn't read met, or one from before your conversation began with nothing left to do"),
             (
                 "plan_id",
                 json!({ "type": "string", "description": "The plan: read its tickets (with briefs), update it, or finish it" }),
             ),
             (
                 "summary",
-                json!({ "type": "string", "description": format!("finish: your {}", plan::UNMET_SUMMARY) }),
+                json!({ "type": "string", "description": format!("finish: your {}", plan_conversing::FINISH_SUMMARY) }),
             ),
             ("tickets", {
                 let mut tickets = plan::schema()["properties"]["tickets"].clone();

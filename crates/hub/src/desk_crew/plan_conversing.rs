@@ -23,14 +23,18 @@ use crate::boss::store::{Conversation, NewNotice, NoticeKind};
 pub const TOOL: &str = "crew.plan";
 
 /// A plan of the boss's own whose tickets are all settled while its goal
-/// isn't read met, finished with its closing summary: what Desk does
-/// itself after a classic boss's turn on it.
+/// isn't read met, or one Desk leaves to it with nothing left to do,
+/// finished with its closing summary: what Desk does itself after a
+/// classic boss's turn on it.
 pub const FINISH: &str = "crew.plan_finish";
+
+/// What the boss's summary of a plan it finishes says.
+pub const FINISH_SUMMARY: &str = "closing summary for the person: what was done, what was dropped and why, and anything left for them, led by “Not read met:” and what the work shows of the goal when it isn't read met.";
 
 pub fn finish_schema() -> Value {
     json!({ "type": "object", "properties": {
         "plan_id": { "type": "string" },
-        "summary": { "type": "string", "description": format!("Your {UNMET_SUMMARY}") }
+        "summary": { "type": "string", "description": format!("Your {FINISH_SUMMARY}") }
     }, "required": ["plan_id", "summary"] })
 }
 
@@ -178,6 +182,7 @@ impl CrewHub {
             Some(Closing::AfterTurn) => {
                 return Err("Not finished: your question about it waits on the person. Their answer comes back to you.".into())
             }
+            Some(Closing::Now) if !self.runs_plan(&p).await => {}
             Some(Closing::Now) => {
                 return Err("Not finished by you: nothing is left of it to do, so Desk finishes it itself and tells the person.".into())
             }

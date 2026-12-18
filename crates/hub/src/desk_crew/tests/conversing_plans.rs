@@ -211,6 +211,11 @@ async fn its_plan_moving_on_reaches_its_conversation_as_a_notice_in_its_own_word
             .unwrap();
         let p = b.d.plan(id).await.unwrap().summary.plan;
         assert!(b.crew.runs_plan(&p).await, "a plan it made is run for it");
+        // Held, no turn of the boss runner takes the notice before it is read.
+        b.store
+            .pause(b.conversation, crate::boss::store::PauseWhy::Stop, None)
+            .await
+            .unwrap();
 
         b.crew
             .plan_turn(id, vec!["DES-1 “Fix flaky test 1” is in Review".into()])
@@ -360,6 +365,17 @@ async fn a_plan_made_before_its_conversation_began_is_left_to_it_and_one_made_si
         );
         let p = b.d.plan(id).await.unwrap().summary.plan;
         assert!(b.crew.runs_plan(&p).await, "a plan it made is run for it");
+
+        all_moved(&b.d, old, TicketState::Done).await;
+        let finish = json!({ "action": "finish", "plan_id": old.to_string(),
+                             "summary": "Both fixes landed." });
+        let finished = b.call("crew.plan", finish).await.unwrap();
+        assert_eq!(finished["finished"], old.to_string(), "{finished}");
+        assert_eq!(
+            b.d.plan(old).await.unwrap().summary.plan.state,
+            PlanState::Done,
+            "the boss finishes the classic plan Desk leaves to it"
+        );
     })
     .await;
 }
