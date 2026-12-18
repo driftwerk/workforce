@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::resume::{launch_resume, resume_service};
 use super::slack::rewrite_all_targets;
-use super::store::{ApprovalOutcome, PendingApproval, PendingApprovalStore};
+use super::store::{ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore};
 use crate::agent_registry::AgentRegistry;
 
 const RECONCILE_LIMIT: usize = 256;
@@ -31,12 +31,16 @@ pub fn spawn(
         loop {
             tick.tick().await;
             sweep_once(&registry, &store).await;
+            super::remind::remind_once(&registry, &store).await;
         }
     });
 }
 
 /// Claim and finalise every lapsed pending row.
-async fn sweep_once(registry: &Arc<AgentRegistry>, store: &Arc<dyn PendingApprovalStore>) {
+pub(crate) async fn sweep_once(
+    registry: &Arc<AgentRegistry>,
+    store: &Arc<dyn PendingApprovalStore>,
+) {
     let now = chrono::Utc::now();
     let due = match store.due_for_expiry(now) {
         Ok(rows) => rows,
@@ -60,11 +64,18 @@ async fn sweep_once(registry: &Arc<AgentRegistry>, store: &Arc<dyn PendingApprov
     }
 }
 
+/// An ask of an agent that acts on its own, declined on silence, is
+/// offered again to be done now; an offer again that lapses resumes
+/// nothing.
 async fn finalise_expired(
     registry: &Arc<AgentRegistry>,
     store: &Arc<dyn PendingApprovalStore>,
     row: &PendingApproval,
 ) {
+    let kept = store.kept(&row.request_id).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, request = %row.request_id, "approval sweeper: reading how it is kept failed");
+        None
+    });
     // Any service shares the surface/identity registries used by the
     // rewrite; resolve the requesting agent so resume runs on the right one.
     if let Some(svc) = resume_service(registry, row) {
@@ -73,6 +84,11 @@ async fn finalise_expired(
             return;
         }
         rewrite_all_targets(&svc, store, row, ApprovalOutcome::Expired, "").await;
+        if kept == Some(Kept::Reminded) {
+            if let Err(e) = super::remind::offer_again(&svc, store, row).await {
+                tracing::warn!(error = %e, request = %row.request_id, "approval sweeper: offering a declined ask again failed");
+            }
+        }
     }
     launch_resume(registry, row, ApprovalOutcome::Expired, "the request").await;
 }

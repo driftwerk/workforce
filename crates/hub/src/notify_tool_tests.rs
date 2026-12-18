@@ -181,8 +181,8 @@ async fn the_same_key_notifies_once() {
 async fn a_hub_restarted_after_saving_notifies_once_and_desk_drains_what_was_saved() {
     let fx = fixture().await;
     let input = json!({ "title": "Merged", "key": "prs:412" });
-    let (_, id) = status(&fx.send("ann", input.clone()).await);
-    let id = id.to_string();
+    let first = fx.send("ann", input.clone()).await;
+    let id = status(&first).1.to_string();
     let restarted = NotifyTool::new(
         Arc::new(Scheduler::new(Arc::clone(&fx.service))),
         Arc::clone(&fx.store),

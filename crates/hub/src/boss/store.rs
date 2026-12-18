@@ -125,6 +125,8 @@ pub struct Conversation {
     pub reseed: bool,
     /// When classic state was imported into it.
     pub imported_at: Option<DateTime<Utc>>,
+    /// What it is beside its main conversation, when it is a child of one.
+    pub child: Option<Child>,
 }
 
 impl Conversation {
@@ -132,6 +134,40 @@ impl Conversation {
     pub fn latest_turn(&self) -> String {
         super::newer_word::turn_id(self.id, self.turns)
     }
+
+    /// The main conversation of its family: its parent's, or its own.
+    pub fn root(&self) -> Uuid {
+        self.child.as_ref().map_or(self.id, |c| c.parent)
+    }
+}
+
+text_enum!(ChannelState {
+    Open => "open",
+    Done => "done",
+    Archived => "archived",
+});
+
+/// A conversation beside the person's main one, running its own turns: a
+/// channel for one piece of work, or a thread of main's DM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Child {
+    pub parent: Uuid,
+    /// The work it is for: none for a thread.
+    pub item: Option<Uuid>,
+    /// The row of main's DM it hangs on.
+    pub anchor: String,
+    pub state: ChannelState,
+    pub done_at: Option<DateTime<Utc>>,
+    pub archived_at: Option<DateTime<Utc>>,
+}
+
+/// The single conversation of a family that acts on a crew session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Charge {
+    pub session: String,
+    pub conversation: Uuid,
+    pub root: Uuid,
+    pub since: DateTime<Utc>,
 }
 
 /// What a conversation holds now: the notices it hasn't been given, those
@@ -391,6 +427,10 @@ pub struct WorkItem {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub done_at: Option<DateTime<Utc>>,
+    /// The child of its family's main conversation that acts on it: none
+    /// when the main one does. Set when it is added and by
+    /// [`BossStore::hand`] alone.
+    pub held_by: Option<Uuid>,
 }
 
 impl WorkItem {
@@ -560,6 +600,39 @@ pub trait BossStore: Send + Sync {
     async fn ensure(&self, id: Uuid, key: &BossKey) -> Result<Conversation>;
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>>;
     async fn find(&self, key: &BossKey) -> Result<Option<Conversation>>;
+    /// The child of `parent`, a main conversation, for the work `item` or,
+    /// with none, the thread on `anchor`, made with `id` when there is none.
+    /// An error when `parent` is a child itself, or when the child its key
+    /// names is another conversation's.
+    async fn ensure_child(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        item: Option<Uuid>,
+        anchor: &str,
+    ) -> Result<Conversation>;
+    /// `parent`'s children, oldest first: those archived too when
+    /// `archived`.
+    async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
+    /// Moves the child `id` to `state`, from when it is done or archived
+    /// first: the child as it is now, or `None` when there is no such child.
+    async fn set_channel_state(
+        &self,
+        id: Uuid,
+        state: ChannelState,
+    ) -> Result<Option<Conversation>>;
+    /// Has `to`, the root of `item`'s family or an open child of it, act on
+    /// `item`, everything under it and the sessions holding any of them, at
+    /// once. Whether it did: not when there is no such item, or `to` is
+    /// neither.
+    async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool>;
+    /// Charges `conversation` of the family of `root` with `session` unless
+    /// one is already: the charge that holds now.
+    async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge>;
+    /// The charge on `session`, if any.
+    async fn charged_to(&self, session: &str) -> Result<Option<Charge>>;
+    /// `person`'s main conversations; their children are each one's
+    /// [`children`](Self::children).
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>>;
     /// Counts a turn begun; its number.
     async fn begin_turn(&self, id: Uuid) -> Result<i64>;
@@ -581,7 +654,7 @@ pub trait BossStore: Send + Sync {
     /// Owes the conversation its classic state again: it was handed back.
     async fn owe_import(&self, id: Uuid) -> Result<()>;
     /// Moves the conversation to `scope` of its agent and person, out of its
-    /// key's way; an error when another has that key.
+    /// key's way, its children with it; an error when another has that key.
     async fn rescope(&self, id: Uuid, scope: &str) -> Result<()>;
     /// Counts a failed turn; the failures in a row now.
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32>;
@@ -593,7 +666,7 @@ pub trait BossStore: Send + Sync {
     async fn stop_person(&self, person: &str, stopped: bool) -> Result<Vec<Conversation>>;
     /// Since when `person` has stopped all their conversations.
     async fn person_stopped(&self, person: &str) -> Result<Option<DateTime<Utc>>>;
-    /// Everyone with a conversation, and how many each has.
+    /// Everyone with a conversation, and how many main ones each has.
     async fn people(&self) -> Result<Vec<(String, u64)>>;
     /// Removes the person's conversations and all they hold.
     async fn forget_person(&self, person: &str) -> Result<u64>;
@@ -690,6 +763,8 @@ pub trait BossStore: Send + Sync {
 
     /// Adds `item`; the one there already when its id or its `source` is in
     /// its conversation. An id another conversation's item has is an error.
+    /// An item under another is acted on by whoever acts on its parent;
+    /// one under none by the child it says, or its conversation.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
     /// Saves `item`'s changes; `None` when there is no such item.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
@@ -814,8 +889,9 @@ pub trait BossStore: Send + Sync {
     async fn roundup_at(&self, conversation: Uuid, slot: &str) -> Result<Option<RoundupSlot>>;
     /// The conversation's last `limit` roundups, latest due first.
     async fn roundups(&self, conversation: Uuid, limit: usize) -> Result<Vec<RoundupSlot>>;
-    /// The conversations with a held row open, or a notice of
-    /// [`NoticeKind::ACTIVITY`] recorded since their last roundup was due.
+    /// The main conversations with a held row open, or a notice of
+    /// [`NoticeKind::ACTIVITY`] recorded since their last roundup was due:
+    /// a child's roundup is its main's.
     async fn owing_roundups(&self) -> Result<Vec<Conversation>>;
     /// The conversation's notices of [`NoticeKind::ACTIVITY`] recorded after
     /// `since` and by `until`, oldest first.
