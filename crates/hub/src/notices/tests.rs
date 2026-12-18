@@ -30,7 +30,7 @@ fn new(owner: &str, agent: &str, key: &str, importance: Importance) -> NewNotice
 
 fn taken(admitted: Admitted) -> Notice {
     match admitted {
-        Admitted::Taken(notice) => notice,
+        Admitted::Taken(notice) => *notice,
         Admitted::Duplicate(id) => panic!("{id} was a duplicate"),
     }
 }

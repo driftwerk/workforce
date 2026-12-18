@@ -184,7 +184,7 @@ impl NoticeStore for PostgresNotices {
             )
             .await?;
         tx.commit().await?;
-        Ok(Admitted::Taken(notice(&row)?))
+        Ok(Admitted::Taken(Box::new(notice(&row)?)))
     }
 
     async fn placed(&self, id: Uuid, session_id: &str, message_id: &str) -> Result<()> {
