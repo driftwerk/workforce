@@ -2,7 +2,7 @@
 ///
 /// Loaded from the `[sentinel]` section of `workforce.toml`.
 /// Used by the trust classification system to identify owner-level users.
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct SentinelConfig {
     /// Owner Slack user IDs (e.g. `["U12345"]`).
     #[serde(default)]
@@ -17,6 +17,28 @@ pub struct SentinelConfig {
     /// `[sentinel]` says ([`crate::sentinel_asks`]).
     #[serde(default)]
     pub asks: crate::sentinel_asks::Asks,
+    /// How long an ask of an agent that acts on its own waits for the
+    /// person before it is declined.
+    #[serde(default = "default_ask_ttl_minutes")]
+    pub ask_ttl_minutes: u64,
+}
+
+/// Four hours: long enough to be seen across a working morning, short
+/// enough that the agent finishes without it the same day.
+fn default_ask_ttl_minutes() -> u64 {
+    240
+}
+
+impl Default for SentinelConfig {
+    fn default() -> Self {
+        Self {
+            owner_slack_ids: Vec::new(),
+            owner_device_ids: Vec::new(),
+            external_users: ExternalUsersConfig::default(),
+            asks: crate::sentinel_asks::Asks::default(),
+            ask_ttl_minutes: default_ask_ttl_minutes(),
+        }
+    }
 }
 
 /// `[sentinel.external_users]`: how to treat Slack senders from outside the
@@ -42,6 +64,15 @@ mod tests {
         let cfg = SentinelConfig::default();
         assert!(!cfg.external_users.allow);
         assert!(cfg.external_users.deny_message.is_none());
+    }
+
+    #[test]
+    fn an_ask_on_its_own_waits_four_hours_unless_said() {
+        assert_eq!(SentinelConfig::default().ask_ttl_minutes, 240);
+        let unsaid: SentinelConfig = toml::from_str("").unwrap();
+        assert_eq!(unsaid.ask_ttl_minutes, 240);
+        let said: SentinelConfig = toml::from_str("ask_ttl_minutes = 60").unwrap();
+        assert_eq!(said.ask_ttl_minutes, 60);
     }
 
     #[test]

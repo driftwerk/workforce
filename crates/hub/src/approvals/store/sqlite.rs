@@ -8,10 +8,12 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use eyre::{Result, WrapErr};
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use tracing::info;
 
-use super::{ApprovalOutcome, PendingApproval, PendingApprovalStore, Target, PRUNABLE};
+use super::{
+    kept_as, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target, PRUNABLE,
+};
 use workforce_agent::runner::PendingApprovalCore;
 use workforce_common::telemetry::{prune_in_batches, PRUNE_BATCH};
 
@@ -73,6 +75,12 @@ impl SqlitePendingApprovalStore {
                 dm_channel      TEXT,
                 message_ts      TEXT,
                 PRIMARY KEY (request_id, approver_id),
+                FOREIGN KEY (request_id) REFERENCES pending_approvals(request_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS pending_approval_reminders (
+                request_id  TEXT PRIMARY KEY,
+                redo        INTEGER NOT NULL DEFAULT 0,
+                reminded    INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (request_id) REFERENCES pending_approvals(request_id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_pending_approval_targets_slack
@@ -293,6 +301,58 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
         Ok(n == 1)
     }
 
+    fn keep(&self, request_id: &str, kept: Kept) -> Result<()> {
+        self.lock()?
+            .execute(
+                "INSERT OR IGNORE INTO pending_approval_reminders (request_id, redo) VALUES (?1, ?2)",
+                params![request_id, kept.redo()],
+            )
+            .wrap_err("keep failed")?;
+        Ok(())
+    }
+
+    fn kept(&self, request_id: &str) -> Result<Option<Kept>> {
+        self.lock()?
+            .query_row(
+                "SELECT redo FROM pending_approval_reminders WHERE request_id = ?1",
+                params![request_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map(|redo| redo.map(kept_as))
+            .wrap_err("kept failed")
+    }
+
+    fn reminded_pending(&self, now: DateTime<Utc>) -> Result<Vec<(PendingApproval, u32)>> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {SELECT_COLS}, reminded FROM pending_approvals
+             JOIN pending_approval_reminders USING (request_id)
+             WHERE status = 'pending' AND NOT redo AND expires_at > ?1
+             ORDER BY created_at"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![now.to_rfc3339()], |row| {
+            Ok((parse_approval(row)?, row.get::<_, u32>("reminded")?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .wrap_err("reminded_pending failed")
+    }
+
+    fn claim_reminder(&self, request_id: &str, had: u32, to: u32) -> Result<bool> {
+        let n = self
+            .lock()?
+            .execute(
+                "UPDATE pending_approval_reminders SET reminded = ?3
+                 WHERE request_id = ?1 AND NOT redo AND reminded = ?2
+                   AND EXISTS (SELECT 1 FROM pending_approvals p
+                               WHERE p.request_id = ?1 AND p.status = 'pending')",
+                params![request_id, had, to],
+            )
+            .wrap_err("claim_reminder failed")?;
+        Ok(n == 1)
+    }
+
     fn due_for_expiry(&self, now: DateTime<Utc>) -> Result<Vec<PendingApproval>> {
         let conn = self.lock()?;
         let sql = format!(
@@ -510,6 +570,13 @@ mod tests {
         // Opened again, nothing more to add.
         let again = SqlitePendingApprovalStore::open(&path).unwrap();
         assert!(again.get("r1").unwrap().unwrap().chat);
+    }
+
+    #[test]
+    fn an_ask_kept_reminded_is_reminded_once_per_reminder() {
+        crate::approvals::store::reminders_contract(
+            &SqlitePendingApprovalStore::in_memory().unwrap(),
+        );
     }
 
     #[test]
