@@ -613,7 +613,7 @@ mod tests {
     #[tokio::test]
     async fn a_reset_bench_gets_back_only_the_projects_its_own_thread_kept() {
         let workspace = tempfile::tempdir().unwrap();
-        let (bench_dir, bench) = bench();
+        let (bench_dir, first) = bench();
         write(
             bench_dir.path(),
             &[
@@ -621,7 +621,7 @@ mod tests {
                 ("wasm-skills/watch/src/lib.rs", "kept"),
             ],
         );
-        keep(bench.as_ref(), workspace.path(), THREAD).await;
+        keep(first.as_ref(), workspace.path(), THREAD).await;
         let (other_dir, other) = bench();
         write(
             other_dir.path(),
