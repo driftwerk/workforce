@@ -5856,14 +5856,9 @@ pub(crate) async fn stream_admitted(
                 // afterwards as its own follow-up stream segment on this real
                 // sender.
                 let grounding_progress = progress_tx.clone();
-                // Editor mode hides the draft: the runner streams into a
-                // filter that drops the answer-text events and relays the
-                // agent's tool activity to the real sender, so there is no
-                // dead air while the editor runs. The forwarder ends when the
-                // runner drops `filtered_tx`, so nothing else may hold it.
-                // Installed only when the editor can actually run (source-read
-                // tools exist) — otherwise the draft streams live as today.
-                let runner_tx = progress_tx;
+                // A boss turn hears what it says between its calls on the
+                // way, caught up with before its answer is kept.
+                let (runner_tx, hearing) = crate::boss::closing::Hearing::tap(progress_tx);
                 // Set the requester's platform id for the cross-channel read
                 // gate, around the run so `SessionContext::capture` carries it
                 // into the runner's tool-execution spawns.
@@ -5943,6 +5938,8 @@ pub(crate) async fn stream_admitted(
                         return Err(e);
                     }
                 };
+
+                hearing.caught_up().await;
 
                 // If cancelled after completion, skip session save. A
                 // shutdown-cancel is NOT that case: the answer is finished
