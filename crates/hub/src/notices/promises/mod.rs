@@ -524,41 +524,6 @@ pub(crate) async fn settled(p: &Promise, jobs: Option<&dyn SchedulerHost>) {
     changed(&p.owner).await;
 }
 
-/// The promises `agent_id` waits on for `owner`, a line each, for the
-/// boss's every round: what it promised, what it waits on, since and until
-/// when, in `tz`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the boss's per-round context lists them once its runner takes them"
-    )
-)]
-pub(crate) async fn open_lines(
-    store: &dyn NoticeStore,
-    agent_id: &str,
-    owner: &str,
-    tz: chrono_tz::Tz,
-) -> Result<Vec<String>> {
-    let at = |t: DateTime<Utc>| t.with_timezone(&tz).format("%a %d %b %H:%M").to_string();
-    Ok(store
-        .promises(owner, Some(agent_id), MAX_WAITING)
-        .await?
-        .iter()
-        .filter(|p| p.waiting())
-        .map(|p| {
-            format!(
-                "\"{}\" (promise_id {}): waiting for {}, since {}, until {}",
-                p.title,
-                p.id,
-                p.condition.what(),
-                at(p.created_at),
-                at(p.expires_at)
-            )
-        })
-        .collect())
-}
-
 /// How long promise `p` may still be told after it expired, when it can't
 /// reach the person anywhere: past it, it ends untold.
 const UNREACHABLE_FOR: TimeDelta = TimeDelta::days(1);

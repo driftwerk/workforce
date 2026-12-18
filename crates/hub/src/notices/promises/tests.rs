@@ -800,28 +800,6 @@ async fn a_promise_whose_agent_is_gone_ends_after_a_few_passes() {
     assert!(ended.outcome.unwrap().contains("no longer on this hub"));
 }
 
-#[tokio::test]
-async fn the_boss_sees_its_open_promises_a_line_each() {
-    let hub = Hub::memory().await;
-    let agent = hub.service.agent_id.as_str().to_string();
-    let p = hub.promise("All merged", prs(&[412, 413])).await;
-    let ended = hub.promise("Old", prs(&[9])).await;
-    hub.store
-        .end_promise(ended.id, PromiseState::Told, "merged", None, Utc::now())
-        .await
-        .unwrap();
-    let [line] = open_lines(hub.store.as_ref(), &agent, OWNER, chrono_tz::UTC)
-        .await
-        .unwrap()
-        .try_into()
-        .unwrap();
-    assert!(line.starts_with("\"All merged\""), "{line}");
-    assert!(
-        line.contains(&p.id.to_string()) && line.contains("#412, #413"),
-        "{line}"
-    );
-}
-
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn two_replicas_racing_on_one_promise_tell_it_once() {
