@@ -178,16 +178,15 @@ impl Tool for BossTool {
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
         let started = Instant::now();
+        let ran = self.run(&input).await;
         let ran = match PLANNED.contains(&self.name) {
-            true => self
-                .run(&input)
-                .await
+            true => ran
                 .map(|mut said| {
                     all_in_its_words(&mut said);
                     said
                 })
                 .map_err(|e| in_its_words(&e).into_owned()),
-            false => self.run(&input).await,
+            false => ran,
         };
         let ms = started.elapsed().as_millis() as u64;
         Ok(match ran {

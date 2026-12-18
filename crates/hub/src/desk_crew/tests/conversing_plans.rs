@@ -5,8 +5,7 @@
 //! settled with its goal not read met is finished by the boss, or by Desk
 //! once the goal is met; a goal the person agreed is kept with its facts
 //! and checkpoints; an approved plan's tickets start, held for the boss;
-//! and a plan its conversation took onto its work list when it began is
-//! left to it, never run.
+//! and a plan made before its conversation began is left to it, never run.
 
 use workforce_desk::board::TicketState;
 use workforce_desk::plan::{Paused, PlanState};
@@ -15,7 +14,6 @@ use super::conversing::{conversing, with_stores, Boss};
 use super::plans::{judged, person_says, proposed, started};
 use super::*;
 use crate::boss::store::NoticeKind;
-use crate::boss::work::import::{work_of, Classic};
 
 const ACTS: &str = "hand_out_work = true";
 
@@ -134,6 +132,10 @@ async fn a_conversation_boss_makes_a_desk_plan_of_tickets_and_keeps_it_current()
         assert!(
             renamed["note"].as_str().unwrap().contains("went through the plan"),
             "{renamed}"
+        );
+        assert!(
+            !renamed.to_string().contains("crew.plan_update"),
+            "said in its own tools' words: {renamed}"
         );
 
         let read = b
@@ -290,24 +292,58 @@ async fn a_conversation_boss_finishes_only_a_plan_settled_with_its_goal_not_read
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_plan_its_conversation_took_onto_its_work_list_is_left_to_it() {
+async fn a_plan_made_before_its_conversation_began_is_left_to_it_and_one_made_since_runs() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let b = Boss::new(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        let d = desk(pool, dir.path()).await;
+        let old = proposed(&d, dir.path(), 2).await.summary.plan.id;
+        d.approve_plan(old, 1, &By::you()).await.unwrap();
+        let b = Boss::over(
+            dir.path(),
+            d,
+            store,
+            &conversing("act", ACTS),
+            crate::boss::BossKey::MAIN,
+        )
+        .await;
         b.open_dm();
-        let id = proposed(&b.d, dir.path(), 2).await.summary.plan.id;
-        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
-        let p = b.d.plan(id).await.unwrap().summary.plan;
-        assert!(b.crew.runs_plan(&p).await);
-
-        let classic = Classic::read(&b.d, "desk").await.unwrap();
-        for item in work_of(b.conversation, &classic, chrono::Utc::now()) {
-            b.store.add_item(&item).await.unwrap();
-        }
+        let bring = async || {
+            let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+            crate::boss::conversation::bring_classic(&b.crew, b.crew.bosses().unwrap(), &c)
+                .await
+                .unwrap();
+            b.store
+                .items(b.conversation, false)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|i| i.source)
+                .collect::<Vec<_>>()
+        };
+        assert!(bring().await.contains(&format!("plan:{old}")));
+        let p = b.d.plan(old).await.unwrap().summary.plan;
         assert!(
             !b.crew.runs_plan(&p).await,
-            "its work is the boss's own now"
+            "the classic boss's plan never starts by surprise"
         );
+
+        let folder = dir.path().to_string_lossy().into_owned();
+        let made = b
+            .call(
+                "crew.plan",
+                json!({ "action": "propose", "goal": "Make the suite green", "result": judged(),
+                        "tickets": [{ "title": "Fix flaky test 1", "folder": folder }] }),
+            )
+            .await
+            .unwrap();
+        let (id, _) = made_plan(&made);
+        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        assert!(
+            !bring().await.contains(&format!("plan:{id}")),
+            "brought again as the classic boss's work settles, its own plan isn't"
+        );
+        let p = b.d.plan(id).await.unwrap().summary.plan;
+        assert!(b.crew.runs_plan(&p).await, "a plan it made is run for it");
     })
     .await;
 }

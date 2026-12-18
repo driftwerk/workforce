@@ -474,11 +474,13 @@ fn classic_only(tool: &str) -> &'static [&'static str] {
 
 /// The tools whose inputs and answers speak of Desk plans in the crew
 /// calls' names: read in the conversing boss's own ([`all_in_its_words`]).
-pub(crate) const PLANNED: [&str; 2] = [plan_conversing::TOOL, "crew.ask_person"];
+pub(crate) const PLANNED: [&str; 3] =
+    [plan_conversing::TOOL, "crew.ask_person", "crew.ticket_edit"];
 
 /// `text`, written with the crew calls' names, in the words of a conversing
 /// boss's tools: each call named as the tool, and the word in it, that
-/// makes it. A name no tool of its makes stays as it is.
+/// makes it. A name of one of its tools, or no tool of its makes, stays as
+/// it is.
 pub(crate) fn in_its_words(text: &str) -> Cow<'_, str> {
     static CALL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"crew\.[a-z_]+").expect("a crew call's name"));
@@ -504,16 +506,18 @@ pub(crate) fn all_in_its_words(v: &mut Value) {
 /// The conversing boss's tool that makes the crew call `call`, with the
 /// word that picks it there.
 fn its_name(call: &str) -> Option<String> {
-    crate::boss::tools::NAMES
-        .iter()
-        .find_map(|tool| match routes(tool) {
-            Some(r) => r
-                .calls
-                .iter()
-                .find(|(_, c, _)| *c == call)
-                .map(|(word, _, _)| format!("{tool} ({} {word})", r.pick)),
-            None => crew_calls(tool).contains(&call).then(|| tool.to_string()),
-        })
+    let names = crate::boss::tools::NAMES;
+    if names.contains(&call) {
+        return None;
+    }
+    names.iter().find_map(|tool| match routes(tool) {
+        Some(r) => r
+            .calls
+            .iter()
+            .find(|(_, c, _)| *c == call)
+            .map(|(word, _, _)| format!("{tool} ({} {word})", r.pick)),
+        None => crew_calls(tool).contains(&call).then(|| tool.to_string()),
+    })
 }
 
 /// Where the boss's words to the person go: the thread their words came

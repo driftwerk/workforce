@@ -2090,7 +2090,9 @@ impl CrewHub {
             Ok(paused) => {
                 self.forget_asked(paused.iter().map(|s| &s.plan));
                 for s in paused {
-                    self.close_if_finished(&s).await;
+                    if self.runs_plan(&s.plan).await {
+                        self.close_if_finished(&s).await;
+                    }
                     if self.boss_of_plan(&s.plan).is_some() || !self.follow_group(&s.plan).await {
                         self.lift_hold(&s.plan).await;
                     }
@@ -2133,7 +2135,7 @@ impl CrewHub {
         // person answered its question, and its pause lifted.
         let waits = closing == Some(Closing::AfterTurn)
             && (waits_for_lift(p)
-                || self.was_settled_told(p.id, p.revision)
+                || self.settled_told(p).await
                 || self.desk.store().plan_asks_open(p.id).await.unwrap_or(true));
         if closing.is_none() || waits || !self.closing_started(p.id) {
             return;

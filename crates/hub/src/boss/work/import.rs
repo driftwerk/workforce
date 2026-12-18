@@ -65,22 +65,6 @@ fn detail(parts: impl IntoIterator<Item = Option<String>>) -> String {
 }
 
 /// The item for the classic row `source`, with its id made from it.
-/// The id of the item `conversation`'s import made of the row `source`.
-fn imported_id(conversation: Uuid, source: &str) -> Uuid {
-    Uuid::new_v5(&conversation, source.as_bytes())
-}
-
-/// The source of the goal a plan is imported as.
-fn plan_source(plan: Uuid) -> String {
-    format!("plan:{plan}")
-}
-
-/// The id of the goal `conversation`'s import made of plan `plan`, when it
-/// was open then: its work is the boss's own from then on.
-pub(crate) fn plan_goal(conversation: Uuid, plan: Uuid) -> Uuid {
-    imported_id(conversation, &plan_source(plan))
-}
-
 fn item(
     conversation: Uuid,
     source: String,
@@ -94,7 +78,7 @@ fn item(
         title,
         source: Some(source.clone()),
         ..blank(
-            imported_id(conversation, &source),
+            Uuid::new_v5(&conversation, source.as_bytes()),
             conversation,
             created_at,
             now,
@@ -208,7 +192,7 @@ fn of_plan(conversation: Uuid, plan: &PlanDetail, now: DateTime<Utc>) -> Vec<Wor
         ticket: p.goal_ticket.and_then(|t| keys.get(&t).cloned()),
         ..item(
             conversation,
-            plan_source(p.id),
+            format!("plan:{}", p.id),
             ItemKind::Goal,
             first_line(&p.goal),
             p.created_at,

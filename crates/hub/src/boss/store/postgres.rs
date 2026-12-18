@@ -735,6 +735,19 @@ impl BossStore for PostgresBossStore {
         record_in(&**self.pool.get().await?, notice).await
     }
 
+    async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM inbox WHERE conversation = $1 AND dedupe = $2)",
+                &[&conversation, &dedupe],
+            )
+            .await?
+            .get(0))
+    }
+
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \

@@ -1,9 +1,9 @@
 //! Desk plans of a boss that runs as one conversation: it makes and keeps
 //! them with `crew.plan`, the runner starts their ready tickets as it does
 //! a classic boss's, and what a classic boss is told in a `[Desk plan]`
-//! turn reaches its conversation as a `plan` notice instead. A plan its
-//! conversation took onto its work list when it began is the boss's own
-//! to run from there ([`crate::boss::work::import`]): the runner leaves it.
+//! turn reaches its conversation as a `plan` notice instead. A plan made
+//! before its conversation began is the classic boss's, brought onto the
+//! work list ([`crate::boss::work::import`]): the runner leaves it.
 
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -18,7 +18,6 @@ use super::tools::Bound;
 use super::{name_of, CrewHub};
 use crate::boss::notices::conversation_of;
 use crate::boss::store::{Conversation, NewNotice, NoticeKind};
-use crate::boss::work::import::plan_goal;
 
 /// The conversing boss's tool for its Desk plans.
 pub const TOOL: &str = "crew.plan";
@@ -43,23 +42,40 @@ impl CrewHub {
     }
 
     /// The conversation whose own plan `p` is: its boss runs as one, with
-    /// the person whose Desk this is, and didn't take `p` onto its work
-    /// list when it began.
+    /// the person whose Desk this is, and made `p` since it began.
     async fn plan_conversation(&self, p: &Plan) -> Option<Conversation> {
+        self.conversation_of_plan(p)
+            .await
+            .filter(|c| p.created_at >= c.created_at)
+    }
+
+    /// The conversation plan `p`'s boss runs as, with the person whose Desk
+    /// this is.
+    async fn conversation_of_plan(&self, p: &Plan) -> Option<Conversation> {
         let bosses = self.bosses()?;
         let (service, o) = self.boss_of_plan(p)?;
-        let found = conversation_of(bosses.store.as_ref(), self, &service, &o).await;
-        let c = found
+        conversation_of(bosses.store.as_ref(), self, &service, &o)
+            .await
             .inspect_err(|e| tracing::warn!(plan = %p.id, error = %format!("{e:#}"), "a plan's conversation couldn't be read"))
-            .ok()??;
-        match bosses.store.item(plan_goal(c.id, p.id)).await {
-            Ok(None) => Some(c),
-            Ok(Some(_)) => None,
-            Err(e) => {
-                tracing::warn!(plan = %p.id, error = %format!("{e:#}"), "whether a plan is its conversation's own wasn't read");
-                None
-            }
+            .ok()?
+    }
+
+    /// Whether plan `p`'s conversing boss was told, at its revision now,
+    /// that every ticket is settled with its goal not read met: it is the
+    /// boss's to move on. Unread, it is taken as told.
+    pub(super) async fn settled_told(&self, p: &Plan) -> bool {
+        if self.runs_classic(&p.boss) {
+            return false;
         }
+        let (Some(bosses), Some(c)) = (self.bosses(), self.conversation_of_plan(p).await) else {
+            return false;
+        };
+        bosses
+            .store
+            .noticed(c.id, &settled_dedupe(p))
+            .await
+            .inspect_err(|e| tracing::warn!(plan = %p.id, error = %format!("{e:#}"), "whether a settled plan's boss was told wasn't read"))
+            .unwrap_or(true)
     }
 
     /// What plan `detail`'s boss, overseeing as `o` in one conversation, is
@@ -86,8 +102,7 @@ impl CrewHub {
                 stands(detail, o)
             )
         };
-        let unmet = settled_unmet(detail).filter(|_| closing == Some(Closing::AfterTurn));
-        let (dedupe, text) = match (closing, &unmet) {
+        let (dedupe, text) = match (closing, settled_unmet(detail)) {
             (Some(Closing::Now), _) => {
                 let ended = ended(p);
                 if !self.close_plan(p, None, &By::desk(&ended)).await {
@@ -102,7 +117,7 @@ impl CrewHub {
                 )
             }
             (Some(Closing::AfterTurn), Some(unmet)) => (
-                format!("plan_settled:{id}:{}", p.revision),
+                settled_dedupe(p),
                 format!(
                     "{}\n\n{unmet} If nothing more is to be done for it, finish it with {FINISH} (plan_id {id}), its summary your {UNMET_SUMMARY} Desk posts it in your DM as the plan finishes.",
                     moved()
@@ -134,14 +149,8 @@ impl CrewHub {
         // read met, or the person's answer moves a settled plan on.
         self.closing_over(id);
         match kept {
-            Ok(recorded) => {
-                if unmet.is_some() {
-                    self.settled_told(id, p.revision);
-                }
-                if recorded.is_some() {
-                    bosses.bus.kick(c.id).await;
-                }
-            }
+            Ok(Some(_)) => bosses.bus.kick(c.id).await,
+            Ok(None) => {}
             Err(e) => {
                 tracing::warn!(plan = %id, error = %format!("{e:#}"), "a plan's notice wasn't kept for its boss");
             }
@@ -189,4 +198,10 @@ impl CrewHub {
             false => Err("Not finished: it changed meanwhile (a ticket reopened, or it finished). Read it again with crew.board (plan_id).".into()),
         }
     }
+}
+
+/// What the notice telling plan `p`'s boss it is settled with its goal not
+/// read met is known by: once a revision.
+fn settled_dedupe(p: &Plan) -> String {
+    format!("plan_settled:{}:{}", p.id, p.revision)
 }
