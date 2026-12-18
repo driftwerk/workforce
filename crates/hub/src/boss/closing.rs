@@ -59,8 +59,8 @@ pub(crate) struct BossTurn {
     /// The words it said between its calls, each run of them as it ended.
     said: Mutex<Vec<Said>>,
     /// Those of them [`keep`] kept as its answers to the person, for its
-    /// runner to tell them.
-    answers: Mutex<Vec<Reply>>,
+    /// runner to tell them: once kept, how it closed is weighed by them.
+    kept: Mutex<Option<Vec<Reply>>>,
 }
 
 /// A run of words a turn said between its calls, and when it ended.
@@ -100,7 +100,7 @@ impl BossTurn {
             heard_from: Mutex::default(),
             saying: Mutex::default(),
             said: Mutex::default(),
-            answers: Mutex::default(),
+            kept: Mutex::default(),
         }
     }
 
@@ -236,12 +236,17 @@ impl BossTurn {
 
     /// What the turn that left `result` said between its calls that answers
     /// the person: once it heard them, more than a line of progress, and
-    /// neither its closing words nor a word it told them.
+    /// neither its closing words nor a word it told them; none once it told
+    /// them an answer, or that it finished what they asked.
     fn answers_said(&self, result: &RunResult) -> Vec<Said> {
         let Some(from) = *self.heard_from.lock() else {
             return Vec::new();
         };
-        if !self.heard(result) {
+        let calls = &result.tool_invocations;
+        let told_an_answer = tells(calls)
+            .filter_map(|call| call.input.get("text").and_then(|text| text.as_str()))
+            .any(answers);
+        if !self.heard(result) || told_an_answer || self.finished(calls) {
             return Vec::new();
         }
         let closing = words(&result.response);
@@ -250,9 +255,7 @@ impl BossTurn {
             .iter()
             .skip(from)
             .filter(|said| answers(&said.text))
-            .filter(|said| {
-                words(&said.text) != closing && !told_already(&result.tool_invocations, &said.text)
-            })
+            .filter(|said| words(&said.text) != closing && !told_already(calls, &said.text))
             .cloned()
             .collect()
     }
@@ -260,7 +263,16 @@ impl BossTurn {
     /// The answers [`keep`] kept of what the turn said between its calls,
     /// once: its runner tells them the person.
     pub(crate) fn take_answers(&self) -> Vec<Reply> {
-        std::mem::take(&mut *self.answers.lock())
+        self.kept.lock().take().unwrap_or_default()
+    }
+
+    /// Whether the turn that left `result` answered the person between its
+    /// calls: as [`keep`] kept it, else as it heard itself.
+    fn answered_between(&self, result: &RunResult) -> bool {
+        match &*self.kept.lock() {
+            Some(kept) => !kept.is_empty(),
+            None => !self.answers_said(result).is_empty(),
+        }
     }
 
     /// How the turn that left `result` closed toward the person. Where a
@@ -273,7 +285,7 @@ impl BossTurn {
         let heard = self.opened_on_person || took;
         match (heard, last_turn(calls), said.is_empty()) {
             (false, ..) | (true, Some(Last::Spoke), _) | (true, None, true) => Closing::Note,
-            (true, ..) if !self.answers_said(result).is_empty() => Closing::Note,
+            (true, ..) if self.answered_between(result) => Closing::Note,
             (true, ..) if !took && self.finished(calls) => Closing::Note,
             (true, _, false) if told_already(calls, said) => Closing::Note,
             (true, _, false) => Closing::Told,
@@ -436,9 +448,11 @@ pub(crate) fn keep(session: &mut Session, result: &RunResult) {
         return;
     }
     let answers = turn.answers_said(result);
-    if !answers.is_empty() {
-        *turn.answers.lock() = told_before_closing(session, &turn, answers);
-    }
+    let kept = match answers.is_empty() {
+        true => Vec::new(),
+        false => told_before_closing(session, &turn, answers),
+    };
+    *turn.kept.lock() = Some(kept);
     let Some(mark) = session.messages.last_mut().and_then(|m| m.desk.as_mut()) else {
         return;
     };
@@ -1033,6 +1047,28 @@ pub(super) mod tests {
         assert!(
             told.answers_said(&tell).is_empty(),
             "a word told them is told once"
+        );
+
+        let planned = BossTurn::new("c:5".into(), &[said_in("dm:m1")]);
+        streamed(
+            &planned,
+            &[("I'll check:\n- the board\n- the PRs", &["crew.tell_person"])],
+            "",
+        );
+        let mut answered = result("", &[("crew.tell_person", true)], &[]);
+        answered.tool_invocations[0].input["text"] = DIAGRAM.into();
+        assert!(
+            planned.answers_said(&answered).is_empty(),
+            "its plan is no answer once it told them one"
+        );
+        assert!(
+            planned
+                .answers_said(&finishing(
+                    result("", &[("crew.tell_person", true)], &[]),
+                    None
+                ))
+                .is_empty(),
+            "nor once it told them it finished"
         );
 
         let closed_on_it = BossTurn::new("c:4".into(), &[said_in("dm:m1")]);
