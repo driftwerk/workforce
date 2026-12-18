@@ -763,6 +763,19 @@ pub fn wrap_own_content(content: &str, source: &str) -> ContentScanResult {
     )
 }
 
+/// How a text is fenced as data from a source: [`wrap_external_content`]
+/// or [`wrap_own_content`].
+pub type Fence = fn(&str, &str) -> ContentScanResult;
+
+/// The fence of a tool's result: outside content's when it is (`outside`),
+/// the agent's own data's otherwise.
+pub fn fence_of(outside: bool) -> Fence {
+    match outside {
+        true => wrap_external_content,
+        false => wrap_own_content,
+    }
+}
+
 /// `text` as a person reads it: the markers of the fences
 /// [`wrap_external_content`], [`quote_external_content`] and
 /// [`wrap_own_content`] put in it, and what each says of itself at its

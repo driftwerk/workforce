@@ -7,6 +7,7 @@ pub mod desk;
 pub mod home_secrets;
 pub mod instances;
 pub mod message;
+pub mod never;
 pub mod participant;
 pub mod policy;
 pub mod scope;

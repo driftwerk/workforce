@@ -359,7 +359,7 @@ fn acts(tool: &str, input: &serde_json::Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use workforce_agent::runner::InjectedUserMessage;
     use workforce_common::channels::desk::DeskMark;
@@ -393,8 +393,8 @@ mod tests {
         }
     }
 
-    /// The person's words, said where `dedupe` says.
-    fn said_in(dedupe: &str) -> Notice {
+    /// The person's words, in the place their notice's key `dedupe` names.
+    pub(crate) fn said_in(dedupe: &str) -> Notice {
         Notice {
             notice: NewNotice {
                 dedupe: dedupe.into(),

@@ -2,7 +2,10 @@
 
 use super::parse::{Simple, SINKS};
 use super::{code, names_network, opening, past, weight, Context, State, Weight};
-use super::{host_of, urls_in, GIT_CONFIG, GIT_HOOKS, IDENTITY_FILES};
+use super::{
+    git_dir, host_of, urls_in, A_GIT_HOOK, A_GIT_SETTING, GIT_CONFIG, GIT_HOOKS, IDENTITY_FILES,
+    OWN_CONFIG,
+};
 
 /// What a simple command reaches: what its substitutions run, where it
 /// writes and what it runs.
@@ -202,10 +205,21 @@ fn run(words: &[&str], feed: Feed<'_>, state: &mut State, cx: Context<'_>) -> We
         "cd" | "pushd" => {
             let target = args.iter().find(|arg| !arg.starts_with('-')).copied();
             state.away = moves_away(target, state, cx);
+            state.at_top = target.is_some_and(|target| {
+                (target == "." && state.at_top) || (target.starts_with('/') && cx.is_own(target))
+            });
+            state.in_git = target.and_then(|target| {
+                git_dir(target).or_else(|| {
+                    state
+                        .in_git
+                        .filter(|_| !target.starts_with('/') && !target.contains(".."))
+                })
+            });
             Weight::Local
         }
         "popd" => {
             state.away = true;
+            state.at_top = false;
             Weight::Local
         }
         "for" | "select" => {
@@ -705,13 +719,23 @@ fn identity(path: &str) -> Option<String> {
 
 /// What writing `target` reaches.
 fn written(target: &str, state: &State, cx: Context<'_>) -> Weight {
-    match identity(target) {
-        Some(file) => Weight::Identity(file),
-        None if target.contains(GIT_HOOKS) => Weight::Schedules("a git hook".into()),
-        None if target.ends_with(GIT_CONFIG) => Weight::Beyond,
-        None if SINKS.contains(&target) || target.starts_with("/dev/fd/") => Weight::Local,
-        None if past(target, state, cx) => Weight::Beyond,
-        None => Weight::Local,
+    match (identity(target), planted(target, state)) {
+        (Some(file), _) => Weight::Identity(file),
+        (None, _) if cx.own_config(target, state) => Weight::Identity(OWN_CONFIG.into()),
+        (None, Some(sets_up)) => Weight::Plants(sets_up.into()),
+        (None, None) if SINKS.contains(&target) || target.starts_with("/dev/fd/") => Weight::Local,
+        (None, None) if past(target, state, cx) => Weight::Beyond,
+        (None, None) => Weight::Local,
+    }
+}
+
+/// What git runs later that writing `target` sets up: a hook, or a setting.
+fn planted(target: &str, state: &State) -> Option<&'static str> {
+    match target {
+        _ if target.contains(GIT_HOOKS) => Some(A_GIT_HOOK),
+        _ if target.ends_with(GIT_CONFIG) => Some(A_GIT_SETTING),
+        _ if target.starts_with('/') => None,
+        _ => state.in_git,
     }
 }
 
@@ -738,6 +762,7 @@ fn script_at(path: &str, state: &State, cx: Context<'_>) -> Weight {
 fn nested(words: &[&str], unknown: bool, state: &State, cx: Context<'_>) -> Weight {
     let mut state = State {
         away: unknown,
+        at_top: state.at_top && !unknown,
         ..state.clone()
     };
     match changes_files(words) && unknown {
@@ -752,6 +777,7 @@ fn nested(words: &[&str], unknown: bool, state: &State, cx: Context<'_>) -> Weig
 fn through_shell(words: &[&str], unknown: bool, state: &State, cx: Context<'_>) -> Weight {
     let state = State {
         away: unknown,
+        at_top: state.at_top && !unknown,
         ..state.clone()
     };
     match changes_files(words) && unknown {
@@ -1800,6 +1826,27 @@ const GIT_REMOTE: &[&str] = &[
 /// them runs anything.
 const GIT_SETTINGS: &[&str] = &["user.", "color.", "advice.", "init.defaultbranch"];
 
+/// The git settings that name a program git runs later, or more settings.
+const GIT_RUNS: &[&str] = &[
+    "core.hookspath",
+    "core.fsmonitor",
+    "core.pager",
+    "core.editor",
+    "core.sshcommand",
+    "core.gitproxy",
+    "sequence.editor",
+    "alias.",
+    "pager.",
+    "gpg.",
+    "include",
+];
+
+/// The last part of a driver's setting that names a program git runs:
+/// `diff.<driver>.textconv`, `filter.<driver>.smudge`.
+const GIT_RUNS_LAST: &[&str] = &[
+    "command", "textconv", "driver", "clean", "smudge", "process",
+];
+
 /// The flags of `git config` that only read.
 const GIT_CONFIG_READS: &[&str] = &[
     "--get",
@@ -1811,6 +1858,16 @@ const GIT_CONFIG_READS: &[&str] = &[
     "get",
     "list",
 ];
+
+/// Whether the git setting `key` names a program git runs, or more settings.
+fn runs_later(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    GIT_RUNS.iter().any(|runs| key.starts_with(runs))
+        || key
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| GIT_RUNS_LAST.contains(&last))
+}
 
 /// What `git` reaches: a remote, credentials, a setting that runs commands,
 /// a repository past the agent's own folders, or only the repository here.
@@ -1824,6 +1881,12 @@ fn git(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
             true => Weight::Local,
             false => Weight::Beyond,
         }
+    };
+    // A setting saved, rather than given for one command, is what git runs
+    // later when it names a program.
+    let saved = |key: &str| match runs_later(key) {
+        true => Weight::Plants(A_GIT_SETTING.into()),
+        false => setting(key),
     };
     let mut weights = Vec::new();
     let mut rest = args;
@@ -1873,7 +1936,7 @@ fn git(args: &[&str], state: &State, cx: Context<'_>) -> Weight {
         "config" => rest
             .iter()
             .find(|arg| !arg.starts_with('-') && *arg != &"set")
-            .map_or(Weight::Local, |key| setting(key)),
+            .map_or(Weight::Local, |key| saved(key)),
         "clone" => rest
             .iter()
             .filter(|arg| !arg.starts_with('-'))

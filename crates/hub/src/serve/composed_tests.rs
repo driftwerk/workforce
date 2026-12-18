@@ -3742,8 +3742,9 @@ async fn a_job_a_heartbeats_sub_agent_creates_records_the_heartbeat() {
 }
 
 /// A sub-agent spawned by a turn that read outside content is guarded as
-/// that turn is: the standing rule it is asked for is held, not created; the
-/// same job from a turn nothing armed creates it.
+/// that turn is: for an agent that asks first, the standing rule it is
+/// asked for is held, not created; the same job from a turn nothing armed
+/// creates it, as one of an agent acting on its own does.
 #[tokio::test]
 async fn a_sub_agent_of_a_turn_that_read_outside_content_is_held_as_that_turn_is() {
     use workforce_agent::security::monitor::ContentScope;
@@ -3798,14 +3799,32 @@ async fn a_sub_agent_of_a_turn_that_read_outside_content_is_held_as_that_turn_is
         }
     };
 
-    assert!(
-        !created(Some(Box::new(ContentScope {
+    let armed = || {
+        Some(Box::new(ContentScope {
             armed: Some("web.fetch".into()),
             ..ContentScope::default()
-        })))
-        .await
-    );
+        }))
+    };
+    crate::sentinel_asks::asks_first(&service);
+    assert!(!created(armed()).await);
     assert!(created(None).await);
+    let made = scheduler
+        .list_jobs()
+        .await
+        .into_iter()
+        .find(|job| job.name == "follow-up")
+        .expect("made");
+    assert!(scheduler.remove_job(&made.id).await);
+    std::fs::remove_file(
+        service
+            .workspace
+            .join(workforce_common::config_files::WORKSPACE_CONFIG),
+    )
+    .unwrap();
+    assert!(
+        created(armed()).await,
+        "acting on its own, it sets the rule up"
+    );
 }
 
 /// A daily job `creator` made, run as Bob, continuing his web
