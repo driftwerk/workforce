@@ -240,14 +240,15 @@ async fn kept(state: &GatewayState, live: &LiveLink, sent: &Sent) -> bool {
         Brought::Notice { kind, session } => (*kind, *session),
         Brought::Card(id) => return shown(state, bosses, live, &c, id, sent).await,
     };
-    match bosses
-        .store
-        .record(&notice(c.id, live, sent, kind, session))
-        .await
-    {
+    let notice = crate::boss::channels::routed(
+        bosses.store.as_ref(),
+        notice(c.id, live, sent, kind, session),
+    )
+    .await;
+    match bosses.store.record(&notice).await {
         Ok(new) => {
             if new.is_some() {
-                bosses.bus.kick(c.id).await;
+                bosses.bus.kick(notice.conversation).await;
             }
             true
         }

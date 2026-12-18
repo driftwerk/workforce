@@ -9,7 +9,9 @@ use workforce_common::channels::desk::{dm_thread_channel, DeskMark, CONTEXT_LINE
 use workforce_common::oversight::Oversight;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 
-use super::store::{BossStore, Conversation, Holder, NewNotice, NoticeKind, WorkItem};
+use super::store::{
+    BossStore, ChannelState, Child, Conversation, Holder, NewNotice, NoticeKind, WorkItem,
+};
 use super::{dm, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
@@ -19,11 +21,18 @@ pub(crate) fn ask_key(item: Uuid) -> String {
     format!("ask:{item}")
 }
 
-/// Keeps that `c` asked the person the Desk item `item`, when it is a
-/// child: an answer to one of main's needs nothing kept.
-pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -> Result<()> {
+/// Keeps that `c` asked the person `question`, the Desk item `item`, when
+/// it is a child, and tells main: an answer to one of main's needs nothing
+/// kept.
+pub(crate) async fn asked(
+    bosses: &Bosses,
+    c: &Conversation,
+    item: Uuid,
+    question: &str,
+) -> Result<()> {
     if c.child.is_some() {
-        store.charge(&ask_key(item), c.id, c.root()).await?;
+        bosses.store.charge(&ask_key(item), c.id, c.root()).await?;
+        tell_main(bosses, c, Event::Needs, &item.to_string(), question).await?;
     }
     Ok(())
 }
@@ -93,9 +102,9 @@ fn anchor_of(main: Uuid, item: Uuid) -> String {
 
 /// The channel of `main`, a main conversation, for its top-level work
 /// `item`, opened when it has none: the thread on a row of main's DM
-/// naming it, the item and its sessions handed to it, its brief its first
-/// notice and main told it opened. Each step is idempotent, so a replica
-/// that stops half way is finished by the next caller.
+/// naming it, the item and its sessions handed to it, and its brief its
+/// first notice. Each step is idempotent, so a replica that stops half way
+/// is finished by the next caller.
 pub(crate) async fn open(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -116,7 +125,7 @@ pub(crate) async fn open(
         Some(work::read_whole(&items, item)),
         earlier(sessions, main.id)?,
     ];
-    begun(bosses, main, &child, &item.title, brief).await?;
+    begun(bosses, &child, brief).await?;
     Ok(child)
 }
 
@@ -144,8 +153,8 @@ pub(crate) async fn spread(
 }
 
 /// The thread of `main`'s DM on its row `anchor`, kept in the session
-/// `session`, as a conversation of its own: made, briefed and main told of
-/// it the first time.
+/// `session`, as a conversation of its own: made and briefed the first
+/// time.
 pub(crate) async fn thread(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -158,7 +167,7 @@ pub(crate) async fn thread(
         .ensure_child(session, main, None, anchor)
         .await?;
     let brief = [None, earlier(sessions, main.id)?];
-    begun(bosses, main, &child, "a thread of your DM", brief).await?;
+    begun(bosses, &child, brief).await?;
     Ok(child)
 }
 
@@ -185,15 +194,9 @@ async fn child_on(
     bosses.store.ensure_child(id, main, item, anchor).await
 }
 
-/// Gives `child` its brief, once, and tells `main` it opened, once; wakes
-/// the child.
-async fn begun(
-    bosses: &Bosses,
-    main: &Conversation,
-    child: &Conversation,
-    title: &str,
-    brief: [Option<String>; 2],
-) -> Result<()> {
+/// Gives `child` its brief, once, and wakes it: main reads that it opened
+/// in its next round's Channels block.
+async fn begun(bosses: &Bosses, child: &Conversation, brief: [Option<String>; 2]) -> Result<()> {
     let store = bosses.store.as_ref();
     let at = store.now().await?;
     let brief: Vec<String> = brief.into_iter().flatten().collect();
@@ -214,19 +217,141 @@ async fn begun(
             })
             .await?;
     }
-    store
-        .record(&NewNotice {
-            conversation: main.id,
-            kind: NoticeKind::Channel,
-            source: "hub".into(),
-            about: Some(about(child.id)),
-            dedupe: format!("channel:{}:opened", child.id),
-            text: format!("Opened: {title}. It runs beside you as a conversation of its own."),
-            at,
-        })
-        .await?;
     bosses.bus.kick(child.id).await;
     Ok(())
+}
+
+/// What a child tells main of itself: only what main must act on wakes it,
+/// the rest it reads in the Channels block of its next round ([`index`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// It asked the person something only they can decide.
+    Needs,
+    /// It told the person of a problem or of work finished.
+    Told,
+    /// Its work was closed, done or dropped.
+    Closed,
+    /// Its turns keep failing.
+    Failing,
+}
+
+impl Event {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Needs => "needs",
+            Self::Told => "told",
+            Self::Closed => "closed",
+            Self::Failing => "failing",
+        }
+    }
+
+    fn says(self) -> &'static str {
+        match self {
+            Self::Needs => "asked the person",
+            Self::Told => "told the person",
+            Self::Closed => "closed its work",
+            Self::Failing => "keeps failing",
+        }
+    }
+}
+
+/// Tells `child`'s main `event`, once for `key`, with the first line of
+/// `text`; main is woken for it.
+pub(crate) async fn tell_main(
+    bosses: &Bosses,
+    child: &Conversation,
+    event: Event,
+    key: &str,
+    text: &str,
+) -> Result<()> {
+    if child.child.is_none() {
+        return Ok(());
+    }
+    let store = bosses.store.as_ref();
+    let name = name_of(store, child.id).await?;
+    let line = text.lines().next().unwrap_or_default();
+    let notice = NewNotice {
+        conversation: child.root(),
+        kind: NoticeKind::Channel,
+        source: "hub".into(),
+        about: Some(about(child.id)),
+        dedupe: format!("channel:{}:{}:{key}", child.id, event.name()),
+        text: format!(
+            "{name}, beside you, {}: {}",
+            event.says(),
+            crate::boss::notices::quoted_own(&work::clip(line, LINE_SHOWN), &name)
+        ),
+        at: store.now().await?,
+    };
+    if store.record(&notice).await?.is_some() {
+        bosses.bus.kick(notice.conversation).await;
+    }
+    Ok(())
+}
+
+/// Marks done each open channel of `c`'s whose work is closed: `c`'s own
+/// when it is one, main told; else each of `c`'s, closed by main itself.
+pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
+    let store = bosses.store.as_ref();
+    let family = match c.child {
+        Some(_) => vec![c.clone()],
+        None => store.children(c.id, false).await?,
+    };
+    for child in family {
+        let Some(Child {
+            item: Some(item),
+            state: ChannelState::Open,
+            ..
+        }) = &child.child
+        else {
+            continue;
+        };
+        let Some(closed) = store.item(*item).await?.filter(|i| !i.state.is_open()) else {
+            continue;
+        };
+        store
+            .set_channel_state(child.id, ChannelState::Done)
+            .await?;
+        if c.child.is_some() {
+            let said = format!("“{}” is {}.", closed.title, closed.state.as_str());
+            tell_main(bosses, &child, Event::Closed, &item.to_string(), &said).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The most characters of a child's words its notice in main quotes.
+const LINE_SHOWN: usize = 200;
+
+/// The Channels block of a round of `main`: each of its children not
+/// archived, by name, and where it stands. `None` when it has none.
+pub(crate) async fn index(store: &dyn BossStore, main: &Conversation) -> Result<Option<String>> {
+    if main.child.is_some() {
+        return Ok(None);
+    }
+    let children = store.children(main.id, false).await?;
+    let mut lines = Vec::with_capacity(children.len());
+    for c in &children {
+        let tally = store.tally(c.id).await?;
+        let stands = match (c.child.as_ref().map(|c| c.state), c.pause.as_ref()) {
+            (Some(ChannelState::Done), _) => "done".to_string(),
+            (_, Some(p)) => format!("paused ({})", p.why.as_str()),
+            _ if tally.given > 0 => "working".into(),
+            _ if tally.pending > 0 => format!("{} new for it", tally.pending),
+            _ => "idle".into(),
+        };
+        lines.push(format!(
+            "- {} (conversation {}): {stands}",
+            name_of(store, c.id).await?,
+            c.id
+        ));
+    }
+    Ok((!lines.is_empty()).then(|| {
+        format!(
+            "[Your channels, each a conversation of its own beside you]\n{}",
+            lines.join("\n")
+        )
+    }))
 }
 
 /// How a boss names the conversation `id` of its family: main, a channel

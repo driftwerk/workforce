@@ -639,7 +639,8 @@ impl CrewHub {
         }
         self.show_asks().await;
         if !classic {
-            self.asked_in_turn(opened.item().id).await;
+            self.asked_in_turn(opened.item().id, &opened.item().text)
+                .await;
         }
         let tz = self.desk.timezone();
         match opened {

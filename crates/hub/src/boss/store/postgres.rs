@@ -1439,7 +1439,7 @@ impl BossStore for PostgresBossStore {
                     "UPDATE work_items SET due_told_at = GREATEST(now(), due_at) \
                      WHERE id = $1 AND due_at = $2 AND {OPEN_ITEM} \
                        AND (due_told_at IS NULL OR due_told_at < due_at) \
-                     RETURNING conversation"
+                     RETURNING COALESCE(held_by, conversation)"
                 ),
                 &[&id, &due_at],
             )
@@ -1498,7 +1498,7 @@ impl BossStore for PostgresBossStore {
         let Some(taken) = tx
             .query_opt(
                 "UPDATE work_items SET carry_at = NULL, carries = carries + $3 \
-                 WHERE id = $1 AND carry_at = $2 RETURNING conversation",
+                 WHERE id = $1 AND carry_at = $2 RETURNING COALESCE(held_by, conversation)",
                 &[&id, &carry_at, &i32::from(notice.is_some())],
             )
             .await?

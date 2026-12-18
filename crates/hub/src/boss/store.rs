@@ -214,7 +214,8 @@ text_enum!(NoticeKind {
 
 impl NoticeKind {
     /// How much a row of this kind matters in the boss's DM: what went
-    /// wrong, waits on the person or was handed to them is important; its
+    /// wrong, waits on the person, was handed to them or a channel tells
+    /// main of is important; its
     /// sessions' turns, its own books and its roundups are routine. A
     /// watch's end is weighed by how it ended ([`super::dm::weight`]).
     pub fn weight(self) -> Weight {
@@ -228,13 +229,11 @@ impl NoticeKind {
             | Self::PersonElsewhere
             | Self::Handed
             | Self::WatchEnd
+            | Self::Channel
             | Self::Person => Weight::Important,
-            Self::TurnEnd
-            | Self::Due
-            | Self::CarryOn
-            | Self::Preference
-            | Self::Roundup
-            | Self::Channel => Weight::Routine,
+            Self::TurnEnd | Self::Due | Self::CarryOn | Self::Preference | Self::Roundup => {
+                Weight::Routine
+            }
         }
     }
 
@@ -445,6 +444,11 @@ pub struct WorkItem {
 }
 
 impl WorkItem {
+    /// The conversation of its family that acts on it.
+    pub fn acting(&self) -> Uuid {
+        self.held_by.unwrap_or(self.conversation)
+    }
+
     /// Whether its `due` notice is owed by `now`.
     pub fn due_by(&self, now: DateTime<Utc>) -> bool {
         self.state.is_open()
@@ -783,9 +787,10 @@ pub trait BossStore: Send + Sync {
     async fn item(&self, id: Uuid) -> Result<Option<WorkItem>>;
     /// Up to `limit` items whose `due` notice is owed, earliest first.
     async fn due_items(&self, limit: usize) -> Result<Vec<WorkItem>>;
-    /// Marks the open item's `due_at` told and records `notice` with it, at
-    /// once; the notice's `seq`, or `None` when it was told already, its
-    /// `due_at` moved, or it is done or dropped.
+    /// Marks the open item's `due_at` told and records `notice`, for the
+    /// conversation acting on it, with it, at once; the notice's `seq`, or
+    /// `None` when it was told already, its `due_at` moved, or it is done
+    /// or dropped.
     async fn fire_due(
         &self,
         id: Uuid,
