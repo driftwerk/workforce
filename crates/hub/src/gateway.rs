@@ -529,6 +529,11 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/agents/{id}/stats", get(get_agent_stats))
         .route(
+            "/api/agents/{id}/sentinel-asks",
+            get(crate::api_handlers::sentinel_asks::get_sentinel_asks)
+                .put(crate::api_handlers::sentinel_asks::put_sentinel_asks),
+        )
+        .route(
             "/api/agents/{id}/slack",
             get(agent_slack_status).put(agent_slack_connect).delete(agent_slack_disconnect),
         )
@@ -1294,6 +1299,9 @@ fn desk_routes(state: Arc<GatewayState>) -> Router {
             // A person's own keys here, copied by their paired Desk into its
             // vault (Settings → Connections): the device token alone.
             .merge(crate::desk_key_copies::router(Arc::clone(&state)))
+            // A person's notifications from this hub's agents, and how they
+            // want each agent's.
+            .merge(crate::notices::routes::router(Arc::clone(&state)))
             .merge(
                 Router::new()
                     .route("/ws/desk", get(crate::desk_surface::link::handler))
@@ -1815,6 +1823,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain(deliveries.then_some(DESK_DM_THREADS))
         .chain(deliveries.then_some(DESK_THREAD_STARTS))
         .chain(deliveries.then_some(DESK_DELIVERIES))
+        .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Notices.feature()))
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
