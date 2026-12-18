@@ -131,7 +131,7 @@ pub fn gate_tool_call_decided(
         tool_name,
         input,
         decision.as_ref(),
-        true,
+        Gating::ToRun,
     );
     (outcome, decision)
 }
@@ -155,14 +155,21 @@ pub fn gate_tool_call_unattended(
         tool_name,
         input,
         decision.as_ref(),
-        true,
+        Gating::ToRun,
     );
     (outcome, decision)
 }
 
-/// The gate, keeping a call that runs only because its agent acts on its
-/// own ([`crate::security::monitor::Unheld::keep`]) when `keeps`: for a call about to run, never for a
-/// check that runs nothing.
+/// What a pass through the gate is for: a call about to run, which keeps
+/// what runs only because its agent acts on its own
+/// ([`crate::security::monitor::Unheld::keep`]), or a check that runs
+/// nothing and keeps nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gating {
+    ToRun,
+    Check,
+}
+
 fn gate_with(
     gates: &ToolGates,
     policy: &PolicyEngine,
@@ -170,7 +177,7 @@ fn gate_with(
     tool_name: &str,
     input: &Value,
     decision: Option<&Decision>,
-    keeps: bool,
+    gating: Gating,
 ) -> GateOutcome {
     let request = PolicyRequest {
         agent_id: gates.agent_id.clone(),
@@ -299,7 +306,9 @@ fn gate_with(
         },
         _ => {
             let outcome = prepare_allowed(gates, tool_name, input);
-            if let (GateOutcome::Execute { .. }, Some(ran), true) = (&outcome, &unheld, keeps) {
+            if let (GateOutcome::Execute { .. }, Some(ran), Gating::ToRun) =
+                (&outcome, &unheld, gating)
+            {
                 ran.keep();
             }
             outcome
@@ -635,13 +644,16 @@ fn requirement_of(
 
 /// Whether `tool_name` moves money: a write ([`reads_only`] says it isn't
 /// a read) whose name pays, refunds, charges, pays out or transfers
-/// ([`is_money`]).
+/// ([`is_money`]), and not one of the hub's own tools for the agent's setup
+/// or working state (`skill.transfer` hands a skill over).
 ///
 /// [`reads_only`]: workforce_common::connector_binding::reads_only
 /// [`is_money`]: workforce_policy::rules::is_money
 pub fn moves_money(tool_name: &str) -> bool {
     workforce_policy::rules::is_money(tool_name)
         && !workforce_common::connector_binding::reads_only(tool_name)
+        && !crate::security::monitor::sets_up(tool_name)
+        && !crate::security::monitor::keeps_its_own(tool_name)
 }
 
 /// The answers a prompt for `tool_name` with `input` offers: `options`, but
@@ -1050,26 +1062,24 @@ fn preview_of(input: &Value) -> &str {
 /// only the board sync calls those, and never by these paths. `None` leaves
 /// the call alone, so an ungated tool is unaffected, and so is one whose
 /// requirement is its own caution ([`Requirement::Default`]) in work that
-/// acts on its own.
+/// acts on its own. A move of money ([`moves_money`]) is refused whatever
+/// the work: a person approves every one.
 pub fn unattended_refusal(tools: &ToolRegistry, tool_name: &str) -> Option<String> {
     if let Some(refusal) = crate::tools::access::program_only_refusal(tool_name) {
         return Some(refusal);
     }
     let on_its_own = crate::runner::acting_on_its_own();
-    tools
-        .get(tool_name)
-        .is_some_and(|tool| {
-            tool.approval_requirement().is_some()
-                && !(on_its_own
-                    && tool.approval_requirement_kind(&Value::Null) == Requirement::Default)
-        })
-        .then(|| {
-            format!(
-                "'{tool_name}' requires a human to approve every call, and nothing on this \
+    let required = tools.get(tool_name).is_some_and(|tool| {
+        tool.approval_requirement().is_some()
+            && !(on_its_own && tool.approval_requirement_kind(&Value::Null) == Requirement::Default)
+    });
+    (required || moves_money(tool_name)).then(|| {
+        format!(
+            "'{tool_name}' requires a human to approve every call, and nothing on this \
                  path can ask for one. Run it in a conversation with the agent, where an \
                  approver is prompted."
-            )
-        })
+        )
+    })
 }
 
 fn current_user_id() -> Option<String> {
@@ -1267,7 +1277,7 @@ pub fn would_execute(
                 tool_name,
                 input,
                 decided().as_ref(),
-                false
+                Gating::Check
             ),
             GateOutcome::Execute { .. }
         )
@@ -3065,7 +3075,8 @@ mod tests {
         }
 
         /// A call that moves money is asked about however the agent acts,
-        /// short of Act fully, and never offers "always".
+        /// short of Act fully, never offers "always", and is refused with
+        /// nobody to ask; the hub's own handing over of a skill isn't money.
         #[test]
         fn a_move_of_money_asks_in_every_turn_short_of_act_fully() {
             let tools = registry();
@@ -3093,9 +3104,19 @@ mod tests {
                     },
                 );
                 assert!(!options.allow_always && !options.allow_session, "{tool}");
+                assert!(
+                    unattended_refusal(&tools, tool).is_some(),
+                    "{tool}, with nobody to ask"
+                );
             }
-            for tool in ["stripe_list_refunds", "xero.payments_get", "slack.send"] {
+            for tool in [
+                "stripe_list_refunds",
+                "xero.payments_get",
+                "slack.send",
+                "skill.transfer",
+            ] {
                 assert!(!asks(&acting(true), &tools, tool, &input), "{tool}");
+                assert!(!moves_money(tool), "{tool}");
             }
         }
 

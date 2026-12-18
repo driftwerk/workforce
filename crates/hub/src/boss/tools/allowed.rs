@@ -35,6 +35,10 @@ pub enum Acting {
         persons: Option<String>,
     },
     Ticket(Ticket),
+    /// A Desk plan proposed, kept current or finished. Its own rules weigh
+    /// it at every level but Watch: a plan is a draft the person approves,
+    /// and what changes its scope waits for them.
+    Plan,
     MakeFolder,
     /// A command on one of the person's machines.
     MachineRun,
@@ -115,6 +119,7 @@ pub fn allowed(level: Level, act: &Act, style: WorkStyle, acting: &Acting) -> Al
             return Allowed::Suggest(Cow::Borrowed(PREFERENCE))
         }
         Acting::Updates { theirs: true } => return Allowed::Run,
+        Acting::Plan if level != Level::Watch => return Allowed::Run,
         _ => {}
     }
     match level {
@@ -185,7 +190,7 @@ fn at_act(act: &Act, acting: &Acting) -> Allowed {
             read_only: true, ..
         } => by(act.read_only_approvals, switch::READ_ONLY_APPROVALS),
         Acting::Decide { .. } => Allowed::Refuse(Cow::Borrowed(REQUEST_PERSONS)),
-        Acting::Ticket(Ticket::Write) => Allowed::Run,
+        Acting::Ticket(Ticket::Write) | Acting::Plan => Allowed::Run,
         Acting::Ticket(Ticket::HandOut) | Acting::MakeFolder | Acting::MachineRun => {
             by(act.hand_out_work, switch::HAND_OUT_WORK)
         }

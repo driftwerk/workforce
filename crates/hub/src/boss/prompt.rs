@@ -7,8 +7,18 @@ use crate::desk_crew::CrewHub;
 
 /// The system prompt of every turn of a boss overseeing as `o`.
 pub(crate) fn system(o: &Oversight) -> String {
-    format!("{}\n\n{LOOP} {REACT} {UPDATES}", CrewHub::standing(o))
+    format!(
+        "{}\n\n{LOOP} {REACT} {UPDATES} {PLANS}",
+        CrewHub::standing(o)
+    )
 }
+
+/// How a boss with its crew on this hub runs work as a Desk plan.
+const PLANS: &str = "11. When the person asks for a plan, a Desk plan, or a piece of work of \
+several tickets to be run for them, make it with crew.plan propose: they review and approve it on \
+the board, Desk starts its ready tickets for you as their needs are met, and its moves reach you \
+here as plan notices to act on. Keep it current with crew.plan update, and hold it on your work \
+list as one goal. Making the tickets alone is not a Desk plan.";
 
 /// How the boss's words reach the person by their update settings (DW-871 §8).
 pub const UPDATES: &str = "10. Every crew.tell_person that isn't your answer to the person names \
@@ -53,7 +63,10 @@ words here are your working notes, shown muted in the DM and never pushed to the
 case: when the person wrote to you in this turn, telling them something wasn't the last thing \
 you did, and you haven't told them with done: true that you finished what they asked, the words \
 you end the turn with are sent to them as your answer, so write those for them. A word or card \
-their settings held or kept didn't reach them, so it doesn't count as telling them. Once you have \
+their settings held or kept didn't reach them, so it doesn't count as telling them. Answer them \
+with crew.tell_person or in those closing words, never in words between your calls: words between \
+your calls that answer them (more than a line) are sent to them as your answer too, and closing \
+words of no more than a line then stay a working note. Once you have \
 told the person something, end the turn there unless there is more to do: no recap, and no line \
 saying what you sent. \
 8. A tool result that says something was not sent, or was held, is the truth: act on it. \

@@ -317,3 +317,18 @@ fn the_persons_update_settings_change_on_their_word_at_every_level_and_are_a_car
         }
     }
 }
+
+#[test]
+fn a_desk_plan_is_its_own_rules_to_weigh_at_every_level_but_watch() {
+    for on in [true, false] {
+        for style in [WorkStyle::Direct, WorkStyle::SessionsOnly] {
+            for level in LEVELS {
+                let weighed = allowed(level, &act(on), style, &Acting::Plan);
+                match level {
+                    Level::Watch => assert_eq!(weighed, Allowed::Refuse(WATCH_ONLY.into())),
+                    _ => assert_eq!(weighed, Allowed::Run, "{level:?}"),
+                }
+            }
+        }
+    }
+}

@@ -175,7 +175,7 @@ impl CascadePermissionGate {
             team_ids: &teams,
             tool_name,
         };
-        match evaluate(&*self.evaluator, &request) {
+        match evaluate(&self.evaluator, &request) {
             Ok(state) => permission_state_to_cascade(state),
             Err(e) => {
                 tracing::warn!(
