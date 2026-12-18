@@ -815,26 +815,25 @@ pub struct DeskNotification {
 pub enum NoticeOpen {
     /// An `https` or `http` address, shown before it is opened.
     Url(String),
-    /// A Desk session.
     Session(String),
-    /// A Desk room.
     Room(Uuid),
 }
 
 impl NoticeOpen {
     /// Why it can't be where a notification's Open goes: an address that is
-    /// not `https` or `http`, or one with nothing in it.
+    /// not `https` or `http`, names no host, or hides it behind a user name
+    /// (`https://github.com@evil.example`), or a session with nothing in it.
     pub fn refused(&self) -> Option<&'static str> {
         match self {
             Self::Url(url) => {
-                let lower = url.trim().to_ascii_lowercase();
-                let rest = lower
-                    .strip_prefix("https://")
-                    .or_else(|| lower.strip_prefix("http://"));
-                match rest {
-                    Some(host) if !host.is_empty() && !url.chars().any(char::is_whitespace) => None,
-                    _ => Some("`open.url` must be an https or http address"),
-                }
+                let web = !url.chars().any(char::is_whitespace)
+                    && url::Url::parse(url).is_ok_and(|u| {
+                        matches!(u.scheme(), "https" | "http")
+                            && u.host_str().is_some_and(|h| !h.is_empty())
+                            && u.username().is_empty()
+                            && u.password().is_none()
+                    });
+                (!web).then_some("`open.url` must be a plain https or http address")
             }
             Self::Session(id) if id.trim().is_empty() => Some("`open.session` names no session"),
             Self::Session(_) | Self::Room(_) => None,
@@ -1524,6 +1523,10 @@ mod tests {
             "slack://open",
             "https://",
             "https://exa mple.com",
+            "ftp://example.com/x",
+            "https://github.com@evil.example/pull/1",
+            "https://me:pw@example.com",
+            " https://example.com",
             "example.com",
         ] {
             assert!(

@@ -16,7 +16,7 @@
 //! without recoverable source.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use eyre::{bail, Result, WrapErr};
@@ -40,7 +40,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Ceiling on a stored source snapshot. A skill project is source text; a
 /// larger tree means vendored artefacts that do not belong in the store.
-const SOURCE_SNAPSHOT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub const SOURCE_SNAPSHOT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Files a snapshot copied, and their total size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +132,31 @@ pub fn project_source_files(project_dir: &Path) -> Result<Vec<(PathBuf, u64)>> {
             collect_under(project_dir, Path::new(dir), Scan::Project, &mut acc)?;
             Ok(acc)
         })
+}
+
+/// Whether `relative`, a path inside a skill project, names a file
+/// [`project_source_files`] keeps: a source root file, or a visible file
+/// under a source root directory, never through `target/`.
+pub fn is_project_source(relative: &Path) -> bool {
+    let mut parts = relative.components().map(|part| match part {
+        Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    match parts.next().flatten() {
+        Some(first) if SOURCE_ROOT_DIRS.contains(&first) => {
+            let rest: Option<Vec<&str>> = parts.collect();
+            rest.is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .iter()
+                        .all(|name| !name.starts_with('.') && *name != "target")
+            })
+        }
+        Some(_) => relative
+            .to_str()
+            .is_some_and(|text| SOURCE_ROOT_FILES.contains(&text)),
+        None => false,
+    }
 }
 
 /// Every regular file under `root` a project scan keeps — no hidden entries at
@@ -851,6 +876,24 @@ mod tests {
                 (PathBuf::from("docs/guide.md"), 5),
             ]
         );
+    }
+
+    #[test]
+    fn a_project_source_path_is_what_a_snapshot_keeps() {
+        let kept = |path: &str| is_project_source(Path::new(path));
+        assert!(kept("Skill.toml"));
+        assert!(kept(".cargo/config.toml"));
+        assert!(kept(".github/workflows/release.yml"));
+        assert!(kept("src/lib.rs"));
+        assert!(kept("src/feeds/osv.rs"));
+        assert!(!kept("src"));
+        assert!(!kept("README.md"));
+        assert!(!kept("target/release/x.wasm"));
+        assert!(!kept("src/target/x.rs"));
+        assert!(!kept("src/.hidden.rs"));
+        assert!(!kept("../Skill.toml"));
+        assert!(!kept("/src/lib.rs"));
+        assert!(!kept("src/../../escape.rs"));
     }
 
     #[test]

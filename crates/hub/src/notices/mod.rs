@@ -77,6 +77,12 @@ impl Held {
     pub const fn waits(self) -> bool {
         matches!(self, Self::Quiet)
     }
+
+    /// Whether one held so keeps its key: one over the limit reached nobody,
+    /// so the same sent again later may.
+    pub const fn keyed(self) -> bool {
+        !matches!(self, Self::Limited)
+    }
 }
 
 /// What has happened to a notification since it was sent.
@@ -178,6 +184,47 @@ pub struct NewNotice {
     pub at: DateTime<Utc>,
 }
 
+impl NewNotice {
+    /// What holds it back, with `sent` and `important` already counted in
+    /// the last hour: the person's mute, else `limits`, else their quiet
+    /// hours, so quiet hours never lift the limit.
+    pub fn held_after(&self, limits: Limits, sent: u64, important: u64) -> Option<Held> {
+        match self.held {
+            Some(Held::Muted) => Some(Held::Muted),
+            held => limits
+                .exceeded(self.importance, sent, important)
+                .then_some(Held::Limited)
+                .or(held),
+        }
+    }
+
+    /// It as the ledger keeps it, held as `held`: one over the limit by its
+    /// title alone, so an agent that keeps sending can't fill the ledger.
+    pub fn kept(&self, held: Option<Held>) -> Notice {
+        let limited = held == Some(Held::Limited);
+        Notice {
+            id: Uuid::new_v4(),
+            owner: self.owner.clone(),
+            agent_id: self.agent_id.clone(),
+            title: self.title.clone(),
+            body: if limited {
+                String::new()
+            } else {
+                self.body.clone()
+            },
+            open: self.open.clone().filter(|_| !limited),
+            importance: self.importance,
+            held,
+            state: State::Unseen,
+            acted_at: None,
+            acted_on: None,
+            session_id: None,
+            message_id: None,
+            created_at: self.at,
+        }
+    }
+}
+
 /// How many notifications an agent may send a person in an hour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -191,8 +238,8 @@ impl Limits {
     /// `important` already counted in the last hour.
     pub const fn exceeded(self, importance: Importance, sent: u64, important: u64) -> bool {
         sent >= self.per_hour as u64
-            || matches!(importance, Importance::Important)
-                && important >= self.important_per_hour as u64
+            || (matches!(importance, Importance::Important)
+                && important >= self.important_per_hour as u64)
     }
 }
 
@@ -377,7 +424,7 @@ impl Filter {
 #[async_trait]
 pub trait NoticeStore: Send + Sync {
     /// Takes `notice` into the ledger, unless the same was taken while its
-    /// key holds; held for the limit when the agent is over `limits` in the
+    /// key holds, held as [`NewNotice::held_after`] says for the agent's
     /// last hour. One taker at a time per person and agent, on every
     /// replica.
     async fn admit(&self, notice: &NewNotice, limits: Limits) -> Result<Admitted>;
@@ -409,9 +456,9 @@ pub trait NoticeStore: Send + Sync {
     async fn seen_all(&self, owner: &str, agent: Option<&str>, at: DateTime<Utc>) -> Result<u64>;
     async fn prefs(&self, owner: &str, agent_id: &str) -> Result<NoticePrefs>;
     async fn set_prefs(&self, owner: &str, agent_id: &str, prefs: &NoticePrefs) -> Result<()>;
-    /// Deletes notifications sent before `before`, and keys that no longer
-    /// hold at `before`; how many notifications went.
-    async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
+    /// Deletes notifications older than [`KEPT`] at `now`, and keys that
+    /// no longer hold; how many notifications went.
+    async fn prune(&self, now: DateTime<Utc>) -> Result<u64>;
     /// Everyone with notifications or settings, and how many rows each.
     async fn people(&self) -> Result<Vec<(String, u64)>>;
     /// How many rows `owner` has.
@@ -446,7 +493,7 @@ pub async fn install(config: &WorkforceConfig) -> Option<Arc<dyn NoticeStore>> {
                 let mut every = tokio::time::interval(PRUNE_EVERY);
                 loop {
                     every.tick().await;
-                    if let Err(e) = pruned.prune(Utc::now() - KEPT).await {
+                    if let Err(e) = pruned.prune(Utc::now()).await {
                         tracing::warn!(target: "notices", error = %format!("{e:#}"), "pruning old notifications failed");
                     }
                 }

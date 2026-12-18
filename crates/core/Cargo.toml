@@ -17,6 +17,7 @@ eyre = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 unicode-normalization = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
