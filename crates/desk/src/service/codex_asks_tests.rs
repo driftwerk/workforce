@@ -571,6 +571,40 @@ async fn an_agents_codex_sessions_run_as_fast_as_the_agent() {
     .await;
 }
 
+/// A Codex session an agent that acts on its own starts runs with Approve
+/// for me; one an agent asking first starts, or the person's, doesn't.
+#[tokio::test]
+async fn an_agent_that_acts_on_its_own_starts_codex_approving_for_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let d = Desk::start(
+            DeskStore::from_pool(pool),
+            options(dir.path()).with_program(Engine::Codex, fake_codex(dir.path())),
+            Default::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let boss = crate::crew::Party::manager("boss-1", "Boss");
+        assert!(!d.starts_alone(&boss), "until the hub says");
+        d.agent_on_its_own_with(Arc::new(|agent: &str| agent == "boss-1"));
+        assert!(d.starts_alone(&boss));
+        assert!(!d.starts_alone(&crate::crew::Party::manager("boss-2", "Other")));
+        assert!(!d.starts_alone(&crate::crew::Party::you()));
+        assert!(!d.starts_alone(&crate::crew::Party::manager("hub-b/boss-1", "Served")));
+        let server = serve(dir.path());
+        let by = crate::crew::By::manager("boss-1", "Boss", "Routine.");
+        let s = d
+            .create_for(codex_session(dir.path(), false), &boss, by)
+            .await
+            .unwrap();
+        let _ws = server.await.unwrap();
+        assert!(s.approve_for_me);
+    })
+    .await;
+}
+
 /// A turn that hits the plan's usage limit, as Codex 0.166 recorded it:
 /// its thread goes to `systemError`, never `idle`, and the session is done
 /// with it rather than working for good.

@@ -2517,6 +2517,47 @@ async fn a_kept_auto_mode_starts_only_while_its_boss_is_unbound_now() {
     .await;
 }
 
+/// A Claude Code session a boss that acts on its own starts opens in auto,
+/// kept only while it still acts on its own and runs it; never in bypass,
+/// which stays an unbound boss's. The person's own start is untouched.
+#[tokio::test]
+async fn a_boss_that_acts_on_its_own_starts_claude_code_in_auto() {
+    with_test_pool(build_pool, |pool| async move {
+        use crate::mode::Mode;
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let alone = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        d.agent_on_its_own_with({
+            let alone = Arc::clone(&alone);
+            Arc::new(move |agent: &str| {
+                agent == "sarah" && alone.load(std::sync::atomic::Ordering::SeqCst)
+            })
+        });
+        let by = || By::manager("sarah", "Sarah", "Routine.");
+        let s = d
+            .create_for(start_in(dir.path(), None), &sarah(), by())
+            .await
+            .unwrap();
+        assert_eq!(d.mode_to_start(s.id).await.mode(), Some(Mode::Auto));
+        let own = d.create(start_in(dir.path(), None), None).await.unwrap();
+        assert_eq!(d.mode_to_start(own.id).await.mode(), None);
+        idle(&d, s.id).await;
+        assert!(matches!(
+            d.set_mode(s.id, Mode::BypassPermissions, by()).await,
+            Err(DeskError::Invalid(_))
+        ));
+
+        alone.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(d.mode_to_start(s.id).await.mode(), None);
+        let asks = d
+            .create_for(start_in(dir.path(), None), &sarah(), by())
+            .await
+            .unwrap();
+        assert_eq!(d.mode_to_start(asks.id).await.mode(), None);
+    })
+    .await;
+}
+
 /// What Desk refuses a boss's answer for only while it is starting is told
 /// from every other refusal, so it is tried again rather than handed to the
 /// person.

@@ -266,6 +266,10 @@ pub struct CallFacts {
     /// Whether the turn is one the person or the agent's own jobs started,
     /// the only ones its levels apply to.
     pub own_work: bool,
+    /// Whether the turn's agent acts on its own (`[sentinel] asks =
+    /// "dangerous"`): on its own work, every kind is on its own anywhere,
+    /// and only what [`Why::kept_on_its_own`] names still asks.
+    pub acts_on_its_own: bool,
 }
 
 /// A standing grant, or a session allowance when `session_id` is set.
