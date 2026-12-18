@@ -501,8 +501,15 @@ pub(crate) async fn session_held(
 
 /// What a notice about the child `child` is about.
 pub(crate) fn about(child: Uuid) -> String {
-    format!("conversation:{child}")
+    format!("{ABOUT}{child}")
 }
+
+/// The channel a notice's `about` names, as [`about`] wrote it.
+pub(crate) fn about_channel(about: &str) -> Option<&str> {
+    about.strip_prefix(ABOUT)
+}
+
+const ABOUT: &str = "conversation:";
 
 /// The row of main's DM the channel `child` hangs on, its id `anchor`.
 fn anchor_row(anchor: &str, child: &Conversation, title: &str) -> SessionMessage {

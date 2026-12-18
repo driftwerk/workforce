@@ -181,3 +181,24 @@ fn a_notice_row_is_weighed_by_its_kind_and_a_watch_by_how_it_ended() {
         "the line saying once it follows their settings is seen"
     );
 }
+
+#[test]
+fn a_channels_notice_in_main_points_to_that_channel() {
+    let (c, channel) = (Uuid::new_v4(), Uuid::new_v4());
+    let pointed = |kind, about: Option<String>| {
+        let mut n = notice(c, 1, kind, "x");
+        n.notice.about = about;
+        row(c, &n).desk.unwrap().points_to
+    };
+    let about = Some(crate::boss::channels::about(channel));
+    assert_eq!(
+        pointed(NoticeKind::Channel, about.clone()),
+        Some(channel.to_string())
+    );
+    assert_eq!(pointed(NoticeKind::TurnEnd, about), None);
+    assert_eq!(
+        pointed(NoticeKind::Channel, Some("item:x".into())),
+        None,
+        "what a full family keeps in main points nowhere"
+    );
+}

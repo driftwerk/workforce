@@ -125,10 +125,21 @@ fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
             noticed: true,
             notice: Some(n.notice.kind.as_str().to_string()),
             weight: Some(weight(n)),
+            points_to: points_to(n),
             ..DeskMark::default()
         }),
         ..SessionMessage::user("", None, None, None)
     }
+}
+
+/// The channel a notice of main's from one of its channels points to.
+fn points_to(n: &Notice) -> Option<String> {
+    n.notice
+        .about
+        .as_deref()
+        .filter(|_| n.notice.kind == NoticeKind::Channel)
+        .and_then(super::channels::about_channel)
+        .map(str::to_string)
 }
 
 /// Whether `text` is one emoji, as a reaction is: one character as it is

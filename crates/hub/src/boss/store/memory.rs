@@ -70,6 +70,15 @@ impl Rows {
             .ok_or_else(|| eyre!("no boss conversation {id}"))
     }
 
+    /// Whether `id` is `root` or a child of it.
+    fn in_family(&self, root: Uuid, id: Uuid) -> bool {
+        id == root
+            || self
+                .conversations
+                .get(&id)
+                .is_some_and(|c| c.child.as_ref().is_some_and(|c| c.parent == root))
+    }
+
     fn of(&self, key: &BossKey) -> Option<&Conversation> {
         self.conversations.values().find(|c| &c.key == key)
     }
@@ -1358,15 +1367,16 @@ impl BossStore for MemoryBossStore {
 
     async fn settle_held(&self, conversation: Uuid, about: &str) -> Result<u64> {
         let now = Utc::now();
+        let mut rows = self.rows.lock();
+        let root = rows
+            .conversations
+            .get(&conversation)
+            .map_or(conversation, Conversation::root);
         Ok(count(
-            self.rows
-                .lock()
-                .held
+            rows.held
                 .values_mut()
                 .filter(|h| {
-                    h.conversation == conversation
-                        && h.is_open()
-                        && h.about.as_deref() == Some(about)
+                    h.conversation == root && h.is_open() && h.about.as_deref() == Some(about)
                 })
                 .map(|h| h.settled_at = Some(now))
                 .count(),
@@ -1455,7 +1465,7 @@ impl BossStore for MemoryBossStore {
                 .values()
                 .any(|h| h.conversation == c.id && h.is_open())
                 || rows.inbox.values().any(|n| {
-                    n.notice.conversation == c.id
+                    rows.in_family(c.id, n.notice.conversation)
                         && NoticeKind::ACTIVITY.contains(&n.notice.kind)
                         && last.is_none_or(|last| n.recorded_at > last)
                 })
@@ -1468,12 +1478,13 @@ impl BossStore for MemoryBossStore {
         since: DateTime<Utc>,
         until: DateTime<Utc>,
     ) -> Result<Vec<Notice>> {
-        Ok(self
-            .rows
-            .lock()
-            .notices(conversation)
+        let rows = self.rows.lock();
+        Ok(rows
+            .inbox
+            .values()
             .filter(|n| {
-                NoticeKind::ACTIVITY.contains(&n.notice.kind)
+                rows.in_family(conversation, n.notice.conversation)
+                    && NoticeKind::ACTIVITY.contains(&n.notice.kind)
                     && n.recorded_at > since
                     && n.recorded_at <= until
             })
