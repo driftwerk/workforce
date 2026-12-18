@@ -195,6 +195,13 @@ fn a_channels_notice_in_main_points_to_that_channel() {
         pointed(NoticeKind::Channel, about.clone()),
         Some(channel.to_string())
     );
+    let mut n = notice(c, 1, NoticeKind::Channel, "x");
+    n.notice.about = about.clone();
+    assert_eq!(
+        row(c, &n).desk.unwrap().weight,
+        None,
+        "no working-notes setting hides it"
+    );
     assert_eq!(pointed(NoticeKind::TurnEnd, about), None);
     assert_eq!(
         pointed(NoticeKind::Channel, Some("item:x".into())),

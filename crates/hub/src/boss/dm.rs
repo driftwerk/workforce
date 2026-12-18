@@ -110,8 +110,10 @@ pub(crate) fn weight(n: &Notice) -> Weight {
 
 /// Notice `n`'s row in conversation `conversation`: its whole text as the
 /// person reads it, marked a notice of its kind, never the model's history
-/// and never for the person's attention.
+/// and never for the person's attention. One pointing to a channel is left
+/// unweighed, so no working-notes setting hides it.
 fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
+    let points = points_to(n);
     let text = workforce_common::redact::redact_secrets(
         &workforce_agent::security::external_content::unfenced(&n.notice.text),
     );
@@ -124,8 +126,8 @@ fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
             delivery: Some(DeliveryKind::Notice),
             noticed: true,
             notice: Some(n.notice.kind.as_str().to_string()),
-            weight: Some(weight(n)),
-            points_to: points_to(n),
+            weight: points.is_none().then(|| weight(n)),
+            points_to: points,
             ..DeskMark::default()
         }),
         ..SessionMessage::user("", None, None, None)
