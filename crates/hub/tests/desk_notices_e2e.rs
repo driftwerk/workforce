@@ -124,6 +124,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
                 open: None,
                 importance: Importance::Important,
                 held: None,
+                exempt: false,
                 at: chrono::Utc::now(),
             },
             Limits {

@@ -1,6 +1,7 @@
 //! Desk's routes for a person's notifications on this hub: how they want
 //! each agent's, the history of what agents sent them, the state of those
-//! their Desk just heard, and what they did with one. Each person reads and
+//! their Desk just heard, what they did with one, and what agents promised
+//! to tell them, which they may call off. Each person reads and
 //! changes only their own; whatever changes is signalled to every one of
 //! their Desks, so the others close what was handled elsewhere.
 
@@ -15,10 +16,9 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use workforce_common::channels::desk::DeskSignal;
 use workforce_desk::conversations::ConversationError;
 
-use super::{Action, Before, Filter, NoticePrefs, NoticeStore, Show};
+use super::{changed, Action, Before, Filter, NoticePrefs, NoticeStore, Show};
 use crate::desk_conversations::HubConversations;
 use crate::gateway::GatewayState;
 
@@ -27,6 +27,8 @@ const PAGE_MAX: usize = 200;
 const PAGE_DEFAULT: usize = 50;
 /// The most notifications one state read asks after.
 const STATES_MAX: usize = 200;
+/// The most promises the waiting list holds.
+const PROMISES_MAX: usize = 200;
 /// The longest computer name kept with what was done on it.
 const COMPUTER_MAX: usize = 80;
 
@@ -40,6 +42,8 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/desk/notices/state", post(states))
         .route("/api/desk/notices/seen", post(seen_all))
         .route("/api/desk/notices/{id}/act", post(act))
+        .route("/api/desk/promises", get(promises))
+        .route("/api/desk/promises/{id}/cancel", post(cancel_promise))
         .with_state(state)
 }
 
@@ -95,13 +99,6 @@ async fn caller(
 
 fn failed(e: eyre::Report) -> ConversationError {
     ConversationError::Internal(format!("{e:#}"))
-}
-
-/// Tells every Desk of `owner`'s that their notifications changed.
-async fn changed(owner: &str) {
-    if let Some(push) = crate::session_push::installed() {
-        push.signal(DeskSignal::Notices, Some(owner)).await;
-    }
 }
 
 async fn prefs(
@@ -244,6 +241,49 @@ async fn act(
             changed(&owner).await;
         }
         Ok::<_, ConversationError>(Json(json!({ "notice": notice, "moved": moved })))
+    }
+    .await
+    .into_response()
+}
+
+async fn promises(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let (owner, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let kept = store
+            .promises(&owner, None, PROMISES_MAX)
+            .await
+            .map_err(failed)?;
+        Ok::<_, ConversationError>(Json(json!({
+            "promises": kept.iter().map(super::Promise::listed).collect::<Vec<_>>()
+        })))
+    }
+    .await
+    .into_response()
+}
+
+async fn cancel_promise(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let (owner, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let p = store
+            .cancel_promise(&owner, None, id, "called off by you", Utc::now())
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| ConversationError::NotFound("no such waiting promise".into()))?;
+        let jobs = state
+            .registry
+            .get(&p.agent_id)
+            .and_then(|service| service.scheduler.clone());
+        super::promises::settled(&p, jobs.as_deref()).await;
+        Ok::<_, ConversationError>(Json(json!({ "promise": p.listed() })))
     }
     .await
     .into_response()

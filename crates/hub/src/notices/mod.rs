@@ -8,6 +8,7 @@
 mod memory;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub mod promises;
 #[cfg(feature = "postgres")]
 pub(crate) mod routes;
 pub(crate) mod send;
@@ -22,10 +23,12 @@ use chrono::{DateTime, NaiveTime, TimeDelta, Timelike, Utc};
 use eyre::Result;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use workforce_common::channels::desk::DeskSignal;
 use workforce_common::settings::WorkforceConfig;
 use workforce_core::desk::{Importance, NoticeOpen};
 
 pub use memory::MemoryNotices;
+pub use promises::{Made, NewPromise, Promise, PromiseState};
 
 /// The longest title a notification keeps.
 pub const TITLE_MAX: usize = 120;
@@ -175,6 +178,9 @@ pub struct NewNotice {
     pub importance: Importance,
     /// Held already, by the person's mute or quiet hours.
     pub held: Option<Held>,
+    /// The end of a promise the person asked for: never held for the
+    /// hourly limits.
+    pub exempt: bool,
     pub at: DateTime<Utc>,
 }
 
@@ -408,18 +414,74 @@ pub trait NoticeStore: Send + Sync {
     async fn seen_all(&self, owner: &str, agent: Option<&str>, at: DateTime<Utc>) -> Result<u64>;
     async fn prefs(&self, owner: &str, agent_id: &str) -> Result<NoticePrefs>;
     async fn set_prefs(&self, owner: &str, agent_id: &str, prefs: &NoticePrefs) -> Result<()>;
-    /// Deletes notifications sent before `before`, and keys that no longer
-    /// hold at `before`; how many notifications went.
+    /// Deletes notifications sent before `before`, keys that no longer
+    /// hold at `before`, and promises that ended before it; how many
+    /// notifications went.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
-    /// Everyone with notifications or settings, and how many rows each.
+    /// Everyone with notifications, settings or promises, and how many rows
+    /// each.
     async fn people(&self) -> Result<Vec<(String, u64)>>;
     /// How many rows `owner` has.
     async fn held(&self, owner: &str) -> Result<u64>;
     /// Moves what `from` has to `into`, keeping `into`'s own settings for an
-    /// agent both set.
+    /// agent both set, and `into`'s own of a promise both wait on.
     async fn reassign(&self, from: &str, into: &str) -> Result<()>;
     /// Deletes everything `owner` has.
     async fn forget(&self, owner: &str) -> Result<()>;
+    /// Keeps `new`, unless the same promise (its person, agent, title and
+    /// condition) waits already, or its agent has `most` waiting for them.
+    async fn make(&self, new: &NewPromise, most: usize) -> Result<Made>;
+    /// `owner`'s promise `id`.
+    async fn promise(&self, owner: &str, id: Uuid) -> Result<Option<Promise>>;
+    /// `owner`'s promises (from `agent`, when named): the waiting ones
+    /// first, newest first, then the ended ones, latest ended first.
+    async fn promises(
+        &self,
+        owner: &str,
+        agent: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Promise>>;
+    /// Notes the scheduler job that checks promise `id`.
+    async fn checked_by(&self, id: Uuid, job_id: &str) -> Result<()>;
+    /// Takes up to `limit` waiting promises due at `at`, each kept from
+    /// every other taker for `lease`: one taker at a time, on every replica.
+    async fn take_due(
+        &self,
+        at: DateTime<Utc>,
+        lease: TimeDelta,
+        limit: usize,
+    ) -> Result<Vec<Promise>>;
+    /// Lets waiting promise `id` go, to be looked at again at `next_at`,
+    /// with `failures` reads in a row failed.
+    async fn again(&self, id: Uuid, failures: i32, next_at: DateTime<Utc>) -> Result<()>;
+    /// Ends promise `id` as `state` says, when it still waits: it as it
+    /// ended, or `None` when something else ended it first.
+    async fn end_promise(
+        &self,
+        id: Uuid,
+        state: PromiseState,
+        outcome: &str,
+        notice_id: Option<Uuid>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Promise>>;
+    /// Cancels `owner`'s waiting promise `id` (`agent`'s, when named): it as
+    /// it ended, or `None` when there's no such waiting promise of theirs.
+    async fn cancel_promise(
+        &self,
+        owner: &str,
+        agent: Option<&str>,
+        id: Uuid,
+        outcome: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Promise>>;
+}
+
+/// Tells every Desk of `owner`'s that their notifications or promises
+/// changed.
+pub(crate) async fn changed(owner: &str) {
+    if let Some(push) = crate::session_push::installed() {
+        push.signal(DeskSignal::Notices, Some(owner)).await;
+    }
 }
 
 /// How often notifications past [`KEPT`] are deleted.

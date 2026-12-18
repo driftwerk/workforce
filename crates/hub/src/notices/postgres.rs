@@ -3,7 +3,7 @@
 //! the hourly limit hold across every replica.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Context, Result};
 use uuid::Uuid;
 use workforce_core::desk::{Importance, NoticeOpen};
@@ -12,8 +12,8 @@ use workforce_postgres::{
 };
 
 use super::{
-    Action, Admitted, Filter, Held, Limits, NewNotice, Notice, NoticePrefs, NoticeStore,
-    QuietHours, Show, State, LIMIT_WINDOW,
+    Action, Admitted, Filter, Held, Limits, Made, NewNotice, NewPromise, Notice, NoticePrefs,
+    NoticeStore, Promise, PromiseState, QuietHours, Show, State, LIMIT_WINDOW,
 };
 
 // Own directory, never a subdir of another embed root — refinery's
@@ -67,6 +67,42 @@ fn notice(row: &tokio_postgres::Row) -> Result<Notice> {
         session_id: row.get("session_id"),
         message_id: row.get("message_id"),
         created_at: row.get("created_at"),
+    })
+}
+
+fn promise(row: &tokio_postgres::Row) -> Result<Promise> {
+    let importance: String = row.get("importance");
+    let state: String = row.get("state");
+    let json = |column: &str| row.get::<_, Option<serde_json::Value>>(column);
+    Ok(Promise {
+        id: row.get("id"),
+        owner: row.get("owner"),
+        agent_id: row.get("agent_id"),
+        title: row.get("title"),
+        body: row.get("body"),
+        open: json("open")
+            .map(serde_json::from_value)
+            .transpose()
+            .context("reading where a promise's notification opens")?,
+        importance: Importance::parse(&importance)
+            .ok_or_else(|| eyre::eyre!("unknown importance {importance:?}"))?,
+        condition: serde_json::from_value(row.get("condition"))
+            .context("reading what a promise waits for")?,
+        target: json("target")
+            .map(serde_json::from_value)
+            .transpose()
+            .context("reading where a promise is told")?,
+        state: PromiseState::parse(&state)
+            .ok_or_else(|| eyre::eyre!("unknown promise state {state:?}"))?,
+        outcome: row.get("outcome"),
+        created_at: row.get("created_at"),
+        expires_at: row.get("expires_at"),
+        next_at: row.get("next_at"),
+        lease_until: row.get("lease_until"),
+        failures: row.get("failures"),
+        notice_id: row.get("notice_id"),
+        job_id: row.get("job_id"),
+        ended_at: row.get("ended_at"),
     })
 }
 
@@ -154,13 +190,13 @@ impl NoticeStore for PostgresNotices {
             .await?;
         let (sent, important): (i64, i64) = (counted.get(0), counted.get(1));
         let held = new.held.or_else(|| {
-            limits
-                .exceeded(
+            (!new.exempt
+                && limits.exceeded(
                     new.importance,
                     u64::try_from(sent).unwrap_or_default(),
                     u64::try_from(important).unwrap_or_default(),
-                )
-                .then_some(Held::Limited)
+                ))
+            .then_some(Held::Limited)
         });
         let open = new.open.as_ref().map(serde_json::to_value).transpose()?;
         let row = tx
@@ -393,6 +429,11 @@ impl NoticeStore for PostgresNotices {
         let gone = tx
             .execute("DELETE FROM notices WHERE created_at < $1", &[&before])
             .await?;
+        tx.execute(
+            "DELETE FROM promises WHERE state <> 'waiting' AND ended_at < $1",
+            &[&before],
+        )
+        .await?;
         tx.commit().await?;
         Ok(gone)
     }
@@ -403,7 +444,8 @@ impl NoticeStore for PostgresNotices {
             .await?
             .query(
                 "SELECT owner, count(*) FROM (SELECT owner FROM notices \
-                   UNION ALL SELECT owner FROM notice_prefs) held GROUP BY owner",
+                   UNION ALL SELECT owner FROM notice_prefs \
+                   UNION ALL SELECT owner FROM promises) held GROUP BY owner",
                 &[],
             )
             .await?
@@ -422,7 +464,8 @@ impl NoticeStore for PostgresNotices {
             .await?
             .query_one(
                 "SELECT (SELECT count(*) FROM notices WHERE owner = $1) \
-                   + (SELECT count(*) FROM notice_prefs WHERE owner = $1)",
+                   + (SELECT count(*) FROM notice_prefs WHERE owner = $1) \
+                   + (SELECT count(*) FROM promises WHERE owner = $1)",
                 &[&owner],
             )
             .await?
@@ -448,6 +491,19 @@ impl NoticeStore for PostgresNotices {
             .await?;
         tx.execute("DELETE FROM notice_keys WHERE owner = $1", &[&from])
             .await?;
+        tx.execute(
+            "DELETE FROM promises f WHERE f.owner = $1 AND f.state = 'waiting' AND EXISTS \
+               (SELECT 1 FROM promises i WHERE i.owner = $2 AND i.state = 'waiting' \
+                  AND i.agent_id = f.agent_id AND i.title = f.title \
+                  AND i.condition = f.condition)",
+            &[&from, &into],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE promises SET owner = $2 WHERE owner = $1",
+            &[&from, &into],
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -455,11 +511,205 @@ impl NoticeStore for PostgresNotices {
     async fn forget(&self, owner: &str) -> Result<()> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        for table in ["notices", "notice_keys", "notice_prefs"] {
+        for table in ["notices", "notice_keys", "notice_prefs", "promises"] {
             tx.execute(&format!("DELETE FROM {table} WHERE owner = $1"), &[&owner])
                 .await?;
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn make(&self, new: &NewPromise, most: usize) -> Result<Made> {
+        let condition = serde_json::to_value(&new.condition)?;
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('promise' || E'\\n' || $1 || E'\\n' || $2, 0))",
+            &[&new.owner, &new.agent_id],
+        )
+        .await?;
+        if let Some(row) = tx
+            .query_opt(
+                "SELECT * FROM promises WHERE owner = $1 AND agent_id = $2 AND state = 'waiting' \
+                   AND title = $3 AND condition = $4",
+                &[&new.owner, &new.agent_id, &new.title, &condition],
+            )
+            .await?
+        {
+            tx.commit().await?;
+            return Ok(Made::Exists(Box::new(promise(&row)?)));
+        }
+        let waiting: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM promises WHERE owner = $1 AND agent_id = $2 \
+                   AND state = 'waiting'",
+                &[&new.owner, &new.agent_id],
+            )
+            .await?
+            .get(0);
+        if usize::try_from(waiting).unwrap_or(usize::MAX) >= most {
+            tx.commit().await?;
+            return Ok(Made::Full);
+        }
+        let made = new.promise();
+        let open = made.open.as_ref().map(serde_json::to_value).transpose()?;
+        let target = made.target.as_ref().map(serde_json::to_value).transpose()?;
+        let row = tx
+            .query_one(
+                "INSERT INTO promises (id, owner, agent_id, title, body, open, importance, \
+                   condition, target, state, created_at, expires_at, next_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'waiting', $10, $11, $12) \
+                 RETURNING *",
+                &[
+                    &made.id,
+                    &made.owner,
+                    &made.agent_id,
+                    &made.title,
+                    &made.body,
+                    &open,
+                    &made.importance.as_str(),
+                    &condition,
+                    &target,
+                    &made.created_at,
+                    &made.expires_at,
+                    &made.next_at,
+                ],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(Made::New(Box::new(promise(&row)?)))
+    }
+
+    async fn promise(&self, owner: &str, id: Uuid) -> Result<Option<Promise>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(
+                "SELECT * FROM promises WHERE owner = $1 AND id = $2",
+                &[&owner, &id],
+            )
+            .await?
+            .as_ref()
+            .map(promise)
+            .transpose()
+    }
+
+    async fn promises(
+        &self,
+        owner: &str,
+        agent: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Promise>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.pool
+            .get()
+            .await?
+            .query(
+                "SELECT * FROM promises WHERE owner = $1 AND ($2::TEXT IS NULL OR agent_id = $2) \
+                 ORDER BY state <> 'waiting', COALESCE(ended_at, created_at) DESC, id \
+                 LIMIT $3",
+                &[&owner, &agent, &limit],
+            )
+            .await?
+            .iter()
+            .map(promise)
+            .collect()
+    }
+
+    async fn checked_by(&self, id: Uuid, job_id: &str) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE promises SET job_id = $2 WHERE id = $1",
+                &[&id, &job_id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn take_due(
+        &self,
+        at: DateTime<Utc>,
+        lease: TimeDelta,
+        limit: usize,
+    ) -> Result<Vec<Promise>> {
+        let until = at + lease;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.pool
+            .get()
+            .await?
+            .query(
+                "UPDATE promises p SET lease_until = $2 \
+                 FROM (SELECT id FROM promises WHERE state = 'waiting' AND next_at <= $1 \
+                         AND (lease_until IS NULL OR lease_until <= $1) \
+                       ORDER BY next_at LIMIT $3 FOR UPDATE SKIP LOCKED) due \
+                 WHERE p.id = due.id RETURNING p.*",
+                &[&at, &until, &limit],
+            )
+            .await?
+            .iter()
+            .map(promise)
+            .collect()
+    }
+
+    async fn again(&self, id: Uuid, failures: i32, next_at: DateTime<Utc>) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE promises SET failures = $2, next_at = $3, lease_until = NULL \
+                 WHERE id = $1 AND state = 'waiting'",
+                &[&id, &failures, &next_at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn end_promise(
+        &self,
+        id: Uuid,
+        state: PromiseState,
+        outcome: &str,
+        notice_id: Option<Uuid>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Promise>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(
+                "UPDATE promises SET state = $2, outcome = $3, notice_id = $4, ended_at = $5, \
+                   lease_until = NULL \
+                 WHERE id = $1 AND state = 'waiting' RETURNING *",
+                &[&id, &state.as_str(), &outcome, &notice_id, &at],
+            )
+            .await?
+            .as_ref()
+            .map(promise)
+            .transpose()
+    }
+
+    async fn cancel_promise(
+        &self,
+        owner: &str,
+        agent: Option<&str>,
+        id: Uuid,
+        outcome: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Promise>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(
+                "UPDATE promises SET state = 'cancelled', outcome = $4, ended_at = $5, \
+                   lease_until = NULL \
+                 WHERE id = $1 AND owner = $2 AND ($3::TEXT IS NULL OR agent_id = $3) \
+                   AND state = 'waiting' RETURNING *",
+                &[&id, &owner, &agent, &outcome, &at],
+            )
+            .await?
+            .as_ref()
+            .map(promise)
+            .transpose()
     }
 }

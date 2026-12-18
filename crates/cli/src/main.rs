@@ -5266,6 +5266,13 @@ rules:
                 workforce_hub::boss::watch::Poller::of_hub(bosses, Arc::clone(&registry))
                     .spawn(background_cancel.clone());
             }
+            if let Some(store) = notices.clone() {
+                workforce_hub::notices::promises::poll::Poller::of_hub(
+                    store,
+                    Arc::clone(&registry),
+                )
+                .spawn(background_cancel.clone());
+            }
             if let Some(store) = pictures.clone() {
                 let agents = Arc::clone(&registry);
                 workforce_hub::pictures::refresh::Refresher::new(
