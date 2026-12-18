@@ -545,6 +545,7 @@ async fn a_watch_is_for_one_of_its_own_work_items_and_at_most_fifty_are_open() {
         created_at: now,
         updated_at: now,
         done_at: None,
+        held_by: None,
     };
     let mine = store.add_item(&item(c.id)).await.unwrap();
     let other = store.add_item(&item(theirs.id)).await.unwrap();

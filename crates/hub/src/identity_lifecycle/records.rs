@@ -1029,6 +1029,74 @@ impl Holding for DeskActivity {
     }
 }
 
+/// What agents notified the person of (kept 30 days) and their settings for
+/// each agent's notifications, by every name they go by: a merge hands them
+/// to the one merged into, keeping that one's own settings, a delete erases
+/// them.
+pub struct Notifications;
+
+impl Notifications {
+    async fn held_by(store: &dyn crate::notices::NoticeStore, who: &Person) -> Result<u64> {
+        let mut held = 0u64;
+        for name in &who.names {
+            held += store.held(name).await?;
+        }
+        Ok(held)
+    }
+}
+
+#[async_trait]
+impl Holding for Notifications {
+    async fn owners(&self, cx: &Context<'_>) -> Result<Owners> {
+        let Some(store) = cx.notices.as_ref() else {
+            return Ok(Owners::default());
+        };
+        Ok(Owners::counted(store.people().await?.into_iter().map(
+            |(name, held)| (name, usize::try_from(held).unwrap_or(usize::MAX)),
+        )))
+    }
+
+    async fn held(&self, cx: &Context<'_>, who: &Person) -> Result<Tally> {
+        let Some(store) = cx.notices.as_ref() else {
+            return Ok(Tally::default());
+        };
+        let held = Self::held_by(store.as_ref(), who).await?;
+        Ok(Tally::counted(usize::try_from(held).unwrap_or(usize::MAX)))
+    }
+
+    async fn merge(
+        &self,
+        cx: &Context<'_>,
+        from: &Person,
+        into: &Person,
+        apply: bool,
+    ) -> Result<Tally> {
+        let tally = self.held(cx, from).await?;
+        if let (true, Some(store)) = (apply, cx.notices.as_ref()) {
+            for name in &from.names {
+                store.reassign(name, &into.key()).await?;
+            }
+        }
+        Ok(tally)
+    }
+
+    async fn delete(
+        &self,
+        cx: &Context<'_>,
+        who: &Person,
+        _: Option<&Person>,
+        apply: bool,
+    ) -> Result<Tally> {
+        let tally = self.held(cx, who).await?;
+        if let (true, Some(store)) = (apply, cx.notices.as_ref()) {
+            for name in &who.names {
+                store.forget(name).await?;
+            }
+        }
+        Ok(tally)
+    }
+}
+
 /// The bulk mail jobs kept so they can be carried on and undone (two weeks
 /// after they last changed): a merge hands them to the one merged into, a
 /// delete erases them.

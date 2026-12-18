@@ -60,6 +60,7 @@ fn replica(hub: &Hub, runs: Runs) -> Arc<Lifecycle> {
         artifacts: None,
         pictures: None,
         desk_activity: None,
+        notices: None,
         external_skills: Arc::clone(&lifecycle.external_skills),
         data_dir: lifecycle.data_dir.clone(),
         runs,
