@@ -128,7 +128,7 @@ pub fn may_flip(service: &AgentService, by: &By<'_>) -> bool {
         || match service.effective_owner() {
             (Some(owner), OwnerType::User) => owner == person,
             (Some(team), OwnerType::Team) => {
-                crate::hub_core::team_reach::TeamReach::for_service(service, Some(person.into()))
+                crate::team_reach::TeamReach::for_service(service, Some(person.into()))
                     .team_ids()
                     .contains(&team)
             }
