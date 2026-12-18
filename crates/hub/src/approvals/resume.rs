@@ -51,7 +51,14 @@ pub async fn launch_resume(
         return;
     };
     let svc = &svc;
-    let directive = directive_for(row, outcome, resolver_display);
+    let declined = outcome == ApprovalOutcome::Expired
+        && svc
+            .pending_approval_store
+            .read()
+            .clone()
+            .and_then(|store| store.kept(&row.request_id).ok().flatten())
+            == Some(super::store::Kept::Reminded);
+    let directive = directive_for(row, outcome, resolver_display, declined);
     let channel_id = row.channel_id.clone().unwrap_or_default();
     // The thread its answer goes to, so what the turn says beside it (a
     // notice) is said there too.
@@ -195,9 +202,20 @@ async fn run_turn(
 /// What every turn resumed on a decided approval is told first.
 pub(crate) const APPROVAL_DIRECTIVE: &str = "[Approval] ";
 
-fn directive_for(row: &PendingApproval, outcome: ApprovalOutcome, resolver: &str) -> String {
+/// `declined` when the request was an ask of an agent acting on its own,
+/// which silence declines.
+fn directive_for(
+    row: &PendingApproval,
+    outcome: ApprovalOutcome,
+    resolver: &str,
+    declined: bool,
+) -> String {
     let tool = &row.tool_name;
     match outcome {
+        ApprovalOutcome::Expired if declined => format!(
+            "{APPROVAL_DIRECTIVE}Not done: nobody answered your request to run `{tool}`, so it \
+             was declined. Finish without it and say so."
+        ),
         ApprovalOutcome::Approved => format!(
             "{APPROVAL_DIRECTIVE}{resolver} approved your request to run `{tool}`; the action has been \
              carried out — its result is above. Continue from that result."

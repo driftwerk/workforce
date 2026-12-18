@@ -3775,6 +3775,7 @@ async fn handle_ws(
                             };
                             match crate::prompt_answer::answer(
                                 nats.as_ref(),
+                                &registry,
                                 &service,
                                 &owner,
                                 ws_device_id.as_deref(),

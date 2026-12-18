@@ -5002,7 +5002,22 @@ rules:
                             Arc::clone(&pending_store),
                             default_ttl,
                         );
-                        router = router.with_team_store(id_store.clone().as_team_store());
+                        router = router
+                            .with_team_store(id_store.clone().as_team_store())
+                            .with_ask_ttl(std::time::Duration::from_secs(
+                                wf_config.sentinel.ask_ttl_minutes.saturating_mul(60),
+                            ))
+                            .with_owners({
+                                let registry = Arc::downgrade(&registry);
+                                Arc::new(move |agent: &str| {
+                                    match registry.upgrade()?.get(agent)?.effective_owner() {
+                                        (owner, workforce_common::settings::OwnerType::User) => {
+                                            owner
+                                        }
+                                        (_, workforce_common::settings::OwnerType::Team) => None,
+                                    }
+                                })
+                            });
                         let router: Arc<dyn workforce_agent::runner::ApprovalRouter> =
                             Arc::new(router);
                         for service in registry.all_services() {

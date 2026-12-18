@@ -811,6 +811,7 @@ pub(crate) async fn answer(
             }
             let answered = crate::prompt_answer::answer(
                 state.nats.as_ref(),
+                &state.registry,
                 &service,
                 &caller.id,
                 None,
