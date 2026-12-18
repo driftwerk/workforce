@@ -524,7 +524,12 @@ impl BossStore for PostgresBossStore {
                 &[&key.agent, &key.person, &key.scope, &parent.id, &item],
             )
             .await?
-            .ok_or_else(|| missing(parent.id))
+            .ok_or_else(|| {
+                eyre!(
+                    "boss conversation {} is no main one, or {id} is another key's",
+                    parent.id
+                )
+            })
             .and_then(|row| conversation_of(&row))?;
         tx.commit().await?;
         match made.child.as_ref().map(|c| c.parent) == Some(parent.id) {
@@ -650,7 +655,8 @@ impl BossStore for PostgresBossStore {
 
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>> {
         self.many(
-            "SELECT * FROM conversations WHERE person = $1 ORDER BY created_at, id",
+            "SELECT * FROM conversations WHERE person = $1 AND parent IS NULL \
+             ORDER BY created_at, id",
             &[&person],
             conversation_of,
         )
@@ -867,7 +873,7 @@ impl BossStore for PostgresBossStore {
 
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         self.many(
-            "SELECT person, COUNT(*) FROM conversations \
+            "SELECT person, COUNT(*) FROM conversations WHERE parent IS NULL \
              GROUP BY person ORDER BY person COLLATE \"C\"",
             &[],
             |row| Ok((row.try_get(0)?, u64::try_from(row.try_get::<_, i64>(1)?)?)),
@@ -1318,8 +1324,9 @@ impl BossStore for PostgresBossStore {
                      detail, state, holder, ticket, pr, watch, waits_on, due_at, due_told_at, \
                      evidence, source, created_at, updated_at, done_at, held_by) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                     $16, $17, $18, $19, $20, COALESCE((SELECT held_by FROM work_items \
-                         WHERE id = $3 AND conversation = $2), $21)) \
+                     $16, $17, $18, $19, $20, CASE WHEN $3::uuid IS NULL THEN $21 ELSE \
+                         (SELECT held_by FROM work_items WHERE id = $3 AND conversation = $2) \
+                     END) \
                  ON CONFLICT DO NOTHING RETURNING *",
                 &[
                     &item.id,
@@ -1759,12 +1766,12 @@ impl BossStore for PostgresBossStore {
 
     async fn owing_roundups(&self) -> Result<Vec<Conversation>> {
         self.many(
-            "SELECT * FROM conversations c \
-             WHERE EXISTS (SELECT 1 FROM held h WHERE h.conversation = c.id \
+            "SELECT * FROM conversations c WHERE c.parent IS NULL \
+             AND (EXISTS (SELECT 1 FROM held h WHERE h.conversation = c.id \
                  AND h.roundup IS NULL AND h.settled_at IS NULL) \
              OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.kind = ANY($1) \
                  AND i.recorded_at > COALESCE((SELECT max(r.due_at) FROM roundups r \
-                     WHERE r.conversation = c.id), '-infinity')) \
+                     WHERE r.conversation = c.id), '-infinity'))) \
              ORDER BY c.created_at, c.id",
             &[&kinds(&NoticeKind::ACTIVITY)],
             conversation_of,

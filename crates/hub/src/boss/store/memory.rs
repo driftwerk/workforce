@@ -376,7 +376,10 @@ impl BossStore for MemoryBossStore {
         for session in sessions {
             match rows.charges.get_mut(&session) {
                 Some(charge) if charge.root != root => {}
-                Some(charge) => charge.conversation = to,
+                Some(charge) => {
+                    charge.conversation = to;
+                    charge.since = now;
+                }
                 None => {
                     rows.charges.insert(
                         session.clone(),
@@ -422,7 +425,10 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>> {
-        Ok(self.rows.lock().sorted(|c| c.key.person == person))
+        Ok(self
+            .rows
+            .lock()
+            .sorted(|c| c.key.person == person && c.child.is_none()))
     }
 
     async fn begin_turn(&self, id: Uuid) -> Result<i64> {
@@ -574,7 +580,9 @@ impl BossStore for MemoryBossStore {
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         let mut people = BTreeMap::<String, u64>::new();
         for c in self.rows.lock().conversations.values() {
-            *people.entry(c.key.person.clone()).or_default() += 1;
+            if c.child.is_none() {
+                *people.entry(c.key.person.clone()).or_default() += 1;
+            }
         }
         Ok(people.into_iter().collect())
     }
@@ -1022,10 +1030,9 @@ impl BossStore for MemoryBossStore {
         }
         rows.parent_kept(item)?;
         let added = WorkItem {
-            held_by: match item.parent {
-                Some(parent) => rows.items[&parent].held_by.or(item.held_by),
-                None => item.held_by,
-            },
+            held_by: item
+                .parent
+                .map_or(item.held_by, |parent| rows.items[&parent].held_by),
             ..item.clone()
         };
         rows.items.insert(item.id, added.clone());
@@ -1399,6 +1406,9 @@ impl BossStore for MemoryBossStore {
     async fn owing_roundups(&self) -> Result<Vec<Conversation>> {
         let rows = self.rows.lock();
         Ok(rows.sorted(|c| {
+            if c.child.is_some() {
+                return false;
+            }
             let last = rows
                 .roundups
                 .values()

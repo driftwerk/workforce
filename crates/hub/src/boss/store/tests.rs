@@ -2222,6 +2222,29 @@ pub(super) async fn children(store: &dyn BossStore) {
     assert_eq!(store.conversation(theirs.id).await.unwrap(), None);
 }
 
+pub(super) async fn families(store: &dyn BossStore) {
+    let person = unique("kingsley");
+    let main = conversation(store, &person, "main").await;
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.of_person(&person).await.unwrap(),
+        std::slice::from_ref(&main),
+        "a person's conversations are their main ones"
+    );
+    assert!(store.people().await.unwrap().contains(&(person.clone(), 1)));
+    store
+        .record(&notice(channel.id, NoticeKind::TurnEnd, "t1"))
+        .await
+        .unwrap();
+    assert!(
+        owing(store, &[main.id, channel.id]).await.is_empty(),
+        "a child's roundup is its main's"
+    );
+}
+
 async fn held_by(store: &dyn BossStore, item: Uuid) -> Option<Uuid> {
     store.item(item).await.unwrap().unwrap().held_by
 }
@@ -2238,6 +2261,7 @@ pub(super) async fn charges(store: &dyn BossStore) {
         })
         .await
         .unwrap();
+    let other_goal = store.add_item(&item(main.id, "Invoices", 3)).await.unwrap();
     let channel = store
         .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-1")
         .await
@@ -2312,6 +2336,18 @@ pub(super) async fn charges(store: &dyn BossStore) {
         .await
         .unwrap();
     assert_eq!(ask.held_by, Some(channel.id), "added where it is acted on");
+    let under_main = store
+        .add_item(&WorkItem {
+            parent: Some(other_goal.id),
+            held_by: Some(channel.id),
+            ..item(main.id, "Under main's", 4)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        under_main.held_by, None,
+        "work under another is acted on where its parent is"
+    );
 
     assert!(store.hand(goal.id, main.id).await.unwrap());
     assert_eq!(held_by(store, goal.id).await, None);
@@ -2366,6 +2402,7 @@ mod memory {
         roundups,
         owing_roundups,
         children,
+        families,
         charges
     );
 
@@ -2473,6 +2510,7 @@ mod postgres {
         roundups,
         owing_roundups,
         children,
+        families,
         charges
     );
 
