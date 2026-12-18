@@ -119,6 +119,8 @@ async fn scripted_agent(dir: &std::path::Path) -> (Arc<AgentService>, MockServer
     config.llm.provider = "ollama".into();
     config.llm.api_key = Some(server.uri());
     config.llm.default_model = "mock".into();
+    // An agent that asks first: a post off Desk waits on the person.
+    config.sentinel.asks = workforce_common::sentinel_asks::Asks::Risky;
     let service = AgentService::from_config(config, None)
         .await
         .expect("an agent on the scripted model");
