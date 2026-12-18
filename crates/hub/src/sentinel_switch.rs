@@ -26,6 +26,8 @@ pub const FLIPPED: &str = "sentinel.asks";
 #[derive(Debug, Serialize)]
 pub struct Shown {
     pub asks: Asks,
+    /// Whether whoever looks may flip it ([`may_flip`]).
+    pub can_change: bool,
     /// What it asks about even when it acts on its own.
     pub never: Vec<&'static str>,
     /// The rules a person set that make it ask either way.
@@ -61,10 +63,11 @@ impl std::fmt::Display for Unflipped {
     }
 }
 
-/// `service`'s switch, as `store`'s history says.
-pub async fn shown(service: &AgentService, store: Option<&WorkflowStore>) -> Shown {
+/// `service`'s switch, as `store`'s history says, as `by` sees it.
+pub async fn shown(service: &AgentService, store: Option<&WorkflowStore>, by: &By<'_>) -> Shown {
     Shown {
         asks: crate::sentinel_asks::asks_in(service, store).await,
+        can_change: may_flip(service, by),
         never: WITHOUT_YOU.map(WithoutYou::why).to_vec(),
         still_asked_by: still_asked_by(service),
     }
@@ -270,7 +273,12 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let service = crate::serve::testing::plain_service(data.path()).await;
         *service.owner_override.write() = Some((Some(OWNER.into()), OwnerType::User));
-        assert_eq!(shown(&service, None).await.asks, Asks::Dangerous);
+        let first = shown(&service, None, &by(SOMEONE, "web")).await;
+        assert_eq!(first.asks, Asks::Dangerous);
+        assert!(
+            !first.can_change,
+            "someone else sees it but can't change it"
+        );
 
         assert_eq!(
             flip(&service, None, Asks::Risky, by(SOMEONE, "web")).await,
@@ -289,8 +297,9 @@ mod tests {
             crate::sentinel_asks::asks_in(&service, None).await,
             Asks::Risky
         );
-        let shown = shown(&service, None).await;
+        let shown = shown(&service, None, &by(OWNER, "web")).await;
         assert_eq!(shown.asks, Asks::Risky);
+        assert!(shown.can_change);
         assert_eq!(shown.never.len(), WITHOUT_YOU.len());
         let kept = service.telemetry_store.recent_audit(10).unwrap();
         let flipped = kept.iter().find(|e| e.action == FLIPPED).expect("kept");

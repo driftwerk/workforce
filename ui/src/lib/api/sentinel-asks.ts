@@ -12,6 +12,8 @@ export interface StillAsked {
 
 export interface SentinelAsks {
   asks: Asks;
+  /** Whether the viewer may flip it: the agent's owner or an admin. */
+  can_change: boolean;
   /** What it asks about even when it acts on its own, each after "it". */
   never: string[];
   still_asked_by: StillAsked[];

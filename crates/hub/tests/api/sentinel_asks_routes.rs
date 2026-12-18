@@ -75,6 +75,7 @@ async fn its_owner_and_an_admin_see_and_flip_it_and_no_one_else_does() {
     let (status, shown) = fx.call(Method::GET, &owner, None).await;
     assert_eq!(status, StatusCode::OK, "{shown}");
     assert_eq!(shown["asks"], "dangerous");
+    assert_eq!(shown["can_change"], true);
     assert_eq!(shown["never"].as_array().unwrap().len(), 6);
     assert!(shown["still_asked_by"].is_array());
 
