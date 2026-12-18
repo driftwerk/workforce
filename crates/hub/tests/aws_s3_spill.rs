@@ -70,6 +70,7 @@ fn csv_get_output_spills_rows_to_artifact_store() {
                 false,
                 &SpillConfig::default(),
                 RetrievalSurface::FULL,
+                true,
             )
         })
     });
@@ -124,6 +125,7 @@ fn small_csv_output_passes_through_unchanged() {
             false,
             &SpillConfig::default(),
             RetrievalSurface::FULL,
+            true,
         )
     });
 
