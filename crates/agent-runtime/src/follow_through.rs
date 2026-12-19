@@ -135,6 +135,16 @@ pub(crate) enum Next {
     Blocked(Blocked),
 }
 
+/// Whether a turn about to answer has a round left to work in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room<'a> {
+    /// A round after this one can still call tools.
+    Left,
+    /// None can: work left ends on the run's own blocker, when it reports
+    /// one, else as it is.
+    Spent(Option<&'a Blocked>),
+}
+
 /// How many of the person's messages before this turn's a request is read
 /// from: a turn is often a bare "go ahead" to what was asked earlier.
 const EARLIER_MESSAGES: usize = 3;
@@ -205,7 +215,7 @@ impl FollowTurn {
         &mut self,
         answer: &str,
         calls: &[ToolInvocation],
-        room: bool,
+        room: Room<'_>,
     ) -> Option<Next> {
         let done = effects(calls);
         if done.is_empty() || answer.trim().is_empty() {
@@ -221,11 +231,13 @@ impl FollowTurn {
             Judged::Undone(left) if self.noted.as_ref() == Some(&done) => {
                 Some(Next::Blocked(stuck(&left)))
             }
-            Judged::Undone(left) if room => {
-                self.noted = Some(done);
-                Some(Next::CarryOn(carry_on_note(&left)))
-            }
-            Judged::Undone(_) => None,
+            Judged::Undone(left) => match room {
+                Room::Left => {
+                    self.noted = Some(done);
+                    Some(Next::CarryOn(carry_on_note(&left)))
+                }
+                Room::Spent(blocked) => blocked.cloned().map(Next::Blocked),
+            },
         }
     }
 }
@@ -321,12 +333,12 @@ mod tests {
         let says = undone("the schedule is not saved");
         let mut turn = turn(&says, &[], &[text("build it and schedule it")]).unwrap();
         let mut calls = vec![call()];
-        let note = carried(turn.next("built, not live yet", &calls, true).await);
+        let note = carried(turn.next("built, not live yet", &calls, Room::Left).await);
         assert!(note.contains("the schedule is not saved"));
         assert!(note.contains("Blocked: <what> — I need <what>"));
         for path in ["a", "b", "c"] {
             calls.push(read(path));
-            carried(turn.next("still not live", &calls, true).await);
+            carried(turn.next("still not live", &calls, Room::Left).await);
         }
         assert_eq!(says.asked.load(Ordering::SeqCst), 4);
     }
@@ -336,9 +348,9 @@ mod tests {
         let says = undone("the skill is not installed");
         let mut turn = turn(&says, &[], &[text("build and install it")]).unwrap();
         let mut calls = vec![call(), read("a")];
-        carried(turn.next("built", &calls, true).await);
+        carried(turn.next("built", &calls, Room::Left).await);
         calls.push(read("a"));
-        let Some(Next::Blocked(blocked)) = turn.next("built", &calls, true).await else {
+        let Some(Next::Blocked(blocked)) = turn.next("built", &calls, Room::Left).await else {
             panic!("a repeat of the same call is no new effect");
         };
         assert!(blocked
@@ -352,7 +364,8 @@ mod tests {
         let says = says(Some(Judged::Blocked(blocked.clone())));
         let mut turn = turn(&says, &[], &[text("publish it")]).unwrap();
         assert_eq!(
-            turn.next("I could not publish", &[call()], false).await,
+            turn.next("I could not publish", &[call()], Room::Spent(None))
+                .await,
             Some(Next::Blocked(blocked))
         );
     }
@@ -361,17 +374,30 @@ mod tests {
     async fn work_left_with_no_room_answers_as_it_is() {
         let says = undone("x");
         let mut turn = turn(&says, &[], &[text("build it")]).unwrap();
-        assert_eq!(turn.next("built", &[call()], false).await, None);
+        assert_eq!(turn.next("built", &[call()], Room::Spent(None)).await, None);
+    }
+
+    #[tokio::test]
+    async fn work_left_with_no_room_in_a_run_that_reports_ends_on_its_blocker() {
+        let blocked = Blocked::new("I have carried this on 6 times", "a go-ahead");
+        let says = undone("x");
+        let mut turn = turn(&says, &[], &[text("build it")]).unwrap();
+        assert_eq!(
+            turn.next("built", &[call()], Room::Spent(Some(&blocked)))
+                .await,
+            Some(Next::Blocked(blocked))
+        );
     }
 
     #[tokio::test]
     async fn any_turn_that_made_a_call_is_checked_with_the_work_it_left_staged() {
         let says = says(Some(Judged::Done));
         let mut turn = turn(&says, &[], &[text("look it up")]).unwrap();
-        assert_eq!(turn.next("found it", &[read("a")], true).await, None);
+        assert_eq!(turn.next("found it", &[read("a")], Room::Left).await, None);
         assert!(says.shown.lock().unwrap().1.is_empty());
         assert_eq!(
-            turn.next("found it", &[read("a"), call()], true).await,
+            turn.next("found it", &[read("a"), call()], Room::Left)
+                .await,
             None
         );
         assert_eq!(
@@ -400,7 +426,7 @@ mod tests {
             &[text("[SYSTEM CONTEXT] the hub's context"), text("go ahead")],
         )
         .unwrap();
-        turn.next("done", &[call()], true).await;
+        turn.next("done", &[call()], Room::Left).await;
         assert_eq!(
             says.shown.lock().unwrap().0,
             [
@@ -417,7 +443,7 @@ mod tests {
         let says = says(None);
         let earlier = [LlmMessage::user("build the audit skill")];
         let mut carried = turn(&says, &earlier, &[text("[SYSTEM: carry on]")]).unwrap();
-        carried.next("working", &[call()], true).await;
+        carried.next("working", &[call()], Room::Left).await;
         assert_eq!(says.shown.lock().unwrap().0, ["build the audit skill"]);
         assert!(turn(&says, &[], &[text("[SYSTEM: carry on]")]).is_none());
     }
@@ -464,13 +490,13 @@ mod tests {
     async fn nothing_is_asked_without_a_call_made_or_words_to_judge() {
         let says = undone("x");
         let mut follow = turn(&says, &[], &[text("build it")]).unwrap();
-        assert_eq!(follow.next("hello", &[], true).await, None);
+        assert_eq!(follow.next("hello", &[], Room::Left).await, None);
         let failed = ToolInvocation {
             success: false,
             ..call()
         };
-        assert_eq!(follow.next("hello", &[failed], true).await, None);
-        assert_eq!(follow.next("  ", &[call()], true).await, None);
+        assert_eq!(follow.next("hello", &[failed], Room::Left).await, None);
+        assert_eq!(follow.next("  ", &[call()], Room::Left).await, None);
         assert_eq!(says.asked.load(Ordering::SeqCst), 0);
 
         assert!(turn(&says, &[], &[text(" ")]).is_none());

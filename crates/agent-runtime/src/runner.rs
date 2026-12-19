@@ -17,7 +17,7 @@ use workforce_common::subscription::Served;
 
 use crate::compaction::CompactionEngine;
 use crate::compile_gate::{with_notice, GateTurn, Verdict};
-use crate::follow_through::{FollowTurn, Next};
+use crate::follow_through::{FollowTurn, Next, Room};
 use crate::llm::failover::classify_error;
 use crate::llm::prefix::PrefixFingerprint;
 use crate::llm::provider::{with_cached_prefix, with_tool_deferral, LlmProvider};
@@ -6922,7 +6922,7 @@ impl AgentRunner {
         }
         let next = turn
             .as_mut()?
-            .next(answer, calls, self.has_room(rounds))
+            .next(answer, calls, self.room(rounds))
             .await?;
         match &next {
             Next::CarryOn(_) => info!(
@@ -6944,6 +6944,14 @@ impl AgentRunner {
     /// budget, or past it for a run that carries on.
     fn has_room(&self, rounds: u32) -> bool {
         self.config.at_cap.carries_on() || rounds + 1 < self.config.max_rounds
+    }
+
+    /// The [`Room`] a turn answering in round `rounds` has.
+    fn room(&self, rounds: u32) -> Room<'_> {
+        match self.has_room(rounds) {
+            true => Room::Left,
+            false => Room::Spent(self.config.at_cap.blocker()),
+        }
     }
 
     /// What a turn about to answer in round `rounds` does about the code it
@@ -18723,7 +18731,7 @@ issue?"#;
             ]);
             let result = on(
                 &script,
-                &judges(Vec::new()),
+                &judges(vec![undone("b is left")]),
                 Arc::new(Stages),
                 2,
                 AtCap::Report(blocked.clone()),

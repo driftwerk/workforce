@@ -92,6 +92,14 @@ impl AtCap {
         matches!(self, Self::Answer | Self::Report(_))
     }
 
+    /// What stops a run that reports at its cap.
+    pub fn blocker(&self) -> Option<&Blocked> {
+        match self {
+            Self::Report(blocked) => Some(blocked),
+            _ => None,
+        }
+    }
+
     /// Whether the run goes on past its cap, so a round after the last is
     /// still one to work in.
     pub fn carries_on(&self) -> bool {
