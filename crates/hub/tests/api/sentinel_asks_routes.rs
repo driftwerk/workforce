@@ -1,6 +1,7 @@
-//! `GET`/`PUT /api/agents/{id}/sentinel-asks`: its owner and admins see and
-//! flip whether the agent acts on its own, as does the hub's own token;
-//! anyone else finds no agent. They read what it did on its own too.
+//! `GET`/`PUT /api/agents/{id}/sentinel-asks`: everyone the agent is listed
+//! to sees whether it acts on its own; its owner and admins flip it, as does
+//! the hub's own token, and read what it did on its own. Anyone it isn't
+//! listed to finds no agent.
 
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use serde_json::{json, Value};
 
 use workforce_common::admin::AuditOutcome;
-use workforce_common::settings::{AgentConfig, WorkforceConfig};
+use workforce_common::settings::{AccessMode, AgentAccessConfig, AgentConfig, WorkforceConfig};
 use workforce_hub::gateway::router;
 use workforce_hub::serve::{AgentService, Compose as _};
 use workforce_identity::types::{Identity, IdentityRole};
@@ -55,6 +56,18 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    /// Lists the agent to its owner alone, so the outsider no longer sees it.
+    fn listed_to_its_owner_alone(&self) {
+        self.gateway.state.access_gate.upsert(
+            "scout".into(),
+            AgentAccessConfig {
+                mode: AccessMode::Allowlist,
+                allow: vec![self.owner.id.to_string()],
+                ..Default::default()
+            },
+        );
+    }
+
     async fn call(&self, method: Method, bearer: &str, body: Option<Value>) -> (StatusCode, Value) {
         self.call_at(PATH, method, bearer, body).await
     }
@@ -79,7 +92,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn its_owner_and_an_admin_see_and_flip_it_and_no_one_else_does() {
+async fn its_owner_and_an_admin_flip_it_and_no_one_else_does() {
     let fx = fixture().await;
     let owner = token_for(&fx.owner);
 
@@ -91,12 +104,10 @@ async fn its_owner_and_an_admin_see_and_flip_it_and_no_one_else_does() {
     assert!(shown["still_asked_by"].is_array());
 
     let outsider = token_for(&fx.outsider);
-    let (status, _) = fx.call(Method::GET, &outsider, None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = fx
         .call(Method::PUT, &outsider, Some(json!({"asks": "risky"})))
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     let (status, _) = fx
         .call(Method::PUT, &owner, Some(json!({"asks": "risky"})))
@@ -164,9 +175,11 @@ async fn its_owner_and_an_admin_read_what_it_did_on_its_own_and_no_one_else_does
         assert_eq!(page["next"], Value::Null);
     }
 
-    let (status, _) = fx
-        .call_at(&ran, Method::GET, &token_for(&fx.outsider), None)
-        .await;
+    let outsider = token_for(&fx.outsider);
+    let (status, _) = fx.call_at(&ran, Method::GET, &outsider, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "listed to them, not theirs");
+    fx.listed_to_its_owner_alone();
+    let (status, _) = fx.call_at(&ran, Method::GET, &outsider, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = fx
         .call_at(
@@ -177,4 +190,33 @@ async fn its_owner_and_an_admin_read_what_it_did_on_its_own_and_no_one_else_does
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn everyone_it_is_listed_to_sees_it_and_only_its_owner_or_an_admin_flips_it() {
+    let fx = fixture().await;
+    let outsider = token_for(&fx.outsider);
+
+    let (status, shown) = fx.call(Method::GET, &outsider, None).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["asks"], "dangerous");
+    assert_eq!(shown["can_change"], false);
+    assert_eq!(shown["never"].as_array().unwrap().len(), 6);
+    let (status, refused) = fx
+        .call(Method::PUT, &outsider, Some(json!({"asks": "risky"})))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (_, shown) = fx.call(Method::GET, &token_for(&fx.owner), None).await;
+    assert_eq!(shown["asks"], "dangerous", "a refused flip changes nothing");
+
+    fx.listed_to_its_owner_alone();
+    let (status, _) = fx.call(Method::GET, &outsider, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = fx
+        .call(Method::PUT, &outsider, Some(json!({"asks": "risky"})))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, shown) = fx.call(Method::GET, &token_for(&fx.owner), None).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["can_change"], true);
 }

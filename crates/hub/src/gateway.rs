@@ -1826,6 +1826,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         DESK_EDIT,
         DESK_SPEECH,
         workforce_common::channels::desk::PROGRESS_FEATURE,
+        crate::sentinel_switch::FEATURE,
     ]
     .into_iter()
         // Deleting is a conversation route, served where the link is.
@@ -2170,6 +2171,15 @@ mod desk_frame_tests {
     fn a_desk_is_told_it_may_ask_for_words_said_aloud() {
         for of_a_person in [true, false] {
             assert!(desk_features(of_a_person).iter().any(|f| f == DESK_SPEECH));
+        }
+    }
+
+    #[test]
+    fn a_desk_is_told_it_may_read_whether_an_agent_acts_on_its_own() {
+        for of_a_person in [true, false] {
+            assert!(desk_features(of_a_person)
+                .iter()
+                .any(|f| f == crate::sentinel_switch::FEATURE));
         }
     }
 
@@ -6579,6 +6589,38 @@ pub(crate) async fn authorise_agent_reader(
     agent_id: &str,
 ) -> Result<(Arc<crate::serve::AgentService>, CallerContext), (StatusCode, Json<serde_json::Value>)>
 {
+    authorise_agent_caller(state, headers, query_token, agent_id, |caller, service| {
+        caller_can_access_agent(state, caller, service)
+    })
+    .await
+}
+
+/// [`authorise_agent_reader`] for a read the roster's rule admits
+/// ([`AgentViewer::can_see`]): anyone the agent is listed to, not only its
+/// owner, its team or an admin.
+pub(crate) async fn authorise_agent_viewer(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    query_token: Option<&str>,
+    agent_id: &str,
+) -> Result<(Arc<crate::serve::AgentService>, CallerContext), (StatusCode, Json<serde_json::Value>)>
+{
+    authorise_agent_caller(state, headers, query_token, agent_id, |caller, _| {
+        AgentViewer::new(state, caller.clone()).can_see(agent_id)
+    })
+    .await
+}
+
+/// The caller, signed in with the `agents` scope, and the agent, when
+/// `admits` lets them read it; 404 when it doesn't, as for no such agent.
+async fn authorise_agent_caller(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    query_token: Option<&str>,
+    agent_id: &str,
+    admits: impl FnOnce(&CallerContext, &crate::serve::AgentService) -> bool,
+) -> Result<(Arc<crate::serve::AgentService>, CallerContext), (StatusCode, Json<serde_json::Value>)>
+{
     let caller = resolve_caller_context(state, headers, query_token).await;
     if !caller.is_authenticated() {
         return Err((
@@ -6593,7 +6635,7 @@ pub(crate) async fn authorise_agent_reader(
         ));
     }
     let service = resolve_agent(state, agent_id)?;
-    if !caller_can_access_agent(state, &caller, &service) {
+    if !admits(&caller, &service) {
         return Err(not_found_agent(agent_id));
     }
     Ok((service, caller))

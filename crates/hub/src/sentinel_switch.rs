@@ -22,6 +22,10 @@ use crate::serve::AgentService;
 /// The audit action of a flip of the switch.
 pub const FLIPPED: &str = "sentinel.asks";
 
+/// The feature a hub that serves the switch to everyone its agent is listed
+/// to declares to a Desk (`/api/agents/{id}/sentinel-asks`).
+pub const FEATURE: &str = "desk.acts_on_its_own";
+
 /// The switch as its owner sees it.
 #[derive(Debug, Serialize)]
 pub struct Shown {

@@ -9,7 +9,8 @@ const CHOICES: { asks: Asks; label: string }[] = [
   { asks: "risky", label: "Asks first" },
 ];
 
-/** Whether the agent acts on its own or asks first, for its owner and admins. */
+/** Whether the agent acts on its own or asks first, for everyone it is
+ *  listed to; its owner and admins flip it. */
 export function AgentAsks({ agentId }: { agentId: string }) {
   const { data, error } = useSentinelAsks(agentId);
   const set = useSetSentinelAsks(agentId);
