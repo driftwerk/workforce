@@ -101,8 +101,8 @@ impl HubHands {
     /// scope, or nothing. One a boss here has with them for a Desk
     /// elsewhere isn't this Desk's to hand back.
     async fn hand_back_others(&self, crew: &CrewHub, person: &str) -> Result<()> {
-        let mains = self.bosses.store.of_person(person).await?;
-        for c in mains.into_iter().filter(|c| c.child.is_none()) {
+        let theirs = self.bosses.store.of_person(person).await?;
+        for c in theirs.into_iter().filter(|c| c.child.is_none()) {
             if self.conversing(&c)
                 || crew
                     .service(&c.key.agent)

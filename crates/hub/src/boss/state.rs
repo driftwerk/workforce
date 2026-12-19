@@ -195,6 +195,7 @@ pub struct OnTheFloor {
     pub work: Vec<ShownItem>,
     /// The items past those.
     pub more_work: usize,
+    /// Its open watches and its channels'.
     pub watches: Vec<ShownWatch>,
 }
 
@@ -457,20 +458,19 @@ async fn work_shown(
     };
     let read = async {
         let mut conversations = Vec::new();
-        for c in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
+        for main in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
             let (work, more_work) =
-                work::shown(&bosses.store.items(c.id, false).await?, work::FLOOR_MAX);
+                work::shown(&bosses.store.items(main.id, false).await?, work::FLOOR_MAX);
+            let children = bosses.store.children(main.id, false).await?;
+            let mut watches = Vec::new();
+            for id in std::iter::once(main.id).chain(children.iter().map(|c| c.id)) {
+                watches.extend(bosses.store.watches(id).await?.iter().map(ShownWatch::from));
+            }
             conversations.push(OnTheFloor {
-                scope: c.key.scope.clone(),
+                scope: main.key.scope,
                 work,
                 more_work,
-                watches: bosses
-                    .store
-                    .watches(c.id)
-                    .await?
-                    .iter()
-                    .map(ShownWatch::from)
-                    .collect(),
+                watches,
             });
         }
         eyre::Ok(conversations)
