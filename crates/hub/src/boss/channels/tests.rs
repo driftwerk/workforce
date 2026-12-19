@@ -900,7 +900,8 @@ async fn work_main_handed_elsewhere_while_channels_were_off_stays_there() {
 
 /// Two replicas open the same work's channel at once, each with its own
 /// sessions store over one database: one thread session, one channel in it,
-/// one anchor row and one word to main.
+/// one anchor row and one word to main. The boss store's side of the race is
+/// `two_replicas_make_one_child_and_charge_one_conversation`'s.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_replicas_open_one_channel_in_one_thread_session() {
     use workforce_common::session_postgres::PostgresSessionStore;
