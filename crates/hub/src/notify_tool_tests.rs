@@ -7,11 +7,12 @@ use workforce_common::channels::desk::{
 use workforce_common::session::Session;
 
 use super::*;
-use crate::notices::{MemoryNotices, NoticePrefs, QuietHours, State};
+use crate::notices::{MemoryNotices, NoticePrefs, PromiseState, QuietHours, State};
 use crate::serve::testing::{plain_service, SentToSlack};
 
 struct Fixture {
     tool: NotifyTool,
+    scheduler: Arc<Scheduler>,
     store: Arc<dyn NoticeStore>,
     service: Arc<crate::serve::AgentService>,
     _dir: tempfile::TempDir,
@@ -21,11 +22,10 @@ async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let service = plain_service(dir.path()).await;
     let store: Arc<dyn NoticeStore> = Arc::new(MemoryNotices::default());
+    let scheduler = Arc::new(Scheduler::new(Arc::clone(&service)));
     Fixture {
-        tool: NotifyTool::new(
-            Arc::new(Scheduler::new(Arc::clone(&service))),
-            Arc::clone(&store),
-        ),
+        tool: NotifyTool::new(Arc::clone(&scheduler), Arc::clone(&store)),
+        scheduler,
         store,
         service,
         _dir: dir,
@@ -433,4 +433,235 @@ async fn two_replicas_running_the_same_job_notify_once() {
     if std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_err() {
         assert_eq!(fx.notifications("ann").len(), 1);
     }
+}
+
+fn promised(result: &ToolResult) -> uuid::Uuid {
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(result.output["status"], "waiting");
+    result.output["promise_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn when_merged(title: &str) -> Value {
+    json!({
+        "action": "when",
+        "title": title,
+        "when": { "prs": { "repo": "acme/web", "numbers": [413, 412] } },
+    })
+}
+
+#[tokio::test]
+async fn when_keeps_one_promise_the_agent_lists_and_cancels() {
+    let fx = fixture().await;
+    let first = promised(&fx.send("ann", when_merged("All merged")).await);
+    let again = promised(&fx.send("ann", when_merged("All merged")).await);
+    assert_eq!(first, again, "a retry makes no second promise");
+    let kept = fx.store.promise("ann", first).await.unwrap().unwrap();
+    assert_eq!(
+        kept.expires_at - kept.created_at,
+        TimeDelta::hours(crate::notices::promises::DEFAULT_HOURS)
+    );
+    assert_eq!(
+        kept.target,
+        Some(dm_scope("ann").target),
+        "told where it was asked"
+    );
+    promised(&fx.send("bob", when_merged("Theirs")).await);
+
+    let listed = fx.send("ann", json!({ "action": "promises" })).await;
+    let titles: Vec<&str> = listed.output["promises"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["All merged"]);
+    assert!(listed.output["promises"][0]["waits_on"]
+        .as_str()
+        .unwrap()
+        .contains("#412, #413"));
+
+    let theirs = fx
+        .send("bob", json!({ "action": "cancel", "promise_id": first }))
+        .await;
+    assert!(!theirs.success, "never another person's");
+    let cancelled = fx
+        .send("ann", json!({ "action": "cancel", "promise_id": first }))
+        .await;
+    assert!(cancelled.success, "{:?}", cancelled.error);
+    assert_eq!(
+        fx.store.promise("ann", first).await.unwrap().unwrap().state,
+        PromiseState::Cancelled
+    );
+    assert!(fx.notifications("ann").is_empty(), "a cancel tells nothing");
+}
+
+#[tokio::test]
+async fn when_checks_what_it_waits_for_before_promising() {
+    let fx = fixture().await;
+    for (input, why) in [
+        (
+            json!({ "action": "when", "title": "x" }),
+            "Say what to wait for",
+        ),
+        (
+            json!({ "action": "when", "title": "x", "hours": 0,
+                    "when": { "prs": { "repo": "acme/web", "numbers": [1] } } }),
+            "'hours'",
+        ),
+        (
+            json!({ "action": "when", "title": "x", "hours": 337,
+                    "when": { "prs": { "repo": "acme/web", "numbers": [1] } } }),
+            "'hours'",
+        ),
+        (
+            json!({ "action": "when", "title": "x",
+                    "when": { "prs": { "repo": "acme/web", "numbers": (1..=21).collect::<Vec<u64>>() } } }),
+            "1 to 20",
+        ),
+        (
+            json!({ "action": "when", "title": "x",
+                    "when": { "prs": { "repo": "web", "numbers": [1] } } }),
+            "owner/name",
+        ),
+        (
+            json!({ "action": "when", "title": "x",
+                    "when": { "job": { "job_id": "nope" } } }),
+            "no job",
+        ),
+        (
+            json!({ "action": "when",
+                    "when": { "prs": { "repo": "acme/web", "numbers": [1] } } }),
+            "Missing 'title'",
+        ),
+    ] {
+        let result = fx.send("ann", input).await;
+        assert!(!result.success, "{why}");
+        assert!(result.error.unwrap().contains(why), "{why}");
+    }
+    assert!(fx.store.promises("ann", None, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_check_job_keeps_its_promise_with_notify_and_then_stops() {
+    let fx = fixture().await;
+    let id = promised(
+        &fx.send(
+            "ann",
+            json!({
+                "action": "when",
+                "title": "The deploy is live",
+                "when": { "check": { "prompt": "Is v2 live on prod?", "every_minutes": 15 } },
+                "hours": 2,
+            }),
+        )
+        .await,
+    );
+    let p = fx.store.promise("ann", id).await.unwrap().unwrap();
+    let job = fx
+        .scheduler
+        .get_job(p.job_id.as_deref().expect("its check job"))
+        .await
+        .expect("the job is kept");
+    assert_eq!(job.creator_identity_id.as_deref(), Some("ann"));
+    assert_eq!(job.alarm.ring, Some(false));
+    assert_eq!(job.max_runs, Some(9));
+    assert_eq!(job.expires_at, Some(p.expires_at));
+    let crate::scheduler::JobPayload::AgentTurn {
+        message,
+        agent_owns_delivery,
+        ..
+    } = &job.payload
+    else {
+        panic!("an agent turn")
+    };
+    assert!(*agent_owns_delivery);
+    assert!(message.contains(&format!("promise:{id}")), "{message}");
+    assert_eq!(
+        p.next_at, p.created_at,
+        "the poller looks that its job still checks"
+    );
+
+    let key = format!("promise:{id}");
+    let told = fx
+        .send(
+            "ann",
+            json!({ "title": "anything", "body": "v2.3 is live", "key": key }),
+        )
+        .await;
+    assert_eq!(status(&told).0, "delivered");
+    let kept = fx.store.promise("ann", id).await.unwrap().unwrap();
+    assert_eq!(kept.state, PromiseState::Told);
+    let [message] = fx.notifications("ann").try_into().unwrap();
+    let shown = message.desk.unwrap().notification.unwrap();
+    assert_eq!(Some(shown.id), kept.notice_id);
+    assert_eq!(shown.title, "The deploy is live");
+    assert!(shown.body.contains("v2.3 is live"));
+    assert!(
+        fx.scheduler.get_job(&job.id).await.is_none(),
+        "its check stops"
+    );
+
+    let late = fx
+        .send("ann", json!({ "title": "again", "key": key }))
+        .await;
+    assert!(!late.success);
+    assert!(late.error.unwrap().contains("ended already"));
+    let not_theirs = fx
+        .send("bob", json!({ "title": "again", "key": key }))
+        .await;
+    assert!(!not_theirs.success, "never another person's promise");
+    assert_eq!(fx.notifications("ann").len(), 1);
+}
+
+/// A promise on a job counts the runs it waits past as every replica's
+/// shared store has them, not as this replica last loaded them: a run
+/// another replica made before the promise never tells it.
+#[tokio::test]
+async fn when_a_job_runs_counts_the_runs_another_replica_made() {
+    let (scheduler, jobs) = crate::scheduler::tests::follower().await;
+    let store: Arc<dyn NoticeStore> = Arc::new(MemoryNotices::default());
+    let tool = NotifyTool::new(Arc::clone(&scheduler), Arc::clone(&store));
+    let id = scheduler
+        .add_job_owned(
+            "nightly",
+            None,
+            crate::scheduler::tests::hourly(),
+            crate::scheduler::tests::reminder_payload(),
+            Some("ann".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut peer = scheduler.get_job(&id).await.unwrap();
+    peer.run_count = 7;
+    jobs.merge(&peer, &["run_count"]);
+    assert_eq!(scheduler.get_job(&id).await.unwrap().run_count, 0);
+
+    let made = CURRENT_USER_ID
+        .scope(
+            "ann".into(),
+            tool.execute(json!({
+                "action": "when",
+                "title": "Nightly ran",
+                "when": { "job": { "job_id": id } },
+            })),
+        )
+        .await
+        .unwrap();
+    let p = store
+        .promise("ann", promised(&made))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        p.condition,
+        Condition::Job {
+            job_id: id,
+            runs: 7
+        }
+    );
 }

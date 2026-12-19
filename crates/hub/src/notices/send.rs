@@ -8,9 +8,7 @@
 use chrono::{DateTime, Utc};
 use eyre::Result;
 use uuid::Uuid;
-use workforce_common::channels::desk::{
-    DeskNotification, DeskPlace, DeskSignal, DeskTarget, DESK_CHANNEL,
-};
+use workforce_common::channels::desk::{DeskNotification, DeskPlace, DeskTarget, DESK_CHANNEL};
 use workforce_core::desk::{Importance, NoticeOpen};
 
 use super::{held_by, key_of, Admitted, Held, NewNotice, NoticeStore};
@@ -26,6 +24,8 @@ pub(crate) struct Sending {
     pub open: Option<NoticeOpen>,
     pub importance: Importance,
     pub key: Option<String>,
+    /// The end of a promise: never held for the hourly limits.
+    pub exempt: bool,
 }
 
 /// Where a notification reached the person.
@@ -50,6 +50,15 @@ pub(crate) enum Sent {
     Held(Uuid, Held),
     /// The same was sent already.
     Duplicate(Uuid),
+}
+
+impl Sent {
+    /// The notification in the ledger.
+    pub(crate) const fn id(&self) -> Uuid {
+        match self {
+            Self::Delivered(id, _) | Self::Held(id, _) | Self::Duplicate(id) => *id,
+        }
+    }
 }
 
 /// What reaches the person: the agent, how to speak, and where Slack is.
@@ -87,6 +96,7 @@ pub(crate) async fn send(
         open: sending.open,
         importance: sending.importance,
         held: held_by(&prefs, sending.importance, at.with_timezone(&tz).time()),
+        exempt: sending.exempt,
         at,
     };
     let taken = match store.admit(&notice, prefs.limits()).await? {
@@ -114,9 +124,7 @@ pub(crate) async fn send(
             Sent::Delivered(taken.id, reached)
         }
     };
-    if let Some(push) = crate::session_push::installed() {
-        push.signal(DeskSignal::Notices, Some(owner)).await;
-    }
+    super::changed(owner).await;
     Ok(sent)
 }
 
