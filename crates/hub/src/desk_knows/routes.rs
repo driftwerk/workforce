@@ -17,7 +17,9 @@
 //!   agent and the device. At most [`MAX_ITEMS`] items and [`MAX_BODY`]
 //!   bytes.
 //! - `POST /api/desk-knows/forget` `{items?: [[kind, ref]], sessions?,
-//!   kinds?, all?}` (the token): deletes what it covers. Taken even while
+//!   kinds?, all?}` (the token): deletes what it covers of its Desk's
+//!   copies, and of those a Desk before it on another device sent from the
+//!   same engine, no longer linked ([`departed`]). Taken even while
 //!   `[desk_knows]` is off or the agent no longer accepts, so what was
 //!   shared can always be taken back.
 //! - `GET /api/desk-knows/status` (the token): what is kept, by kind.
@@ -53,7 +55,7 @@ use workforce_identity::remote_mcp_token::{
 use workforce_identity::types::IdentityStatus;
 
 use super::handed::Said;
-use super::store::{Forget, Item, KnowsStore, Owner, Reader};
+use super::store::{Forget, Item, KnowsStore, Owner};
 use crate::api_handlers::my_settings::enforce_action_rate_limit;
 use crate::api_handlers::remote_mcp_tokens::paired_device;
 use crate::boss_links::engine_key::EnginePublicKey;
@@ -508,6 +510,59 @@ pub fn source_of(device: &str, engine: &str) -> String {
     }
 }
 
+/// The engine a source is of: none for the Desk on the person's computer.
+fn engine_of(source: &str) -> Option<&str> {
+    source.split_once('/').map(|(_, engine)| engine)
+}
+
+/// The sources of `owner`'s engine in `held` that no Desk still linked
+/// sends from: each of their tokens for the agent was revoked, or minted by
+/// a device no longer paired to the person. A Desk paired again as a new
+/// device sends only what changed since, so what it forgets must reach the
+/// copies the one before sent too. A Desk still linked keeps its own, even
+/// once its token expired: it may be switched off, and it never sends again
+/// what it sent.
+pub(super) fn departed(
+    state: &GatewayState,
+    owner: &Owner,
+    held: &[String],
+) -> Result<Vec<String>, Response> {
+    let unchecked = || {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "This hub couldn't check your other Desks; Desk will try again.",
+        )
+    };
+    let linked = tokens(state)?
+        .list_tokens_for_identity(owner.person)
+        .map_err(|e| {
+            warn!(error = %e, "desk knows tokens weren't listed");
+            unchecked()
+        })?
+        .into_iter()
+        .filter(|t| t.scope() == Some(TokenScope::DeskKnows))
+        .filter_map(|t| {
+            let link = t.desk_link.as_ref().filter(|l| l.agent_id == owner.agent)?;
+            let device = t.minted_by_device()?;
+            Some(
+                crate::remote_mcp::auth::device_paired(state, device, &t)
+                    .map(|paired| paired.then(|| source_of(device, &link.engine_id))),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| unchecked())?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    Ok(held
+        .iter()
+        .filter(|s| {
+            **s != owner.source && engine_of(s) == engine_of(&owner.source) && !linked.contains(*s)
+        })
+        .cloned()
+        .collect())
+}
+
 /// A `wfk_` token that is live now: whose and for which agent.
 pub struct Live {
     pub token: RemoteMcpToken,
@@ -797,7 +852,35 @@ pub async fn forget(
         Ok(s) => s,
         Err(r) => return r,
     };
-    match store.forget(&live.owner, &forget).await {
+    let failed = |e: eyre::Report| {
+        warn!(error = %format!("{e:#}"), "forgetting what Desk shared failed");
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "This hub couldn't forget that yet; Desk will try again.",
+        )
+    };
+    let held = match store.sources(&live.owner.reader()).await {
+        Ok(held) => held,
+        Err(e) => return failed(e),
+    };
+    let owners = match departed(&state, &live.owner, &held) {
+        Ok(departed) => {
+            std::iter::once(live.owner.clone()).chain(departed.into_iter().map(|source| Owner {
+                source,
+                ..live.owner.clone()
+            }))
+        }
+        Err(r) => return r,
+    };
+    let forgotten: eyre::Result<u64> = async {
+        let mut gone = 0;
+        for owner in owners {
+            gone += store.forget(&owner, &forget).await?;
+        }
+        Ok(gone)
+    }
+    .await;
+    match forgotten {
         Ok(gone) => {
             crate::boss_links::audit(
                 state.telemetry_store.as_ref(),
@@ -808,13 +891,7 @@ pub async fn forget(
             );
             Json(json!({ "forgotten": gone })).into_response()
         }
-        Err(e) => {
-            warn!(error = %format!("{e:#}"), "forgetting what Desk shared failed");
-            err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "This hub couldn't forget that yet; Desk will try again.",
-            )
-        }
+        Err(e) => failed(e),
     }
 }
 
@@ -957,13 +1034,9 @@ pub(super) async fn saying(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let reader = Reader {
-        person: live.owner.person,
-        agent: live.owner.agent.clone(),
-    };
-    match super::handed::say(state, store.as_ref(), &reader, id, &text).await {
+    match super::handed::say(state, store.as_ref(), &live.owner.reader(), id, &text).await {
         Ok(Said::Told) => {
-            tracing::info!(target: "sentinel.audit", agent = %reader.agent, handed = %id, "Desk's word on a request was told where it was asked");
+            tracing::info!(target: "sentinel.audit", agent = %live.owner.agent, handed = %id, "Desk's word on a request was told where it was asked");
             Json(json!({ "said": true })).into_response()
         }
         Ok(Said::Unknown) => err(

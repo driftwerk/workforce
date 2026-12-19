@@ -235,16 +235,21 @@ impl DeskStore {
     }
 
     /// The bosses' questions and confirmations for the person: open ones,
-    /// and those changed since `since`. Of a session whose memory is off,
-    /// none.
-    pub async fn knows_needs(&self, since: DateTime<Utc>) -> Result<Vec<NeedRow>> {
+    /// those changed since `since`, and those `agent` was sent that changed
+    /// since, so one answered while nothing could go never stays open
+    /// there. Of a session whose memory is off, none.
+    pub async fn knows_needs(&self, agent: &str, since: DateTime<Utc>) -> Result<Vec<NeedRow>> {
         let client = self.pool().get().await?;
         client
             .query(
                 "SELECT o.id, o.boss, o.kind, o.session, s.name, o.text, o.holding_up, o.state, \
                    o.opened_at, o.changed_at, o.sessions \
                  FROM boss_open_items o LEFT JOIN sessions s ON s.id = o.session \
-                 WHERE o.kind IN ('ask', 'confirm') AND (o.state <> 'closed' OR o.changed_at >= $1) \
+                 WHERE o.kind IN ('ask', 'confirm') \
+                   AND (o.state <> 'closed' OR o.changed_at >= $1 \
+                     OR EXISTS (SELECT 1 FROM knows_sent k WHERE k.agent = $2 AND k.kind = 'need' \
+                       AND k.ref = o.id::text AND k.deleting IS NULL AND k.deleted_at IS NULL \
+                       AND k.sent_at < o.changed_at)) \
                    AND (o.session IS NULL OR s.memory = 'on') \
                    AND NOT EXISTS (SELECT 1 FROM unnest(o.sessions) x(id) \
                      LEFT JOIN sessions y ON y.id = x.id \
@@ -252,7 +257,7 @@ impl DeskStore {
                    AND NOT EXISTS (SELECT 1 FROM knows_forgotten f \
                      WHERE f.session = o.session OR f.session = ANY(o.sessions)) \
                  ORDER BY o.changed_at",
-                &[&since],
+                &[&since, &agent],
             )
             .await?
             .iter()
@@ -274,20 +279,28 @@ impl DeskStore {
             .collect()
     }
 
-    /// The bosses' decisions made or undone since `since`. Of a session
-    /// whose memory is off, none.
-    pub async fn knows_decisions(&self, since: DateTime<Utc>) -> Result<Vec<DecisionRow>> {
+    /// The bosses' decisions made or undone since `since`, and those
+    /// `agent` was sent that were undone since. Of a session whose memory
+    /// is off, none.
+    pub async fn knows_decisions(
+        &self,
+        agent: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<DecisionRow>> {
         let client = self.pool().get().await?;
         client
             .query(
                 "SELECT d.id, d.boss, d.session, s.name, d.need, d.what, d.why, d.how, d.at, \
                    d.undone_at \
                  FROM boss_decisions d LEFT JOIN sessions s ON s.id = d.session \
-                 WHERE coalesce(d.undone_at, d.at) >= $1 \
+                 WHERE (coalesce(d.undone_at, d.at) >= $1 \
+                     OR EXISTS (SELECT 1 FROM knows_sent k WHERE k.agent = $2 \
+                       AND k.kind = 'decision' AND k.ref = d.id::text AND k.deleting IS NULL \
+                       AND k.deleted_at IS NULL AND k.sent_at < d.undone_at)) \
                    AND (d.session IS NULL OR s.memory = 'on') \
                    AND NOT EXISTS (SELECT 1 FROM knows_forgotten f WHERE f.session = d.session) \
                  ORDER BY d.at",
-                &[&since],
+                &[&since, &agent],
             )
             .await?
             .iter()

@@ -181,6 +181,31 @@ pub(crate) fn device_still_paired(
     device: &str,
     token: &RemoteMcpToken,
 ) -> Result<(), AuthError> {
+    if device_paired(state, device, token)? {
+        return Ok(());
+    }
+    if let Some(tokens) = state.remote_mcp_tokens.as_deref() {
+        match tokens.revoke_token(token.id, None, Utc::now()) {
+            Ok(true) => crate::boss_links::audit_revoke(
+                state.telemetry_store.as_ref(),
+                "system",
+                token,
+                "device gone",
+            ),
+            Ok(false) => {}
+            Err(e) => warn!(error = %e, token = %token.id, "a dead device token wasn't revoked"),
+        }
+    }
+    Err(AuthError::Unauthenticated)
+}
+
+/// Whether `device` is still paired to `token`'s person as the pairing
+/// that minted it, as [`device_still_paired`] tells it, ending nothing.
+pub(crate) fn device_paired(
+    state: &GatewayState,
+    device: &str,
+    token: &RemoteMcpToken,
+) -> Result<bool, AuthError> {
     let pairing = state
         .device_pairing
         .as_ref()
@@ -202,22 +227,7 @@ pub(crate) fn device_still_paired(
             warn!(error = %e, "device holder lookup for a device-minted token failed — failing closed");
             AuthError::Unavailable
         })?;
-    if paired && holder.as_deref() == Some(token.identity_id.to_string().as_str()) {
-        return Ok(());
-    }
-    if let Some(tokens) = state.remote_mcp_tokens.as_deref() {
-        match tokens.revoke_token(token.id, None, now) {
-            Ok(true) => crate::boss_links::audit_revoke(
-                state.telemetry_store.as_ref(),
-                "system",
-                token,
-                "device gone",
-            ),
-            Ok(false) => {}
-            Err(e) => warn!(error = %e, token = %token.id, "a dead device token wasn't revoked"),
-        }
-    }
-    Err(AuthError::Unauthenticated)
+    Ok(paired && holder.as_deref() == Some(token.identity_id.to_string().as_str()))
 }
 
 /// Whether a token with `scopes` may use the whole remote surface: it must
