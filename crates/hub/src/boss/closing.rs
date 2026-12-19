@@ -30,7 +30,7 @@ const TELL: &str = "crew.tell_person";
 const SPEAKS: [&str; 3] = [TELL, "crew.ask_person", "crew.react"];
 /// The tools that keep the boss's own books, which a turn may call after it
 /// has spoken without leaving the person anything more to hear.
-const KEEPS: [&str; 2] = [super::work::NAME, "crew.watch"];
+const KEEPS: [&str; 3] = [super::work::NAME, super::channels::NAME, "crew.watch"];
 /// How long words said between a turn's calls run, past which they are
 /// more than a line of progress.
 const PROGRESS_CHARS: usize = 280;

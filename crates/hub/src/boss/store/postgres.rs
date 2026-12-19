@@ -549,6 +549,37 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "SELECT 1 FROM conversations m JOIN conversations t ON t.parent = m.id \
+             WHERE t.id = $1 FOR UPDATE OF m",
+            &[&thread],
+        )
+        .await?;
+        let promoted = tx
+            .query_opt(
+                &format!(
+                    "UPDATE conversations c SET item = $2 \
+                     WHERE c.id = $1 AND c.parent IS NOT NULL AND c.item IS NULL \
+                       AND c.channel_state = 'open' \
+                       AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = $2 \
+                           AND w.conversation = c.parent AND w.parent IS NULL AND {OPEN_ITEM}) \
+                       AND NOT EXISTS (SELECT 1 FROM conversations o \
+                           WHERE o.parent = c.parent AND o.item = $2) \
+                     RETURNING *"
+                ),
+                &[&thread, &item],
+            )
+            .await?
+            .as_ref()
+            .map(conversation_of)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(promoted)
+    }
+
     async fn set_channel_state(
         &self,
         id: Uuid,
@@ -630,6 +661,15 @@ impl BossStore for PostgresBossStore {
         self.first(
             "SELECT * FROM charges WHERE session = $1",
             &[&session],
+            charge_of,
+        )
+        .await
+    }
+
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>> {
+        self.many(
+            "SELECT * FROM charges WHERE conversation = $1 ORDER BY since, session",
+            &[&conversation],
             charge_of,
         )
         .await
@@ -1033,9 +1073,10 @@ impl BossStore for PostgresBossStore {
             "SELECT * FROM conversations c WHERE c.paused_why IS NULL AND EXISTS (SELECT 1 \
                  FROM inbox i WHERE i.conversation = c.id \
                  AND CASE i.state WHEN 'pending' THEN i.recorded_at WHEN 'given' THEN i.given_at END \
-                     < now() - make_interval(secs => $1::double precision)) \
+                     < now() - make_interval(secs => $1::double precision) \
+                 AND NOT (i.state = 'pending' AND i.kind = 'channel' AND i.dedupe LIKE $2)) \
              ORDER BY c.created_at, c.id",
-            &[&age.as_secs_f64()],
+            &[&age.as_secs_f64(), &crate::boss::channels::unwoken()],
             conversation_of,
         )
         .await

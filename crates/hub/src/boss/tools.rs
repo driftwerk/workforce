@@ -1,4 +1,4 @@
-//! The tools of a boss that runs as one conversation (DW-868 §5.1): seventeen,
+//! The tools of a boss that runs as one conversation (DW-868 §5.1): eighteen,
 //! registered for the boss alone and bound to its scope. Each is written
 //! once over the crew; what it may do is weighed at each call by the level
 //! table ([`allowed`]), and every answer is said in its result, so nothing
@@ -27,8 +27,8 @@ use crate::desk_crew::CrewHub;
 /// answer is told back there.
 pub(crate) const CONVERSATION: &str = "conversation";
 
-/// The seventeen tools' names.
-pub const NAMES: [&str; 17] = [
+/// The eighteen tools' names.
+pub const NAMES: [&str; 18] = [
     "crew.sessions",
     "crew.read",
     "crew.start",
@@ -40,6 +40,7 @@ pub const NAMES: [&str; 17] = [
     "crew.plan",
     "crew.watch",
     super::work::NAME,
+    super::channels::NAME,
     "crew.ask_person",
     "crew.tell_person",
     "crew.react",
@@ -61,6 +62,11 @@ pub fn for_boss(
         .map(|&name| -> Arc<dyn Tool> {
             match name {
                 super::work::NAME => Arc::new(WorkTool::new(store.clone(), agent)),
+                super::channels::NAME => Arc::new(super::channels::ChannelTool::new(
+                    crew,
+                    store.clone(),
+                    agent,
+                )),
                 _ => Arc::new(BossTool {
                     name,
                     crew: Arc::downgrade(crew),

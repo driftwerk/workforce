@@ -184,6 +184,12 @@ impl Rule {
         self.places.first() == Some(&Place::All)
     }
 
+    /// Whether it shares nothing at all: no place, no transcripts, no
+    /// digest. Desk links an agent elsewhere only for a rule that shares.
+    pub fn shares_nothing(&self) -> bool {
+        self.places.is_empty() && !self.transcripts && self.digest == Digest::Off
+    }
+
     /// The places as they are kept.
     pub fn texts(&self) -> Vec<String> {
         self.places.iter().map(Place::text).collect()
@@ -716,6 +722,22 @@ mod tests {
         assert!(share.machines.is_empty());
         assert!(share.places_for("devbox").is_empty());
         assert!(machine_share(&Rule::default(), &w).machines.is_empty());
+    }
+
+    #[test]
+    fn a_rule_shares_nothing_only_with_no_place_transcript_or_digest() {
+        let rule = |places: &[&str], transcripts: bool, digest: Digest| {
+            Rule::new(
+                &places.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                transcripts,
+                digest,
+            )
+            .unwrap()
+        };
+        assert!(Rule::default().shares_nothing());
+        assert!(!rule(&["all"], false, Digest::Off).shares_nothing());
+        assert!(!rule(&[], true, Digest::Off).shares_nothing());
+        assert!(!rule(&[], false, Digest::Live).shares_nothing());
     }
 
     #[test]
