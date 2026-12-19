@@ -6561,6 +6561,10 @@ pub(crate) async fn authorise_agent_reader(
     Ok((service, caller))
 }
 
+#[cfg(test)]
+#[path = "gateway_local_desk_agent_tests.rs"]
+mod local_desk_agent_tests;
+
 /// `GET /api/agents/{id}` — Full agent detail.
 async fn get_agent(
     Path(id): Path<String>,
