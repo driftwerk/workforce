@@ -932,7 +932,7 @@ pub(super) async fn the_turn_answering_for_an_unanswered_one_closes_its_asks(
         "a turn of its own answers only its own"
     );
 
-    let unanswered = BossTurn::opened(first);
+    let unanswered = BossTurn::new(first, &[]);
     let (in_turn, of) = (Arc::clone(&store), c.clone());
     let said = crate::boss::hands::within_boss_turn(
         Some(BossTurn::answering_for(

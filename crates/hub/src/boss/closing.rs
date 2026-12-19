@@ -133,11 +133,6 @@ impl BossTurn {
         turn
     }
 
-    /// Turn `id`, begun on nothing of the person's.
-    pub(crate) fn opened(id: String) -> Arc<Self> {
-        Arc::new(Self::bare(id))
-    }
-
     fn bare(id: String) -> Self {
         Self {
             id,
@@ -410,8 +405,9 @@ pub(crate) mod tests {
 
     use uuid::Uuid;
 
-    use crate::boss::store::memory::MemoryBossStore;
-    use crate::boss::store::{BossKey, ItemState, NewNotice, NoticeState, WorkItem};
+    use crate::boss::store::MemoryBossStore;
+    use crate::boss::store::{ItemState, NewNotice, NoticeState, WorkItem};
+    use crate::boss::BossKey;
 
     fn notice(kind: NoticeKind) -> Notice {
         Notice {
@@ -672,7 +668,7 @@ pub(crate) mod tests {
             assert_eq!(mark.weight, Some(Weight::Important));
             assert_eq!(note.role, MessageRole::Assistant);
         }
-        assert!(BossTurn::opened("c:2".into()).cut_notes().is_empty());
+        assert!(BossTurn::new("c:2".into(), &[]).cut_notes().is_empty());
     }
 
     #[tokio::test]
@@ -737,16 +733,16 @@ pub(crate) mod tests {
             })
             .await
         };
-        let heard = || Some(BossTurn::new("c:1".into(), &[said_in("dm:m1")]));
+        let quiet = || Some(BossTurn::new("c:1".into(), &[notice(NoticeKind::TurnEnd)]));
         let read = kept(
-            heard(),
+            quiet(),
             vec![call("data.query", serde_json::json!({ "sql": "select 1" }))],
         )
         .await;
         assert!(read.note && !read.told, "{read:?}");
         assert_eq!(read.weight, Some(Weight::Routine));
         let acted = kept(
-            heard(),
+            quiet(),
             vec![call(
                 "linear.issue_update",
                 serde_json::json!({ "id": "t" }),
@@ -760,7 +756,7 @@ pub(crate) mod tests {
 
         let mut session = Session::new("desk", "kingsley", "desk");
         session.add_assistant_message(DIAGRAM, 4);
-        let turn = BossTurn::opened("c:1".into());
+        let turn = BossTurn::new("c:1".into(), &[]);
         assert_eq!(closing_row(&session, &turn), None, "not of the turn");
         session.messages.last_mut().unwrap().desk = Some(DeskMark {
             note: true,

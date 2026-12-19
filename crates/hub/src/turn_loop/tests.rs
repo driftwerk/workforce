@@ -993,7 +993,7 @@ async fn a_boss_conversations_failed_turn_keeps_a_note_of_the_tools_it_ran() {
     );
     let ran = proposed.to_vec();
     let in_turn = crate::boss::hands::within_boss_turn(
-        Some(crate::boss::closing::BossTurn::opened("c:1".into())),
+        Some(crate::boss::closing::BossTurn::new("c:1".into(), &[])),
         async move { crate::turn_loop::records::failed_note(&ran) },
     )
     .await

@@ -877,7 +877,7 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         };
         let mut frames = crew.broadcast_tx().subscribe();
         let round = format!("{} Tell them it's done.", crate::desk_surface::CHECK_IN);
-        let turn = crate::boss::closing::BossTurn::opened(c.latest_turn());
+        let turn = crate::boss::closing::BossTurn::new(c.latest_turn(), &[]);
         let ended = hands.run(&c, &round, &turn, work).await;
 
         assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
@@ -1046,9 +1046,9 @@ async fn a_turn_that_answered_the_person_only_in_its_words_left_them_unanswered(
 }
 
 /// The 19 Dec shape: the person asks for a diagram and the turn goes on
-/// after it has it. Its tell reaches them the moment it is called, before
-/// its turn ends, and is kept as its reply to their ask; what it closes on
-/// is a working note.
+/// after it has it. Its tell reaches them the moment it is called, while
+/// its turn goes on, and is kept as its reply to their ask; what it closes
+/// on is a working note.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
     use crate::boss::closing::{BossTurn, Closing};
@@ -1087,18 +1087,24 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             json!({ "text": DIAGRAM }),
         )
         .await;
-        answers_once(
-            &llm,
-            "Told the person.",
-            true,
-            json!({ "role": "assistant", "content": "Working note: PR #12 merged; its ticket is Done." }),
-            "stop",
-        )
-        .await;
+        let working = std::time::Duration::from_millis(1500);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .and(wiremock::matchers::body_string_contains("Told the person."))
+            .respond_with(
+                streamed_message(
+                    json!({ "role": "assistant", "content": "Working note: PR #12 merged; its ticket is Done." }),
+                    "stop",
+                )
+                .set_delay(working),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&llm)
+            .await;
         let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
             panic!("nothing holds it");
         };
-        let mut frames = crew.broadcast_tx().subscribe();
         let round = format!(
             "{} the person wrote to you:\nDraw me the work by status.",
             crate::desk_surface::CHECK_IN
@@ -1123,23 +1129,14 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .find(|m| m.content == DIAGRAM)
             .expect("told in its DM");
         assert!(told.desk.as_ref().is_some_and(|mark| mark.told));
-        let closing_note = messages.last().and_then(|m| m.desk.clone()).unwrap();
-        assert!(closing_note.note && !closing_note.told, "{closing_note:?}");
-        let shown: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok())
-            .filter(|f| f.session_id == sid)
-            .collect();
-        let delivered = shown
-            .iter()
-            .position(|f| f.id.as_deref() == Some(told.id.as_str()))
-            .expect("announced");
-        let ended_at = shown
-            .iter()
-            .position(|f| f.msg_type == "turn_end")
-            .expect("its turn ended");
+        let note = messages.last().unwrap();
+        let mark = note.desk.clone().unwrap();
+        assert!(mark.note && !mark.told, "{mark:?}");
         assert!(
-            delivered < ended_at,
-            "told the moment it was called, before its turn ended: {:?}",
-            shown.iter().map(|f| f.msg_type.as_str()).collect::<Vec<_>>()
+            note.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
+            "told the moment it was called, while its turn went on: {} then {}",
+            told.timestamp,
+            note.timestamp
         );
     })
     .await;

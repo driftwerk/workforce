@@ -97,6 +97,7 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         source: None,
         carries: 0,
         carry_at: None,
+        replied_at: None,
         created_at: now,
         updated_at: now,
         done_at: None,

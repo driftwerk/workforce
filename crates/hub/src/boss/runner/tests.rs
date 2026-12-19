@@ -195,7 +195,7 @@ impl Hands for Fake {
         Ok(())
     }
 
-    async fn run(&self, _: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
+    async fn run(&self, _: &Conversation, input: &str, _: &Arc<BossTurn>, work: Work) -> Ended {
         self.works.lock().push(work);
         self.inputs.lock().push(input.to_string());
         let gate = self.gate.notified();

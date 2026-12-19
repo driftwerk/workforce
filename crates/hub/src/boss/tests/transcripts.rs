@@ -77,6 +77,7 @@ async fn conversing_on_claude(
             source: None,
             carries: 0,
             carry_at: None,
+            replied_at: None,
             created_at: now,
             updated_at: now,
             done_at: None,

@@ -83,8 +83,7 @@ impl Delivered {
 /// person now.
 const UNSENT: &str = "unsent";
 
-/// A tool's answer that `said` nothing new was put before the person now,
-/// as [`went_unsent`] knows it.
+/// A tool's answer that `said` nothing new was put before the person now.
 pub(crate) fn unsent_answer(said: String) -> Value {
     serde_json::json!({ UNSENT: said })
 }
@@ -92,6 +91,7 @@ pub(crate) fn unsent_answer(said: String) -> Value {
 /// Whether `output`, a tool's answer, says nothing new was put before the
 /// person now: held for the roundup, kept for when they ask, or asked
 /// already.
+#[cfg(test)]
 pub(crate) fn went_unsent(output: &Value) -> bool {
     output.get(UNSENT).is_some()
 }
