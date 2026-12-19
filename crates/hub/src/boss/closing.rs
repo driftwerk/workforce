@@ -612,7 +612,7 @@ fn acts(tool: &str, input: &serde_json::Value) -> bool {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use workforce_agent::runner::InjectedUserMessage;
     use workforce_common::channels::desk::DeskMark;
