@@ -767,3 +767,33 @@ async fn going_on_in_one_conversation_lifts_its_whole_family() {
     }
     assert_eq!(install.told.said().len(), 2, "{:?}", install.told.said());
 }
+
+#[tokio::test]
+async fn a_channel_running_alone_past_the_limit_holds_its_family_and_main_says_so_once() {
+    let install = Install::new(memory(), Some((95.0, Some(false))));
+    let (a, limits) = install.replica();
+    let main = install.conversation().await;
+    let child = |row: &'static str| {
+        let (store, main) = (Arc::clone(&install.store), main.clone());
+        async move {
+            store
+                .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), row)
+                .await
+                .unwrap()
+        }
+    };
+    let (billing, invoices) = (child("row-1").await, child("row-2").await);
+    read(&a, 96.0);
+
+    assert_eq!(limits.before_round(&billing).await.unwrap(), Round::Held);
+    assert_eq!(limits.before_round(&invoices).await.unwrap(), Round::Held);
+    for c in [main.id, billing.id, invoices.id] {
+        assert_eq!(
+            install.now(c).await.pause.map(|p| p.why),
+            Some(PauseWhy::Limit),
+            "the family is held"
+        );
+    }
+    assert_eq!(install.told.said().len(), 1, "{:?}", install.told.said());
+    assert_eq!(install.told.cards.lock().len(), 1, "one card, main's");
+}
