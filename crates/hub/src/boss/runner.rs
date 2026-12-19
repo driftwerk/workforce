@@ -668,7 +668,7 @@ impl Runner {
         match (closing, reply) {
             (Closing::Told, Some(reply)) => self.hands.told(c, reply).await,
             (Closing::Told, None) => {
-                tracing::warn!(conversation = %c.id, "a boss turn's answer to the person wasn't found in its DM");
+                tracing::warn!(conversation = %c.id, "a boss turn's answer to the person wasn't found in its session");
             }
             (Closing::Note | Closing::Unsaid, _) => {}
         }

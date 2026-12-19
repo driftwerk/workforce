@@ -26,10 +26,9 @@ mod tests;
 use std::sync::{Arc, OnceLock};
 
 use eyre::{eyre, Result};
-use serde_json::json;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskCard, DeskPlace, DeskTarget};
-use workforce_common::session::{Session, BOSS_KEY};
+use workforce_common::session::Session;
 use workforce_identity::remote_mcp_token::DeskLink;
 
 use super::deliver::{Delivered, Word};
@@ -108,17 +107,7 @@ pub(crate) async fn ensure(
     let opened = crate::boss_links::conversation::ensure_for(state, person, link, false)
         .await
         .map_err(|(_, why)| eyre!("{why}"))?;
-    let mark = json!({
-        "agent": key.agent,
-        "person": key.person,
-        "scope": key.scope,
-        "runtime": "conversation",
-    });
-    service.sessions.merge_metadata(
-        &opened.session_id,
-        serde_json::Map::from_iter([(BOSS_KEY.to_string(), mark)]),
-        &[],
-    )?;
+    super::conversation::mark(service.sessions.as_ref(), &opened.session_id, &key)?;
     let c = bosses
         .store
         .ensure(opened.session_id.parse()?, &key)

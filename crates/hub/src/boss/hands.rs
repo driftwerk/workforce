@@ -741,7 +741,9 @@ impl Drop for Own {
 
 /// One turn of `c` on `input` in its session, its progress shown where its
 /// person sees the conversation. Unrun when `c` was paused before it went
-/// live: a stop made since finds it live, to cut it, or this sees it.
+/// live: a stop made since finds it live, to cut it, or this sees it. A
+/// child's session is marked its boss conversation first, as one opened
+/// before children were marked isn't.
 async fn attempt(
     turns: &Turns,
     service: &Arc<AgentService>,
@@ -762,6 +764,9 @@ async fn attempt(
         .is_none_or(|now| now.pause.is_some())
     {
         return Ok(Ended::Unrun);
+    }
+    if c.child.is_some() {
+        super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
     let person = c.key.person.as_str();
