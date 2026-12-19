@@ -1527,7 +1527,7 @@ impl BossStore for MemoryBossStore {
                     && n.recorded_at > since
                     && n.recorded_at <= until
             })
-            .map(|n| n.clone())
+            .cloned()
             .collect())
     }
 

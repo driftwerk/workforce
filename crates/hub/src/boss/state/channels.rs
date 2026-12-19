@@ -112,11 +112,11 @@ async fn reached(r: &Routes, h: &HeaderMap, q: &Asked, agent: &str) -> Result<Re
 impl Reached {
     /// The one main conversation asked of: refused when there is none, or
     /// more than one and no scope said which.
-    fn main(&self) -> Result<&Conversation, Response> {
+    fn main(&self) -> Result<&Conversation, (StatusCode, &'static str)> {
         match self.mains.as_slice() {
             [main] => Ok(main),
-            [] => Err(refusal(StatusCode::NOT_FOUND, "no_conversations")),
-            _ => Err(refusal(StatusCode::BAD_REQUEST, "say_scope")),
+            [] => Err((StatusCode::NOT_FOUND, "no_conversations")),
+            _ => Err((StatusCode::BAD_REQUEST, "say_scope")),
         }
     }
 
@@ -259,7 +259,7 @@ pub(super) async fn open(
     };
     let main = match found.main() {
         Ok(main) => main.clone(),
-        Err(refused) => return refused,
+        Err((status, error)) => return refusal(status, error),
     };
     let Some(base) =
         boss_of(&r, &found.person, &agent, q.scope.as_deref()).map(|b| b.cadence(&r.state))
