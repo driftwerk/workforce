@@ -793,12 +793,26 @@ pub struct DeskMark {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     /// A row of a boss's main DM that points to what one of its work
-    /// channels said or needs: the channel's conversation, opened by it.
+    /// channels said or needs, opened by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub points_to: Option<String>,
+    pub pointer: Option<DeskPointer>,
+    /// A row of a boss's main DM the person's words moved from into one of
+    /// its work channels: the channel's conversation, the row now a line
+    /// pointing there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<String>,
     /// What an agent's `notify` pops up, as it sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification: Option<DeskNotification>,
+}
+
+/// Where a row of a boss's main DM points: the work channel's
+/// conversation, and how many of its updates the row stands for, folded
+/// into it one after another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskPointer {
+    pub conversation: String,
+    pub updates: u32,
 }
 
 /// A notification an agent sent the person with `notify`: plain text, its

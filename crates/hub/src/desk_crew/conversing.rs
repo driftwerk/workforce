@@ -31,6 +31,7 @@ use super::read_only::read_only_in;
 use super::refusal::{Refusal, Refused};
 use super::tools::{Bound, CrewTool, Prepared};
 use super::CrewHub;
+use crate::boss::channels::{Event, Said};
 use crate::boss::deliver::{self, Word};
 use crate::boss::roundup::Asked;
 use crate::boss::runner::Hands;
@@ -928,19 +929,15 @@ impl CrewHub {
             Some(_) => "Told the person, in their thread.",
             None => "Told the person.",
         };
-        if matches!(kind, Some(EventKind::Problem | EventKind::Finished)) {
+        if let Some(kind @ (EventKind::Problem | EventKind::Finished)) = kind {
             let key = format!("{}:{kind:?}", c.latest_turn());
-            if let Err(e) = crate::boss::channels::tell_main(
-                bosses,
-                c,
-                crate::boss::channels::Event::Told,
-                &key,
+            let said = Said {
+                event: Event::Told,
+                key: &key,
                 text,
-            )
-            .await
-            {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main wasn't told what its channel told the person");
-            }
+                saying: Saying::Report(kind),
+            };
+            self.told_main(c, &said).await;
         }
         let slack = slack::post(self, c, slack::Post::Text(text)).await;
         let said = slack::said_with(told, slack);
@@ -1185,20 +1182,56 @@ impl CrewHub {
     }
 
     /// Keeps that the conversation whose turn this is asked the person
-    /// `question`, the Desk item `item`, so their answer goes back to it.
+    /// `question`, the Desk item `item`, so their answer goes back to it;
+    /// a channel's main is told.
     pub(crate) async fn asked_in_turn(&self, item: Uuid, question: &str) {
         let Some(bosses) = self.state.boss.as_ref() else {
             return;
         };
         let store = bosses.store.as_ref();
-        let kept = async {
-            match crate::boss::this_turns(store).await? {
-                Some(c) => crate::boss::channels::asked(bosses, &c, item, question).await,
-                None => Ok(()),
+        let asking = match crate::boss::this_turns(store).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(%item, error = %format!("{e:#}"), "who asked the person wasn't read: their answer goes to main");
+                return;
             }
         };
-        if let Err(e) = kept.await {
+        if let Err(e) = crate::boss::channels::asked(store, &asking, item).await {
             tracing::warn!(%item, error = %format!("{e:#}"), "who asked the person wasn't kept: their answer goes to main");
+        }
+        let key = item.to_string();
+        let said = Said {
+            event: Event::Needs,
+            key: &key,
+            text: question,
+            saying: Saying::NeedsYou,
+        };
+        self.told_main(&asking, &said).await;
+    }
+
+    /// Tells the main of `c`, when it is a channel, what it just `said` to
+    /// the person, and points main's DM to it as the person's settings let
+    /// it (DW-927 §6).
+    async fn told_main(&self, c: &Conversation, said: &Said<'_>) {
+        let Some(bosses) = self.state.boss.as_ref() else {
+            return;
+        };
+        if c.child.is_none() {
+            return;
+        }
+        let store = bosses.store.as_ref();
+        let told = async {
+            crate::boss::channels::tell_main(bosses, c, said.event, said.key, said.text).await?;
+            let Some((service, o)) = self.overseer_named(&c.key.agent) else {
+                return Ok(());
+            };
+            let cadence = crate::boss::updates::of(store, c, o.updates.cadence).await;
+            let now = (chrono::Utc::now(), self.desk().timezone());
+            crate::boss::channels::point(store, (&service).into(), c, said, &cadence, now).await
+        };
+        if let Err(e) = told.await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main wasn't told what its channel said to the person");
         }
     }
 

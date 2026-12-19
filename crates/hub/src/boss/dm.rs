@@ -8,7 +8,9 @@ use eyre::{eyre, Result};
 use unicode_properties::UnicodeEmoji;
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
-use workforce_common::channels::desk::{dm_thread_channel, DeliveryKind, DeskMark, Weight};
+use workforce_common::channels::desk::{
+    dm_thread_channel, DeliveryKind, DeskMark, DeskPointer, Weight,
+};
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
 };
@@ -91,7 +93,7 @@ pub(crate) fn show(
 ) -> Result<()> {
     given
         .iter()
-        .filter(|n| n.notice.kind != NoticeKind::Person)
+        .filter(|n| n.notice.kind != NoticeKind::Person && !pointed(n))
         .try_for_each(|n| keep_once(sessions, conversation, &row(conversation, n)).map(drop))
 }
 
@@ -112,10 +114,8 @@ pub(crate) fn weight(n: &Notice) -> Weight {
 
 /// Notice `n`'s row in conversation `conversation`: its whole text as the
 /// person reads it, marked a notice of its kind, never the model's history
-/// and never for the person's attention. One pointing to a channel is left
-/// unweighed, so no working-notes setting hides it.
+/// and never for the person's attention; one of a channel's points to it.
 fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
-    let points = points_to(n);
     let text = workforce_common::redact::redact_secrets(
         &workforce_agent::security::external_content::unfenced(&n.notice.text),
     );
@@ -128,8 +128,8 @@ fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
             delivery: Some(DeliveryKind::Notice),
             noticed: true,
             notice: Some(n.notice.kind.as_str().to_string()),
-            weight: points.is_none().then(|| weight(n)),
-            points_to: points,
+            weight: Some(weight(n)),
+            pointer: pointer(n),
             ..DeskMark::default()
         }),
         ..SessionMessage::user("", None, None, None)
@@ -137,13 +137,23 @@ fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
 }
 
 /// The channel a notice of main's from one of its channels points to.
-fn points_to(n: &Notice) -> Option<String> {
+fn pointer(n: &Notice) -> Option<DeskPointer> {
     n.notice
         .about
         .as_deref()
         .filter(|_| n.notice.kind == NoticeKind::Channel)
         .and_then(super::channels::about_channel)
-        .map(str::to_string)
+        .map(|channel| DeskPointer {
+            conversation: channel.to_string(),
+            updates: 1,
+        })
+}
+
+/// Whether notice `n` is what a channel told or asked the person, which
+/// main's DM shows by a line of its own ([`super::channels::point`]).
+fn pointed(n: &Notice) -> bool {
+    n.notice.kind == NoticeKind::Channel
+        && super::channels::event_of(&n.notice.dedupe).is_some_and(super::channels::pointed)
 }
 
 /// Whether `text` is one emoji, as a reaction is: one character as it is

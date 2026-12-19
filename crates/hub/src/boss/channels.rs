@@ -76,18 +76,11 @@ pub(crate) fn ask_key(item: Uuid) -> String {
     format!("ask:{item}")
 }
 
-/// Keeps that `c` asked the person `question`, the Desk item `item`, when
-/// it is a child, and tells main: an answer to one of main's needs nothing
-/// kept.
-pub(crate) async fn asked(
-    bosses: &Bosses,
-    c: &Conversation,
-    item: Uuid,
-    question: &str,
-) -> Result<()> {
+/// Keeps that `c` asked the person the Desk item `item`, when it is a
+/// child: an answer to one of main's needs nothing kept.
+pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -> Result<()> {
     if c.child.is_some() {
-        bosses.store.charge(&ask_key(item), c.id, c.root()).await?;
-        tell_main(bosses, c, Event::Needs, &item.to_string(), question).await?;
+        store.charge(&ask_key(item), c.id, c.root()).await?;
     }
     Ok(())
 }
@@ -326,14 +319,18 @@ impl Event {
     }
 }
 
-/// How much a `channel` notice known by `dedupe` matters in main's DM: as
-/// the event it tells of does; important when it tells of none.
-pub(crate) fn weight(dedupe: &str) -> Weight {
+/// The event a `channel` notice known by `dedupe` tells of, if one.
+pub(crate) fn event_of(dedupe: &str) -> Option<Event> {
     dedupe
         .strip_prefix("channel:")
         .and_then(|rest| rest.split(':').nth(1))
         .and_then(|event| Event::parse(event).ok())
-        .map_or(Weight::Important, Event::weight)
+}
+
+/// How much a `channel` notice known by `dedupe` matters in main's DM: as
+/// the event it tells of does; important when it tells of none.
+pub(crate) fn weight(dedupe: &str) -> Weight {
+    event_of(dedupe).map_or(Weight::Important, Event::weight)
 }
 
 /// Tells `child`'s main `event`, once for `key`, with what of `text` it
@@ -606,8 +603,12 @@ fn told(title: Option<&str>) -> String {
     format!("You are {place}; your main conversation and the person's other channels go on at the same time. What spans other work belongs to main: tell it with crew.channel tell.")
 }
 
+mod moving;
+mod pointer;
 #[cfg(test)]
 mod tests;
 mod tool;
 
+pub(crate) use moving::{card_key as move_card_key, card_of as move_card_of, moved, KEEP, MOVE};
+pub(crate) use pointer::{point, pointed, roundup_lines, Said};
 pub(crate) use tool::{ChannelTool, NAME};

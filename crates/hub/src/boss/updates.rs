@@ -65,11 +65,11 @@ impl Kept<'_> {
     }
 }
 
-/// `c`'s person's settings: their own row, when they have one, laid over
-/// `base`, its boss's. A row that can't be read, or no longer reads as
+/// `c`'s person's settings: their own row, kept by `c`'s main for its
+/// family, when they have one, laid over `base`, its boss's. A row that can't be read, or no longer reads as
 /// settings, is passed over for its boss's, and said.
 pub(crate) async fn of(store: &dyn BossStore, c: &Conversation, base: Cadence) -> Cadence {
-    let row = match store.update_settings(c.id).await {
+    let row = match store.update_settings(c.root()).await {
         Ok(row) => row,
         Err(e) => {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's update settings couldn't be read: their boss's are used");
@@ -151,7 +151,7 @@ pub(crate) async fn set(
                 .await
                 .map_err(NotSet::Refused)?;
             if let Some(c) = c {
-                if let Err(e) = store.drop_update_settings(c.id).await {
+                if let Err(e) = store.drop_update_settings(c.root()).await {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a row of update settings left from before couldn't be dropped");
                 }
             }
@@ -192,7 +192,7 @@ async fn kept_over(
     };
     for _ in 0..TRIES {
         let was = store
-            .update_settings(c.id)
+            .update_settings(c.root())
             .await
             .map_err(unread)?
             .map(|row| row.settings);
@@ -202,7 +202,7 @@ async fn kept_over(
             .and_then(|keys| base.laid(&keys))
             .map_err(|why| NotSet::Refused(format!("Not changed: {why}")))?;
         let set = store
-            .set_update_settings(c.id, was.as_ref(), &settings, by)
+            .set_update_settings(c.root(), was.as_ref(), &settings, by)
             .await
             .map_err(unread)?;
         if set.is_some() {

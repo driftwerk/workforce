@@ -49,7 +49,12 @@
 //! `"ask"`), and where else what comes right away goes (`also_to`: any of
 //! `"desk"`, `"slack"`, `"iphone"`), and which of its working notes the
 //! person sees in its chat (`working_notes`: `"off"`, `"important"` or
-//! `"all"`). Unsaid, it is the Balanced preset ([`Cadence::preset`]); the
+//! `"all"`). What main's DM shows of what the boss's work channels told or
+//! asked the person (`pointers`: `"line"` for a line each, `"needs"` for
+//! only what needs them, or `"off"`), and what the boss does with the
+//! person's words in main about one channel's work (`move`: `"propose"` to
+//! offer moving them there, `"auto"` to move them, `"never"`). Unsaid, it
+//! is the Balanced preset ([`Cadence::preset`]); the
 //! boss may change these itself on the person's word, as they are how it
 //! talks to them, not its limits.
 //!
@@ -649,6 +654,66 @@ impl WorkingNotes {
     }
 }
 
+/// What a boss's main DM shows of what its work channels told or asked the
+/// person: a line pointing to the channel for each, only for what needs
+/// them, or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pointers {
+    Line,
+    Needs,
+    Off,
+}
+
+impl Pointers {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Line => "line",
+            Self::Needs => "needs",
+            Self::Off => "off",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "line" => Some(Self::Line),
+            "needs" => Some(Self::Needs),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// What a boss does with the person's words in main that are about one of
+/// its work channels' work: offers to move them there, moves them, or
+/// keeps them in main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Moves {
+    Propose,
+    Auto,
+    Never,
+}
+
+impl Moves {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Propose => "propose",
+            Self::Auto => "auto",
+            Self::Never => "never",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "propose" => Some(Self::Propose),
+            "auto" => Some(Self::Auto),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
 /// When and how the boss tells the person what happened
 /// (`[oversight.updates]`'s cadence keys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -675,14 +740,17 @@ pub struct Cadence {
     pub decisions: Decided,
     pub also_to: AlsoTo,
     pub working_notes: WorkingNotes,
+    pub pointers: Pointers,
+    /// `move` as `[oversight.updates]` says it.
+    pub moves: Moves,
 }
 
 /// The presets, by name, as the card offers them.
 pub const PRESETS: [&str; 4] = ["as_it_happens", "balanced", "roundups_only", "very_quiet"];
 
-/// What a preset sets: the six rows ([`Cadence::rows`]), the roundup and
-/// the working notes.
-type Shape = ([Route; 6], RoundupEvery, WorkingNotes);
+/// What a preset sets: the six rows ([`Cadence::rows`]), the roundup, the
+/// working notes and the channels' pointers.
+type Shape = ([Route; 6], RoundupEvery, WorkingNotes, Pointers);
 
 const BALANCED: Shape = (
     [
@@ -695,6 +763,7 @@ const BALANCED: Shape = (
     ],
     RoundupEvery::Minutes(60),
     WorkingNotes::Important,
+    Pointers::Line,
 );
 
 /// The shape of the preset `name`, if one.
@@ -705,17 +774,20 @@ fn shape(name: &str) -> Option<Shape> {
             [Now, Now, Now, Now, Ask, Now],
             RoundupEvery::Never,
             WorkingNotes::Important,
+            Pointers::Line,
         )),
         "balanced" => Some(BALANCED),
         "roundups_only" => Some((
             [Now, Later, Later, Later, Ask, Now],
             RoundupEvery::Minutes(60),
             WorkingNotes::Important,
+            Pointers::Line,
         )),
         "very_quiet" => Some((
             [Later, Later, Later, Ask, Ask, Later],
             RoundupEvery::Minutes(120),
             WorkingNotes::Off,
+            Pointers::Needs,
         )),
         _ => None,
     }
@@ -740,7 +812,7 @@ impl Cadence {
     ];
 
     /// Every cadence key of `[oversight.updates]`.
-    pub const KEYS: [&'static str; 12] = [
+    pub const KEYS: [&'static str; 14] = [
         "needs_you",
         "problems",
         "finished",
@@ -753,6 +825,8 @@ impl Cadence {
         "decisions",
         "also_to",
         "working_notes",
+        "pointers",
+        "move",
     ];
 
     /// The preset `name` ([`PRESETS`]): As it happens (all but routine at
@@ -761,13 +835,14 @@ impl Cadence {
     /// Roundups only (all in the roundup; needs-you and the boss stopping
     /// still at once) or Very quiet (nothing at once: what is worth hearing
     /// in a roundup every two hours, progress and routine only on asking,
-    /// no working notes). Each sets the six rows, the roundup and the
-    /// working notes; the rest is the default's.
+    /// no working notes, and channels' lines in main only for what needs
+    /// the person). Each sets the six rows, the roundup, the working notes
+    /// and the pointers; the rest is the default's.
     pub fn preset(name: &str) -> Option<Self> {
         shape(name).map(Self::shaped)
     }
 
-    fn shaped((rows, roundup, working_notes): Shape) -> Self {
+    fn shaped((rows, roundup, working_notes, pointers): Shape) -> Self {
         let [needs_you, problems, finished, progress, routine, stopped] = rows;
         Self {
             needs_you,
@@ -786,6 +861,8 @@ impl Cadence {
                 iphone: false,
             },
             working_notes,
+            pointers,
+            moves: Moves::Propose,
         }
     }
 
@@ -801,10 +878,10 @@ impl Cadence {
         ]
     }
 
-    /// The preset its rows, roundup and working notes are, if one: any
-    /// other is Custom.
+    /// The preset its rows, roundup, working notes and pointers are, if
+    /// one: any other is Custom.
     pub fn preset_name(&self) -> Option<&'static str> {
-        let mine = (self.rows(), self.roundup, self.working_notes);
+        let mine = (self.rows(), self.roundup, self.working_notes, self.pointers);
         PRESETS.into_iter().find(|p| shape(p) == Some(mine))
     }
 
@@ -831,6 +908,7 @@ impl Cadence {
                 ("quiet_needs_you".into(), Value::from(self.quiet_needs_you)),
                 ("decisions".into(), Value::from(self.decisions.as_str())),
                 ("also_to".into(), Value::Array(also_to)),
+                ("move".into(), Value::from(self.moves.as_str())),
             ])
             .collect()
     }
@@ -852,6 +930,7 @@ impl Cadence {
             .chain([
                 ("roundup", self.roundup.as_str()),
                 ("working_notes", self.working_notes.as_str()),
+                ("pointers", self.pointers.as_str()),
             ])
     }
 }
@@ -995,6 +1074,22 @@ fn table<'a>(value: Option<&'a Value>, what: &str) -> Result<Option<&'a Table>, 
         Some(_) => Err(format!(
             "The settings for {what} need to be a group of settings."
         )),
+    }
+}
+
+/// The choice `key` of `t` says, read by `parse`; `default` unsaid, and
+/// `wrong` when it is no choice.
+fn chosen<T>(
+    t: Option<&Table>,
+    key: &str,
+    default: T,
+    parse: fn(&str) -> Option<T>,
+    wrong: &str,
+) -> Result<T, String> {
+    match t.and_then(|t| t.get(key)) {
+        None => Ok(default),
+        Some(Value::String(s)) => parse(s).ok_or_else(|| wrong.to_string()),
+        Some(_) => Err(wrong.to_string()),
     }
 }
 
@@ -1149,11 +1244,27 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
     };
     let notes_wrong =
         "Which of its working notes you see must be none, the important ones, or all.";
-    let working_notes = match t.and_then(|t| t.get("working_notes")) {
-        None => d.working_notes,
-        Some(Value::String(s)) => WorkingNotes::parse(s).ok_or(notes_wrong)?,
-        Some(_) => return Err(notes_wrong.into()),
-    };
+    let working_notes = chosen(
+        t,
+        "working_notes",
+        d.working_notes,
+        WorkingNotes::parse,
+        notes_wrong,
+    )?;
+    let pointers = chosen(
+        t,
+        "pointers",
+        d.pointers,
+        Pointers::parse,
+        "What main shows of its channels must be a line for each update, only what needs you, or nothing.",
+    )?;
+    let moves = chosen(
+        t,
+        "move",
+        d.moves,
+        Moves::parse,
+        "What happens to your words in main about a channel's work must be an offer to move them, moving them, or never.",
+    )?;
     let c = Cadence {
         needs_you: needs_you?,
         problems: problems?,
@@ -1172,6 +1283,8 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
         decisions,
         also_to,
         working_notes,
+        pointers,
+        moves,
     };
     // A row kept for the roundup, with no roundups, would never be told.
     if c.roundup == RoundupEvery::Never {
