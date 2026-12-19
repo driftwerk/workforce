@@ -115,7 +115,10 @@ async fn a_share_whose_token_ended_says_so_until_it_goes_and_one_with_no_link_as
             .await
             .unwrap()
             .expect("dee's link names another hub");
-        assert!(!astray.relink, "a fresh link can't mend a link at another address");
+        assert!(
+            !astray.relink,
+            "a fresh link can't mend a link at another address"
+        );
         assert_eq!(
             store.knows_stuck("elsewhere/cy").await.unwrap(),
             None,
