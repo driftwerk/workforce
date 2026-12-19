@@ -1602,11 +1602,13 @@ async fn ws_handler(
     let declared = query.desk == Some(1)
         && (workforce_common::channels::is_desk_conversation(&anchor_channel)
             || workforce_common::channels::is_desk_boss_channel(&anchor_channel));
-    let card = declared && query.card == Some(1);
-    let resync = declared && query.resync == Some(1);
-    let shows_channels = declared
-        && query.channels == Some(1)
-        && anchor_channel == workforce_common::channels::DESK_CHANNEL;
+    let shown = DeskShows {
+        card: declared && query.card == Some(1),
+        resync: declared && query.resync == Some(1),
+        channels: declared
+            && query.channels == Some(1)
+            && anchor_channel == workforce_common::channels::DESK_CHANNEL,
+    };
     let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
     let token = ws_token(&headers, query.token.as_deref());
     let (caller, slot) = match crate::socket_limits::admit(&state, "/ws", origin, &token).await {
@@ -1647,9 +1649,7 @@ async fn ws_handler(
                 rich,
                 accept,
                 declared,
-                card,
-                resync,
-                shows_channels,
+                shown,
                 agent_id,
                 caller,
             )
@@ -2618,6 +2618,16 @@ mod resync_tests {
     }
 }
 
+/// What a declared Desk connection says it shows, each with `desk`: a live
+/// turn's card, a catch-up in place (`resync`) and, on a person's DM, a
+/// boss's work channels.
+#[derive(Clone, Copy)]
+struct DeskShows {
+    card: bool,
+    resync: bool,
+    channels: bool,
+}
+
 /// Handle an authenticated WebSocket connection.
 async fn handle_ws(
     socket: WebSocket,
@@ -2626,12 +2636,15 @@ async fn handle_ws(
     rich: workforce_common::rich::RichFeatures,
     accept: workforce_gateway_client::protocol::MediaAccept,
     declared: bool,
-    card: bool,
-    resync: bool,
-    shows_channels: bool,
+    shown: DeskShows,
     agent_id: Option<String>,
     caller: WsCaller,
 ) {
+    let DeskShows {
+        card,
+        resync,
+        channels: shows_channels,
+    } = shown;
     let WsCaller {
         device_id,
         scopes: device_scopes,
