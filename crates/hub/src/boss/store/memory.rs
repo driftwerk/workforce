@@ -1133,7 +1133,7 @@ impl BossStore for MemoryBossStore {
         }) else {
             return Ok(None);
         };
-        if item.conversation != notice.conversation {
+        if item.acting() != notice.conversation {
             return Err(eyre!("work item {id}'s notice is for another conversation"));
         }
         let seq = rows.record(notice)?;
@@ -1191,7 +1191,7 @@ impl BossStore for MemoryBossStore {
         let Some(item) = rows.items.get(&id).filter(|i| i.carry_at == Some(carry_at)) else {
             return Ok(None);
         };
-        if notice.is_some_and(|n| n.conversation != item.conversation) {
+        if notice.is_some_and(|n| n.conversation != item.acting()) {
             return Err(eyre!("work item {id}'s notice is for another conversation"));
         }
         let seq = notice.map(|n| rows.record(n)).transpose()?.flatten();

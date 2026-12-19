@@ -5,7 +5,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{InMemorySessionStore, SessionMessage};
 
 use super::*;
-use crate::boss::store::{Holder, ItemKind, MemoryBossStore, NoticeState};
+use crate::boss::store::{Holder, ItemKind, ItemState, MemoryBossStore, Notice, NoticeState};
 use crate::boss::BossKey;
 
 async fn main_of(bosses: &Bosses, sessions: &dyn SessionStore) -> Conversation {
@@ -100,6 +100,19 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         (NoticeKind::Channel, NoticeState::Pending)
     );
     assert_eq!(told[0].notice.about, Some(about(channel.id)));
+    assert_eq!(
+        crate::boss::dm::weight(&told[0]),
+        Weight::Routine,
+        "its opening is routine"
+    );
+    let index = index(store, &main).await.unwrap().unwrap();
+    assert!(
+        index.contains(&format!(
+            "- #Billing export (conversation {}): 1 new for it",
+            channel.id
+        )),
+        "{index}"
+    );
 }
 
 #[tokio::test]
@@ -161,6 +174,9 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
         1,
         "briefed once"
     );
+    let listed = index(bosses.store.as_ref(), &main).await.unwrap().unwrap();
+    assert!(listed.contains("- a thread of your DM"), "{listed}");
+    assert_eq!(index(bosses.store.as_ref(), &thread).await.unwrap(), None);
 }
 
 #[test]
@@ -321,16 +337,227 @@ async fn what_a_child_acts_on_or_asked_is_told_to_it_and_the_rest_to_main() {
     assert_eq!(acting(vec!["card:1".into()]).await, main.id);
 
     let ask = Uuid::new_v4();
-    asked(store, &main, ask).await.unwrap();
+    asked(&bosses, &main, ask, "Ship it?").await.unwrap();
     assert_eq!(
         acting(vec![ask_key(ask)]).await,
         main.id,
         "main's own asks are main's"
     );
-    asked(store, &thread, ask).await.unwrap();
+    asked(&bosses, &thread, ask, "Ship it?").await.unwrap();
     assert_eq!(
         acting(vec![ask_key(ask), format!("session:{session}")]).await,
         thread.id,
         "the answer goes to the one that asked, before what it is about"
+    );
+
+    let routed = routed(
+        store,
+        NewNotice {
+            conversation: main.id,
+            kind: NoticeKind::TurnEnd,
+            source: "desk".into(),
+            about: Some(format!("session:{session}")),
+            dedupe: "t1".into(),
+            text: "It finished.".into(),
+            at: now,
+        },
+    )
+    .await;
+    assert_eq!(routed.conversation, channel.id);
+}
+
+#[tokio::test]
+async fn what_main_must_act_on_wakes_it_once_and_closed_work_marks_its_channel_done() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&WorkItem {
+            title: "Billing export".into(),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+
+    let important = async || -> Vec<Notice> {
+        store
+            .pending(main.id, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| crate::boss::dm::weight(n) == Weight::Important)
+            .collect()
+    };
+    tell_main(&bosses, &main, Event::Needs, "a", "Ship it?")
+        .await
+        .unwrap();
+    assert!(important().await.is_empty(), "main tells itself nothing");
+    for _ in 0..2 {
+        tell_main(
+            &bosses,
+            &channel,
+            Event::Needs,
+            "a",
+            "Ship it?\nIt is ready.",
+        )
+        .await
+        .unwrap();
+    }
+    let told = important().await;
+    assert_eq!(told.len(), 1, "told once");
+    assert_eq!(
+        (
+            told[0].notice.kind,
+            told[0].state,
+            told[0].notice.about.clone()
+        ),
+        (
+            NoticeKind::Channel,
+            NoticeState::Pending,
+            Some(about(channel.id))
+        )
+    );
+    assert!(
+        told[0]
+            .notice
+            .text
+            .starts_with("#Billing export, beside you, asked the person:"),
+        "{}",
+        told[0].notice.text
+    );
+    assert!(
+        !told[0].notice.text.contains("It is ready."),
+        "its first line"
+    );
+
+    settle(&bosses, &channel).await.unwrap();
+    assert_eq!(
+        store.children(main.id, false).await.unwrap()[0]
+            .child
+            .as_ref()
+            .map(|c| c.state),
+        Some(ChannelState::Open),
+        "open while its work is"
+    );
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..store.item(goal.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+    settle(&bosses, &channel).await.unwrap();
+    let done = store.conversation(channel.id).await.unwrap().unwrap();
+    assert_eq!(done.child.map(|c| c.state), Some(ChannelState::Done));
+    assert!(
+        store
+            .pending(main.id, 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|n| n.notice.text.contains("closed its work")),
+        "main told its work closed"
+    );
+}
+
+#[tokio::test]
+async fn a_thread_never_tells_or_wakes_main() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    let mut kicks = bosses.bus.kicks().await.unwrap();
+
+    let ask = Uuid::new_v4();
+    asked(&bosses, &thread, ask, "Ship it?").await.unwrap();
+    for event in [Event::Told, Event::Failing] {
+        tell_main(&bosses, &thread, event, "t", "It broke.")
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        acting_on(store, main.id, &[ask_key(ask).as_str()])
+            .await
+            .unwrap(),
+        thread.id,
+        "its answer still goes to it"
+    );
+    assert_eq!(store.pending(main.id, 10).await.unwrap(), Vec::new());
+    assert_eq!(
+        futures::FutureExt::now_or_never(futures::StreamExt::next(&mut kicks)),
+        None,
+        "main isn't woken"
+    );
+}
+
+#[tokio::test]
+async fn a_closed_channel_hands_its_work_back_and_its_notices_go_to_main() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let session = Uuid::new_v4();
+    let started = Uuid::new_v4();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&WorkItem {
+            title: "Billing export".into(),
+            holder: Holder::Session(session),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    store
+        .charge(&started.to_string(), channel.id, main.id)
+        .await
+        .unwrap();
+    let acting = async |session: Uuid| {
+        acting_on(store, main.id, &[format!("session:{session}").as_str()])
+            .await
+            .unwrap()
+    };
+    assert_eq!(acting(started).await, channel.id);
+
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..store.item(goal.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+    settle(&bosses, &main).await.unwrap();
+
+    assert_eq!(store.item(goal.id).await.unwrap().unwrap().held_by, None);
+    assert_eq!(
+        store
+            .charged_to(&session.to_string())
+            .await
+            .unwrap()
+            .map(|c| c.conversation),
+        Some(main.id),
+        "its work's session is main's again"
+    );
+    assert_eq!(
+        acting(started).await,
+        main.id,
+        "what a done channel was charged with is told to main"
+    );
+    assert!(
+        store
+            .pending(main.id, 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|n| !n.notice.text.contains("closed its work")),
+        "main closed it itself"
     );
 }

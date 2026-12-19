@@ -96,11 +96,13 @@ pub(crate) fn show(
 }
 
 /// How much notice `n`'s row matters: as its kind does, but a watch that
-/// ended as it was waited for is routine, and the line saying once that
-/// the boss now follows the person's update settings is for them to see.
+/// ended as it was waited for is routine, a channel's as what it tells of
+/// ([`super::channels::weight`]), and the line saying once that the boss
+/// now follows the person's update settings is for them to see.
 pub(crate) fn weight(n: &Notice) -> Weight {
     match (n.notice.kind, n.ended_well) {
         (NoticeKind::WatchEnd, Some(true)) => Weight::Routine,
+        (NoticeKind::Channel, _) => super::channels::weight(&n.notice.dedupe),
         (NoticeKind::Preference, _) if n.notice.dedupe == super::updates::FOLLOWING => {
             Weight::Important
         }

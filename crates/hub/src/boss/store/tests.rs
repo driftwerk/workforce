@@ -2367,6 +2367,37 @@ pub(super) async fn charges(store: &dyn BossStore) {
         "work under another is acted on where its parent is"
     );
 
+    let due_at = Utc::now() - chrono::Duration::minutes(1);
+    let due = store
+        .add_item(&WorkItem {
+            held_by: Some(channel.id),
+            due_at: Some(due_at),
+            ..item(main.id, "Due in the channel", 3)
+        })
+        .await
+        .unwrap();
+    let told = crate::boss::work::due_notice(&due, due_at);
+    assert_eq!(told.conversation, channel.id, "due where it is acted on");
+    assert!(
+        store
+            .fire_due(
+                due.id,
+                due_at,
+                &NewNotice {
+                    conversation: main.id,
+                    ..told.clone()
+                }
+            )
+            .await
+            .is_err(),
+        "never told to another conversation"
+    );
+    assert!(store
+        .fire_due(due.id, due_at, &told)
+        .await
+        .unwrap()
+        .is_some());
+
     assert!(store.hand(goal.id, main.id).await.unwrap());
     assert_eq!(held_by(store, goal.id).await, None);
     assert_eq!(held_by(store, task.id).await, None);
