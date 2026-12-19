@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_common::oversight::Cadence;
+use workforce_common::oversight::{Cadence, CHANNELS_PARALLEL};
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
@@ -64,9 +64,10 @@ pub(crate) trait Hands: Send + Sync {
     async fn look(&self);
     /// Whether `c`'s boss runs it as one conversation now.
     fn conversing(&self, c: &Conversation) -> bool;
-    /// The fleet-wide claim on `c`'s turns, held while what it gives lives;
-    /// `None` while another holds it.
-    fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>>;
+    /// The fleet-wide claim on `c`'s turns, held while what it gives lives,
+    /// and for a child one of its family's `slots`; `None` while another
+    /// holds it.
+    fn claim(&self, c: &Conversation, slots: u32) -> Result<Option<Box<dyn Send + Sync>>>;
     /// Where `c`'s context stands now, and where its last kept turn left it:
     /// a change between them is a context that started over.
     async fn context(&self, c: &Conversation) -> Result<Value>;
@@ -297,6 +298,7 @@ impl Runner {
         for id in followed.told {
             self.wake(id);
         }
+        super::channels::archive(store).await?;
         self.prune();
         Ok(())
     }
@@ -370,8 +372,8 @@ impl Runner {
         }
     }
 
-    /// Wakes the children of `c`'s family that wait for a slot of its
-    /// [`super::channels::MAX_PARALLEL`], once `c`, a child, let its own go.
+    /// Wakes the children of `c`'s family that wait for one of its slots
+    /// (`max_parallel`), once `c`, a child, let its own go.
     async fn freed(&self, c: &Conversation) -> Result<()> {
         let store = self.bosses.store.as_ref();
         let Some(child) = &c.child else {
@@ -412,7 +414,13 @@ impl Runner {
         if !self.hands.conversing(&c) {
             return Ok(false);
         }
-        let Some(claim) = self.hands.claim(&c)? else {
+        let slots = match c.child {
+            None => 0,
+            Some(_) => super::updates::settings(store, self.hands.as_ref(), &c)
+                .await
+                .map_or(CHANNELS_PARALLEL, |(cadence, _)| cadence.max_parallel),
+        };
+        let Some(claim) = self.hands.claim(&c, slots)? else {
             return Ok(false);
         };
         let ran = self.holding(id, gives).await;

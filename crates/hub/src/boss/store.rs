@@ -38,10 +38,11 @@ text_enum!(PauseWhy {
     Budget => "budget",
     Runaway => "runaway",
     Failing => "failing",
+    Channels => "channels",
 });
 
 impl PauseWhy {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Stop,
         Self::GlobalStop,
         Self::Config,
@@ -50,18 +51,19 @@ impl PauseWhy {
         Self::Budget,
         Self::Runaway,
         Self::Failing,
+        Self::Channels,
     ];
 
     /// The person's global stop outranks their stop of one conversation,
-    /// which outranks a missing agent, which outranks a limit: a pause never
-    /// replaces one that outranks it, so lifting one can't lift what the
-    /// person asked for, and resuming one conversation never undoes the
-    /// global stop.
+    /// which outranks a missing agent or channels off, which outrank a
+    /// limit: a pause never replaces one that outranks it, so lifting one
+    /// can't lift what the person asked for, and resuming one conversation
+    /// never undoes the global stop.
     fn rank(self) -> u8 {
         match self {
             Self::GlobalStop => 3,
             Self::Stop => 2,
-            Self::Config => 1,
+            Self::Config | Self::Channels => 1,
             Self::Plan | Self::Limit | Self::Budget | Self::Runaway | Self::Failing => 0,
         }
     }
@@ -646,11 +648,21 @@ pub trait BossStore: Send + Sync {
         id: Uuid,
         state: ChannelState,
     ) -> Result<Option<Conversation>>;
+    /// Archives, in one statement, each done child whose time is up: its
+    /// work, with a ticket, closed, or the child done before `done_before`;
+    /// never one paused while its family's channels are off. How many.
+    async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64>;
+    /// Starts the done child `id`'s archive clock again, from now: its
+    /// family's channels are back on.
+    async fn done_again(&self, id: Uuid) -> Result<()>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
     /// once. Whether it did: not when there is no such item, or `to` is
     /// neither.
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool>;
+    /// [`hand`](Self::hand), only while `from` acts on `item` (`None`: its
+    /// root), so of two asking at once one hands it: whether it did.
+    async fn hand_from(&self, item: Uuid, from: Option<Uuid>, to: Uuid) -> Result<bool>;
     /// Charges `conversation` of the family of `root` with `session` unless
     /// one is already: the charge that holds now.
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge>;
@@ -755,7 +767,9 @@ pub trait BossStore: Send + Sync {
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
     /// Deletes the notices done, the watches ended, the roundups told or
     /// skipped (with the held rows folded into them) and the held rows
-    /// settled, before `before`.
+    /// settled, before `before`, and the charges made before it that went
+    /// stale: an ask, or a session no hub sees running that holds no open
+    /// work of its family.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
     /// Stamps `sessions` as all `holder` runs, each stamp holding for

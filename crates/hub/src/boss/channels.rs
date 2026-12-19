@@ -18,15 +18,51 @@ use super::store::{
 use super::{dm, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
-/// Whether a boss opens a channel on its own for the work it starts a
-/// session for (`boss.work_channels`): off until Desk shows channels and
-/// the hub routes their sessions' notices to them, weighs and limits them.
-/// Threads of the DM are children whatever it says.
-pub(crate) const WORK_CHANNELS: bool = false;
+/// The feature a hub that keeps work channels offers Desk: whether a
+/// person has them is their `channels` setting. Threads of the DM are
+/// children whatever it says.
+pub(crate) const FEATURE: &str = "boss.work_channels";
 
-/// How many of a family's children run a turn at once; main never waits
-/// for one.
-pub(crate) const MAX_PARALLEL: usize = 3;
+/// What the DM of a person's main conversation keeps once their Desk said,
+/// on its link, that it shows work channels: until then their boss opens
+/// none, whatever their `channels` setting says, and they keep the threads
+/// of their DM alone.
+const SHOWN: &str = "desk_shows_channels";
+
+/// Keeps, in the person's DM session `dm`, that their Desk shows channels.
+pub(crate) fn shows(sessions: &dyn SessionStore, dm: &str) -> Result<()> {
+    sessions.merge_metadata(
+        dm,
+        serde_json::Map::from_iter([(SHOWN.to_string(), serde_json::Value::Bool(true))]),
+        &[],
+    )
+}
+
+/// Whether `c`'s family keeps work channels: its person's setting is `on`,
+/// it is their own main family, and their Desk shows them.
+pub(crate) fn kept(sessions: &dyn SessionStore, c: &Conversation, on: bool) -> Result<bool> {
+    if !on || c.key.family() != super::BossKey::MAIN {
+        return Ok(false);
+    }
+    Ok(sessions
+        .get(&c.root().to_string())?
+        .is_some_and(|dm| dm.metadata.get(SHOWN) == Some(&serde_json::Value::Bool(true))))
+}
+
+/// Why no channel is opened or given work while the person's Desk doesn't
+/// show channels yet, their setting on.
+pub(crate) const UNSHOWN: &str =
+    "The person's Desk doesn't show work channels yet: this work stays with you in main.";
+
+/// How long a done child with no ticket closed stays in its family's list
+/// before it is archived (DW-927 §12).
+const ARCHIVE_AFTER: chrono::Duration = chrono::Duration::days(7);
+
+/// Archives every family's done children whose time is up, as any replica's
+/// sweep finds them: how many.
+pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
+    store.archive_due(store.now().await? - ARCHIVE_AFTER).await
+}
 
 /// How many children a family keeps open at once.
 pub(crate) const MAX_OPEN: usize = 30;
@@ -67,7 +103,7 @@ async fn kept_in_main(store: &dyn BossStore, main: &Conversation, item: &WorkIte
 }
 
 /// The claim on the `n`th of the slots `root`'s children run their turns in.
-pub(crate) fn slot_key(root: Uuid, n: usize) -> String {
+pub(crate) fn slot_key(root: Uuid, n: u32) -> String {
     format!("boss-slot:{root}:{n}")
 }
 
@@ -317,15 +353,17 @@ text_enum!(Event {
     Closed => "closed",
     Failing => "failing",
     Says => "tell_main",
+    Off => "off",
+    Wrote => "wrote",
 });
 
-/// What a channel tells main of itself: that it opened for a piece of
-/// work, asked the person something only they can decide, told them of a
-/// problem or of work finished, closed its work, keeps failing, or says
-/// something with `crew.channel tell`. What main must act on wakes it at
-/// once and matters in its turn; an opening is routine, given it in its next
-/// turn, which the sweep starts if nothing sooner does. The Channels block
-/// ([`index`]) lists every child each round.
+/// What a child tells main of itself: that it opened for a piece of work,
+/// asked the person something only they can decide, told them of a problem
+/// or of work finished, closed its work, keeps failing, says something with
+/// `crew.channel tell`, gave its work back with channels off, or was
+/// written to by the person meanwhile. Only what main must act on wakes it;
+/// the rest waits for its next round, beside the Channels block
+/// ([`index`]).
 impl Event {
     /// What main is told of it, the channel being `name`, with what of
     /// `text` it shows: all it told main, else the first line.
@@ -339,9 +377,13 @@ impl Event {
             Self::Closed => "closed its work",
             Self::Failing => "keeps failing",
             Self::Says => "tells you",
+            Self::Off => "paused with channels off",
+            Self::Wrote => {
+                "was written to by the person while channels are off; answer them here in main"
+            }
         };
         let shown = match self {
-            Self::Says => work::clip(text, SAYS_SHOWN),
+            Self::Says | Self::Wrote => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
         let quoted = quoted_own(&shown, name);
@@ -351,9 +393,13 @@ impl Event {
     fn weight(self) -> Weight {
         match self {
             Self::Opened => Weight::Routine,
-            Self::Needs | Self::Told | Self::Closed | Self::Failing | Self::Says => {
-                Weight::Important
-            }
+            Self::Needs
+            | Self::Told
+            | Self::Closed
+            | Self::Failing
+            | Self::Says
+            | Self::Off
+            | Self::Wrote => Weight::Important,
         }
     }
 }
@@ -713,10 +759,12 @@ fn told(title: Option<&str>) -> String {
 
 mod moving;
 mod pointer;
+mod switch;
 #[cfg(test)]
 mod tests;
 mod tool;
 
 pub(crate) use moving::{card_key as move_card_key, card_of as move_card_of, moved, KEEP, MOVE};
 pub(crate) use pointer::{point, pointed, roundup_lines, Said};
+pub(crate) use switch::{switched, OFF};
 pub(crate) use tool::{ChannelTool, NAME};

@@ -2413,6 +2413,104 @@ async fn held_by(store: &dyn BossStore, item: Uuid) -> Option<Uuid> {
     store.item(item).await.unwrap().unwrap().held_by
 }
 
+pub(super) async fn archiving(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let ticketed = store
+        .add_item(&WorkItem {
+            ticket: Some("DW-1".into()),
+            ..item(main.id, "Billing export", 0)
+        })
+        .await
+        .unwrap();
+    let plain = store.add_item(&item(main.id, "Invoices", 1)).await.unwrap();
+    let off = store.add_item(&item(main.id, "Refunds", 2)).await.unwrap();
+    let child = |item: Option<Uuid>, anchor: &'static str| {
+        let main = main.clone();
+        async move {
+            let c = store
+                .ensure_child(Uuid::new_v4(), &main, item, anchor)
+                .await
+                .unwrap();
+            store
+                .set_channel_state(c.id, ChannelState::Done)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let billing = child(Some(ticketed.id), "row-1").await;
+    let invoices = child(Some(plain.id), "row-2").await;
+    let thread = child(None, "row-3").await;
+    let refunds = child(Some(off.id), "row-4").await;
+    store
+        .pause(refunds.id, PauseWhy::Channels, None)
+        .await
+        .unwrap();
+    let state = |id: Uuid| async move {
+        store
+            .conversation(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .child
+            .unwrap()
+    };
+    let week_ago = store.now().await.unwrap() - chrono::Duration::days(7);
+
+    store.archive_due(week_ago).await.unwrap();
+    for c in [&billing, &invoices, &thread, &refunds] {
+        assert_eq!(
+            state(c.id).await.state,
+            ChannelState::Done,
+            "none is due yet"
+        );
+    }
+
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..ticketed.clone()
+        })
+        .await
+        .unwrap();
+    store.archive_due(week_ago).await.unwrap();
+    store.archive_due(week_ago).await.unwrap();
+    let archived = state(billing.id).await;
+    assert_eq!(archived.state, ChannelState::Archived, "its ticket closed");
+    assert!(archived.archived_at.is_some());
+    assert_eq!(state(invoices.id).await.state, ChannelState::Done);
+
+    let later = store.now().await.unwrap() + minutes(1);
+    store.archive_due(later).await.unwrap();
+    assert_eq!(state(invoices.id).await.state, ChannelState::Archived);
+    assert_eq!(state(thread.id).await.state, ChannelState::Archived);
+    assert_eq!(
+        state(refunds.id).await.state,
+        ChannelState::Done,
+        "a child paused while channels are off keeps its place"
+    );
+
+    let was = state(refunds.id).await.done_at.unwrap();
+    store.done_again(refunds.id).await.unwrap();
+    store.done_again(invoices.id).await.unwrap();
+    assert!(state(refunds.id).await.done_at.unwrap() >= was);
+    assert_eq!(
+        state(invoices.id).await.state,
+        ChannelState::Archived,
+        "an archived child stays so"
+    );
+    store
+        .resume(refunds.id, &[PauseWhy::Channels])
+        .await
+        .unwrap();
+    store.archive_due(week_ago).await.unwrap();
+    assert_eq!(
+        state(refunds.id).await.state,
+        ChannelState::Done,
+        "its clock starts again"
+    );
+}
+
 pub(super) async fn charges(store: &dyn BossStore) {
     let person = unique("kingsley");
     let main = conversation(store, &person, "main").await;
@@ -2582,6 +2680,54 @@ pub(super) async fn charges(store: &dyn BossStore) {
         !store.hand(goal.id, channel.id).await.unwrap(),
         "only an open channel takes work"
     );
+
+    let asked = crate::boss::channels::ask_key(Uuid::new_v4());
+    store.charge(&asked, channel.id, main.id).await.unwrap();
+    let running = Uuid::new_v4();
+    store
+        .charge(&running.to_string(), channel.id, main.id)
+        .await
+        .unwrap();
+    store
+        .seen_running(&[running], "hub-a", Duration::from_secs(600))
+        .await
+        .unwrap();
+    let later = store.now().await.unwrap() + minutes(1);
+    store.prune(later).await.unwrap();
+    assert!(
+        store
+            .charged_to(&session.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "a session open work is held by stays charged"
+    );
+    assert_eq!(
+        store.charged_to(&asked).await.unwrap(),
+        None,
+        "an old ask is let go"
+    );
+    assert!(
+        store
+            .charged_to(&running.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "a session a hub sees running stays charged"
+    );
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..store.item(goal.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+    store.prune(later).await.unwrap();
+    assert_eq!(
+        store.charged_to(&session.to_string()).await.unwrap(),
+        None,
+        "a session done with is let go"
+    );
 }
 
 mod memory {
@@ -2619,6 +2765,7 @@ mod memory {
         families,
         promotions,
         open_cap,
+        archiving,
         charges
     );
 
@@ -2729,6 +2876,7 @@ mod postgres {
         families,
         promotions,
         open_cap,
+        archiving,
         charges
     );
 
@@ -2882,6 +3030,61 @@ mod postgres {
         rounds
             .iter()
             .all(|[x, y]| usize::from(x.is_some()) + usize::from(y.is_some()) == 1)
+    }
+
+    /// Channels switched off and on again on two replicas at once: each
+    /// channel's work comes back to main by one of them, and each channel's
+    /// pause is lifted by one, which alone tells it so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_switch_each_channel_once() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let mut channels = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                let work = a
+                    .add_item(&item(main.id, &format!("work {round}"), round as i32))
+                    .await
+                    .unwrap();
+                let child = a
+                    .ensure_child(
+                        Uuid::new_v4(),
+                        &main,
+                        Some(work.id),
+                        &format!("row-{round}"),
+                    )
+                    .await
+                    .unwrap();
+                assert!(a.hand(work.id, child.id).await.unwrap());
+                a.pause(child.id, PauseWhy::Channels, None).await.unwrap();
+                channels.push((work.id, child.id));
+            }
+            let channels = Arc::new(channels);
+            let back = raced(&a, &b, {
+                let channels = Arc::clone(&channels);
+                move |store, round| {
+                    let (work, child) = channels[round];
+                    async move {
+                        store
+                            .hand_from(work, Some(child), main.id)
+                            .await
+                            .unwrap()
+                            .then_some(())
+                    }
+                }
+            })
+            .await;
+            assert!(once_each(&back), "each comes back to main once");
+            let lifted = raced(&a, &b, {
+                let channels = Arc::clone(&channels);
+                move |store, round| {
+                    let (_, child) = channels[round];
+                    async move { store.resume(child, &[PauseWhy::Channels]).await.unwrap() }
+                }
+            })
+            .await;
+            assert!(once_each(&lifted), "each is told it is back once");
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -338,6 +338,7 @@ async fn a_desk_connection_sends_turns_the_agent_reads_in_their_place() {
             "desk.search",
             "desk.dm_threads",
             "desk.thread_starts",
+            "boss.work_channels",
             "desk.deliveries",
             "desk.notices",
         ]
