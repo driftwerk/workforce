@@ -8,7 +8,9 @@
 //! Server → client: `{"type": "hello", "features": [...]}` once, then
 //! `{"type": "desk_delivered", "agent_id", "channel", "session_id",
 //! "message_id", "kind", "place", "spoken"}` per delivery,
-//! `{"type": "floor_changed"}` / `{"type": "usage_changed"}` per change, and
+//! `{"type": "floor_changed"}` / `{"type": "usage_changed"}` per change,
+//! `{"type": "channels_changed", "agent_id", "channel"}` when a boss's
+//! work channel or thread begins a turn the person didn't start there, and
 //! `{"type": "pong"}` for each `{"type": "ping"}`.
 
 use std::sync::Arc;
@@ -41,6 +43,7 @@ enum LinkFrame<'a> {
     UsageChanged,
     ReadChanged { agent_id: &'a str, channel: &'a str },
     NoticesChanged,
+    ChannelsChanged { agent_id: &'a str, channel: &'a str },
     Pong,
 }
 
@@ -55,6 +58,10 @@ impl<'a> LinkFrame<'a> {
                 channel: &msg.content,
             },
             DeskSignal::Notices => Self::NoticesChanged,
+            DeskSignal::Channels => Self::ChannelsChanged {
+                agent_id: msg.agent_id.as_deref().unwrap_or_default(),
+                channel: &msg.content,
+            },
         }
     }
 }
@@ -247,20 +254,23 @@ mod tests {
     }
 
     #[test]
-    fn a_read_moved_is_heard_by_its_persons_links_alone_and_names_the_conversation() {
-        let moved = BroadcastMessage::desk_read_changed("person-1", "allan", "desk");
-        assert_eq!(
-            heard(&moved, &listener("person-1", false)),
-            Some(
-                serde_json::json!({ "type": "read_changed", "agent_id": "allan", "channel": "desk" })
-            )
-        );
-        assert_eq!(
-            heard(&moved, &listener("person-2", true)),
-            None,
-            "not even the holder's"
-        );
-        assert!(moved.for_links_only());
+    fn a_change_in_a_conversation_is_heard_by_its_persons_links_alone_and_names_it() {
+        for (signal, frame) in [
+            (DeskSignal::Read, "read_changed"),
+            (DeskSignal::Channels, "channels_changed"),
+        ] {
+            let moved = BroadcastMessage::desk_changed_in(signal, "person-1", "allan", "desk");
+            assert_eq!(
+                heard(&moved, &listener("person-1", false)),
+                Some(serde_json::json!({ "type": frame, "agent_id": "allan", "channel": "desk" }))
+            );
+            assert_eq!(
+                heard(&moved, &listener("person-2", true)),
+                None,
+                "not even the holder's"
+            );
+            assert!(moved.for_links_only());
+        }
     }
 
     #[test]

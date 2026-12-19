@@ -941,6 +941,7 @@ impl CrewHub {
                 key: &key,
                 text,
                 saying: Saying::Report(kind),
+                card: None,
             };
             self.told_main(c, &said).await;
         }
@@ -1210,6 +1211,7 @@ impl CrewHub {
             key: &key,
             text: question,
             saying: Saying::NeedsYou,
+            card: Some(item),
         };
         self.told_main(&asking, &said).await;
         Some(asking)

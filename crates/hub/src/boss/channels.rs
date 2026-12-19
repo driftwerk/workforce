@@ -13,7 +13,7 @@ use workforce_core::text_enum;
 
 use super::notices::quoted_own;
 use super::store::{
-    BossStore, ChannelState, Child, Conversation, Holder, NewNotice, NoticeKind, WorkItem,
+    BossStore, ChannelState, Child, Conversation, Holder, NewNotice, Notice, NoticeKind, WorkItem,
 };
 use super::{dm, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
@@ -22,6 +22,9 @@ use crate::conversation_seed::{render, SeedLine, SeedScope};
 /// person has them is their `channels` setting. Threads of the DM are
 /// children whatever it says.
 pub(crate) const FEATURE: &str = "boss.work_channels";
+
+/// The feature a hub that resumes one channel at a time offers Desk.
+pub(crate) const RESUME_FEATURE: &str = "boss.channel_resume";
 
 /// What the DM of a person's main conversation keeps once their Desk said,
 /// on its link, that it shows work channels: until then their boss opens
@@ -56,7 +59,7 @@ pub(crate) const UNSHOWN: &str =
 
 /// How long a done child with no ticket closed stays in its family's list
 /// before it is archived (DW-927 §12).
-const ARCHIVE_AFTER: chrono::Duration = chrono::Duration::days(7);
+pub(crate) const ARCHIVE_AFTER: chrono::Duration = chrono::Duration::days(7);
 
 /// Archives every family's done children whose time is up, as any replica's
 /// sweep finds them: how many.
@@ -333,6 +336,19 @@ async fn ensured(
         .await?;
     super::conversation::mark(sessions, &session.to_string(), &child.key)?;
     Ok(child)
+}
+
+/// Tells the person's Desks, on every replica, that `c`, a child, begins a
+/// turn on `batch` they didn't start there: none of it is their words.
+pub(crate) async fn turning(c: &Conversation, batch: &[Notice]) {
+    let (Some(anchor), Some(push)) = (c.anchor(), crate::session_push::installed()) else {
+        return;
+    };
+    if batch.iter().any(|n| n.notice.kind == NoticeKind::Person) {
+        return;
+    }
+    push.channel_turning(&c.key.person, &c.key.agent, &dm_thread_channel(anchor))
+        .await;
 }
 
 /// Gives `child` its brief, once, and wakes it.
@@ -779,7 +795,8 @@ mod switch;
 mod tests;
 mod tool;
 
-pub(crate) use moving::{card_key as move_card_key, card_of as move_card_of, moved, KEEP, MOVE};
+pub(crate) use moving::{moved, KEEP, MOVE};
 pub(crate) use pointer::{point, pointed, roundup_lines, Said};
 pub(crate) use switch::{switched, OFF};
 pub(crate) use tool::{ChannelTool, NAME};
+pub(crate) use workforce_desk::open_item::{move_card_key, move_card_of};

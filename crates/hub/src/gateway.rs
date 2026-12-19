@@ -1836,6 +1836,8 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain(deliveries.then_some(DESK_THREAD_STARTS))
         // A boss's channels are threads of its DM, kept where they are.
         .chain(deliveries.then_some(crate::boss::channels::FEATURE))
+        .chain(deliveries.then_some(crate::boss::channels::RESUME_FEATURE))
+        .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Channels.feature()))
         .chain(deliveries.then_some(DESK_DELIVERIES))
         .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Notices.feature()))
         .chain(signals)
@@ -1852,6 +1854,7 @@ const DM_ALONE: &[&str] = &[
     DESK_SEARCH,
     DESK_DM_THREADS,
     crate::boss::channels::FEATURE,
+    crate::boss::channels::RESUME_FEATURE,
     DESK_THREAD_STARTS,
     DESK_DELETE,
     DESK_EDIT,

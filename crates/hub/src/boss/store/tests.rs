@@ -2465,6 +2465,29 @@ pub(super) async fn archiving(store: &dyn BossStore) {
             "none is due yet"
         );
     }
+    let week = chrono::Duration::days(7);
+    let archives = |c: &Conversation, item: &WorkItem| {
+        let c = c.clone();
+        let item = item.clone();
+        async move {
+            store
+                .conversation(c.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .archives_at(Some(&item), week)
+        }
+    };
+    assert_eq!(
+        archives(&invoices, &plain).await,
+        state(invoices.id).await.done_at.map(|at| at + week),
+        "a week after it was done"
+    );
+    assert_eq!(
+        archives(&refunds, &off).await,
+        None,
+        "never while channels are off"
+    );
 
     store
         .save_item(&WorkItem {
@@ -2473,6 +2496,14 @@ pub(super) async fn archiving(store: &dyn BossStore) {
         })
         .await
         .unwrap();
+    let closed = store.item(ticketed.id).await.unwrap().unwrap();
+    let now = store.now().await.unwrap();
+    assert!(
+        archives(&billing, &closed)
+            .await
+            .is_some_and(|at| at <= now),
+        "due as its ticketed work closed"
+    );
     store.archive_due(week_ago).await.unwrap();
     store.archive_due(week_ago).await.unwrap();
     let archived = state(billing.id).await;

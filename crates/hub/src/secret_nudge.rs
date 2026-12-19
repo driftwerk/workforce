@@ -23,26 +23,7 @@
 
 use workforce_common::channels::{ChannelSurface, OutboundMessage};
 use workforce_common::secret_marker::{CapturedSecret, ConsumedSecret, SecretSource};
-
-/// Build a Slack message permalink from the Slack team id (`T…`, the
-/// bot's home workspace as `auth.test` names it), channel, and message
-/// ts. Falls back to a plain "(see message above)" line when the team
-/// id is unknown — before `auth.test` has answered, or on a surface
-/// that never asked. The hub's own workspace key (the binding name in
-/// `workforce.toml`) is not a Slack id and never goes in the link.
-///
-/// Format: `https://app.slack.com/client/<team_id>/<channel>/p<ts_no_dot>`
-/// (the `p…` form is what the Slack UI generates for "Copy link").
-fn slack_permalink(team_id: Option<&str>, channel: &str, message_ts: &str) -> Option<String> {
-    let team_id = team_id.filter(|team| !team.is_empty())?;
-    if channel.is_empty() || message_ts.is_empty() {
-        return None;
-    }
-    let ts_compact = message_ts.replace('.', "");
-    Some(format!(
-        "https://app.slack.com/client/{team_id}/{channel}/p{ts_compact}"
-    ))
-}
+use workforce_skills::adapters::slack::surface::message_link as slack_permalink;
 
 /// Render the body of the capture-confirmation nudge. Single message
 /// regardless of how many secrets were captured in the same paste —

@@ -2258,10 +2258,29 @@ fn parse_message_files(message: &serde_json::Value) -> Vec<ChannelFile> {
         .unwrap_or_default()
 }
 
+/// The link to the message `ts` in `channel` of the Slack workspace
+/// `team_id` (`T…`, as `auth.test` names it), in the form Slack's "Copy
+/// link" gives: none without each of them. A hub's own key for a workspace
+/// (its binding's name) is no Slack id, and never goes in it.
+pub fn message_link(team_id: Option<&str>, channel: &str, ts: &str) -> Option<String> {
+    let team_id = team_id.filter(|team| !team.is_empty())?;
+    if channel.is_empty() || ts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "https://app.slack.com/client/{team_id}/{channel}/p{}",
+        ts.replace('.', "")
+    ))
+}
+
 #[async_trait]
 impl ChannelSurface for SlackSurface {
     fn platform(&self) -> &str {
         "slack"
+    }
+
+    fn permalink(&self, channel: &str, message_id: &str) -> Option<String> {
+        message_link(self.home_team_id(), channel, message_id)
     }
 
     fn capabilities(&self) -> ChannelCapabilities {

@@ -202,7 +202,8 @@ fn a_channels_notice_in_main_points_to_that_channel_weighed_by_what_it_tells() {
         desk.pointer,
         Some(DeskPointer {
             conversation: channel.to_string(),
-            updates: 1
+            updates: 1,
+            item_id: None,
         })
     );
     assert_eq!(desk.weight, Some(Weight::Routine), "its opening is routine");

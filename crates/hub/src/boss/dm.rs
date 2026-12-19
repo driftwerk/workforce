@@ -146,6 +146,7 @@ fn pointer(n: &Notice) -> Option<DeskPointer> {
         .map(|channel| DeskPointer {
             conversation: channel.to_string(),
             updates: 1,
+            item_id: None,
         })
 }
 
