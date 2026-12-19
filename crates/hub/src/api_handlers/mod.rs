@@ -28,6 +28,7 @@ pub mod pictures;
 pub mod policy;
 pub mod relationship;
 pub mod remote_mcp_tokens;
+pub mod sentinel_asks;
 pub mod settings;
 pub mod stats;
 pub mod subscriptions;

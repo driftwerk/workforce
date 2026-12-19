@@ -564,6 +564,22 @@ async fn a_watch_is_for_one_of_its_own_work_items_and_at_most_fifty_are_open() {
         .await
         .unwrap();
     assert_eq!(started["started"]["item_id"], json!(mine.id));
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &c, None, "row-1")
+        .await
+        .unwrap();
+    let theirs_too = json!({ "minutes": 5, "note": "n", "item_id": mine.id });
+    let started = in_turn(
+        &thread,
+        tool(&store, "desk", WATCH, None, &theirs_too, chrono_tz::UTC),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        started["started"]["item_id"],
+        json!(mine.id),
+        "a child's watch is for its family's work"
+    );
     for n in 1..MAX_OPEN {
         start(json!({ "repo": "acme/web", "number": n, "note": "n" }))
             .await

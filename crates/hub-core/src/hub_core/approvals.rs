@@ -87,6 +87,23 @@ pub struct Target {
     pub message_ts: Option<String>,
 }
 
+/// How a request of an agent that acts on its own is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// Its approvers are reminded until it is answered, and it is declined,
+    /// said, when it lapses.
+    Reminded,
+    /// A declined request offered again: approved, it is done now; lapsed,
+    /// nothing more is said.
+    Redo,
+}
+
+impl Kept {
+    pub fn redo(self) -> bool {
+        self == Self::Redo
+    }
+}
+
 /// Persistence layer for routed approvals. Synchronous (matches the
 /// runner's `defer` hot path and the permissions store) with SQLite +
 /// Postgres impls behind one interface.
@@ -166,4 +183,18 @@ pub trait PendingApprovalStore: Send + Sync {
     /// For everyone who raised a request or is one's approver, how many
     /// requests and approver slots name them.
     fn identity_holders(&self) -> Result<std::collections::BTreeMap<String, usize>>;
+
+    /// Keep `request_id` as `kept`. Idempotent.
+    fn keep(&self, request_id: &str, kept: Kept) -> Result<()>;
+
+    /// How `request_id` is kept ([`Self::keep`]), if it is.
+    fn kept(&self, request_id: &str) -> Result<Option<Kept>>;
+
+    /// The requests kept reminded that are still pending at `now`, oldest
+    /// first, each with how many reminders it has had.
+    fn reminded_pending(&self, now: DateTime<Utc>) -> Result<Vec<(PendingApproval, u32)>>;
+
+    /// First-wins, across replicas: count pending `request_id`'s notices
+    /// sent as `to`, from the `had` read. Whether this call counted them.
+    fn claim_reminder(&self, request_id: &str, had: u32, to: u32) -> Result<bool>;
 }

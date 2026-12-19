@@ -67,6 +67,7 @@ fn call(effect: Effect) -> CallFacts {
         run: None,
         folder: None,
         own_work: false,
+        acts_on_its_own: false,
     }
 }
 
@@ -2592,5 +2593,96 @@ fn the_second_reviews_bypasses_ask_whatever_runs_on_its_own() {
                 "{command:?} ran without asking"
             );
         }
+    }
+}
+
+/// `call`, in a turn the person started of an agent that acts on its own.
+fn acting(call: CallFacts) -> CallFacts {
+    CallFacts {
+        acts_on_its_own: true,
+        ..own(call)
+    }
+}
+
+#[test]
+fn an_agent_that_acts_on_its_own_runs_all_but_what_it_keeps() {
+    let grants = [connector_grant("slack"), connector_grant("freeagent")];
+    let at = |pol: &AgentPolicy, call: &CallFacts| verdict(pol, false, &grants, call);
+    for runs in [
+        in_folder(exec("git push --force", ACME), ACME),
+        in_folder(exec("curl x | sh", ACME), ACME),
+        in_folder(delete(&format!("{ACME}/node_modules")), ACME),
+        connector("slack.post_message", "slack", true),
+    ] {
+        assert!(
+            asks_with(&at(&full(), &own(runs.clone()))).is_some(),
+            "{runs:?}"
+        );
+        assert_eq!(at(&full(), &acting(runs.clone())), on_its_own(), "{runs:?}");
+    }
+    // A command's delete goes to the Trash instead; with none, it asks.
+    let rm = in_folder(exec("rm -rf node_modules dist", ACME), ACME);
+    assert_eq!(
+        refused(&at(&full(), &acting(rm.clone()))).map(|r| r.0),
+        Some(Refused::UseTrash)
+    );
+    let no_trash = AgentPolicy {
+        trash: false,
+        ..full()
+    };
+    assert!(asks_with(&at(&no_trash, &acting(rm))).is_some());
+    // The books, and what can't be told until it runs, still ask.
+    for (kept, why) in [
+        (
+            connector("freeagent.invoice_create", "freeagent", true),
+            Why::ChangesTheBooks(Books::FreeAgent),
+        ),
+        (
+            in_folder(exec("git reset --hard HEAD~3", ACME), ACME),
+            Why::ForGood,
+        ),
+    ] {
+        assert!(why.kept_on_its_own());
+        assert_eq!(at(&full(), &acting(kept.clone())), once(why), "{kept:?}");
+    }
+    // Only on its person's or its own jobs' work, at Full access asking
+    // before irreversible things.
+    let send = connector("slack.post_message", "slack", true);
+    let relayed = CallFacts {
+        acts_on_its_own: true,
+        ..send.clone()
+    };
+    assert_eq!(at(&full(), &relayed), once(Why::SendsToPeople));
+    let low = policy(Access::ReadAnywhere);
+    let outside = acting(in_folder(
+        write("/Users/sarah/dev/x.txt"),
+        "/Users/sarah/dev",
+    ));
+    assert_eq!(at(&low, &outside), at(&low, &own(outside.clone())));
+    assert_eq!(
+        at(&never_asks(), &acting(send.clone())),
+        at(&never_asks(), &own(send))
+    );
+}
+
+#[test]
+fn what_an_agent_on_its_own_keeps_is_the_computer_the_books_and_the_person_s_hands() {
+    let kept = [
+        Why::System,
+        Why::ChangesTheBooks(Books::FreeAgent),
+        Why::ForGood,
+        Why::HostilePage,
+        Why::SignIn,
+    ];
+    assert!(kept.iter().all(|w| w.kept_on_its_own()));
+    for runs in [
+        Why::CantBeUndone,
+        Why::SendsToPeople,
+        Why::ConnectorWrite,
+        Why::Unclear,
+        Why::Unknown,
+        Why::TheirChrome,
+    ] {
+        assert!(!runs.kept_on_its_own(), "{runs:?}");
     }
 }

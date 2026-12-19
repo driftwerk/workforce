@@ -14,7 +14,7 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
-use super::{ApprovalOutcome, PendingApproval, PendingApprovalStore, Target, PRUNABLE};
+use super::{ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target, PRUNABLE};
 use workforce_agent::runner::PendingApprovalCore;
 use workforce_common::telemetry::{prune_in_batches, PRUNE_BATCH};
 
@@ -268,6 +268,76 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
         })
     }
 
+    fn keep(&self, request_id: &str, kept: Kept) -> Result<()> {
+        let request_id = parse_uuid(request_id)?;
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            conn.execute(
+                "INSERT INTO pending_approval_reminders (request_id, redo) VALUES ($1, $2)
+                 ON CONFLICT (request_id) DO NOTHING",
+                &[&request_id, &kept.redo()],
+            )
+            .await
+            .context("keep failed")?;
+            Ok(())
+        })
+    }
+
+    fn kept(&self, request_id: &str) -> Result<Option<Kept>> {
+        let request_id = parse_uuid(request_id)?;
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let row = conn
+                .query_opt(
+                    "SELECT redo FROM pending_approval_reminders WHERE request_id = $1",
+                    &[&request_id],
+                )
+                .await?;
+            row.map(|row| row.try_get::<_, bool>("redo").map(super::kept_as))
+                .transpose()
+                .context("kept failed")
+        })
+    }
+
+    fn reminded_pending(&self, now: DateTime<Utc>) -> Result<Vec<(PendingApproval, u32)>> {
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let sql = format!(
+                "SELECT {SELECT_COLS}, reminded FROM pending_approvals
+                 JOIN pending_approval_reminders USING (request_id)
+                 WHERE status = 'pending' AND NOT redo AND expires_at > $1
+                 ORDER BY created_at"
+            );
+            let rows = conn.query(&sql, &[&now]).await?;
+            rows.iter()
+                .map(|row| {
+                    Ok((
+                        row_to_approval(row)?,
+                        row.try_get::<_, i32>("reminded")?.max(0) as u32,
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    fn claim_reminder(&self, request_id: &str, had: u32, to: u32) -> Result<bool> {
+        let request_id = parse_uuid(request_id)?;
+        let [had, to] = [had, to].map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let n = conn
+                .execute(
+                    "UPDATE pending_approval_reminders r SET reminded = $3
+                     FROM pending_approvals p
+                     WHERE r.request_id = $1 AND NOT r.redo AND r.reminded = $2
+                       AND p.request_id = r.request_id AND p.status = 'pending'",
+                    &[&request_id, &had, &to],
+                )
+                .await?;
+            Ok(n == 1)
+        })
+    }
+
     fn due_for_expiry(&self, now: DateTime<Utc>) -> Result<Vec<PendingApproval>> {
         self.block_on(async move {
             let conn = self.pool.get().await?;
@@ -424,6 +494,60 @@ mod tests {
             |pool| async move {
                 let store = PostgresPendingApprovalStore::with_pool(pool).await.unwrap();
                 crate::approvals::store::pending_for_contract(store.as_ref());
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ask_kept_reminded_is_reminded_once_per_reminder() {
+        with_test_pool(
+            PostgresPendingApprovalStore::build_pool,
+            |pool| async move {
+                let store = PostgresPendingApprovalStore::with_pool(pool).await.unwrap();
+                crate::approvals::store::reminders_contract(store.as_ref());
+            },
+        )
+        .await;
+    }
+
+    /// Two replicas share the rows: an answer on either settles the ask for
+    /// both, and a reminder one sends the other doesn't.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ask_is_settled_and_reminded_once_across_replicas() {
+        with_test_pool(
+            PostgresPendingApprovalStore::build_pool,
+            |pool| async move {
+                let one = PostgresPendingApprovalStore::with_pool(pool.clone())
+                    .await
+                    .unwrap();
+                let other = PostgresPendingApprovalStore::with_pool(pool).await.unwrap();
+                let asked = crate::approvals::store::asked_on_its_own;
+                let (reminded, answered) = (asked(), asked());
+                let expires = Utc::now() + chrono::Duration::hours(4);
+                for asked in [&reminded, &answered] {
+                    one.insert_core(asked, None, None, expires).unwrap();
+                    one.keep(&asked.request_id, Kept::Reminded).unwrap();
+                }
+                assert!(one.claim_reminder(&reminded.request_id, 0, 1).unwrap());
+                assert!(!other.claim_reminder(&reminded.request_id, 0, 1).unwrap());
+                assert!(other
+                    .claim(&answered.request_id, ApprovalOutcome::Approved, "alice")
+                    .unwrap());
+                assert!(!one
+                    .claim(&answered.request_id, ApprovalOutcome::Denied, "bob")
+                    .unwrap());
+                assert_eq!(
+                    one.get(&answered.request_id).unwrap().unwrap().status,
+                    "approved"
+                );
+                let pending: Vec<String> = one
+                    .reminded_pending(Utc::now())
+                    .unwrap()
+                    .into_iter()
+                    .map(|(row, _)| row.request_id)
+                    .collect();
+                assert_eq!(pending, std::slice::from_ref(&reminded.request_id));
             },
         )
         .await;

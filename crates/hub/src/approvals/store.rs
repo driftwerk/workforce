@@ -50,6 +50,87 @@ pub(crate) fn kept_scope_contract(store: &dyn PendingApprovalStore) {
     assert_eq!(asked(None), None);
 }
 
+/// What an agent acting on its own asks alice, under a new id.
+#[cfg(test)]
+pub(crate) fn asked_on_its_own() -> PendingApprovalCore {
+    PendingApprovalCore {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        agent_id: "agent".into(),
+        session_key: "web".into(),
+        channel_id: String::new(),
+        requester_user_id: "alice".into(),
+        tool_name: "vault.get".into(),
+        tool_input: serde_json::json!({}),
+        reason: "a secret".into(),
+        allow_self_approval: true,
+        approver_user_ids: vec!["alice".into()],
+        ttl: std::time::Duration::from_secs(3600),
+        chat: false,
+        origin: None,
+        content_scope: None,
+    }
+}
+
+/// An ask kept reminded is counted notice by notice, each once whoever
+/// claims it, and is no longer reminded once answered or lapsed; one not
+/// kept reminded, or offered again, never is.
+#[cfg(test)]
+pub(crate) fn reminders_contract(store: &dyn PendingApprovalStore) {
+    let now = Utc::now();
+    let asked = |expires: DateTime<Utc>| {
+        let core = asked_on_its_own();
+        store.insert_core(&core, None, None, expires).unwrap();
+        core.request_id
+    };
+    let later = now + chrono::Duration::hours(4);
+    let reminded = asked(later);
+    let answered = asked(later);
+    let lapsed = asked(now - chrono::Duration::minutes(1));
+    let unreminded = asked(later);
+    let redo = asked(later);
+    for id in [&reminded, &answered, &lapsed] {
+        store.keep(id, Kept::Reminded).unwrap();
+        store.keep(id, Kept::Redo).unwrap();
+    }
+    store.keep(&redo, Kept::Redo).unwrap();
+    assert_eq!(
+        store.kept(&reminded).unwrap(),
+        Some(Kept::Reminded),
+        "kept as first kept"
+    );
+    assert_eq!(store.kept(&redo).unwrap(), Some(Kept::Redo));
+    assert_eq!(store.kept(&unreminded).unwrap(), None);
+    assert!(
+        !store.claim_reminder(&redo, 0, 1).unwrap(),
+        "an offer again is never reminded"
+    );
+    assert!(store
+        .claim(&answered, ApprovalOutcome::Approved, "alice")
+        .unwrap());
+    let pending = |store: &dyn PendingApprovalStore| {
+        store
+            .reminded_pending(now)
+            .unwrap()
+            .into_iter()
+            .map(|(row, had)| (row.request_id, had))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pending(store), [(reminded.clone(), 0)]);
+    assert!(store.claim_reminder(&reminded, 0, 1).unwrap());
+    assert!(
+        !store.claim_reminder(&reminded, 0, 1).unwrap(),
+        "another replica sent it"
+    );
+    assert!(!store.claim_reminder(&answered, 0, 1).unwrap(), "answered");
+    assert!(!store.claim_reminder(&unreminded, 0, 1).unwrap());
+    assert_eq!(pending(store), [(reminded.clone(), 1)]);
+    assert!(
+        store.claim_reminder(&reminded, 1, 4).unwrap(),
+        "caught up in one"
+    );
+    assert_eq!(pending(store), [(reminded, 4)]);
+}
+
 /// What every backend's prune must do alike.
 #[cfg(test)]
 pub(crate) fn prune_contract(store: &dyn PendingApprovalStore) {
@@ -281,7 +362,15 @@ pub mod postgres_migrate;
 pub use sqlite::SqlitePendingApprovalStore;
 
 pub use crate::hub_core::approvals::{
-    ApprovalOutcome, PendingApproval, PendingApprovalStore, Target,
+    ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target,
 };
+
+/// How a request is kept, by its row's `redo`.
+fn kept_as(redo: bool) -> Kept {
+    match redo {
+        true => Kept::Redo,
+        false => Kept::Reminded,
+    }
+}
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresPendingApprovalStore;

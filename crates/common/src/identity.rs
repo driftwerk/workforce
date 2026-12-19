@@ -1234,6 +1234,7 @@ pub const ACTION_DISPATCH_TOOLS: &[&str] = &[
     "memory",
     "monitor",
     "notes",
+    "notify",
     "playbook",
     "policy.propose",
     "remember_preference",

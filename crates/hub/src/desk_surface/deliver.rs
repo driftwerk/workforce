@@ -8,7 +8,8 @@
 
 use uuid::Uuid;
 use workforce_common::channels::desk::{
-    DeliveryKind, DeskCard, DeskDelivered, DeskFile, DeskMark, DeskPlace, DeskTarget, DESK_CHANNEL,
+    DeliveryKind, DeskCard, DeskDelivered, DeskFile, DeskMark, DeskNotification, DeskPlace,
+    DeskTarget, DESK_CHANNEL,
 };
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
@@ -61,6 +62,8 @@ pub(crate) struct Delivery {
     /// Whether it notifies, and what kind of report it is, as the person's
     /// update settings weighed it ([`DeskMark::notify`], [`DeskMark::said`]).
     pub stamp: Option<Stamp>,
+    /// What it pops up, as an agent's `notify` ([`DeskMark::notification`]).
+    pub notification: Option<DeskNotification>,
 }
 
 /// How a boss's word was weighed by the person's update settings.
@@ -90,6 +93,20 @@ impl Delivery {
             card: None,
             alarm: None,
             stamp: None,
+            notification: None,
+        }
+    }
+
+    /// `notification`, an agent's `notify`, its title and body in words for
+    /// whatever shows only the text.
+    pub(crate) fn notification(notification: DeskNotification) -> Self {
+        let text = match notification.body.as_str() {
+            "" => format!("\u{1f514} Notification: {}", notification.title),
+            body => format!("\u{1f514} Notification: {}\n{body}", notification.title),
+        };
+        Self {
+            notification: Some(notification),
+            ..Self::text(DeliveryKind::Notification, text)
         }
     }
 
@@ -249,6 +266,7 @@ pub(crate) async fn deliver_as<'a>(
             alarm: delivery.alarm,
             notify: delivery.stamp.as_ref().map(|s| s.notify),
             said: delivery.stamp.and_then(|s| s.said).map(str::to_string),
+            notification: delivery.notification,
             ..target.place.mark()
         }),
     };

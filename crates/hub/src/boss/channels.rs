@@ -16,6 +16,12 @@ use super::store::{
 use super::{dm, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
+/// Whether a boss opens a channel on its own for the work it starts a
+/// session for (`boss.work_channels`): off until Desk shows channels and
+/// the hub routes their sessions' notices to them, weighs and limits them.
+/// Threads of the DM are children whatever it says.
+pub(crate) const WORK_CHANNELS: bool = false;
+
 /// How many of a family's children run a turn at once; main never waits
 /// for one.
 pub(crate) const MAX_PARALLEL: usize = 3;
@@ -92,7 +98,7 @@ pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]
     for &about in abouts {
         let acting = match about.split_once(':') {
             Some(("session", on)) => {
-                charged(store, main, on.rsplit('/').next().unwrap_or(on)).await?
+                charged(store, main, on.rsplit_once('/').map_or(on, |(_, id)| id)).await?
             }
             Some(("ask", _)) => charged(store, main, about).await?,
             Some(("item", item)) => match item.parse() {
@@ -455,8 +461,8 @@ pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
 const ASK_MAIN: &str =
     "tell main with crew.channel tell, which can hand it to you or tell the one acting on it.";
 
-/// Why `c` may not act on `item`, which `holder` of its family acts on:
-/// only main acts on anything.
+/// Why `c` may not act on `item`, which another conversation of its family
+/// acts on: main acts on anything.
 pub(crate) async fn item_held(
     store: &dyn BossStore,
     c: &Conversation,
