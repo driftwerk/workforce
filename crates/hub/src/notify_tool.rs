@@ -158,6 +158,19 @@ fn told(sent: &Sent) -> serde_json::Value {
     serde_json::json!({ "status": status, "id": id, "message": said })
 }
 
+/// What the agent is told when it has as many promises waiting as it may.
+fn full() -> String {
+    format!(
+        "You have {MAX_WAITING} promises waiting for them, the most at once: cancel one first \
+         (action promises lists them)."
+    )
+}
+
+/// What the agent is told when a promise would put it over its hourly limit.
+const LIMITED: &str = "No promise was made: you are over your hourly limit of notifications, \
+     and a promise counts as one. Tell them now that you can't promise it, and that they can ask \
+     again later or raise your limit in their Notifications settings.";
+
 /// What the agent is told of the promise it made: it waits.
 fn waiting(p: &Promise, made: bool) -> serde_json::Value {
     let said = match made {
@@ -484,21 +497,8 @@ impl NotifyTool {
         let limits = self.store.prefs(owner, &new.agent_id).await?.limits();
         let p = match self.store.make(&new, MAX_WAITING, limits).await? {
             Made::Exists(p) => return Ok(Ok(waiting(&p, false))),
-            Made::Full => {
-                return Ok(Err(format!(
-                    "You have {MAX_WAITING} promises waiting for them, the most at once: cancel \
-                     one first (action promises lists them)."
-                )))
-            }
-            Made::Limited => {
-                return Ok(Err(
-                    "No promise was made: you are over your hourly limit of notifications, and \
-                     a promise counts as one. Tell them now that you can't promise it, and that \
-                     they can ask again later or raise your limit in their Notifications \
-                     settings."
-                        .into(),
-                ))
-            }
+            Made::Full => return Ok(Err(full())),
+            Made::Limited => return Ok(Err(LIMITED.into())),
             Made::New(p) => p,
         };
         if let Condition::Check {
