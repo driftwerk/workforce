@@ -433,8 +433,9 @@ impl Filter {
 pub trait NoticeStore: Send + Sync {
     /// Takes `notice` into the ledger, unless the same was taken while its
     /// key holds, held as [`NewNotice::held_after`] says for the agent's
-    /// last hour. One taker at a time per person and agent, on every
-    /// replica.
+    /// last hour: the promises it made, and the notifications it sent but
+    /// their endings, which the making counted. One taker at a time per
+    /// person and agent, on every replica.
     async fn admit(&self, notice: &NewNotice, limits: Limits) -> Result<Admitted>;
     /// Notes where in the conversation notification `id` was saved.
     async fn placed(&self, id: Uuid, session_id: &str, message_id: &str) -> Result<()>;
@@ -479,8 +480,10 @@ pub trait NoticeStore: Send + Sync {
     /// Deletes everything `owner` has.
     async fn forget(&self, owner: &str) -> Result<()>;
     /// Keeps `new`, unless the same promise (its person, agent, title and
-    /// condition) waits already, or its agent has `most` waiting for them.
-    async fn make(&self, new: &NewPromise, most: usize) -> Result<Made>;
+    /// condition) waits already, its agent has `most` waiting for them, or
+    /// making it would put the agent over `limits`: it counts as the one
+    /// notification its ending is. Under [`NoticeStore::admit`]'s taker.
+    async fn make(&self, new: &NewPromise, most: usize, limits: Limits) -> Result<Made>;
     /// `owner`'s promise `id`.
     async fn promise(&self, owner: &str, id: Uuid) -> Result<Option<Promise>>;
     /// `owner`'s promises (from `agent`, when named): the waiting ones
