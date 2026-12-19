@@ -231,6 +231,10 @@ pub struct WsQuery {
     /// that falls behind is sent `resync` and its running turn's snapshot,
     /// and kept open rather than closed.
     pub resync: Option<u8>,
+    /// `1`, with `desk`, on a person's DM, declares a Desk that shows a
+    /// boss's work channels: from then on its boss opens them for the
+    /// person's work, as their `channels` setting says.
+    pub channels: Option<u8>,
     /// The media types a `/ws` client shows, comma-separated
     /// (`image/*,application/pdf,video/*`, or `*/*`): the files agents
     /// deliver that it is sent. Images alone, inline, when omitted. See
@@ -1600,6 +1604,9 @@ async fn ws_handler(
             || workforce_common::channels::is_desk_boss_channel(&anchor_channel));
     let card = declared && query.card == Some(1);
     let resync = declared && query.resync == Some(1);
+    let shows_channels = declared
+        && query.channels == Some(1)
+        && anchor_channel == workforce_common::channels::DESK_CHANNEL;
     let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
     let token = ws_token(&headers, query.token.as_deref());
     let (caller, slot) = match crate::socket_limits::admit(&state, "/ws", origin, &token).await {
@@ -1642,6 +1649,7 @@ async fn ws_handler(
                 declared,
                 card,
                 resync,
+                shows_channels,
                 agent_id,
                 caller,
             )
@@ -2620,6 +2628,7 @@ async fn handle_ws(
     declared: bool,
     card: bool,
     resync: bool,
+    shows_channels: bool,
     agent_id: Option<String>,
     caller: WsCaller,
 ) {
@@ -2668,6 +2677,16 @@ async fn handle_ws(
     });
     if let Some(ref sid) = initial_session_id {
         *conn_session.lock().await = Some(sid.clone());
+    }
+    if let (true, Some(sid), Some(service), Some(_)) = (
+        shows_channels,
+        initial_session_id.as_deref(),
+        state.registry.get(resolved_id),
+        identity_id.as_deref(),
+    ) {
+        if let Err(e) = crate::boss::channels::shows(service.sessions.as_ref(), sid) {
+            tracing::warn!(session = sid, error = %format!("{e:#}"), "that the person's Desk shows work channels wasn't kept: their boss opens none yet");
+        }
     }
     let anchored_session_id = initial_session_id.clone();
 

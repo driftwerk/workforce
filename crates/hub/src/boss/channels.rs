@@ -23,6 +23,37 @@ use crate::conversation_seed::{render, SeedLine, SeedScope};
 /// children whatever it says.
 pub(crate) const FEATURE: &str = "boss.work_channels";
 
+/// What the DM of a person's main conversation keeps once their Desk said,
+/// on its link, that it shows work channels: until then their boss opens
+/// none, whatever their `channels` setting says, and they keep the threads
+/// of their DM alone.
+const SHOWN: &str = "desk_shows_channels";
+
+/// Keeps, in the person's DM session `dm`, that their Desk shows channels.
+pub(crate) fn shows(sessions: &dyn SessionStore, dm: &str) -> Result<()> {
+    sessions.merge_metadata(
+        dm,
+        serde_json::Map::from_iter([(SHOWN.to_string(), serde_json::Value::Bool(true))]),
+        &[],
+    )
+}
+
+/// Whether `c`'s family keeps work channels: its person's setting is `on`,
+/// it is their own main family, and their Desk shows them.
+pub(crate) fn kept(sessions: &dyn SessionStore, c: &Conversation, on: bool) -> Result<bool> {
+    if !on || c.key.family() != super::BossKey::MAIN {
+        return Ok(false);
+    }
+    Ok(sessions
+        .get(&c.root().to_string())?
+        .is_some_and(|dm| dm.metadata.get(SHOWN) == Some(&serde_json::Value::Bool(true))))
+}
+
+/// Why no channel is opened or given work while the person's Desk doesn't
+/// show channels yet, their setting on.
+pub(crate) const UNSHOWN: &str =
+    "The person's Desk doesn't show work channels yet: this work stays with you in main.";
+
 /// How many children a family keeps open at once.
 pub(crate) const MAX_OPEN: usize = 30;
 

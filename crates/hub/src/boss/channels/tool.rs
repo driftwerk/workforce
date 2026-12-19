@@ -17,7 +17,9 @@ use workforce_core::text_enum;
 use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 
-use super::{about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF};
+use super::{
+    about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF, UNSHOWN,
+};
 use crate::boss::store::{BossStore, ChannelState, Conversation, NewNotice, NoticeKind};
 use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
@@ -108,6 +110,17 @@ impl ChannelTool {
             .map(|(_, o)| o.updates.cadence)
             .unwrap_or_default();
         let cadence = crate::boss::updates::of(self.store.as_ref(), &main, base).await;
+        let off = match super::kept(service.sessions.as_ref(), &main, cadence.channels) {
+            Ok(true) => None,
+            Ok(false) if cadence.channels => Some(UNSHOWN),
+            Ok(false) => Some(OFF),
+            Err(e) => return Err(unread(e)),
+        };
+        if let (Some(why), Act::Open | Act::Hand | Act::Promote | Act::Move, None) =
+            (off, act, &c.child)
+        {
+            return Err(format!("Not done: {why}"));
+        }
         let r = Reached {
             crew: &crew,
             service: &service,
@@ -122,9 +135,6 @@ impl ChannelTool {
             (Act::Tell, true) => tell_main_of(&r, input).await,
             (Act::Read, true) => read(&r, r.main.id, SeedScope::Main, input),
             (_, true) => Err("Only your main conversation does that: tell it what you need with crew.channel tell.".into()),
-            (Act::Open | Act::Hand | Act::Promote | Act::Move, false) if !r.cadence.channels => {
-                Err(format!("Not done: {OFF}"))
-            }
             (Act::Open, false) => opened(&r, input).await,
             (Act::Hand, false) => handed(&r, input).await,
             (Act::Take, false) => taken(&r, input).await,

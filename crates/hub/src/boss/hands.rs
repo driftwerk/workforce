@@ -118,13 +118,21 @@ impl HubHands {
     }
 
     /// Brings the channels of `c`, a main conversation, to what its
-    /// person's `channels` setting says ([`super::channels::switched`]):
-    /// its boss's service and whether they are on, while it oversees.
+    /// person's `channels` setting and their Desk say
+    /// ([`super::channels::kept`], [`super::channels::switched`]): its
+    /// boss's service and whether they are on, while it oversees.
     async fn switched(&self, c: &Conversation) -> Option<(Arc<AgentService>, bool)> {
         let (_, service, o) = self.boss(c)?;
-        let on = super::updates::of(self.bosses.store.as_ref(), c, o.updates.cadence)
+        let setting = super::updates::of(self.bosses.store.as_ref(), c, o.updates.cadence)
             .await
             .channels;
+        let on = match super::channels::kept(service.sessions.as_ref(), c, setting) {
+            Ok(on) => on,
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether the person's Desk shows work channels couldn't be read: they are left as they are");
+                return None;
+            }
+        };
         if let Err(e) =
             super::channels::switched(&self.bosses, service.sessions.as_ref(), c, on).await
         {

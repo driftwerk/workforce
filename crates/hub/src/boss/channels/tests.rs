@@ -1183,3 +1183,31 @@ async fn two_replicas_open_one_channel_in_one_thread_session() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_family_keeps_channels_only_when_on_its_own_and_its_desk_shows_them() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let group = Conversation {
+        key: BossKey {
+            scope: "team-billing".into(),
+            ..main.key.clone()
+        },
+        ..main.clone()
+    };
+    assert!(
+        !kept(&sessions, &main, true).unwrap(),
+        "its Desk said nothing"
+    );
+    shows(&sessions, &main.id.to_string()).unwrap();
+    assert!(kept(&sessions, &main, true).unwrap());
+    assert!(
+        !kept(&sessions, &main, false).unwrap(),
+        "the person turned them off"
+    );
+    assert!(
+        !kept(&sessions, &group, true).unwrap(),
+        "a group's keeps none"
+    );
+}
