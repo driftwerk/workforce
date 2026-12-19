@@ -30,8 +30,15 @@ use crate::desk_crew::cadence_tool::{changes, describe};
 use crate::desk_crew::CrewHub;
 use crate::serve::AgentService;
 
-/// What Desk may offer, this hub understanding it (§7.1).
-pub(crate) const OPTIONS: [&str; 4] = ["needs_you_off", "stopped", "working_notes", "very_quiet"];
+/// What Desk may offer, this hub understanding it (§7.1): with `channels`,
+/// the switch for work channels (DW-927 §10).
+pub(crate) const OPTIONS: [&str; 5] = [
+    "needs_you_off",
+    "stopped",
+    "working_notes",
+    "very_quiet",
+    "channels",
+];
 
 /// The line each conversation made before this release is owed once.
 pub(crate) const FOLLOWING: &str = "updates:v1";
@@ -260,7 +267,7 @@ pub(crate) struct Shown {
     pub settings: toml::Table,
     /// The preset they are, if one: any other is Custom.
     pub preset: Option<&'static str>,
-    pub options: [&'static str; 4],
+    pub options: [&'static str; 5],
     pub next_roundup: Option<DateTime<Utc>>,
     pub held: Waiting,
     pub quiet_now: bool,

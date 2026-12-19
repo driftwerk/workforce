@@ -72,12 +72,24 @@ pub(crate) fn dm_unread(
     owner: &str,
     floor: DateTime<Utc>,
 ) -> eyre::Result<(Option<ConversationRead>, ConversationUnread)> {
-    let point = store.desk_read(owner, DESK_CHANNEL)?;
+    unread_on(store, agent, owner, DESK_CHANNEL, floor)
+}
+
+/// [`dm_unread`] on `channel`, one of `owner`'s Desk conversations with
+/// `agent`: their DM, or a thread of it.
+pub(crate) fn unread_on(
+    store: &dyn SessionStore,
+    agent: &str,
+    owner: &str,
+    channel: &str,
+    floor: DateTime<Utc>,
+) -> eyre::Result<(Option<ConversationRead>, ConversationUnread)> {
+    let point = store.desk_read(owner, channel)?;
     let page = crate::desk_conversations::page(
         store,
         &Speaker::agent(agent, agent),
         owner,
-        DESK_CHANNEL,
+        channel,
         Cursor::Newest,
         COUNT_READ,
     )
@@ -251,6 +263,33 @@ mod tests {
             (unread.count, unread.for_you, unread.first.as_deref()),
             (1, 0, Some("a1"))
         );
+    }
+
+    /// A thread of the DM, a work channel's place, counts what is unread in
+    /// it alone, from the floor.
+    #[test]
+    fn a_threads_unread_is_its_own() {
+        use workforce_common::session::{InMemorySessionStore, SessionStore};
+        let store = InMemorySessionStore::new();
+        let mut dm = store.get_or_create(DESK_CHANNEL, "ann", "scout").unwrap();
+        dm.add_assistant_message("in the DM", 1);
+        store.save(&dm).unwrap();
+        let channel =
+            workforce_common::channels::desk::dm_thread_channel(&uuid::Uuid::new_v4().to_string());
+        let mut thread = store.get_or_create(&channel, "ann", "scout").unwrap();
+        thread.add_user_message("go on", None);
+        thread.add_assistant_message("on it", 1);
+        thread.add_assistant_message("done", 1);
+        store.save(&thread).unwrap();
+        for m in &thread.messages {
+            store.append_to_archive(&thread.id, m).unwrap();
+        }
+        let long_ago = Utc::now() - chrono::Duration::days(1);
+        let (read, unread) = unread_on(&store, "scout", "ann", &channel, long_ago).unwrap();
+        assert_eq!(read, None, "this store keeps no points");
+        assert_eq!((unread.count, unread.for_you), (2, 2));
+        let (_, none) = unread_on(&store, "scout", "ann", &channel, Utc::now()).unwrap();
+        assert_eq!(none.count, 0, "nothing after the floor");
     }
 
     #[test]

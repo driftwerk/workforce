@@ -256,6 +256,14 @@ async fn desk_is_shown_the_settings_where_they_are_kept_and_what_waits_for_the_r
         said["held"],
         json!({ "roundup": 2, "kept": 1, "needsYou": 1 })
     );
+    assert_eq!(
+        (
+            said["settings"]["channels"].clone(),
+            said["options"][4].clone()
+        ),
+        (json!("on"), json!("channels")),
+        "Desk reads the channels switch, and is offered it"
+    );
 
     let custom = Cadence {
         roundup: RoundupEvery::Minutes(30),

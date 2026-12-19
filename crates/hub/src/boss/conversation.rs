@@ -9,7 +9,7 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Oversight, Runtime};
-use workforce_common::session::{Session, BOSS_KEY};
+use workforce_common::session::{Session, SessionStore, BOSS_KEY};
 use workforce_nats::chat::TurnControl;
 
 use super::store::{Conversation, PauseWhy, Pausing};
@@ -62,19 +62,26 @@ pub(crate) async fn ensure(
     };
     let id = id_of(&session)?;
     if !session.is_boss_conversation() {
-        let mark = json!({
-            "agent": key.agent,
-            "person": key.person,
-            "scope": key.scope,
-            "runtime": "conversation",
-        });
-        service.sessions.merge_metadata(
-            &session.id,
-            serde_json::Map::from_iter([(BOSS_KEY.to_string(), mark)]),
-            &[],
-        )?;
+        mark(service.sessions.as_ref(), &session.id, &key)?;
     }
     Ok(Some(bosses.store.ensure(id, &key).await?))
+}
+
+/// Marks `session` as the one conversation of `key` ([`BOSS_KEY`]), as a
+/// thread or channel of a main is too: its turns are a boss's rounds, and
+/// it is never rotated or rolled over.
+pub(crate) fn mark(sessions: &dyn SessionStore, session: &str, key: &BossKey) -> Result<()> {
+    let mark = json!({
+        "agent": key.agent,
+        "person": key.person,
+        "scope": key.scope,
+        "runtime": "conversation",
+    });
+    sessions.merge_metadata(
+        session,
+        serde_json::Map::from_iter([(BOSS_KEY.to_string(), mark)]),
+        &[],
+    )
 }
 
 /// The Desk DM a new conversation for `key` runs in: the boss's with the

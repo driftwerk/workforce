@@ -23,7 +23,7 @@ use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
 use workforce_desk::crew::Extras;
 use workforce_desk::model::SessionState;
-use workforce_desk::open_item::{OpenKind, OpenState};
+use workforce_desk::open_item::{OpenItem, OpenState};
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_write::SessionLink;
 use workforce_nats::chat::ChatProgress;
@@ -479,7 +479,7 @@ impl Hands for HubHands {
             .items_not_closed(Some(boss))
             .await?
             .into_iter()
-            .filter(|i| matches!(i.kind, OpenKind::Ask | OpenKind::Confirm))
+            .filter(OpenItem::waits_on_answer)
             .filter(|i| i.said() && i.state == OpenState::Open)
             .collect();
         Ok(Beside {
@@ -716,7 +716,9 @@ impl Drop for Own {
 
 /// One turn of `c` on `input` in its session, its progress shown where its
 /// person sees the conversation. Unrun when `c` was paused before it went
-/// live: a stop made since finds it live, to cut it, or this sees it.
+/// live: a stop made since finds it live, to cut it, or this sees it. A
+/// child's session is marked its boss conversation first, as one opened
+/// before children were marked isn't.
 async fn attempt(
     turns: &Turns,
     service: &Arc<AgentService>,
@@ -737,6 +739,9 @@ async fn attempt(
         .is_none_or(|now| now.pause.is_some())
     {
         return Ok(Ended::Unrun);
+    }
+    if c.child.is_some() {
+        super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
     let person = c.key.person.as_str();

@@ -1142,6 +1142,115 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
     .await;
 }
 
+/// A thread's own conversation that heard the person in it tells them in
+/// the thread, its own session, as its reply to their ask there, though
+/// its session was opened before a child's was marked its boss's; its
+/// closing words are a working note there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_threads_turn_tells_the_person_in_the_thread_as_its_reply() {
+    use crate::boss::closing::{BossTurn, Closing};
+    use crate::boss::runner::{Ended, Hands as _};
+    use workforce_common::channels::desk::dm_thread_channel;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "nudge = true"),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let hands = crate::boss::hands::HubHands::new(
+            &crew,
+            crate::boss::Bosses::local(Arc::clone(&store)),
+        );
+        hands.ready().await;
+        let main = store
+            .find(&BossKey::main("desk", PERSON))
+            .await
+            .unwrap()
+            .expect("made when readied");
+        let parent = Uuid::new_v4().to_string();
+        let channel = dm_thread_channel(&parent);
+        let session = overseer
+            .sessions
+            .get_or_create(&channel, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&session).unwrap();
+        let c = store
+            .ensure_child(session.id.parse().unwrap(), &main, None, &parent)
+            .await
+            .unwrap();
+        assert!(!session.is_boss_conversation(), "opened unmarked");
+        const ANSWER: &str = "Here is the build, by status:\n- 3 done\n- 2 in progress";
+        let place = format!("thread:{parent}:m1");
+        let given = heard(&store, &c, &place, "Draw the build by status.").await;
+        calls_tool_once(
+            &llm,
+            "Draw the build by status.",
+            "crew_tell_person",
+            json!({ "text": ANSWER }),
+        )
+        .await;
+        says_once(&llm, "Told the person, in their thread.", "Told them.").await;
+        let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+        let round = format!(
+            "{} the person wrote to you, in thread {parent} of your DM:\nDraw the build by status.",
+            crate::desk_surface::CHECK_IN
+        );
+        let turn = BossTurn::new(c.latest_turn(), &given);
+        assert_eq!(turn.thread(), Some(parent.clone()));
+        let ended = hands.run(&c, &round, &turn, work).await;
+
+        let Ended::Kept { closing, .. } = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(closing, Closing::Answered);
+        let ask = store
+            .item(crate::boss::work::asks::ask_id(c.id, &place))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            ask.replied_at.is_some(),
+            "its reply to their ask in the thread"
+        );
+        let sid = c.id.to_string();
+        let thread = overseer.sessions.get(&sid).unwrap().unwrap();
+        assert!(thread.is_boss_conversation(), "marked as it turned");
+        let kept: Vec<_> = thread
+            .messages
+            .iter()
+            .filter(|m| m.content == ANSWER)
+            .collect();
+        assert_eq!(kept.len(), 1, "one row, in the thread");
+        let mark = kept[0].desk.clone().expect("marked");
+        assert!(mark.told && !mark.note, "told, never a note: {mark:?}");
+        let closing = thread.messages.last().unwrap();
+        assert_eq!(closing.content, "Told them.");
+        assert!(closing
+            .desk
+            .as_ref()
+            .is_some_and(|mark| mark.note && !mark.told));
+        assert!(!overseer
+            .sessions
+            .get(&main.id.to_string())
+            .unwrap()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.content == ANSWER));
+    })
+    .await;
+}
+
 /// The person's reply in a thread of the boss's DM is the thread's own
 /// conversation's, beside the main one: the turn it wakes acts as the boss,
 /// starting the session they asked for, and its answer goes into their
@@ -1892,7 +2001,13 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         assert_eq!(read["settings"]["needs_you"], "right_away");
         assert_eq!(
             read["options"],
-            json!(["needs_you_off", "stopped", "working_notes", "very_quiet"])
+            json!([
+                "needs_you_off",
+                "stopped",
+                "working_notes",
+                "very_quiet",
+                "channels"
+            ])
         );
         for key in ["preset", "nextRoundup", "held", "quietNow"] {
             assert!(read.get(key).is_some(), "{key} in {read}");
