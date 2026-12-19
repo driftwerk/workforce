@@ -447,39 +447,61 @@ impl Limits {
         }
     }
 
+    /// Weighs `c`'s round as its family's: what holds a child back holds
+    /// its main too, and each crossing is kept and told once, in main.
     async fn weigh(&self, c: &Conversation, r: Reading) -> Result<Round> {
         let (now, tz) = (Utc::now(), self.hub.timezone());
+        let main = self.main_of(c).await?;
         if let Some(h) = hold(&r) {
-            if self.store.pause(c.id, h.why, h.until).await? == Pausing::Paused {
-                let watches = self.store.watches(c.id).await?.len();
+            let own = self.store.pause(c.id, h.why, h.until).await?;
+            let family = match c.child {
+                None => own,
+                Some(_) => self.store.pause(main.id, h.why, h.until).await?,
+            };
+            if family == Pausing::Paused {
+                let watches = self.store.watches(main.id).await?.len();
                 let text = paused_words(&h, &r, watches, now, tz);
                 let what = format!("{}:{}", h.why.as_str(), now.timestamp_micros());
                 if h.card {
-                    self.ask_go_on(c, card_key(c.id, &what), text.clone()).await;
+                    self.ask_go_on(&main, card_key(main.id, &what), text.clone())
+                        .await;
                 }
-                self.say(c, text, format!("paused:{what}")).await;
+                self.say(&main, text, format!("paused:{what}")).await;
             }
             return Ok(Round::Held);
         }
         if let Some(held) = r.held.as_ref().filter(|_| !r.work.allowed.past_limit(now)) {
-            let crossed = crossing(c.id, held, now, tz);
+            let crossed = crossing(main.id, held, now, tz);
             if self.store.record(&crossed).await?.is_some() {
-                let watches = self.store.watches(c.id).await?.len();
-                let items = super::work::held(self.store.as_ref(), c).await?;
+                let watches = self.store.watches(main.id).await?.len();
+                let items = super::work::held(self.store.as_ref(), &main).await?;
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
                 let what = held.until.timestamp().to_string();
-                self.ask_go_on(c, card_key(c.id, &what), text.clone()).await;
-                self.say(c, text, crossed.dedupe).await;
+                self.ask_go_on(&main, card_key(main.id, &what), text.clone())
+                    .await;
+                self.say(&main, text, crossed.dedupe).await;
             }
         }
         if let Some(budget) = &r.budget {
-            let crossed = budget_crossing(c.id, budget, now, tz);
+            let crossed = budget_crossing(main.id, budget, now, tz);
             if self.store.record(&crossed).await?.is_some() {
-                self.say(c, budget_words(budget, now, tz), crossed.dedupe)
+                self.say(&main, budget_words(budget, now, tz), crossed.dedupe)
                     .await;
             }
         }
         Ok(Round::Run(r.work))
+    }
+
+    /// `c`'s main: itself, or the one it runs beside.
+    async fn main_of(&self, c: &Conversation) -> Result<Conversation> {
+        match c.child {
+            None => Ok(c.clone()),
+            Some(_) => self
+                .store
+                .conversation(c.root())
+                .await?
+                .ok_or_else(|| eyre!("the main conversation {} is gone", c.root())),
+        }
     }
 
     /// Why `c`'s boss may not start a new session now: its plan is past the
