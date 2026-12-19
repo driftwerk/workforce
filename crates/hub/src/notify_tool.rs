@@ -492,9 +492,10 @@ impl NotifyTool {
             }
             Made::Limited => {
                 return Ok(Err(
-                    "You are over your hourly limit of notifications, and a promise counts as \
-                     one: nothing was promised. Say it in the conversation instead, and promise \
-                     it later if they still want it."
+                    "No promise was made: you are over your hourly limit of notifications, and \
+                     a promise counts as one. Tell them now that you can't promise it, and that \
+                     they can ask again later or raise your limit in their Notifications \
+                     settings."
                         .into(),
                 ))
             }
