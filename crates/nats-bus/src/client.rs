@@ -32,6 +32,8 @@ pub async fn publish_json<T: Serialize>(
 /// writes the subscription out; the server answers a request only after
 /// every command sent before it, so one to an inbox nobody listens on is
 /// answered, as having no responders, once the subscription is in place.
+/// That is one round trip to the server the client is connected to; a
+/// cluster's other servers hear of the subscription a moment later.
 pub async fn subscribed(
     nats: &async_nats::Client,
     subject: impl async_nats::ToSubject,

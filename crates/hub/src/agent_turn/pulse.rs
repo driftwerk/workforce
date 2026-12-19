@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use workforce_agent::runner::ProgressEvent;
 
@@ -43,21 +43,34 @@ impl Default for Beat {
 impl Pulse {
     /// Where progress is sent to be heard on its way on to `sink`, when
     /// there is one, for as long as it is held.
-    pub(crate) fn tap(
-        &self,
-        sink: Option<mpsc::Sender<ProgressEvent>>,
-    ) -> mpsc::Sender<ProgressEvent> {
-        let (tap, mut events) = mpsc::channel(RELAYED);
+    pub(crate) fn tap(&self, sink: Option<mpsc::Sender<ProgressEvent>>) -> Tap {
+        let (events, mut sent) = mpsc::channel(RELAYED);
+        let (drains, mut drained) = mpsc::channel::<oneshot::Sender<()>>(1);
         let pulse = self.clone();
+        let relay = async move |event: ProgressEvent| {
+            pulse.heard(&event);
+            if let Some(sink) = &sink {
+                let _ = sink.send(event).await;
+            }
+        };
         tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                pulse.heard(&event);
-                if let Some(sink) = &sink {
-                    let _ = sink.send(event).await;
+            loop {
+                tokio::select! {
+                    biased;
+                    event = sent.recv() => match event {
+                        Some(event) => relay(event).await,
+                        None => break,
+                    },
+                    Some(done) = drained.recv() => {
+                        while let Ok(event) = sent.try_recv() {
+                            relay(event).await;
+                        }
+                        let _ = done.send(());
+                    }
                 }
             }
         });
-        tap
+        Tap { events, drains }
     }
 
     /// Hears `event`: the turn is heard now, and a tool it starts or ends
@@ -87,6 +100,29 @@ impl Pulse {
                 (0, false) => tokio::time::sleep_until(due).await,
                 _ => tokio::time::sleep_until(now + window).await,
             }
+        }
+    }
+}
+
+/// A [`Pulse::tap`]: where progress is sent, and how to know all sent so
+/// far has gone on.
+pub(crate) struct Tap {
+    events: mpsc::Sender<ProgressEvent>,
+    drains: mpsc::Sender<oneshot::Sender<()>>,
+}
+
+impl Tap {
+    /// Where progress is sent.
+    pub(crate) fn sender(&self) -> mpsc::Sender<ProgressEvent> {
+        self.events.clone()
+    }
+
+    /// Resolves once all progress sent before it has been heard and has
+    /// reached the sink.
+    pub(crate) async fn drained(&self) {
+        let (done, gone) = oneshot::channel();
+        if self.drains.send(done).await.is_ok() {
+            let _ = gone.await;
         }
     }
 }
@@ -124,7 +160,7 @@ mod tests {
     async fn a_turn_unheard_for_its_window_stalls_and_every_beat_puts_that_off() {
         let (watcher, mut watched) = mpsc::channel(8);
         let pulse = Pulse::default();
-        let progress = pulse.tap(Some(watcher));
+        let progress = pulse.tap(Some(watcher)).sender();
         tokio::time::advance(WINDOW / 2).await;
         progress.send(ProgressEvent::Thinking).await.unwrap();
         settled().await;
@@ -142,10 +178,24 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn what_was_sent_before_a_drain_has_reached_the_sink_once_it_resolves() {
+        let (watcher, mut watched) = mpsc::channel(8);
+        let tap = Pulse::default().tap(Some(watcher));
+        let progress = tap.sender();
+        for _ in 0..3 {
+            progress.send(ProgressEvent::Thinking).await.unwrap();
+        }
+        tap.drained().await;
+        for _ in 0..3 {
+            assert!(matches!(watched.try_recv(), Ok(ProgressEvent::Thinking)));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_tool_running_holds_the_stall_off_until_it_ends_and_a_round_forgets_it() {
         let pulse = Pulse::default();
-        let progress = pulse.tap(None);
+        let progress = pulse.tap(None).sender();
         let tool = ProgressEvent::ToolStart {
             name: "crew.read".into(),
             round: 0,

@@ -762,6 +762,30 @@ async fn turn_progress_matches_runner_shape_one_response_one_done() {
     );
 }
 
+/// A hub tool a CLI round calls is heard by the turn before its response
+/// and done.
+#[tokio::test]
+async fn a_cli_rounds_tool_progress_reaches_the_turn_before_its_response() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    let read = Canned::new("email.read", json!({ "body": "Hi" }), false);
+    hub.service
+        .tools
+        .register(Arc::clone(&read) as Arc<dyn workforce_agent::tools::Tool>);
+    hub.claude
+        .script(None, &calling(&[("email_read", json!({}))], "Read it."));
+
+    let (events, result) = hub.stream(ALICE, "read my mail", None, None).await;
+    result.unwrap();
+
+    assert_eq!(read.runs(), 1, "{}", hub.claude.file("1.mcp1"));
+    let at = |is: fn(&ProgressEvent) -> bool| events.iter().position(is);
+    let ended = at(|e| matches!(e, ProgressEvent::ToolEnd { .. })).expect("the tool's end");
+    let response = at(|e| matches!(e, ProgressEvent::Response { .. })).expect("a response");
+    let done = at(|e| matches!(e, ProgressEvent::Done { .. })).expect("done");
+    assert!(ended < response && response < done, "{events:?}");
+}
+
 #[tokio::test]
 async fn cli_turn_response_is_final_message_not_narration() {
     let hub = hub(claude_first).await;
