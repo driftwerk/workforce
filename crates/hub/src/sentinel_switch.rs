@@ -1,5 +1,6 @@
-//! The switch an agent's owner or an admin flips: whether the agent acts on
-//! its own or asks first (`[sentinel] asks`, read by [`crate::sentinel_asks`]).
+//! The switch an agent's owner or an admin flips, shown to everyone the agent
+//! is listed to: whether it acts on its own or asks first (`[sentinel] asks`,
+//! read by [`crate::sentinel_asks`]).
 //!
 //! It is shown and flipped the same way from the hub's API, its settings page
 //! and Slack's `cmd: asks on|off`. A flip is saved through the settings' own
@@ -22,7 +23,11 @@ use crate::serve::AgentService;
 /// The audit action of a flip of the switch.
 pub const FLIPPED: &str = "sentinel.asks";
 
-/// The switch as its owner sees it.
+/// The feature a hub that serves the switch to everyone its agent is listed
+/// to declares to a Desk (`/api/agents/{id}/sentinel-asks`).
+pub const FEATURE: &str = "desk.acts_on_its_own";
+
+/// The switch as whoever looks sees it.
 #[derive(Debug, Serialize)]
 pub struct Shown {
     pub asks: Asks,
@@ -30,7 +35,9 @@ pub struct Shown {
     pub can_change: bool,
     /// What it asks about even when it acts on its own.
     pub never: Vec<&'static str>,
-    /// The rules a person set that make it ask either way.
+    /// The rules a person set that make it ask either way: for whoever may
+    /// flip it, as the hub's rules are management detail; empty for anyone
+    /// else.
     pub still_asked_by: Vec<StillAsked>,
 }
 
@@ -65,11 +72,16 @@ impl std::fmt::Display for Unflipped {
 
 /// `service`'s switch, as `store`'s history says, as `by` sees it.
 pub async fn shown(service: &AgentService, store: Option<&WorkflowStore>, by: &By<'_>) -> Shown {
+    let can_change = may_flip(service, by);
     Shown {
         asks: crate::sentinel_asks::asks_in(service, store).await,
-        can_change: may_flip(service, by),
+        can_change,
         never: WITHOUT_YOU.map(WithoutYou::why).to_vec(),
-        still_asked_by: still_asked_by(service),
+        still_asked_by: if can_change {
+            still_asked_by(service)
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -362,6 +374,19 @@ mod tests {
         assert!(
             !names.iter().any(|n| n == "theirs" || n == "allowed"),
             "{names:?}"
+        );
+
+        *service.owner_override.write() = Some((Some(OWNER.into()), OwnerType::User));
+        assert!(!shown(&service, None, &by(OWNER, "web"))
+            .await
+            .still_asked_by
+            .is_empty());
+        assert_eq!(
+            shown(&service, None, &by(SOMEONE, "web"))
+                .await
+                .still_asked_by,
+            Vec::new(),
+            "someone it is only listed to isn't told the hub's rules"
         );
     }
 }

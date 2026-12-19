@@ -292,10 +292,7 @@ pub(crate) async fn thread(
     session: Uuid,
     anchor: &str,
 ) -> Result<Conversation> {
-    let child = bosses
-        .store
-        .ensure_child(session, main, None, anchor)
-        .await?;
+    let child = ensured(bosses, sessions, session, main, None, anchor).await?;
     let brief = [None, said(sessions, main.id, None, SeedScope::Main)?];
     begun(bosses, &child, brief).await?;
     Ok(child)
@@ -321,7 +318,25 @@ async fn child_on(
             session.id
         )
     })?;
-    bosses.store.ensure_child(id, main, item, anchor).await
+    ensured(bosses, sessions, id, main, item, anchor).await
+}
+
+/// The child of `main` in `session`, for `item` or the thread on `anchor`,
+/// with its session marked as its own boss conversation.
+async fn ensured(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    session: Uuid,
+    main: &Conversation,
+    item: Option<Uuid>,
+    anchor: &str,
+) -> Result<Conversation> {
+    let child = bosses
+        .store
+        .ensure_child(session, main, item, anchor)
+        .await?;
+    super::conversation::mark(sessions, &session.to_string(), &child.key)?;
+    Ok(child)
 }
 
 /// Tells the person's Desks, on every replica, that `c`, a child, begins a
