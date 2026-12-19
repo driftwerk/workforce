@@ -17,11 +17,11 @@ async fn hub_answering_pushes(status: Arc<AtomicU16>) -> String {
         axum::routing::post(move || {
             let status = StatusCode::from_u16(status.load(Ordering::SeqCst)).unwrap();
             async move {
-                let words = (status == StatusCode::UNAUTHORIZED)
-                    .then(
-                        || json!({ "error": "This hub doesn't know that token, or it has ended." }),
-                    )
-                    .unwrap_or_else(|| json!({}));
+                let words = if status == StatusCode::UNAUTHORIZED {
+                    json!({ "error": "This hub doesn't know that token, or it has ended." })
+                } else {
+                    json!({})
+                };
                 (status, Json(words))
             }
         }),
