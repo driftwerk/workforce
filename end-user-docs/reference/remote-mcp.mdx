@@ -27,7 +27,7 @@ public_url = "https://workforce.example.com"   # printed in the connect commands
 enabled = true
 # token_ttl_days = 90
 # max_tokens_per_user = 10
-# tools_allow = ["workflow", "playbook", "scheduler", "reminder", "wasm_skill.*",
+# tools_allow = ["workflow", "playbook", "scheduler", "reminder", "notify", "wasm_skill.*",
 #                "vault.*", "secret.list", "identity.whoami", "system.list_skills",
 #                "system.enable_skill", "system.install_external_skill",
 #                "system.uninstall_external_skill", "system.list_external_skills",
@@ -95,6 +95,7 @@ the guidance the model follows.
 | `wasm_skill.*` | Scaffold, build, test, install, and share WASM skills | [Skills](/docs/concepts/skills) |
 | `system.install_external_skill`, `system.list_external_skills`, `system.uninstall_external_skill`, `system.publish_external_skill` | Install external (SKILL.md) skills from GitHub, and list, remove, and publish them | [Skills](/docs/concepts/skills#writing-an-instruction-skill) |
 | `scheduler`, `reminder` | Schedule agent work and set reminders | [Schedules](/docs/concepts/schedules) |
+| `notify` | Pop up a notification on your Desk, now or when something happens | [Notifications](/docs/concepts/notifications) |
 | `vault.*`, `secret.list` | Manage your credentials | [Vault](/docs/configuration/vault) |
 | `skill.*` | Grant and revoke WASM skills, and share skills of either kind, as yourself | [Skills](/docs/concepts/skills#from-claude-code) |
 | `pipeline.*` | Define pipelines and read or record where items sit | [Pipelines](/docs/concepts/pipelines) |

@@ -1,0 +1,73 @@
+---
+title: Notifications
+description: Let an agent pop up a notification on your Desk the moment something you asked about happens.
+---
+
+# Notifications
+
+The `notify` tool lets an agent pop up a notification for the person it works for.
+On Desk it pops up the way a reminder does, with **Open** and **Dismiss** and no
+snooze. It is also kept in the agent's conversation and in the Notifications
+history. It is available in chat and over [remote MCP](/docs/reference/remote-mcp)
+as `wf_notify`.
+
+It reaches only you, the person the agent is working for. An agent can't notify
+anyone else.
+
+## Sending one now
+
+`notify` with `action: "send"` (the default) takes:
+
+- **`title`**: what it says, up to 120 characters, plain text.
+- **`body`**: optional detail, up to 1000 characters, plain text.
+- **`open`**: where **Open** goes. That is one of `{"url": "https://…"}` (an
+  `https` or `http` address only, shown before it is opened),
+  `{"session": "…"}` (a Desk session) or `{"room": "…"}` (a room's id). Without
+  one, **Open** goes to the agent's conversation.
+- **`importance`**: `normal` (the default) or `important`. An important one looks
+  different, and can pass your quiet hours when you let it.
+- **`key`**: optional. A second notification with the same key within a day is
+  the same notification, so the agent can retry safely. Without a key, the same
+  title, body and link within ten minutes count as the same.
+
+It answers with what became of the notification:
+
+| Status | Meaning |
+|---|---|
+| `delivered` | It popped up, and it is saved in your conversation with the agent. With no Desk conversation with the agent, it went to your Slack DM instead. |
+| `held` | It's your quiet hours. It is kept in your history, silent. |
+| `muted` | You muted this agent's notifications. It is kept in your history. |
+| `limited` | The agent is over your hourly limit. Its title is kept in your history. |
+| `duplicate` | The same one was sent already. |
+
+`action: "list"` shows the agent its last notifications to you, and what you did
+with each one.
+
+## Notify me when…
+
+Ask in plain words: "notify me when all three PRs are merged". The agent sets up a
+recurring [scheduled job](/docs/concepts/schedules) that checks, as you, and calls
+`notify` once the answer is yes, with a `key` so a retried check notifies you
+once. Give the job `max_runs` or `expires_in` so it stops on its own.
+
+## Your settings
+
+Each agent's section in Desk has a **Notifications** part.
+
+These are kept on the agent's hub, so they hold on every computer:
+
+- Let the agent notify you, or mute it.
+- Quiet hours, and whether important ones pass them.
+- The hourly limit: 10 an hour and 3 important ones by default, up to 60 and 10.
+- A copy to your Slack DM, and saying it on the voice device you asked from.
+
+These are kept on each computer:
+
+- Whether it pops up, where, and how big.
+- Whether it also shows as a system notification.
+- The sound it plays.
+
+The boss's update settings ("very quiet", "roundups only") never hold a
+notification. Only your own mute, quiet hours and limit do.
+
+Notifications are kept for 30 days.
