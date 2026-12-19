@@ -1,6 +1,6 @@
 //! `GET`/`PUT /api/agents/{id}/sentinel-asks`: its owner and admins see and
 //! flip whether the agent acts on its own, as does the hub's own token;
-//! anyone else finds no agent.
+//! anyone else finds no agent. They read what it did on its own too.
 
 use std::sync::Arc;
 
@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use serde_json::{json, Value};
 
+use workforce_common::admin::AuditOutcome;
 use workforce_common::settings::{AgentConfig, WorkforceConfig};
 use workforce_hub::gateway::router;
 use workforce_hub::serve::{AgentService, Compose as _};
@@ -55,9 +56,19 @@ async fn fixture() -> Fixture {
 
 impl Fixture {
     async fn call(&self, method: Method, bearer: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.call_at(PATH, method, bearer, body).await
+    }
+
+    async fn call_at(
+        &self,
+        path: &str,
+        method: Method,
+        bearer: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let request = Request::builder()
             .method(method)
-            .uri(PATH)
+            .uri(path)
             .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
@@ -120,4 +131,50 @@ async fn its_owner_and_an_admin_see_and_flip_it_and_no_one_else_does() {
         .call(Method::PUT, &owner, Some(json!({"asks": "sometimes"})))
         .await;
     assert!(status.is_client_error(), "{status}");
+}
+
+#[tokio::test]
+async fn its_owner_and_an_admin_read_what_it_did_on_its_own_and_no_one_else_does() {
+    let fx = fixture().await;
+    let scout = fx.gateway.state.registry.get("scout").unwrap();
+    let detail = json!({"signal": "`web.fetch` would send to docs.example", "read": "web.search", "session": "desk:s1"});
+    scout
+        .telemetry_store
+        .record_audit(
+            "scout",
+            workforce_hub::sentinel_asks::RAN_ON_ITS_OWN,
+            "web.fetch",
+            Some(&detail.to_string()),
+            AuditOutcome::Success,
+        )
+        .unwrap();
+    let ran = format!("{PATH}/ran");
+
+    for bearer in [token_for(&fx.owner), fx.gateway.admin_token()] {
+        let (status, page) = fx.call_at(&ran, Method::GET, &bearer, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let [row] = page["rows"].as_array().unwrap().as_slice() else {
+            panic!("one call: {page}")
+        };
+        assert_eq!(row["tool"], "web.fetch");
+        assert_eq!(row["signal"], "`web.fetch` would send to docs.example");
+        assert_eq!(row["read"], "web.search");
+        assert!(row["at"].is_string() && row["id"].is_string(), "{row}");
+        assert!(row.get("session").is_none(), "{row}");
+        assert_eq!(page["next"], Value::Null);
+    }
+
+    let (status, _) = fx
+        .call_at(&ran, Method::GET, &token_for(&fx.outsider), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = fx
+        .call_at(
+            &format!("{ran}?before=soon"),
+            Method::GET,
+            &token_for(&fx.owner),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

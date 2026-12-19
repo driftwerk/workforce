@@ -1029,10 +1029,10 @@ impl Holding for DeskActivity {
     }
 }
 
-/// What agents notified the person of (kept 30 days) and their settings for
-/// each agent's notifications, by every name they go by: a merge hands them
-/// to the one merged into, keeping that one's own settings, a delete erases
-/// them.
+/// What agents notified the person of (kept 30 days), their settings for
+/// each agent's notifications, and what agents promised to tell them, by
+/// every name they go by: a merge hands them to the one merged into,
+/// keeping that one's own settings and promises, a delete erases them.
 pub struct Notifications;
 
 impl Notifications {

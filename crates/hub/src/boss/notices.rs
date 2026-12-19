@@ -173,8 +173,10 @@ impl DeskNotices {
         }
     }
 
-    /// Records `notice`, its conversation woken when it is new.
+    /// Records `notice` in the conversation of its family that acts on
+    /// what it is about, woken when it is new.
     async fn tell(&self, notice: NewNotice) {
+        let notice = super::channels::routed(self.store.as_ref(), notice).await;
         match self.store.record(&notice).await {
             Ok(Some(_)) => self.bus.kick(notice.conversation).await,
             Ok(None) => {}
@@ -197,6 +199,7 @@ impl BossNotices for DeskNotices {
         (!listeners.is_empty() || !linked.is_empty()).then(|| {
             Box::new(Listeners {
                 crew,
+                store: Arc::clone(&self.store),
                 listeners,
                 linked,
                 bus: Arc::clone(&self.bus),
@@ -206,6 +209,7 @@ impl BossNotices for DeskNotices {
 }
 
 /// A conversation boss and its conversation with the person.
+#[derive(Clone)]
 struct Listener {
     agent: String,
     oversight: Oversight,
@@ -216,6 +220,7 @@ struct Listener {
 /// the bosses on other hubs its links carry notices to.
 struct Listeners {
     crew: Arc<CrewHub>,
+    store: Arc<dyn BossStore>,
     listeners: Vec<Listener>,
     linked: Vec<remote::Linked>,
     bus: Arc<dyn BossBus>,
@@ -226,12 +231,10 @@ impl Listening for Listeners {
     async fn address(&self, noticed: Noticed<'_>) -> Option<Box<dyn Addressed>> {
         let mut inbox = Vec::new();
         for l in &self.listeners {
-            inbox.extend(
-                drafts(&self.crew, noticed, &l.agent, &l.oversight)
-                    .await
-                    .into_iter()
-                    .map(|d| d.to(l.conversation)),
-            );
+            for d in drafts(&self.crew, noticed, &l.agent, &l.oversight).await {
+                inbox
+                    .push(super::channels::routed(self.store.as_ref(), d.to(l.conversation)).await);
+            }
         }
         let mut outbox = Vec::new();
         for l in &self.linked {
