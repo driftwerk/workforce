@@ -3303,7 +3303,7 @@ async fn run_capped<F: std::future::Future>(turn: F, minutes: u32) -> Option<F::
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::hub_core::schedules::{
         continued_session_channel, pinned_session_channel, PINNED_SESSION_PREFIX,
@@ -4279,7 +4279,7 @@ mod tests {
         }
     }
 
-    fn hourly() -> Schedule {
+    pub(crate) fn hourly() -> Schedule {
         Schedule::Every {
             every_secs: 3600,
             anchor: None,
@@ -5071,7 +5071,7 @@ mod tests {
     /// A store other instances write too, holding encoded rows and applying
     /// each change as the Postgres store does.
     #[derive(Default)]
-    struct SharedStore(std::sync::Mutex<Vec<serde_json::Value>>);
+    pub(crate) struct SharedStore(std::sync::Mutex<Vec<serde_json::Value>>);
 
     impl SharedStore {
         /// Write `job` whole, as a peer instance would.
@@ -5081,7 +5081,7 @@ mod tests {
             rows.push(serde_json::to_value(job).unwrap());
         }
 
-        fn merge(&self, job: &ScheduledJob, fields: &[&str]) {
+        pub(crate) fn merge(&self, job: &ScheduledJob, fields: &[&str]) {
             let definition = serde_json::to_value(job).unwrap();
             let mut rows = self.0.lock().unwrap();
             match rows.iter_mut().find(|row| row["id"] == job.id.as_str()) {
@@ -5146,7 +5146,7 @@ mod tests {
     }
 
     /// A scheduler on a store shared with a peer, and that store.
-    async fn follower() -> (Arc<Scheduler>, Arc<SharedStore>) {
+    pub(crate) async fn follower() -> (Arc<Scheduler>, Arc<SharedStore>) {
         let sched = test_scheduler().await;
         let store = Arc::new(SharedStore::default());
         assert!(sched
@@ -6791,7 +6791,7 @@ mod tests {
             .unwrap()
     }
 
-    fn reminder_payload() -> JobPayload {
+    pub(crate) fn reminder_payload() -> JobPayload {
         JobPayload::Reminder {
             text: "stretch".into(),
             user_id: "user-A".into(),
