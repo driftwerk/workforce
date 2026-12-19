@@ -1,24 +1,26 @@
 //! A person's request keeps going until it is done.
 //!
 //! A request the person asks is kept on its session, as [`Carrying`], from
-//! the turn that asks it until one ends it: who asked, when, and the passes
-//! it has carried on for. A pass that reaches its round cap with work left
-//! hands over in a working note and the hub carries straight on in a fresh
-//! pass, bounded by `[tools.follow_through] carry_ons` and
-//! `carry_on_minutes`; a request with none left, or one the agent's spend
-//! limit stops, ends plainly blocked and the person is notified. Everything
-//! lives in the session, written by the turns' own saves, so a pass cut by a
-//! restart is taken up on whichever replica sweeps it, never counted again.
+//! the turn that asks it until one ends it: when it was asked, and the
+//! passes it has carried on for. A pass that reaches its round cap with work
+//! left hands over in a working note and the hub carries straight on in a
+//! fresh pass, bounded by `[tools.follow_through] carry_ons` and
+//! `carry_on_minutes`; a request with none left, one whose pass only
+//! repeated the last, or one the agent's spend limit stops, ends plainly
+//! blocked and the person is notified. Everything lives in the session,
+//! written by the turns' own saves, and each pass is taken by exactly one
+//! turn, so a pass cut by a restart is taken up on whichever replica sweeps
+//! it, never run twice nor counted again.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use workforce_agent::carry_on::{blocked_line, AtCap, Blocked, Pass};
+use workforce_agent::carry_on::{blocked_line, handover, AtCap, Blocked, Pass};
 use workforce_agent::runner::RunResult;
 use workforce_common::channels::desk::DeskTurnContext;
-use workforce_common::session::{Session, TurnPrincipal};
+use workforce_common::session::{Session, SessionStore, TurnPrincipal, CARRYING_KEY};
 use workforce_common::settings::FollowThroughConfig;
 use workforce_common::subscription::is_automated_source;
 use workforce_core::desk::{Importance, NoticeOpen};
@@ -37,21 +39,33 @@ pub(crate) const CARRY_ON_PROMPT: &str = "[SYSTEM: Carry straight on with the pe
 pub(crate) const RESUMED_NOTE: &str =
     "_A hub restart interrupted this, and I carried on where I left off._";
 
-/// The session metadata key of the request in progress.
-const CARRYING: &str = "carrying";
-
 /// How long a pass waits for the turn before it to let the session go.
 const WAIT: Duration = Duration::from_secs(20 * 60);
 
 /// What a blocked request asks the person for when it may not go on by itself.
 const GO_AHEAD: &str = "a go-ahead to keep going";
 
+/// A pass of a person's request that is not this turn's to run: another
+/// instance took it, or none is due.
+#[derive(Debug)]
+pub(crate) struct PassTaken;
+
+impl std::fmt::Display for PassTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the request's pass is not due here")
+    }
+}
+
+impl std::error::Error for PassTaken {}
+
+/// Whether `error` says a pass was not this turn's to run.
+pub(crate) fn taken_elsewhere(error: &eyre::Report) -> bool {
+    error.chain().any(|cause| cause.is::<PassTaken>())
+}
+
 /// A person's request in progress on its session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Carrying {
-    /// The message it was asked in.
-    #[serde(default)]
-    pub asked: Option<String>,
     /// When it was asked.
     pub since: DateTime<Utc>,
     /// The fresh passes it has carried on for past its round cap.
@@ -60,16 +74,28 @@ pub(crate) struct Carrying {
     /// Whether a pass handed over and the next is still to run.
     #[serde(default)]
     pub due: bool,
+    /// The instance that took the due pass to run it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker: Option<String>,
+    /// The turn record kept open while it carries on, ended with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+    /// What the last pass's calls did, so a pass that only repeats it is
+    /// stuck ([`workforce_agent::follow_through::did`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub did: Option<String>,
 }
 
 impl Carrying {
-    /// A request asked now, in the message `asked`.
-    pub(crate) fn asked(asked: Option<&str>, now: DateTime<Utc>) -> Self {
+    /// A request asked at `now`.
+    pub(crate) fn asked(now: DateTime<Utc>) -> Self {
         Self {
-            asked: asked.map(str::to_string),
             since: now,
             passes: 0,
             due: false,
+            taker: None,
+            record: None,
+            did: None,
         }
     }
 
@@ -77,14 +103,25 @@ impl Carrying {
     pub(crate) fn of(session: &Session) -> Option<Self> {
         session
             .metadata
-            .get(CARRYING)
+            .get(CARRYING_KEY)
             .and_then(|value| serde_json::from_value(value.clone()).ok())
     }
 
+    /// What stops the request once it has run as long as one may by itself.
+    fn overdue(&self, config: &FollowThroughConfig, now: DateTime<Utc>) -> Option<Blocked> {
+        let minutes = config.carry_on_minutes;
+        (now >= self.since + chrono::Duration::minutes(i64::from(minutes))).then(|| {
+            Blocked::new(
+                format!("I've worked on this for {minutes} minutes, the longest one request runs by itself"),
+                GO_AHEAD,
+            )
+        })
+    }
+
     /// What the request's next cap does: carry on while it has a pass and
-    /// time left, else report what stops it.
+    /// time left, else report what stops it. `carry_ons = 0` keeps every
+    /// request to its rounds.
     pub(crate) fn at_cap(&self, config: &FollowThroughConfig, now: DateTime<Utc>) -> AtCap {
-        let minutes = i64::from(config.carry_on_minutes);
         if self.passes >= config.carry_ons {
             AtCap::Report(Blocked::new(
                 match self.passes {
@@ -98,11 +135,8 @@ impl Carrying {
                 },
                 GO_AHEAD,
             ))
-        } else if now >= self.since + chrono::Duration::minutes(minutes) {
-            AtCap::Report(Blocked::new(
-                format!("I've worked on this for {minutes} minutes, the longest one request runs by itself"),
-                GO_AHEAD,
-            ))
+        } else if let Some(blocked) = self.overdue(config, now) {
+            AtCap::Report(blocked)
         } else {
             AtCap::CarryOn(Pass {
                 taken: self.passes,
@@ -111,10 +145,15 @@ impl Carrying {
         }
     }
 
-    fn handed_over(self) -> Self {
+    /// The request once a pass on it handed over, its turn record `record`
+    /// left open and its calls having done `did`.
+    fn handed_over(self, record: &str, did: Option<String>) -> Self {
         Self {
             passes: self.passes + 1,
             due: true,
+            taker: None,
+            record: Some(record.to_string()).filter(|record| !record.is_empty()),
+            did,
             ..self
         }
     }
@@ -127,7 +166,7 @@ impl Carrying {
         if let (Some(meta), Ok(value)) =
             (session.metadata.as_object_mut(), serde_json::to_value(self))
         {
-            meta.insert(CARRYING.into(), value);
+            meta.insert(CARRYING_KEY.into(), value);
         }
     }
 }
@@ -143,17 +182,16 @@ pub(crate) fn is_pass(message: &str) -> bool {
     message.starts_with(CARRY_ON_PROMPT)
 }
 
-/// The person's request the turn `user` takes on `message` (saved as
-/// `asked`) in `session` works on: a fresh one the person asks, or the one
-/// in progress that a pass or a resume continues. `None` for every other
-/// turn: a heartbeat, a schedule, another agent's hand-off, a check-in, and
-/// any turn of a boss conversation.
+/// The person's request the turn `user` takes on `message` in `session`
+/// works on: a fresh one the person asks at `now`, or the one in progress
+/// that a pass or a resume continues. `None` for every other turn: a
+/// heartbeat, a schedule, another agent's hand-off, a check-in, and any turn
+/// of a boss conversation.
 pub(crate) fn request(
     session: &Session,
     desk: Option<&DeskTurnContext>,
     user: &str,
     message: &str,
-    asked: Option<&str>,
     now: DateTime<Utc>,
 ) -> Option<Carrying> {
     if session.is_boss_conversation() || session.claims_desk_boss() {
@@ -161,8 +199,34 @@ pub(crate) fn request(
     }
     match continues(message) {
         true => Carrying::of(session),
-        false => crate::desk_floor::asked_by_person(desk, user, message)
-            .then(|| Carrying::asked(asked, now)),
+        false => {
+            crate::desk_floor::asked_by_person(desk, user, message).then(|| Carrying::asked(now))
+        }
+    }
+}
+
+/// The request the turn on `message` in `session_id` runs, once it holds
+/// the session: a pass runs only when it takes the one due, so of two
+/// replicas, or two waiting carriers, exactly one runs it
+/// ([`workforce_common::session::SessionStore::take_pass`]); a resume takes
+/// the pass a restart cut, when one was due. [`PassTaken`] when it is not
+/// this turn's.
+pub(crate) fn taken(
+    service: &AgentService,
+    session_id: &str,
+    message: &str,
+    request: Option<Carrying>,
+) -> eyre::Result<Option<Carrying>> {
+    match request {
+        Some(mut request) if request.due => {
+            if !service.sessions.take_pass(session_id, request.passes)? {
+                return Err(PassTaken.into());
+            }
+            request.taker = Some(workforce_common::instance::process_instance_id().to_string());
+            Ok(Some(request))
+        }
+        _ if is_pass(message) => Err(PassTaken.into()),
+        request => Ok(request),
     }
 }
 
@@ -176,9 +240,9 @@ pub(crate) fn at_cap(
     now: DateTime<Utc>,
 ) -> AtCap {
     match request {
-        Some(request) if config.enabled => request.at_cap(config, now),
-        _ if is_automated_source(user) => AtCap::Summarise,
-        _ => AtCap::Answer,
+        Some(request) => request.at_cap(config, now),
+        None if is_automated_source(user) => AtCap::Summarise,
+        None => AtCap::Answer,
     }
 }
 
@@ -191,18 +255,28 @@ pub(crate) enum Settled {
     Over,
 }
 
-/// Keep on `session` how the turn on `request` that ran with `at_cap` and
-/// came to `result` left it, and tell the person under its answer of the
-/// restart a resumed turn carried on past. A pass that spent its
-/// rounds carries on, unless the person has said something since (`heard`),
-/// which is their next turn, and then its working note offers no "continue":
-/// the request was not stopped. Anything else ends the request.
+/// What a pass that changed nothing since the last one is blocked by.
+fn stuck() -> Blocked {
+    Blocked::new(
+        "I'm stuck: my last pass at this did nothing the one before it hadn't",
+        "a pointer on how to get past it",
+    )
+}
+
+/// Keep on `session` how the turn on `request` that ran with `at_cap`, its
+/// turn record `record`, came to `result`, and tell the person under its
+/// answer of the restart a resumed turn carried on past. A pass that spent
+/// its rounds carries on, unless the person has said something since
+/// (`heard`), which is their next turn, or its calls only did again what
+/// the last pass's did, which is stuck; neither then says it carries on.
+/// Anything else ends the request.
 pub(crate) fn settle(
     session: &mut Session,
     request: Option<Carrying>,
     at_cap: &AtCap,
     message: &str,
     heard: bool,
+    record: &str,
     result: &mut RunResult,
 ) -> Settled {
     let Some(request) = request else {
@@ -211,23 +285,29 @@ pub(crate) fn settle(
     if message.starts_with(RESUME_PROMPT) && !result.response.ends_with(RESUMED_NOTE) {
         result.response = format!("{}\n\n{RESUMED_NOTE}", result.response.trim_end());
     }
-    match at_cap.carries_on() && result.budget_capped && !heard {
-        true => {
-            request.handed_over().kept(session);
+    if !(at_cap.carries_on() && result.budget_capped) {
+        ended(session);
+        return Settled::Over;
+    }
+    let did = workforce_agent::follow_through::did(&result.tool_invocations);
+    let worked = handover(&result.response).to_string();
+    match (heard, did.is_none() || did == request.did) {
+        (true, _) => result.response = worked,
+        (false, true) => result.response = stuck().led(&worked),
+        (false, false) => {
+            request.handed_over(record, did).kept(session);
             result.budget_capped = false;
             result.hit_round_cap = false;
-            Settled::CarriesOn
-        }
-        false => {
-            ended(session);
-            Settled::Over
+            return Settled::CarriesOn;
         }
     }
+    ended(session);
+    Settled::Over
 }
 
 fn ended(session: &mut Session) {
     if let Some(meta) = session.metadata.as_object_mut() {
-        meta.remove(CARRYING);
+        meta.remove(CARRYING_KEY);
     }
 }
 
@@ -243,6 +323,53 @@ pub(crate) fn pass_due(session: &Session) -> bool {
 pub(crate) fn begun(session: &mut Session, request: Option<&Carrying>) {
     if let Some(request) = request {
         request.kept(session);
+    }
+}
+
+/// The turn record a turn that does not stream keeps on a person's request,
+/// so a restart before its next pass finds the request: ended when dropped,
+/// on every way out of the turn, unless the request carries on.
+pub(crate) struct Record {
+    sessions: Arc<dyn SessionStore>,
+    session_id: String,
+    token: String,
+}
+
+impl Record {
+    /// Open the record of the turn on `session`'s last message, as
+    /// `principal`.
+    pub(crate) fn begin(
+        sessions: &Arc<dyn SessionStore>,
+        session: &Session,
+        principal: &TurnPrincipal,
+    ) -> Self {
+        Self {
+            sessions: Arc::clone(sessions),
+            session_id: session.id.clone(),
+            token: crate::turn_loop::begin_turn_record(
+                sessions,
+                &session.id,
+                session.messages.last().map(|m| m.id.as_str()),
+                principal,
+            ),
+        }
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Leave the record open for the pass after this turn.
+    pub(crate) fn keep(mut self) {
+        self.token.clear();
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        if !self.token.is_empty() {
+            crate::serve::end_turn_record(&self.sessions, &self.session_id, &self.token);
+        }
     }
 }
 
@@ -328,13 +455,16 @@ impl Told {
 enum Passed {
     /// It handed over again: another pass is due.
     Again,
-    /// The request is over, or nothing is left to run.
+    /// The request is over, or the pass is not this carrier's to run.
     Over,
 }
 
 /// Carry the request in progress on `session_id` on, pass after pass, as
 /// `principal`, delivering each pass's answer where the session's answers
-/// go, until a pass ends it.
+/// go, until a pass ends it. A conversation busy past the wait is waited on
+/// again, bounded by the request's minutes; a hub shutting down leaves the
+/// pass due for the replica that sweeps it; anything else ends the request
+/// plainly blocked.
 pub(crate) async fn carry_on(
     service: Arc<AgentService>,
     session_id: String,
@@ -351,18 +481,19 @@ pub(crate) async fn carry_on(
         )
         .await;
         match passed {
-            Ok(Passed::Again) => continue,
+            Ok(Passed::Again) => {}
             Ok(Passed::Over) => return,
-            Err(e) => {
-                tracing::warn!(session = %session_id, error = %format!("{e:#}"), "carrying a person's request on stopped");
-                return;
-            }
+            Err(e) => match e.downcast_ref::<crate::live_turns::Unfreed>() {
+                Some(crate::live_turns::Unfreed::Busy) => {}
+                Some(crate::live_turns::Unfreed::Stopped) => return,
+                None => return failed(service, session_id, &e).await,
+            },
         }
     }
 }
 
 /// Run the next pass of the request on `session_id`, when one is due and
-/// someone waits on its answer.
+/// someone waits on its answer; past its minutes, it ends blocked instead.
 async fn pass(
     service: &Arc<AgentService>,
     session_id: &str,
@@ -377,9 +508,12 @@ async fn pass(
     let Some(delivery) = crate::slack_manager::delivery_for(&session)
         .filter(|_| !crate::slack_manager::already_handed_over(&session))
     else {
-        drop_request(service, session_id);
+        drop_request(service, &session, &request);
         return Ok(Passed::Over);
     };
+    if let Some(blocked) = request.overdue(&service.config.tools.follow_through, Utc::now()) {
+        return conclude(service, &session, &request, &delivery, blocked).await;
+    }
     let denied = crate::user_config::as_principal(
         principal,
         crate::turn_loop::admit_turn_or_deny(service, principal.run_as.as_deref(), None, None),
@@ -393,7 +527,7 @@ async fn pass(
             ),
             "a higher limit, or a go-ahead once it resets",
         );
-        return conclude(service, &session, &request, &delivery, blocked.lead()).await;
+        return conclude(service, &session, &request, &delivery, blocked).await;
     }
     let ran =
         crate::slack_manager::resume_turn(service, &session, principal, &delivery, CARRY_ON_PROMPT)
@@ -408,11 +542,12 @@ async fn pass(
             Ok(if due { Passed::Again } else { Passed::Over })
         }
         Err(e) if crate::session_turn_claim::held(&e) => Err(e),
+        Err(e) if taken_elsewhere(&e) => Ok(Passed::Over),
         Err(e)
             if e.downcast_ref::<crate::hub_core::live_turns::TurnStopped>()
                 .is_some() =>
         {
-            drop_request(service, session_id);
+            drop_request(service, &session, &request);
             Ok(Passed::Over)
         }
         Err(e) => {
@@ -420,36 +555,80 @@ async fn pass(
                 format!("carrying this on failed ({})", format!("{e:#}").trim()),
                 "a go-ahead to try again",
             );
-            conclude(service, &session, &request, &delivery, blocked.lead()).await
+            conclude(service, &session, &request, &delivery, blocked).await
         }
     }
 }
 
-/// End `request` on `session` with `answer`, which no turn gave: kept in
-/// the conversation, delivered and notified.
+/// End the request on `session_id` that carrying on failed for with
+/// `error`, when it is still due and someone waits on it.
+async fn failed(service: &Arc<AgentService>, session_id: &str, error: &eyre::Report) {
+    tracing::warn!(session = %session_id, error = %format!("{error:#}"), "carrying a person's request on failed");
+    let Ok(Some(session)) = service.sessions.get(session_id) else {
+        return;
+    };
+    let (Some(request), Some(delivery)) = (
+        Carrying::of(&session).filter(|carrying| carrying.due),
+        crate::slack_manager::delivery_for(&session),
+    ) else {
+        return;
+    };
+    let blocked = Blocked::new(
+        format!("carrying this on failed ({})", format!("{error:#}").trim()),
+        "a go-ahead to try again",
+    );
+    if let Err(e) = conclude(service, &session, &request, &delivery, blocked).await {
+        tracing::warn!(session = %session_id, error = %format!("{e:#}"), "ending a request that failed to carry on");
+    }
+}
+
+/// End `request` on `session` at `blocked`, which no turn said, when its
+/// due pass is this carrier's: one of this instance's turns took it, or it
+/// takes it now. Kept in the conversation, delivered and notified, and its
+/// turn record ended.
 async fn conclude(
     service: &Arc<AgentService>,
     session: &Session,
     request: &Carrying,
     delivery: &ResumeDelivery,
-    answer: String,
+    blocked: Blocked,
 ) -> eyre::Result<Passed> {
-    if let Some(mut now) = service.sessions.get(&session.id)? {
-        ended(&mut now);
-        now.add_assistant_message(&answer, workforce_common::session::estimate_tokens(&answer));
-        service.sessions.save(&now)?;
+    let Some(mut now) = service.sessions.get(&session.id)? else {
+        return Ok(Passed::Over);
+    };
+    let me = workforce_common::instance::process_instance_id();
+    let ours = Carrying::of(&now).is_some_and(|held| {
+        held.due && held.passes == request.passes && held.taker.as_deref() == Some(me)
+    });
+    if !ours && !service.sessions.take_pass(&session.id, request.passes)? {
+        return Ok(Passed::Over);
     }
+    let answer = blocked.lead();
+    ended(&mut now);
+    now.add_assistant_message(&answer, workforce_common::session::estimate_tokens(&answer));
+    service.sessions.save(&now)?;
+    end_record(service, session, request);
     Told::of(session, request).blocked(service, &answer).await;
     deliver(service, session, delivery, answer).await;
     Ok(Passed::Over)
 }
 
-fn drop_request(service: &AgentService, session_id: &str) {
-    if let Err(e) = service
-        .sessions
-        .merge_metadata(session_id, serde_json::Map::new(), &[CARRYING])
+/// Drop `request` from `session`, which nobody waits on any more, with its
+/// turn record.
+fn drop_request(service: &AgentService, session: &Session, request: &Carrying) {
+    if let Err(e) =
+        service
+            .sessions
+            .merge_metadata(&session.id, serde_json::Map::new(), &[CARRYING_KEY])
     {
-        tracing::warn!(session = %session_id, error = %e, "dropping a request that no longer carries on");
+        tracing::warn!(session = %session.id, error = %e, "dropping a request that no longer carries on");
+    }
+    end_record(service, session, request);
+}
+
+fn end_record(service: &AgentService, session: &Session, request: &Carrying) {
+    if let Some(record) = &request.record {
+        crate::serve::end_turn_record(&service.sessions, &session.id, record);
     }
 }
 
@@ -474,8 +653,7 @@ async fn slack_surface(
     service: &AgentService,
     session: &Session,
 ) -> Vec<Arc<dyn workforce_common::channels::ChannelSurface>> {
-    let mut parts = session.channel.split(':');
-    let (Some("slack"), Some(workspace)) = (parts.next(), parts.next()) else {
+    let Some(workspace) = crate::slack_manager::slack_workspace(session) else {
         return Vec::new();
     };
     service

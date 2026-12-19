@@ -62,7 +62,7 @@ use crate::session::{
     RedactionStats, Session, SessionAttachment, SessionContextType, SessionContextUsage,
     SessionExport, SessionKind, SessionMessage, SessionSearchResult, SessionStats, SessionStore,
     SetAside, SetAsideRows, SetAsideStale, ToolCallRecord, TranscriptEntry, TurnPrincipal,
-    UnknownCursor,
+    UnknownCursor, CARRYING_KEY,
 };
 
 mod embedded {
@@ -946,6 +946,44 @@ impl SessionStore for PostgresSessionStore {
                 )
                 .await?;
             scoped.finish().await
+        })
+    }
+
+    /// One conditional statement, so two replicas' takers never both win. A
+    /// taker is live by the rule a turn claim is stolen by: a fresh
+    /// heartbeat.
+    fn take_pass(&self, session_id: &str, passes: u32) -> Result<bool> {
+        let id = parse_uuid(session_id)?;
+        let passes = i64::from(passes);
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let taken = scoped
+                .execute(
+                    "UPDATE sessions
+                        SET metadata = jsonb_set(metadata, ARRAY[$1, 'taker'], to_jsonb($2::text))
+                      WHERE id = $3 AND agent_id = $4 AND tenant_id = $5
+                        AND metadata->$1->'due' = 'true'::jsonb
+                        AND metadata->$1->'passes' = to_jsonb($6::bigint)
+                        AND (metadata->$1->>'taker' IS NULL
+                             OR (metadata->$1->>'taker' <> $2
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM instance_heartbeats h
+                                      WHERE h.instance_id = metadata->$1->>'taker'
+                                        AND h.last_seen >= now() - make_interval(secs => $7::double precision))))",
+                    &[
+                        &CARRYING_KEY,
+                        &self.instance_id,
+                        &id,
+                        &self.agent_id,
+                        &self.tenant_id(),
+                        &passes,
+                        &(HEARTBEAT_STALE_SECS as f64),
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            Ok(taken == 1)
         })
     }
 
@@ -3882,6 +3920,79 @@ pub(crate) mod tests {
             assert!(
                 theirs.try_claim_turn("s2", "u1", 60).unwrap(),
                 "claims are per-session"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_due_pass_has_one_taker_across_replicas_until_it_dies() {
+        with_embedded_pg_pool(|pool| async move {
+            PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("run migrations");
+            let one = PostgresSessionStore::with_shared_pool_as(pool.clone(), "agent-a", "hub-1");
+            let two = PostgresSessionStore::with_shared_pool_as(pool.clone(), "agent-a", "hub-2");
+            let session = one.get_or_create("desk", "u1", "agent-a").unwrap();
+            let carrying = |due: bool| {
+                serde_json::Map::from_iter([(
+                    CARRYING_KEY.to_string(),
+                    serde_json::json!({ "since": "2026-12-19T00:00:00Z", "passes": 2, "due": due }),
+                )])
+            };
+            one.merge_metadata(&session.id, carrying(false), &[])
+                .unwrap();
+            assert!(!one.take_pass(&session.id, 2).unwrap(), "nothing is due");
+
+            one.merge_metadata(&session.id, carrying(true), &[])
+                .unwrap();
+            one.heartbeat_instance().unwrap();
+            two.heartbeat_instance().unwrap();
+            assert!(
+                !two.take_pass(&session.id, 1).unwrap(),
+                "a pass already run"
+            );
+            let (a, b) = tokio::join!(
+                tokio::task::spawn_blocking({
+                    let one = Arc::clone(&one);
+                    let id = session.id.clone();
+                    move || one.take_pass(&id, 2).unwrap()
+                }),
+                tokio::task::spawn_blocking({
+                    let two = Arc::clone(&two);
+                    let id = session.id.clone();
+                    move || two.take_pass(&id, 2).unwrap()
+                }),
+            );
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!(a ^ b, "exactly one replica takes it: {a} {b}");
+            let (taker, other) = if a { (&one, &two) } else { (&two, &one) };
+            assert!(!taker.take_pass(&session.id, 2).unwrap(), "nor twice");
+            assert!(
+                !other.take_pass(&session.id, 2).unwrap(),
+                "a live taker keeps it"
+            );
+
+            let taker_id = if a { "hub-1" } else { "hub-2" };
+            pool.get()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE instance_heartbeats
+                     SET last_seen = now() - make_interval(secs => $1::double precision)
+                     WHERE instance_id = $2",
+                    &[&((HEARTBEAT_STALE_SECS + 5) as f64), &taker_id],
+                )
+                .await
+                .unwrap();
+            assert!(
+                other.take_pass(&session.id, 2).unwrap(),
+                "a dead taker gives it up"
+            );
+            let kept = other.get(&session.id).unwrap().unwrap();
+            assert_eq!(
+                kept.metadata[CARRYING_KEY]["taker"],
+                if a { "hub-2" } else { "hub-1" }
             );
         })
         .await;

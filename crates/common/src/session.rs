@@ -585,6 +585,11 @@ pub const DESK_BOSS_KEY: &str = "desk_boss";
 /// nor started afresh at the person's word; leaving its scope seals it.
 pub const BOSS_KEY: &str = "boss";
 
+/// The metadata key of a person's request in progress (DW-942): how many
+/// passes it has carried on for, whether the next is due, and the instance
+/// that took it ([`SessionStore::take_pass`]).
+pub const CARRYING_KEY: &str = "carrying";
+
 /// The metadata key a turn's guard is kept under while the turn is
 /// unfinished ([`Session::turn_content_scope`]).
 pub const TURN_CONTENT_SCOPE: &str = "turn_content_scope";
@@ -3045,6 +3050,28 @@ fn first_of_each(entries: impl IntoIterator<Item = JournalEntry>) -> Vec<Journal
 
 /// Apply a metadata patch in place, promoting a non-object value (a fresh
 /// session's metadata is `Null`) to an object first.
+/// Take, for `me`, the due pass numbered `passes` kept in `metadata`, as
+/// [`SessionStore::take_pass`] does in a store no other process shares: a
+/// taker other than this process is one before a restart.
+fn take_local_pass(metadata: &mut serde_json::Value, passes: u32, me: &str) -> bool {
+    let Some(carrying) = metadata
+        .get_mut(CARRYING_KEY)
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    let due = carrying.get("due") == Some(&serde_json::Value::Bool(true))
+        && carrying.get("passes") == Some(&serde_json::Value::from(passes))
+        && carrying
+            .get("taker")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|taker| taker != me);
+    if due {
+        carrying.insert("taker".into(), me.into());
+    }
+    due
+}
+
 pub(crate) fn apply_metadata_patch(
     metadata: &mut serde_json::Value,
     patch: serde_json::Map<String, serde_json::Value>,
@@ -3286,6 +3313,14 @@ pub trait SessionStore: Send + Sync {
         patch: serde_json::Map<String, serde_json::Value>,
         remove: &[&str],
     ) -> eyre::Result<()>;
+
+    /// Take the due pass numbered `passes` of the person's request kept under
+    /// [`CARRYING_KEY`], for this instance: `true` for exactly one taker,
+    /// and only while no live instance has taken it already. A taker that
+    /// died gives it up, so a restart never strands a request. Like
+    /// [`Self::merge_metadata`], it writes between turns, never bumps the
+    /// revision, and the pass it takes is the next turn's to save.
+    fn take_pass(&self, session_id: &str, passes: u32) -> eyre::Result<bool>;
 
     /// Turns left unfinished by an instance other than this one — a crashed
     /// process, or one drained mid-turn by a rolling deploy. Our own records
@@ -4040,6 +4075,16 @@ impl SessionStore for InMemorySessionStore {
         };
         apply_metadata_patch(&mut session.metadata, patch, remove);
         Ok(())
+    }
+
+    fn take_pass(&self, session_id: &str, passes: u32) -> eyre::Result<bool> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        Ok(sessions.get_mut(session_id).is_some_and(|session| {
+            take_local_pass(&mut session.metadata, passes, &self.instance_id)
+        }))
     }
 
     fn interrupted_turns(&self) -> eyre::Result<Vec<InterruptedTurn>> {
@@ -5501,6 +5546,16 @@ impl SessionStore for JsonlSessionStore {
             Ok(((), true))
         })
         .map(drop)
+    }
+
+    fn take_pass(&self, session_id: &str, passes: u32) -> eyre::Result<bool> {
+        self.hydrate_in_cache(session_id)?;
+        Ok(self
+            .rewrite(session_id, false, |session| {
+                let taken = take_local_pass(&mut session.metadata, passes, &self.instance_id);
+                Ok((taken, taken))
+            })?
+            .unwrap_or(false))
     }
 
     fn interrupted_turns(&self) -> eyre::Result<Vec<InterruptedTurn>> {
@@ -7241,6 +7296,36 @@ mod tests {
         assert!(got.is_sealed());
         assert_eq!(ids(&got), [asked.as_str()]);
         assert_eq!(reopened.find("c", "o").unwrap().unwrap().id, successor.id);
+    }
+
+    #[test]
+    fn a_due_pass_is_taken_once_and_again_only_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = JsonlSessionStore::new_as(dir.path(), "before").unwrap();
+        let memory = InMemorySessionStore::new_as("before");
+        for store in [&before as &dyn SessionStore, &memory] {
+            let session = store.get_or_create("c", "o", "a").unwrap();
+            assert!(!store.take_pass(&session.id, 0).unwrap(), "nothing kept");
+            let due = serde_json::Map::from_iter([(
+                CARRYING_KEY.to_string(),
+                serde_json::json!({ "since": "2026-12-19T00:00:00Z", "passes": 1, "due": true }),
+            )]);
+            store.merge_metadata(&session.id, due, &[]).unwrap();
+            assert!(!store.take_pass(&session.id, 0).unwrap(), "not that pass");
+            assert!(store.take_pass(&session.id, 1).unwrap());
+            assert!(!store.take_pass(&session.id, 1).unwrap(), "taken once");
+            assert!(!store.take_pass("missing", 1).unwrap());
+        }
+        let session = before.list(None, 1).unwrap().remove(0);
+        let after = JsonlSessionStore::new_as(dir.path(), "after").unwrap();
+        assert!(
+            after.take_pass(&session.id, 1).unwrap(),
+            "a taker before the restart gave it up"
+        );
+        assert_eq!(
+            after.get(&session.id).unwrap().unwrap().metadata[CARRYING_KEY]["taker"],
+            "after"
+        );
     }
 
     #[test]

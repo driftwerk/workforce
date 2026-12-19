@@ -6,6 +6,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::{BoxFuture, FutureExt};
 use tokio::sync::mpsc;
 use tracing::warn;
 use workforce_agent::runner::{ProgressEvent, ServedLog};
@@ -28,10 +29,10 @@ impl Conducted {
     /// The events that close the turn for a chat client. A stopped turn closes
     /// silently: the client already finalized it, and a late `stream_end`
     /// would land on the reply to its next message.
-    pub(crate) fn closing(self, svc: &AgentService) -> Vec<ChatProgress> {
-        match self.ending {
+    pub(crate) fn closing(&self, svc: &AgentService) -> Vec<ChatProgress> {
+        match &self.ending {
             Ending::Finished(Ok(result)) => crate::chat_worker::after_answer(
-                self.code_citations,
+                self.code_citations.clone(),
                 crate::subscription::route_line(svc, &result.model, self.served.served().as_ref()),
             )
             .collect(),
@@ -187,6 +188,121 @@ where
     live.ended(session).await;
     while claimed().await {
         tokio::time::sleep(RECHECK).await;
+    }
+}
+
+/// How often a running turn says it still runs.
+const ALIVE: Duration = Duration::from_secs(15);
+
+/// Where a turn the person never wrote shows, from its start to its end, so
+/// Desk shows it working and offers Stop (a boss's in its DM, a request's
+/// pass in its conversation): to the
+/// Desk connections of every replica by the hub's bus, where it has one,
+/// else to this one's.
+#[derive(Clone)]
+pub(crate) enum Shown {
+    Bus {
+        nats: async_nats::Client,
+        subject: String,
+    },
+    Here(tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>),
+}
+
+impl Shown {
+    pub(crate) fn of(
+        broadcast: &tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>,
+        service: &AgentService,
+        sid: &str,
+    ) -> Self {
+        match service.nats() {
+            Some(nats) => Self::Bus {
+                nats,
+                subject: workforce_nats::subjects::agent_progress(service.agent_id.as_str(), sid),
+            },
+            None => Self::Here(broadcast.clone()),
+        }
+    }
+
+    pub(crate) async fn say(&self, sid: &str, progress: ChatProgress) {
+        match self {
+            Self::Bus { nats, subject } => {
+                crate::chat_worker::publish_progress(nats, subject, progress).await
+            }
+            Self::Here(tx) => {
+                if let Some(message) = crate::gateway::chat_progress_to_broadcast(progress, sid) {
+                    let _ = tx.send(message);
+                }
+            }
+        }
+    }
+
+    /// Says every [`ALIVE`] that the turn, begun now, still runs, and the
+    /// `thread` it answers the person in as it stands, until dropped: Desk
+    /// shows it working from that alone, between its answers and through
+    /// its longest calls, where it answers.
+    pub(crate) fn alive(
+        &self,
+        sid: &str,
+        thread: impl Fn() -> Option<String> + Send + 'static,
+    ) -> tokio_util::task::AbortOnDropHandle<()> {
+        let (shown, sid, since) = (self.clone(), sid.to_string(), chrono::Utc::now());
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut beat = tokio::time::interval(ALIVE);
+            beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                beat.tick().await;
+                shown
+                    .say(
+                        &sid,
+                        ChatProgress::Alive {
+                            since,
+                            thread: thread(),
+                        },
+                    )
+                    .await;
+            }
+        }))
+    }
+
+    /// Close the turn `conducted` for Desk, its answer kept as `reply_id`:
+    /// what closes it for a chat client, then its end. A turn that failed is
+    /// said in words by the runner, once it keeps failing: its raw error is
+    /// logged, never shown.
+    pub(crate) async fn close(
+        &self,
+        sid: &str,
+        conducted: &Conducted,
+        svc: &AgentService,
+        reply_id: Option<String>,
+    ) {
+        let end = ChatProgress::TurnEnd(workforce_common::channels::desk::TurnEnd {
+            turn_ref: None,
+            reply_id,
+            command: false,
+        });
+        let closing = conducted
+            .closing(svc)
+            .into_iter()
+            .filter(|p| !matches!(p, ChatProgress::Error { .. }));
+        for p in closing.chain([end]) {
+            self.say(sid, p).await;
+        }
+    }
+
+    /// What passes the turn's progress on, as [`Self::say`] does.
+    pub(crate) fn forward(
+        &self,
+        sid: &str,
+    ) -> impl FnOnce(mpsc::Receiver<ProgressEvent>) -> BoxFuture<'static, ()> {
+        let (shown, sid) = (self.clone(), sid.to_string());
+        move |rx| match shown {
+            Self::Bus { nats, subject } => {
+                crate::chat_worker::forward_progress(rx, nats, subject, true).boxed()
+            }
+            Self::Here(tx) => {
+                crate::gateway::forward_local_progress(rx, tx, sid, false, None, None).boxed()
+            }
+        }
     }
 }
 

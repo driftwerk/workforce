@@ -179,6 +179,19 @@ fn effects(calls: &[ToolInvocation]) -> BTreeSet<String> {
         .collect()
 }
 
+/// A digest of what `calls` did, the same on every replica, for telling a
+/// pass that only repeats the last one; `None` when no call succeeded.
+pub fn did(calls: &[ToolInvocation]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let done = effects(calls);
+    (!done.is_empty()).then(|| {
+        let digest = done.iter().fold(Sha256::new(), |hash, effect| {
+            hash.chain_update(effect.as_bytes()).chain_update([0])
+        });
+        format!("{:x}", digest.finalize())[..16].to_string()
+    })
+}
+
 impl FollowTurn {
     /// The check for a turn asked `task` after `earlier`; `None` when the
     /// agent runs none or the request has no words to hold an answer to. A
@@ -484,6 +497,24 @@ mod tests {
         let mut text = serde_json::json!("done");
         mark(&mut text, [WorkMark::live("skill:a")]);
         assert_eq!(text, serde_json::json!("done"));
+    }
+
+    #[test]
+    fn what_calls_did_is_digested_by_their_successes_alone_in_any_order() {
+        let (a, b) = (read("a"), read("b"));
+        let failed = ToolInvocation {
+            success: false,
+            ..read("c")
+        };
+        assert_eq!(did(&[]), None);
+        assert_eq!(did(std::slice::from_ref(&failed)), None);
+        let both = did(&[a.clone(), b.clone()]).unwrap();
+        assert_eq!(both.len(), 16);
+        assert_eq!(
+            did(&[b.clone(), a.clone(), failed, a.clone()]),
+            Some(both.clone())
+        );
+        assert_ne!(did(&[a]), Some(both));
     }
 
     #[tokio::test]

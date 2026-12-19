@@ -2437,7 +2437,7 @@ impl Scheduler {
                         crate::turn_loop::records::RoundCap::of(
                             *max_rounds,
                             *service.active_max_rounds.read(),
-                            "scheduler",
+                            crate::turn_loop::records::Asker::Automated,
                             &service.effective_llm,
                         )
                         .rounds

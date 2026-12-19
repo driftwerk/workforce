@@ -186,16 +186,28 @@ impl AtCap {
     }
 }
 
+/// What leads the note a pass that carries on shows the person.
+const WORKING: &str = "_Still working on this:";
+
 /// The note a pass that carries on shows the person.
 pub fn working_note(pass: Pass, handover: &str) -> String {
     let lead = format!(
-        "_Still working on this: carrying straight on by myself (pass {} of up to {})._",
+        "{WORKING} carrying straight on by myself (pass {} of up to {})._",
         pass.taken + 2,
         pass.most + 1
     );
     match handover.trim() {
         "" => lead,
         handover => format!("{lead}\n\n{handover}"),
+    }
+}
+
+/// What a pass handed over in `reply`, without the lead saying it carries
+/// on: for a pass that turns out not to.
+pub fn handover(reply: &str) -> &str {
+    match reply.strip_prefix(WORKING) {
+        Some(rest) => rest.split_once("\n\n").map_or("", |(_, handover)| handover),
+        None => reply,
     }
 }
 
@@ -259,6 +271,9 @@ mod tests {
         assert!(note.starts_with("_Still working on this"));
         assert!(note.contains("pass 2 of up to 7"));
         assert!(note.ends_with("built the scaffold"));
+        assert_eq!(handover(&note), "built the scaffold");
+        assert_eq!(handover(&working_note(Pass { taken: 0, most: 6 }, "")), "");
+        assert_eq!(handover("an answer"), "an answer");
         let report = AtCap::Report(Blocked::new(
             "I have carried this on 6 times",
             "a go-ahead to keep going",

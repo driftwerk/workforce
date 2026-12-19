@@ -11862,10 +11862,18 @@ pub fn session_surfaces(
     surfaces: &WorkspaceSurfaces,
     session: &workforce_common::session::Session,
 ) -> Vec<Arc<dyn ChannelSurface>> {
+    slack_workspace(session)
+        .and_then(|workspace| surfaces.get(workspace).cloned())
+        .into_iter()
+        .collect()
+}
+
+/// The Slack workspace `session` is in, from its key (`slack:{workspace}:…`).
+pub(crate) fn slack_workspace(session: &workforce_common::session::Session) -> Option<&str> {
     let mut parts = session.channel.split(':');
     match (parts.next(), parts.next()) {
-        (Some("slack"), Some(workspace)) => surfaces.get(workspace).cloned().into_iter().collect(),
-        _ => Vec::new(),
+        (Some("slack"), Some(workspace)) => Some(workspace),
+        _ => None,
     }
 }
 
@@ -12207,10 +12215,36 @@ async fn resume_in_session(
         }
         Err(e) => return Err(e),
     };
-    let conducted = crate::live_turns::conduct(&mut live, svc, progress, |mut rx| async move {
-        while rx.recv().await.is_some() {}
-    })
-    .await;
+    // Shown on Desk as it runs, as a boss's turn is: the person never wrote
+    // it, but it is their request still working.
+    let session_id = progress.session_id.clone();
+    let broadcast = crate::session_push::installed().map_or_else(
+        || tokio::sync::broadcast::channel(1).0,
+        |push| push.broadcast().clone(),
+    );
+    let shown = crate::live_turns::Shown::of(&broadcast, svc, &session_id);
+    shown
+        .say(&session_id, workforce_nats::chat::ChatProgress::Typing)
+        .await;
+    let alive = shown.alive(&session_id, || None);
+    let conducted =
+        crate::live_turns::conduct(&mut live, svc, progress, shown.forward(&session_id)).await;
+    drop(alive);
+    let reply_id = matches!(
+        conducted.ending,
+        crate::hub_core::live_turns::Ending::Finished(Ok(_))
+    )
+    .then(|| svc.sessions.get(&session_id).ok().flatten())
+    .flatten()
+    .and_then(|session| {
+        session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == workforce_common::session::MessageRole::Assistant)
+            .map(|m| m.id.clone())
+    });
+    shown.close(&session_id, &conducted, svc, reply_id).await;
     match conducted.ending {
         crate::hub_core::live_turns::Ending::Finished(result) => Ok(result?.response),
         crate::hub_core::live_turns::Ending::Stopped => {
@@ -12427,6 +12461,12 @@ pub async fn resume_interrupted_tasks(
                             Attempt::Done(())
                         }
                         Err(e) if held_elsewhere(&e) => Attempt::Held,
+                        // A live instance runs the request's pass, and its
+                        // own turn keeps the record.
+                        Err(e) if crate::turn_loop::carry_on::taken_elsewhere(&e) => {
+                            info!(session_id = %session_id, "Resume skipped: another instance carries the request on");
+                            Attempt::Done(())
+                        }
                         Err(e) if stopped_by_person(&e) => {
                             info!(session_id = %session_id, "Resumed turn stopped by the user");
                             Attempt::Done(())
@@ -13044,10 +13084,7 @@ mod resume_tests {
     #[test]
     fn a_pass_whose_working_note_followed_its_question_is_run_again() {
         let mut session = session_with(&["user", "assistant"]);
-        let mut carrying = crate::turn_loop::carry_on::Carrying::asked(
-            Some(session.messages[0].id.as_str()),
-            Utc::now(),
-        );
+        let mut carrying = crate::turn_loop::carry_on::Carrying::asked(Utc::now());
         carrying.kept(&mut session);
         assert!(matches!(
             resume_verdict(&session, &turn_for(&session, 0)),

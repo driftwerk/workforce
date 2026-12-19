@@ -3892,14 +3892,19 @@ pub(crate) async fn process_admitted(
     let archive_base = session.messages.len();
 
     session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
-    let request = carry_on::request(
-        &session,
-        None,
-        user,
+    let request = carry_on::taken(
+        service,
+        &session.id,
         message,
-        session.messages.last().map(|m| m.id.as_str()),
-        chrono::Utc::now(),
-    );
+        carry_on::request(&session, None, user, message, chrono::Utc::now()),
+    )?;
+    let record = request.as_ref().map(|_| {
+        carry_on::Record::begin(
+            &service.sessions,
+            &session,
+            &TurnPrincipal::run_as(Some(principal.to_string())),
+        )
+    });
     let at_cap = carry_on::at_cap(
         &service.config.tools.follow_through,
         request.as_ref(),
@@ -3974,7 +3979,7 @@ pub(crate) async fn process_admitted(
         max_rounds: RoundCap::of(
             max_rounds_override,
             *service.active_max_rounds.read(),
-            user,
+            records::Asker::of(user, request.as_ref()),
             &service.effective_llm,
         )
         .logged(service.agent_id.as_str()),
@@ -4304,6 +4309,7 @@ pub(crate) async fn process_admitted(
         &at_cap,
         message,
         false,
+        record.as_ref().map_or("", carry_on::Record::token),
         &mut result,
     );
     let telemetry_provider = settle_served(&mut session, &result, route, reserved, None);
@@ -4354,6 +4360,9 @@ pub(crate) async fn process_admitted(
     extraction::note_personal_read(&service.sessions, &mut session, &result.tool_invocations);
     let answered = save_turn(&service.sessions, &mut session, archive_base..)?;
     turn_journal.clear();
+    if let (Some(record), carry_on::Settled::CarriesOn) = (record, carried) {
+        record.keep();
+    }
     carry_on::follow(
         service,
         &session,
@@ -5528,14 +5537,12 @@ pub(crate) async fn stream_admitted(
     }
     // The message this turn answers, for the resume sweep.
     let turn_message_id = session.messages.get(archive_base).map(|m| m.id.clone());
-    let request = carry_on::request(
-        &session,
-        desk,
-        user,
+    let request = carry_on::taken(
+        service,
+        &session.id,
         message,
-        turn_message_id.as_deref(),
-        chrono::Utc::now(),
-    );
+        carry_on::request(&session, desk, user, message, chrono::Utc::now()),
+    )?;
     carry_on::begun(&mut session, request.as_ref());
 
     turn_claim.unless_cancelled(&cancel_token).await?;
@@ -5623,7 +5630,7 @@ pub(crate) async fn stream_admitted(
         max_rounds: RoundCap::of(
             step_max_rounds,
             *service.active_max_rounds.read(),
-            user,
+            records::Asker::of(user, request.as_ref()),
             &service.effective_llm,
         )
         .logged(service.agent_id.as_str()),
@@ -6264,6 +6271,7 @@ pub(crate) async fn stream_admitted(
                     &at_cap_for_task,
                     &kh_question,
                     !next_up.is_empty(),
+                    &turn_token_for_task,
                     &mut result,
                 );
                 let telemetry_provider = settle_served(&mut session, &result, route, reserved, desk_for_task.as_ref())

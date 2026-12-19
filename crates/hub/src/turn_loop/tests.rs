@@ -4,7 +4,7 @@ use crate::serve::*;
 use crate::turn_loop::prompt::{
     format_named_secret_block, VoiceSurface, DICTATED_TURN_NOTE, FOOTER_TOTAL_MAX_BYTES,
 };
-use crate::turn_loop::records::{RoundCap, RoundCapSource};
+use crate::turn_loop::records::{Asker, RoundCap, RoundCapSource};
 use crate::turn_loop::{
     add_redacted_assistant_message, apply_recall_recency_boost, classify_context_type,
     code_context_eligible, dedupe_recall_keep_best, digest_turn_admits, footer_segments,
@@ -1202,34 +1202,53 @@ fn fuse_recall_query_respects_total_budget() {
 // ── the round cap ────────────────────────────────────────────────
 
 #[test]
-fn a_persons_turn_takes_the_agents_max_rounds_unless_interactive_is_set() {
+fn a_persons_request_takes_the_agents_max_rounds_unless_interactive_is_set() {
     let llm = LlmConfig {
         max_rounds: 75,
         ..LlmConfig::default()
     };
-    for user in ["U04ABCDEF", "scheduler", "heartbeat", "monitor"] {
+    let request = crate::turn_loop::carry_on::Carrying::asked(chrono::Utc::now());
+    let person = Asker::of("U04ABCDEF", Some(&request));
+    assert_eq!(person, Asker::Person);
+    for asker in [
+        person,
+        Asker::of("scheduler", None),
+        Asker::of("heartbeat", None),
+    ] {
         assert_eq!(
-            RoundCap::of(None, None, user, &llm),
+            RoundCap::of(None, None, asker, &llm),
             RoundCap {
                 rounds: 75,
                 source: RoundCapSource::MaxRounds
             },
-            "{user}"
+            "{asker:?}"
         );
     }
-    let tighter = LlmConfig {
-        interactive_max_rounds: Some(16),
-        ..llm
-    };
+    let conversation = Asker::of("agent:other", None);
+    assert_eq!(conversation, Asker::Conversation);
     assert_eq!(
-        RoundCap::of(None, None, "U04ABCDEF", &tighter),
+        RoundCap::of(None, None, conversation, &llm),
         RoundCap {
             rounds: 16,
-            source: RoundCapSource::Interactive
-        }
+            source: RoundCapSource::Conversation
+        },
+        "a boss's or another agent's conversation keeps its tighter budget"
     );
+    let tighter = LlmConfig {
+        interactive_max_rounds: Some(12),
+        ..llm
+    };
+    for asker in [person, conversation] {
+        assert_eq!(
+            RoundCap::of(None, None, asker, &tighter),
+            RoundCap {
+                rounds: 12,
+                source: RoundCapSource::Interactive
+            }
+        );
+    }
     assert_eq!(
-        RoundCap::of(None, None, "scheduler", &tighter).rounds,
+        RoundCap::of(None, None, Asker::Automated, &tighter).rounds,
         75,
         "automated turns never take the interactive budget"
     );
@@ -1242,20 +1261,23 @@ fn the_calls_cap_outranks_the_runtime_override_which_outranks_config() {
         ..LlmConfig::default()
     };
     assert_eq!(
-        RoundCap::of(Some(20), Some(100), "U04ABCDEF", &llm),
+        RoundCap::of(Some(20), Some(100), Asker::Person, &llm),
         RoundCap {
             rounds: 20,
             source: RoundCapSource::Call
         }
     );
     assert_eq!(
-        RoundCap::of(None, Some(40), "U04ABCDEF", &llm),
+        RoundCap::of(None, Some(40), Asker::Person, &llm),
         RoundCap {
             rounds: 40,
             source: RoundCapSource::Runtime
         }
     );
-    assert_eq!(RoundCap::of(None, None, "U04ABCDEF", &llm).logged("a"), 16);
+    assert_eq!(
+        RoundCap::of(None, None, Asker::Person, &llm).logged("a"),
+        16
+    );
 }
 
 #[test]

@@ -3794,10 +3794,12 @@ pub struct ToolsConfig {
 /// `[tools.follow_through]`: a person's request keeps going until it is
 /// done. An answer that leaves what was asked undone, naming no blocker only
 /// the person can clear, goes back to the agent to carry it through, as long
-/// as each try changes something; and a request still working when its round
-/// cap comes carries straight on in a fresh pass, up to `carry_ons` times and
-/// `carry_on_minutes` after it was asked. On by default; `enabled = false`
-/// turns both off.
+/// as each try changes something; `enabled = false` turns that check off.
+/// Apart from it, a request still working when its round cap comes carries
+/// straight on in a fresh pass, up to `carry_ons` times and
+/// `carry_on_minutes` after it was asked, as long as each pass does
+/// something new; `carry_ons = 0` turns that off, and a request then
+/// answers at its cap led by what stops it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowThroughConfig {
     #[serde(default = "default_true")]
@@ -6418,8 +6420,9 @@ pub struct LlmConfig {
     #[serde(default = "default_max_rounds")]
     pub max_rounds: u32,
     /// Max tool execution rounds for interactive (human-conversation) turns,
-    /// when they should have a tighter budget than `max_rounds`; unset, they
-    /// get `max_rounds` like every other turn. Explicit per-call and runtime
+    /// when they should have a tighter budget. Unset, a person's own request
+    /// gets `max_rounds` like every job, and any other conversation (a
+    /// boss's, another agent's hand-off) 16. Explicit per-call and runtime
     /// overrides still win.
     #[serde(default)]
     pub interactive_max_rounds: Option<u32>,
