@@ -894,11 +894,14 @@ impl Cadence {
         ]
     }
 
-    /// The preset its rows, roundup, working notes and pointers are, if
-    /// one: any other is Custom.
+    /// The preset its rows, roundup and working notes are, if one: any
+    /// other is Custom. The pointers a preset sets don't name it, so a
+    /// preset chosen before there were channels stays itself.
     pub fn preset_name(&self) -> Option<&'static str> {
-        let mine = (self.rows(), self.roundup, self.working_notes, self.pointers);
-        PRESETS.into_iter().find(|p| shape(p) == Some(mine))
+        let mine = (self.rows(), self.roundup, self.working_notes);
+        PRESETS.into_iter().find(|p| {
+            shape(p).is_some_and(|(rows, roundup, notes, _)| (rows, roundup, notes) == mine)
+        })
     }
 
     /// Every key, as `[oversight.updates]` says it.
@@ -2420,6 +2423,15 @@ mod tests {
             }
         }
         let quiet = Cadence::preset("very_quiet").unwrap();
+        assert_eq!(
+            Cadence {
+                pointers: Pointers::Line,
+                ..quiet
+            }
+            .preset_name(),
+            Some("very_quiet"),
+            "chosen before channels, with no pointers kept, it is still Very quiet"
+        );
         assert_eq!(
             quiet.rows(),
             [

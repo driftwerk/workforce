@@ -623,8 +623,10 @@ pub trait BossStore: Send + Sync {
     async fn find(&self, key: &BossKey) -> Result<Option<Conversation>>;
     /// The child of `parent`, a main conversation, for the work `item` or,
     /// with none, the thread on `anchor`, made with `id` when there is none.
-    /// An error when `parent` is a child itself, or when the child its key
-    /// names is another conversation's.
+    /// An error when `parent` is a child itself, when the child its key
+    /// names is another conversation's, or when one would be made while
+    /// [`MAX_OPEN`](crate::boss::channels::MAX_OPEN) are open beside it
+    /// already: the cap holds however many replicas open one at once.
     async fn ensure_child(
         &self,
         id: Uuid,
@@ -659,6 +661,8 @@ pub trait BossStore: Send + Sync {
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge>;
     /// The charge on `session`, if any.
     async fn charged_to(&self, session: &str) -> Result<Option<Charge>>;
+    /// The charges on `conversation`, oldest first.
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>>;
     /// `person`'s main conversations; their children are each one's
     /// [`children`](Self::children).
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>>;
@@ -732,7 +736,8 @@ pub trait BossStore: Send + Sync {
     async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool>;
     /// Unpaused conversations with a notice pending, or given to a turn, for
     /// longer than `age`: one a kick missed, or whose turn was lost with its
-    /// replica.
+    /// replica. A routine channel notice pending wakes none: it waits for
+    /// its conversation's next turn.
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
     /// Up to `limit` of its `asked` notices the hub hasn't looked past yet,
     /// oldest first.

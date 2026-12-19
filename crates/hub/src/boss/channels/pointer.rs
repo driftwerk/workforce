@@ -13,7 +13,7 @@ use workforce_common::oversight::{Cadence, Pointers};
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 use workforce_desk::update_cadence::{gate, quiet_now, Gate, Roundup, Saying};
 
-use super::{name_of, Event, LINE_SHOWN};
+use super::{named, Event, LINE_SHOWN};
 use crate::boss::store::{BossStore, Conversation, NoticeKind};
 use crate::boss::{dm, person, work};
 use crate::desk_surface::Outbox;
@@ -45,10 +45,11 @@ pub(crate) struct Said<'a> {
     pub saying: Saying,
 }
 
-/// Points main's DM to what `child` said, when `cadence` lets it come now
-/// at `now` in `tz`: what it holds for the roundup the roundup tells. A
-/// pointer never notifies by itself. The line, when this call kept it as a
-/// row of its own rather than folding it into the one before.
+/// Points main's DM to what `child`, a channel, said, when `cadence` lets
+/// it come now at `now` in `tz`: what it holds for the roundup the roundup
+/// tells. A pointer never notifies by itself, and a thread, the person's
+/// own place, gets none. The line, when this call kept it as a row of its
+/// own rather than folding it into the one before.
 pub(crate) async fn point(
     store: &dyn BossStore,
     outbox: Outbox<'_>,
@@ -62,10 +63,10 @@ pub(crate) async fn point(
             gate(said.saying, cadence, quiet_now(cadence, now, &tz)),
             Gate::Now { .. }
         );
-    if child.child.is_none() || !now_shown {
+    if child.child.as_ref().is_none_or(|c| c.item.is_none()) || !now_shown {
         return Ok(None);
     }
-    let name = name_of(store, child.id).await?;
+    let name = named(store, child).await?;
     let line = work::clip(said.text.lines().next().unwrap_or_default(), LINE_SHOWN);
     let line = match said.event {
         Event::Needs => format!("needs you: {line}"),

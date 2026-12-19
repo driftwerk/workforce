@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use parking_lot::Mutex;
 use uuid::Uuid;
+use workforce_common::channels::desk::Weight;
 use workforce_common::session::reassigned_channel;
 
 use super::{
@@ -13,6 +14,7 @@ use super::{
     NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
     RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WorkItem,
 };
+use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -358,6 +360,21 @@ impl BossStore for MemoryBossStore {
         if rows.conversations.contains_key(&id) {
             return Err(eyre!("boss conversation {id} is another key's"));
         }
+        let open = rows
+            .conversations
+            .values()
+            .filter(|c| {
+                c.child
+                    .as_ref()
+                    .is_some_and(|c| c.parent == parent.id && c.state == ChannelState::Open)
+            })
+            .count();
+        if open >= MAX_OPEN {
+            return Err(eyre!(
+                "boss conversation {} has {open} children open",
+                parent.id
+            ));
+        }
         let made = Conversation {
             id,
             key: key.clone(),
@@ -469,6 +486,19 @@ impl BossStore for MemoryBossStore {
 
     async fn charged_to(&self, session: &str) -> Result<Option<Charge>> {
         Ok(self.rows.lock().charges.get(session).cloned())
+    }
+
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>> {
+        let mut charges: Vec<Charge> = self
+            .rows
+            .lock()
+            .charges
+            .values()
+            .filter(|c| c.conversation == conversation)
+            .cloned()
+            .collect();
+        charges.sort_by(|a, b| (a.since, &a.session).cmp(&(b.since, &b.session)));
+        Ok(charges)
     }
 
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
@@ -856,7 +886,12 @@ impl BossStore for MemoryBossStore {
                 && rows.inbox.values().any(|n| {
                     n.notice.conversation == c.id
                         && match n.state {
-                            NoticeState::Pending => n.recorded_at < before,
+                            NoticeState::Pending => {
+                                n.recorded_at < before
+                                    && !(n.notice.kind == NoticeKind::Channel
+                                        && crate::boss::channels::weight(&n.notice.dedupe)
+                                            == Weight::Routine)
+                            }
                             NoticeState::Given => n.given_at.is_some_and(|at| at < before),
                             NoticeState::Done => false,
                         }

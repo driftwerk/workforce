@@ -267,8 +267,12 @@ pub(super) async fn open(
         return refusal(StatusCode::NOT_FOUND, "no_boss");
     };
     let store = found.bosses.store.as_ref();
-    if !updates::of(store, &main, base).await.channels {
-        return refused(OFF);
+    let on = updates::of(store, &main, base).await.channels;
+    match channels::kept(found.sessions.as_ref(), &main, on) {
+        Ok(true) => {}
+        Ok(false) if on => return refused(channels::UNSHOWN),
+        Ok(false) => return refused(OFF),
+        Err(e) => return failed(e),
     }
     let item = match (body.item, body.title.as_deref().map(str::trim)) {
         (Some(id), _) => match store.item(id).await {

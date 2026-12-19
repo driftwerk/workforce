@@ -484,8 +484,6 @@ impl Runner {
             true => Some(owed_again(store, c, self.hands.timezone()).await?),
             false => None,
         };
-        let family = super::channels::index(store, c).await?;
-        let regiven: Vec<String> = owed_whole.into_iter().chain(family).collect();
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
         let batch = self.give(c, pending, &turn).await?;
         if batch.is_empty() {
@@ -499,6 +497,14 @@ impl Runner {
             .await?;
             return Ok(false);
         }
+        let family = super::channels::index(store, c, |about| async move {
+            self.hands.still_needs(c, &about).await
+        })
+        .await?;
+        let regiven = [owed_whole, family]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
