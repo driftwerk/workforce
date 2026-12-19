@@ -450,7 +450,7 @@ impl CrewHub {
             .collect();
         let waiting: Vec<OpenItem> = open
             .into_iter()
-            .filter(|i| matches!(i.kind, OpenKind::Ask | OpenKind::Confirm))
+            .filter(OpenItem::waits_on_answer)
             .filter(|i| i.said() && i.state == OpenState::Open)
             .filter(|i| new_since(i))
             .collect();

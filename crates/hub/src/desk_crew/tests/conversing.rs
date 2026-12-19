@@ -1682,7 +1682,13 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         assert_eq!(read["settings"]["needs_you"], "right_away");
         assert_eq!(
             read["options"],
-            json!(["needs_you_off", "stopped", "working_notes", "very_quiet"])
+            json!([
+                "needs_you_off",
+                "stopped",
+                "working_notes",
+                "very_quiet",
+                "channels"
+            ])
         );
         for key in ["preset", "nextRoundup", "held", "quietNow"] {
             assert!(read.get(key).is_some(), "{key} in {read}");

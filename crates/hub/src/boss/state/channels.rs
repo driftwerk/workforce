@@ -1,8 +1,9 @@
 //! `/api/desk/conversations/{agent}/channels` (DW-927 §8): the person's
 //! channels with a boss that runs as one conversation, listed, opened,
 //! given their words in main, marked done, archived or open again, and
-//! stopped one at a time. Each is the asker's own: a channel of another's
-//! family is no channel of theirs.
+//! stopped or resumed one at a time. Each is the asker's own: a channel of
+//! another's family is no channel of theirs. How far the person has read
+//! one is its thread's read point, moved as any Desk conversation's is.
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -12,13 +13,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
+use workforce_common::channels::desk::dm_thread_channel;
 use workforce_common::session::{MessageRole, SessionStore};
+use workforce_desk::{ConversationRead, ConversationUnread};
 use workforce_nats::chat::TurnControl;
 
 use super::{asker, boss_of, failed, refusal, refused, theirs, Asked, Routes, S};
-use crate::boss::channels::{self, Event, FULL, OFF};
+use crate::boss::channels::{self, Event, ARCHIVE_AFTER, FULL, OFF};
 use crate::boss::store::{ChannelState, Conversation, Holder, PauseWhy, WorkItem};
-use crate::boss::{updates, work, Bosses};
+use crate::boss::{slack, updates, work, Bosses};
+use crate::serve::AgentService;
 
 /// A session at work on a channel's work, as its list shows it.
 #[derive(Debug, Serialize)]
@@ -37,7 +41,14 @@ struct ShownChannel {
     anchor: String,
     title: String,
     ticket: Option<String>,
+    /// Its ticket's title, where this hub's Desk has the ticket.
+    ticket_title: Option<String>,
     pr: Option<String>,
+    opened_at: DateTime<Utc>,
+    /// When a done one is archived.
+    archives_at: Option<DateTime<Utc>>,
+    /// Its Slack thread, when it has one.
+    slack: Option<String>,
     channel_state: &'static str,
     paused: Option<&'static str>,
     running: bool,
@@ -49,6 +60,10 @@ struct ShownChannel {
     /// The questions its sessions asked that wait on the person.
     needs: usize,
     done_evidence: Option<String>,
+    /// How far the person has read it, and what is unread after that, on a
+    /// hub that keeps read points.
+    read: Option<ConversationRead>,
+    unread: Option<ConversationUnread>,
 }
 
 /// A main conversation's channels.
@@ -85,12 +100,12 @@ pub(super) struct Stating {
     state: String,
 }
 
-/// The person asking, their store, the boss's sessions, and their main
-/// conversations with it as asked.
+/// The person asking, their store, the boss, and their main conversations
+/// with it as asked.
 struct Reached {
     person: String,
     bosses: Bosses,
-    sessions: std::sync::Arc<dyn SessionStore>,
+    service: std::sync::Arc<AgentService>,
     mains: Vec<Conversation>,
 }
 
@@ -104,12 +119,16 @@ async fn reached(r: &Routes, h: &HeaderMap, q: &Asked, agent: &str) -> Result<Re
     Ok(Reached {
         person,
         bosses,
-        sessions: std::sync::Arc::clone(&boss.service().sessions),
+        service: std::sync::Arc::clone(boss.service()),
         mains,
     })
 }
 
 impl Reached {
+    fn sessions(&self) -> &dyn SessionStore {
+        self.service.sessions.as_ref()
+    }
+
     /// The one main conversation asked of: refused when there is none, or
     /// more than one and no scope said which.
     fn main(&self) -> Result<&Conversation, (StatusCode, &'static str)> {
@@ -155,13 +174,20 @@ pub(super) async fn list(
         .archived
         .as_deref()
         .is_some_and(|a| a == "1" || a == "true");
+    let floor = found
+        .sessions()
+        .desk_read_floor(&found.person)
+        .unwrap_or_else(|e| {
+            tracing::warn!(agent, error = %e, "reading where a person's reads begin failed");
+            None
+        });
     let read = async {
         let mut mains = Vec::with_capacity(found.mains.len());
         for main in &found.mains {
             let items = found.bosses.store.items(main.id, true).await?;
             let mut shown = Vec::new();
             for c in found.bosses.store.children(main.id, archived).await? {
-                shown.push(shown_channel(&r, &found, &items, &c).await?);
+                shown.push(shown_channel(&r, &found, &items, &c, floor).await?);
             }
             mains.push(OfMain {
                 scope: main.key.scope.clone(),
@@ -177,19 +203,37 @@ pub(super) async fn list(
     }
 }
 
-/// `c`, a child of a main whose work is `items`, as Desk lists it.
+/// `c`, a child of a main whose work is `items`, as Desk lists it, read
+/// from `floor` on, when the person's reads are kept.
 async fn shown_channel(
     r: &Routes,
     found: &Reached,
     items: &[WorkItem],
     c: &Conversation,
+    floor: Option<DateTime<Utc>>,
 ) -> eyre::Result<ShownChannel> {
     let store = found.bosses.store.as_ref();
     let child = c.child.as_ref().ok_or_else(|| eyre::eyre!("not a child"))?;
     let item = child.item.and_then(|id| items.iter().find(|i| i.id == id));
     let tally = store.tally(c.id).await?;
+    let (read, unread) = floor.map_or((None, None), |floor| {
+        crate::desk_reads::unread_on(
+            found.sessions(),
+            &c.key.agent,
+            &c.key.person,
+            &dm_thread_channel(&child.anchor),
+            floor,
+        )
+        .map_or_else(
+            |e| {
+                tracing::warn!(conversation = %c.id, error = %e, "counting a channel's unread failed");
+                (None, None)
+            },
+            |(read, unread)| (read, Some(unread)),
+        )
+    });
     let said: Vec<_> = found
-        .sessions
+        .sessions()
         .get(&c.id.to_string())?
         .map(|s| s.messages)
         .unwrap_or_default()
@@ -215,7 +259,11 @@ async fn shown_channel(
         anchor: child.anchor.clone(),
         title: item.map_or_else(String::new, |i| i.title.clone()),
         ticket: item.and_then(|i| i.ticket.clone()),
+        ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
         pr: item.and_then(|i| i.pr.clone()),
+        opened_at: c.created_at,
+        archives_at: c.archives_at(item, ARCHIVE_AFTER),
+        slack: slack::permalink(&found.service, store, c).await?,
         channel_state: child.state.as_str(),
         paused: c.pause.as_ref().map(|p| p.why.as_str()),
         running: tally.given > 0,
@@ -227,7 +275,15 @@ async fn shown_channel(
         done_evidence: item
             .filter(|i| !i.state.is_open())
             .and_then(|i| i.evidence.clone()),
+        read,
+        unread,
     })
+}
+
+/// The title of the ticket `ticket` names, where this hub's Desk has it.
+async fn ticket_title(r: &Routes, ticket: Option<&str>) -> Option<String> {
+    let (crew, key) = r.crew.as_ref().zip(ticket)?;
+    crew.desk().ticket_title(key).await.ok()
 }
 
 /// The most of a channel's questions waiting on the person its list counts.
@@ -268,7 +324,7 @@ pub(super) async fn open(
     };
     let store = found.bosses.store.as_ref();
     let on = updates::of(store, &main, base).await.channels;
-    match channels::kept(found.sessions.as_ref(), &main, on) {
+    match channels::kept(found.sessions(), &main, on) {
         Ok(true) => {}
         Ok(false) if on => return refused(channels::UNSHOWN),
         Ok(false) => return refused(OFF),
@@ -302,7 +358,7 @@ pub(super) async fn open(
         Ok(false) => return refused(FULL),
         Err(e) => return failed(e),
     }
-    match channels::open(&found.bosses, found.sessions.as_ref(), &main, &item).await {
+    match channels::open(&found.bosses, found.sessions(), &main, &item).await {
         Ok(c) => Json(json!({ "conversation": c.id, "item": item.id })).into_response(),
         Err(e) => failed(e),
     }
@@ -319,14 +375,7 @@ pub(super) async fn moved(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    match channels::moved(
-        &found.bosses,
-        found.sessions.as_ref(),
-        &channel,
-        &body.message,
-    )
-    .await
-    {
+    match channels::moved(&found.bosses, found.sessions(), &channel, &body.message).await {
         Ok(name) => Json(json!({ "moved": name })).into_response(),
         Err(e) => {
             tracing::info!(conversation = %id, error = %format!("{e:#}"), "the person's words weren't moved to their channel");
@@ -394,6 +443,39 @@ pub(super) async fn stop(
         crate::gateway::steer(nats, boss.service(), &id.to_string(), TurnControl::Cancel).await;
     }
     Json(json!({ "conversation": channel.id, "stopped": true })).into_response()
+}
+
+/// Lifts channel `id`'s Stop, or its pause for failing turns, and wakes it:
+/// what was lifted, if anything. A pause the person's stop of everything,
+/// their plan or channels off holds it in stays.
+pub(super) async fn resume(
+    State(r): S,
+    h: HeaderMap,
+    Path((agent, id)): Path<(String, Uuid)>,
+    Query(q): Query<Asked>,
+) -> Response {
+    let (found, channel) = match mine(&r, &h, &q, &agent, id).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    match found
+        .bosses
+        .store
+        .resume(id, &[PauseWhy::Stop, PauseWhy::Failing])
+        .await
+    {
+        Ok(lifted) => {
+            if lifted.is_some() {
+                found.bosses.bus.kick(id).await;
+            }
+            Json(json!({
+                "conversation": channel.id,
+                "resumed": lifted.map(|p| p.why.as_str()),
+            }))
+            .into_response()
+        }
+        Err(e) => failed(e),
+    }
 }
 
 /// The asker's main conversations as asked, and their channel `id`.

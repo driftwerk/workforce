@@ -1372,11 +1372,26 @@ impl Desk {
         key: &str,
         sees: impl Fn(Option<&str>) -> bool,
     ) -> Result<TicketView, DeskError> {
+        let t = self.keyed(key, sees).await?;
+        self.view_ticket(t).await
+    }
+
+    /// The title of the ticket `key` names (`ACM-12`).
+    pub async fn ticket_title(&self, key: &str) -> Result<String, DeskError> {
+        self.keyed(key, |_| true).await.map(|t| t.title)
+    }
+
+    /// The ticket `key` names among the boards whose group `sees` takes.
+    async fn keyed(
+        &self,
+        key: &str,
+        sees: impl Fn(Option<&str>) -> bool,
+    ) -> Result<Ticket, DeskError> {
         if let Some(t) = self
             .synced_by_key(key, |b| sees(b.group.as_deref()))
             .await?
         {
-            return self.view_ticket(t).await;
+            return Ok(t);
         }
         let (prefix, n) = board::parse_key(key).ok_or_else(|| {
             DeskError::Invalid(format!("{key:?} isn't a ticket's key, like ACM-12."))
@@ -1388,14 +1403,12 @@ impl Desk {
             .await
             .map_err(internal)?
             .ok_or_else(|| DeskError::Invalid(format!("No board has keys starting {prefix}.")))?;
-        let t = self
-            .0
+        self.0
             .store
             .ticket_by_number(b.id, n)
             .await
             .map_err(internal)?
-            .ok_or_else(|| DeskError::Invalid(format!("There's no {prefix}-{n}.")))?;
-        self.view_ticket(t).await
+            .ok_or_else(|| DeskError::Invalid(format!("There's no {prefix}-{n}.")))
     }
 
     /// The synced ticket whose issue's key is `key` (`acme-482` as typed).

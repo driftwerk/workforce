@@ -1442,7 +1442,13 @@ impl CrewHub {
             approvals,
             ..Default::default()
         };
-        self.card(boss, Some(i.id), text, extras).await
+        match i.is_offer() {
+            true => self
+                .card_now(boss, Some(i.id), text, extras)
+                .await
+                .then_some(Delivered::Now),
+            false => self.card(boss, Some(i.id), text, extras).await,
+        }
     }
 
     /// A DM reply of `boss`'s, in a turn that started at `started`, that

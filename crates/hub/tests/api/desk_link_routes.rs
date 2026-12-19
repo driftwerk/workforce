@@ -232,7 +232,8 @@ async fn a_read_moved_is_heard_by_every_link_of_its_person_and_no_one_elses() {
 
     state
         .broadcast_tx
-        .send(BroadcastMessage::desk_read_changed(
+        .send(BroadcastMessage::desk_changed_in(
+            workforce_common::channels::desk::DeskSignal::Read,
             &person.id.to_string(),
             "scout",
             "desk",

@@ -46,6 +46,13 @@ enum Relayed {
         agent_id: String,
         channel: String,
     },
+    /// `owner`'s work channel or thread with `agent_id` on `thread` began a
+    /// turn they didn't start there.
+    ChannelTurning {
+        owner: String,
+        agent_id: String,
+        thread: String,
+    },
 }
 
 impl Relayed {
@@ -77,7 +84,14 @@ impl Relayed {
                 owner,
                 agent_id,
                 channel,
-            } => BroadcastMessage::desk_read_changed(&owner, &agent_id, &channel),
+            } => BroadcastMessage::desk_changed_in(DeskSignal::Read, &owner, &agent_id, &channel),
+            Self::ChannelTurning {
+                owner,
+                agent_id,
+                thread,
+            } => {
+                BroadcastMessage::desk_changed_in(DeskSignal::Channels, &owner, &agent_id, &thread)
+            }
         }
     }
 }
@@ -185,6 +199,18 @@ impl SessionPush {
             owner: owner.to_string(),
             agent_id: agent.to_string(),
             channel: channel.to_string(),
+        })
+        .await;
+    }
+
+    /// Tell every Desk hub link of `owner`'s, on every replica, that their
+    /// work channel or thread with `agent` on `thread` began a turn they
+    /// didn't start there.
+    pub async fn channel_turning(&self, owner: &str, agent: &str, thread: &str) {
+        self.relay(Relayed::ChannelTurning {
+            owner: owner.to_string(),
+            agent_id: agent.to_string(),
+            thread: thread.to_string(),
         })
         .await;
     }
@@ -413,6 +439,36 @@ mod tests {
                 message.content.as_str()
             ),
             ("read_changed", Some("person-1"), Some("scout"), "desk")
+        );
+        assert!(message.for_links_only());
+    }
+
+    /// A channel's turn begun on one replica is read as itself on another,
+    /// never as a read moved, and is heard by its person's links alone.
+    #[test]
+    fn a_channels_turn_reads_as_itself_on_every_replica() {
+        let relayed = Relayed::ChannelTurning {
+            owner: "person-1".into(),
+            agent_id: "scout".into(),
+            thread: "desk:thread:t-1".into(),
+        };
+        let wire = serde_json::to_vec(&relayed).unwrap();
+        let turning: Relayed = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(turning, relayed);
+        let message = turning.message();
+        assert_eq!(
+            (
+                message.msg_type.as_str(),
+                message.target_identity.as_deref(),
+                message.agent_id.as_deref(),
+                message.content.as_str()
+            ),
+            (
+                "channels_changed",
+                Some("person-1"),
+                Some("scout"),
+                "desk:thread:t-1"
+            )
         );
         assert!(message.for_links_only());
     }

@@ -414,6 +414,13 @@ pub trait ChannelSurface: Send + Sync {
     /// Remove an emoji reaction from a message.
     async fn remove_reaction(&self, reaction: &Reaction) -> Result<()>;
 
+    /// The link that opens the message `message_id` in `channel` on its
+    /// platform, when it has one and the surface knows it.
+    fn permalink(&self, channel: &str, message_id: &str) -> Option<String> {
+        let _ = (channel, message_id);
+        None
+    }
+
     /// Send a message to a channel.
     async fn send_message(&self, _message: &OutboundMessage) -> Result<SentMessage> {
         Err(eyre::eyre!(

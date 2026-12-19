@@ -244,6 +244,28 @@ pub(crate) fn said_with(done: &str, slack: Option<Result<(), String>>) -> String
     }
 }
 
+/// The link to `c`'s Slack thread, once one is open and `service`'s Slack
+/// surface for its workspace knows how to link to it.
+pub(crate) async fn permalink(
+    service: &AgentService,
+    store: &dyn BossStore,
+    c: &Conversation,
+) -> eyre::Result<Option<String>> {
+    let Some(t) = store.slack_thread(c.id).await? else {
+        return Ok(None);
+    };
+    let Some(ts) = t.ts.as_deref() else {
+        return Ok(None);
+    };
+    let key = workforce_common::channels::SurfaceKey::workspace("slack", t.workspace.as_str());
+    Ok(service
+        .surface_registry
+        .read()
+        .await
+        .get(&key)
+        .and_then(|surface| surface.permalink(&t.channel, ts)))
+}
+
 /// `c`'s thread, opened: kept, or opened now, or once the replica opening
 /// it has. One in a DM no longer its person's is let go unsaid and another
 /// opened in theirs.

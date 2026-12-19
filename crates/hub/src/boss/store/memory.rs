@@ -470,18 +470,17 @@ impl BossStore for MemoryBossStore {
         let now = Utc::now();
         let mut archived = 0;
         for c in conversations.values_mut() {
-            let off = [&c.pause, &c.beneath]
-                .into_iter()
-                .flatten()
-                .any(|p| p.why == PauseWhy::Channels);
-            let Some(child) = c.child.as_mut().filter(|c| c.state == ChannelState::Done) else {
+            let item = c
+                .child
+                .as_ref()
+                .and_then(|child| child.item)
+                .and_then(|id| items.get(&id));
+            if c.archives_at(item, now - done_before)
+                .is_none_or(|at| at > now)
+            {
                 continue;
-            };
-            let ticket_closed = child
-                .item
-                .and_then(|id| items.get(&id))
-                .is_some_and(|i| i.ticket.is_some() && !i.state.is_open());
-            if !off && (ticket_closed || child.done_at.is_some_and(|at| at < done_before)) {
+            }
+            if let Some(child) = c.child.as_mut() {
                 child.state = ChannelState::Archived;
                 child.archived_at = Some(now);
                 archived += 1;

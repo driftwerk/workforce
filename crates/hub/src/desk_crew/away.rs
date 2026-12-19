@@ -29,7 +29,7 @@ use workforce_desk::away::{self, MentionedAway, ParkedItem, Presence, Typing};
 use workforce_desk::crew::Extras;
 use workforce_desk::decision::{BossDecision, Handled};
 use workforce_desk::model::SessionState;
-use workforce_desk::open_item::{OpenItem, OpenKind, OpenState};
+use workforce_desk::open_item::{OpenItem, OpenState};
 use workforce_desk::update::{
     Change, MentionedUpdate, NeedsYou, Pending, UpdateState, WaitingItem,
 };
@@ -243,7 +243,7 @@ impl CrewHub {
     /// Puts a needs-you card in `boss`'s DM now, or once the person's
     /// typing to it pauses: a held one kept in Postgres, so a restart still
     /// posts it. Whether it went out, or will.
-    async fn card_now(
+    pub(super) async fn card_now(
         &self,
         boss: &str,
         item_id: Option<Uuid>,
@@ -599,7 +599,7 @@ impl CrewHub {
             false => Some(self.written(boss, owner, o, &b, now).await.0),
         };
         let open = store.items_not_closed(Some(boss)).await.unwrap_or_default();
-        let asks = |i: &&OpenItem| matches!(i.kind, OpenKind::Ask | OpenKind::Confirm);
+        let asks = |i: &&OpenItem| i.waits_on_answer();
         let gap = self.answer_gap(o);
         let waiting: Vec<&OpenItem> = open
             .iter()

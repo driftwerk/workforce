@@ -265,6 +265,10 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Ro
         .route(
             "/api/desk/conversations/{agent}/channels/{conversation}/stop",
             post(channels::stop),
+        )
+        .route(
+            "/api/desk/conversations/{agent}/channels/{conversation}/resume",
+            post(channels::resume),
         );
     let routes = match crew {
         Some(_) => theirs.route("/api/desk/boss/stop", get(stop_of).put(stop)),

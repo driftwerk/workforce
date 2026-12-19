@@ -353,13 +353,19 @@ impl BroadcastMessage {
         }
     }
 
-    /// Build the signal that how far `owner` has read their conversation
-    /// with `agent` on `channel` moved, for their Desk hub links alone.
-    pub fn desk_read_changed(owner: &str, agent: &str, channel: &str) -> Self {
+    /// Build the signal that `signal` changed in `owner`'s conversation with
+    /// `agent` on `channel` (how far they have read it, or a turn it began),
+    /// for their Desk hub links alone.
+    pub fn desk_changed_in(
+        signal: workforce_core::desk::DeskSignal,
+        owner: &str,
+        agent: &str,
+        channel: &str,
+    ) -> Self {
         Self {
             target_identity: Some(owner.to_string()),
             agent_id: Some(agent.to_string()),
-            ..Self::silent("", workforce_core::desk::DeskSignal::Read.frame(), channel)
+            ..Self::silent("", signal.frame(), channel)
         }
     }
 

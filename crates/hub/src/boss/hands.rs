@@ -23,7 +23,7 @@ use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
 use workforce_desk::crew::Extras;
 use workforce_desk::model::SessionState;
-use workforce_desk::open_item::{OpenKind, OpenState};
+use workforce_desk::open_item::{OpenItem, OpenState};
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_write::SessionLink;
 use workforce_nats::chat::ChatProgress;
@@ -478,7 +478,7 @@ impl Hands for HubHands {
             .items_not_closed(Some(boss))
             .await?
             .into_iter()
-            .filter(|i| matches!(i.kind, OpenKind::Ask | OpenKind::Confirm))
+            .filter(OpenItem::waits_on_answer)
             .filter(|i| i.said() && i.state == OpenState::Open)
             .collect();
         Ok(Beside {
