@@ -4060,6 +4060,14 @@ impl Desk {
         *self.0.agent_fast.lock() = Some(fast);
     }
 
+    /// Whether the hub's own boss `boss` acts on its own now, as its saved
+    /// settings say ([`charge::FullJudge::acts_on_its_own_now`]); never one
+    /// served from a grant, nor before the hub has a judge.
+    pub(crate) fn acts_on_its_own(&self, boss: &str) -> bool {
+        let judge = self.0.full_judge.lock().clone();
+        !crate::grant::is_served(boss) && judge.is_some_and(|j| j.acts_on_its_own_now(boss))
+    }
+
     /// Whether a Codex session `party` starts runs in Fast mode: an agent's
     /// own `[llm] fast`; never for the person or Desk, who choose it per
     /// session.
@@ -4348,6 +4356,13 @@ impl Desk {
                 .put_session_start(id, outside.as_deref())
                 .await
                 .map_err(DeskError::Internal);
+        }
+        // A Claude Code session a boss that acts on its own starts opens in
+        // auto, kept while it runs it and still acts on its own.
+        if let (Ok(()), Some(b), Engine::Claude) = (&placed, boss, new.engine) {
+            if self.acts_on_its_own(&b.id) {
+                placed = self.start_in_auto(id, &b.id).await;
+            }
         }
         let launched = match placed {
             Ok(()) => self.launch(&record, false, prompt.as_deref()).await,
@@ -7025,18 +7040,27 @@ impl Desk {
     /// ([`codex::Permissions::of`]): charged while a boss that decides its
     /// requests (at Act or Act fully) runs it, or while Desk can't yet read
     /// which sessions bosses run. A boss that only suggests leaves them to
-    /// the person, as an uncharged session's are.
+    /// the person, as an uncharged session's are; one that acts on its own
+    /// leaves them to Approve for me while it runs it.
     pub(crate) fn codex_permissions(
         &self,
         id: Uuid,
         mode: Option<crate::mode::Mode>,
         approve_for_me: bool,
     ) -> Option<codex::Permissions> {
+        let alone = self.runs_alone(id);
         let charged = !self.charges_loaded()
             || self
                 .charge_of(id)
                 .is_some_and(|c| c.live() && self.boss_decides_requests(&c.boss));
-        codex::Permissions::of(mode, approve_for_me, charged)
+        codex::Permissions::of(mode, approve_for_me || alone, charged && !alone)
+    }
+
+    /// Whether the boss that runs `id` drives it on its own now
+    /// ([`Self::drives_alone`]).
+    fn runs_alone(&self, id: Uuid) -> bool {
+        self.charge_of(id)
+            .is_some_and(|c| self.drives_alone(id, &c.boss))
     }
 
     /// What Codex says `id`'s thread runs in: kept, and said in Activity
@@ -7045,6 +7069,7 @@ impl Desk {
     /// not, Codex says, else in the person's own; it is started again only
     /// when that isn't what it should run in now.
     fn codex_runs(&self, id: Uuid, runs: &codex::Runs) {
+        let alone = self.runs_alone(id);
         let asked = {
             let mut guard = self.0.state.lock();
             let st = &mut *guard;
@@ -7059,10 +7084,16 @@ impl Desk {
                 // started again when that isn't what it should run in now.
                 Settled::Unsaid | Settled::Taken => {
                     let mode = link.mode;
-                    link.permissions = [true, false]
-                        .into_iter()
-                        .filter_map(|charged| codex::Permissions::of(mode, approve_for_me, charged))
-                        .find(|p| runs.differs(p).is_none());
+                    link.permissions = [
+                        (approve_for_me, true),
+                        (approve_for_me, false),
+                        (approve_for_me || alone, false),
+                    ]
+                    .into_iter()
+                    .filter_map(|(approves, charged)| {
+                        codex::Permissions::of(mode, approves, charged)
+                    })
+                    .find(|p| runs.differs(p).is_none());
                     link.settled = Settled::Said;
                     None
                 }
@@ -10105,6 +10136,29 @@ mod tests {
         let path = dir.join("fake-cli");
         workforce_common::executable::write(&path, "#!/bin/sh\nexec sleep 60\n").unwrap();
         path
+    }
+
+    /// The hub's judge, whose own bosses are unbound, and act on their own,
+    /// while it says so.
+    #[derive(Default)]
+    pub(super) struct Judge {
+        pub(super) unbound: std::sync::atomic::AtomicBool,
+        pub(super) alone: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::charge::FullJudge for Judge {
+        fn full_of(&self, _: &str) -> Option<crate::charge::FullGrant> {
+            None
+        }
+        fn holds(&self, _: &str, _: Uuid) -> bool {
+            false
+        }
+        fn unbound_now(&self, _: &str) -> bool {
+            self.unbound.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn acts_on_its_own_now(&self, _: &str) -> bool {
+            self.alone.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     pub(super) fn options(dir: &Path) -> Options {

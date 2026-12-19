@@ -2126,9 +2126,9 @@ impl Desk {
         if self.breaker_refuses_prompt(view.id, None).is_err() {
             return Some(Wait::Paused);
         }
-        // Still in a mode that doesn't ask, from a boss no longer unbound
-        // over it: nothing but the person's goes in until Desk has started
-        // it again in its own mode.
+        // Still in a mode that doesn't ask, from a boss that may no longer
+        // keep it there: nothing but the person's goes in until Desk has
+        // started it again in its own mode.
         if self.mode_ending(view.id) {
             return Some(Wait::ModeEnding);
         }
