@@ -41,6 +41,8 @@ pub const PROMPT_MAX: usize = 2000;
 const NAME_MAX: usize = 64;
 /// The longest branch kept.
 const BRANCH_MAX: usize = 255;
+/// How often a promise's condition is read.
+const LOOK_EVERY: TimeDelta = TimeDelta::minutes(1);
 
 /// Which tracker a ticket is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,12 +217,12 @@ impl Condition {
         }
     }
 
-    /// When a promise waiting on it made at `at`, expiring at `expires_at`,
-    /// is first looked at: a `check` only at its expiry, its job looks.
-    fn first_look(&self, at: DateTime<Utc>, expires_at: DateTime<Utc>) -> DateTime<Utc> {
+    /// How often a promise waiting on it is looked at: a `check` as often
+    /// as its job looks, to see that the job still does.
+    pub fn every(&self) -> TimeDelta {
         match self {
-            Self::Check { .. } => expires_at,
-            _ => at,
+            Self::Check { every_minutes, .. } => TimeDelta::minutes(i64::from(*every_minutes)),
+            _ => LOOK_EVERY,
         }
     }
 }
@@ -351,7 +353,7 @@ impl NewPromise {
             outcome: None,
             created_at: self.at,
             expires_at: self.expires_at,
-            next_at: self.condition.first_look(self.at, self.expires_at),
+            next_at: self.at,
             lease_until: None,
             failures: 0,
             notice_id: None,

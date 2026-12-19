@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
+use workforce_agent::tools::ToolResult;
 use workforce_common::channels::desk::{DeliveryKind, DeskNotification, DESK_CHANNEL};
 use workforce_core::desk::Importance;
 
@@ -651,7 +652,7 @@ async fn a_ticket_and_a_job_are_told_when_they_get_there() {
     *hub.fake.job.lock().unwrap() = Some(Ok(Some(JobSeen {
         runs: 3,
         enabled: true,
-        succeeded: Some(true),
+        latest: Some((Utc::now() - TimeDelta::days(1), true)),
     })));
     hub.poller.pass().await.unwrap();
     assert!(hub.now(ticket.id).await.waiting() && hub.now(job.id).await.waiting());
@@ -659,7 +660,7 @@ async fn a_ticket_and_a_job_are_told_when_they_get_there() {
     *hub.fake.job.lock().unwrap() = Some(Ok(Some(JobSeen {
         runs: 4,
         enabled: true,
-        succeeded: Some(false),
+        latest: Some((Utc::now(), false)),
     })));
     hub.pass_on(ticket.id).await;
     hub.pass_on(job.id).await;
@@ -919,4 +920,132 @@ async fn a_promises_ending_is_never_limited_so_its_key_always_holds() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_jobs_run_seen_only_elsewhere_is_told_without_saying_how_it_went() {
+    let hub = Hub::memory().await;
+    let job = hub
+        .promise(
+            "Job ran",
+            Condition::Job {
+                job_id: "j-1".into(),
+                runs: 3,
+            },
+        )
+        .await;
+    *hub.fake.job.lock().unwrap() = Some(Ok(Some(JobSeen {
+        runs: 4,
+        enabled: true,
+        latest: Some((job.created_at - TimeDelta::hours(1), false)),
+    })));
+    hub.poller.pass().await.unwrap();
+    assert_eq!(hub.now(job.id).await.state, PromiseState::Told);
+    let [told] = hub.told().try_into().unwrap();
+    assert!(told.body.contains("Its run finished."), "{}", told.body);
+    assert!(!told.body.contains("failed"), "{}", told.body);
+}
+
+#[tokio::test]
+async fn a_check_whose_job_is_gone_tells_them_and_one_switched_off_at_its_end_waits() {
+    let hub = Hub::memory().await;
+    let check = Condition::Check {
+        prompt: "Is v2 live?".into(),
+        every_minutes: 15,
+    };
+    let gone = hub.promise("Live", check.clone()).await;
+    hub.store.checked_by(gone.id, "j-1").await.unwrap();
+    *hub.fake.job.lock().unwrap() = Some(Ok(None));
+    hub.poller.pass().await.unwrap();
+    let ended = hub.now(gone.id).await;
+    assert_eq!(ended.state, PromiseState::Failed);
+    assert!(ended.outcome.unwrap().contains("removed"));
+    let [told] = hub.told().try_into().unwrap();
+    assert!(told.title.starts_with("I couldn't tell you: Live"));
+
+    let at = Utc::now() - TimeDelta::hours(2);
+    let ending = hub
+        .promise_as(NewPromise {
+            at,
+            expires_at: Utc::now() + TimeDelta::minutes(10),
+            ..new(hub.service.agent_id.as_str(), "Live soon", check)
+        })
+        .await;
+    hub.store.checked_by(ending.id, "j-2").await.unwrap();
+    *hub.fake.job.lock().unwrap() = Some(Ok(Some(JobSeen {
+        runs: 8,
+        enabled: false,
+        latest: None,
+    })));
+    hub.poller.pass().await.unwrap();
+    let waits = hub.now(ending.id).await;
+    assert!(
+        waits.waiting(),
+        "its job ran out with it: it ends as expired"
+    );
+    assert!(waits.next_at <= waits.expires_at);
+}
+
+/// A tracker tool as the person's agent has it, answering `got`.
+struct FakeTracker {
+    name: &'static str,
+    got: ToolResult,
+}
+
+#[async_trait]
+impl workforce_agent::tools::Tool for FakeTracker {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        "a fake tracker tool"
+    }
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+    async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
+        let asked = match self.name {
+            "linear.issue_get" => &input["identifier"],
+            _ => &input["issue_key"],
+        };
+        assert_eq!(asked, "DW-932");
+        Ok(self.got.clone())
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_is_read_through_the_agents_own_linear_or_jira_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = plain_service(dir.path()).await;
+    let readers = poll::AsPerson;
+    let read = |tracker| readers.ticket(&service, OWNER, tracker, "DW-932");
+    assert_eq!(read(Tracker::Linear).await, Err(Unread::NotConnected));
+
+    service.tools.register(Arc::new(FakeTracker {
+        name: "linear.issue_get",
+        got: ToolResult::success(
+            json!({ "issue": { "identifier": "DW-932", "state": { "name": "In Review" } } }),
+            0,
+        ),
+    }));
+    service.tools.register(Arc::new(FakeTracker {
+        name: "jira.get_issue",
+        got: ToolResult::success(json!({ "key": "DW-932", "status": "Done" }), 0),
+    }));
+    assert_eq!(read(Tracker::Linear).await, Ok("In Review".into()));
+    assert_eq!(read(Tracker::Jira).await, Ok("Done".into()));
+
+    service.tools.register(Arc::new(FakeTracker {
+        name: "jira.get_issue",
+        got: ToolResult::failure("Issue 'DW-932' not found", 0),
+    }));
+    assert_eq!(
+        read(Tracker::Jira).await,
+        Err(Unread::Other("Issue 'DW-932' not found".into()))
+    );
+    service.tools.register(Arc::new(FakeTracker {
+        name: "linear.issue_get",
+        got: ToolResult::success(json!({ "issue": { "identifier": "DW-932" } }), 0),
+    }));
+    assert!(matches!(read(Tracker::Linear).await, Err(Unread::Other(_))));
 }

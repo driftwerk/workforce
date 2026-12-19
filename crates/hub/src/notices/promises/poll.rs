@@ -26,8 +26,6 @@ use crate::notices::send::Reach;
 use crate::notices::NoticeStore;
 use crate::serve::AgentService;
 
-/// How often a promise's condition is read.
-const EVERY: TimeDelta = TimeDelta::minutes(1);
 /// How long after a failed read, or a telling that reached nobody, the
 /// next try is.
 const BACKOFF: TimeDelta = TimeDelta::minutes(5);
@@ -83,8 +81,9 @@ pub struct JobSeen {
     /// How many runs it has finished.
     pub runs: u64,
     pub enabled: bool,
-    /// Whether its latest run this replica saw succeeded.
-    pub succeeded: Option<bool>,
+    /// When the latest run this replica saw finished, and whether it
+    /// succeeded.
+    pub latest: Option<(DateTime<Utc>, bool)>,
 }
 
 /// Where conditions are read, as their person, through their agent.
@@ -197,15 +196,15 @@ impl Readers for AsPerson {
         else {
             return Ok(None);
         };
-        let succeeded = jobs
+        let latest = jobs
             .job_run_history(job_id)
             .await
             .last()
-            .map(|run| run.success);
+            .map(|run| (run.finished_at, run.success));
         Ok(Some(JobSeen {
             runs: job.run_count,
             enabled: job.enabled,
-            succeeded,
+            latest,
         }))
     }
 }
@@ -221,11 +220,12 @@ enum Step {
     },
 }
 
-/// What the reads of `p`'s condition found: an end, or not yet.
+/// What the reads of `p`'s condition found at `now`: an end, or not yet.
 async fn read(
     readers: &dyn Readers,
     service: &AgentService,
     p: &Promise,
+    now: DateTime<Utc>,
 ) -> Result<Option<Ending>, Unread> {
     let owner = p.owner.as_str();
     match &p.condition {
@@ -306,7 +306,11 @@ async fn read(
                 "job {job_id} no longer exists, so it won't run again."
             ))),
             Some(seen) if seen.runs > *runs => Some(Ending::Told(Some(
-                match seen.succeeded {
+                match seen
+                    .latest
+                    .filter(|(finished, _)| *finished >= p.created_at)
+                    .map(|(_, succeeded)| succeeded)
+                {
                     Some(true) => "Its run finished and succeeded.",
                     Some(false) => "Its run finished and failed.",
                     None => "Its run finished.",
@@ -318,7 +322,24 @@ async fn read(
             ))),
             Some(_) => None,
         }),
-        Condition::Check { .. } => Ok(None),
+        Condition::Check { .. } => {
+            let Some(job_id) = p.job_id.as_deref() else {
+                return Ok((now >= p.created_at + p.condition.every()).then(|| {
+                    Ending::Failed("its check was never set up, so nothing checks it.".into())
+                }));
+            };
+            let ends_soon = now + p.condition.every() >= p.expires_at;
+            Ok(match readers.job(service, job_id).await? {
+                None => Some(Ending::Failed(
+                    "the job that checked it was removed, so nothing checks it any more.".into(),
+                )),
+                Some(seen) if !seen.enabled && !ends_soon => Some(Ending::Failed(
+                    "the job that checked it was switched off, so nothing checks it any more."
+                        .into(),
+                )),
+                Some(_) => None,
+            })
+        }
     }
 }
 
@@ -378,7 +399,7 @@ fn judged(p: &Promise, now: DateTime<Utc>, found: Result<Option<Ending>, Unread>
     };
     match found {
         Ok(Some(ending)) => Step::End(ending),
-        Ok(None) => again(0, now + EVERY),
+        Ok(None) => again(0, now + p.condition.every()),
         Err(Unread::NotConnected) => Step::End(Ending::Failed(format!(
             "{} isn't connected for you here, so I can't check it. Connect it and ask me again.",
             source(&p.condition)
@@ -388,7 +409,7 @@ fn judged(p: &Promise, now: DateTime<Utc>, found: Result<Option<Ending>, Unread>
             now + after
                 .and_then(|d| TimeDelta::from_std(d).ok())
                 .unwrap_or(BACKOFF)
-                .max(EVERY),
+                .max(p.condition.every()),
         ),
         Err(Unread::Other(e)) if p.failures + 1 >= MAX_FAILED_READS => {
             Step::End(Ending::Failed(format!(
@@ -481,7 +502,7 @@ impl Poller {
             true => Step::End(Ending::Expired),
             false => {
                 let found =
-                    tokio::time::timeout(READ_FOR, read(self.readers.as_ref(), &service, &p))
+                    tokio::time::timeout(READ_FOR, read(self.readers.as_ref(), &service, &p, now))
                         .await
                         .unwrap_or_else(|_| Err(Unread::Other("it didn't answer in time".into())));
                 if let Err(e) = &found {

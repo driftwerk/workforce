@@ -580,7 +580,10 @@ async fn a_check_job_keeps_its_promise_with_notify_and_then_stops() {
     };
     assert!(*agent_owns_delivery);
     assert!(message.contains(&format!("promise:{id}")), "{message}");
-    assert_eq!(p.next_at, p.expires_at, "the poller looks only at its end");
+    assert_eq!(
+        p.next_at, p.created_at,
+        "the poller looks that its job still checks"
+    );
 
     let key = format!("promise:{id}");
     let told = fx
@@ -612,4 +615,53 @@ async fn a_check_job_keeps_its_promise_with_notify_and_then_stops() {
         .await;
     assert!(!not_theirs.success, "never another person's promise");
     assert_eq!(fx.notifications("ann").len(), 1);
+}
+
+/// A promise on a job counts the runs it waits past as every replica's
+/// shared store has them, not as this replica last loaded them: a run
+/// another replica made before the promise never tells it.
+#[tokio::test]
+async fn when_a_job_runs_counts_the_runs_another_replica_made() {
+    let (scheduler, jobs) = crate::scheduler::tests::follower().await;
+    let store: Arc<dyn NoticeStore> = Arc::new(MemoryNotices::default());
+    let tool = NotifyTool::new(Arc::clone(&scheduler), Arc::clone(&store));
+    let id = scheduler
+        .add_job_owned(
+            "nightly",
+            None,
+            crate::scheduler::tests::hourly(),
+            crate::scheduler::tests::reminder_payload(),
+            Some("ann".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut peer = scheduler.get_job(&id).await.unwrap();
+    peer.run_count = 7;
+    jobs.merge(&peer, &["run_count"]);
+    assert_eq!(scheduler.get_job(&id).await.unwrap().run_count, 0);
+
+    let made = CURRENT_USER_ID
+        .scope(
+            "ann".into(),
+            tool.execute(json!({
+                "action": "when",
+                "title": "Nightly ran",
+                "when": { "job": { "job_id": id } },
+            })),
+        )
+        .await
+        .unwrap();
+    let p = store
+        .promise("ann", promised(&made))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        p.condition,
+        Condition::Job {
+            job_id: id,
+            runs: 7
+        }
+    );
 }

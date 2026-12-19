@@ -448,7 +448,13 @@ impl NotifyTool {
             ));
         };
         let condition = match when.normalised() {
-            Ok(Condition::Job { job_id, .. }) => match self.scheduler.get_job(&job_id).await {
+            Ok(Condition::Job { job_id, .. }) => match self
+                .scheduler
+                .current_jobs()
+                .await
+                .into_iter()
+                .find(|j| j.id == job_id)
+            {
                 Some(job) if crate::scheduler::schedule_visible_to(&job, Some(owner), false) => {
                     Condition::Job {
                         job_id,

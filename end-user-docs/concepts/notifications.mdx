@@ -61,8 +61,9 @@ same `title`, `body`, `open` and `importance` as above, plus:
   - `{"ticket": {"tracker": "linear", "id": "DW-932", "state": "Done"}}`: the ticket
     reached that state (Linear or Jira).
   - `{"job": {"job_id": "…"}}`: the job's next run finished.
-  - `{"check": {"prompt": "…", "every_minutes": 15}}`: anything else. The agent
-    checks it on a schedule and notifies you when it is true.
+  - `{"check": {"prompt": "…", "every_minutes": 15}}`: anything else. A scheduled
+    job asks the agent every `every_minutes` (5 to 1440, 15 by default) and the
+    agent notifies you when it is true. The job stops when the promise ends.
 - **`hours`**: how long to wait, 72 by default and at most two weeks.
 
 GitHub, Linear and Jira are read as you, with your own connections.
@@ -70,17 +71,18 @@ GitHub, Linear and Jira are read as you, with your own connections.
 A promise always ends with a notification, so you are never left guessing:
 
 - When the condition is met, you get the agent's notification.
-- When it can't be met (a pull request closed without merging, GitHub not
-  connected, the condition can't be read), you get **"I couldn't tell you: …"**
-  with the reason.
+- When it can't be met (a pull request closed without merging, GitHub, Linear or
+  Jira not connected, the condition unreadable six times in a row, a `check`'s job
+  removed), you get **"I couldn't tell you: …"** with the reason.
 - When it runs out of time, you get **"Stopped waiting: …"**.
+- When you or the agent cancel it, nothing pops up.
 
 None of these count against the hourly limit, so an ending is never held back by
-it.
+it. Your mute and quiet hours still apply: a notification they hold is kept in
+History.
 
 `action: "promises"` lists the agent's promises to you. `action: "cancel"` with a
-`promise_id` cancels one. Desk's Notifications history shows them all under
-**Waiting to tell you**, each with a **Cancel** button.
+`promise_id` cancels one.
 
 ## Your settings
 
