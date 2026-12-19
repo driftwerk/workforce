@@ -1036,7 +1036,7 @@ pub(super) async fn saying(
     };
     match super::handed::say(state, store.as_ref(), &live.owner.reader(), id, &text).await {
         Ok(Said::Told) => {
-            tracing::info!(target: "sentinel.audit", agent = %reader.agent, handed = %id, "Desk's word on a request was told where it was asked");
+            tracing::info!(target: "sentinel.audit", agent = %live.owner.agent, handed = %id, "Desk's word on a request was told where it was asked");
             Json(json!({ "said": true })).into_response()
         }
         Ok(Said::Unknown) => err(
