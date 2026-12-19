@@ -3791,11 +3791,13 @@ pub struct ToolsConfig {
     pub follow_through: FollowThroughConfig,
 }
 
-/// `[tools.follow_through]`: an answer that reports what was asked as not yet
-/// done (built but not installed, saved but not scheduled), naming no
-/// blocker only a person can clear, goes back to the agent for one more
-/// round to carry it through or name that blocker. On by default;
-/// `enabled = false` turns it off.
+/// `[tools.follow_through]`: a person's request keeps going until it is
+/// done. An answer that leaves what was asked undone, naming no blocker only
+/// the person can clear, goes back to the agent to carry it through, as long
+/// as each try changes something; and a request still working when its round
+/// cap comes carries straight on in a fresh pass, up to `carry_ons` times and
+/// `carry_on_minutes` after it was asked. On by default; `enabled = false`
+/// turns both off.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowThroughConfig {
     #[serde(default = "default_true")]
@@ -3803,6 +3805,12 @@ pub struct FollowThroughConfig {
     /// The model the check runs on; `None` is the agent's light model.
     #[serde(default)]
     pub model: Option<String>,
+    /// How many fresh passes one request may carry on for past its round cap.
+    #[serde(default = "default_carry_ons")]
+    pub carry_ons: u32,
+    /// How long after it was asked a request may still carry on by itself.
+    #[serde(default = "default_carry_on_minutes")]
+    pub carry_on_minutes: u32,
 }
 
 impl Default for FollowThroughConfig {
@@ -3810,8 +3818,18 @@ impl Default for FollowThroughConfig {
         Self {
             enabled: true,
             model: None,
+            carry_ons: default_carry_ons(),
+            carry_on_minutes: default_carry_on_minutes(),
         }
     }
+}
+
+fn default_carry_ons() -> u32 {
+    6
+}
+
+fn default_carry_on_minutes() -> u32 {
+    60
 }
 
 /// `[embeddings]`: the model memories and queries are embedded with.
@@ -6399,13 +6417,12 @@ pub struct LlmConfig {
     /// Max tool execution rounds.
     #[serde(default = "default_max_rounds")]
     pub max_rounds: u32,
-    /// Max tool execution rounds for interactive (human-conversation) turns.
-    /// Automated turns (scheduler, monitor) keep `max_rounds`; a human waiting
-    /// on a reply gets this tighter budget, and the wind-down summary invites
-    /// them to say "continue" to resume. Explicit per-call and runtime
+    /// Max tool execution rounds for interactive (human-conversation) turns,
+    /// when they should have a tighter budget than `max_rounds`; unset, they
+    /// get `max_rounds` like every other turn. Explicit per-call and runtime
     /// overrides still win.
-    #[serde(default = "default_interactive_max_rounds")]
-    pub interactive_max_rounds: u32,
+    #[serde(default)]
+    pub interactive_max_rounds: Option<u32>,
     /// Ordered fallback models to try when the primary fails.
     #[serde(default)]
     pub failover: Vec<String>,
@@ -6795,7 +6812,7 @@ impl Default for LlmConfig {
             default_model: default_model(),
             max_tokens: default_max_tokens(),
             max_rounds: default_max_rounds(),
-            interactive_max_rounds: default_interactive_max_rounds(),
+            interactive_max_rounds: None,
             failover: Vec::new(),
             aliases: std::collections::HashMap::new(),
             retry: None,
@@ -7797,7 +7814,7 @@ impl AgentConfig {
                 max_rounds: agent.max_rounds.unwrap_or(global.max_rounds),
                 interactive_max_rounds: agent
                     .interactive_max_rounds
-                    .unwrap_or(global.interactive_max_rounds),
+                    .or(global.interactive_max_rounds),
                 failover: agent
                     .failover
                     .clone()
@@ -8532,7 +8549,7 @@ impl AgentWorkspaceConfig {
                 max_rounds: ws.max_rounds.unwrap_or(base.max_rounds),
                 interactive_max_rounds: ws
                     .interactive_max_rounds
-                    .unwrap_or(base.interactive_max_rounds),
+                    .or(base.interactive_max_rounds),
                 failover: ws.failover.clone().unwrap_or_else(|| base.failover.clone()),
                 aliases: ws.aliases.clone().unwrap_or_else(|| base.aliases.clone()),
                 retry: ws.retry.clone().or_else(|| base.retry.clone()),
@@ -12623,7 +12640,7 @@ impl WorkforceConfig {
         if self.llm.max_rounds == 0 {
             return Err(eyre::eyre!("LLM max_rounds must be > 0"));
         }
-        if self.llm.interactive_max_rounds == 0 {
+        if self.llm.interactive_max_rounds == Some(0) {
             return Err(eyre::eyre!("LLM interactive_max_rounds must be > 0"));
         }
         if is_removed_provider(&self.llm.provider) {
@@ -12964,9 +12981,6 @@ fn default_max_tokens() -> u32 {
 }
 fn default_max_rounds() -> u32 {
     50
-}
-fn default_interactive_max_rounds() -> u32 {
-    16
 }
 fn default_true() -> bool {
     true
@@ -14066,10 +14080,20 @@ crew_rotate_window_percent = 50
     }
 
     #[test]
-    fn interactive_max_rounds_defaults_and_overrides() {
+    fn interactive_max_rounds_is_unset_unless_configured_and_overrides() {
         let config = WorkforceConfig::from_toml("").unwrap();
-        assert_eq!(config.llm.interactive_max_rounds, 16);
-        assert_eq!(config.llm.max_rounds, 50, "automated default untouched");
+        assert_eq!(config.llm.interactive_max_rounds, None);
+        assert_eq!(config.llm.max_rounds, 50);
+
+        let only_rounds = r#"
+[[agents]]
+id = "allan"
+name = "Allan"
+llm.max_rounds = 75
+"#;
+        let config = WorkforceConfig::from_toml(only_rounds).unwrap();
+        let allan = config.agents[0].effective_llm(&config.llm);
+        assert_eq!((allan.max_rounds, allan.interactive_max_rounds), (75, None));
 
         let toml = r#"
 [llm]
@@ -14085,11 +14109,11 @@ id = "b"
 name = "B"
 "#;
         let config = WorkforceConfig::from_toml(toml).unwrap();
-        assert_eq!(config.llm.interactive_max_rounds, 24);
+        assert_eq!(config.llm.interactive_max_rounds, Some(24));
         let a = config.agents[0].effective_llm(&config.llm);
-        assert_eq!(a.interactive_max_rounds, 8, "per-agent override wins");
+        assert_eq!(a.interactive_max_rounds, Some(8), "per-agent override wins");
         let b = config.agents[1].effective_llm(&config.llm);
-        assert_eq!(b.interactive_max_rounds, 24, "unset inherits global");
+        assert_eq!(b.interactive_max_rounds, Some(24), "unset inherits global");
     }
 
     #[test]
@@ -16234,6 +16258,16 @@ region = "eu-west-2"
         let tuned: ToolsConfig = toml::from_str("[follow_through]\nmodel = \"cheap\"\n").unwrap();
         assert!(tuned.follow_through.enabled);
         assert_eq!(tuned.follow_through.model.as_deref(), Some("cheap"));
+        assert_eq!(
+            (unset.follow_through.carry_ons, unset.follow_through.carry_on_minutes),
+            (6, 60)
+        );
+        let bounded: ToolsConfig =
+            toml::from_str("[follow_through]\ncarry_ons = 2\ncarry_on_minutes = 15\n").unwrap();
+        assert_eq!(
+            (bounded.follow_through.carry_ons, bounded.follow_through.carry_on_minutes),
+            (2, 15)
+        );
     }
 
     #[test]

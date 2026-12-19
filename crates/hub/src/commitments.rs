@@ -9,6 +9,8 @@
 //! unconditional commitment has no backing.
 
 use serde::Deserialize;
+use workforce_agent::carry_on::Blocked;
+use workforce_agent::follow_through::Judged;
 use workforce_agent::runner::ToolInvocation;
 use workforce_common::text::truncate_with_ellipsis;
 
@@ -76,24 +78,25 @@ pub fn caveat_block(commitment: &str) -> String {
 /// the latest last, and of any one of them.
 const REQUEST_TAIL_CHARS: usize = 4_000;
 const MESSAGE_TAIL_CHARS: usize = 1_500;
-/// Cap on the echoed undone work in the note back to the agent.
+/// Cap on each part of the check's verdict echoed back to the agent.
 const LEFT_UNDONE_MAX_CHARS: usize = 300;
 
-/// The follow-through check, asked only of a turn whose tools report work
-/// made but not yet live.
-pub const LEFT_UNDONE_SYSTEM: &str = "You check whether an assistant's final message leaves \
-    the person's REQUEST undone. You get the REQUEST, the work its tools report as STAGED (made \
-    but not yet live) and the end of its FINAL MESSAGE. The message stops short when the \
-    request asked for that work to be live (installed, enabled, saved with its trigger, \
-    scheduled, running) and the message leaves it staged while naming no blocker only a person \
-    can clear. Blockers only a person can clear: a credential, grant or approval the person \
-    must give; a choice the request leaves open; access the assistant lacks and cannot get. \
-    NOT stopping short: the request asked only for a draft, a prototype, research or a plan; \
-    the message names such a blocker or asks the person such a question; the person asked to \
-    stop, pause or review first; the message says how the work goes live another way, such as \
-    a scheduled job that starts it. Reply with ONLY JSON: \
-    {\"left_undone\": \"<what is left to do, short>\"} when it stops short, else \
-    {\"left_undone\": null}. No prose, no fences.";
+/// The follow-through check, asked of a person's request whose turn made
+/// tool calls, as it would answer.
+pub const LEFT_UNDONE_SYSTEM: &str = "You check whether an assistant's final message to a \
+    person finishes their REQUEST. You get the REQUEST, any work its tools report as STAGED \
+    (made but not yet live) and the end of its FINAL MESSAGE. It is DONE when it does what was \
+    asked, or stops where the request said to: only a draft, a prototype, research, a plan or \
+    an answer was asked for; the person asked to stop, pause or review first; or it asks the \
+    person a question the request leaves open. It is UNDONE when it reports part of the work \
+    as not yet done (built but not installed, saved but not scheduled, a step skipped, \
+    \"next I will...\") and nothing in the way is something only the person can clear. It is \
+    BLOCKED when it stops at a hard blocker only the person can clear: a credential or access \
+    they must give, a decision only they can make, a budget or spend limit, an external \
+    outage that outlasted retries, or a tool that does not exist. Reply with ONLY JSON, one \
+    of: {\"done\": true}; {\"left_undone\": \"<what is left, short>\"}; \
+    {\"blocked\": \"<what stops it, short>\", \"need\": \"<what the person gives, short>\"}. \
+    No prose, no fences.";
 
 /// What the follow-through check is shown: the person's latest messages,
 /// the work the turn left staged, and the answer's tail.
@@ -103,26 +106,45 @@ pub fn left_undone_prompt(request: &[String], answer: &str, staged: &[String]) -
         .map(|text| tail_chars(text, MESSAGE_TAIL_CHARS))
         .collect::<Vec<_>>()
         .join("\n---\n");
+    let staged = match staged {
+        [] => "(none reported)".to_string(),
+        staged => format!("- {}", staged.join("\n- ")),
+    };
     format!(
-        "REQUEST:\n{}\n\nSTAGED:\n- {}\n\nFINAL MESSAGE:\n{}",
+        "REQUEST:\n{}\n\nSTAGED:\n{staged}\n\nFINAL MESSAGE:\n{}",
         tail_chars(&request, REQUEST_TAIL_CHARS),
-        staged.join("\n- "),
         answer_tail(answer)
     )
 }
 
 #[derive(Deserialize)]
-struct RawLeftUndone {
+struct RawJudged {
+    #[serde(default)]
     left_undone: Option<String>,
+    #[serde(default)]
+    blocked: Option<String>,
+    #[serde(default)]
+    need: Option<String>,
 }
 
-/// Parse the check's reply into what is left undone. Every failure reads as
-/// "nothing left", so a confused check never holds a turn back.
-pub fn parse_left_undone(text: &str) -> Option<String> {
-    let raw: RawLeftUndone = serde_json::from_str(strip_code_fence(text.trim())).ok()?;
-    let left = raw.left_undone?;
-    let trimmed = left.trim();
-    (!trimmed.is_empty()).then(|| truncate_with_ellipsis(trimmed, LEFT_UNDONE_MAX_CHARS))
+/// Parse the check's reply. A blocker the person must clear outranks work
+/// left; every failure reads as done, so a confused check never holds a
+/// turn back.
+pub fn parse_judged(text: &str) -> Option<Judged> {
+    let raw: RawJudged = serde_json::from_str(strip_code_fence(text.trim())).ok()?;
+    let said = |part: Option<String>| {
+        part.map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .map(|text| truncate_with_ellipsis(&text, LEFT_UNDONE_MAX_CHARS))
+    };
+    Some(match (said(raw.blocked), said(raw.left_undone)) {
+        (Some(what), _) => Judged::Blocked(Blocked::new(
+            what,
+            said(raw.need).unwrap_or_else(|| "what it takes to clear it".to_string()),
+        )),
+        (None, Some(left)) => Judged::Undone(left),
+        (None, None) => Judged::Done,
+    })
 }
 
 /// The char-safe last `most` characters of `text`.
@@ -243,20 +265,41 @@ mod tests {
     }
 
     #[test]
-    fn parse_left_undone_reads_json_and_reads_anything_else_as_nothing_left() {
+    fn a_turn_that_staged_nothing_is_shown_so() {
+        let prompt = left_undone_prompt(&["look it up".to_string()], "found it", &[]);
+        assert!(prompt.contains("STAGED:\n(none reported)\n"));
+    }
+
+    #[test]
+    fn parse_judged_reads_each_verdict_and_reads_anything_else_as_done() {
         assert_eq!(
-            parse_left_undone("{\"left_undone\": \"install and schedule the scan\"}").as_deref(),
-            Some("install and schedule the scan")
+            parse_judged("{\"left_undone\": \"install and schedule the scan\"}"),
+            Some(Judged::Undone("install and schedule the scan".into()))
         );
         assert_eq!(
-            parse_left_undone("```json\n{\"left_undone\": \"save the workflow\"}\n```").as_deref(),
-            Some("save the workflow")
+            parse_judged("```json\n{\"left_undone\": \"save the workflow\"}\n```"),
+            Some(Judged::Undone("save the workflow".into()))
         );
-        assert_eq!(parse_left_undone("{\"left_undone\": null}"), None);
-        assert_eq!(parse_left_undone("{\"left_undone\": \"  \"}"), None);
-        assert_eq!(parse_left_undone("it is done"), None);
+        assert_eq!(
+            parse_judged("{\"blocked\": \"no GitHub token\", \"need\": \"a repo token\"}"),
+            Some(Judged::Blocked(Blocked::new("no GitHub token", "a repo token")))
+        );
+        assert_eq!(
+            parse_judged("{\"blocked\": \"no token\", \"left_undone\": \"publish\"}"),
+            Some(Judged::Blocked(Blocked::new(
+                "no token",
+                "what it takes to clear it"
+            )))
+        );
+        assert_eq!(parse_judged("{\"done\": true}"), Some(Judged::Done));
+        assert_eq!(parse_judged("{\"left_undone\": null}"), Some(Judged::Done));
+        assert_eq!(parse_judged("{\"left_undone\": \"  \"}"), Some(Judged::Done));
+        assert_eq!(parse_judged("it is done"), None);
         let long = format!("{{\"left_undone\": \"{}\"}}", "y".repeat(900));
-        assert!(parse_left_undone(&long).unwrap().ends_with('…'));
+        let Some(Judged::Undone(left)) = parse_judged(&long) else {
+            panic!("a long verdict is still read");
+        };
+        assert!(left.ends_with('…'));
     }
 
     #[test]

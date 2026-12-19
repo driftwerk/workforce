@@ -99,8 +99,9 @@ pub(crate) fn place_of(o: &Origin<'_>) -> Place {
 
 /// Whether the person started the turn themselves, which settles what the
 /// agent asked them: not a scheduled job, a workflow step, another agent's
-/// hand-off, Desk's own check-in, a turn resumed after a restart, or one
-/// resumed once an approval it asked for was decided.
+/// hand-off, Desk's own check-in, a turn resumed after a restart, a pass the
+/// hub carries their request on in, or one resumed once an approval it asked
+/// for was decided.
 pub(crate) fn by_person_of(o: &Origin<'_>) -> bool {
     asked_by_person(o.desk, o.user, o.message)
 }
@@ -113,6 +114,7 @@ pub(crate) fn asked_by_person(desk: Option<&DeskTurnContext>, user: &str, messag
         && !user.starts_with("agent:")
         && !user.starts_with("system")
         && !message.starts_with(RESUME_PROMPT)
+        && !crate::turn_loop::carry_on::is_pass(message)
         && !message.starts_with(APPROVAL_DIRECTIVE)
         && !message.starts_with(CHECK_IN)
 }

@@ -8,11 +8,12 @@ use crate::turn_loop::{
     add_redacted_assistant_message, apply_recall_recency_boost, classify_context_type,
     code_context_eligible, dedupe_recall_keep_best, digest_turn_admits, footer_segments,
     format_pinned_memories, format_thread_history, fuse_recall_query, observe_replay_prefix,
-    observe_system_prefix, origin_default_max_rounds, plan_turn_extraction,
-    post_answer_reviews_eligible, recall_injection_suppressed, resolve_max_rounds,
+    observe_system_prefix, plan_turn_extraction,
+    post_answer_reviews_eligible, recall_injection_suppressed,
     run_as_principal, settle_served, should_inject_session_intro, voice_mode_directive,
     without_request_unless, GroundingOutcome,
 };
+use crate::turn_loop::records::{RoundCap, RoundCapSource};
 use chrono::{TimeZone, Utc};
 use std::collections::HashMap;
 use workforce_agent::llm::types::LlmMessage;
@@ -1199,63 +1200,63 @@ fn fuse_recall_query_respects_total_budget() {
 
 // ── octet-stream AV mime inference ───────────────────────────────
 
-// ── resolve_max_rounds ───────────────────────────────────────────
+// ── the round cap ────────────────────────────────────────────────
 
 #[test]
-fn resolve_max_rounds_prefers_explicit_override() {
-    assert_eq!(resolve_max_rounds(Some(20), Some(50), 75), 20);
-}
-
-#[test]
-fn resolve_max_rounds_falls_through_to_active_when_no_override() {
-    assert_eq!(resolve_max_rounds(None, Some(50), 75), 50);
-}
-
-#[test]
-fn resolve_max_rounds_falls_through_to_default_when_neither() {
-    assert_eq!(resolve_max_rounds(None, None, 75), 75);
-}
-
-#[test]
-fn resolve_max_rounds_override_takes_precedence_over_active() {
-    // Background-job override must win even when an agent-wide active
-    // override is set — otherwise scheduler caps would silently lose
-    // to UI-driven `set_max_rounds` overrides.
-    assert_eq!(resolve_max_rounds(Some(20), Some(100), 75), 20);
-}
-
-#[test]
-fn origin_default_selects_interactive_budget_for_humans_only() {
-    let llm = LlmConfig::default();
-    assert_eq!(llm.interactive_max_rounds, 16, "config default is 16");
-    assert_eq!(llm.max_rounds, 50);
-
-    // Automated sources keep the full budget; everyone else — a real
-    // platform user id — gets the interactive one.
-    assert_eq!(origin_default_max_rounds("scheduler", &llm), 50);
-    assert_eq!(origin_default_max_rounds("monitor", &llm), 50);
-    assert_eq!(origin_default_max_rounds("workflow-engine", &llm), 50);
-    assert_eq!(origin_default_max_rounds("heartbeat", &llm), 50);
-    assert_eq!(origin_default_max_rounds("games", &llm), 50);
-    assert_eq!(origin_default_max_rounds("U04ABCDEF", &llm), 16);
-    assert_eq!(origin_default_max_rounds("kingsley", &llm), 16);
-}
-
-#[test]
-fn origin_default_never_outranks_overrides() {
-    let llm = LlmConfig::default();
-    let interactive_default = origin_default_max_rounds("U04ABCDEF", &llm);
-    // Explicit per-call override (scheduler cap, playbook step_max_rounds)
-    // passes through untouched.
+fn a_persons_turn_takes_the_agents_max_rounds_unless_interactive_is_set() {
+    let llm = LlmConfig {
+        max_rounds: 75,
+        ..LlmConfig::default()
+    };
+    for user in ["U04ABCDEF", "scheduler", "heartbeat", "monitor"] {
+        assert_eq!(
+            RoundCap::of(None, None, user, &llm),
+            RoundCap {
+                rounds: 75,
+                source: RoundCapSource::MaxRounds
+            },
+            "{user}"
+        );
+    }
+    let tighter = LlmConfig {
+        interactive_max_rounds: Some(16),
+        ..llm
+    };
     assert_eq!(
-        resolve_max_rounds(Some(30), None, interactive_default),
-        30,
-        "explicit override beats the origin default"
+        RoundCap::of(None, None, "U04ABCDEF", &tighter),
+        RoundCap {
+            rounds: 16,
+            source: RoundCapSource::Interactive
+        }
     );
-    // The runtime vault override still outranks the origin default too.
-    assert_eq!(resolve_max_rounds(None, Some(40), interactive_default), 40);
-    // Only with neither does the origin-selected default apply.
-    assert_eq!(resolve_max_rounds(None, None, interactive_default), 16);
+    assert_eq!(
+        RoundCap::of(None, None, "scheduler", &tighter).rounds,
+        75,
+        "automated turns never take the interactive budget"
+    );
+}
+
+#[test]
+fn the_calls_cap_outranks_the_runtime_override_which_outranks_config() {
+    let llm = LlmConfig {
+        interactive_max_rounds: Some(16),
+        ..LlmConfig::default()
+    };
+    assert_eq!(
+        RoundCap::of(Some(20), Some(100), "U04ABCDEF", &llm),
+        RoundCap {
+            rounds: 20,
+            source: RoundCapSource::Call
+        }
+    );
+    assert_eq!(
+        RoundCap::of(None, Some(40), "U04ABCDEF", &llm),
+        RoundCap {
+            rounds: 40,
+            source: RoundCapSource::Runtime
+        }
+    );
+    assert_eq!(RoundCap::of(None, None, "U04ABCDEF", &llm).logged("a"), 16);
 }
 
 #[test]
