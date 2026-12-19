@@ -38,14 +38,19 @@ fn capped(response: &str, paths: &[&str]) -> RunResult {
 }
 
 fn note(handover: &str) -> String {
-    workforce_agent::carry_on::working_note(Pass { taken: 0, most: 6 }, handover)
+    workforce_agent::carry_on::working_note(&pass(0), handover)
+}
+
+fn pass(taken: u32) -> Pass {
+    Pass {
+        taken,
+        most: 6,
+        last: None,
+    }
 }
 
 fn carry(passes: u32) -> AtCap {
-    AtCap::CarryOn(Pass {
-        taken: passes,
-        most: 6,
-    })
+    AtCap::CarryOn(pass(passes))
 }
 
 fn request_of(session: &Session, user: &str, message: &str) -> Option<Carrying> {
@@ -180,61 +185,7 @@ fn a_pass_that_spent_its_rounds_hands_over_and_offers_no_continue() {
 }
 
 #[test]
-fn a_pass_that_only_repeats_the_last_ends_stuck_and_says_so() {
-    let mut carried = session();
-    let mut first = capped(&note("read a"), &["a"]);
-    settle(
-        &mut carried,
-        Some(Carrying::asked(Utc::now())),
-        &carry(0),
-        "build it",
-        false,
-        "t1",
-        &mut first,
-    );
-    let mut again = capped(&note("read a again"), &["a", "a"]);
-    let held = Carrying::of(&carried);
-    let settled = settle(
-        &mut carried,
-        held,
-        &carry(1),
-        CARRY_ON_PROMPT,
-        false,
-        "t2",
-        &mut again,
-    );
-
-    assert_eq!(settled, Settled::Over);
-    assert_eq!(Carrying::of(&carried), None);
-    assert!(
-        again
-            .response
-            .starts_with("Blocked: I'm stuck: my last pass at this did nothing"),
-        "{}",
-        again.response
-    );
-    assert!(again.response.ends_with("read a again"));
-    assert!(!again.response.contains("Still working"));
-
-    let mut idle = session();
-    let mut nothing = capped(&note("tried"), &[]);
-    settle(
-        &mut idle,
-        Some(Carrying::asked(Utc::now())),
-        &carry(0),
-        "build it",
-        false,
-        "t1",
-        &mut nothing,
-    );
-    assert!(
-        blocked_line(&nothing.response).is_some(),
-        "a pass whose calls all failed is stuck too"
-    );
-}
-
-#[test]
-fn a_pass_doing_something_new_carries_on_though_it_repeats_some() {
+fn each_pass_is_held_to_what_the_one_before_did_and_ends_when_found_stuck() {
     let mut session = session();
     let mut first = capped(&note("read a"), &["a"]);
     settle(
@@ -246,21 +197,33 @@ fn a_pass_doing_something_new_carries_on_though_it_repeats_some() {
         "t1",
         &mut first,
     );
-    let mut next = capped(&note("read b"), &["a", "b"]);
-    let held = Carrying::of(&session);
+    let held = Carrying::of(&session).unwrap();
+    let last = workforce_agent::follow_through::did(&first.tool_invocations);
+    assert!(last.is_some());
+    assert_eq!(held.did, last);
     assert_eq!(
-        settle(
-            &mut session,
-            held,
-            &carry(1),
-            CARRY_ON_PROMPT,
-            false,
-            "t2",
-            &mut next,
-        ),
-        Settled::CarriesOn
+        held.at_cap(&config(), Utc::now()),
+        AtCap::CarryOn(Pass { last, ..pass(1) }),
+        "the next pass's runner compares its calls with these"
     );
-    assert_eq!(Carrying::of(&session).unwrap().passes, 2);
+
+    let mut stuck = capped(
+        &workforce_agent::carry_on::stuck().led("read a again"),
+        &["a"],
+    );
+    let held = Carrying::of(&session);
+    let settled = settle(
+        &mut session,
+        held,
+        &carry(1),
+        CARRY_ON_PROMPT,
+        false,
+        "t2",
+        &mut stuck,
+    );
+    assert_eq!(settled, Settled::Over);
+    assert_eq!(Carrying::of(&session), None);
+    assert!(blocked_line(&stuck.response).is_some());
 }
 
 #[test]
@@ -290,9 +253,8 @@ fn a_finished_blocked_or_overtaken_request_ends() {
     );
     assert_eq!(
         finished(&carry(0), true, true),
-        (Settled::Over, None, "handover".into()),
-        "the person spoke meanwhile: their message is the next turn, and the note no longer \
-         says it carries on by itself"
+        (Settled::Over, None, note("handover")),
+        "the person spoke meanwhile: their message is the next turn"
     );
     let report = AtCap::Report(Blocked::new("x", "y"));
     assert_eq!(finished(&report, true, false).0, Settled::Over);

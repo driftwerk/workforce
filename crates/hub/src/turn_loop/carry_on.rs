@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use workforce_agent::carry_on::{blocked_line, handover, AtCap, Blocked, Pass};
+use workforce_agent::carry_on::{blocked_line, AtCap, Blocked, Pass};
 use workforce_agent::runner::RunResult;
 use workforce_common::channels::desk::DeskTurnContext;
 use workforce_common::session::{Session, SessionStore, TurnPrincipal, CARRYING_KEY};
@@ -141,6 +141,7 @@ impl Carrying {
             AtCap::CarryOn(Pass {
                 taken: self.passes,
                 most: config.carry_ons,
+                last: self.did.clone(),
             })
         }
     }
@@ -255,21 +256,12 @@ pub(crate) enum Settled {
     Over,
 }
 
-/// What a pass that changed nothing since the last one is blocked by.
-fn stuck() -> Blocked {
-    Blocked::new(
-        "I'm stuck: my last pass at this did nothing the one before it hadn't",
-        "a pointer on how to get past it",
-    )
-}
-
 /// Keep on `session` how the turn on `request` that ran with `at_cap`, its
 /// turn record `record`, came to `result`, and tell the person under its
 /// answer of the restart a resumed turn carried on past. A pass that spent
-/// its rounds carries on, unless the person has said something since
-/// (`heard`), which is their next turn, or its calls only did again what
-/// the last pass's did, which is stuck; neither then says it carries on.
-/// Anything else ends the request.
+/// its rounds and handed over carries on, unless the person has said
+/// something since (`heard`), which is their next turn. Anything else ends
+/// the request, a pass the runner found stuck included.
 pub(crate) fn settle(
     session: &mut Session,
     request: Option<Carrying>,
@@ -285,24 +277,23 @@ pub(crate) fn settle(
     if message.starts_with(RESUME_PROMPT) && !result.response.ends_with(RESUMED_NOTE) {
         result.response = format!("{}\n\n{RESUMED_NOTE}", result.response.trim_end());
     }
-    if !(at_cap.carries_on() && result.budget_capped) {
-        ended(session);
-        return Settled::Over;
-    }
-    let did = workforce_agent::follow_through::did(&result.tool_invocations);
-    let worked = handover(&result.response).to_string();
-    match (heard, did.is_none() || did == request.did) {
-        (true, _) => result.response = worked,
-        (false, true) => result.response = stuck().led(&worked),
-        (false, false) => {
+    let handed_over = at_cap.carries_on()
+        && result.budget_capped
+        && !heard
+        && blocked_line(&result.response).is_none();
+    match handed_over {
+        true => {
+            let did = workforce_agent::follow_through::did(&result.tool_invocations);
             request.handed_over(record, did).kept(session);
             result.budget_capped = false;
             result.hit_round_cap = false;
-            return Settled::CarriesOn;
+            Settled::CarriesOn
+        }
+        false => {
+            ended(session);
+            Settled::Over
         }
     }
-    ended(session);
-    Settled::Over
 }
 
 fn ended(session: &mut Session) {

@@ -56,11 +56,22 @@ pub fn blocked_line(answer: &str) -> Option<&str> {
 }
 
 /// A person's request carrying on: the passes it has taken past its round
-/// cap and the most it may take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// cap, the most it may take, and what the pass before did
+/// ([`crate::follow_through::did`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pass {
     pub taken: u32,
     pub most: u32,
+    pub last: Option<String>,
+}
+
+/// What stops a request whose pass only repeated what the one before did,
+/// or whose calls all failed.
+pub fn stuck() -> Blocked {
+    Blocked::new(
+        "I'm stuck: my last pass at this only repeated what the one before it did",
+        "a pointer on how to get past it",
+    )
 }
 
 /// What a run does once its round budget is spent.
@@ -82,6 +93,19 @@ pub enum AtCap {
 }
 
 impl AtCap {
+    /// What the run does now its rounds are spent after `calls`: a pass
+    /// that did nothing new since the last reports it is stuck rather than
+    /// carry on.
+    pub fn spent(&self, calls: &[crate::runner::ToolInvocation]) -> Self {
+        match self {
+            Self::CarryOn(pass) => match crate::follow_through::did(calls) {
+                Some(did) if pass.last.as_ref() != Some(&did) => self.clone(),
+                _ => Self::Report(stuck()),
+            },
+            other => other.clone(),
+        }
+    }
+
     /// Whether a person waits on the run, as opposed to a job.
     pub fn is_interactive(&self) -> bool {
         !matches!(self, Self::Summarise)
@@ -181,7 +205,7 @@ impl AtCap {
         match self {
             Self::Summarise | Self::Answer => wrapup.to_string(),
             Self::Report(blocked) => blocked.led(wrapup),
-            Self::CarryOn(pass) => working_note(*pass, wrapup),
+            Self::CarryOn(pass) => working_note(pass, wrapup),
         }
     }
 }
@@ -190,7 +214,7 @@ impl AtCap {
 const WORKING: &str = "_Still working on this:";
 
 /// The note a pass that carries on shows the person.
-pub fn working_note(pass: Pass, handover: &str) -> String {
+pub fn working_note(pass: &Pass, handover: &str) -> String {
     let lead = format!(
         "{WORKING} carrying straight on by myself (pass {} of up to {})._",
         pass.taken + 2,
@@ -202,24 +226,23 @@ pub fn working_note(pass: Pass, handover: &str) -> String {
     }
 }
 
-/// What a pass handed over in `reply`, without the lead saying it carries
-/// on: for a pass that turns out not to.
-pub fn handover(reply: &str) -> &str {
-    match reply.strip_prefix(WORKING) {
-        Some(rest) => rest.split_once("\n\n").map_or("", |(_, handover)| handover),
-        None => reply,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pass(taken: u32) -> Pass {
+        Pass {
+            taken,
+            most: 6,
+            last: None,
+        }
+    }
 
     fn every() -> [AtCap; 4] {
         [
             AtCap::Summarise,
             AtCap::Answer,
-            AtCap::CarryOn(Pass { taken: 0, most: 6 }),
+            AtCap::CarryOn(pass(0)),
             AtCap::Report(Blocked::new("x", "y")),
         ]
     }
@@ -248,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_run_that_carries_on_never_winds_down_nor_answers_its_last_round() {
-        let carry = AtCap::CarryOn(Pass { taken: 2, most: 6 });
+        let carry = AtCap::CarryOn(pass(2));
         assert!(carry.carries_on());
         assert!(carry.wind_down().is_none());
         assert!(!carry.answers_last_round());
@@ -267,13 +290,10 @@ mod tests {
 
     #[test]
     fn a_pass_ends_in_a_working_note_and_a_spent_request_in_its_blocker() {
-        let note = AtCap::CarryOn(Pass { taken: 0, most: 6 }).ending("built the scaffold");
+        let note = AtCap::CarryOn(pass(0)).ending("built the scaffold");
         assert!(note.starts_with("_Still working on this"));
         assert!(note.contains("pass 2 of up to 7"));
         assert!(note.ends_with("built the scaffold"));
-        assert_eq!(handover(&note), "built the scaffold");
-        assert_eq!(handover(&working_note(Pass { taken: 0, most: 6 }, "")), "");
-        assert_eq!(handover("an answer"), "an answer");
         let report = AtCap::Report(Blocked::new(
             "I have carried this on 6 times",
             "a go-ahead to keep going",
@@ -284,6 +304,34 @@ mod tests {
         ));
         assert!(report.ends_with("not yet installed"));
         assert_eq!(AtCap::Summarise.ending("summary"), "summary");
+    }
+
+    #[test]
+    fn a_pass_that_did_nothing_new_reports_it_is_stuck() {
+        let call = |path: &str, success: bool| crate::runner::ToolInvocation {
+            tool_name: "file_read".into(),
+            input: serde_json::json!({ "path": path }),
+            output: serde_json::Value::Null,
+            success,
+            policy_decision: "allow".into(),
+            duration_ms: 0,
+            denial_reason: None,
+            error: None,
+        };
+        let read_a = [call("a", true)];
+        let after_a = AtCap::CarryOn(Pass {
+            last: crate::follow_through::did(&read_a),
+            ..pass(1)
+        });
+        assert_eq!(after_a.spent(&read_a), AtCap::Report(stuck()));
+        assert_eq!(after_a.spent(&[call("b", false)]), AtCap::Report(stuck()));
+        let read_b = [call("a", true), call("b", true)];
+        assert_eq!(after_a.spent(&read_b), after_a);
+        assert_eq!(AtCap::CarryOn(pass(0)).spent(&[]), AtCap::Report(stuck()));
+        assert_eq!(AtCap::Answer.spent(&[]), AtCap::Answer);
+        assert!(AtCap::Report(stuck())
+            .ending("a is built")
+            .starts_with("Blocked: I'm stuck: my last pass at this only repeated"));
     }
 
     #[test]

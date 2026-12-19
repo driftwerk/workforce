@@ -11948,6 +11948,9 @@ enum ResumeVerdict {
     Stopped,
     /// A `/cc` thread, whose interrupted round its own service settles.
     ClaudeChat,
+    /// A person's request whose pass handed over and whose next pass is
+    /// due: carried on as a pass, not re-run as a turn a restart cut.
+    CarryOn,
 }
 
 fn resume_verdict(
@@ -11976,9 +11979,11 @@ fn resume_verdict(
         return ResumeVerdict::Stopped;
     }
     // A pass's working note follows the question, but the request carries
-    // on: the pass after it is what a restart cut.
-    let answered = turn_answered(session, turn)
-        .map(|answered| answered && !crate::turn_loop::carry_on::pass_due(session));
+    // on: its next pass is what is left to run.
+    let answered = turn_answered(session, turn);
+    if answered == Some(true) && crate::turn_loop::carry_on::pass_due(session) {
+        return ResumeVerdict::CarryOn;
+    }
     match answered {
         Some(true) => ResumeVerdict::Clear("turn already answered"),
         None => ResumeVerdict::Clear("turn start unknown"),
@@ -12442,6 +12447,17 @@ pub async fn resume_interrupted_tasks(
                             info!(session_id = %session_id, "Resume skipped: turn stopped by the user");
                             return Attempt::Done(());
                         }
+                        ResumeVerdict::CarryOn => {
+                            drop(permit);
+                            info!(session_id = %session_id, "Resume carries a person's request on");
+                            crate::turn_loop::carry_on::carry_on(
+                                Arc::clone(svc),
+                                session_id.to_string(),
+                                turn.principal.clone(),
+                            )
+                            .await;
+                            return Attempt::Done(());
+                        }
                         ResumeVerdict::Run(delivery) => delivery,
                     };
                     let result =
@@ -12461,12 +12477,9 @@ pub async fn resume_interrupted_tasks(
                             Attempt::Done(())
                         }
                         Err(e) if held_elsewhere(&e) => Attempt::Held,
-                        // A live instance runs the request's pass, and its
-                        // own turn keeps the record.
-                        Err(e) if crate::turn_loop::carry_on::taken_elsewhere(&e) => {
-                            info!(session_id = %session_id, "Resume skipped: another instance carries the request on");
-                            Attempt::Done(())
-                        }
+                        // A live instance runs the request's pass: tried
+                        // again until it is done, or its taker dies.
+                        Err(e) if crate::turn_loop::carry_on::taken_elsewhere(&e) => Attempt::Held,
                         Err(e) if stopped_by_person(&e) => {
                             info!(session_id = %session_id, "Resumed turn stopped by the user");
                             Attempt::Done(())
@@ -13082,7 +13095,7 @@ mod resume_tests {
     }
 
     #[test]
-    fn a_pass_whose_working_note_followed_its_question_is_run_again() {
+    fn a_due_pass_whose_working_note_followed_its_question_is_carried_on() {
         let mut session = session_with(&["user", "assistant"]);
         let mut carrying = crate::turn_loop::carry_on::Carrying::asked(Utc::now());
         carrying.kept(&mut session);
@@ -13093,10 +13106,20 @@ mod resume_tests {
         carrying.passes = 1;
         carrying.due = true;
         carrying.kept(&mut session);
-        assert!(matches!(
+        assert_eq!(
             resume_verdict(&session, &turn_for(&session, 0)),
-            ResumeVerdict::Run(_)
-        ));
+            ResumeVerdict::CarryOn,
+            "carried on as its next pass, never told a restart cut it"
+        );
+        let mut cut = session_with(&["user", "assistant", "user"]);
+        carrying.kept(&mut cut);
+        assert!(
+            matches!(
+                resume_verdict(&cut, &turn_for(&cut, 2)),
+                ResumeVerdict::Run(_)
+            ),
+            "a pass a restart cut is resumed"
+        );
     }
 
     #[test]

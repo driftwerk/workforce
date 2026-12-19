@@ -4467,10 +4467,9 @@ impl AgentRunner {
 
                 // Ask LLM for the wrap-up without tools so the user gets useful
                 // output — for an interactive turn, that wrap-up IS the answer.
-                let summary_prompt = self
-                    .config
-                    .at_cap
-                    .wrapup_prompt(&self.config.system_prompt, self.config.max_rounds);
+                let at_cap = self.config.at_cap.spent(&tool_invocations);
+                let summary_prompt =
+                    at_cap.wrapup_prompt(&self.config.system_prompt, self.config.max_rounds);
                 match self
                     .llm
                     .create_message(
@@ -4510,11 +4509,7 @@ impl AgentRunner {
                             text
                         };
                         return Ok(RunResult {
-                            response: with_notice(
-                                self.config.at_cap.ending(&text),
-                                notice.as_deref(),
-                            )
-                            .0,
+                            response: with_notice(at_cap.ending(&text), notice.as_deref()).0,
                             total_usage,
                             rounds,
                             tool_invocations,
@@ -4547,7 +4542,7 @@ impl AgentRunner {
                         }
                         return Ok(RunResult {
                             response: with_notice(
-                                self.config.at_cap.ending(
+                                at_cap.ending(
                                     "Agent reached maximum number of tool execution rounds.",
                                 ),
                                 notice.as_deref(),
@@ -5620,10 +5615,9 @@ impl AgentRunner {
 
                 // Ask LLM for the wrap-up without tools so the user gets useful
                 // output — for an interactive turn, that wrap-up IS the answer.
-                let summary_prompt = self
-                    .config
-                    .at_cap
-                    .wrapup_prompt(&self.config.system_prompt, self.config.max_rounds);
+                let at_cap = self.config.at_cap.spent(&tool_invocations);
+                let summary_prompt =
+                    at_cap.wrapup_prompt(&self.config.system_prompt, self.config.max_rounds);
                 let summary_text = match self
                     .llm
                     .create_message(
@@ -5655,8 +5649,7 @@ impl AgentRunner {
                         "Agent reached maximum number of tool execution rounds.".to_string()
                     }
                 };
-                let summary_text =
-                    with_notice(self.config.at_cap.ending(&summary_text), notice.as_deref()).0;
+                let summary_text = with_notice(at_cap.ending(&summary_text), notice.as_deref()).0;
 
                 let _ = progress_tx
                     .send(ProgressEvent::Response {
@@ -18696,7 +18689,11 @@ issue?"#;
                     &judges(Vec::new()),
                     Arc::new(Stages),
                     3,
-                    AtCap::CarryOn(Pass { taken: 1, most: 6 }),
+                    AtCap::CarryOn(Pass {
+                        taken: 1,
+                        most: 6,
+                        last: None,
+                    }),
                 );
                 let result = if streaming {
                     let (tx, _rx) = mpsc::channel(1024);
@@ -18747,6 +18744,54 @@ issue?"#;
         }
 
         #[tokio::test]
+        async fn a_pass_that_repeats_the_last_reports_it_is_stuck_instead_of_handing_over() {
+            let script = || {
+                Script::new(vec![
+                    Step::Edit("a.rs"),
+                    Step::Answer("built a; next I install it"),
+                ])
+            };
+            let carrying = |last: Option<String>| {
+                AtCap::CarryOn(Pass {
+                    taken: 1,
+                    most: 6,
+                    last,
+                })
+            };
+            let first = on(
+                &script(),
+                &judges(Vec::new()),
+                Arc::new(Stages),
+                1,
+                carrying(None),
+            )
+            .run("build it and schedule it")
+            .await
+            .unwrap();
+            assert!(first.response.starts_with("_Still working on this"));
+
+            let last = crate::follow_through::did(&first.tool_invocations);
+            let repeated = on(
+                &script(),
+                &judges(Vec::new()),
+                Arc::new(Stages),
+                1,
+                carrying(last),
+            )
+            .run("build it and schedule it")
+            .await
+            .unwrap();
+            assert!(
+                repeated
+                    .response
+                    .starts_with("Blocked: I'm stuck: my last pass at this only repeated"),
+                "{}",
+                repeated.response
+            );
+            assert!(!repeated.response.contains("Still working"));
+        }
+
+        #[tokio::test]
         async fn work_left_at_the_last_round_of_a_request_that_carries_on_is_carried_on() {
             let script = Script::new(vec![
                 Step::Edit("a.rs"),
@@ -18758,7 +18803,11 @@ issue?"#;
                 &check(),
                 Arc::new(Stages),
                 2,
-                AtCap::CarryOn(Pass { taken: 0, most: 6 }),
+                AtCap::CarryOn(Pass {
+                    taken: 0,
+                    most: 6,
+                    last: None,
+                }),
             )
             .run("build it and schedule it")
             .await
