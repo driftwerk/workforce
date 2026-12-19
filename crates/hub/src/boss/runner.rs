@@ -29,6 +29,8 @@ use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, PauseWhy};
 use super::{roundup, work, Bosses};
+use crate::notices::promises::open_lines;
+use crate::notices::NoticeStore;
 
 /// How often every replica looks for conversations a kick missed, and how
 /// long a notice waits before the sweep takes it.
@@ -368,6 +370,24 @@ impl Runner {
         }
     }
 
+    /// Wakes the children of `c`'s family that wait for a slot of its
+    /// [`super::channels::MAX_PARALLEL`], once `c`, a child, let its own go.
+    async fn freed(&self, c: &Conversation) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        let Some(child) = &c.child else {
+            return Ok(());
+        };
+        for sibling in store.children(child.parent, false).await? {
+            if sibling.id != c.id
+                && sibling.pause.is_none()
+                && !store.pending(sibling.id, 1).await?.is_empty()
+            {
+                self.bosses.bus.kick(sibling.id).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `id` is unpaused with notices pending.
     async fn owed(&self, id: Uuid) -> Result<bool> {
         let store = self.bosses.store.as_ref();
@@ -392,9 +412,24 @@ impl Runner {
         if !self.hands.conversing(&c) {
             return Ok(false);
         }
-        let Some(_claim) = self.hands.claim(&c)? else {
+        let Some(claim) = self.hands.claim(&c)? else {
             return Ok(false);
         };
+        let ran = self.holding(id, gives).await;
+        drop(claim);
+        if let Err(e) = self.freed(&c).await {
+            tracing::warn!(conversation = %id, error = %format!("{e:#}"), "the channels waiting for a boss's slot weren't woken: the sweep wakes them");
+        }
+        ran
+    }
+
+    /// Runs `id`'s turns, its claim held, while notices are pending.
+    async fn holding(
+        self: &Arc<Self>,
+        id: Uuid,
+        gives: &tokio::sync::Mutex<Gives>,
+    ) -> Result<bool> {
+        let store = self.bosses.store.as_ref();
         store.release(id, None).await?;
         loop {
             let Some(c) = store.conversation(id).await? else {
@@ -457,8 +492,17 @@ impl Runner {
             .await?;
             return Ok(false);
         }
-        let family = super::channels::index(store, c).await?;
-        let regiven = [owed_whole, family]
+        let family = super::channels::index(store, c, |about| async move {
+            self.hands.still_needs(c, &about).await
+        })
+        .await?;
+        let promised = promised(
+            crate::notices::installed().as_deref(),
+            c,
+            self.hands.timezone(),
+        )
+        .await;
+        let regiven = [owed_whole, family, promised]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
@@ -802,6 +846,32 @@ pub(crate) async fn owed_again(store: &dyn BossStore, c: &Conversation, tz: Tz) 
         "{}\n\n[Your open watches, as crew.watches gives them]\n{open}",
         work::regiven(&items)
     ))
+}
+
+/// What `c`'s boss waits to tell its person, for every round: the promises
+/// `c` made, or its whole family's when it is main, their times read in `tz`;
+/// nothing when none waits or the hub keeps no notifications. A read that
+/// fails leaves them out of this round, never the round undone: they wait
+/// in `store` all the same.
+pub(crate) async fn promised(
+    store: Option<&dyn NoticeStore>,
+    c: &Conversation,
+    tz: Tz,
+) -> Option<String> {
+    let made_in = c
+        .anchor()
+        .map(|thread| super::person::told_target(Some(thread.to_string())).place);
+    let lines = open_lines(store?, &c.key.agent, &c.key.person, made_in.as_ref(), tz)
+        .await
+        .inspect_err(|e| tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's open promises couldn't be read"))
+        .ok()?;
+    (!lines.is_empty()).then(|| {
+        format!(
+            "[Your open promises to them, as notify's promises gives them: the hub tells them \
+             each, so there is nothing to remember]\n{}",
+            lines.join("\n")
+        )
+    })
 }
 
 /// How long the conversation waits after `failures` turns failed in a row.

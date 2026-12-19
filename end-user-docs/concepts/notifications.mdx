@@ -74,15 +74,29 @@ A promise always ends with a notification, so you are never left guessing:
 - When it can't be met (a pull request closed without merging, GitHub, Linear or
   Jira not connected, the condition unreadable six times in a row, a `check`'s job
   removed), you get **"I couldn't tell you: …"** with the reason.
+- When the agent that made it is removed, you get **"I couldn't tell you: …"**
+  too, saying which agent it was. It pops up in your conversation with another
+  agent on that hub, the hub's default agent first. If you have none there, it
+  waits for you, unseen, in History.
 - When it runs out of time, you get **"Stopped waiting: …"**.
 - When you or the agent cancel it, nothing pops up.
 
-None of these count against the hourly limit, so an ending is never held back by
-it. Your mute and quiet hours still apply: a notification they hold is kept in
-History.
+None of these endings are held back by the hourly limit. Your mute and quiet
+hours still apply: a notification they hold is kept in History. Instead, a promise
+counts as one notification against the agent's hourly limit when it is made, and
+its ending doesn't count again. So an agent can't use promises to get round the
+limit: over it, no promise is made, and the agent tells you so. An agent can have
+at most 20 promises waiting for you at once.
 
 `action: "promises"` lists the agent's promises to you. `action: "cancel"` with a
-`promise_id` cancels one.
+`promise_id` cancels one. The boss sees its waiting promises to you every round,
+so you can ask it what it is watching for you. In its DM it sees them all; in one
+of its threads or work channels, those made there.
+
+On Desk, the Notifications history lists every promise still waiting under
+**Waiting to tell you**: which agent made it, what it waits for, and since and
+until when. The list shows for each hub that keeps promises. **Cancel** ends a
+promise without telling you.
 
 ## Your settings
 

@@ -5,13 +5,17 @@
 //! one or have no Desk. Nothing is held in a process: a replica that dies
 //! after saving loses nothing, and one that runs it twice notifies once.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 use eyre::Result;
+use futures::StreamExt;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskNotification, DeskPlace, DeskTarget, DESK_CHANNEL};
 use workforce_core::desk::{Importance, NoticeOpen};
 
-use super::{held_by, key_of, Admitted, Held, NewNotice, NoticeStore};
+use super::{held_by, key_of, Admitted, Held, NewNotice, Notice, NoticePrefs, NoticeStore};
 use crate::desk_surface::Delivery;
 use crate::serve::AgentService;
 use crate::voice_announce::VoiceAnnouncer;
@@ -67,24 +71,25 @@ pub(crate) struct Reach<'a> {
     pub voice: Option<&'a VoiceAnnouncer>,
 }
 
-/// Sends `sending` from `reach`'s agent to `owner`, at `at`.
-pub(crate) async fn send(
+/// Takes `sending` from `agent_id` to `owner` into the ledger at `at`, held
+/// as their settings for it say, their quiet hours read in `tz` when those
+/// name no time zone: what the ledger made of it, and those settings.
+async fn admitted(
     store: &dyn NoticeStore,
-    reach: Reach<'_>,
     owner: &str,
+    agent_id: &str,
+    tz: Tz,
     sending: Sending,
     at: DateTime<Utc>,
-) -> Result<Sent> {
-    let service = reach.service;
-    let agent_id = service.agent_id.as_str();
+) -> Result<(Admitted, NoticePrefs)> {
     let title = workforce_common::redact::redact_secrets(sending.title.trim());
     let body = workforce_common::redact::redact_secrets(sending.body.trim());
     let prefs = store.prefs(owner, agent_id).await?;
     let tz = prefs
         .time_zone
         .as_deref()
-        .and_then(|tz| tz.parse::<chrono_tz::Tz>().ok())
-        .unwrap_or_else(|| service.config.user_timezone());
+        .and_then(|tz| tz.parse::<Tz>().ok())
+        .unwrap_or(tz);
     let (key, holds) = key_of(sending.key.as_deref(), &title, &body, sending.open.as_ref());
     let notice = NewNotice {
         owner: owner.to_string(),
@@ -99,33 +104,104 @@ pub(crate) async fn send(
         exempt: sending.exempt,
         at,
     };
-    let taken = match store.admit(&notice, prefs.limits()).await? {
+    Ok((store.admit(&notice, prefs.limits()).await?, prefs))
+}
+
+/// Sends `sending` from `reach`'s agent to `owner`, at `at`.
+pub(crate) async fn send(
+    store: &dyn NoticeStore,
+    reach: Reach<'_>,
+    owner: &str,
+    sending: Sending,
+    at: DateTime<Utc>,
+) -> Result<Sent> {
+    let service = reach.service;
+    let (admitted, prefs) = admitted(
+        store,
+        owner,
+        service.agent_id.as_str(),
+        service.config.user_timezone(),
+        sending,
+        at,
+    )
+    .await?;
+    let taken = match admitted {
         Admitted::Duplicate(id) => return Ok(Sent::Duplicate(id)),
         Admitted::Taken(taken) => taken,
     };
     let sent = match taken.held {
         Some(held) => Sent::Held(taken.id, held),
         None => {
-            let shown = DeskNotification {
-                id: taken.id,
-                title: taken.title,
-                body: taken.body,
-                open: taken.open,
-                importance: taken.importance,
-            };
+            let shown = shown(*taken);
             let reached = deliver(store, &reach, owner, &shown, &prefs).await;
             if !reached.anywhere() {
-                store.withdraw(owner, taken.id).await?;
+                store.withdraw(owner, shown.id).await?;
                 eyre::bail!(
                     "the notification reached them nowhere: they have no Desk conversation with \
                      you here, and no Slack this hub can message"
                 );
             }
-            Sent::Delivered(taken.id, reached)
+            Sent::Delivered(shown.id, reached)
         }
     };
     super::changed(owner).await;
     Ok(sent)
+}
+
+/// Tells `owner` `sending` from `agent_id`, an agent gone from the hub, at
+/// `at`: taken into their ledger, then delivered through the first of
+/// `carriers` they have a Desk DM with, else through the first one's Slack.
+/// Kept even when it reaches them nowhere, so it waits for them in History:
+/// the notification in the ledger.
+pub(crate) async fn send_agentless(
+    store: &dyn NoticeStore,
+    carriers: &[Arc<AgentService>],
+    owner: &str,
+    agent_id: &str,
+    tz: Tz,
+    sending: Sending,
+    at: DateTime<Utc>,
+) -> Result<Uuid> {
+    let (admitted, prefs) = admitted(store, owner, agent_id, tz, sending, at).await?;
+    let taken = match admitted {
+        Admitted::Duplicate(id) => return Ok(id),
+        Admitted::Taken(taken) => taken,
+    };
+    let id = taken.id;
+    if taken.held.is_none() {
+        let shown = shown(*taken);
+        let (dm, rest): (Vec<_>, Vec<_>) = carriers
+            .iter()
+            .partition(|service| desk_target(service, owner).is_some());
+        let reached = futures::stream::iter(dm.into_iter().chain(rest.into_iter().take(1)))
+            .then(|service| {
+                let reach = Reach {
+                    service,
+                    voice: None,
+                };
+                let shown = &shown;
+                let prefs = &prefs;
+                async move { deliver(store, &reach, owner, shown, prefs).await }
+            })
+            .any(|reached| std::future::ready(reached.anywhere()))
+            .await;
+        if !reached {
+            tracing::warn!(target: "notices", notice = %id, "a notification from a removed agent reached its person nowhere; it waits in their History");
+        }
+    }
+    super::changed(owner).await;
+    Ok(id)
+}
+
+/// `taken`, as a Desk shows it.
+fn shown(taken: Notice) -> DeskNotification {
+    DeskNotification {
+        id: taken.id,
+        title: taken.title,
+        body: taken.body,
+        open: taken.open,
+        importance: taken.importance,
+    }
 }
 
 /// Delivers `shown` to `owner` everywhere `prefs` and the turn say.
@@ -134,7 +210,7 @@ async fn deliver(
     reach: &Reach<'_>,
     owner: &str,
     shown: &DeskNotification,
-    prefs: &super::NoticePrefs,
+    prefs: &NoticePrefs,
 ) -> Reached {
     let service = reach.service;
     let desk = match desk_target(service, owner) {

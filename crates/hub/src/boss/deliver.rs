@@ -253,7 +253,8 @@ fn unsent(keeping: Keeping, cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> D
     }
 }
 
-/// Keeps `holding` of `c`'s in `store`, as a `kind` held as `keeping`.
+/// Keeps `holding` of `c`'s in `store`, as a `kind` held as `keeping`:
+/// for its main's roundup, which covers the family.
 async fn keep(
     store: &dyn BossStore,
     c: &Conversation,
@@ -270,7 +271,7 @@ async fn keep(
     store
         .hold(&Held {
             id,
-            conversation: c.id,
+            conversation: c.root(),
             kind,
             keeping,
             about,

@@ -476,6 +476,27 @@ pub(super) async fn inbox(store: &dyn BossStore) {
     );
     assert_eq!(store.pending(c, 40).await.unwrap().len(), 2);
 
+    let quiet = conversation(store, &person, "quiet").await.id;
+    store
+        .record(&NewNotice {
+            dedupe: format!("channel:{}:opened:{}", Uuid::new_v4(), Uuid::new_v4()),
+            ..notice(quiet, NoticeKind::Channel, "opened")
+        })
+        .await
+        .unwrap();
+    assert!(
+        !waiting(Duration::ZERO).await.contains(&quiet),
+        "a channel's opening, routine, waits for main's next turn"
+    );
+    store
+        .record(&NewNotice {
+            dedupe: format!("channel:{}:needs:{}", Uuid::new_v4(), Uuid::new_v4()),
+            ..notice(quiet, NoticeKind::Channel, "needs")
+        })
+        .await
+        .unwrap();
+    assert!(waiting(Duration::ZERO).await.contains(&quiet));
+
     let lost = conversation(store, &person, "lost").await.id;
     let held = store
         .record(&notice(lost, NoticeKind::TurnEnd, "held"))
@@ -2089,6 +2110,61 @@ pub(super) async fn owing_roundups(store: &dyn BossStore) {
     );
 }
 
+pub(super) async fn open_cap(store: &dyn BossStore) {
+    use crate::boss::channels::MAX_OPEN;
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    for n in 0..MAX_OPEN - 2 {
+        store
+            .ensure_child(Uuid::new_v4(), &main, None, &format!("row-{n}"))
+            .await
+            .unwrap();
+    }
+    let racing = futures::future::join_all((0..5).map(|n| {
+        let main = main.clone();
+        async move {
+            store
+                .ensure_child(
+                    Uuid::new_v4(),
+                    &main,
+                    Some(Uuid::new_v4()),
+                    &format!("race-{n}"),
+                )
+                .await
+        }
+    }))
+    .await;
+    assert_eq!(
+        racing.iter().filter(|r| r.is_ok()).count(),
+        2,
+        "the cap holds however many open one at once"
+    );
+    assert_eq!(
+        store.children(main.id, false).await.unwrap().len(),
+        MAX_OPEN
+    );
+    let first = store.children(main.id, false).await.unwrap()[0].clone();
+    assert_eq!(
+        store
+            .ensure_child(Uuid::new_v4(), &main, None, &first.child.unwrap().anchor)
+            .await
+            .unwrap()
+            .id,
+        first.id,
+        "a full family still finds the children it has"
+    );
+    store
+        .set_channel_state(first.id, ChannelState::Done)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .ensure_child(Uuid::new_v4(), &main, None, "after")
+            .await
+            .is_ok(),
+        "a done child makes room"
+    );
+}
+
 pub(super) async fn children(store: &dyn BossStore) {
     let person = unique("kingsley");
     let main = conversation(store, &person, "g-acme").await;
@@ -2222,6 +2298,61 @@ pub(super) async fn children(store: &dyn BossStore) {
     assert_eq!(store.conversation(theirs.id).await.unwrap(), None);
 }
 
+pub(super) async fn promotions(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let goal = store
+        .add_item(&item(main.id, "Billing export", 0))
+        .await
+        .unwrap();
+    let task = store
+        .add_item(&WorkItem {
+            parent: Some(goal.id),
+            ..item(main.id, "CSV writer", 0)
+        })
+        .await
+        .unwrap();
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    let other = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-2")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.promote(thread.id, task.id).await.unwrap(),
+        None,
+        "only work at the top of the list"
+    );
+    assert_eq!(
+        store.promote(main.id, goal.id).await.unwrap(),
+        None,
+        "only a thread"
+    );
+    let channel = store.promote(thread.id, goal.id).await.unwrap().unwrap();
+    assert_eq!(channel.child.as_ref().and_then(|c| c.item), Some(goal.id));
+    assert_eq!(channel.key, thread.key, "it keeps its place");
+    assert_eq!(
+        store.promote(other.id, goal.id).await.unwrap(),
+        None,
+        "one channel per piece of work"
+    );
+    assert_eq!(
+        store.promote(thread.id, goal.id).await.unwrap(),
+        None,
+        "a channel already"
+    );
+    assert_eq!(
+        store
+            .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-3")
+            .await
+            .unwrap()
+            .id,
+        thread.id
+    );
+}
+
 pub(super) async fn families(store: &dyn BossStore) {
     let person = unique("kingsley");
     let to = unique("sam");
@@ -2240,10 +2371,31 @@ pub(super) async fn families(store: &dyn BossStore) {
         .record(&notice(channel.id, NoticeKind::TurnEnd, "t1"))
         .await
         .unwrap();
-    assert!(
-        owing(store, &[main.id, channel.id]).await.is_empty(),
+    assert_eq!(
+        owing(store, &[main.id, channel.id]).await,
+        vec![main.id],
         "a child's roundup is its main's"
     );
+    let now = store.now().await.unwrap();
+    let (since, until) = (
+        now - chrono::Duration::hours(1),
+        now + chrono::Duration::minutes(1),
+    );
+    let activity = store.activity(main.id, since, until).await.unwrap();
+    assert_eq!(
+        activity
+            .iter()
+            .map(|n| n.notice.conversation)
+            .collect::<Vec<_>>(),
+        vec![channel.id],
+        "main's roundup tells its children's doings"
+    );
+    assert!(store
+        .activity(channel.id, since, until)
+        .await
+        .unwrap()
+        .iter()
+        .all(|n| n.notice.conversation == channel.id));
 
     conversation(store, &to, "main").await;
     store.reassign_person(&person, &to, "t1").await.unwrap();
@@ -2310,6 +2462,19 @@ pub(super) async fn charges(store: &dyn BossStore) {
         Some(channel.id),
         "its session goes with it"
     );
+    store.charge("ask:1", channel.id, main.id).await.unwrap();
+    assert_eq!(
+        store
+            .charges_of(channel.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.session.clone())
+            .collect::<Vec<_>>(),
+        vec![session.to_string(), "ask:1".to_string()],
+        "a conversation's charges, oldest first"
+    );
+    assert_eq!(store.charges_of(main.id).await.unwrap(), Vec::new());
     let task = store
         .add_item(&WorkItem {
             parent: Some(goal.id),
@@ -2452,6 +2617,8 @@ mod memory {
         owing_roundups,
         children,
         families,
+        promotions,
+        open_cap,
         charges
     );
 
@@ -2560,6 +2727,8 @@ mod postgres {
         owing_roundups,
         children,
         families,
+        promotions,
+        open_cap,
         charges
     );
 

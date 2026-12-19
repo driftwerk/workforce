@@ -621,8 +621,10 @@ pub trait BossStore: Send + Sync {
     async fn find(&self, key: &BossKey) -> Result<Option<Conversation>>;
     /// The child of `parent`, a main conversation, for the work `item` or,
     /// with none, the thread on `anchor`, made with `id` when there is none.
-    /// An error when `parent` is a child itself, or when the child its key
-    /// names is another conversation's.
+    /// An error when `parent` is a child itself, when the child its key
+    /// names is another conversation's, or when one would be made while
+    /// [`MAX_OPEN`](crate::boss::channels::MAX_OPEN) are open beside it
+    /// already: the cap holds however many replicas open one at once.
     async fn ensure_child(
         &self,
         id: Uuid,
@@ -633,6 +635,10 @@ pub trait BossStore: Send + Sync {
     /// `parent`'s children, oldest first: those archived too when
     /// `archived`.
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
+    /// Makes the open thread `thread` the channel for `item`, an open piece
+    /// of work at the top of its main's list that has no channel yet: the
+    /// thread as it is now, or `None` when it can't be.
+    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>>;
     /// Moves the child `id` to `state`, from when it is done or archived
     /// first: the child as it is now, or `None` when there is no such child.
     async fn set_channel_state(
@@ -650,6 +656,8 @@ pub trait BossStore: Send + Sync {
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge>;
     /// The charge on `session`, if any.
     async fn charged_to(&self, session: &str) -> Result<Option<Charge>>;
+    /// The charges on `conversation`, oldest first.
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>>;
     /// `person`'s main conversations; their children are each one's
     /// [`children`](Self::children).
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>>;
@@ -723,7 +731,8 @@ pub trait BossStore: Send + Sync {
     async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool>;
     /// Unpaused conversations with a notice pending, or given to a turn, for
     /// longer than `age`: one a kick missed, or whose turn was lost with its
-    /// replica.
+    /// replica. A routine channel notice pending wakes none: it waits for
+    /// its conversation's next turn.
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
     /// Up to `limit` of its `asked` notices the hub hasn't looked past yet,
     /// oldest first.
@@ -892,8 +901,8 @@ pub trait BossStore: Send + Sync {
     /// The conversation's held rows no roundup took and none settled,
     /// oldest first.
     async fn held(&self, conversation: Uuid) -> Result<Vec<Held>>;
-    /// Settles the conversation's open held rows `about`: their card was
-    /// answered. How many.
+    /// Settles the open held rows `about` of the conversation's family, held
+    /// by its main: their card was answered. How many.
     async fn settle_held(&self, conversation: Uuid, about: &str) -> Result<u64>;
 
     /// Makes the conversation's roundup `slot`, due at `due_at`, unless it
@@ -915,8 +924,8 @@ pub trait BossStore: Send + Sync {
     /// [`NoticeKind::ACTIVITY`] recorded since their last roundup was due:
     /// a child's roundup is its main's.
     async fn owing_roundups(&self) -> Result<Vec<Conversation>>;
-    /// The conversation's notices of [`NoticeKind::ACTIVITY`] recorded after
-    /// `since` and by `until`, oldest first.
+    /// The notices of [`NoticeKind::ACTIVITY`] of the conversation and its
+    /// children recorded after `since` and by `until`, oldest first.
     async fn activity(
         &self,
         conversation: Uuid,

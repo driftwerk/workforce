@@ -239,8 +239,8 @@ pub(crate) async fn given(
                 started.is_some(),
             );
             match opened.await {
-                Ok(Some(c)) => c,
-                Ok(None) => return Some(Err(NO_PARENT.into())),
+                Ok(Ok(c)) => c,
+                Ok(Err(refused)) => return Some(Err(refused.into())),
                 Err(e) => {
                     tracing::warn!(session = session_id, error = %format!("{e:#}"), "the person's thread couldn't be given its own conversation");
                     return Some(Err(UNKEPT.into()));
@@ -281,8 +281,9 @@ pub(crate) async fn given(
 
 /// The conversation of the thread of `main`'s DM `dm` on its row `parent`,
 /// kept in the session `session`: the one it has, or one made for it when
-/// the thread was just `started` or is on a row the DM holds. `None` for a
-/// thread on no row of it.
+/// the thread was just `started` or is on a row the DM holds, while main has
+/// room beside it. Else why not: it is on no row of the DM, or main is
+/// full.
 async fn beside(
     bosses: &Bosses,
     service: &AgentService,
@@ -291,26 +292,29 @@ async fn beside(
     dm: &str,
     parent: &str,
     started: bool,
-) -> Result<Option<Conversation>> {
+) -> Result<Result<Conversation, &'static str>> {
     let Ok(id) = session.parse::<Uuid>() else {
-        return Ok(None);
+        return Ok(Err(NO_PARENT));
     };
     let sessions = service.sessions.as_ref();
     if let Some(c) = bosses.store.conversation(id).await? {
-        return Ok(c
+        let ours = c
             .child
             .as_ref()
-            .is_some_and(|child| child.parent == main.id)
-            .then_some(c));
+            .is_some_and(|child| child.parent == main.id);
+        return Ok(if ours { Ok(c) } else { Err(NO_PARENT) });
     }
     let on_a_row =
         started || crate::desk_conversations::parent_in_dm(sessions, dm, &main.key.person, parent)?;
-    match on_a_row {
-        true => super::channels::thread(bosses, sessions, main, id, parent)
-            .await
-            .map(Some),
-        false => Ok(None),
+    if !on_a_row {
+        return Ok(Err(NO_PARENT));
     }
+    if !super::channels::room(bosses.store.as_ref(), main).await? {
+        return Ok(Err(super::channels::FULL));
+    }
+    super::channels::thread(bosses, sessions, main, id, parent)
+        .await
+        .map(Ok)
 }
 
 /// Of `files` the person sent `c`, those its boss can open, in order and

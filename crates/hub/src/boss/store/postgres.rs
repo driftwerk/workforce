@@ -18,6 +18,7 @@ use super::{
     PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally, Transcript,
     UpdateSettings, Watch, WatchKind, WorkItem,
 };
+use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -503,6 +504,8 @@ impl BossStore for PostgresBossStore {
                  channel_state) \
              SELECT $1, $2, $3, $4, $5, $6, $7, 'open' \
              WHERE EXISTS (SELECT 1 FROM conversations WHERE id = $5 AND parent IS NULL) \
+               AND (SELECT count(*) FROM conversations \
+                   WHERE parent = $5 AND channel_state = 'open') < $8 \
              ON CONFLICT DO NOTHING",
             &[
                 &id,
@@ -512,6 +515,7 @@ impl BossStore for PostgresBossStore {
                 &parent.id,
                 &item,
                 &anchor,
+                &i64::try_from(MAX_OPEN)?,
             ],
         )
         .await?;
@@ -526,7 +530,7 @@ impl BossStore for PostgresBossStore {
             .await?
             .ok_or_else(|| {
                 eyre!(
-                    "boss conversation {} is no main one, or {id} is another key's",
+                    "boss conversation {} is no main one or has {MAX_OPEN} children open, or {id} is another key's",
                     parent.id
                 )
             })
@@ -547,6 +551,37 @@ impl BossStore for PostgresBossStore {
             conversation_of,
         )
         .await
+    }
+
+    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "SELECT 1 FROM conversations m JOIN conversations t ON t.parent = m.id \
+             WHERE t.id = $1 FOR UPDATE OF m",
+            &[&thread],
+        )
+        .await?;
+        let promoted = tx
+            .query_opt(
+                &format!(
+                    "UPDATE conversations c SET item = $2 \
+                     WHERE c.id = $1 AND c.parent IS NOT NULL AND c.item IS NULL \
+                       AND c.channel_state = 'open' \
+                       AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = $2 \
+                           AND w.conversation = c.parent AND w.parent IS NULL AND {OPEN_ITEM}) \
+                       AND NOT EXISTS (SELECT 1 FROM conversations o \
+                           WHERE o.parent = c.parent AND o.item = $2) \
+                     RETURNING *"
+                ),
+                &[&thread, &item],
+            )
+            .await?
+            .as_ref()
+            .map(conversation_of)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(promoted)
     }
 
     async fn set_channel_state(
@@ -630,6 +665,15 @@ impl BossStore for PostgresBossStore {
         self.first(
             "SELECT * FROM charges WHERE session = $1",
             &[&session],
+            charge_of,
+        )
+        .await
+    }
+
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>> {
+        self.many(
+            "SELECT * FROM charges WHERE conversation = $1 ORDER BY since, session",
+            &[&conversation],
             charge_of,
         )
         .await
@@ -1033,9 +1077,10 @@ impl BossStore for PostgresBossStore {
             "SELECT * FROM conversations c WHERE c.paused_why IS NULL AND EXISTS (SELECT 1 \
                  FROM inbox i WHERE i.conversation = c.id \
                  AND CASE i.state WHEN 'pending' THEN i.recorded_at WHEN 'given' THEN i.given_at END \
-                     < now() - make_interval(secs => $1::double precision)) \
+                     < now() - make_interval(secs => $1::double precision) \
+                 AND NOT (i.state = 'pending' AND i.kind = 'channel' AND i.dedupe LIKE $2)) \
              ORDER BY c.created_at, c.id",
-            &[&age.as_secs_f64()],
+            &[&age.as_secs_f64(), &crate::boss::channels::unwoken()],
             conversation_of,
         )
         .await
@@ -1698,7 +1743,8 @@ impl BossStore for PostgresBossStore {
     async fn settle_held(&self, conversation: Uuid, about: &str) -> Result<u64> {
         self.changed(
             "UPDATE held SET settled_at = now() \
-             WHERE conversation = $1 AND about = $2 AND roundup IS NULL AND settled_at IS NULL",
+             WHERE conversation = COALESCE((SELECT parent FROM conversations WHERE id = $1), $1) \
+             AND about = $2 AND roundup IS NULL AND settled_at IS NULL",
             &[&conversation, &about],
         )
         .await
@@ -1774,7 +1820,8 @@ impl BossStore for PostgresBossStore {
             "SELECT * FROM conversations c WHERE c.parent IS NULL \
              AND (EXISTS (SELECT 1 FROM held h WHERE h.conversation = c.id \
                  AND h.roundup IS NULL AND h.settled_at IS NULL) \
-             OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.kind = ANY($1) \
+             OR EXISTS (SELECT 1 FROM inbox i JOIN conversations f ON f.id = i.conversation \
+                 WHERE (f.id = c.id OR f.parent = c.id) AND i.kind = ANY($1) \
                  AND i.recorded_at > COALESCE((SELECT max(r.due_at) FROM roundups r \
                      WHERE r.conversation = c.id), '-infinity'))) \
              ORDER BY c.created_at, c.id",
@@ -1791,8 +1838,9 @@ impl BossStore for PostgresBossStore {
         until: DateTime<Utc>,
     ) -> Result<Vec<Notice>> {
         self.many(
-            "SELECT * FROM inbox WHERE conversation = $1 AND kind = ANY($2) \
-             AND recorded_at > $3 AND recorded_at <= $4 ORDER BY seq",
+            "SELECT i.* FROM inbox i JOIN conversations f ON f.id = i.conversation \
+             WHERE (f.id = $1 OR f.parent = $1) AND i.kind = ANY($2) \
+             AND i.recorded_at > $3 AND i.recorded_at <= $4 ORDER BY i.seq",
             &[&conversation, &kinds(&NoticeKind::ACTIVITY), &since, &until],
             notice_of,
         )
