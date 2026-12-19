@@ -371,4 +371,62 @@ mod tests {
         let (_, gone) = ask(&state, "GET", &list, Some(&alice), None).await;
         assert_eq!(gone["reminders"], json!([]));
     }
+
+    /// Each reminder says where it goes off: one made in Desk goes off on
+    /// Desk, one set on Slack (outside any Desk turn) goes off there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_reminder_says_where_it_goes_off() {
+        use crate::hub_core::schedules::{JobPayload, Schedule};
+        let (service, state, alice_id, [alice, _]) = hub().await;
+        let list = format!("/api/agents/{}/reminders", service.agent_id);
+        let (status, _) = ask(
+            &state,
+            "POST",
+            &list,
+            Some(&alice),
+            Some(reminder("Render", json!({"kind": "daily"}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        service
+            .scheduler
+            .as_ref()
+            .unwrap()
+            .add_job_owned(
+                "Drink water",
+                None,
+                Schedule::Every {
+                    every_secs: 3600,
+                    anchor: None,
+                },
+                JobPayload::Reminder {
+                    text: "Drink water".into(),
+                    user_id: alice_id.clone(),
+                },
+                Some(alice_id),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (_, listed) = ask(&state, "GET", &list, Some(&alice), None).await;
+        let surfaces: std::collections::BTreeMap<_, _> = listed["reminders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["name"].as_str().unwrap(),
+                    r["deliver_to"]["surface"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            surfaces,
+            std::collections::BTreeMap::from([
+                ("Drink water", Value::Null),
+                ("Render", json!("desk"))
+            ])
+        );
+    }
 }
