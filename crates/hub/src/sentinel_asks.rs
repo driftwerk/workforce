@@ -17,9 +17,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
+use serde::Serialize;
 use workforce_agent::runner::{OnItsOwn, RanOnItsOwn};
-use workforce_common::admin::AuditOutcome;
+use workforce_common::admin::{AuditEntry, AuditOutcome};
 use workforce_common::config_files::{self, WORKSPACE_CONFIG};
+use workforce_common::redact::redact_secrets;
 use workforce_common::sentinel_asks::{of_config, Asks};
 use workforce_common::telemetry::TelemetryStore;
 use workforce_orchestrator::workflow_store::{WorkflowStore, KIND_AGENT_CONFIG};
@@ -91,6 +93,64 @@ impl RanOnItsOwn for AuditLog {
                 tracing::warn!(agent_id = %agent, %tool, error = %e, "A call made on its own wasn't kept in the audit log");
             }
         });
+    }
+}
+
+/// A call an agent made on its own, as its owner reads it: what ran, when,
+/// what the guard would have asked one that asks first about, and what the
+/// turn had read. Never the call's arguments.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Ran {
+    /// Where the page after one ending here begins.
+    pub id: String,
+    pub at: String,
+    pub tool: String,
+    pub signal: String,
+    pub read: String,
+}
+
+/// A page of [`Ran`], newest first, and where the next one begins.
+#[derive(Debug, Serialize)]
+pub struct RanPage {
+    pub rows: Vec<Ran>,
+    pub next: Option<String>,
+}
+
+/// How many calls a page of [`ran_on_its_own`] holds.
+pub const RAN_PAGE: usize = 50;
+
+/// The calls agent `agent` made on its own, newest first and older than the
+/// one `before` when given, from the audit log every replica shares.
+pub fn ran_on_its_own(
+    telemetry: &dyn TelemetryStore,
+    agent: &str,
+    before: Option<i64>,
+) -> eyre::Result<RanPage> {
+    let rows = telemetry.audit_of(agent, RAN_ON_ITS_OWN, before, RAN_PAGE)?;
+    let next = (rows.len() == RAN_PAGE)
+        .then(|| rows.last().map(|(id, _)| id.to_string()))
+        .flatten();
+    Ok(RanPage {
+        rows: rows.into_iter().map(ran).collect(),
+        next,
+    })
+}
+
+/// A kept row as [`Ran`]: what it says of the call, any secret in it
+/// redacted.
+fn ran((id, entry): (i64, AuditEntry)) -> Ran {
+    let detail: serde_json::Value = entry
+        .detail
+        .as_deref()
+        .and_then(|d| serde_json::from_str(d).ok())
+        .unwrap_or_default();
+    let said = |key: &str| redact_secrets(detail[key].as_str().unwrap_or_default());
+    Ran {
+        id: id.to_string(),
+        at: entry.timestamp,
+        tool: entry.resource,
+        signal: said("signal"),
+        read: said("read"),
     }
 }
 
@@ -291,5 +351,81 @@ mod tests {
 
         asks_first(&service);
         assert!(on_its_own(&service).await.is_none());
+    }
+
+    /// What an agent did on its own is read back newest first, a page at a
+    /// time, as what ran and why, any secret redacted and its session left
+    /// out; its flips and another agent's calls aren't among it.
+    #[test]
+    fn what_it_did_on_its_own_is_read_back_a_page_at_a_time() {
+        let store = workforce_common::persistence::SqliteStore::in_memory().unwrap();
+        let secret = format!("ghp_{}", "a".repeat(36));
+        let keep = |actor: &str, action: &str, tool: &str, signal: &str| {
+            let detail =
+                serde_json::json!({ "signal": signal, "read": "web.search", "session": "desk:s1" });
+            store
+                .record_audit(
+                    actor,
+                    action,
+                    tool,
+                    Some(&detail.to_string()),
+                    AuditOutcome::Success,
+                )
+                .unwrap()
+        };
+        keep(
+            "scout",
+            RAN_ON_ITS_OWN,
+            "web.fetch",
+            &format!("sent {secret}"),
+        );
+        for n in 0..RAN_PAGE - 1 {
+            keep(
+                "scout",
+                RAN_ON_ITS_OWN,
+                &format!("exec.run-{n}"),
+                "would run commands",
+            );
+            keep("atlas", RAN_ON_ITS_OWN, "theirs", "would run commands");
+            keep("person", crate::sentinel_switch::FLIPPED, "scout", "");
+        }
+        store
+            .record_audit(
+                "scout",
+                RAN_ON_ITS_OWN,
+                "notes",
+                Some("not json"),
+                AuditOutcome::Success,
+            )
+            .unwrap();
+
+        let first = ran_on_its_own(&store, "scout", None).unwrap();
+        assert_eq!(first.rows.len(), RAN_PAGE);
+        assert_eq!(first.rows[0].tool, "notes");
+        assert_eq!(
+            (first.rows[0].signal.as_str(), first.rows[0].read.as_str()),
+            ("", "")
+        );
+        assert_eq!(first.rows[1].tool, format!("exec.run-{}", RAN_PAGE - 2));
+        assert_eq!(first.rows[1].signal, "would run commands");
+        assert_eq!(first.rows[1].read, "web.search");
+        assert!(first.rows.iter().all(|r| r.tool != "theirs"));
+        let before = first
+            .next
+            .as_deref()
+            .expect("a full page has a next")
+            .parse()
+            .unwrap();
+        let second = ran_on_its_own(&store, "scout", Some(before)).unwrap();
+        assert_eq!(second.next, None);
+        let [fetch] = second.rows.as_slice() else {
+            panic!("one left: {:?}", second.rows)
+        };
+        assert_eq!(fetch.tool, "web.fetch");
+        assert!(!fetch.signal.contains(&secret), "{}", fetch.signal);
+        let shown = serde_json::to_value(fetch).unwrap();
+        let mut keys: Vec<_> = shown.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["at", "id", "read", "signal", "tool"]);
     }
 }

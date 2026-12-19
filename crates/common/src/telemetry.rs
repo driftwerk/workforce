@@ -324,6 +324,15 @@ pub trait TelemetryStore: Send + Sync + 'static {
     ) -> Result<()>;
     fn recent_audit(&self, limit: usize) -> Result<Vec<AuditEntry>>;
     fn search_audit(&self, query: &str, limit: usize) -> Result<Vec<AuditEntry>>;
+    /// `actor`'s entries of `action`, newest first, each with its id: at
+    /// most `limit` of them, older than the entry `before` when given.
+    fn audit_of(
+        &self,
+        actor: &str,
+        action: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, AuditEntry)>>;
 
     // ─── Cost records ───
     /// Record a cost row, returning whether it was inserted: a row whose
@@ -876,6 +885,15 @@ impl TelemetryStore for SqliteStore {
     }
     fn search_audit(&self, query: &str, limit: usize) -> Result<Vec<AuditEntry>> {
         SqliteStore::search_audit(self, query, limit)
+    }
+    fn audit_of(
+        &self,
+        actor: &str,
+        action: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, AuditEntry)>> {
+        SqliteStore::audit_of(self, actor, action, before, limit)
     }
 
     fn record_cost(&self, record: &CostRecord) -> Result<bool> {
@@ -2244,6 +2262,37 @@ pub(crate) mod conformance {
             4.0,
             "a job's lifetime spend is intact"
         );
+    }
+
+    /// An actor's entries of one action are paged newest first, each page
+    /// ending where the next begins, and no other actor's or action's is
+    /// among them.
+    pub(crate) fn an_actors_action_is_paged_newest_first(store: &dyn TelemetryStore) {
+        use crate::admin::AuditOutcome;
+        let keep = |actor: &str, action: &str, resource: &str| {
+            store
+                .record_audit(actor, action, resource, None, AuditOutcome::Success)
+                .unwrap()
+        };
+        for n in 0..5 {
+            keep("scout", "ran", &format!("tool-{n}"));
+            keep("atlas", "ran", "theirs");
+            keep("scout", "flipped", "scout");
+        }
+        let page = |before| store.audit_of("scout", "ran", before, 2).unwrap();
+        let resources = |rows: &[(i64, crate::admin::AuditEntry)]| {
+            rows.iter()
+                .map(|(_, e)| e.resource.clone())
+                .collect::<Vec<_>>()
+        };
+        let first = page(None);
+        assert_eq!(resources(&first), ["tool-4", "tool-3"]);
+        let second = page(first.last().map(|(id, _)| *id));
+        assert_eq!(resources(&second), ["tool-2", "tool-1"]);
+        let last = page(second.last().map(|(id, _)| *id));
+        assert_eq!(resources(&last), ["tool-0"]);
+        assert!(page(last.last().map(|(id, _)| *id)).is_empty());
+        assert!(store.audit_of("nobody", "ran", None, 2).unwrap().is_empty());
     }
 }
 
