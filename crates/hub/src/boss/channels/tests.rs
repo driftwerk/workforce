@@ -199,9 +199,17 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
         1,
         "briefed once"
     );
-    let listed = index(bosses.store.as_ref(), &main).await.unwrap().unwrap();
+    let listed = index(bosses.store.as_ref(), &main, |_| async { true })
+        .await
+        .unwrap()
+        .unwrap();
     assert!(listed.contains("- a thread of your DM"), "{listed}");
-    assert_eq!(index(bosses.store.as_ref(), &thread).await.unwrap(), None);
+    assert_eq!(
+        index(bosses.store.as_ref(), &thread, |_| async { true })
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -249,6 +257,31 @@ async fn each_piece_of_work_a_session_took_up_gets_one_channel_of_its_own() {
         Some(goal.id)
     );
     assert_eq!(store.item(idle.id).await.unwrap().unwrap().held_by, None);
+
+    store.hand(goal.id, main.id).await.unwrap();
+    spread(&bosses, &sessions, &main).await.unwrap();
+    assert_eq!(
+        store.item(goal.id).await.unwrap().unwrap().held_by,
+        None,
+        "work main took back stays with it"
+    );
+
+    store
+        .set_channel_state(children[0].id, ChannelState::Done)
+        .await
+        .unwrap();
+    let goal = store.item(goal.id).await.unwrap().unwrap();
+    let reopened = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    assert_eq!(reopened.id, children[0].id);
+    assert_eq!(
+        reopened.child.map(|c| c.state),
+        Some(ChannelState::Open),
+        "opening a closed channel's work again reopens it"
+    );
+    assert_eq!(
+        store.item(goal.id).await.unwrap().unwrap().held_by,
+        Some(reopened.id)
+    );
 }
 
 #[tokio::test]
