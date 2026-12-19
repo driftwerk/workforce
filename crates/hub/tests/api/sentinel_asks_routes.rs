@@ -202,6 +202,7 @@ async fn everyone_it_is_listed_to_sees_it_and_only_its_owner_or_an_admin_flips_i
     assert_eq!(shown["asks"], "dangerous");
     assert_eq!(shown["can_change"], false);
     assert_eq!(shown["never"].as_array().unwrap().len(), 6);
+    assert_eq!(shown["still_asked_by"], json!([]));
     let (status, refused) = fx
         .call(Method::PUT, &outsider, Some(json!({"asks": "risky"})))
         .await;

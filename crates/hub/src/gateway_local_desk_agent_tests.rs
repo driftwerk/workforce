@@ -113,6 +113,22 @@ async fn answers(state: &Arc<GatewayState>, token: &str) -> Vec<(&'static str, S
     out
 }
 
+/// Whether `/api/agents` lists Desk's local agent to `token`.
+async fn listed(state: &Arc<GatewayState>, token: &str) -> bool {
+    let request = Request::builder()
+        .uri("/api/agents")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = crate::desk_attachments::tests::call(state, request).await;
+    assert_eq!(status, StatusCode::OK);
+    serde_json::from_slice::<Value>(&body).unwrap()["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|agent| agent["id"] == DESK)
+}
+
 fn not_found(answers: &[(&'static str, StatusCode)]) -> Vec<&'static str> {
     answers
         .iter()
@@ -174,6 +190,7 @@ async fn every_device_desks_local_agent_is_listed_to_sees_its_switch_and_its_own
     let risky = || Some(json!({"asks": "risky"}));
 
     for token in [&mine, &theirs] {
+        assert!(listed(&state, token).await);
         assert_eq!(
             ask(&state, "GET", SWITCH, token, None).await,
             StatusCode::OK
@@ -196,6 +213,11 @@ async fn every_device_desks_local_agent_is_listed_to_sees_its_switch_and_its_own
         StatusCode::OK
     );
 
+    assert!(listed(&state, &theirs).await);
+    assert_eq!(
+        ask(&state, "GET", SWITCH, &theirs, None).await,
+        StatusCode::OK
+    );
     assert_eq!(
         ask(&state, "PUT", SWITCH, &theirs, risky()).await,
         StatusCode::FORBIDDEN

@@ -6527,11 +6527,17 @@ impl<'a> AgentViewer<'a> {
     /// agent never shows: the access gate admits any agent it holds no
     /// policy for, and removing an agent leaves its policy behind.
     pub(crate) fn can_see(&self, agent_id: &str) -> bool {
-        self.state.registry.get(agent_id).is_some_and(|service| {
-            let (owner_id, owner_type) = service.effective_owner();
-            self.visibility(agent_id, owner_id.as_deref(), &owner_type)
-                .visible
-        })
+        self.state
+            .registry
+            .get(agent_id)
+            .is_some_and(|service| self.sees(agent_id, &service))
+    }
+
+    /// Whether the roster shows `service`, registered as `agent_id`.
+    fn sees(&self, agent_id: &str, service: &crate::serve::AgentService) -> bool {
+        let (owner_id, owner_type) = service.effective_owner();
+        self.visibility(agent_id, owner_id.as_deref(), &owner_type)
+            .visible
     }
 
     /// The agent's access-policy verdict for this caller, with the same
@@ -6605,8 +6611,8 @@ pub(crate) async fn authorise_agent_viewer(
     agent_id: &str,
 ) -> Result<(Arc<crate::serve::AgentService>, CallerContext), (StatusCode, Json<serde_json::Value>)>
 {
-    authorise_agent_caller(state, headers, query_token, agent_id, |caller, _| {
-        AgentViewer::new(state, caller.clone()).can_see(agent_id)
+    authorise_agent_caller(state, headers, query_token, agent_id, |caller, service| {
+        AgentViewer::new(state, caller.clone()).sees(agent_id, service)
     })
     .await
 }

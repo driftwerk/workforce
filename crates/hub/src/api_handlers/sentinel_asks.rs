@@ -1,8 +1,9 @@
 //! `GET`/`PUT /api/agents/{id}/sentinel-asks`: whether an agent acts on its
 //! own or asks first ([`crate::sentinel_switch`]). Everyone the agent is
-//! listed to sees it; its owner and admins flip it, and read what it did on
-//! its own, and anyone else it is listed to gets 403. Anyone it isn't listed
-//! to gets 404, as for no such agent.
+//! listed to sees it; whoever may flip it ([`may_flip`]) also sees the rules
+//! that make it ask, flips it, and reads what it did on its own, and anyone
+//! else it is listed to gets 403. Anyone it isn't listed to gets 404, as for
+//! no such agent.
 
 use std::sync::Arc;
 
