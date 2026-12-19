@@ -33,8 +33,8 @@ use crate::speech::{Speak, SpeakError, Speech};
 /// Who [`Authorize::authorize_own`] let in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signed {
-    /// An administrator, or the hub's own token: the person named, if any.
-    Admin(Option<String>),
+    /// An administrator, or the hub's own token.
+    Admin,
     /// A person who isn't an administrator.
     Person(String),
 }
@@ -72,7 +72,7 @@ pub trait Authorize: Send + Sync {
     ) -> Result<Signed, StatusCode> {
         self.authorize(headers, query_token)
             .await
-            .map(Signed::Admin)
+            .map(|_| Signed::Admin)
     }
 
     /// Whether the request's bearer is the hub's own gateway token itself,

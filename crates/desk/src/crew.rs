@@ -960,10 +960,10 @@ pub trait Crew: Send + Sync {
             "There is no boss here to undo it.".into(),
         ))
     }
-    /// The person `card` is for: whom its boss works for here. None when
-    /// it, or its boss, isn't here.
-    async fn person_of(&self, _card: Card) -> Option<String> {
-        None
+    /// Whether `card` is `person`'s to settle: its boss is theirs here.
+    /// Never when it, or its boss, isn't here.
+    async fn is_theirs(&self, _card: Card, _person: &str) -> bool {
+        false
     }
     /// Answers the boss's open item `id` with `answer`, as you: the item
     /// is closed here, in the same request, and the answer goes on to

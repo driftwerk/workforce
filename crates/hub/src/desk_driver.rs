@@ -37,7 +37,7 @@ use crate::agent_llm::vault_provider_name;
 use crate::credentials::{how_to_add, Caller, Legacy};
 use crate::desk_key_check::{refusal, Live, TestCall, Tried};
 use crate::desk_tools::DeskTool;
-use crate::gateway::{resolve_caller_context, AuthFailure, GatewayState};
+use crate::gateway::{resolve_caller_context, GatewayState};
 use crate::hub_core::logins::store as login_store;
 use crate::projects::layout::WorkRoots;
 use crate::serve::AgentService;
@@ -179,27 +179,21 @@ impl Authorize for SystemAdmins {
         }
     }
 
-    /// An administrator, or any person signed in or on a device of theirs,
-    /// who may settle only their own cards.
+    /// An administrator, or any person who may use their Desk
+    /// conversations ([`crate::desk_conversations::desk_person`]), who may
+    /// settle only their own cards.
     async fn authorize_own(
         &self,
         headers: &HeaderMap,
         query_token: Option<&str>,
     ) -> Result<Signed, StatusCode> {
         let caller = resolve_caller_context(&self.0, headers, query_token).await;
-        match caller.auth_failure {
-            Some(AuthFailure::InvalidCredentials) => return Err(StatusCode::UNAUTHORIZED),
-            Some(AuthFailure::StoreError) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-            None => {}
+        if caller.is_admin {
+            return Ok(Signed::Admin);
         }
-        match caller {
-            c if c.is_admin => Ok(Signed::Admin(c.identity_id)),
-            c => c
-                .identity_id
-                .or(c.device_id)
-                .map(Signed::Person)
-                .ok_or(StatusCode::UNAUTHORIZED),
-        }
+        crate::desk_conversations::desk_person(&self.0, &caller)
+            .map(Signed::Person)
+            .map_err(|e| e.status())
     }
 
     /// Only the person who holds the hub, as the floor's decide route reads
@@ -1541,12 +1535,13 @@ mod tests {
         );
     }
     /// Settling a card lets in administrators as such and any other person
-    /// signed in as themselves, to settle only their own; no one else.
+    /// signed in as themselves and not suspended, to settle only their own;
+    /// no one else.
     #[tokio::test]
     async fn an_administrator_or_any_person_may_ask_to_settle_their_cards() {
         use workforce_desk::Authorize as _;
         use workforce_identity::store::IdentityStore;
-        use workforce_identity::types::{Identity, IdentityRole};
+        use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
         let fixture = crate::remote_mcp::testing::fixture(false);
         let jwt = crate::jwt::JwtConfig::new("a-test-secret-of-at-least-32-bytes!!".into(), 3600)
             .unwrap();
@@ -1562,7 +1557,9 @@ mod tests {
         };
         let admin = Identity::new("Sam", IdentityRole::SystemAdmin);
         let member = Identity::new("Mo", IdentityRole::Member);
-        let (admins, members) = (token(&admin), token(&member));
+        let mut away = Identity::new("Lou", IdentityRole::Member);
+        away.status = IdentityStatus::Suspended;
+        let (admins, members, aways) = (token(&admin), token(&member), token(&away));
         let state = Arc::new(GatewayState {
             jwt_config: Some(jwt.clone()),
             ..Arc::try_unwrap(fixture.state)
@@ -1580,7 +1577,7 @@ mod tests {
         };
         assert_eq!(
             auth.authorize_own(&bearer(&admins), None).await,
-            Ok(Signed::Admin(Some(admin.id.to_string())))
+            Ok(Signed::Admin)
         );
         assert_eq!(
             auth.authorize_own(&bearer(&members), None).await,
@@ -1590,6 +1587,11 @@ mod tests {
             auth.authorize(&bearer(&members), None).await,
             Err(StatusCode::FORBIDDEN),
             "the rest stays administrators'"
+        );
+        assert_eq!(
+            auth.authorize_own(&bearer(&aways), None).await,
+            Err(StatusCode::FORBIDDEN),
+            "a person suspended settles nothing"
         );
         assert_eq!(
             auth.authorize_own(&bearer("not-a-token"), None).await,

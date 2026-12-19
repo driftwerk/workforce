@@ -344,9 +344,10 @@ fn due_minutes(v: &Value) -> Result<Option<i64>, String> {
 }
 
 impl CrewHub {
-    /// The person `card` is for: whom its boss works for here, as its
-    /// answers go to them. None when it, or its boss, isn't here.
-    pub(super) async fn person_of_card(&self, card: Card) -> Option<String> {
+    /// Whether `card` is `person`'s to settle: its boss is an agent of this
+    /// hub that is theirs, or their team's ([`crate::gateway::caller_can_access_agent`]),
+    /// as its owner is kept, so whoever spoke with it last doesn't change it.
+    pub(super) async fn card_is_theirs(&self, card: Card, person: &str) -> bool {
         let store = self.desk.store();
         let read = match card {
             Card::Item(id) => store.open_item(id).await.map(|i| i.map(|i| i.boss)),
@@ -354,9 +355,16 @@ impl CrewHub {
         };
         let boss = read
             .inspect_err(|e| tracing::warn!(?card, error = %format!("{e:#}"), "whose card it is couldn't be read"))
-            .ok()??;
-        let (service, _) = self.overseer_named(&boss)?;
-        self.person(Some(&service))
+            .ok()
+            .flatten();
+        boss.and_then(|boss| self.state.registry.get(&boss))
+            .is_some_and(|service| {
+                let caller = crate::gateway::CallerContext {
+                    identity_id: Some(person.to_string()),
+                    ..Default::default()
+                };
+                crate::gateway::caller_can_access_agent(&self.state, &caller, &service)
+            })
     }
 
     pub(super) fn item_err(e: eyre::Report) -> String {

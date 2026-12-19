@@ -87,11 +87,9 @@ async fn own(
     let missing = || error(StatusCode::NOT_FOUND, gone);
     let id = id.parse::<uuid::Uuid>().map_err(|_| missing())?;
     match signed {
-        Signed::Admin(_) => Ok(id),
-        Signed::Person(person) => match s.crew.person_of(card(id)).await {
-            Some(of) if of == person => Ok(id),
-            _ => Err(missing()),
-        },
+        Signed::Admin => Ok(id),
+        Signed::Person(person) if s.crew.is_theirs(card(id), &person).await => Ok(id),
+        Signed::Person(_) => Err(missing()),
     }
 }
 
@@ -1066,11 +1064,9 @@ mod tests {
             (agent.is_none_or(|a| a == "desk"))
                 .then(|| json!({ "needs": 25, "yourself": 23, "since": since }))
         }
-        async fn person_of(&self, card: Card) -> Option<String> {
-            match card {
-                Card::Item(id) | Card::Decision(id) if id.as_u128() == 1 => Some("alice".into()),
-                _ => None,
-            }
+        async fn is_theirs(&self, card: Card, person: &str) -> bool {
+            matches!(card, Card::Item(id) | Card::Decision(id) if id.as_u128() == 1)
+                && person == "alice"
         }
         async fn answer_item(&self, id: uuid::Uuid, answer: &str) -> Result<String, ItemRefused> {
             match id.as_u128() {
@@ -1225,7 +1221,7 @@ mod tests {
             _: Option<&str>,
         ) -> Result<Option<String>, StatusCode> {
             match &self.0 {
-                Signed::Admin(person) => Ok(person.clone()),
+                Signed::Admin => Ok(None),
                 Signed::Person(_) => Err(StatusCode::FORBIDDEN),
             }
         }
@@ -1253,7 +1249,7 @@ mod tests {
             };
             let alice = as_(Signed::Person("alice".into()));
             let bob = as_(Signed::Person("bob".into()));
-            let admin = as_(Signed::Admin(Some("root".into())));
+            let admin = as_(Signed::Admin);
             let card =
                 |route: &str| format!("/api/desk/items/{}/{route}", uuid::Uuid::from_u128(1));
             let undo = format!("/api/desk/decisions/{}/undo", uuid::Uuid::from_u128(1));

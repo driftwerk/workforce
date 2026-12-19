@@ -320,21 +320,27 @@ pub enum ConversationError {
     Internal(String),
 }
 
-impl IntoResponse for ConversationError {
-    fn into_response(self) -> Response {
-        let status = match &self {
+impl ConversationError {
+    /// The status it is answered with.
+    pub fn status(&self) -> StatusCode {
+        match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Internal(e) => {
-                tracing::error!(error = format!("{e:#}"), "desk conversation read failed");
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        };
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl IntoResponse for ConversationError {
+    fn into_response(self) -> Response {
+        if let Self::Internal(e) = &self {
+            tracing::error!(error = format!("{e:#}"), "desk conversation read failed");
+        }
+        (self.status(), Json(json!({ "error": self.to_string() }))).into_response()
     }
 }
 

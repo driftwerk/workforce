@@ -1355,34 +1355,46 @@ fn item_of(said: &Value) -> Uuid {
     id.parse().unwrap()
 }
 
-/// A card is the person's the boss works for here: theirs to settle, and
-/// no one's when it isn't here.
+/// A card is its boss's owner's to settle, however many people speak with
+/// the boss and whoever spoke last; no one's when it, or its owner, isn't
+/// here.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_card_is_the_person_its_boss_works_for() {
+async fn a_card_is_its_bosss_owners() {
+    use workforce_common::settings::OwnerType;
     use workforce_desk::crew::{Card, Crew as _};
+    const SOMEONE: &str = "person-2";
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::new(dir.path(), pool, store, &conversing("full", "")).await;
-        let dm = b
-            .overseer
-            .sessions
-            .get_or_create(DESK_CHANNEL, PERSON, "desk")
-            .unwrap();
-        b.overseer.sessions.save(&dm).unwrap();
-        let asked = item_of(
+        for person in [PERSON, SOMEONE] {
+            let dm = b
+                .overseer
+                .sessions
+                .get_or_create(DESK_CHANNEL, person, "desk")
+                .unwrap();
+            b.overseer.sessions.save(&dm).unwrap();
+        }
+        let asked = Card::Item(item_of(
             &b.call(
                 "crew.ask_person",
                 json!({ "text": "Ship it today?", "kind": "ask" }),
             )
             .await
             .unwrap(),
+        ));
+        assert!(
+            !b.crew.is_theirs(asked, PERSON).await,
+            "a boss no one owns has cards for administrators alone"
         );
-        assert_eq!(
-            b.crew.person_of(Card::Item(asked)).await.as_deref(),
-            Some(PERSON)
+        *b.overseer.owner_override.write() = Some((Some(PERSON.into()), OwnerType::User));
+        assert!(b.crew.is_theirs(asked, PERSON).await);
+        assert!(
+            !b.crew.is_theirs(asked, SOMEONE).await,
+            "speaking with the boss last doesn't make its cards theirs"
         );
-        assert_eq!(b.crew.person_of(Card::Item(Uuid::new_v4())).await, None);
-        assert_eq!(b.crew.person_of(Card::Decision(Uuid::new_v4())).await, None);
+        for gone in [Card::Item(Uuid::new_v4()), Card::Decision(Uuid::new_v4())] {
+            assert!(!b.crew.is_theirs(gone, PERSON).await, "{gone:?}");
+        }
     })
     .await;
 }

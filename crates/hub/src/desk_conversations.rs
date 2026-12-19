@@ -25,7 +25,7 @@ use workforce_desk::{
 };
 
 use crate::desk_surface::shown;
-use crate::gateway::{resolve_caller_context, AuthFailure, GatewayState};
+use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
 
 /// How many transcript entries one read of the store asks for: dialogue is
 /// interleaved with tool rows, so a page of messages takes several.
@@ -885,6 +885,48 @@ pub(crate) fn keep_thread_parent(
 /// the Desk conversations that changed.
 const ACTIVE_SEARCHED: usize = 1_000;
 
+/// The person `caller` is, when they may use their Desk conversations and
+/// cards: a paired device (or a signed-in person) is themselves; the
+/// gateway's admin token is no one.
+pub(crate) fn desk_person(
+    state: &GatewayState,
+    caller: &CallerContext,
+) -> Result<String, ConversationError> {
+    match caller.auth_failure {
+        Some(AuthFailure::InvalidCredentials) => return Err(ConversationError::Unauthorized),
+        Some(AuthFailure::StoreError) => {
+            return Err(ConversationError::Unavailable(
+                "the hub could not check that token".into(),
+            ))
+        }
+        None => {}
+    }
+    let owner = match (caller.identity_id.as_deref(), caller.device_id.as_deref()) {
+        (Some(person), _) | (None, Some(person)) => person.to_string(),
+        (None, None) if caller.is_admin => {
+            return Err(ConversationError::Invalid(
+                "the hub's admin token is no one's: read a conversation with the token \
+                 its chat uses"
+                    .into(),
+            ))
+        }
+        (None, None) => return Err(ConversationError::Unauthorized),
+    };
+    if !caller.has_scope(crate::jwt::SCOPE_SESSIONS) {
+        return Err(ConversationError::Forbidden(
+            "this token may not read conversations".into(),
+        ));
+    }
+    if let Some(id) = caller.identity_id.as_deref() {
+        if crate::standing::suspended(state.identity_store.as_ref(), id).is_some() {
+            return Err(ConversationError::Forbidden(
+                "this person is suspended".into(),
+            ));
+        }
+    }
+    Ok(owner)
+}
+
 /// Reads a person's Desk conversations for the person a request carries: a
 /// paired device (or a signed-in person) reads their own. The gateway's
 /// admin token names no person, so it reads none.
@@ -898,41 +940,10 @@ impl HubConversations {
         headers: &HeaderMap,
         token: Option<&str>,
     ) -> Result<String, ConversationError> {
-        let state = &self.0;
-        let caller = resolve_caller_context(state, headers, token).await;
-        match caller.auth_failure {
-            Some(AuthFailure::InvalidCredentials) => return Err(ConversationError::Unauthorized),
-            Some(AuthFailure::StoreError) => {
-                return Err(ConversationError::Unavailable(
-                    "the hub could not check that token".into(),
-                ))
-            }
-            None => {}
-        }
-        let owner = match (caller.identity_id.as_deref(), caller.device_id.as_deref()) {
-            (Some(person), _) | (None, Some(person)) => person.to_string(),
-            (None, None) if caller.is_admin => {
-                return Err(ConversationError::Invalid(
-                    "the hub's admin token is no one's: read a conversation with the token \
-                     its chat uses"
-                        .into(),
-                ))
-            }
-            (None, None) => return Err(ConversationError::Unauthorized),
-        };
-        if !caller.has_scope(crate::jwt::SCOPE_SESSIONS) {
-            return Err(ConversationError::Forbidden(
-                "this token may not read conversations".into(),
-            ));
-        }
-        if let Some(id) = caller.identity_id.as_deref() {
-            if crate::standing::suspended(state.identity_store.as_ref(), id).is_some() {
-                return Err(ConversationError::Forbidden(
-                    "this person is suspended".into(),
-                ));
-            }
-        }
-        Ok(owner)
+        desk_person(
+            &self.0,
+            &resolve_caller_context(&self.0, headers, token).await,
+        )
     }
 
     pub(crate) fn agent(
