@@ -906,9 +906,12 @@ impl BossStore for PostgresBossStore {
             stops_locked(&tx, person).await?;
         }
         tx.execute(
-            "UPDATE conversations a SET scope = a.scope || $3 \
-             WHERE a.person = $1 AND EXISTS (SELECT 1 FROM conversations b \
-                 WHERE b.person = $2 AND b.agent = a.agent AND b.scope = a.scope)",
+            "UPDATE conversations a \
+             SET scope = m.scope || $3 || substr(a.scope, length(m.scope) + 1) \
+             FROM conversations m \
+             WHERE a.person = $1 AND m.id = COALESCE(a.parent, a.id) \
+               AND EXISTS (SELECT 1 FROM conversations b \
+                 WHERE b.person = $2 AND b.agent = m.agent AND b.scope = m.scope)",
             &[&from, &to, &reassigned_channel("", tag)],
         )
         .await?;
@@ -1380,7 +1383,8 @@ impl BossStore for PostgresBossStore {
                      detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
                      waits_on = $13, due_at = $14, evidence = $15, done_at = $16, \
                      updated_at = now() \
-                 WHERE id = $1 AND conversation = $2 RETURNING *",
+                 WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $17 \
+                 RETURNING *",
                 &[
                     &item.id,
                     &item.conversation,
@@ -1398,6 +1402,7 @@ impl BossStore for PostgresBossStore {
                     &item.due_at,
                     &item.evidence,
                     &item.done_at,
+                    &item.held_by,
                 ],
                 item_of,
             )

@@ -637,6 +637,9 @@ impl CrewHub {
                 .map_err(Self::item_err)?;
         }
         self.show_asks().await;
+        if !classic {
+            self.asked_in_turn(opened.item().id).await;
+        }
         let tz = self.desk.timezone();
         match opened {
             Opened::New(i) => {
@@ -1601,6 +1604,7 @@ impl CrewHub {
         let untold = match self
             .notice_conversing(
                 &closed.boss,
+                Some(closed.id),
                 closed.session.map(|s| format!("session:{s}")),
                 format!("item:{}:{how}", closed.id),
                 text,

@@ -224,6 +224,10 @@ impl Hands for RemoteHands {
         }
     }
 
+    /// A group's conversation for a Desk elsewhere keeps its work in one
+    /// conversation: that Desk shows it as one.
+    async fn spread(&self, _: &Conversation) {}
+
     async fn compact(&self, c: &Conversation) {
         hands::compact_idle(self.session(c), c).await;
     }

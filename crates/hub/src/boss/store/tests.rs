@@ -2224,6 +2224,7 @@ pub(super) async fn children(store: &dyn BossStore) {
 
 pub(super) async fn families(store: &dyn BossStore) {
     let person = unique("kingsley");
+    let to = unique("sam");
     let main = conversation(store, &person, "main").await;
     let channel = store
         .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-1")
@@ -2242,6 +2243,17 @@ pub(super) async fn families(store: &dyn BossStore) {
     assert!(
         owing(store, &[main.id, channel.id]).await.is_empty(),
         "a child's roundup is its main's"
+    );
+
+    conversation(store, &to, "main").await;
+    store.reassign_person(&person, &to, "t1").await.unwrap();
+    let main = store.conversation(main.id).await.unwrap().unwrap();
+    let moved = store.conversation(channel.id).await.unwrap().unwrap();
+    assert_eq!(main.key.scope, reassigned_channel("main", "t1"));
+    assert_eq!(
+        (moved.key.person.as_str(), moved.key.family()),
+        (to.as_str(), main.key.scope.as_str()),
+        "a child stays in its main's family"
     );
 }
 
@@ -2315,6 +2327,7 @@ pub(super) async fn charges(store: &dyn BossStore) {
         store
             .save_item(&WorkItem {
                 title: "Billing export v2".into(),
+                held_by: Some(channel.id),
                 ..goal.clone()
             })
             .await
@@ -2326,6 +2339,11 @@ pub(super) async fn charges(store: &dyn BossStore) {
         held_by(store, goal.id).await,
         Some(channel.id),
         "a save never moves who acts on it"
+    );
+    assert_eq!(
+        store.save_item(&goal).await.unwrap(),
+        None,
+        "nor goes through once another conversation took it meanwhile"
     );
 
     let ask = store

@@ -544,8 +544,8 @@ async fn asked(store: &dyn BossStore, c: &Conversation, id: &str, words: &str) -
         .unwrap();
     let given = store.pending(c.id, 40).await.unwrap();
     let given: Vec<Notice> = given.into_iter().filter(|n| n.seq == seq).collect();
-    asks::track(store, &given).await.unwrap();
-    asks::track(store, &given).await.unwrap();
+    asks::track(store, c, &given).await.unwrap();
+    asks::track(store, c, &given).await.unwrap();
     store
         .item(asks::ask_id(c.id, &format!("dm:{id}")))
         .await
@@ -684,7 +684,7 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
         )
         .await
         .unwrap();
-    asks::answered(store.as_ref(), c.id, "dm:m2", "Reacted 👍")
+    asks::answered(store.as_ref(), &c, "dm:m2", "Reacted 👍")
         .await
         .unwrap();
     assert!(
@@ -756,7 +756,7 @@ pub(super) async fn an_ask_is_closed_only_when_the_boss_says_it_is_done(store: A
         .person_words(c.id, Utc::now() - Duration::hours(1))
         .await
         .unwrap();
-    asks::track(store.as_ref(), &given).await.unwrap();
+    asks::track(store.as_ref(), &c, &given).await.unwrap();
     let ask = |id: &str| asks::ask_id(c.id, &format!("dm:{id}"));
     let sweep = store.item(ask("m3")).await.unwrap().unwrap();
     store
@@ -1279,6 +1279,38 @@ fn a_due_notice_is_one_per_item_and_time() {
         due_notice(&check, at).text.contains("<<<OWN_DATA_"),
         "its item is fenced as the boss's own data"
     );
+}
+
+#[tokio::test]
+async fn a_save_lost_to_another_conversation_names_who_took_it() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let main = conversation(store.as_ref()).await;
+    let goal = store
+        .add_item(&item(main.id, "Billing export", None, 0))
+        .await
+        .unwrap();
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-2")
+        .await
+        .unwrap();
+    assert!(store.hand(goal.id, thread.id).await.unwrap());
+    let read = store.item(goal.id).await.unwrap().unwrap();
+    assert!(store.hand(goal.id, channel.id).await.unwrap());
+
+    assert_eq!(store.save_item(&read).await.unwrap(), None);
+    let tool = WorkTool::new(Arc::clone(&store), "desk");
+    assert_eq!(
+        tool.unsaved(&thread, &read).await,
+        "Not changed: #Billing export acts on “Billing export”; tell it there."
+    );
+    assert!(tool
+        .unsaved(&main, &read)
+        .await
+        .starts_with("“Billing export” changed meanwhile"));
 }
 
 mod memory {

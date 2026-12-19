@@ -2144,6 +2144,7 @@ impl CrewHub {
         Ok(Performed {
             said: with_notes(said, &notes),
             line: done.line.map(|(id, _)| id),
+            started: done.started,
         })
     }
 
@@ -3720,11 +3721,17 @@ impl CrewHub {
 pub(crate) struct Performed {
     pub said: String,
     pub line: Option<Uuid>,
+    /// The session it started.
+    pub started: Option<Uuid>,
 }
 
 impl Performed {
     fn said(said: String) -> Self {
-        Self { said, line: None }
+        Self {
+            said,
+            line: None,
+            started: None,
+        }
     }
 }
 
