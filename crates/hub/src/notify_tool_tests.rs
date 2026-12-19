@@ -681,16 +681,18 @@ async fn promising_and_telling_in_a_loop_stays_within_the_hourly_limit() {
         })
     };
     for n in 0..per_hour {
-        let key = promises::key(promised(
-            &fx.send("ann", check(format!("Round {n}"))).await,
-        ));
+        let key = promises::key(promised(&fx.send("ann", check(format!("Round {n}"))).await));
         let told = fx.send("ann", json!({ "title": "true", "key": key })).await;
         assert_eq!(status(&told).0, "delivered", "its ending is exempt");
     }
     assert_eq!(fx.notifications("ann").len(), per_hour);
     let over = fx.send("ann", check("One more".into())).await;
     assert!(
-        !over.success && over.error.as_deref().is_some_and(|e| e.contains("hourly limit")),
+        !over.success
+            && over
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("hourly limit")),
         "{:?}",
         over.error
     );

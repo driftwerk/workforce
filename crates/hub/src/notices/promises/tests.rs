@@ -324,7 +324,13 @@ async fn making_a_promise_counts_toward_the_hourly_limit_and_its_ending_passes_i
         );
         assert_eq!(ending.held, None, "a promise's own ending still pops up");
         store
-            .end_promise(first.id, PromiseState::Told, "shipped", Some(ending.id), Utc::now())
+            .end_promise(
+                first.id,
+                PromiseState::Told,
+                "shipped",
+                Some(ending.id),
+                Utc::now(),
+            )
             .await
             .unwrap();
         let roomier = Limits {
@@ -1060,7 +1066,11 @@ async fn the_boss_sees_its_open_promises_a_line_each_main_all_and_a_child_its_ow
         to_child.contains(&in_child.id.to_string()) && !to_child.contains(&in_main.id.to_string()),
         "{to_child}"
     );
-    assert_eq!(given(child("row-8")).await, None, "nothing waits: nothing said");
+    assert_eq!(
+        given(child("row-8")).await,
+        None,
+        "nothing waits: nothing said"
+    );
     assert_eq!(
         crate::boss::runner::promised(None, &main, chrono_tz::UTC).await,
         None,
@@ -1073,8 +1083,17 @@ async fn the_boss_is_told_when_older_promises_wait_beyond_those_it_sees() {
     let hub = Hub::memory().await;
     let agent = hub.service.agent_id.as_str().to_string();
     for n in 0..=MAX_WAITING {
-        let older = new(&agent, &format!("Merged {n}"), prs(&[u64::try_from(n).unwrap()]));
-        made(hub.store.make(&older, MAX_WAITING + 1, ROOMY).await.unwrap());
+        let older = new(
+            &agent,
+            &format!("Merged {n}"),
+            prs(&[u64::try_from(n).unwrap()]),
+        );
+        made(
+            hub.store
+                .make(&older, MAX_WAITING + 1, ROOMY)
+                .await
+                .unwrap(),
+        );
     }
     let lines = open_lines(hub.store.as_ref(), &agent, OWNER, None, chrono_tz::UTC)
         .await
