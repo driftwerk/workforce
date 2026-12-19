@@ -18,9 +18,8 @@ use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use workforce_agent::runner::{ProgressEvent, RunResult, StreamDiscardReason, ToolInvocation};
 use workforce_agent::security::monitor::keeps_its_own;
-use workforce_common::channels::desk::{DeliveryKind, DeskMark, Weight};
+use workforce_common::channels::desk::{dm_thread_channel, DeliveryKind, DeskMark, Weight};
 use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage};
-use workforce_core::desk::dm_thread_channel;
 
 use super::store::{Notice, NoticeKind};
 use crate::desk_crew::conversing::{route, Call};
@@ -499,11 +498,10 @@ fn words(text: &str) -> String {
 /// saved last in `session` as a working note, as its told answer instead
 /// when they answer the person: one row, never a note beside it. Words
 /// answering them in a thread of the DM that isn't `session` stay a note
-/// here, told in it. A
-/// note it stays is weighed ([`note_weight`]). What it said between its
-/// calls that answers them is kept before them as its told answers, for
-/// its runner to tell them (in a thread, told there alone); the last word
-/// told them notifies them, never each.
+/// here, told in it. A note it stays is weighed ([`note_weight`]). What it
+/// said between its calls that answers them is kept before them as its
+/// told answers, for its runner to tell them (in a thread, told there
+/// alone); the last word told them notifies them, never each.
 pub(crate) fn keep(session: &mut Session, result: &RunResult) {
     let Some(turn) = super::hands::boss_turn() else {
         return;

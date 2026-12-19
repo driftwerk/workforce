@@ -743,7 +743,7 @@ impl Drop for Own {
 /// person sees the conversation. Unrun when `c` was paused before it went
 /// live: a stop made since finds it live, to cut it, or this sees it. A
 /// child's session is marked its boss conversation first, as one opened
-/// before children's were is not.
+/// before children were marked isn't.
 async fn attempt(
     turns: &Turns,
     service: &Arc<AgentService>,
