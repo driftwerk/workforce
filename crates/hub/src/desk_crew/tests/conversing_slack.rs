@@ -912,6 +912,7 @@ async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
         );
         assert_eq!(sent[sent.len() - 1].1.as_deref(), Some(ts.as_str()));
 
+        let before = s.store.now().await.unwrap();
         let wrote = Change::Wrote {
             text: "Semicolons for DE.",
             files: &*NO_FILES,
@@ -929,12 +930,11 @@ async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
         )
         .await;
         assert_eq!(heard, Some(Ok(())));
-        let given = s.store.pending(channel.id, 10).await.unwrap();
+        let given = s.store.person_words(channel.id, before).await.unwrap();
         assert!(
             given
                 .iter()
-                .any(|n| n.notice.kind == crate::boss::store::NoticeKind::Person
-                    && n.notice.text.contains("Semicolons for DE.")),
+                .any(|n| n.notice.text.contains("Semicolons for DE.")),
             "{given:?}"
         );
     })
