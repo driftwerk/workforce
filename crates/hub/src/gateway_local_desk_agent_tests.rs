@@ -1,7 +1,9 @@
 //! Desk's local agent as Desk's helper makes it: written to the config with
 //! no owner, then given the computer's owner through the admin token. The
 //! owner's paired Desk, never admin, reaches it through every per-agent
-//! route only once it is theirs; another person's device never does.
+//! route only once it is theirs; another person's device never does. Its
+//! switch follows the roster instead: every device it is listed to sees it,
+//! and only its owner flips it.
 
 use std::sync::Arc;
 
@@ -19,10 +21,9 @@ const DESK: &str = "desk";
 
 /// The gateway's per-agent routes Desk calls by its paired device, each
 /// gated on the caller reaching the agent.
-const GATED: [&str; 13] = [
+const GATED: [&str; 12] = [
     "/api/agents/desk",
     "/api/agents/desk/reminders",
-    "/api/agents/desk/sentinel-asks",
     "/api/agents/desk/tools",
     "/api/agents/desk/stats",
     "/api/agents/desk/heartbeat",
@@ -154,11 +155,7 @@ async fn the_owners_desk_reaches_desks_local_agent_once_it_is_theirs() {
 
     let reached = answers(&state, &mine).await;
     assert_eq!(not_found(&reached), Vec::<&str>::new(), "{reached:?}");
-    for route in [
-        "/api/agents/desk",
-        "/api/agents/desk/reminders",
-        "/api/agents/desk/sentinel-asks",
-    ] {
+    for route in ["/api/agents/desk", "/api/agents/desk/reminders"] {
         assert!(
             reached.contains(&(route, StatusCode::OK)),
             "{route}: {reached:?}"
@@ -167,4 +164,52 @@ async fn the_owners_desk_reaches_desks_local_agent_once_it_is_theirs() {
 
     // Another person's device still can't tell the agent is there.
     assert_eq!(not_found(&answers(&state, &theirs).await), GATED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_device_desks_local_agent_is_listed_to_sees_its_switch_and_its_owner_alone_flips_it()
+{
+    const SWITCH: &str = "/api/agents/desk/sentinel-asks";
+    let (state, owner, [mine, theirs]) = desk_hub().await;
+    let risky = || Some(json!({"asks": "risky"}));
+
+    for token in [&mine, &theirs] {
+        assert_eq!(
+            ask(&state, "GET", SWITCH, token, None).await,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        ask(&state, "PUT", SWITCH, &theirs, risky()).await,
+        StatusCode::FORBIDDEN
+    );
+    let given = json!({"owner_id": owner, "owner_type": "user"});
+    assert_eq!(
+        ask(
+            &state,
+            "PATCH",
+            "/api/agents/desk",
+            "gateway-token",
+            Some(given)
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        ask(&state, "PUT", SWITCH, &theirs, risky()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ask(&state, "GET", &format!("{SWITCH}/ran"), &theirs, None).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ask(&state, "PUT", SWITCH, &mine, risky()).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        ask(&state, "GET", &format!("{SWITCH}/ran"), &mine, None).await,
+        StatusCode::OK
+    );
 }
