@@ -563,6 +563,21 @@ impl Why {
         )
     }
 
+    /// Whether it still asks an agent that acts on its own (`[sentinel]
+    /// asks = "dangerous"`): the computer's own security (N5), the books
+    /// (N3), a delete it can't tell until it runs, a page that tried to steer
+    /// it, and a sign-in (N6). Everything else runs, recorded.
+    pub fn kept_on_its_own(self) -> bool {
+        matches!(
+            self,
+            Self::System
+                | Self::ChangesTheBooks(_)
+                | Self::ForGood
+                | Self::HostilePage
+                | Self::SignIn
+        )
+    }
+
     /// Whether an ask is refused, not run, where nobody can be asked.
     pub fn never_unattended(self) -> bool {
         matches!(
