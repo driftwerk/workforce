@@ -1174,6 +1174,8 @@ impl BossStore for PostgresBossStore {
                  WHERE c.since < $1 AND NOT EXISTS (SELECT 1 FROM work_items w \
                      WHERE w.conversation = c.root AND w.holder = 'session:' || c.session \
                        AND w.state NOT IN ('done', 'dropped')) \
+                   AND NOT EXISTS (SELECT 1 FROM sessions_seen s \
+                     WHERE s.session::text = c.session AND s.holds_until >= now()) \
                  ORDER BY c.since LIMIT $2)",
         ] {
             loop {

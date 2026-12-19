@@ -2496,6 +2496,15 @@ pub(super) async fn charges(store: &dyn BossStore) {
 
     let asked = crate::boss::channels::ask_key(Uuid::new_v4());
     store.charge(&asked, channel.id, main.id).await.unwrap();
+    let running = Uuid::new_v4();
+    store
+        .charge(&running.to_string(), channel.id, main.id)
+        .await
+        .unwrap();
+    store
+        .seen_running(&[running], "hub-a", Duration::from_secs(600))
+        .await
+        .unwrap();
     let later = store.now().await.unwrap() + minutes(1);
     store.prune(later).await.unwrap();
     assert!(
@@ -2510,6 +2519,14 @@ pub(super) async fn charges(store: &dyn BossStore) {
         store.charged_to(&asked).await.unwrap(),
         None,
         "an old ask is let go"
+    );
+    assert!(
+        store
+            .charged_to(&running.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "a session a hub sees running stays charged"
     );
     store
         .save_item(&WorkItem {

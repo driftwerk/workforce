@@ -962,15 +962,24 @@ impl BossStore for MemoryBossStore {
             h.roundup.is_none_or(|r| roundups.contains(&r))
                 && h.settled_at.is_none_or(|at| at >= before)
         });
-        let Rows { charges, items, .. } = &mut *rows;
+        let now = Utc::now();
+        let Rows {
+            charges,
+            items,
+            seen,
+            ..
+        } = &mut *rows;
         let charged = charges.len();
         charges.retain(|session, c| {
-            c.since >= before
-                || items.values().any(|i| {
-                    i.conversation == c.root
-                        && i.state.is_open()
-                        && matches!(i.holder, Holder::Session(s) if s.to_string() == *session)
-                })
+            let running = seen
+                .iter()
+                .any(|((s, _), until)| *until >= now && s.to_string() == *session);
+            let holding = items.values().any(|i| {
+                i.conversation == c.root
+                    && i.state.is_open()
+                    && matches!(i.holder, Holder::Session(s) if s.to_string() == *session)
+            });
+            c.since >= before || running || holding
         });
         let pruned = charged - charges.len();
         let left = rows.inbox.len() + rows.watches.len() + rows.roundups.len() + rows.held.len();
