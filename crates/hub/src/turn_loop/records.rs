@@ -134,25 +134,68 @@ pub(crate) fn record_task_telemetry_from_result(
     }
 }
 
-/// Pick the runner's `max_rounds` for one call.
-///
-/// Priority: explicit per-call override > runtime active override > config default.
-/// Scheduled jobs pass `override_` to cap background work that would otherwise
-/// inherit the agent's general (large) round budget.
-pub(crate) fn resolve_max_rounds(override_: Option<u32>, active: Option<u32>, default: u32) -> u32 {
-    override_.or(active).unwrap_or(default)
+/// Where a turn's round cap came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoundCapSource {
+    /// The caller's own cap for this one call (a scheduled job, a step).
+    Call,
+    /// The agent's runtime override (`system.set_max_rounds`).
+    Runtime,
+    /// `[llm] interactive_max_rounds`, for a person waiting on the turn.
+    Interactive,
+    /// `[llm] max_rounds`.
+    MaxRounds,
 }
 
-/// The origin-selected round-budget default fed to [`resolve_max_rounds`]:
-/// automated turns ([`is_automated_source`]) keep the full `max_rounds`
-/// budget, while a human waiting in a conversation gets the tighter
-/// `interactive_max_rounds` (the wind-down invites them to say "continue").
-/// Explicit per-call and vault overrides still win.
-pub(crate) fn origin_default_max_rounds(user: &str, llm: &LlmConfig) -> u32 {
-    if is_automated_source(user) {
-        llm.max_rounds
-    } else {
-        llm.interactive_max_rounds
+impl RoundCapSource {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Runtime => "runtime",
+            Self::Interactive => "llm.interactive_max_rounds",
+            Self::MaxRounds => "llm.max_rounds",
+        }
+    }
+}
+
+/// The runner's `max_rounds` for one turn, and where it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RoundCap {
+    pub rounds: u32,
+    pub source: RoundCapSource,
+}
+
+impl RoundCap {
+    /// The cap a turn `user` takes runs with. Priority: the call's own
+    /// override, the runtime override, then the agent's configured rounds: a
+    /// person's turn takes `interactive_max_rounds` only where it is set, so
+    /// an agent's `max_rounds` reaches its people as well as its jobs.
+    pub(crate) fn of(call: Option<u32>, runtime: Option<u32>, user: &str, llm: &LlmConfig) -> Self {
+        let configured = || match llm
+            .interactive_max_rounds
+            .filter(|_| !is_automated_source(user))
+        {
+            Some(rounds) => Self::from(rounds, RoundCapSource::Interactive),
+            None => Self::from(llm.max_rounds, RoundCapSource::MaxRounds),
+        };
+        call.map(|rounds| Self::from(rounds, RoundCapSource::Call))
+            .or_else(|| runtime.map(|rounds| Self::from(rounds, RoundCapSource::Runtime)))
+            .unwrap_or_else(configured)
+    }
+
+    const fn from(rounds: u32, source: RoundCapSource) -> Self {
+        Self { rounds, source }
+    }
+
+    /// Say in the log the cap `agent`'s turn runs with.
+    pub(crate) fn logged(self, agent: &str) -> u32 {
+        tracing::info!(
+            agent,
+            max_rounds = self.rounds,
+            source = self.source.as_str(),
+            "Round cap for this turn"
+        );
+        self.rounds
     }
 }
 

@@ -7445,7 +7445,7 @@ pub async fn annotate_stopped_session(
 /// Scans the trailing run of system messages rather than just the last one: a
 /// full handover appends the directive *and* the work record, so the directive
 /// is not what ends the transcript.
-fn already_handed_over(session: &workforce_common::session::Session) -> bool {
+pub(crate) fn already_handed_over(session: &workforce_common::session::Session) -> bool {
     session
         .messages
         .iter()
@@ -11967,7 +11967,11 @@ fn resume_verdict(
     if already_handed_over(session) {
         return ResumeVerdict::Stopped;
     }
-    match turn_answered(session, turn) {
+    // A pass's working note follows the question, but the request carries
+    // on: the pass after it is what a restart cut.
+    let answered = turn_answered(session, turn)
+        .map(|answered| answered && !crate::turn_loop::carry_on::pass_due(session));
+    match answered {
         Some(true) => ResumeVerdict::Clear("turn already answered"),
         None => ResumeVerdict::Clear("turn start unknown"),
         Some(false) => match delivery_for(session) {
@@ -12241,7 +12245,7 @@ fn save_answer(
 }
 
 /// Hand a resumed turn's answer, or its apology, to where it goes.
-async fn deliver_resumed(
+pub(crate) async fn deliver_resumed(
     svc: &crate::serve::AgentService,
     delivery: &ResumeDelivery,
     surfaces: &[Arc<dyn ChannelSurface>],
@@ -13035,6 +13039,27 @@ mod resume_tests {
         // work the conversation has already moved past.
         let session = session_with(&["user", "user", "assistant"]);
         assert_eq!(turn_answered(&session, &turn_for(&session, 0)), Some(true));
+    }
+
+    #[test]
+    fn a_pass_whose_working_note_followed_its_question_is_run_again() {
+        let mut session = session_with(&["user", "assistant"]);
+        let mut carrying = crate::turn_loop::carry_on::Carrying::asked(
+            Some(session.messages[0].id.as_str()),
+            Utc::now(),
+        );
+        carrying.kept(&mut session);
+        assert!(matches!(
+            resume_verdict(&session, &turn_for(&session, 0)),
+            ResumeVerdict::Clear("turn already answered")
+        ));
+        carrying.passes = 1;
+        carrying.due = true;
+        carrying.kept(&mut session);
+        assert!(matches!(
+            resume_verdict(&session, &turn_for(&session, 0)),
+            ResumeVerdict::Run(_)
+        ));
     }
 
     #[test]

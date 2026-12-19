@@ -2434,14 +2434,13 @@ impl Scheduler {
                 let capped = caps.enabled && on_plan.is_some();
                 let max_rounds = match capped && caps.run_max_rounds > 0 {
                     true => Some(
-                        crate::turn_loop::records::resolve_max_rounds(
+                        crate::turn_loop::records::RoundCap::of(
                             *max_rounds,
                             *service.active_max_rounds.read(),
-                            crate::turn_loop::records::origin_default_max_rounds(
-                                "scheduler",
-                                &service.effective_llm,
-                            ),
+                            "scheduler",
+                            &service.effective_llm,
                         )
+                        .rounds
                         .min(caps.run_max_rounds),
                     ),
                     false => *max_rounds,
