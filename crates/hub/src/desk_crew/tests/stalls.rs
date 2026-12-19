@@ -1200,13 +1200,16 @@ pub(super) async fn looked_until_woken(d: &Desk, llm: &wiremock::MockServer, wha
 
 /// The line saying `what` that woke each of the boss's turns woken by one:
 /// in the message its first model call ends on, past the context Desk
-/// gives every turn.
+/// gives every turn. The follow-through check, which reads a turn's
+/// request back, is no turn of its own.
 pub(super) async fn woken_by(llm: &wiremock::MockServer, what: &str) -> Vec<String> {
+    let checked = &crate::commitments::LEFT_UNDONE_SYSTEM[..48];
     llm.received_requests()
         .await
         .unwrap_or_default()
         .iter()
         .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+        .filter(|b| !b.to_string().contains(checked))
         .filter_map(|b| {
             let newest = b["messages"]
                 .as_array()?

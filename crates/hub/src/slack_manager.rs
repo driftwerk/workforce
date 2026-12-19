@@ -7445,7 +7445,7 @@ pub async fn annotate_stopped_session(
 /// Scans the trailing run of system messages rather than just the last one: a
 /// full handover appends the directive *and* the work record, so the directive
 /// is not what ends the transcript.
-fn already_handed_over(session: &workforce_common::session::Session) -> bool {
+pub(crate) fn already_handed_over(session: &workforce_common::session::Session) -> bool {
     session
         .messages
         .iter()
@@ -11862,10 +11862,18 @@ pub fn session_surfaces(
     surfaces: &WorkspaceSurfaces,
     session: &workforce_common::session::Session,
 ) -> Vec<Arc<dyn ChannelSurface>> {
+    slack_workspace(session)
+        .and_then(|workspace| surfaces.get(workspace).cloned())
+        .into_iter()
+        .collect()
+}
+
+/// The Slack workspace `session` is in, from its key (`slack:{workspace}:…`).
+pub(crate) fn slack_workspace(session: &workforce_common::session::Session) -> Option<&str> {
     let mut parts = session.channel.split(':');
     match (parts.next(), parts.next()) {
-        (Some("slack"), Some(workspace)) => surfaces.get(workspace).cloned().into_iter().collect(),
-        _ => Vec::new(),
+        (Some("slack"), Some(workspace)) => Some(workspace),
+        _ => None,
     }
 }
 
@@ -11940,6 +11948,9 @@ enum ResumeVerdict {
     Stopped,
     /// A `/cc` thread, whose interrupted round its own service settles.
     ClaudeChat,
+    /// A person's request whose pass handed over and whose next pass is
+    /// due: carried on as a pass, not re-run as a turn a restart cut.
+    CarryOn,
 }
 
 fn resume_verdict(
@@ -11967,7 +11978,13 @@ fn resume_verdict(
     if already_handed_over(session) {
         return ResumeVerdict::Stopped;
     }
-    match turn_answered(session, turn) {
+    // A pass's working note follows the question, but the request carries
+    // on: its next pass is what is left to run.
+    let answered = turn_answered(session, turn);
+    if answered == Some(true) && crate::turn_loop::carry_on::pass_due(session) {
+        return ResumeVerdict::CarryOn;
+    }
+    match answered {
         Some(true) => ResumeVerdict::Clear("turn already answered"),
         None => ResumeVerdict::Clear("turn start unknown"),
         Some(false) => match delivery_for(session) {
@@ -12203,10 +12220,36 @@ async fn resume_in_session(
         }
         Err(e) => return Err(e),
     };
-    let conducted = crate::live_turns::conduct(&mut live, svc, progress, |mut rx| async move {
-        while rx.recv().await.is_some() {}
-    })
-    .await;
+    // Shown on Desk as it runs, as a boss's turn is: the person never wrote
+    // it, but it is their request still working.
+    let session_id = progress.session_id.clone();
+    let broadcast = crate::session_push::installed().map_or_else(
+        || tokio::sync::broadcast::channel(1).0,
+        |push| push.broadcast().clone(),
+    );
+    let shown = crate::live_turns::Shown::of(&broadcast, svc, &session_id);
+    shown
+        .say(&session_id, workforce_nats::chat::ChatProgress::Typing)
+        .await;
+    let alive = shown.alive(&session_id, || None);
+    let conducted =
+        crate::live_turns::conduct(&mut live, svc, progress, shown.forward(&session_id)).await;
+    drop(alive);
+    let reply_id = matches!(
+        conducted.ending,
+        crate::hub_core::live_turns::Ending::Finished(Ok(_))
+    )
+    .then(|| svc.sessions.get(&session_id).ok().flatten())
+    .flatten()
+    .and_then(|session| {
+        session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == workforce_common::session::MessageRole::Assistant)
+            .map(|m| m.id.clone())
+    });
+    shown.close(&session_id, &conducted, svc, reply_id).await;
     match conducted.ending {
         crate::hub_core::live_turns::Ending::Finished(result) => Ok(result?.response),
         crate::hub_core::live_turns::Ending::Stopped => {
@@ -12241,7 +12284,7 @@ fn save_answer(
 }
 
 /// Hand a resumed turn's answer, or its apology, to where it goes.
-async fn deliver_resumed(
+pub(crate) async fn deliver_resumed(
     svc: &crate::serve::AgentService,
     delivery: &ResumeDelivery,
     surfaces: &[Arc<dyn ChannelSurface>],
@@ -12404,6 +12447,17 @@ pub async fn resume_interrupted_tasks(
                             info!(session_id = %session_id, "Resume skipped: turn stopped by the user");
                             return Attempt::Done(());
                         }
+                        ResumeVerdict::CarryOn => {
+                            drop(permit);
+                            info!(session_id = %session_id, "Resume carries a person's request on");
+                            crate::turn_loop::carry_on::carry_on(
+                                Arc::clone(svc),
+                                session_id.to_string(),
+                                turn.principal.clone(),
+                            )
+                            .await;
+                            return Attempt::Done(());
+                        }
                         ResumeVerdict::Run(delivery) => delivery,
                     };
                     let result =
@@ -12423,6 +12477,9 @@ pub async fn resume_interrupted_tasks(
                             Attempt::Done(())
                         }
                         Err(e) if held_elsewhere(&e) => Attempt::Held,
+                        // A live instance runs the request's pass: tried
+                        // again until it is done, or its taker dies.
+                        Err(e) if crate::turn_loop::carry_on::taken_elsewhere(&e) => Attempt::Held,
                         Err(e) if stopped_by_person(&e) => {
                             info!(session_id = %session_id, "Resumed turn stopped by the user");
                             Attempt::Done(())
@@ -13035,6 +13092,34 @@ mod resume_tests {
         // work the conversation has already moved past.
         let session = session_with(&["user", "user", "assistant"]);
         assert_eq!(turn_answered(&session, &turn_for(&session, 0)), Some(true));
+    }
+
+    #[test]
+    fn a_due_pass_whose_working_note_followed_its_question_is_carried_on() {
+        let mut session = session_with(&["user", "assistant"]);
+        let mut carrying = crate::turn_loop::carry_on::Carrying::asked(Utc::now());
+        carrying.kept(&mut session);
+        assert!(matches!(
+            resume_verdict(&session, &turn_for(&session, 0)),
+            ResumeVerdict::Clear("turn already answered")
+        ));
+        carrying.passes = 1;
+        carrying.due = true;
+        carrying.kept(&mut session);
+        assert_eq!(
+            resume_verdict(&session, &turn_for(&session, 0)),
+            ResumeVerdict::CarryOn,
+            "carried on as its next pass, never told a restart cut it"
+        );
+        let mut cut = session_with(&["user", "assistant", "user"]);
+        carrying.kept(&mut cut);
+        assert!(
+            matches!(
+                resume_verdict(&cut, &turn_for(&cut, 2)),
+                ResumeVerdict::Run(_)
+            ),
+            "a pass a restart cut is resumed"
+        );
     }
 
     #[test]

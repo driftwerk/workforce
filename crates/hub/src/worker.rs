@@ -483,7 +483,7 @@ async fn execute_task(state: &HubState, assignment: &TaskAssignment) -> Result<T
         journal: None,
         collect: Vec::new(),
         seeds: None,
-        interactive: false,
+        at_cap: workforce_agent::carry_on::AtCap::Summarise,
         self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
         compile_gate: None,
         follow_through: None,
