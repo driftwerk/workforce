@@ -151,14 +151,14 @@ impl Round<'_> {
     ) -> Result<(RoundEnd, Seen)> {
         let cancel = self.turn.cancel.child_token();
         let (progress, watched) = mpsc::channel(64);
-        let sink = match self.pulse {
-            Some(pulse) => {
-                pulse.round();
-                Some(pulse.tap(self.turn.progress.clone()))
-            }
-            None => self.turn.progress.clone(),
-        };
-        let watcher = tokio::spawn(watch(watched, sink));
+        if let Some(pulse) = self.pulse {
+            pulse.round();
+        }
+        let watcher = tokio::spawn(watch(
+            watched,
+            self.turn.progress.clone(),
+            self.pulse.cloned(),
+        ));
         let held = pending.len();
         let (feed, intake) = match (self.turn.cli.mid_run_input(), &inbox) {
             (MidRunInput::Yes, Some(_)) => {
@@ -475,14 +475,20 @@ fn stalled_round(before: ClaudeCodeResult) -> ClaudeCodeResult {
     }
 }
 
-/// Relay a round's progress to the turn's watcher, noting whether the model
-/// answered and what it streamed.
+/// Relay a round's progress to the turn's watcher, heard by `pulse` on its
+/// way, noting whether the model answered and what it streamed. Relayed
+/// here, not through a task of its own, so all of it has reached the
+/// watcher once this ends, before what the turn says after it.
 async fn watch(
     mut events: mpsc::Receiver<ProgressEvent>,
     progress: Option<mpsc::Sender<ProgressEvent>>,
+    pulse: Option<Pulse>,
 ) -> Seen {
     let mut seen = Seen::default();
     while let Some(event) = events.recv().await {
+        if let Some(pulse) = &pulse {
+            pulse.heard(&event);
+        }
         match &event {
             ProgressEvent::LlmCall { .. } => seen.replied = true,
             ProgressEvent::StreamDelta { text } => seen.streamed.push_str(text),

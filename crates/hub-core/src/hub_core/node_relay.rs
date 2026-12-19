@@ -307,11 +307,10 @@ impl NodeRelay {
     /// A subscription to `subject` the server has registered, within
     /// [`ACCEPT_TIMEOUT`]: a bus that doesn't answer holds up nothing.
     async fn subscribed(&self, subject: String) -> Result<async_nats::Subscriber> {
-        tokio::time::timeout(ACCEPT_TIMEOUT, async {
-            let sub = self.nats.subscribe(subject).await?;
-            self.nats.flush().await?;
-            Ok::<_, eyre::Report>(sub)
-        })
+        tokio::time::timeout(
+            ACCEPT_TIMEOUT,
+            workforce_nats::client::subscribed(&self.nats, subject),
+        )
         .await
         .map_err(|_| eyre::eyre!("the bus did not answer in time"))?
     }
