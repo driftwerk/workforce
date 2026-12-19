@@ -1982,8 +1982,16 @@ async fn at_act_fully_a_conversation_boss_hears_its_sessions_questions_and_no_ca
         .await;
         assert_eq!(asked.about, Some(format!("session:{}", s.id)));
         assert!(!crew.judges_turn_ends_itself(&d.view(s.id).unwrap()));
-        // Past the person's gap, and the crew's sweeps after it.
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        // Its conversation never answers (stopped, busy or failing): past
+        // the person's gap and the bound, the question is theirs, and no
+        // call of its own beside the conversation answered it meanwhile.
+        let swept = crew.conversation_notices().unwrap();
+        let [given] = eventually("the unanswered question to be the person's", async || {
+            swept.sweep().await;
+            <[_; 1]>::try_from(waits(&d).await).ok()
+        })
+        .await;
+        assert_eq!(given.session, Some(s.id));
         assert!(
             calls_about(&llm, "Merge it now?").await.is_empty(),
             "no call of its own beside the conversation"

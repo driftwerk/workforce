@@ -16,6 +16,7 @@ use uuid::Uuid;
 use workforce_agent::runner::CURRENT_SESSION_ID;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 use workforce_core::scope::Scope;
+use workforce_desk::crew::Turn;
 
 use super::store::{BossStore, Conversation};
 use super::work::WorkTool;
@@ -102,8 +103,11 @@ impl BossTool {
                 let hands = super::hands::HubHands::new(&crew, bosses.clone());
                 super::updates::said(bosses, &hands, &c, &input).await
             }
-            Call::Read(tool, input) | Call::Own(tool, input) => {
-                crew.crew_call(&self.agent, &self.scope, tool, input).await
+            Call::Read(tool, input) => crew.crew_read(&self.agent, &self.scope, tool, input).await,
+            Call::Own(tool, input) => {
+                let (_, turn) = self.turn().await?;
+                crew.crew_call(&self.agent, &self.scope, tool, input, turn)
+                    .await
             }
             Call::Sessions { logins } => crew.crew_sessions(&self.agent, &self.scope, logins).await,
             Call::Tell {
@@ -132,16 +136,22 @@ impl BossTool {
                 // Read first: the person's words given after this are newer
                 // than what the boss decided on.
                 let since = self.store.now().await.map_err(unread)?;
-                let c = self.conversation().await?;
-                let b = b.in_turn(
-                    super::channels::turn_of(self.store.as_ref(), &c)
-                        .await
-                        .map_err(unread)?,
-                );
+                let (c, turn) = self.turn().await?;
+                let b = b.in_turn(turn);
                 crew.act_conversing(self.store.as_ref(), &c, since, &b, tool, &input)
                     .await
             }
         }
+    }
+
+    /// The conversation whose turn this is, and which of the boss's turns
+    /// it is.
+    async fn turn(&self) -> Result<(Conversation, Turn), String> {
+        let c = self.conversation().await?;
+        let turn = super::channels::turn_of(self.store.as_ref(), &c)
+            .await
+            .map_err(unread)?;
+        Ok((c, turn))
     }
 
     /// The conversation whose turn this is, when it is this boss's over

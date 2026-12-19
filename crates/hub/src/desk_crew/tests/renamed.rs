@@ -138,7 +138,19 @@ async fn a_renamed_boss_answers_directs_checks_in_and_acts_fully_as_kat() {
             )
             .await
             .unwrap();
-        assert_eq!((answered["answer"].as_str(), answered["from"].as_str()), (Some("5433"), Some("Kat")));
+        assert_eq!(answered["answer"], "5433", "{answered}");
+        assert!(
+            answered["from"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("Kat, the person's overseer on Desk (")),
+            "{answered}"
+        );
+        assert!(
+            answered["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("approves nothing in their name")),
+            "{answered}"
+        );
 
         // It directs the session, signed Kat.
         let told = workforce_agent::tools::Tool::execute(

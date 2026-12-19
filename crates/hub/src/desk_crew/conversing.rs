@@ -113,9 +113,9 @@ impl CrewHub {
         self.level_now(b.service.agent_id.as_str(), &b.oversight).0
     }
 
-    /// One of the crew's own calls, run as it is for the boss `agent` of
-    /// `scope`: a read, or what it keeps for itself.
-    pub(crate) async fn crew_call(
+    /// One of the crew's reads, run as it is for the boss `agent` of
+    /// `scope`.
+    pub(crate) async fn crew_read(
         self: &Arc<Self>,
         agent: &str,
         scope: &Scope,
@@ -123,6 +123,21 @@ impl CrewHub {
         input: Value,
     ) -> Result<Value, String> {
         CrewTool::named(self, tool, agent, scope).run(input).await
+    }
+
+    /// What the boss `agent` of `scope` keeps for itself, done as the crew
+    /// does it, in its turn `turn`.
+    pub(crate) async fn crew_call(
+        self: &Arc<Self>,
+        agent: &str,
+        scope: &Scope,
+        tool: &'static str,
+        input: Value,
+        turn: Turn,
+    ) -> Result<Value, String> {
+        CrewTool::named(self, tool, agent, scope)
+            .run_in(input, turn)
+            .await
     }
 
     /// The sessions the boss `agent` of `scope` oversees, and the person's
@@ -134,13 +149,13 @@ impl CrewHub {
         logins: bool,
     ) -> Result<Value, String> {
         let sessions = self
-            .crew_call(agent, scope, "crew.overview", json!({}))
+            .crew_read(agent, scope, "crew.overview", json!({}))
             .await?;
         Ok(match logins {
             false => sessions,
             true => json!({
                 "sessions": sessions,
-                "logins": self.crew_call(agent, scope, super::tools::LOGINS, json!({})).await?,
+                "logins": self.crew_read(agent, scope, super::tools::LOGINS, json!({})).await?,
             }),
         })
     }

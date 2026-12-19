@@ -290,8 +290,9 @@ impl CrewHub {
     }
 
     /// Whether `view`'s question is its Act fully boss's to answer itself
-    /// (now, or once the person has been quiet): then nothing else wakes the
-    /// boss for it.
+    /// (now, or once the person has been quiet): then no check-in wakes a
+    /// classic boss for it, and a conversation boss answers it in the turn
+    /// its notice wakes.
     pub(crate) fn answers_question_itself(&self, view: &SessionView) -> bool {
         // A boss on another hub answers questions in its own turns there,
         // woken as before: none is swallowed here.

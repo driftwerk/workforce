@@ -60,6 +60,9 @@ pub enum Turn {
     /// A turn of it on another hub, or at the person's home, that serves
     /// this Desk's sessions from a grant.
     Elsewhere,
+    /// One a newer Desk or hub named, that this one doesn't know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Turn {
@@ -78,6 +81,7 @@ impl Turn {
                     .into()
             }
             Self::Elsewhere => "in its own turn on the hub it runs on".into(),
+            Self::Unknown => "in a turn of its model this Desk can't name".into(),
         }
     }
 

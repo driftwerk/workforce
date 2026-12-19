@@ -1716,8 +1716,14 @@ impl Tool for CrewTool {
 }
 
 impl CrewTool {
-    /// What its call with `input` comes to.
+    /// What its call with `input` comes to, in one of its boss's classic
+    /// turns.
     pub(crate) async fn run(&self, input: Value) -> Result<Value, String> {
+        self.run_in(input, Turn::Classic).await
+    }
+
+    /// [`Self::run`], called in its boss's turn `turn`.
+    pub(crate) async fn run_in(&self, input: Value, turn: Turn) -> Result<Value, String> {
         let crew = self.crew.upgrade().ok_or("Desk is not running.")?;
         // Only while it still oversees this scope.
         let (service, oversight) = crew
@@ -1728,7 +1734,7 @@ impl CrewTool {
             service,
             oversight,
             seen: crew.desk.seen_by(&self.scope),
-            turn: Turn::Classic,
+            turn,
         };
         if let Some(relayed) = self.relayed(&crew, &bound, &input).await {
             relayed
