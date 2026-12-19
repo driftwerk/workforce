@@ -162,7 +162,11 @@ impl Desk {
                 return Ok(out);
             }
         }
-        for d in store.knows_decisions(agent, since).await.map_err(internal)? {
+        for d in store
+            .knows_decisions(agent, since)
+            .await
+            .map_err(internal)?
+        {
             let w = place(d.session);
             if off(&w)
                 || off_session(d.session)
