@@ -11,13 +11,13 @@ use eyre::Result;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
-use workforce_common::oversight::Moves;
+use workforce_common::oversight::{Cadence, Moves};
 use workforce_common::session::SessionStore;
 use workforce_core::text_enum;
 use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 
-use super::{about, listed, name_of, open, room, said, tell_main, Event, FULL, KEEP, MOVE};
+use super::{about, listed, name_of, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF};
 use crate::boss::store::{BossStore, ChannelState, Conversation, NewNotice, NoticeKind};
 use crate::boss::{work, Bosses};
 use crate::conversation_seed::SeedScope;
@@ -57,6 +57,8 @@ struct Reached<'a> {
     sessions: &'a dyn SessionStore,
     c: Conversation,
     main: Conversation,
+    /// The person's update settings, their family's.
+    cadence: Cadence,
 }
 
 impl ChannelTool {
@@ -95,6 +97,11 @@ impl ChannelTool {
                 .map_err(unread)?
                 .ok_or("Your main conversation is gone.")?,
         };
+        let base = crew
+            .overseer_named(&self.agent)
+            .map(|(_, o)| o.updates.cadence)
+            .unwrap_or_default();
+        let cadence = crate::boss::updates::of(self.store.as_ref(), &main, base).await;
         let r = Reached {
             crew: &crew,
             service: &service,
@@ -102,12 +109,16 @@ impl ChannelTool {
             sessions: service.sessions.as_ref(),
             c,
             main,
+            cadence,
         };
         match (act, r.c.child.is_some()) {
             (Act::List, _) => list(&r, input).await,
             (Act::Tell, true) => tell_main_of(&r, input).await,
             (Act::Read, true) => read(&r, r.main.id, SeedScope::Main, input),
             (_, true) => Err("Only your main conversation does that: tell it what you need with crew.channel tell.".into()),
+            (Act::Open | Act::Hand | Act::Promote | Act::Move, false) if !r.cadence.channels => {
+                Err(format!("Not done: {OFF}"))
+            }
             (Act::Open, false) => opened(&r, input).await,
             (Act::Hand, false) => handed(&r, input).await,
             (Act::Take, false) => taken(&r, input).await,
@@ -299,13 +310,7 @@ async fn moved(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let message = text(input, "message").ok_or("Say which of their messages: its id.")?;
     let store = r.bosses.store.as_ref();
     let name = name_of(store, channel.id).await.map_err(unread)?;
-    let base = r
-        .crew
-        .overseer_named(&r.main.key.agent)
-        .map(|(_, o)| o.updates.cadence)
-        .unwrap_or_default();
-    let cadence = crate::boss::updates::of(store, &r.main, base).await;
-    match cadence.moves {
+    match r.cadence.moves {
         Moves::Never => Err(format!(
             "Not moved: the person keeps their words in main; answer them here, and tell {name} what it needs with crew.channel tell."
         )),

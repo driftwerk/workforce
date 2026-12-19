@@ -14,10 +14,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono_tz::Tz;
-use serde_json::{json, Value};
+use serde_json::Value;
 use workforce_common::oversight::{Cadence, Oversight, Runtime};
 
-use super::{boss_of, failed, person_asking, refusal, theirs, Asked, Boss, Routes, S};
+use super::{boss_of, failed, person_asking, refusal, refused, theirs, Asked, Boss, Routes, S};
 use crate::boss::store::{Conversation, SetBy};
 use crate::boss::updates::{self, Kept, NotSet};
 use crate::boss::Bosses;
@@ -139,15 +139,6 @@ async fn answer(r: &Routes, f: &Found, cadence: Option<Cadence>) -> Response {
         Ok(shown) => Json(shown).into_response(),
         Err(e) => failed(e),
     }
-}
-
-/// A change refused, `said` in the settings' own words.
-fn refused(said: &str) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": "refused", "said": said })),
-    )
-        .into_response()
 }
 
 /// What of `body` isn't a change Desk may ask for: anything but an object

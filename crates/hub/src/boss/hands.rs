@@ -91,6 +91,7 @@ impl HubHands {
         };
         conversation::readied(crew, &self.bosses, &c).await?;
         crew.move_held_cards(&self.bosses, &c).await;
+        self.switched(&c).await;
         Ok(Some(c))
     }
 
@@ -113,6 +114,22 @@ impl HubHands {
             conversation::switched_off(&self.bosses, &c, left).await?;
         }
         Ok(())
+    }
+
+    /// Brings the channels of `c`, a main conversation, to what its
+    /// person's `channels` setting says ([`super::channels::switched`]):
+    /// its boss's service and whether they are on, while it oversees.
+    async fn switched(&self, c: &Conversation) -> Option<(Arc<AgentService>, bool)> {
+        let (_, service, o) = self.boss(c)?;
+        let on = super::updates::of(self.bosses.store.as_ref(), c, o.updates.cadence)
+            .await
+            .channels;
+        if let Err(e) =
+            super::channels::switched(&self.bosses, service.sessions.as_ref(), c, on).await
+        {
+            tracing::warn!(conversation = %c.id, on, error = %format!("{e:#}"), "a boss's channels couldn't be switched as its person's setting says");
+        }
+        Some((service, on))
     }
 
     /// `c`'s boss and how it oversees, while it does.
@@ -279,11 +296,11 @@ impl Hands for HubHands {
             .is_some_and(|crew| conversation::running(&crew, c).is_some())
     }
 
-    fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {
+    fn claim(&self, c: &Conversation, slots: u32) -> Result<Option<Box<dyn Send + Sync>>> {
         let (_, service, _) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
-        claim(&service, c)
+        claim(&service, c, slots)
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {
@@ -524,9 +541,12 @@ impl Hands for HubHands {
     }
 
     async fn spread(&self, c: &Conversation) {
-        let Some((_, service, _)) = self.boss(c).filter(|_| super::channels::WORK_CHANNELS) else {
+        let Some((service, on)) = self.switched(c).await else {
             return;
         };
+        if !on {
+            return;
+        }
         if let Err(e) = super::channels::spread(&self.bosses, service.sessions.as_ref(), c).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels of a boss's work couldn't be opened");
         }
@@ -544,11 +564,12 @@ impl Hands for HubHands {
 }
 
 /// The claim on `c`'s turns, among `service`'s sessions, and for a child
-/// one of its family's slots too; `None` while another holds it, or every
+/// one of its family's `slots` too; `None` while another holds it, or every
 /// slot is taken.
 pub(crate) fn claim(
     service: &AgentService,
     c: &Conversation,
+    slots: u32,
 ) -> Result<Option<Box<dyn Send + Sync>>> {
     let take = |key: &str| SessionTurnClaim::try_acquire(&service.sessions, key);
     let Some(own) = take(&conversation::claim_key(c.id))? else {
@@ -557,7 +578,7 @@ pub(crate) fn claim(
     if c.child.is_none() {
         return Ok(Some(Box::new(own)));
     }
-    let slot = (0..super::channels::MAX_PARALLEL)
+    let slot = (0..slots)
         .find_map(|n| take(&super::channels::slot_key(c.root(), n)).transpose())
         .transpose()?;
     Ok(slot.map(|slot| Box::new((own, slot)) as Box<dyn Send + Sync>))

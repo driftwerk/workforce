@@ -53,8 +53,10 @@
 //! asked the person (`pointers`: `"line"` for a line each, `"needs"` for
 //! only what needs them, or `"off"`), and what the boss does with the
 //! person's words in main about one channel's work (`move`: `"propose"` to
-//! offer moving them there, `"auto"` to move them, `"never"`). Unsaid, it
-//! is the Balanced preset ([`Cadence::preset`]); the
+//! offer moving them there, `"auto"` to move them, `"never"`). Work channels
+//! themselves are on unless `channels = "off"`, and at most `max_parallel`
+//! of them (1 to 8, by default 3) take a turn at once; no preset changes
+//! either. Unsaid, it is the Balanced preset ([`Cadence::preset`]); the
 //! boss may change these itself on the person's word, as they are how it
 //! talks to them, not its limits.
 //!
@@ -743,7 +745,17 @@ pub struct Cadence {
     pub pointers: Pointers,
     /// `move` as `[oversight.updates]` says it.
     pub moves: Moves,
+    /// Whether the boss opens a channel of its own for each piece of work
+    /// it starts a session for (`channels = "on" | "off"`).
+    pub channels: bool,
+    /// How many of its channels and threads take a turn at once.
+    pub max_parallel: u32,
 }
+
+/// How many of a boss's channels take a turn at once, unless said.
+pub const CHANNELS_PARALLEL: u32 = 3;
+/// The most that may.
+pub const MAX_CHANNELS_PARALLEL: i64 = 8;
 
 /// The presets, by name, as the card offers them.
 pub const PRESETS: [&str; 4] = ["as_it_happens", "balanced", "roundups_only", "very_quiet"];
@@ -812,7 +824,7 @@ impl Cadence {
     ];
 
     /// Every cadence key of `[oversight.updates]`.
-    pub const KEYS: [&'static str; 14] = [
+    pub const KEYS: [&'static str; 16] = [
         "needs_you",
         "problems",
         "finished",
@@ -827,6 +839,8 @@ impl Cadence {
         "working_notes",
         "pointers",
         "move",
+        "channels",
+        "max_parallel",
     ];
 
     /// The preset `name` ([`PRESETS`]): As it happens (all but routine at
@@ -863,6 +877,8 @@ impl Cadence {
             working_notes,
             pointers,
             moves: Moves::Propose,
+            channels: true,
+            max_parallel: CHANNELS_PARALLEL,
         }
     }
 
@@ -909,6 +925,11 @@ impl Cadence {
                 ("decisions".into(), Value::from(self.decisions.as_str())),
                 ("also_to".into(), Value::Array(also_to)),
                 ("move".into(), Value::from(self.moves.as_str())),
+                ("channels".into(), Value::from(on_off(self.channels))),
+                (
+                    "max_parallel".into(),
+                    Value::from(i64::from(self.max_parallel)),
+                ),
             ])
             .collect()
     }
@@ -1074,6 +1095,14 @@ fn table<'a>(value: Option<&'a Value>, what: &str) -> Result<Option<&'a Table>, 
         Some(_) => Err(format!(
             "The settings for {what} need to be a group of settings."
         )),
+    }
+}
+
+/// `on` as `[oversight.updates]` says a switch that is `"on"` or `"off"`.
+fn on_off(on: bool) -> &'static str {
+    match on {
+        true => "on",
+        false => "off",
     }
 }
 
@@ -1265,6 +1294,24 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
         Moves::parse,
         "What happens to your words in main about a channel's work must be an offer to move them, moving them, or never.",
     )?;
+    let channels = chosen(
+        t,
+        "channels",
+        d.channels,
+        |s| match s.trim() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        },
+        "Work channels must be on or off.",
+    )?;
+    let max_parallel = whole(
+        t,
+        "max_parallel",
+        d.max_parallel,
+        1..=MAX_CHANNELS_PARALLEL,
+        "How many channels work at once must be a whole number from 1 to 8.",
+    )?;
     let c = Cadence {
         needs_you: needs_you?,
         problems: problems?,
@@ -1285,6 +1332,8 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
         working_notes,
         pointers,
         moves,
+        channels,
+        max_parallel,
     };
     // A row kept for the roundup, with no roundups, would never be told.
     if c.roundup == RoundupEvery::Never {
@@ -2214,6 +2263,43 @@ mod tests {
             ),
         ] {
             let e = parse(&format!("[oversight]\nupdates = {{ {toml} }}\n")).unwrap_err();
+            assert!(e.contains(said), "{toml}: {e}");
+        }
+    }
+
+    /// Work channels are on, three at a time, unless said; no preset
+    /// changes either, and what is wrong is said in plain words.
+    #[test]
+    fn work_channels_are_on_three_at_a_time_unless_said_and_no_preset_moves_them() {
+        let d = Cadence::default();
+        assert!(d.channels);
+        assert_eq!(d.max_parallel, CHANNELS_PARALLEL);
+        let read = |toml: &str| {
+            parse(&format!("[oversight]\nupdates = {{ {toml} }}\n")).map(|o| o.updates.cadence)
+        };
+        let set = read("channels = \"off\", max_parallel = 8").unwrap();
+        assert!(!set.channels);
+        assert_eq!(set.max_parallel, 8);
+        assert_eq!(set.preset_name(), Some("balanced"), "not a preset's");
+        let quiet = set
+            .laid(
+                &Cadence::preset("very_quiet")
+                    .unwrap()
+                    .preset_keys()
+                    .map(|(k, v)| (k.to_string(), toml::Value::from(v)))
+                    .collect(),
+            )
+            .unwrap();
+        assert_eq!((quiet.channels, quiet.max_parallel), (false, 8));
+        assert_eq!(quiet.preset_name(), Some("very_quiet"));
+        for (toml, said) in [
+            ("channels = \"maybe\"", "Work channels must be on or off"),
+            ("channels = true", "Work channels must be on or off"),
+            ("max_parallel = 0", "from 1 to 8"),
+            ("max_parallel = 9", "from 1 to 8"),
+            ("max_parallel = \"3\"", "from 1 to 8"),
+        ] {
+            let e = read(toml).unwrap_err();
             assert!(e.contains(said), "{toml}: {e}");
         }
     }

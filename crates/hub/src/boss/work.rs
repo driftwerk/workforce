@@ -59,7 +59,7 @@ const HANDLE: usize = 8;
 const AMBIGUOUS_SHOWN: usize = 10;
 /// The most tasks one goal is added with.
 const TASKS_MAX: usize = 50;
-const TITLE_MAX: usize = 200;
+pub(super) const TITLE_MAX: usize = 200;
 /// A ticket's key, a PR, an id or a time.
 const REF_MAX: usize = 100;
 const WAITS_MAX: usize = 500;

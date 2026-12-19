@@ -38,10 +38,11 @@ text_enum!(PauseWhy {
     Budget => "budget",
     Runaway => "runaway",
     Failing => "failing",
+    Channels => "channels",
 });
 
 impl PauseWhy {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Stop,
         Self::GlobalStop,
         Self::Config,
@@ -50,18 +51,19 @@ impl PauseWhy {
         Self::Budget,
         Self::Runaway,
         Self::Failing,
+        Self::Channels,
     ];
 
     /// The person's global stop outranks their stop of one conversation,
-    /// which outranks a missing agent, which outranks a limit: a pause never
-    /// replaces one that outranks it, so lifting one can't lift what the
-    /// person asked for, and resuming one conversation never undoes the
-    /// global stop.
+    /// which outranks a missing agent or channels off, which outrank a
+    /// limit: a pause never replaces one that outranks it, so lifting one
+    /// can't lift what the person asked for, and resuming one conversation
+    /// never undoes the global stop.
     fn rank(self) -> u8 {
         match self {
             Self::GlobalStop => 3,
             Self::Stop => 2,
-            Self::Config => 1,
+            Self::Config | Self::Channels => 1,
             Self::Plan | Self::Limit | Self::Budget | Self::Runaway | Self::Failing => 0,
         }
     }
@@ -649,6 +651,9 @@ pub trait BossStore: Send + Sync {
     /// once. Whether it did: not when there is no such item, or `to` is
     /// neither.
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool>;
+    /// [`hand`](Self::hand), only while `from` acts on `item` (`None`: its
+    /// root), so of two asking at once one hands it: whether it did.
+    async fn hand_from(&self, item: Uuid, from: Option<Uuid>, to: Uuid) -> Result<bool>;
     /// Charges `conversation` of the family of `root` with `session` unless
     /// one is already: the charge that holds now.
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge>;

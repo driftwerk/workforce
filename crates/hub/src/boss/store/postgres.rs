@@ -53,6 +53,54 @@ pub struct PostgresBossStore {
 impl PostgresBossStore {
     pub const SCHEMA: &'static str = "boss";
 
+    /// Hands `item` to `to` as [`BossStore::hand`] does, while `from`
+    /// acts on it when given.
+    async fn handed(&self, item: Uuid, from: Option<Option<Uuid>>, to: Uuid) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let Some(root) = tx
+            .query_opt(
+                "SELECT w.conversation FROM work_items w JOIN conversations c \
+                     ON c.id = $2 AND (c.id = w.conversation \
+                         OR (c.parent = w.conversation AND c.channel_state = 'open')) \
+                 WHERE w.id = $1 AND (NOT $3 OR w.held_by IS NOT DISTINCT FROM $4) \
+                 FOR NO KEY UPDATE OF w",
+                &[&item, &to, &from.is_some(), &from.flatten()],
+            )
+            .await?
+            .map(|row| row.try_get::<_, Uuid>(0))
+            .transpose()?
+        else {
+            return Ok(false);
+        };
+        let held_by = (to != root).then_some(to);
+        let sessions: Vec<String> = tx
+            .query(
+                "WITH RECURSIVE under AS ( \
+                     SELECT id FROM work_items WHERE id = $1 \
+                     UNION SELECT w.id FROM work_items w JOIN under ON w.parent = under.id \
+                         AND w.conversation = $2) \
+                 UPDATE work_items SET held_by = $3 WHERE id IN (SELECT id FROM under) \
+                 RETURNING CASE WHEN holder LIKE 'session:%' THEN substr(holder, 9) END",
+                &[&item, &root, &held_by],
+            )
+            .await?
+            .iter()
+            .filter_map(|row| row.get::<_, Option<String>>(0))
+            .collect();
+        tx.execute(
+            "INSERT INTO charges (session, conversation, root) \
+             SELECT unnest($1::text[]), $2, $3 \
+             ON CONFLICT (session) DO UPDATE SET conversation = EXCLUDED.conversation, \
+                 since = now() \
+             WHERE charges.root = EXCLUDED.root",
+            &[&sessions, &to, &root],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
         PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
     }
@@ -597,48 +645,11 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {
-        let mut client = self.pool.get().await?;
-        let tx = client.transaction().await?;
-        let Some(root) = tx
-            .query_opt(
-                "SELECT w.conversation FROM work_items w JOIN conversations c \
-                     ON c.id = $2 AND (c.id = w.conversation \
-                         OR (c.parent = w.conversation AND c.channel_state = 'open')) \
-                 WHERE w.id = $1 FOR NO KEY UPDATE OF w",
-                &[&item, &to],
-            )
-            .await?
-            .map(|row| row.try_get::<_, Uuid>(0))
-            .transpose()?
-        else {
-            return Ok(false);
-        };
-        let held_by = (to != root).then_some(to);
-        let sessions: Vec<String> = tx
-            .query(
-                "WITH RECURSIVE under AS ( \
-                     SELECT id FROM work_items WHERE id = $1 \
-                     UNION SELECT w.id FROM work_items w JOIN under ON w.parent = under.id \
-                         AND w.conversation = $2) \
-                 UPDATE work_items SET held_by = $3 WHERE id IN (SELECT id FROM under) \
-                 RETURNING CASE WHEN holder LIKE 'session:%' THEN substr(holder, 9) END",
-                &[&item, &root, &held_by],
-            )
-            .await?
-            .iter()
-            .filter_map(|row| row.get::<_, Option<String>>(0))
-            .collect();
-        tx.execute(
-            "INSERT INTO charges (session, conversation, root) \
-             SELECT unnest($1::text[]), $2, $3 \
-             ON CONFLICT (session) DO UPDATE SET conversation = EXCLUDED.conversation, \
-                 since = now() \
-             WHERE charges.root = EXCLUDED.root",
-            &[&sessions, &to, &root],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(true)
+        self.handed(item, None, to).await
+    }
+
+    async fn hand_from(&self, item: Uuid, from: Option<Uuid>, to: Uuid) -> Result<bool> {
+        self.handed(item, Some(from), to).await
     }
 
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge> {

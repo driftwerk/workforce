@@ -180,3 +180,200 @@ async fn a_thread_is_made_the_channel_for_a_piece_of_work() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_channels_off_main_opens_none_and_keeps_its_work() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!(
+            "{}[oversight.updates]\nchannels = \"off\"\n",
+            conversing("act", "")
+        );
+        let (boss, _crew, _d, _llm) =
+            overseeing_conversing(dir.path(), pool, &config, Arc::clone(&store)).await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        call(
+            &boss,
+            main.id,
+            "crew.work",
+            json!({ "action": "add", "kind": "goal", "title": "Billing export" }),
+        )
+        .await
+        .unwrap();
+        let goal = store.items(main.id, false).await.unwrap()[0].clone();
+        let refused = call(
+            &boss,
+            main.id,
+            crate::boss::channels::NAME,
+            json!({ "action": "open", "item": goal.id.to_string() }),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("Work channels are off"), "{refused}");
+        assert!(store.children(main.id, true).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+/// Desk's channel routes, asked with real tokens: a person lists, opens,
+/// marks done and stops their own channels alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
+    use crate::remote_mcp::testing::fixture_with_devices;
+    use workforce_identity::store::IdentityStore;
+    use workforce_identity::types::{Identity, IdentityRole};
+
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, crew, _d, _llm) =
+            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+                .await;
+        let (fx, _devices) = fixture_with_devices(false);
+        let ann = Identity::new("Ann", IdentityRole::Member);
+        let bob = Identity::new("Bob", IdentityRole::Member);
+        fx.identities.create(&ann).unwrap();
+        fx.identities.create(&bob).unwrap();
+        let jwt = crate::jwt::JwtConfig::new("a-test-secret-of-at-least-32-bytes!!".into(), 3600)
+            .unwrap();
+        let state = Arc::new(GatewayState {
+            jwt_config: Some(jwt.clone()),
+            ..Arc::try_unwrap(fx.state)
+                .ok()
+                .expect("the fixture's only handle")
+        });
+        let sign_in = |who: &Identity| {
+            crate::jwt::generate_token_with_identity(
+                &jwt,
+                &who.display_name,
+                who.role,
+                Some(who.id.to_string()),
+            )
+            .unwrap()
+        };
+        let (ann_jwt, bob_jwt) = (sign_in(&ann), sign_in(&bob));
+        let app = crate::boss::state::routes(Arc::clone(&state), Some(Arc::clone(&crew)));
+        let send = |method: &'static str, path: String, bearer: &str, body: Option<Value>| {
+            let app = app.clone();
+            let bearer = bearer.to_string();
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {bearer}"))
+                    .header("content-type", "application/json");
+                let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+                let res = app.oneshot(req.body(body).unwrap()).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+        let list = "/api/desk/conversations/desk/channels".to_string();
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, &ann.id.to_string(), "desk")
+            .unwrap();
+        let anns = store
+            .ensure(
+                dm.id.parse().unwrap(),
+                &BossKey::main("desk", ann.id.to_string()),
+            )
+            .await
+            .unwrap();
+
+        let (status, opened) = send(
+            "POST",
+            list.clone(),
+            &ann_jwt,
+            Some(json!({ "title": "Billing export" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let id = opened["conversation"].as_str().unwrap().to_string();
+        let (status, read) = send("GET", list.clone(), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        let channels = read["conversations"][0]["channels"].as_array().unwrap();
+        assert_eq!(channels.len(), 1, "{read}");
+        assert_eq!(channels[0]["title"], "Billing export");
+        assert_eq!(channels[0]["channel_state"], "open");
+        assert_eq!(read["conversations"][0]["conversation"], json!(anns.id));
+
+        let (status, read) = send("GET", list.clone(), &bob_jwt, None).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["conversations"], json!([]), "Bob has none");
+        for (method, path, body) in [
+            ("POST", format!("{list}/{id}/stop"), None),
+            (
+                "POST",
+                format!("{list}/{id}/state"),
+                Some(json!({ "state": "done" })),
+            ),
+            (
+                "POST",
+                format!("{list}/{id}/move"),
+                Some(json!({ "message": "m-1" })),
+            ),
+        ] {
+            let (status, read) = send(method, path.clone(), &bob_jwt, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "Bob's {path}: {read}");
+        }
+        let channel: Uuid = id.parse().unwrap();
+        assert_eq!(
+            store.conversation(channel).await.unwrap().unwrap().pause,
+            None,
+            "nothing of Bob's asking stopped Ann's"
+        );
+
+        let (status, read) = send(
+            "POST",
+            format!("{list}/{id}/state"),
+            &ann_jwt,
+            Some(json!({ "state": "done" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["channel_state"], "done");
+        let (status, read) = send(
+            "POST",
+            format!("{list}/{id}/state"),
+            &ann_jwt,
+            Some(json!({ "state": "gone" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{read}");
+        let (status, _) = send("POST", format!("{list}/{id}/stop"), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            store
+                .conversation(channel)
+                .await
+                .unwrap()
+                .unwrap()
+                .pause
+                .map(|p| p.why),
+            Some(crate::boss::store::PauseWhy::Stop)
+        );
+        let (status, read) = send(
+            "POST",
+            format!("{list}/{id}/move"),
+            &ann_jwt,
+            Some(json!({ "message": "no-such-row" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{read}");
+    })
+    .await;
+}
