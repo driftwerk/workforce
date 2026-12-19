@@ -173,6 +173,7 @@ impl SqliteStore {
             CREATE INDEX IF NOT EXISTS idx_tasks_team ON tasks(team_id);
             CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);
             CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor);
+            CREATE INDEX IF NOT EXISTS idx_audit_actor_action ON audit_log(actor, action, id);
             CREATE INDEX IF NOT EXISTS idx_cost_timestamp ON cost_records(timestamp);
             CREATE INDEX IF NOT EXISTS idx_cost_agent ON cost_records(agent_id);
 

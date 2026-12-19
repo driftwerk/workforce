@@ -126,8 +126,10 @@ pub fn ran_on_its_own(
     agent: &str,
     before: Option<i64>,
 ) -> eyre::Result<RanPage> {
-    let rows = telemetry.audit_of(agent, RAN_ON_ITS_OWN, before, RAN_PAGE)?;
-    let next = (rows.len() == RAN_PAGE)
+    let mut rows = telemetry.audit_of(agent, RAN_ON_ITS_OWN, before, RAN_PAGE + 1)?;
+    let more = rows.len() > RAN_PAGE;
+    rows.truncate(RAN_PAGE);
+    let next = more
         .then(|| rows.last().map(|(id, _)| id.to_string()))
         .flatten();
     Ok(RanPage {
@@ -355,7 +357,8 @@ mod tests {
 
     /// What an agent did on its own is read back newest first, a page at a
     /// time, as what ran and why, any secret redacted and its session left
-    /// out; its flips and another agent's calls aren't among it.
+    /// out; its flips and another agent's calls aren't among it, and a page
+    /// that holds the last has no next.
     #[test]
     fn what_it_did_on_its_own_is_read_back_a_page_at_a_time() {
         let store = workforce_common::persistence::SqliteStore::in_memory().unwrap();
@@ -413,7 +416,7 @@ mod tests {
         let before = first
             .next
             .as_deref()
-            .expect("a full page has a next")
+            .expect("a page with more after it has a next")
             .parse()
             .unwrap();
         let second = ran_on_its_own(&store, "scout", Some(before)).unwrap();
@@ -427,5 +430,10 @@ mod tests {
         let mut keys: Vec<_> = shown.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["at", "id", "read", "signal", "tool"]);
+
+        keep("atlas", RAN_ON_ITS_OWN, "theirs", "would run commands");
+        let full = ran_on_its_own(&store, "atlas", None).unwrap();
+        assert_eq!(full.rows.len(), RAN_PAGE);
+        assert_eq!(full.next, None, "nothing after a page that holds the last");
     }
 }

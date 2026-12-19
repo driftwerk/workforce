@@ -395,9 +395,10 @@ fn routed_needs(
         .collect())
 }
 
-/// Why an agent that acts on its own still asks this (what its never list
-/// holds the call for, or that nobody answered it in time): its reason,
-/// for a request it keeps; nothing for any other.
+/// Why an agent that acts on its own still asks this: the reason of a
+/// request kept reminded or offered again, which every ask of a turn acting
+/// on its own is (what its never list or a person's rule holds the call
+/// for, or that nobody answered it in time); nothing for any other.
 fn on_its_own_why(store: &dyn PendingApprovalStore, row: &PendingApproval) -> Option<String> {
     store
         .kept(&row.request_id)
