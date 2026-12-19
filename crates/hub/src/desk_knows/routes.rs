@@ -17,7 +17,9 @@
 //!   agent and the device. At most [`MAX_ITEMS`] items and [`MAX_BODY`]
 //!   bytes.
 //! - `POST /api/desk-knows/forget` `{items?: [[kind, ref]], sessions?,
-//!   kinds?, all?}` (the token): deletes what it covers. Taken even while
+//!   kinds?, all?}` (the token): deletes what it covers of its Desk's
+//!   copies, and of those a Desk before it on another device sent from the
+//!   same engine, whose token ended ([`departed`]). Taken even while
 //!   `[desk_knows]` is off or the agent no longer accepts, so what was
 //!   shared can always be taken back.
 //! - `GET /api/desk-knows/status` (the token): what is kept, by kind.
@@ -508,6 +510,39 @@ pub fn source_of(device: &str, engine: &str) -> String {
     }
 }
 
+/// The engine a source is of: none for the Desk on the person's computer.
+fn engine_of(source: &str) -> Option<&str> {
+    source.split_once('/').map(|(_, engine)| engine)
+}
+
+/// The sources of `owner`'s engine held for its person and agent whose
+/// Desk no longer holds a live token for that agent: a Desk paired again as
+/// a new device. It sends only what changed since, so what it forgets
+/// must reach the copies the one before sent too; a Desk still linked
+/// keeps its own.
+pub(super) fn departed(state: &GatewayState, owner: &Owner, held: Vec<String>) -> Vec<String> {
+    let now = Utc::now();
+    let live: Vec<String> = match tokens(state).map(|t| t.list_tokens_for_identity(owner.person)) {
+        Ok(Ok(tokens)) => tokens
+            .iter()
+            .filter(|t| t.is_live(now) && t.scope() == Some(TokenScope::DeskKnows))
+            .filter_map(|t| {
+                let link = t.desk_link.as_ref().filter(|l| l.agent_id == owner.agent)?;
+                Some(source_of(t.minted_by_device()?, &link.engine_id))
+            })
+            .collect(),
+        _ => {
+            warn!("Desk knows tokens weren't listed; a forget reaches only its own Desk's copies");
+            return Vec::new();
+        }
+    };
+    held.into_iter()
+        .filter(|s| {
+            *s != owner.source && engine_of(s) == engine_of(&owner.source) && !live.contains(s)
+        })
+        .collect()
+}
+
 /// A `wfk_` token that is live now: whose and for which agent.
 pub struct Live {
     pub token: RemoteMcpToken,
@@ -797,7 +832,34 @@ pub async fn forget(
         Ok(s) => s,
         Err(r) => return r,
     };
-    match store.forget(&live.owner, &forget).await {
+    let reader = Reader {
+        person: live.owner.person,
+        agent: live.owner.agent.clone(),
+    };
+    let held = match store.sources(&reader).await {
+        Ok(held) => held,
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "what Desk shared wasn't listed by its Desks");
+            Vec::new()
+        }
+    };
+    let owners = std::iter::once(live.owner.clone()).chain(
+        departed(&state, &live.owner, held)
+            .into_iter()
+            .map(|source| Owner {
+                source,
+                ..live.owner.clone()
+            }),
+    );
+    let forgotten: eyre::Result<u64> = async {
+        let mut gone = 0;
+        for owner in owners {
+            gone += store.forget(&owner, &forget).await?;
+        }
+        Ok(gone)
+    }
+    .await;
+    match forgotten {
         Ok(gone) => {
             crate::boss_links::audit(
                 state.telemetry_store.as_ref(),

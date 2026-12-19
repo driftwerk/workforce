@@ -147,3 +147,35 @@ async fn a_removed_engines_tokens_are_ended_by_the_device_that_minted_them_alone
     );
     assert!(live(&fx, sam.id, other_machine));
 }
+
+/// A Desk paired again as a new device: what it forgets reaches the copies
+/// the old device sent from the same engine, whose token ended, never a
+/// Desk still linked or another engine's.
+#[test]
+fn a_forget_reaches_the_copies_of_desks_whose_token_ended() {
+    let (fx, _) = fixture_with_devices(true);
+    let sam = Identity::new("Sam", IdentityRole::Member);
+    fx.identities.create(&sam).unwrap();
+    let (old, _) = mint(&fx, sam.id, "fea5", "allan", "local");
+    mint(&fx, sam.id, "a1b2", "allan", "local");
+    mint(&fx, sam.id, "lap", "allan", "local");
+    mint(&fx, sam.id, "fea5", "bea", "local");
+    fx.tokens.revoke_token(old, None, Utc::now()).unwrap();
+    let held = ["fea5", "a1b2", "lap", "fea5/devbox", "gone"].map(String::from);
+    let owner = super::store::Owner {
+        person: sam.id,
+        source: "a1b2".into(),
+        agent: "allan".into(),
+    };
+    let mut departed = super::routes::departed(&fx.state, &owner, held.to_vec());
+    departed.sort();
+    assert_eq!(departed, ["fea5", "gone"]);
+    let devbox = super::store::Owner {
+        source: "a1b2/devbox".into(),
+        ..owner
+    };
+    assert_eq!(
+        super::routes::departed(&fx.state, &devbox, held.to_vec()),
+        ["fea5/devbox"]
+    );
+}

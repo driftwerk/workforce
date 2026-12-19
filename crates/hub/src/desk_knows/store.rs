@@ -3,10 +3,7 @@
 //! Desk sends it again, deleted when Desk forgets it, pruned by age and
 //! size. `source` is the minting device, so two Desks of one person never
 //! overwrite each other. A read takes only the newest copy of each kind
-//! and ref, whichever Desk sent it, and a forget reaches the copies every
-//! Desk of the person sent from the same engine: a Desk paired again as a
-//! new device sends only what changed since, and what it ends must end
-//! the copies the old one sent. Postgres with its own schema and migrations
+//! and ref, whichever Desk sent it. Postgres with its own schema and migrations
 //! (`migrations_knows`), or in memory for tests and hubs without Postgres
 //! that only want the routes to answer.
 
@@ -209,8 +206,7 @@ pub trait KnowsStore: Send + Sync {
     /// Keeps `items` for `owner`, each replacing what it had under its kind
     /// and ref. Answers how many were kept.
     async fn push(&self, owner: &Owner, items: &[Item], now: DateTime<Utc>) -> Result<u64>;
-    /// Deletes what `forget` covers of what the person's Desks sent the
-    /// agent from `owner`'s engine, by any device. Answers how many went.
+    /// Deletes what `forget` covers of `owner`'s. Answers how many went.
     async fn forget(&self, owner: &Owner, forget: &Forget) -> Result<u64>;
     async fn status(&self, owner: &Owner) -> Result<Status>;
     /// Drops conversations kept since before `before`, then each person's
@@ -221,6 +217,8 @@ pub trait KnowsStore: Send + Sync {
     async fn forget_person(&self, person: Uuid) -> Result<u64>;
     /// Whether `reader` holds anything.
     async fn holds(&self, reader: &Reader) -> Result<bool>;
+    /// Every source `reader` holds anything from.
+    async fn sources(&self, reader: &Reader) -> Result<Vec<String>>;
     /// What `reader` holds that `read` asks for: of each kind and ref, the
     /// newest copy any of their Desks sent.
     async fn read(&self, reader: &Reader, read: &Read) -> Result<Vec<Item>>;
@@ -336,22 +334,6 @@ impl MemoryKnows {
     }
 }
 
-/// The engine a source is of (`<device>/<engine>`): none for the Desk on
-/// the person's own computer (`<device>`).
-fn engine_of(source: &str) -> Option<&str> {
-    source.split_once('/').map(|(_, engine)| engine)
-}
-
-impl Owner {
-    /// Whether `other` is the same person's, agent's and engine's, from
-    /// whichever device.
-    fn engine_mate(&self, other: &Owner) -> bool {
-        self.person == other.person
-            && self.agent == other.agent
-            && engine_of(&self.source) == engine_of(&other.source)
-    }
-}
-
 fn covered(forget: &Forget, item: &Item) -> bool {
     forget.all
         || forget
@@ -380,13 +362,13 @@ impl KnowsStore for MemoryKnows {
 
     async fn forget(&self, owner: &Owner, forget: &Forget) -> Result<u64> {
         if forget.all {
-            self.1.lock().retain(|o, _| !owner.engine_mate(o));
+            self.1.lock().remove(owner);
         }
         // The daily digest may name what goes: built again from what's left.
         self.2.lock().remove(&(owner.person, owner.agent.clone()));
         let mut kept = self.0.lock();
         let before = kept.len();
-        kept.retain(|(o, _, _), (i, _)| !(owner.engine_mate(o) && covered(forget, i)));
+        kept.retain(|(o, _, _), (i, _)| !(o == owner && covered(forget, i)));
         Ok((before - kept.len()) as u64)
     }
 
@@ -449,6 +431,18 @@ impl KnowsStore for MemoryKnows {
 
     async fn holds(&self, reader: &Reader) -> Result<bool> {
         Ok(self.0.lock().keys().any(|(o, _, _)| reader.reads(o)))
+    }
+
+    async fn sources(&self, reader: &Reader) -> Result<Vec<String>> {
+        let mut sources: Vec<String> = self
+            .0
+            .lock()
+            .keys()
+            .filter(|(o, _, _)| reader.reads(o))
+            .map(|(o, _, _)| o.source.clone())
+            .collect();
+        sources.dedup();
+        Ok(sources)
     }
 
     async fn read(&self, reader: &Reader, read: &Read) -> Result<Vec<Item>> {
@@ -793,8 +787,7 @@ pub mod postgres {
             if forget.all {
                 client
                     .execute(
-                        "DELETE FROM owners WHERE person = $1 AND agent = $3 \
-                         AND split_part(source, '/', 2) = split_part($2, '/', 2)",
+                        "DELETE FROM owners WHERE person = $1 AND source = $2 AND agent = $3",
                         &[&owner.person, &owner.source, &owner.agent],
                     )
                     .await?;
@@ -806,8 +799,7 @@ pub mod postgres {
                 .unzip();
             Ok(client
                 .execute(
-                    "DELETE FROM items WHERE person = $1 AND agent = $3 \
-                     AND split_part(source, '/', 2) = split_part($2, '/', 2) AND ( \
+                    "DELETE FROM items WHERE person = $1 AND source = $2 AND agent = $3 AND ( \
                        $4 OR (kind, ref) IN (SELECT * FROM unnest($5::text[], $6::text[])) \
                        OR session = ANY($7::text[]) OR kind = ANY($8::text[]))",
                     &[
@@ -902,6 +894,19 @@ pub mod postgres {
                 )
                 .await?
                 .is_some())
+        }
+
+        async fn sources(&self, reader: &Reader) -> Result<Vec<String>> {
+            let client = self.pool.get().await?;
+            client
+                .query(
+                    "SELECT DISTINCT source FROM items WHERE person = $1 AND agent = $2",
+                    &[&reader.person, &reader.agent],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(r.try_get(0)?))
+                .collect()
         }
 
         async fn read(&self, reader: &Reader, read: &Read) -> Result<Vec<Item>> {
@@ -1283,10 +1288,9 @@ pub mod postgres {
             .await;
         }
 
-        /// Two hubs over one Postgres: what one forgets of an old device's
-        /// copies, the other reads no more.
+        /// Two hubs over one Postgres read the same newest copies.
         #[tokio::test]
-        async fn a_new_device_forgets_the_old_ones_copies_for_every_replica() {
+        async fn of_each_thing_the_newest_copy_any_desk_sent_is_read_on_every_replica() {
             with_test_pool(PostgresKnows::build_pool, |pool| async move {
                 let one = PostgresKnows::with_pool(pool.clone()).await.unwrap();
                 let two = PostgresKnows::with_pool(pool).await.unwrap();
@@ -1817,10 +1821,9 @@ pub(crate) mod tests {
     }
 
     /// A person's Desk paired again as a new device: of each thing only the
-    /// newest copy is read, and a forget from the new device reaches the
-    /// copies the old one sent from the same engine, never another
-    /// engine's, whichever of `one` and `two` (one store, or two hubs over
-    /// one Postgres) is asked.
+    /// newest copy is read and found, whichever Desk sent it, and the old
+    /// device's copies go when it forgets them, whichever of `one` and `two`
+    /// (one store, or two hubs over one Postgres) is asked.
     pub(crate) async fn exercise_sources(one: &dyn KnowsStore, two: &dyn KnowsStore) {
         let now = Utc::now();
         let weeks = chrono::Duration::weeks(3);
@@ -1828,10 +1831,6 @@ pub(crate) mod tests {
             person: Uuid::from_u128(1),
             source: "fea5".into(),
             agent: "allan".into(),
-        };
-        let old_devbox = Owner {
-            source: "fea5/devbox".into(),
-            ..old.clone()
         };
         let new = Owner {
             source: "a1b2".into(),
@@ -1845,109 +1844,52 @@ pub(crate) mod tests {
             person: old.person,
             agent: "allan".into(),
         };
-        let mut stale = item("board", "b1", "s1", now - weeks);
+        let mut stale = item(TRANSCRIPT, "x1", "s1", now - weeks);
         stale.body = serde_json::json!({ "text": "the board as it was" });
         one.push(
             &old,
-            &[
-                stale,
-                item("account", "a1", "s1", now - weeks),
-                item("need", "n1", "s1", now - weeks),
-            ],
+            &[stale, item("account", "a1", "s1", now - weeks)],
             now - weeks,
         )
         .await
         .unwrap();
-        one.set_digest(&old, "live", now - weeks).await.unwrap();
-        one.push(&old_devbox, &[item(TRANSCRIPT, "x1", "s2", now)], now)
+        one.push(&someone, &[item("account", "a9", "s9", now)], now)
             .await
             .unwrap();
-        one.push(&someone, &[item("need", "n1", "s1", now - weeks)], now)
-            .await
-            .unwrap();
-        let mut fresh = item("board", "b1", "s1", now);
+        let mut fresh = item(TRANSCRIPT, "x1", "s1", now);
         fresh.body = serde_json::json!({ "text": "the board as it is" });
         two.push(&new, &[fresh], now).await.unwrap();
         let all = Read {
             limit: 10,
             ..Read::default()
         };
-        let refs = |items: Vec<Item>| {
-            let mut refs: Vec<String> = items.into_iter().map(|i| i.reference).collect();
-            refs.sort();
-            refs
-        };
-        let boards = one
-            .read(
-                &me,
-                &Read {
-                    kinds: Some(vec!["board".into()]),
-                    ..all.clone()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(boards.len(), 1, "one copy of each thing");
-        assert_eq!(boards[0].body["text"], "the board as it is");
+        let read = one.read(&me, &all).await.unwrap();
+        let refs: Vec<&str> = read.iter().map(|i| i.reference.as_str()).collect();
+        assert_eq!(refs, ["x1", "a1"], "one copy of each thing, newest first");
+        assert_eq!(read[0].body["text"], "the board as it is");
         let found = two.search(&me, "board", &all).await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].body["text"], "the board as it is");
-        // What the old device sent and nothing since replaced still reads.
-        assert_eq!(
-            refs(one.read(&me, &all).await.unwrap()),
-            ["a1", "b1", "n1", "x1"]
-        );
+        assert_eq!(two.span(&me, "s1").await.unwrap().exchanges, 1);
+        let mut sources = two.sources(&me).await.unwrap();
+        sources.sort();
+        assert_eq!(sources, ["a1b2", "fea5"]);
 
-        // The new device ends a need, and takes back the boards.
-        let forget = |items: &[(&str, &str)], kinds: &[&str]| Forget {
-            items: items
-                .iter()
-                .map(|(k, r)| (k.to_string(), r.to_string()))
-                .collect(),
-            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+        // Forgotten as the old device's: the new copy stays.
+        let account = Forget {
+            items: vec![("account".into(), "a1".into())],
+            kinds: vec![TRANSCRIPT.into()],
             ..Forget::default()
         };
-        assert_eq!(
-            two.forget(&new, &forget(&[("need", "n1")], &["board"]))
-                .await
-                .unwrap(),
-            3
-        );
-        assert_eq!(refs(one.read(&me, &all).await.unwrap()), ["a1", "x1"]);
-        // Another engine's forget reaches only that engine's copies.
-        let new_devbox = Owner {
-            source: "a1b2/devbox".into(),
-            ..old.clone()
-        };
-        assert_eq!(
-            one.forget(&new_devbox, &forget(&[], &[TRANSCRIPT, "account"]))
-                .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(refs(two.read(&me, &all).await.unwrap()), ["a1"]);
-        assert_eq!(two.span(&me, "s2").await.unwrap().exchanges, 0);
-        // Everything, from the new device: the old one's digest too.
-        two.forget(
-            &new,
-            &Forget {
-                all: true,
-                ..Forget::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert!(!one.holds(&me).await.unwrap());
-        assert_eq!(one.digest(&me).await.unwrap(), None);
-        let theirs = Reader {
-            person: someone.person,
-            agent: "allan".into(),
-        };
-        assert!(two.holds(&theirs).await.unwrap(), "another person's stay");
+        assert_eq!(two.forget(&old, &account).await.unwrap(), 2);
+        let read = one.read(&me, &all).await.unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].body["text"], "the board as it is");
+        assert_eq!(one.sources(&me).await.unwrap(), ["a1b2"]);
     }
 
     #[tokio::test]
-    async fn a_new_device_reads_the_newest_copy_and_forgets_the_old_ones_in_memory() {
+    async fn of_each_thing_the_newest_copy_any_desk_sent_is_read_in_memory() {
         let store = MemoryKnows::new();
         exercise_sources(store.as_ref(), store.as_ref()).await;
     }
