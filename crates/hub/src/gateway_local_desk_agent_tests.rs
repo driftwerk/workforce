@@ -13,7 +13,7 @@ use workforce_identity::types::{Identity, IdentityRole};
 
 use super::GatewayState;
 use crate::remote_mcp::testing::{fixture_with_devices, pair_device, Fixture};
-use crate::serve::AgentService;
+use crate::serve::{AgentService, Compose as _};
 
 const DESK: &str = "desk";
 
@@ -113,7 +113,7 @@ async fn answers(state: &Arc<GatewayState>, token: &str) -> Vec<(&'static str, S
     out
 }
 
-fn not_found(answers: &[(&str, StatusCode)]) -> Vec<&str> {
+fn not_found(answers: &[(&'static str, StatusCode)]) -> Vec<&'static str> {
     answers
         .iter()
         .filter(|(_, status)| *status == StatusCode::NOT_FOUND)
