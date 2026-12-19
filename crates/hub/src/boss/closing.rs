@@ -20,6 +20,7 @@ use workforce_agent::runner::{ProgressEvent, RunResult, StreamDiscardReason, Too
 use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::{DeliveryKind, DeskMark, Weight};
 use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage};
+use workforce_core::desk::dm_thread_channel;
 
 use super::store::{Notice, NoticeKind};
 use crate::desk_crew::conversing::{route, Call};
@@ -184,6 +185,13 @@ impl BossTurn {
     /// The thread of the person's DM it answers them in, if any.
     pub(crate) fn thread(&self) -> Option<String> {
         self.thread.lock().clone()
+    }
+
+    /// Whether it answers the person in `session`: their DM, or the thread
+    /// of it that is a child's own session.
+    fn answers_in(&self, session: &Session) -> bool {
+        self.thread()
+            .is_none_or(|thread| session.channel == dm_thread_channel(&thread))
     }
 
     /// When the person said the words it was given last.
@@ -490,7 +498,8 @@ fn words(text: &str) -> String {
 /// Keeps the closing words of the turn in scope that `result` left, just
 /// saved last in `session` as a working note, as its told answer instead
 /// when they answer the person: one row, never a note beside it. Words
-/// answering them in a thread of the DM stay a note here, told in it. A
+/// answering them in a thread of the DM that isn't `session` stay a note
+/// here, told in it. A
 /// note it stays is weighed ([`note_weight`]). What it said between its
 /// calls that answers them is kept before them as its told answers, for
 /// its runner to tell them (in a thread, told there alone); the last word
@@ -508,7 +517,7 @@ pub(crate) fn keep(session: &mut Session, result: &RunResult) {
     let kept = told_before_closing(session, &turn, turn.answers_said(result));
     let told_last = kept.last().map(|reply| reply.id.clone());
     *turn.kept.lock() = kept;
-    let told = turn.closing(result) == Closing::Told && turn.thread().is_none();
+    let told = turn.closing(result) == Closing::Told && turn.answers_in(session);
     let notified = match told {
         true => session.messages.last().map(|m| m.id.clone()),
         false => told_last,
@@ -535,8 +544,8 @@ pub(crate) fn keep(session: &mut Session, result: &RunResult) {
 
 /// Keeps `answers`, what `turn` said between its calls that answers the
 /// person, in `session` before its closing words, saved last, as its told
-/// answers to them, when it answers them in the DM; their replies, where
-/// they are told.
+/// answers to them, when it answers them in `session`; their replies,
+/// where they are told.
 fn told_before_closing(session: &mut Session, turn: &BossTurn, answers: Vec<Said>) -> Vec<Reply> {
     let thread = turn.thread();
     let told: Vec<(Reply, DateTime<Utc>)> = answers
@@ -550,7 +559,7 @@ fn told_before_closing(session: &mut Session, turn: &BossTurn, answers: Vec<Said
             (reply, said.at)
         })
         .collect();
-    if thread.is_none() && !told.is_empty() {
+    if turn.answers_in(session) && !told.is_empty() {
         let rows: Vec<SessionMessage> = told
             .iter()
             .map(|(reply, at)| SessionMessage {
@@ -1114,7 +1123,16 @@ pub(super) mod tests {
     /// The DM `turn` left closing on `done`, its closing words kept as
     /// [`keep`] keeps them, what it told between its calls, and `done`.
     async fn kept_in_dm(turn: Arc<BossTurn>, done: RunResult) -> (Session, Vec<Reply>, RunResult) {
-        let mut session = Session::new("desk", "person", "desk");
+        kept_in("desk", turn, done).await
+    }
+
+    /// As [`kept_in_dm`], in the session of `channel`.
+    async fn kept_in(
+        channel: &str,
+        turn: Arc<BossTurn>,
+        done: RunResult,
+    ) -> (Session, Vec<Reply>, RunResult) {
+        let mut session = Session::new(channel, "person", "desk");
         session.add_user_message("draw me the work by status", None);
         session.add_assistant_message(&done.response, 4);
         session.messages.last_mut().unwrap().desk = Some(DeskMark {
@@ -1309,6 +1327,42 @@ pub(super) mod tests {
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].thread.as_deref(), Some("p-1"));
         assert_eq!(answers[0].text, DIAGRAM);
+    }
+
+    #[tokio::test]
+    async fn a_threads_own_conversation_tells_its_answers_in_its_session() {
+        const ANSWER: &str = "Two tickets are blocked:\n- the login fix\n- the export";
+        let turn = BossTurn::new("c:1".into(), &[said_in("thread:p-1:m1")]);
+        streamed(&turn, &[(LOOKING, &GATHER), (DIAGRAM, &PR_WORK)], ANSWER);
+        let done = result(ANSWER, &[("data.query", true)], &[]);
+        let (session, answers, done) =
+            kept_in(&dm_thread_channel("p-1"), Arc::clone(&turn), done).await;
+        assert_eq!(turn.closing(&done), Closing::Told);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].text, DIAGRAM);
+        let between = session
+            .messages
+            .iter()
+            .find(|m| m.id == answers[0].id)
+            .expect("kept in the thread, where its runner announces it");
+        assert!(between.desk.as_ref().is_some_and(|mark| mark.told));
+        let reply = Reply::of(&session, &turn).expect("its answer is found");
+        assert_eq!(reply.text, ANSWER);
+        let mark = session.messages.last().unwrap().desk.clone().unwrap();
+        assert!(mark.told && !mark.note, "told, never a note: {mark:?}");
+
+        let elsewhere = BossTurn::new("c:1".into(), &[said_in("thread:p-2:m1")]);
+        streamed(&elsewhere, &[(LOOKING, &GATHER)], ANSWER);
+        let (session, _, _) = kept_in(
+            &dm_thread_channel("p-1"),
+            elsewhere,
+            result(ANSWER, &[("data.query", true)], &[]),
+        )
+        .await;
+        assert!(
+            session.messages.last().unwrap().desk.as_ref().unwrap().note,
+            "another thread's answer is told there"
+        );
     }
 
     #[tokio::test]
