@@ -26,6 +26,31 @@ struct Kept {
 }
 
 impl Kept {
+    /// How many notifications, and of them important ones, `agent_id` sent
+    /// `owner` in the hour to `at`: every promise it made them, and those
+    /// the ledger counts but a promise's ending, which its making counted.
+    fn sent(&self, owner: &str, agent_id: &str, at: DateTime<Utc>) -> (u64, u64) {
+        let since = at - LIMIT_WINDOW;
+        let notices = self
+            .notices
+            .iter()
+            .filter(|n| n.counted() && !self.promises.iter().any(|p| p.notice_id == Some(n.id)))
+            .map(|n| (&n.owner, &n.agent_id, n.created_at, n.importance));
+        let promises = self
+            .promises
+            .iter()
+            .map(|p| (&p.owner, &p.agent_id, p.created_at, p.importance));
+        notices
+            .chain(promises)
+            .filter(|(o, a, created, _)| *o == owner && *a == agent_id && *created > since)
+            .fold((0, 0), |(sent, important), (.., importance)| {
+                (
+                    sent + 1,
+                    important + u64::from(importance == Importance::Important),
+                )
+            })
+    }
+
     /// Ends waiting promise `id`, when `whose` is it, as `state` says.
     fn end(
         &mut self,
@@ -68,22 +93,7 @@ impl NoticeStore for MemoryNotices {
         if let Some((id, _)) = kept.keys.get(&key).filter(|(_, until)| *until > new.at) {
             return Ok(Admitted::Duplicate(*id));
         }
-        let since = new.at - LIMIT_WINDOW;
-        let (sent, important) = kept
-            .notices
-            .iter()
-            .filter(|n| {
-                n.owner == new.owner
-                    && n.agent_id == new.agent_id
-                    && n.created_at > since
-                    && n.counted()
-            })
-            .fold((0, 0), |(sent, important), n| {
-                (
-                    sent + 1,
-                    important + u64::from(n.importance == Importance::Important),
-                )
-            });
+        let (sent, important) = kept.sent(&new.owner, &new.agent_id, new.at);
         let held = new.held_after(limits, sent, important);
         let notice = new.kept(held);
         if held.is_none_or(Held::keyed) {
@@ -274,7 +284,7 @@ impl NoticeStore for MemoryNotices {
         Ok(())
     }
 
-    async fn make(&self, new: &NewPromise, most: usize) -> Result<Made> {
+    async fn make(&self, new: &NewPromise, most: usize, limits: Limits) -> Result<Made> {
         let mut kept = self.kept();
         let waiting = || {
             kept.promises
@@ -286,6 +296,10 @@ impl NoticeStore for MemoryNotices {
         }
         if waiting().count() >= most {
             return Ok(Made::Full);
+        }
+        let (sent, important) = kept.sent(&new.owner, &new.agent_id, new.at);
+        if limits.exceeded(new.importance, sent, important) {
+            return Ok(Made::Limited);
         }
         let promise = new.promise();
         kept.promises.push(promise.clone());

@@ -665,3 +665,59 @@ async fn when_a_job_runs_counts_the_runs_another_replica_made() {
         }
     );
 }
+
+/// Every promise's ending passes the hourly limit, so making one counts as
+/// the notification its ending is: "promise, then tell it" in a loop can't
+/// get round the limit, and a promise kept is never counted twice.
+#[tokio::test]
+async fn promising_and_telling_in_a_loop_stays_within_the_hourly_limit() {
+    let fx = fixture().await;
+    let per_hour = NoticePrefs::default().per_hour as usize;
+    let check = |title: String| {
+        json!({
+            "action": "when",
+            "title": title,
+            "when": { "check": { "prompt": "Is it true?" } },
+        })
+    };
+    for n in 0..per_hour {
+        let key = promises::key(promised(&fx.send("ann", check(format!("Round {n}"))).await));
+        let told = fx.send("ann", json!({ "title": "true", "key": key })).await;
+        assert_eq!(status(&told).0, "delivered", "its ending is exempt");
+    }
+    assert_eq!(fx.notifications("ann").len(), per_hour);
+    let over = fx.send("ann", check("One more".into())).await;
+    assert!(
+        !over.success
+            && over
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("hourly limit")),
+        "{:?}",
+        over.error
+    );
+    let after = fx.send("ann", json!({ "title": "and this" })).await;
+    assert_eq!(status(&after).0, "limited");
+    assert_eq!(fx.notifications("ann").len(), per_hour);
+}
+
+#[tokio::test]
+async fn an_agent_keeps_at_most_so_many_promises_waiting_for_one_person() {
+    let fx = fixture().await;
+    fx.prefer(
+        "ann",
+        NoticePrefs {
+            per_hour: crate::notices::MAX_PER_HOUR,
+            ..NoticePrefs::default()
+        },
+    )
+    .await;
+    for n in 0..MAX_WAITING {
+        promised(&fx.send("ann", when_merged(&format!("Merged {n}"))).await);
+    }
+    let over = fx.send("ann", when_merged("One more")).await;
+    assert!(!over.success);
+    assert!(over.error.unwrap().contains("the most at once"));
+    promised(&fx.send("ann", when_merged("Merged 0")).await);
+    promised(&fx.send("bob", when_merged("Theirs")).await);
+}
