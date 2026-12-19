@@ -58,6 +58,16 @@ pub struct SentState {
     pub deleted: bool,
 }
 
+/// Why an agent's share can't go now, since when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stuck {
+    pub why: String,
+    /// A fresh link from the person's own Desk is what would let it go.
+    pub relink: bool,
+    pub since: DateTime<Utc>,
+}
+
 /// The longest log an agent's page reads at once.
 pub const LOG_PAGE: i64 = 200;
 
@@ -474,6 +484,58 @@ impl DeskStore {
             .collect()
     }
 
+    /// Why `agent`'s share can't go now, if it can't.
+    pub async fn knows_stuck(&self, agent: &str) -> Result<Option<Stuck>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                "SELECT why, relink, since FROM knows_stuck WHERE agent = $1",
+                &[&agent],
+            )
+            .await?
+            .map(|r| {
+                Ok(Stuck {
+                    why: r.try_get(0)?,
+                    relink: r.try_get(1)?,
+                    since: r.try_get(2)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// `agent`'s share can't go, for `why`: whether that is news (it went,
+    /// or couldn't for another reason, before). Kept since it first
+    /// couldn't for this reason.
+    pub async fn knows_stick(
+        &self,
+        agent: &str,
+        why: &str,
+        relink: bool,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let changed = client
+            .execute(
+                "INSERT INTO knows_stuck (agent, why, relink, since) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (agent) DO UPDATE SET why = EXCLUDED.why, relink = EXCLUDED.relink, \
+                   since = EXCLUDED.since \
+                 WHERE knows_stuck.why IS DISTINCT FROM EXCLUDED.why \
+                   OR knows_stuck.relink IS DISTINCT FROM EXCLUDED.relink",
+                &[&agent, &why, &relink, &at],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    /// `agent`'s share goes: whether it couldn't before.
+    pub async fn knows_unstick(&self, agent: &str) -> Result<bool> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .execute("DELETE FROM knows_stuck WHERE agent = $1", &[&agent])
+            .await?
+            > 0)
+    }
+
     /// Each board's tickets' open assignments: (board, session).
     pub async fn knows_assigned(&self) -> Result<Vec<(Uuid, Uuid)>> {
         let client = self.pool().get().await?;
@@ -815,6 +877,54 @@ mod tests {
                     .unwrap(),
                 serde_json::json!({})
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stuck_share_is_news_once_per_reason_and_gone_once_it_goes() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let at = |m: i64| {
+                DateTime::parse_from_rfc3339("2026-12-19T10:00:00Z")
+                    .unwrap()
+                    .to_utc()
+                    + chrono::Duration::minutes(m)
+            };
+            assert_eq!(store.knows_stuck("hub/allan").await.unwrap(), None);
+            assert!(!store.knows_unstick("hub/allan").await.unwrap());
+            assert!(store
+                .knows_stick("hub/allan", "token ended", true, at(0))
+                .await
+                .unwrap());
+            // The same reason again is no news, and keeps its first time.
+            assert!(!store
+                .knows_stick("hub/allan", "token ended", true, at(5))
+                .await
+                .unwrap());
+            assert_eq!(
+                store.knows_stuck("hub/allan").await.unwrap(),
+                Some(Stuck {
+                    why: "token ended".into(),
+                    relink: true,
+                    since: at(0),
+                })
+            );
+            assert!(store
+                .knows_stick("hub/allan", "out of reach", false, at(10))
+                .await
+                .unwrap());
+            assert_eq!(
+                store
+                    .knows_stuck("hub/allan")
+                    .await
+                    .unwrap()
+                    .map(|s| s.since),
+                Some(at(10))
+            );
+            assert_eq!(store.knows_stuck("hub/bea").await.unwrap(), None);
+            assert!(store.knows_unstick("hub/allan").await.unwrap());
+            assert_eq!(store.knows_stuck("hub/allan").await.unwrap(), None);
         })
         .await;
     }

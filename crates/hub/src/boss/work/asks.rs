@@ -240,7 +240,7 @@ fn carry_wait(carries: i32) -> chrono::Duration {
 fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
     let time = item.carries + 1;
     NewNotice {
-        conversation: item.conversation,
+        conversation: item.acting(),
         kind: NoticeKind::CarryOn,
         source: "hub".into(),
         about: Some(format!("item:{}", item.id)),
@@ -281,7 +281,7 @@ pub async fn tell_carried(
         let Some(at) = item.carry_at else { continue };
         let notice = stalled(&item).then(|| carry_notice(&item, at));
         match store.fire_carry(item.id, at, notice.as_ref()).await {
-            Ok(Some(seq)) => told.told.push((item.conversation, seq)),
+            Ok(Some(seq)) => told.told.push((item.acting(), seq)),
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(item = %item.id, error = %e, "an ask's carry-on notice wasn't recorded");

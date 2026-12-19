@@ -266,7 +266,7 @@ pub(super) fn resolved(items: &[WorkItem], said: &str) -> Result<Uuid, String> {
 }
 
 /// The short name an item is given by: the start of its id.
-fn handle(id: Uuid) -> String {
+pub(super) fn handle(id: Uuid) -> String {
     id.to_string()[..HANDLE].to_string()
 }
 
@@ -744,7 +744,7 @@ fn indexed(depth: usize, item: &WorkItem, closed: Option<usize>) -> String {
 /// The `due` notice of `item`, due at `due_at`: one per item and due time.
 pub fn due_notice(item: &WorkItem, due_at: DateTime<Utc>) -> NewNotice {
     NewNotice {
-        conversation: item.conversation,
+        conversation: item.acting(),
         kind: NoticeKind::Due,
         source: "hub".into(),
         about: Some(format!("item:{}", item.id)),
@@ -786,7 +786,7 @@ pub async fn tell_due(
             .fire_due(item.id, due_at, &due_notice(&item, due_at))
             .await
         {
-            Ok(Some(seq)) => told.told.push((item.conversation, seq)),
+            Ok(Some(seq)) => told.told.push((item.acting(), seq)),
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(item = %item.id, error = %e, "a work item's due notice wasn't recorded");

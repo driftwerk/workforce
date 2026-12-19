@@ -1,6 +1,7 @@
 //! `GET`/`PUT /api/agents/{id}/sentinel-asks`: whether an agent acts on its
 //! own or asks first ([`crate::sentinel_switch`]). Its owner and admins see
-//! and flip it; anyone else gets 404, as for every per-agent read.
+//! and flip it, and read what it did on its own; anyone else gets 404, as
+//! for every per-agent read.
 
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use workforce_common::sentinel_asks::Asks;
 
 use crate::api_handlers::desk_boss_links::{err, Rejection};
 use crate::gateway::{authorise_agent_reader, CallerContext, GatewayState, WsQuery};
+use crate::sentinel_asks::RanPage;
 use crate::sentinel_switch::{self, By, Shown, Unflipped};
 
 /// What a `PUT` sets.
@@ -55,6 +57,48 @@ pub async fn put_sentinel_asks(
         }
         Err(e @ Unflipped::NotSaved(_)) => Err(err(StatusCode::CONFLICT, &e.to_string())),
     }
+}
+
+/// Which page of what an agent did on its own a `GET` reads.
+#[derive(Debug, Deserialize)]
+pub struct RanQuery {
+    pub token: Option<String>,
+    /// A page's `next`: the page after it.
+    pub before: Option<String>,
+}
+
+/// `GET /api/agents/{id}/sentinel-asks/ran[?before=]`: what the agent did on
+/// its own, newest first, a page at a time, for whoever may see its switch.
+pub async fn get_ran_on_its_own(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    Query(query): Query<RanQuery>,
+    headers: HeaderMap,
+) -> Result<Json<RanPage>, Rejection> {
+    let (service, _) =
+        authorise_agent_reader(&state, &headers, query.token.as_deref(), &id).await?;
+    let before = query
+        .before
+        .as_deref()
+        .map(str::parse::<i64>)
+        .transpose()
+        .map_err(|_| err(StatusCode::BAD_REQUEST, "before is a page's next"))?;
+    let telemetry = Arc::clone(&service.telemetry_store);
+    let agent = service.agent_id.as_str().to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::sentinel_asks::ran_on_its_own(telemetry.as_ref(), &agent, before)
+    })
+    .await
+    .map_err(eyre::Report::from)
+    .and_then(|read| read)
+    .map(Json)
+    .map_err(|e| {
+        tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "Couldn't read what the agent did on its own");
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Couldn't read what it did on its own just now.",
+        )
+    })
 }
 
 /// Who `caller` is to the switch, from the hub's API.

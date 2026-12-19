@@ -102,8 +102,8 @@ pub enum Category {
     /// What agents did on the person's computer through Desk, and the
     /// browser screenshots that activity names.
     DeskActivity,
-    /// What agents notified the person of, and how they want each agent's
-    /// notifications.
+    /// What agents notified the person of, how they want each agent's
+    /// notifications, and what agents promised to tell them.
     Notifications,
     CostLedger,
     ConfigReferences,

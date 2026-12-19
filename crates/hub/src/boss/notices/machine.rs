@@ -291,17 +291,20 @@ pub(crate) async fn record(
     };
     let mut kept = Vec::new();
     let mut failed = None;
-    let mut woken = false;
+    let mut woken = std::collections::BTreeSet::new();
     for h in heard {
-        match bosses.store.record(&h.to(conversation)).await {
+        let notice = crate::boss::channels::routed(bosses.store.as_ref(), h.to(conversation)).await;
+        match bosses.store.record(&notice).await {
             Ok(recorded) => {
-                woken |= recorded.is_some();
+                if recorded.is_some() {
+                    woken.insert(notice.conversation);
+                }
                 kept.push(h.dedupe().to_string());
             }
             Err(e) => failed = Some(e),
         }
     }
-    if woken {
+    for conversation in woken {
         bosses.bus.kick(conversation).await;
     }
     failed.map_or(Ok(kept), Err)

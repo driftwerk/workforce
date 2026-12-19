@@ -23,6 +23,7 @@ use workforce_desk::update_write::SessionLink;
 use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
+use super::channels::Event;
 use super::closing::{BossTurn, Closing, Reply};
 use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
@@ -367,6 +368,24 @@ impl Runner {
         }
     }
 
+    /// Wakes the children of `c`'s family that wait for a slot of its
+    /// [`super::channels::MAX_PARALLEL`], once `c`, a child, let its own go.
+    async fn freed(&self, c: &Conversation) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        let Some(child) = &c.child else {
+            return Ok(());
+        };
+        for sibling in store.children(child.parent, false).await? {
+            if sibling.id != c.id
+                && sibling.pause.is_none()
+                && !store.pending(sibling.id, 1).await?.is_empty()
+            {
+                self.bosses.bus.kick(sibling.id).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `id` is unpaused with notices pending.
     async fn owed(&self, id: Uuid) -> Result<bool> {
         let store = self.bosses.store.as_ref();
@@ -391,9 +410,24 @@ impl Runner {
         if !self.hands.conversing(&c) {
             return Ok(false);
         }
-        let Some(_claim) = self.hands.claim(&c)? else {
+        let Some(claim) = self.hands.claim(&c)? else {
             return Ok(false);
         };
+        let ran = self.holding(id, gives).await;
+        drop(claim);
+        if let Err(e) = self.freed(&c).await {
+            tracing::warn!(conversation = %id, error = %format!("{e:#}"), "the channels waiting for a boss's slot weren't woken: the sweep wakes them");
+        }
+        ran
+    }
+
+    /// Runs `id`'s turns, its claim held, while notices are pending.
+    async fn holding(
+        self: &Arc<Self>,
+        id: Uuid,
+        gives: &tokio::sync::Mutex<Gives>,
+    ) -> Result<bool> {
+        let store = self.bosses.store.as_ref();
         store.release(id, None).await?;
         loop {
             let Some(c) = store.conversation(id).await? else {
@@ -439,7 +473,7 @@ impl Runner {
         let store = self.bosses.store.as_ref();
         let mark = self.hands.context(c).await?;
         let owed = c.reseed || self.hands.kept_context(c).await?.as_ref() != Some(&mark);
-        let regiven = match owed {
+        let owed_whole = match owed {
             true => Some(owed_again(store, c, self.hands.timezone()).await?),
             false => None,
         };
@@ -456,6 +490,15 @@ impl Runner {
             .await?;
             return Ok(false);
         }
+        let family = super::channels::index(store, c, |about| async move {
+            self.hands.still_needs(c, &about).await
+        })
+        .await?;
+        let regiven = [owed_whole, family]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
@@ -484,6 +527,9 @@ impl Runner {
                             },
                         )
                         .await;
+                }
+                if let Err(e) = super::channels::settle(&self.bosses, c).await {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels whose work closed weren't marked done");
                 }
                 if !stopped {
                     self.carry_on(c).await;
@@ -677,6 +723,12 @@ impl Runner {
         let until = Utc::now() + chrono::Duration::from_std(backoff(failures))?;
         store.pause(c.id, PauseWhy::Failing, Some(until)).await?;
         if failures == SAY_FAILING_AT {
+            if let Err(e) =
+                super::channels::tell_main(&self.bosses, c, Event::Failing, &c.latest_turn(), error)
+                    .await
+            {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main wasn't told its channel keeps failing");
+            }
             let said = format!(
                 "{}. I'll keep trying; Resume tries again now.",
                 super::state::failing(failures)

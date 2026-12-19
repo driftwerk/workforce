@@ -215,9 +215,9 @@ text_enum!(NoticeKind {
 
 impl NoticeKind {
     /// How much a row of this kind matters in the boss's DM: what went
-    /// wrong, waits on the person or was handed to them is important; its
-    /// sessions' turns, its own books, its plans' moves and its roundups
-    /// are routine. A
+    /// wrong, waits on the person, was handed to them or a channel tells
+    /// main of is important; its sessions' turns, its own books, its plans'
+    /// moves and its roundups are routine. A
     /// watch's end is weighed by how it ended ([`super::dm::weight`]).
     pub fn weight(self) -> Weight {
         match self {
@@ -230,14 +230,14 @@ impl NoticeKind {
             | Self::PersonElsewhere
             | Self::Handed
             | Self::WatchEnd
+            | Self::Channel
             | Self::Person => Weight::Important,
             Self::TurnEnd
             | Self::Due
             | Self::CarryOn
             | Self::Preference
             | Self::Roundup
-            | Self::Plan
-            | Self::Channel => Weight::Routine,
+            | Self::Plan => Weight::Routine,
         }
     }
 
@@ -448,6 +448,11 @@ pub struct WorkItem {
 }
 
 impl WorkItem {
+    /// The conversation of its family that acts on it.
+    pub fn acting(&self) -> Uuid {
+        self.held_by.unwrap_or(self.conversation)
+    }
+
     /// Whether its `due` notice is owed by `now`.
     pub fn due_by(&self, now: DateTime<Utc>) -> bool {
         self.state.is_open()
@@ -616,8 +621,10 @@ pub trait BossStore: Send + Sync {
     async fn find(&self, key: &BossKey) -> Result<Option<Conversation>>;
     /// The child of `parent`, a main conversation, for the work `item` or,
     /// with none, the thread on `anchor`, made with `id` when there is none.
-    /// An error when `parent` is a child itself, or when the child its key
-    /// names is another conversation's.
+    /// An error when `parent` is a child itself, when the child its key
+    /// names is another conversation's, or when one would be made while
+    /// [`MAX_OPEN`](crate::boss::channels::MAX_OPEN) are open beside it
+    /// already: the cap holds however many replicas open one at once.
     async fn ensure_child(
         &self,
         id: Uuid,
@@ -628,6 +635,10 @@ pub trait BossStore: Send + Sync {
     /// `parent`'s children, oldest first: those archived too when
     /// `archived`.
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
+    /// Makes the open thread `thread` the channel for `item`, an open piece
+    /// of work at the top of its main's list that has no channel yet: the
+    /// thread as it is now, or `None` when it can't be.
+    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>>;
     /// Moves the child `id` to `state`, from when it is done or archived
     /// first: the child as it is now, or `None` when there is no such child.
     async fn set_channel_state(
@@ -645,6 +656,8 @@ pub trait BossStore: Send + Sync {
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge>;
     /// The charge on `session`, if any.
     async fn charged_to(&self, session: &str) -> Result<Option<Charge>>;
+    /// The charges on `conversation`, oldest first.
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>>;
     /// `person`'s main conversations; their children are each one's
     /// [`children`](Self::children).
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>>;
@@ -718,7 +731,8 @@ pub trait BossStore: Send + Sync {
     async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool>;
     /// Unpaused conversations with a notice pending, or given to a turn, for
     /// longer than `age`: one a kick missed, or whose turn was lost with its
-    /// replica.
+    /// replica. A routine channel notice pending wakes none: it waits for
+    /// its conversation's next turn.
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
     /// Up to `limit` of its `asked` notices the hub hasn't looked past yet,
     /// oldest first.
@@ -789,9 +803,10 @@ pub trait BossStore: Send + Sync {
     async fn item(&self, id: Uuid) -> Result<Option<WorkItem>>;
     /// Up to `limit` items whose `due` notice is owed, earliest first.
     async fn due_items(&self, limit: usize) -> Result<Vec<WorkItem>>;
-    /// Marks the open item's `due_at` told and records `notice` with it, at
-    /// once; the notice's `seq`, or `None` when it was told already, its
-    /// `due_at` moved, or it is done or dropped.
+    /// Marks the open item's `due_at` told and records `notice`, for the
+    /// conversation acting on it, with it, at once; the notice's `seq`, or
+    /// `None` when it was told already, its `due_at` moved, or it is done
+    /// or dropped.
     async fn fire_due(
         &self,
         id: Uuid,

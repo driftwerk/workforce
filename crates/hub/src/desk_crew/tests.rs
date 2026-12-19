@@ -1136,7 +1136,7 @@ async fn overseeing_on(
 }
 
 /// [`overseeing`], its boss's conversations kept in `store`: one that
-/// runs as one conversation acts with the boss's seventeen tools; and its
+/// runs as one conversation acts with the boss's eighteen tools; and its
 /// model.
 pub(crate) async fn overseeing_conversing(
     dir: &Path,
@@ -2424,6 +2424,7 @@ mod inside;
 mod close_asked;
 mod closing;
 mod conversing;
+mod conversing_channels;
 mod conversing_machines;
 mod conversing_plans;
 mod conversing_slack;
