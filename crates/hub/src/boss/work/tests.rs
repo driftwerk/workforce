@@ -1305,7 +1305,7 @@ async fn a_save_lost_to_another_conversation_names_who_took_it() {
     let tool = WorkTool::new(Arc::clone(&store), "desk");
     assert_eq!(
         tool.unsaved(&thread, &read).await,
-        "Not changed: #Billing export acts on “Billing export”; tell it there."
+        "Not changed: #Billing export acts on “Billing export”; tell main with crew.channel tell, which can hand it to you or tell the one acting on it."
     );
     assert!(tool
         .unsaved(&main, &read)

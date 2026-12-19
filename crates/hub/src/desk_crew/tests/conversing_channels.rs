@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
-use crate::boss::store::{ChannelState, Conversation, NoticeKind};
+use crate::boss::store::{ChannelState, Conversation, Notice, NoticeKind};
 use crate::boss::{BossKey, BossStore};
 
 /// `tool` called with `input` in a running turn of the conversation `at`.
@@ -24,6 +24,36 @@ async fn call(boss: &AgentService, at: Uuid, tool: &str, input: Value) -> Result
         true => Ok(r.output.as_str().unwrap_or_default().to_string()),
         false => Err(r.error.unwrap_or_default()),
     }
+}
+
+/// The notice kept for `at` of `text`, said by a turn of `by` to `to`, the
+/// key `dedupe` makes of that turn's words: found whichever turn of `by`
+/// said it and whether or not a turn of `at` took it since, as the boss
+/// runs turns of both meanwhile.
+async fn said_to(
+    store: &dyn BossStore,
+    at: Uuid,
+    (by, to): (Uuid, Uuid),
+    text: &str,
+    dedupe: impl Fn(&str) -> String,
+) -> Notice {
+    let by = store.conversation(by).await.unwrap().unwrap();
+    let said = Uuid::new_v5(&to, text.as_bytes());
+    for turns in (0..=by.turns).rev() {
+        let turn = Conversation {
+            turns,
+            ..by.clone()
+        }
+        .latest_turn();
+        if let Some(n) = store
+            .noticed(at, &dedupe(&format!("{turn}:{said}")))
+            .await
+            .unwrap()
+        {
+            return n;
+        }
+    }
+    panic!("{text:?} was never told")
 }
 
 async fn child(store: &dyn BossStore, main: &Conversation) -> Conversation {
@@ -78,11 +108,17 @@ async fn main_opens_tells_takes_back_and_closes_a_channel_that_tells_it_back() {
         channel(json!({ "action": "tell", "channel": named, "text": "Semicolons for DE." }))
             .await
             .unwrap();
-        let given = store.pending(billing.id, 10).await.unwrap();
-        assert!(
-            given.iter().any(|n| n.notice.kind == NoticeKind::Handed
-                && n.notice.text == "Main: Semicolons for DE."),
-            "{given:?}"
+        let given = said_to(
+            store.as_ref(),
+            billing.id,
+            (main.id, billing.id),
+            "Semicolons for DE.",
+            |key| format!("main:{key}"),
+        )
+        .await;
+        assert_eq!(
+            (given.notice.kind, given.notice.text.as_str()),
+            (NoticeKind::Handed, "Main: Semicolons for DE.")
         );
 
         let beside = |input: Value| call(&boss, billing.id, crate::boss::channels::NAME, input);
@@ -95,11 +131,18 @@ async fn main_opens_tells_takes_back_and_closes_a_channel_that_tells_it_back() {
         beside(json!({ "action": "tell", "text": "This changes the release plan." }))
             .await
             .unwrap();
-        let told = store.pending(main.id, 10).await.unwrap();
+        let told = said_to(
+            store.as_ref(),
+            main.id,
+            (billing.id, billing.id),
+            "This changes the release plan.",
+            |key| format!("channel:{}:tell_main:{key}", billing.id),
+        )
+        .await;
+        assert_eq!(told.notice.kind, NoticeKind::Channel);
         assert!(
-            told.iter().any(|n| n.notice.kind == NoticeKind::Channel
-                && n.notice.text.contains("tells you")
-                && n.notice.text.contains("This changes the release plan.")),
+            told.notice.text.contains("tells you")
+                && told.notice.text.contains("This changes the release plan."),
             "{told:?}"
         );
 
