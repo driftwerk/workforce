@@ -135,13 +135,13 @@ pub(crate) async fn send(
             let shown = shown(*taken);
             let reached = deliver(store, &reach, owner, &shown, &prefs).await;
             if !reached.anywhere() {
-                store.withdraw(owner, taken.id).await?;
+                store.withdraw(owner, shown.id).await?;
                 eyre::bail!(
                     "the notification reached them nowhere: they have no Desk conversation with \
                      you here, and no Slack this hub can message"
                 );
             }
-            Sent::Delivered(taken.id, reached)
+            Sent::Delivered(shown.id, reached)
         }
     };
     super::changed(owner).await;
@@ -150,8 +150,9 @@ pub(crate) async fn send(
 
 /// Tells `owner` `sending` from `agent_id`, an agent gone from the hub, at
 /// `at`: taken into their ledger, then delivered through the first of
-/// `carriers` they have a Desk DM with. Kept even when it reaches them
-/// nowhere, so it waits for them in History: the notification in the ledger.
+/// `carriers` they have a Desk DM with, else through the first one's Slack.
+/// Kept even when it reaches them nowhere, so it waits for them in History:
+/// the notification in the ledger.
 pub(crate) async fn send_agentless(
     store: &dyn NoticeStore,
     carriers: &[Arc<AgentService>],
@@ -169,22 +170,21 @@ pub(crate) async fn send_agentless(
     let id = taken.id;
     if taken.held.is_none() {
         let shown = shown(*taken);
-        let reached = futures::stream::iter(
-            carriers
-                .iter()
-                .filter(|service| desk_target(service, owner).is_some()),
-        )
-        .then(|service| {
-            let reach = Reach {
-                service,
-                voice: None,
-            };
-            let shown = &shown;
-            let prefs = &prefs;
-            async move { deliver(store, &reach, owner, shown, prefs).await }
-        })
-        .any(|reached| std::future::ready(reached.anywhere()))
-        .await;
+        let (dm, rest): (Vec<_>, Vec<_>) = carriers
+            .iter()
+            .partition(|service| desk_target(service, owner).is_some());
+        let reached = futures::stream::iter(dm.into_iter().chain(rest.into_iter().take(1)))
+            .then(|service| {
+                let reach = Reach {
+                    service,
+                    voice: None,
+                };
+                let shown = &shown;
+                let prefs = &prefs;
+                async move { deliver(store, &reach, owner, shown, prefs).await }
+            })
+            .any(|reached| std::future::ready(reached.anywhere()))
+            .await;
         if !reached {
             tracing::warn!(target: "notices", notice = %id, "a notification from a removed agent reached its person nowhere; it waits in their History");
         }

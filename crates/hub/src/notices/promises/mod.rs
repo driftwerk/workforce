@@ -582,7 +582,7 @@ pub(crate) async fn open_lines(
     let read = store
         .promises(owner, Some(agent_id), MAX_WAITING + 1)
         .await?;
-    let more = read.iter().filter(|p| p.waiting()).count() > MAX_WAITING;
+    let more = made_in.is_none() && read.iter().filter(|p| p.waiting()).count() > MAX_WAITING;
     Ok(read
         .iter()
         .take(MAX_WAITING)
