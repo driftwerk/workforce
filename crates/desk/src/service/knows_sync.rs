@@ -337,6 +337,25 @@ impl Desk {
             .map_err(internal)
     }
 
+    /// `agent`'s share can't go, for `why`: whether that is news.
+    pub async fn knows_stick(
+        &self,
+        agent: &str,
+        why: &str,
+        relink: bool,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DeskError> {
+        self.store()
+            .knows_stick(agent, why, relink, now)
+            .await
+            .map_err(internal)
+    }
+
+    /// `agent`'s share goes: whether it couldn't before.
+    pub async fn knows_unstick(&self, agent: &str) -> Result<bool, DeskError> {
+        self.store().knows_unstick(agent).await.map_err(internal)
+    }
+
     /// `agent`'s hub took `sent`: recorded, so it isn't sent again and a
     /// narrowing can offer to delete it.
     pub async fn knows_mark_sent(
