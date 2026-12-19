@@ -190,6 +190,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
         .find(DESK_CHANNEL, &person)
         .unwrap()
         .expect("their conversation with the agent");
+    let dm = scout.sessions.get(&dm.id).unwrap().expect("its messages");
     let marks: Vec<_> = dm
         .messages
         .iter()

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::{TimeDelta, Utc};
+use chrono::{SubsecRound, TimeDelta, Utc};
 use serde_json::{json, Value};
 use workforce_agent::tools::ToolResult;
 use workforce_common::channels::desk::{DeliveryKind, DeskNotification, DESK_CHANNEL};
@@ -239,7 +239,7 @@ async fn a_due_promise_is_taken_once_until_let_go_and_ends_once() {
                 .await
                 .unwrap(),
         );
-        let now = Utc::now() + TimeDelta::seconds(1);
+        let now = (Utc::now() + TimeDelta::seconds(1)).trunc_subsecs(6);
         let taken = store.take_due(now, TimeDelta::minutes(3), 8).await.unwrap();
         assert_eq!(taken.iter().map(|t| t.id).collect::<Vec<_>>(), [p.id]);
         assert!(store
