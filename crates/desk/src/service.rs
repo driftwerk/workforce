@@ -7056,11 +7056,11 @@ impl Desk {
         codex::Permissions::of(mode, approve_for_me || alone, charged && !alone)
     }
 
-    /// Whether the boss with a live charge of `id` acts on its own now.
+    /// Whether the boss that runs `id` drives it on its own now
+    /// ([`Self::drives_alone`]).
     fn runs_alone(&self, id: Uuid) -> bool {
         self.charge_of(id)
-            .filter(|c| c.live())
-            .is_some_and(|c| self.acts_on_its_own(&c.boss))
+            .is_some_and(|c| self.drives_alone(id, &c.boss))
     }
 
     /// What Codex says `id`'s thread runs in: kept, and said in Activity

@@ -572,8 +572,9 @@ async fn an_agents_codex_sessions_run_as_fast_as_the_agent() {
 }
 
 /// A Codex session a boss that acts on its own runs is left to Approve for
-/// me while it does, and goes back to its boss's asking the moment that
-/// boss asks first again; its record keeps only what the person chose.
+/// me while it does, at Act or above, and goes back to its boss's asking
+/// the moment that boss asks first again; it is never put in auto, and its
+/// record keeps only what the person chose.
 #[tokio::test]
 async fn a_boss_that_acts_on_its_own_leaves_its_codex_session_to_approve_for_me() {
     with_test_pool(build_pool, |pool| async move {
@@ -594,7 +595,7 @@ async fn a_boss_that_acts_on_its_own_leaves_its_codex_session_to_approve_for_me(
         let server = serve(dir.path());
         let by = crate::crew::By::manager("boss-1", "Boss", "Routine.");
         let s = d
-            .create_for(codex_session(dir.path(), false), &boss, by)
+            .create_for(codex_session(dir.path(), false), &boss, by.clone())
             .await
             .unwrap();
         let _ws = server.await.unwrap();
@@ -606,6 +607,25 @@ async fn a_boss_that_acts_on_its_own_leaves_its_codex_session_to_approve_for_me(
         assert_eq!(d.codex_permissions(s.id, None, false), approving);
         assert!(!d.acts_on_its_own("hub-b/boss-1"), "never one served");
         assert!(!s.approve_for_me && !d.record(s.id).unwrap().approve_for_me);
+        // Auto is Claude Code's alone: on Codex it would open the network.
+        assert!(matches!(
+            d.set_mode(s.id, crate::mode::Mode::Auto, by.clone()).await,
+            Err(DeskError::Invalid(_))
+        ));
+        // A boss that only suggests leaves what it asks to the person.
+        let at = |level: &str| {
+            d.set_bosses(vec![super::Boss {
+                agent: "boss-1".into(),
+                name: "Boss".into(),
+                scope: crate::scope::Scope::Ungrouped,
+                level: level.into(),
+                takes_questions: true,
+            }])
+        };
+        at("suggest");
+        assert_eq!(d.codex_permissions(s.id, None, false), asking);
+        at("act");
+        assert_eq!(d.codex_permissions(s.id, None, false), approving);
 
         judge.alone.store(false, Ordering::SeqCst);
         assert_eq!(d.codex_permissions(s.id, None, false), asking);

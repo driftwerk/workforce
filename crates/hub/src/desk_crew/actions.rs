@@ -977,11 +977,14 @@ impl CrewHub {
         if let Some(not_its) = self.close_not_its(action, o, boss) {
             return not_its;
         }
-        // A mode that doesn't ask is an unbound overseer's alone: not even
-        // suggested, as Desk refuses it from anyone else. A boss served
-        // from a grant is never unbound.
+        // A mode that doesn't ask is an unbound overseer's alone, but for
+        // auto from one that acts on its own: not even suggested, as Desk
+        // refuses it from anyone else. A boss served from a grant is
+        // neither.
         if let Action::SetMode { mode, .. } = action {
-            if !mode.asks() {
+            let alone =
+                *mode == Mode::Auto && !served && boss.is_some_and(|b| self.acts_on_its_own_now(b));
+            if !mode.asks() && !alone {
                 return Gate::Refuse;
             }
         }
@@ -1163,8 +1166,8 @@ impl CrewHub {
             // Desk's own boards: ordinary work at Act (deleting is above).
             Action::ChangeTicket { .. } | Action::CreateTicket { .. } => (true, None),
             // At Act, only to a mode that still asks before it runs a
-            // command; any other is an unbound overseer's alone.
-            // Only a mode that asks gets here.
+            // command, or to auto for one that acts on its own; any other
+            // is an unbound overseer's alone, refused above.
             Action::SetMode { .. } => (o.act.set_mode, Some(switch::SET_MODE)),
         };
         match (allowed, needs) {

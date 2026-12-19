@@ -718,6 +718,67 @@ async fn a_kept_auto_mode_ends_with_unbound_and_with_the_persons_resume() {
     .await;
 }
 
+/// A boss at Act that acts on its own puts a Claude Code session it runs in
+/// auto, and the save that makes it ask first, through its settings, puts
+/// the session back in its own mode at once: never by hand here.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_asks_first_takes_a_boss_on_its_owns_session_out_of_auto() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let at_act = UNBOUND.replace("level = \"full\"", "level = \"act\"");
+        let alone = format!("{at_act}[sentinel]\nasks = \"dangerous\"\n");
+        let (overseer, crew, d, llm) = overseeing(&base, pool, "ok", &alone, &[]).await;
+        super::boss_allows(&llm).await;
+        eventually("the overseer's tools", async || {
+            overseer.tools.has("crew.set_mode").then_some(())
+        })
+        .await;
+        let (_, o) = crew.overseer_service().unwrap();
+        assert!(!crew.unbound(&o), "at Act");
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let s = new_session(&d, &base, "acme-web").await;
+        hook_url(&base, s.id).await;
+        d.take_on(s.id, &boss, How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        let tool = overseer.tools.get("crew.set_mode").unwrap();
+        let set = |mode: &str| json!({"session_id": s.id.to_string(), "mode": mode, "reason": "Routine."});
+        let done = tool.execute(set("auto")).await.unwrap();
+        assert!(done.output["done"].is_string(), "{done:?}");
+        started_in(&base, s.id, "auto").await;
+        let not_run = tool.execute(set("bypassPermissions")).await.unwrap();
+        assert!(not_run.output["done"].is_null(), "{not_run:?}");
+
+        let before = starts_of(&base, s.id);
+        let current = std::fs::read_to_string(
+            overseer
+                .workspace
+                .join(workforce_common::config_files::WORKSPACE_CONFIG),
+        )
+        .unwrap();
+        assert!(current.contains("asks = \"dangerous\""), "{current}");
+        let store = crate::serve::shared_workflow_store(&overseer.config).await;
+        crate::agent_config_write::save(
+            &overseer,
+            "desk",
+            store.as_deref(),
+            &current.replace("asks = \"dangerous\"", "asks = \"risky\""),
+            workforce_orchestrator::workflow_store::EditContext::new("sentinel", None),
+            |now| now == Some(current.as_str()),
+        )
+        .await
+        .unwrap();
+        let args = next_start(&base, s.id, &before).await;
+        assert!(!args.contains("--permission-mode"), "{args}");
+        eventually("its own mode", async || {
+            d.view(s.id).unwrap().mode.is_none().then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
 /// What ends an unbound boss's hold over a running session in auto mode.
 #[derive(Debug, Clone, Copy)]
 enum Ends {

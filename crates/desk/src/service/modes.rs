@@ -3,12 +3,12 @@
 //!
 //! A mode that still asks before it runs a command (manual, accept edits,
 //! plan) is kept until it is changed. One that doesn't is an unbound
-//! boss's (auto, bypass) or one that acts on its own's (auto only), on a
-//! session it runs, and lasts only as long as both hold: at any later start
-//! it is dropped, and the session starts in its own mode, unless the boss
-//! that set it still may and still runs it. The person resuming it
-//! themselves drops it too. A dropped one
-//! is kept, marked, until the session has started again out of it: an
+//! boss's (auto, bypass), or auto on a Claude Code session for a boss that
+//! acts on its own, on a session it runs, and lasts only as long as both
+//! hold: at any later start it is dropped, and the session starts in its
+//! own mode, unless the boss that set it still may and still runs it. The
+//! person resuming it themselves drops it too. A dropped one is kept,
+//! marked, until the session has started again out of it: an
 //! engine that resumes a conversation in what it last ran in (Codex) is put
 //! back in its default, never left in it, whatever ends in between.
 
@@ -148,13 +148,23 @@ impl Desk {
             .map_err(DeskError::Internal)
     }
 
-    /// Whether `boss` may keep `id` in `mode`: one that asks, always; auto,
-    /// while it runs `id` and acts on its own or is unbound; bypass, only
-    /// unbound.
+    /// Whether `boss` may keep `id` in `mode`: one that asks, always; auto
+    /// on a Claude Code session, while it runs it and acts on its own
+    /// ([`Self::drives_alone`]); any, while it is unbound and runs it.
     fn may_keep(&self, id: Uuid, boss: &str, mode: Mode) -> bool {
         mode.asks()
             || self.unbound_runs(id, boss)
-            || (mode == Mode::Auto && self.live_charge_by(id, boss) && self.acts_on_its_own(boss))
+            || (mode == Mode::Auto
+                && self.record(id).is_ok_and(|r| r.engine == Engine::Claude)
+                && self.drives_alone(id, boss))
+    }
+
+    /// Whether `boss` runs `id`, deciding what it asks (at Act or Act
+    /// fully), and acts on its own now.
+    pub(crate) fn drives_alone(&self, id: Uuid, boss: &str) -> bool {
+        self.live_charge_by(id, boss)
+            && self.boss_decides_requests(boss)
+            && self.acts_on_its_own(boss)
     }
 
     /// Whether `boss`'s charge of `id` is live.
@@ -235,8 +245,8 @@ impl Desk {
     }
 
     /// Whether boss `boss` may act on `id` now, as far as its mode goes:
-    /// while it runs in a mode that doesn't ask, only an unbound boss that
-    /// runs it may, until Desk has put it back in its own mode.
+    /// while it runs in a mode that doesn't ask, only the boss that runs it
+    /// and may keep it there, until Desk has put it back in its own mode.
     pub fn boss_may_drive(&self, id: Uuid, boss: &str) -> Result<(), String> {
         let Some(mode) = self.live_mode(id) else {
             return Ok(());
@@ -260,8 +270,8 @@ impl Desk {
     }
 
     /// Whether `id` runs in a mode that doesn't ask while the boss that
-    /// runs it (if any) isn't unbound over it: it is on its way back to its
-    /// own mode, and only the person drives it until then.
+    /// runs it (if any) may no longer keep it there: it is on its way back
+    /// to its own mode, and only the person drives it until then.
     pub(crate) fn mode_ending(&self, id: Uuid) -> bool {
         self.live_mode(id).is_some_and(|mode| {
             !self
@@ -273,7 +283,8 @@ impl Desk {
 
     /// Whether `by` may drive `id` (type into it, allow what it asks) as far
     /// as its mode goes: while it runs in a mode that doesn't ask, only the
-    /// person, Desk itself (no one), or an unbound boss that runs it may.
+    /// person, Desk itself (no one), or the boss that runs it and may keep
+    /// it there.
     pub(crate) fn mode_lets_anyone(&self, id: Uuid, by: Option<&By>) -> Result<(), DeskError> {
         let Some(by) = by.filter(|b| b.party.kind != PartyKind::You) else {
             return Ok(());
@@ -285,7 +296,7 @@ impl Desk {
             return Ok(());
         }
         Err(DeskError::Conflict(format!(
-            "it runs in {} mode, which only the person or an unbound boss that runs it drives",
+            "it runs in {} mode, which only the person or the boss that runs it, unbound or acting on its own, drives",
             mode.title()
         )))
     }
@@ -324,8 +335,8 @@ impl Desk {
         rt.spawn(async move { d.restore_modes().await });
     }
 
-    /// Drops each kept mode that doesn't ask whose boss is no longer
-    /// unbound over its session, and starts each running session still in
+    /// Drops each kept mode that doesn't ask whose boss may no longer keep
+    /// its session in it, and starts each running session still in
     /// one again in its own mode: at once when it is between turns, else
     /// once its turn ends.
     async fn restore_modes(&self) {
@@ -545,11 +556,13 @@ impl Desk {
         }
         if !mode.asks() {
             let boss = (by.party.kind == PartyKind::Manager).then_some(by.party.id.as_str());
-            let alone = mode == Mode::Auto && boss.is_some_and(|b| self.acts_on_its_own(b));
+            let alone = mode == Mode::Auto
+                && r.engine == Engine::Claude
+                && boss.is_some_and(|b| self.acts_on_its_own(b));
             if !(alone || boss.is_some_and(|b| self.full_of(b).unbound)) {
                 return Err(DeskError::Invalid(match mode {
                     Mode::Auto => {
-                        "only a boss that acts on its own or is unbound puts a session in auto mode"
+                        "only an unbound boss, or on Claude Code one that acts on its own, puts a session in auto mode"
                             .to_string()
                     }
                     _ => format!(
