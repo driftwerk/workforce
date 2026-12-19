@@ -1021,7 +1021,8 @@ mod tests {
 
     /// What ended while nothing could go, past the backfill: a need
     /// answered, a decision undone, a session closed. Each goes again as it
-    /// is now, so the agent's newest copy never says it is still open.
+    /// is now, so the agent's newest copy never says it is still open; what
+    /// was never sent and ended then still doesn't go.
     #[tokio::test]
     async fn what_was_sent_and_ended_since_goes_again_however_long_ago_it_ended() {
         with_test_pool(build_pool, |pool| async move {
@@ -1074,6 +1075,24 @@ mod tests {
             d.knows_mark_sent(allan, &sent, then).await.unwrap();
 
             let ended = now - Duration::days(18);
+            let (unsent_need, unsent_decision) = (Uuid::from_u128(9), Uuid::from_u128(10));
+            client
+                .execute(
+                    "INSERT INTO boss_open_items (id, boss, kind, session, sessions, text, dedupe_key, \
+                       state, opened_at, changed_at, closed_at) \
+                     VALUES ($1, 'allan', 'ask', $2, $3, 'merge it?', 'k2', 'closed', $4, $5, $5)",
+                    &[&unsent_need, &atlas, &vec![atlas], &then, &ended],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO boss_decisions (id, boss, session, need, what, why, how, at, undone_at) \
+                     VALUES ($1, 'allan', $2, '', 'merge it', 'green', 'boss', $3, $4)",
+                    &[&unsent_decision, &atlas, &then, &ended],
+                )
+                .await
+                .unwrap();
             client
                 .execute(
                     "UPDATE boss_open_items SET state = 'closed', closed_at = $2, changed_at = $2 \
@@ -1100,7 +1119,14 @@ mod tests {
                 .knows_pending(allan, &rule, &CAP, &Hide, None, now)
                 .await
                 .unwrap();
-            assert_eq!(kinds(&again), [ACCOUNT, DECISION, NEED]);
+            assert_eq!(
+                refs(&again),
+                [
+                    (ACCOUNT.to_string(), atlas.to_string()),
+                    (DECISION.to_string(), decision.to_string()),
+                    (NEED.to_string(), need.to_string()),
+                ]
+            );
             let of = |kind: &str| &again.iter().find(|o| o.held.kind == kind).unwrap().body;
             assert_eq!(of(NEED)["state"], "closed");
             assert!(of(DECISION)["undone_at"].is_string());

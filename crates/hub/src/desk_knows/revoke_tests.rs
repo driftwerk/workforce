@@ -27,6 +27,18 @@ pub(super) fn mint(
     agent: &str,
     engine: &str,
 ) -> (Uuid, String) {
+    mint_until(fx, person, device, agent, engine, Utc::now() + Duration::days(30))
+}
+
+/// [`mint`], ending at `expires_at`.
+fn mint_until(
+    fx: &Fixture,
+    person: Uuid,
+    device: &str,
+    agent: &str,
+    engine: &str,
+    expires_at: chrono::DateTime<Utc>,
+) -> (Uuid, String) {
     let minted = remote_mcp_token::mint_as(TokenScope::DeskKnows);
     let now = Utc::now();
     let id = Uuid::new_v4();
@@ -41,7 +53,7 @@ pub(super) fn mint(
                 format!("{DEVICE_SCOPE_PREFIX}{device}"),
             ],
             created_at: now,
-            expires_at: now + Duration::days(30),
+            expires_at,
             last_used_at: None,
             revoked_at: None,
             desk_link: Some(DeskLink {
@@ -149,33 +161,45 @@ async fn a_removed_engines_tokens_are_ended_by_the_device_that_minted_them_alone
 }
 
 /// A Desk paired again as a new device: what it forgets reaches the copies
-/// the old device sent from the same engine, whose token ended, never a
-/// Desk still linked or another engine's.
+/// a Desk of the same engine sent whose tokens for the agent were revoked,
+/// or whose device is no longer paired, never those of a Desk still linked,
+/// even one whose token expired while it was off.
 #[test]
-fn a_forget_reaches_the_copies_of_desks_whose_token_ended() {
-    let (fx, _) = fixture_with_devices(true);
-    let sam = Identity::new("Sam", IdentityRole::Member);
+fn a_forget_reaches_the_copies_of_desks_no_longer_linked() {
+    let (fx, devices) = fixture_with_devices(true);
+    let mut sam = Identity::new("Sam", IdentityRole::Member);
     fx.identities.create(&sam).unwrap();
-    let (old, _) = mint(&fx, sam.id, "fea5", "allan", "local");
-    mint(&fx, sam.id, "a1b2", "allan", "local");
-    mint(&fx, sam.id, "lap", "allan", "local");
-    mint(&fx, sam.id, "fea5", "bea", "local");
-    fx.tokens.revoke_token(old, None, Utc::now()).unwrap();
-    let held = ["fea5", "a1b2", "lap", "fea5/devbox", "gone"].map(String::from);
+    let [old, new, lap, off, unpaired] = ["Old Mac", "Mac", "Laptop", "Mini", "Air"]
+        .map(|name| pair_device(&fx, &devices, &mut sam, name).0.id);
+    let (ended, _) = mint(&fx, sam.id, &old, "allan", "local");
+    fx.tokens.revoke_token(ended, None, Utc::now()).unwrap();
+    mint(&fx, sam.id, &old, "bea", "local");
+    for device in [&new, &lap, &unpaired] {
+        mint(&fx, sam.id, device, "allan", "local");
+    }
+    mint_until(&fx, sam.id, &off, "allan", "local", Utc::now() - Duration::days(1));
+    workforce_pairing::PairingStore::revoke_device(devices.as_ref(), &unpaired).unwrap();
+    let old_devbox = format!("{old}/devbox");
+    let held = [&old, &new, &lap, &off, &unpaired, &old_devbox, &"gone".to_string()]
+        .map(|s| s.to_string());
     let owner = super::store::Owner {
         person: sam.id,
-        source: "a1b2".into(),
+        source: new.clone(),
         agent: "allan".into(),
     };
-    let mut departed = super::routes::departed(&fx.state, &owner, held.to_vec());
-    departed.sort();
-    assert_eq!(departed, ["fea5", "gone"]);
+    let departed = |owner: &super::store::Owner| {
+        let Ok(mut departed) = super::routes::departed(&fx.state, owner, &held) else {
+            panic!("the tokens were listed");
+        };
+        departed.sort();
+        departed
+    };
+    let mut expected = vec![old.clone(), unpaired, "gone".to_string()];
+    expected.sort();
+    assert_eq!(departed(&owner), expected);
     let devbox = super::store::Owner {
-        source: "a1b2/devbox".into(),
+        source: format!("{new}/devbox"),
         ..owner
     };
-    assert_eq!(
-        super::routes::departed(&fx.state, &devbox, held.to_vec()),
-        ["fea5/devbox"]
-    );
+    assert_eq!(departed(&devbox), [old_devbox]);
 }
