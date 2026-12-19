@@ -24,6 +24,12 @@ pub(super) const UNBOUND: &str = "[oversight]\nenabled = true\nlevel = \"full\"\
     hand_off = true, set_mode = true }\n\
     [oversight.full]\nanywhere = true\n";
 
+/// `config` with its boss asking first (`[sentinel] asks = "risky"`): its
+/// sessions' modes follow whether it is unbound alone.
+fn asking_first(config: &str) -> String {
+    format!("{config}[sentinel]\nasks = \"risky\"\n")
+}
+
 fn ask(url: &str, command: &str) -> tokio::task::JoinHandle<Value> {
     let url = url.to_string();
     let body = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
@@ -642,7 +648,8 @@ async fn a_kept_auto_mode_ends_with_unbound_and_with_the_persons_resume() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let (overseer, crew, d, llm) = overseeing(&base, pool, "ok", UNBOUND, &[]).await;
+        let (overseer, crew, d, llm) =
+            overseeing(&base, pool, "ok", &asking_first(UNBOUND), &[]).await;
         super::boss_allows(&llm).await;
         eventually("the overseer's tools", async || {
             overseer.tools.has("crew.set_mode").then_some(())
@@ -685,7 +692,7 @@ async fn a_kept_auto_mode_ends_with_unbound_and_with_the_persons_resume() {
         // its own mode at its next start, whoever starts it.
         write_config(
             &overseer,
-            &UNBOUND.replace("level = \"full\"", "level = \"act\""),
+            &asking_first(UNBOUND).replace("level = \"full\"", "level = \"act\""),
         );
         eventually("no longer unbound", async || {
             let (_, o) = crew.overseer_service()?;
@@ -733,7 +740,8 @@ async fn a_session_resumed_as_its_boss_is_lowered_starts_in_its_own_mode() {
             tick: Duration::from_secs(3600),
             ..FAST
         };
-        let (overseer, crew, d, llm) = overseeing_at(&base, pool, "ok", UNBOUND, &[], once).await;
+        let (overseer, crew, d, llm) =
+            overseeing_at(&base, pool, "ok", &asking_first(UNBOUND), &[], once).await;
         super::boss_allows(&llm).await;
         eventually("the overseer's tools", async || {
             overseer.tools.has("crew.set_mode").then_some(())
@@ -759,7 +767,7 @@ async fn a_session_resumed_as_its_boss_is_lowered_starts_in_its_own_mode() {
         // Lowered on disk, and resumed before anything else happens.
         write_config(
             &overseer,
-            &UNBOUND.replace("level = \"full\"", "level = \"act\""),
+            &asking_first(UNBOUND).replace("level = \"full\"", "level = \"act\""),
         );
         assert!(!crew.unbound_now("desk"), "as its settings say now");
         let before = starts_of(&base, s.id);
@@ -816,11 +824,11 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let budgeted = UNBOUND.replace(
+        let budgeted = asking_first(UNBOUND).replace(
             "anywhere = true\n",
             "anywhere = true\nbudget_usd_per_day = 1\n",
         );
-        let (overseer, crew, d, llm) = overseeing(&base, pool, "ok", UNBOUND, &[]).await;
+        let (overseer, crew, d, llm) = overseeing(&base, pool, "ok", &asking_first(UNBOUND), &[]).await;
         super::boss_allows(&llm).await;
         eventually("the overseer's tools", async || {
             overseer.tools.has("crew.set_mode").then_some(())
@@ -839,7 +847,7 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
         {
             let config = match ends {
                 Ends::BudgetSpent => budgeted.clone(),
-                _ => UNBOUND.to_string(),
+                _ => asking_first(UNBOUND),
             };
             write_config(&overseer, &config);
             super::super::config_saved(&overseer);
@@ -907,7 +915,7 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
                 Ends::DownToAct => {
                     write_config(
                         &overseer,
-                        &UNBOUND.replace("level = \"full\"", "level = \"act\""),
+                        &asking_first(UNBOUND).replace("level = \"full\"", "level = \"act\""),
                     );
                     super::super::config_saved(&overseer);
                 }
