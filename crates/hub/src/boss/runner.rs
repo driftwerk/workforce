@@ -368,6 +368,24 @@ impl Runner {
         }
     }
 
+    /// Wakes the children of `c`'s family that wait for a slot of its
+    /// [`super::channels::MAX_PARALLEL`], once `c`, a child, let its own go.
+    async fn freed(&self, c: &Conversation) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        let Some(child) = &c.child else {
+            return Ok(());
+        };
+        for sibling in store.children(child.parent, false).await? {
+            if sibling.id != c.id
+                && sibling.pause.is_none()
+                && !store.pending(sibling.id, 1).await?.is_empty()
+            {
+                self.bosses.bus.kick(sibling.id).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `id` is unpaused with notices pending.
     async fn owed(&self, id: Uuid) -> Result<bool> {
         let store = self.bosses.store.as_ref();
@@ -392,9 +410,24 @@ impl Runner {
         if !self.hands.conversing(&c) {
             return Ok(false);
         }
-        let Some(_claim) = self.hands.claim(&c)? else {
+        let Some(claim) = self.hands.claim(&c)? else {
             return Ok(false);
         };
+        let ran = self.holding(id, gives).await;
+        drop(claim);
+        if let Err(e) = self.freed(&c).await {
+            tracing::warn!(conversation = %id, error = %format!("{e:#}"), "the channels waiting for a boss's slot weren't woken: the sweep wakes them");
+        }
+        ran
+    }
+
+    /// Runs `id`'s turns, its claim held, while notices are pending.
+    async fn holding(
+        self: &Arc<Self>,
+        id: Uuid,
+        gives: &tokio::sync::Mutex<Gives>,
+    ) -> Result<bool> {
+        let store = self.bosses.store.as_ref();
         store.release(id, None).await?;
         loop {
             let Some(c) = store.conversation(id).await? else {

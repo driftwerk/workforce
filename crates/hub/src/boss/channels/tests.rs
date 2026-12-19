@@ -624,3 +624,44 @@ async fn a_closed_channel_hands_its_work_back_and_its_notices_go_to_main() {
         "main closed it itself"
     );
 }
+
+#[tokio::test]
+async fn a_full_family_keeps_new_work_in_main_and_says_so_once() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    for n in 0..MAX_OPEN {
+        store
+            .ensure_child(Uuid::new_v4(), &main, None, &format!("row-{n}"))
+            .await
+            .unwrap();
+    }
+    let now = Utc::now();
+    let goal = store
+        .add_item(&WorkItem {
+            title: "Billing export".into(),
+            holder: Holder::Session(Uuid::new_v4()),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+
+    assert!(!room(store, &main).await.unwrap());
+    spread(&bosses, &sessions, &main).await.unwrap();
+    spread(&bosses, &sessions, &main).await.unwrap();
+    assert_eq!(
+        store.children(main.id, false).await.unwrap().len(),
+        MAX_OPEN
+    );
+    assert_eq!(store.item(goal.id).await.unwrap().unwrap().held_by, None);
+    let told: Vec<_> = store
+        .pending(main.id, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.notice.dedupe == format!("channels-full:{}", goal.id))
+        .collect();
+    assert_eq!(told.len(), 1, "main is told once");
+    assert!(told[0].notice.text.contains(FULL), "{told:?}");
+}
