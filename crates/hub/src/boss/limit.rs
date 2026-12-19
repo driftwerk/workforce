@@ -417,6 +417,22 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Tells `c`'s person `text`, as [`Hub::say`]; main speaks for its
+    /// family, as their turns are weighed together.
+    async fn say(&self, c: &Conversation, text: String, event: String) {
+        if c.child.is_none() {
+            self.hub.say(c, text, event).await;
+        }
+    }
+
+    /// Asks `c`'s person whether it goes on, as [`Hub::ask_go_on`]; main's
+    /// answer is its family's.
+    async fn ask_go_on(&self, c: &Conversation, key: String, text: String) {
+        if c.child.is_none() {
+            self.hub.ask_go_on(c, key, text).await;
+        }
+    }
+
     pub fn new(store: Arc<dyn BossStore>, hub: Arc<dyn Hub>) -> Arc<Self> {
         Arc::new(Self { store, hub })
     }
@@ -431,44 +447,61 @@ impl Limits {
         }
     }
 
+    /// Weighs `c`'s round as its family's: what holds a child back holds
+    /// its main too, and each crossing is kept and told once, in main.
     async fn weigh(&self, c: &Conversation, r: Reading) -> Result<Round> {
         let (now, tz) = (Utc::now(), self.hub.timezone());
+        let main = self.main_of(c).await?;
         if let Some(h) = hold(&r) {
-            if self.store.pause(c.id, h.why, h.until).await? == Pausing::Paused {
-                let watches = self.store.watches(c.id).await?.len();
+            let own = self.store.pause(c.id, h.why, h.until).await?;
+            let family = match c.child {
+                None => own,
+                Some(_) => self.store.pause(main.id, h.why, h.until).await?,
+            };
+            if family == Pausing::Paused {
+                let watches = self.store.watches(main.id).await?.len();
                 let text = paused_words(&h, &r, watches, now, tz);
                 let what = format!("{}:{}", h.why.as_str(), now.timestamp_micros());
                 if h.card {
-                    self.hub
-                        .ask_go_on(c, card_key(c.id, &what), text.clone())
+                    self.ask_go_on(&main, card_key(main.id, &what), text.clone())
                         .await;
                 }
-                self.hub.say(c, text, format!("paused:{what}")).await;
+                self.say(&main, text, format!("paused:{what}")).await;
             }
             return Ok(Round::Held);
         }
         if let Some(held) = r.held.as_ref().filter(|_| !r.work.allowed.past_limit(now)) {
-            let crossed = crossing(c.id, held, now, tz);
+            let crossed = crossing(main.id, held, now, tz);
             if self.store.record(&crossed).await?.is_some() {
-                let watches = self.store.watches(c.id).await?.len();
-                let items = super::work::held(self.store.as_ref(), c).await?;
+                let watches = self.store.watches(main.id).await?.len();
+                let items = super::work::held(self.store.as_ref(), &main).await?;
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
                 let what = held.until.timestamp().to_string();
-                self.hub
-                    .ask_go_on(c, card_key(c.id, &what), text.clone())
+                self.ask_go_on(&main, card_key(main.id, &what), text.clone())
                     .await;
-                self.hub.say(c, text, crossed.dedupe).await;
+                self.say(&main, text, crossed.dedupe).await;
             }
         }
         if let Some(budget) = &r.budget {
-            let crossed = budget_crossing(c.id, budget, now, tz);
+            let crossed = budget_crossing(main.id, budget, now, tz);
             if self.store.record(&crossed).await?.is_some() {
-                self.hub
-                    .say(c, budget_words(budget, now, tz), crossed.dedupe)
+                self.say(&main, budget_words(budget, now, tz), crossed.dedupe)
                     .await;
             }
         }
         Ok(Round::Run(r.work))
+    }
+
+    /// `c`'s main: itself, or the one it runs beside.
+    async fn main_of(&self, c: &Conversation) -> Result<Conversation> {
+        match c.child {
+            None => Ok(c.clone()),
+            Some(_) => self
+                .store
+                .conversation(c.root())
+                .await?
+                .ok_or_else(|| eyre!("the main conversation {} is gone", c.root())),
+        }
     }
 
     /// Why `c`'s boss may not start a new session now: its plan is past the
@@ -493,15 +526,15 @@ impl Limits {
         let backed = back(c.id, &pause, now, tz);
         self.store.record(&backed).await?;
         let r = self.hub.reading(c).await;
-        self.hub
-            .say(c, back_words(&pause, r.as_ref(), now, tz), backed.dedupe)
+        self.say(c, back_words(&pause, r.as_ref(), now, tz), backed.dedupe)
             .await;
         Ok(true)
     }
 
     /// The person said go on to conversation `id`: it starts new sessions
     /// past their limit until the window holding it lapses, and a pause for
-    /// their limit or a runaway lifts. What they are told.
+    /// their limit or a runaway lifts, on the rest of its family too, as
+    /// their turns are counted together. What they are told.
     pub async fn go_on(&self, id: Uuid) -> Result<String> {
         let c = self
             .store
@@ -534,6 +567,20 @@ impl Limits {
         }
         let c = self.store.conversation(id).await?.unwrap_or(c);
         let lifted = self.lift(&c, &[PauseWhy::Limit, PauseWhy::Runaway]).await?;
+        for other in self.family_of(&c).await? {
+            if let Some(until) = until {
+                self.store.go_on(other.id, Some(until)).await?;
+            }
+            if other
+                .pause
+                .as_ref()
+                .is_some_and(|p| p.why == PauseWhy::Runaway)
+            {
+                self.hub.release(&other, &r.work);
+            }
+            self.lift(&other, &[PauseWhy::Limit, PauseWhy::Runaway])
+                .await?;
+        }
         let going = until.map(|u| {
             format!(
                 "New work starts past your limit until {}.",
@@ -552,6 +599,21 @@ impl Limits {
             (None, None) if lifted => "Going on.".into(),
             (None, None) => "Nothing holds it now.".into(),
         })
+    }
+
+    /// The rest of `c`'s family: its main and the children beside it.
+    async fn family_of(&self, c: &Conversation) -> Result<Vec<Conversation>> {
+        let root = c.root();
+        let main = match root == c.id {
+            true => None,
+            false => self.store.conversation(root).await?,
+        };
+        let children = self.store.children(root, false).await?;
+        Ok(main
+            .into_iter()
+            .chain(children)
+            .filter(|o| o.id != c.id)
+            .collect())
     }
 
     /// The person wrote `words` to the boss of the conversation keyed

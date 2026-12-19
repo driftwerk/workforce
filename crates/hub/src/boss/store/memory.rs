@@ -14,6 +14,7 @@ use super::{
     NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
     RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WorkItem,
 };
+use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -280,6 +281,21 @@ impl BossStore for MemoryBossStore {
         }
         if rows.conversations.contains_key(&id) {
             return Err(eyre!("boss conversation {id} is another key's"));
+        }
+        let open = rows
+            .conversations
+            .values()
+            .filter(|c| {
+                c.child
+                    .as_ref()
+                    .is_some_and(|c| c.parent == parent.id && c.state == ChannelState::Open)
+            })
+            .count();
+        if open >= MAX_OPEN {
+            return Err(eyre!(
+                "boss conversation {} has {open} children open",
+                parent.id
+            ));
         }
         let made = Conversation {
             id,

@@ -14,7 +14,7 @@ use workforce_agent::tools::{Reach, Tool, ToolResult};
 use workforce_common::session::SessionStore;
 use workforce_core::text_enum;
 
-use super::{about, listed, named, open, said, tell_main, Event};
+use super::{about, listed, named, open, room, said, tell_main, Event, FULL};
 use crate::boss::store::{BossStore, ChannelState, Conversation, NewNotice, NoticeKind};
 use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
@@ -143,6 +143,16 @@ async fn opened(r: &Reached<'_>, input: &Value) -> Result<String, String> {
             "Not opened: “{}” isn't open work at the top of your list; a channel is for one.",
             item.title
         ));
+    }
+    let open_already = store
+        .children(r.main.id, false)
+        .await
+        .map_err(unread)?
+        .iter()
+        .filter_map(|c| c.child.as_ref())
+        .any(|c| c.item == Some(item.id) && c.state == ChannelState::Open);
+    if !open_already && !room(store, &r.main).await.map_err(unread)? {
+        return Err(format!("Not opened: {FULL}"));
     }
     let channel = open(r.bosses, r.sessions, &r.main, &item)
         .await
