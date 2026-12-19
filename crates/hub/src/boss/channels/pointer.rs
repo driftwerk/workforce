@@ -59,7 +59,7 @@ pub(crate) async fn point(
 ) -> Result<()> {
     let now_shown = shown(said.event, cadence.pointers)
         && matches!(
-            gate(said.saying, cadence, quiet_now(cadence, now, tz)),
+            gate(said.saying, cadence, quiet_now(cadence, now, &tz)),
             Gate::Now { .. }
         );
     if child.child.is_none() || !now_shown {
