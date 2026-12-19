@@ -105,7 +105,10 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         Weight::Routine,
         "its opening is routine"
     );
-    let index = index(store, &main).await.unwrap().unwrap();
+    let index = index(store, &main, |_| async { true })
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         index.contains(&format!(
             "- #Billing export (channel {}, item {}): 1 new for it",
@@ -113,6 +116,27 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
             work::handle(goal.id)
         )),
         "{index}"
+    );
+
+    let (ask, answered) = (Uuid::new_v4(), Uuid::new_v4());
+    for item in [ask, answered] {
+        asked(&bosses, &channel, item, "Ship it?").await.unwrap();
+    }
+    let open = format!("item:{ask}");
+    let index = index(store, &main, |about| {
+        let open = about == open;
+        async move { open }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        index.contains(&format!(
+            "(channel {}, item {}): waiting on the person; 1 ask of the person open",
+            channel.id,
+            work::handle(goal.id)
+        )),
+        "only the asks still open count: {index}"
     );
 }
 
@@ -271,8 +295,9 @@ async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
     assert_eq!(
         item_held(store, &thread, &billing).await.unwrap(),
         Some(format!(
-            "Not changed: #Billing export acts on “Billing export”; {ASK_MAIN}"
-        ))
+            "Not changed: #Billing export acts on “Billing export”; {ASK_THERE}"
+        )),
+        "a thread tells main nothing, so isn't sent to"
     );
     assert_eq!(
         item_held(store, &channel, &docs).await.unwrap(),
@@ -285,7 +310,7 @@ async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
     assert_eq!(
         session_held(store, &thread, &session).await.unwrap(),
         Some(format!(
-            "Not done: #Billing export acts on that session; {ASK_MAIN}"
+            "Not done: #Billing export acts on that session; {ASK_THERE}"
         ))
     );
     assert_eq!(

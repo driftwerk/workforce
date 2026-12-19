@@ -27,8 +27,11 @@ pub(crate) const WORK_CHANNELS: bool = false;
 /// What a conversation's ask of the person, the Desk item `item`, is
 /// charged as: its answer goes to the conversation that asked.
 pub(crate) fn ask_key(item: Uuid) -> String {
-    format!("ask:{item}")
+    format!("{ASK}{item}")
 }
+
+/// What an ask's charge is keyed by, before its Desk item.
+const ASK: &str = "ask:";
 
 /// Keeps that `c` asked the person `question`, the Desk item `item`, when
 /// it is a child, and tells main when it is a channel: an answer to one of
@@ -292,6 +295,13 @@ impl Event {
     }
 }
 
+/// What the dedupe of a pending `channel` notice no sweep wakes main for is
+/// like, in SQL's `LIKE`: a channel's opening, which is routine and waits
+/// for main's next turn.
+pub(crate) fn unwoken() -> String {
+    format!("channel:%:{}:%", Event::Opened.as_str())
+}
+
 /// How much a `channel` notice known by `dedupe` matters in main's DM: as
 /// the event it tells of does; important when it tells of none.
 pub(crate) fn weight(dedupe: &str) -> Weight {
@@ -371,39 +381,65 @@ const LINE_SHOWN: usize = 200;
 const SAYS_SHOWN: usize = 2000;
 
 /// The Channels block of a round of `main`: each of its children not
-/// archived, by name, and where it stands. `None` when it has none.
-pub(crate) async fn index(store: &dyn BossStore, main: &Conversation) -> Result<Option<String>> {
+/// archived, by name, and where it stands, its asks of the person that
+/// `needs` says are still open among them. `None` when it has none.
+pub(crate) async fn index<F, Fut>(
+    store: &dyn BossStore,
+    main: &Conversation,
+    needs: F,
+) -> Result<Option<String>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     if main.child.is_some() {
         return Ok(None);
     }
-    listed(store, main.id, false).await
+    listed(store, main.id, false, needs).await
 }
 
 /// `main`'s children, the archived too when `archived`, a line each: its
-/// name, conversation, work and where it stands. `None` when it has none.
-pub(crate) async fn listed(
+/// name, conversation, work and where it stands, waiting on the person
+/// while one of its asks `needs` says is open. `None` when it has none.
+pub(crate) async fn listed<F, Fut>(
     store: &dyn BossStore,
     main: Uuid,
     archived: bool,
-) -> Result<Option<String>> {
+    needs: F,
+) -> Result<Option<String>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let children = store.children(main, archived).await?;
     let mut lines = Vec::with_capacity(children.len());
     for c in &children {
         let tally = store.tally(c.id).await?;
-        let stands = match (c.child.as_ref().map(|c| c.state), c.pause.as_ref()) {
+        let state = c.child.as_ref().map(|c| c.state);
+        let asks = match state {
+            Some(ChannelState::Open) => open_asks(store, c, &needs).await?,
+            _ => 0,
+        };
+        let stands = match (state, c.pause.as_ref()) {
             (Some(ChannelState::Archived), _) => "archived".to_string(),
             (Some(ChannelState::Done), _) => "done".into(),
             (_, Some(p)) => format!("paused ({})", p.why.as_str()),
             _ if tally.given > 0 => "working".into(),
+            _ if asks > 0 => "waiting on the person".into(),
             _ if tally.pending > 0 => format!("{} new for it", tally.pending),
             _ => "idle".into(),
+        };
+        let asked = match asks {
+            0 => String::new(),
+            1 => "; 1 ask of the person open".into(),
+            n => format!("; {n} asks of the person open"),
         };
         let work = match c.child.as_ref().and_then(|c| c.item) {
             Some(item) => format!(", item {}", work::handle(item)),
             None => String::new(),
         };
         lines.push(format!(
-            "- {} (channel {}{work}): {stands}",
+            "- {} (channel {}{work}): {stands}{asked}",
             named(store, c).await?,
             c.id
         ));
@@ -416,6 +452,21 @@ pub(crate) async fn listed(
     }))
 }
 
+/// How many of the asks `c` made of the person `needs` says are open.
+async fn open_asks<F, Fut>(store: &dyn BossStore, c: &Conversation, needs: &F) -> Result<usize>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut open = 0;
+    for charge in store.charges_of(c.id).await? {
+        if let Some(item) = charge.session.strip_prefix(ASK) {
+            open += usize::from(needs(format!("item:{item}")).await);
+        }
+    }
+    Ok(open)
+}
+
 /// How a boss names the conversation `id` of its family: main, a channel
 /// by its work's title, or a thread.
 pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
@@ -426,7 +477,7 @@ pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
 }
 
 /// [`name_of`] the conversation `c`.
-async fn named(store: &dyn BossStore, c: &Conversation) -> Result<String> {
+pub(super) async fn named(store: &dyn BossStore, c: &Conversation) -> Result<String> {
     let Some(child) = &c.child else {
         return Ok("main".into());
     };
@@ -439,9 +490,19 @@ async fn named(store: &dyn BossStore, c: &Conversation) -> Result<String> {
     })
 }
 
-/// What a child refused for what another acts on is told to do instead.
+/// What a channel refused for what another acts on is told to do instead.
 const ASK_MAIN: &str =
     "tell main with crew.channel tell, which can hand it to you or tell the one acting on it.";
+/// What a thread refused so is told to do instead: it tells main nothing.
+const ASK_THERE: &str = "tell the person it is in hand there.";
+
+/// What the child `c`, refused what another acts on, does instead.
+fn instead(c: &Conversation) -> &'static str {
+    match c.child.as_ref().is_some_and(|c| c.item.is_none()) {
+        true => ASK_THERE,
+        false => ASK_MAIN,
+    }
+}
 
 /// Why `c` may not act on `item`, which another conversation of its family
 /// acts on: main acts on anything.
@@ -455,8 +516,9 @@ pub(crate) async fn item_held(
         false => {
             let holder = name_of(store, item.held_by.unwrap_or(c.root())).await?;
             Ok(Some(format!(
-                "Not changed: {holder} acts on “{}”; {ASK_MAIN}",
-                item.title
+                "Not changed: {holder} acts on “{}”; {}",
+                item.title,
+                instead(c)
             )))
         }
     }
@@ -481,8 +543,9 @@ pub(crate) async fn session_held(
     match holder == c.id {
         true => Ok(None),
         false => Ok(Some(format!(
-            "Not done: {} acts on that session; {ASK_MAIN}",
-            name_of(store, holder).await?
+            "Not done: {} acts on that session; {}",
+            name_of(store, holder).await?,
+            instead(c)
         ))),
     }
 }

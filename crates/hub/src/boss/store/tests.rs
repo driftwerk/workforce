@@ -476,6 +476,27 @@ pub(super) async fn inbox(store: &dyn BossStore) {
     );
     assert_eq!(store.pending(c, 40).await.unwrap().len(), 2);
 
+    let quiet = conversation(store, &person, "quiet").await.id;
+    store
+        .record(&NewNotice {
+            dedupe: format!("channel:{}:opened:{}", Uuid::new_v4(), Uuid::new_v4()),
+            ..notice(quiet, NoticeKind::Channel, "opened")
+        })
+        .await
+        .unwrap();
+    assert!(
+        !waiting(Duration::ZERO).await.contains(&quiet),
+        "a channel's opening, routine, waits for main's next turn"
+    );
+    store
+        .record(&NewNotice {
+            dedupe: format!("channel:{}:needs:{}", Uuid::new_v4(), Uuid::new_v4()),
+            ..notice(quiet, NoticeKind::Channel, "needs")
+        })
+        .await
+        .unwrap();
+    assert!(waiting(Duration::ZERO).await.contains(&quiet));
+
     let lost = conversation(store, &person, "lost").await.id;
     let held = store
         .record(&notice(lost, NoticeKind::TurnEnd, "held"))
@@ -2365,6 +2386,19 @@ pub(super) async fn charges(store: &dyn BossStore) {
         Some(channel.id),
         "its session goes with it"
     );
+    store.charge("ask:1", channel.id, main.id).await.unwrap();
+    assert_eq!(
+        store
+            .charges_of(channel.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.session.clone())
+            .collect::<Vec<_>>(),
+        vec![session.to_string(), "ask:1".to_string()],
+        "a conversation's charges, oldest first"
+    );
+    assert_eq!(store.charges_of(main.id).await.unwrap(), Vec::new());
     let task = store
         .add_item(&WorkItem {
             parent: Some(goal.id),

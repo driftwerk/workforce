@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use parking_lot::Mutex;
 use uuid::Uuid;
+use workforce_common::channels::desk::Weight;
 use workforce_common::session::reassigned_channel;
 
 use super::{
@@ -446,6 +447,19 @@ impl BossStore for MemoryBossStore {
         Ok(self.rows.lock().charges.get(session).cloned())
     }
 
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>> {
+        let mut charges: Vec<Charge> = self
+            .rows
+            .lock()
+            .charges
+            .values()
+            .filter(|c| c.conversation == conversation)
+            .cloned()
+            .collect();
+        charges.sort_by(|a, b| (a.since, &a.session).cmp(&(b.since, &b.session)));
+        Ok(charges)
+    }
+
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
         Ok(self.rows.lock().conversations.get(&id).cloned())
     }
@@ -831,7 +845,12 @@ impl BossStore for MemoryBossStore {
                 && rows.inbox.values().any(|n| {
                     n.notice.conversation == c.id
                         && match n.state {
-                            NoticeState::Pending => n.recorded_at < before,
+                            NoticeState::Pending => {
+                                n.recorded_at < before
+                                    && !(n.notice.kind == NoticeKind::Channel
+                                        && crate::boss::channels::weight(&n.notice.dedupe)
+                                            == Weight::Routine)
+                            }
                             NoticeState::Given => n.given_at.is_some_and(|at| at < before),
                             NoticeState::Done => false,
                         }
