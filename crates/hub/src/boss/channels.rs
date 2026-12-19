@@ -5,9 +5,10 @@
 
 use eyre::{eyre, Result};
 use uuid::Uuid;
-use workforce_common::channels::desk::{dm_thread_channel, DeskMark, CONTEXT_LINES};
+use workforce_common::channels::desk::{dm_thread_channel, DeskMark, Weight, CONTEXT_LINES};
 use workforce_common::oversight::Oversight;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
+use workforce_core::text_enum;
 
 use super::store::{
     BossStore, ChannelState, Child, Conversation, Holder, NewNotice, NoticeKind, WorkItem,
@@ -108,9 +109,9 @@ fn anchor_of(main: Uuid, item: Uuid) -> String {
 
 /// The channel of `main`, a main conversation, for its top-level work
 /// `item`, opened when it has none: the thread on a row of main's DM
-/// naming it, the item and its sessions handed to it, and its brief its
-/// first notice. Each step is idempotent, so a replica that stops half way
-/// is finished by the next caller.
+/// naming it, the item and its sessions handed to it, its brief its first
+/// notice and main told it opened. Each step is idempotent, so a replica
+/// that stops half way is finished by the next caller.
 pub(crate) async fn open(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -132,6 +133,7 @@ pub(crate) async fn open(
         earlier(sessions, main.id)?,
     ];
     begun(bosses, &child, brief).await?;
+    tell_main(bosses, &child, Event::Opened, "", "").await?;
     Ok(child)
 }
 
@@ -200,8 +202,7 @@ async fn child_on(
     bosses.store.ensure_child(id, main, item, anchor).await
 }
 
-/// Gives `child` its brief, once, and wakes it: main reads that it opened
-/// in its next round's Channels block.
+/// Gives `child` its brief, once, and wakes it.
 async fn begun(bosses: &Bosses, child: &Conversation, brief: [Option<String>; 2]) -> Result<()> {
     let store = bosses.store.as_ref();
     let at = store.now().await?;
@@ -227,42 +228,58 @@ async fn begun(bosses: &Bosses, child: &Conversation, brief: [Option<String>; 2]
     Ok(())
 }
 
-/// What a child tells main of itself: only what main must act on wakes it,
-/// the rest it reads in the Channels block of its next round ([`index`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Event {
-    /// It asked the person something only they can decide.
-    Needs,
-    /// It told the person of a problem or of work finished.
-    Told,
-    /// Its work was closed, done or dropped.
-    Closed,
-    /// Its turns keep failing.
-    Failing,
-}
+text_enum!(Event {
+    Opened => "opened",
+    Needs => "needs",
+    Told => "told",
+    Closed => "closed",
+    Failing => "failing",
+});
 
+/// What a child tells main of itself: that it opened for a piece of work,
+/// asked the person something only they can decide, told them of a problem
+/// or of work finished, closed its work, or keeps failing. Only what main
+/// must act on wakes it; the rest waits for its next round, beside the
+/// Channels block ([`index`]).
 impl Event {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Needs => "needs",
-            Self::Told => "told",
-            Self::Closed => "closed",
-            Self::Failing => "failing",
-        }
-    }
 
-    fn says(self) -> &'static str {
-        match self {
+    /// What main is told of it, the channel being `name`, with `line` of
+    /// what it said.
+    fn told(self, name: &str, line: &str) -> String {
+        let says = match self {
+            Self::Opened => {
+                return format!("Opened {name}: it runs beside you as a conversation of its own.")
+            }
             Self::Needs => "asked the person",
             Self::Told => "told the person",
             Self::Closed => "closed its work",
             Self::Failing => "keeps failing",
+        };
+        let quoted = crate::boss::notices::quoted_own(&work::clip(line, LINE_SHOWN), name);
+        format!("{name}, beside you, {says}: {quoted}")
+    }
+
+    fn weight(self) -> Weight {
+        match self {
+            Self::Opened => Weight::Routine,
+            Self::Needs | Self::Told | Self::Closed | Self::Failing => Weight::Important,
         }
     }
 }
 
+/// How much a `channel` notice known by `dedupe` matters in main's DM: as
+/// the event it tells of does; important when it tells of none.
+pub(crate) fn weight(dedupe: &str) -> Weight {
+    dedupe
+        .strip_prefix("channel:")
+        .and_then(|rest| rest.split(':').nth(1))
+        .and_then(|event| Event::parse(event).ok())
+        .map_or(Weight::Important, Event::weight)
+}
+
 /// Tells `child`'s main `event`, once for `key`, with the first line of
-/// `text`; main is woken for it.
+/// `text`; main is woken for it when it is important, and else reads it in
+/// its next round.
 pub(crate) async fn tell_main(
     bosses: &Bosses,
     child: &Conversation,
@@ -281,15 +298,11 @@ pub(crate) async fn tell_main(
         kind: NoticeKind::Channel,
         source: "hub".into(),
         about: Some(about(child.id)),
-        dedupe: format!("channel:{}:{}:{key}", child.id, event.name()),
-        text: format!(
-            "{name}, beside you, {}: {}",
-            event.says(),
-            crate::boss::notices::quoted_own(&work::clip(line, LINE_SHOWN), &name)
-        ),
+        dedupe: format!("channel:{}:{}:{key}", child.id, event.as_str()),
+        text: event.told(&name, line),
         at: store.now().await?,
     };
-    if store.record(&notice).await?.is_some() {
+    if store.record(&notice).await?.is_some() && event.weight() == Weight::Important {
         bosses.bus.kick(notice.conversation).await;
     }
     Ok(())

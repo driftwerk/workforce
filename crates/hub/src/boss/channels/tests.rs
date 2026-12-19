@@ -5,7 +5,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{InMemorySessionStore, SessionMessage};
 
 use super::*;
-use crate::boss::store::{Holder, ItemKind, ItemState, MemoryBossStore, NoticeState};
+use crate::boss::store::{Holder, ItemKind, ItemState, MemoryBossStore, Notice, NoticeState};
 use crate::boss::BossKey;
 
 async fn main_of(bosses: &Bosses, sessions: &dyn SessionStore) -> Conversation {
@@ -93,9 +93,17 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         "{}",
         brief[0].notice.text
     );
-    assert!(
-        store.pending(main.id, 10).await.unwrap().is_empty(),
-        "main isn't woken for it"
+    let told = store.pending(main.id, 10).await.unwrap();
+    assert_eq!(told.len(), 1, "main told once");
+    assert_eq!(
+        (told[0].notice.kind, told[0].state),
+        (NoticeKind::Channel, NoticeState::Pending)
+    );
+    assert_eq!(told[0].notice.about, Some(about(channel.id)));
+    assert_eq!(
+        crate::boss::dm::weight(&told[0]),
+        Weight::Routine,
+        "its opening is routine"
     );
     let index = index(store, &main).await.unwrap().unwrap();
     assert!(
@@ -374,13 +382,19 @@ async fn what_main_must_act_on_wakes_it_once_and_closed_work_marks_its_channel_d
         .unwrap();
     let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
 
+    let important = async || -> Vec<Notice> {
+        store
+            .pending(main.id, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| crate::boss::dm::weight(n) == Weight::Important)
+            .collect()
+    };
     tell_main(&bosses, &main, Event::Needs, "a", "Ship it?")
         .await
         .unwrap();
-    assert!(
-        store.pending(main.id, 10).await.unwrap().is_empty(),
-        "main tells itself nothing"
-    );
+    assert!(important().await.is_empty(), "main tells itself nothing");
     for _ in 0..2 {
         tell_main(
             &bosses,
@@ -392,7 +406,7 @@ async fn what_main_must_act_on_wakes_it_once_and_closed_work_marks_its_channel_d
         .await
         .unwrap();
     }
-    let told = store.pending(main.id, 10).await.unwrap();
+    let told = important().await;
     assert_eq!(told.len(), 1, "told once");
     assert_eq!(
         (
