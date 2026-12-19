@@ -24,11 +24,10 @@ const TRIES: usize = 3;
 /// Whether `event` gets a line in main by `pointers`: what a channel asked
 /// the person, and with lines on what it told them too.
 fn shown(event: Event, pointers: Pointers) -> bool {
-    match (event, pointers) {
-        (Event::Needs, Pointers::Line | Pointers::Needs) => true,
-        (Event::Told, Pointers::Line) => true,
-        _ => false,
-    }
+    matches!(
+        (event, pointers),
+        (Event::Needs, Pointers::Line | Pointers::Needs) | (Event::Told, Pointers::Line)
+    )
 }
 
 /// Whether a channel's `event` is told main's DM by a line of its own, so
