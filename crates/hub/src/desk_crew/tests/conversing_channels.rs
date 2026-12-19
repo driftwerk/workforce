@@ -3,11 +3,12 @@
 //! it, takes its work back and closes it, and makes a thread a channel; a
 //! channel tells main and does nothing only main does.
 
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
-use crate::boss::store::{ChannelState, Conversation, Notice, NoticeKind};
+use crate::boss::store::{ChannelState, Conversation, Notice, NoticeKind, PauseWhy};
 use crate::boss::{BossKey, BossStore};
 
 /// `tool` called with `input` in a running turn of the conversation `at`.
@@ -182,6 +183,83 @@ async fn main_opens_tells_takes_back_and_closes_a_channel_that_tells_it_back() {
                 .await
                 .unwrap(),
             "#Billing export is closed already."
+        );
+    })
+    .await;
+}
+
+/// The offer to move the person's words to a channel waits on nothing: it
+/// names the channel for Desk to draw, goes at once, and is never counted
+/// as waiting on them, restated or listed in a roundup.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offer_to_move_words_names_its_channel_and_waits_on_nothing() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, crew, _d, _llm) =
+            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+                .await;
+        let mut dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        let words = dm.add_user_message("Use semicolons for the export.", None);
+        boss.sessions.save(&dm).unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        call(
+            &boss,
+            main.id,
+            "crew.work",
+            json!({ "action": "add", "kind": "goal", "title": "Billing export" }),
+        )
+        .await
+        .unwrap();
+        let goal = store.items(main.id, false).await.unwrap()[0].clone();
+        channel(json!({ "action": "open", "item": goal.id.to_string() }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        let offered = channel(json!({
+            "action": "move",
+            "channel": billing.id.to_string(),
+            "message": words,
+        }))
+        .await
+        .unwrap();
+        assert!(offered.starts_with("Offered to move it"), "{offered}");
+
+        let open = crew
+            .desk()
+            .store()
+            .items_not_closed(Some("desk"))
+            .await
+            .unwrap();
+        let offer = open
+            .iter()
+            .find(|i| i.is_offer())
+            .expect("the offer is an open item");
+        assert!(!offer.waits_on_answer());
+        let drawn = serde_json::to_value(offer.mention()).unwrap();
+        assert_eq!(
+            (drawn["kind"].clone(), drawn["channel"].clone()),
+            (json!("move"), json!(billing.id))
+        );
+        let late = offer.opened_at + chrono::Duration::days(1);
+        let minute = chrono::Duration::minutes(1);
+        assert!(!offer.due(late, minute, minute), "never restated");
+        let bosses = crew.bosses().unwrap().clone();
+        let hands = crate::boss::hands::HubHands::new(&crew, bosses);
+        let beside = crate::boss::runner::Hands::beside(&hands, &main, offer.opened_at - minute)
+            .await
+            .unwrap();
+        assert!(
+            beside.waiting.iter().all(|i| i.id != offer.id),
+            "no roundup counts it as waiting on the person"
         );
     })
     .await;
@@ -617,6 +695,7 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
         assert_eq!(read["conversations"], json!([]), "Bob has none");
         for (method, path, body) in [
             ("POST", format!("{list}/{id}/stop"), None),
+            ("POST", format!("{list}/{id}/resume"), None),
             (
                 "POST",
                 format!("{list}/{id}/state"),
@@ -647,6 +726,21 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
         .await;
         assert_eq!(status, StatusCode::OK, "{read}");
         assert_eq!(read["channel_state"], "done");
+        let (_, listed) = send("GET", list.clone(), &ann_jwt, None).await;
+        let row = &listed["conversations"][0]["channels"][0];
+        let done = store.conversation(channel).await.unwrap().unwrap();
+        let at = |v: &Value| v.as_str().and_then(|t| t.parse::<DateTime<Utc>>().ok());
+        assert_eq!(at(&row["opened_at"]), Some(done.created_at), "{row}");
+        assert_eq!(
+            at(&row["archives_at"]),
+            done.child
+                .and_then(|c| c.done_at)
+                .map(|d| d + crate::boss::channels::ARCHIVE_AFTER),
+            "a done channel with no ticket is archived a week after: {row}"
+        );
+        for unsaid in ["ticket_title", "slack"] {
+            assert_eq!(row[unsaid], Value::Null, "{unsaid} in {row}");
+        }
         let (status, read) = send(
             "POST",
             format!("{list}/{id}/state"),
@@ -666,7 +760,7 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
                 .pause
                 .map(|p| p.why)
         };
-        assert_eq!(paused().await, Some(crate::boss::store::PauseWhy::Stop));
+        assert_eq!(paused().await, Some(PauseWhy::Stop));
         let (status, read) = send("GET", format!("{banner}/state"), &ann_jwt, None).await;
         assert_eq!(status, StatusCode::OK, "{read}");
         let shown = read["conversations"].as_array().unwrap();
@@ -694,6 +788,40 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
             "main's Resume lifts its channel's stop: {read}"
         );
         assert_eq!(paused().await, None);
+        let (status, _) = send("POST", format!("{list}/{id}/stop"), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(paused().await, Some(PauseWhy::Stop));
+        let resume = |of: Uuid| send("POST", format!("{list}/{of}/resume"), &ann_jwt, None);
+        let (status, read) = resume(anns.id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "main is no channel: {read}");
+        let (status, read) = resume(channel).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["resumed"], "stop");
+        assert_eq!(paused().await, None, "its Stop is lifted");
+        assert_eq!(resume(channel).await.1["resumed"], Value::Null);
+        store
+            .pause(channel, PauseWhy::Channels, None)
+            .await
+            .unwrap();
+        assert_eq!(resume(channel).await.1["resumed"], Value::Null);
+        assert_eq!(
+            paused().await,
+            Some(PauseWhy::Channels),
+            "channels off holds it still"
+        );
+        store.resume(channel, &[PauseWhy::Channels]).await.unwrap();
+        let (status, _) = send("POST", format!("{list}/{id}/stop"), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ann = store.conversation(channel).await.unwrap().unwrap().key;
+        let person = ann.person;
+        store.stop_person(&person, true).await.unwrap();
+        assert_eq!(resume(channel).await.1["resumed"], Value::Null);
+        store.stop_person(&person, false).await.unwrap();
+        assert_eq!(
+            paused().await,
+            Some(PauseWhy::Stop),
+            "its Stop stays beneath the person's stop of everything"
+        );
         let (status, read) = send(
             "POST",
             format!("{list}/{id}/move"),

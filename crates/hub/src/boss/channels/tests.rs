@@ -9,6 +9,7 @@ use crate::boss::store::{
     Holder, ItemKind, ItemState, MemoryBossStore, Notice, NoticeState, PauseWhy,
 };
 use crate::boss::BossKey;
+use crate::broadcast::BroadcastMessage;
 
 async fn main_of(bosses: &Bosses, sessions: &dyn SessionStore) -> Conversation {
     let dm = sessions
@@ -701,6 +702,7 @@ async fn what_a_channel_says_is_a_line_in_main_folded_and_as_the_settings_let_it
         key,
         text,
         saying,
+        card: None,
     };
     let pointers = || -> Vec<SessionMessage> {
         sessions
@@ -714,12 +716,16 @@ async fn what_a_channel_says_is_a_line_in_main_folded_and_as_the_settings_let_it
     };
     let balanced = Cadence::default();
 
-    let asked = said(
-        Event::Needs,
-        "a",
-        "Ship it?\nIt is ready.",
-        Saying::NeedsYou,
-    );
+    let card = Uuid::new_v4();
+    let asked = Said {
+        card: Some(card),
+        ..said(
+            Event::Needs,
+            "a",
+            "Ship it?\nIt is ready.",
+            Saying::NeedsYou,
+        )
+    };
     let mut kept = Vec::new();
     for _ in 0..2 {
         kept.push(
@@ -744,6 +750,12 @@ async fn what_a_channel_says_is_a_line_in_main_folded_and_as_the_settings_let_it
         Some(false),
         "a pointer never notifies by itself"
     );
+    let pointer_of = |m: &SessionMessage| m.desk.as_ref().and_then(|d| d.pointer.clone());
+    assert_eq!(
+        pointer_of(&lines[0]).and_then(|p| p.item_id),
+        Some(card),
+        "a needs-you line carries its card's buttons"
+    );
 
     let failed = said(
         Event::Told,
@@ -759,6 +771,11 @@ async fn what_a_channel_says_is_a_line_in_main_folded_and_as_the_settings_let_it
     }
     let lines = pointers();
     assert_eq!(lines.len(), 1, "one after another, they fold");
+    assert_eq!(
+        pointer_of(&lines[0]).and_then(|p| p.item_id),
+        None,
+        "folded past the question, the line carries no buttons"
+    );
     assert_eq!(
         lines[0].content,
         "#Billing export · 2 updates · last: The export failed."
@@ -1222,4 +1239,70 @@ async fn a_family_keeps_channels_only_when_on_its_own_and_its_desk_shows_them() 
         !kept(&sessions, &group, true).unwrap(),
         "a group's keeps none"
     );
+}
+
+/// A child's turn none of the person's words started is pushed to their
+/// links, naming its thread; a turn of their words, or of main, is not.
+#[tokio::test]
+async fn a_channel_turning_by_itself_is_pushed_to_its_person_alone() {
+    let mut pushed = crate::session_push::subscribe_for_tests();
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&WorkItem {
+            kind: ItemKind::Goal,
+            title: "Billing export".into(),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    let notice = |kind: NoticeKind, dedupe: &str| {
+        let new = NewNotice {
+            conversation: channel.id,
+            kind,
+            source: "desk".into(),
+            about: None,
+            dedupe: dedupe.into(),
+            text: "It finished.".into(),
+            at: now,
+        };
+        async move {
+            store.record(&new).await.unwrap();
+            store
+                .noticed(new.conversation, &new.dedupe)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let ended = notice(NoticeKind::TurnEnd, "t1").await;
+    let said = notice(NoticeKind::Person, "p1").await;
+    let thread = dm_thread_channel(&channel.child.as_ref().unwrap().anchor);
+    let turns = |message: &BroadcastMessage| {
+        message.msg_type == "channels_changed" && message.content == thread
+    };
+
+    turning(&main, std::slice::from_ref(&ended)).await;
+    turning(&channel, &[ended.clone(), said]).await;
+    turning(&channel, &[ended]).await;
+    let message = loop {
+        let message = pushed.recv().await.unwrap();
+        if turns(&message) {
+            break message;
+        }
+    };
+    assert_eq!(
+        (
+            message.target_identity.as_deref(),
+            message.agent_id.as_deref()
+        ),
+        (Some("kingsley"), Some("desk"))
+    );
+    while let Ok(message) = pushed.try_recv() {
+        assert!(!turns(&message), "pushed once: {message:?}");
+    }
 }

@@ -37,12 +37,14 @@ pub(crate) fn pointed(event: Event) -> bool {
 }
 
 /// What a channel told or asked the person, weighed as `saying`, its
-/// `event` once for `key` with the first line of `text`.
+/// `event` once for `key` with the first line of `text`, asked on the
+/// needs-you card `card` when it asked on one.
 pub(crate) struct Said<'a> {
     pub event: Event,
     pub key: &'a str,
     pub text: &'a str,
     pub saying: Saying,
+    pub card: Option<Uuid>,
 }
 
 /// Points main's DM to what `child`, a channel, said, when `cadence` lets
@@ -79,11 +81,16 @@ pub(crate) async fn point(
     )
     .to_string();
     let sessions = outbox.sessions;
-    let (kept, new) = match folded(sessions, main, child.id, &id, &name, &line)? {
+    let at = Pointing {
+        id: &id,
+        channel: child.id,
+        card: said.card,
+    };
+    let (kept, new) = match folded(sessions, main, &at, &name, &line)? {
         Some(kept) => (kept, None),
         None => {
             let text = format!("{name} · {line}");
-            let new = dm::keep_once(sessions, main, &row(&id, child.id, 1, text.clone()))?;
+            let new = dm::keep_once(sessions, main, &row(&at, 1, text.clone()))?;
             (main.to_string(), new.then_some(text))
         }
     };
@@ -102,18 +109,26 @@ pub(crate) async fn point(
     Ok(new)
 }
 
-/// Folds the line `line` of the channel `channel`, named `name`, into the
-/// last row of main's DM when that points to the same channel: the row
-/// takes `id` and counts one more. The session it was kept in, once kept;
-/// `None` when the last row is no pointer to it.
+/// A row of main's DM `id` pointing to `channel`, carrying the buttons of
+/// the needs-you `card` when it is one's.
+struct Pointing<'a> {
+    id: &'a str,
+    channel: Uuid,
+    card: Option<Uuid>,
+}
+
+/// Folds the line `line` of the channel `at` points to, named `name`, into
+/// the last row of main's DM when that points to the same channel: the row
+/// takes `at`'s id and card and counts one more. The session it was kept
+/// in, once kept; `None` when the last row is no pointer to it.
 fn folded(
     sessions: &dyn SessionStore,
     main: Uuid,
-    channel: Uuid,
-    id: &str,
+    at: &Pointing<'_>,
     name: &str,
     line: &str,
 ) -> Result<Option<String>> {
+    let (id, channel) = (at.id, at.channel);
     for _ in 0..TRIES {
         let Some(mut dm) = sessions.get(&main.to_string())? else {
             return Ok(None);
@@ -135,8 +150,7 @@ fn folded(
             return Ok(None);
         };
         *last = row(
-            id,
-            channel,
+            at,
             updates,
             format!("{name} · {updates} updates · last: {line}"),
         );
@@ -147,11 +161,10 @@ fn folded(
     eyre::bail!("main's DM kept changing as a channel's line was folded into it")
 }
 
-/// The row of main's DM `id` pointing to `channel`, standing for `updates`
-/// of its, saying `text`.
-fn row(id: &str, channel: Uuid, updates: u32, text: String) -> SessionMessage {
+/// The row `at`, standing for `updates` of its channel's, saying `text`.
+fn row(at: &Pointing<'_>, updates: u32, text: String) -> SessionMessage {
     SessionMessage {
-        id: id.to_string(),
+        id: at.id.to_string(),
         role: MessageRole::Assistant,
         tokens: estimate_tokens(&text),
         content: text,
@@ -160,8 +173,9 @@ fn row(id: &str, channel: Uuid, updates: u32, text: String) -> SessionMessage {
             noticed: true,
             notify: Some(false),
             pointer: Some(DeskPointer {
-                conversation: channel.to_string(),
+                conversation: at.channel.to_string(),
                 updates,
+                item_id: at.card,
             }),
             ..DeskMark::default()
         }),

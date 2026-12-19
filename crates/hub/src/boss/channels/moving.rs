@@ -8,7 +8,7 @@ use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeskMark;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
-use workforce_desk::open_item::OpenItem;
+use workforce_desk::open_item::{move_card_of, OpenItem};
 
 use super::named;
 use crate::boss::store::{ChannelState, Conversation, NewNotice, NoticeKind};
@@ -20,23 +20,8 @@ pub(crate) const MOVE: &str = "Move it there";
 /// The answer on a move card that keeps them in main.
 pub(crate) const KEEP: &str = "Keep here";
 
-/// What every move card's key starts with, for Desk to draw it as one.
-const CARD_PREFIX: &str = "channel-move:";
-
 /// How often main's DM is rewritten, another write to it coming first.
 const TRIES: usize = 3;
-
-/// The key of the card offering to move main's row `message` into the
-/// channel `channel`.
-pub(crate) fn card_key(channel: Uuid, message: &str) -> String {
-    format!("{CARD_PREFIX}{channel}:{message}")
-}
-
-/// The channel and row of main a move card keyed `key` is about.
-pub(crate) fn card_of(key: &str) -> Option<(Uuid, &str)> {
-    let (channel, message) = key.strip_prefix(CARD_PREFIX)?.split_once(':')?;
-    Some((channel.parse().ok()?, message))
-}
 
 /// The channel and row of main `answer` to the card keyed `key`, one of
 /// `options`, moves: none for an answer that keeps them.
@@ -50,7 +35,7 @@ pub(crate) fn moving<'a>(
         .iter()
         .any(|o| o.trim().eq_ignore_ascii_case(answer))
         && answer.eq_ignore_ascii_case(MOVE))
-    .then(|| card_of(key))
+    .then(|| move_card_of(key))
     .flatten()
 }
 
@@ -221,8 +206,7 @@ mod tests {
     #[test]
     fn a_move_card_names_its_channel_and_row_and_moves_only_on_its_answer() {
         let channel = Uuid::new_v4();
-        let key = card_key(channel, "row-1");
-        assert_eq!(card_of(&key), Some((channel, "row-1")));
+        let key = workforce_desk::open_item::move_card_key(channel, "row-1");
         let options = vec![MOVE.to_string(), KEEP.to_string()];
         assert_eq!(
             moving(&key, &options, " move it there "),

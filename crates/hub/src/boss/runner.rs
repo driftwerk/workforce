@@ -500,6 +500,7 @@ impl Runner {
             .await?;
             return Ok(false);
         }
+        super::channels::turning(c, &batch).await;
         let family = super::channels::index(store, c, |about| async move {
             self.hands.still_needs(c, &about).await
         })

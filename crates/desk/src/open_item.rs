@@ -30,6 +30,11 @@ text_enum!(OpenState {
     Closed => "closed",
 });
 
+text_enum!(MentionKind {
+    // An offer to move the person's words in main into a work channel.
+    Move => "move",
+});
+
 text_enum!(ClosedBy {
     Person => "person",
     Session => "session",
@@ -390,6 +395,21 @@ pub fn promise_key(session: Uuid, done_when: &str) -> String {
     format!("promise:{session}:{}", normalised(done_when))
 }
 
+/// What every move card's key starts with, for Desk to draw it as one.
+const MOVE_KEY: &str = "channel-move:";
+
+/// The key of the card offering to move the row `message` of a boss's main
+/// DM into its work channel `channel`.
+pub fn move_card_key(channel: Uuid, message: &str) -> String {
+    format!("{MOVE_KEY}{channel}:{message}")
+}
+
+/// The channel and row of main a move card keyed `key` is about.
+pub fn move_card_of(key: &str) -> Option<(Uuid, &str)> {
+    let (channel, message) = key.strip_prefix(MOVE_KEY)?.split_once(':')?;
+    Some((channel.parse().ok()?, message))
+}
+
 /// What `done` (a session's account's done list) says kept `done_when`
 /// since `since`, if anything: "merged" by a PR it merged, "in production"
 /// or "deployed" by a deploy, "PR open" by a PR it opened, and anything
@@ -567,14 +587,23 @@ impl OpenItem {
         self.said_count > 0
     }
 
-    /// Whether it is restated now, at `now`: an open ask or confirm said to
-    /// the person, first once it is `first` old ([`FIRST_RESTATE`]), then
-    /// every `remind`.
+    /// Whether the person's answer to it is waited on: an ask or confirm,
+    /// never an offer nothing waits on (moving their words to a channel).
+    pub fn waits_on_answer(&self) -> bool {
+        matches!(self.kind, OpenKind::Ask | OpenKind::Confirm) && !self.is_offer()
+    }
+
+    /// Whether it only offers the person something, waiting on nothing: a
+    /// move card.
+    pub fn is_offer(&self) -> bool {
+        move_card_of(&self.dedupe_key).is_some()
+    }
+
+    /// Whether it is restated now, at `now`: an open ask or confirm waited
+    /// on and said to the person, first once it is `first` old
+    /// ([`FIRST_RESTATE`]), then every `remind`.
     pub fn due(&self, now: DateTime<Utc>, first: Duration, remind: Duration) -> bool {
-        if self.state != OpenState::Open
-            || !matches!(self.kind, OpenKind::Ask | OpenKind::Confirm)
-            || !self.said()
-        {
+        if self.state != OpenState::Open || !self.waits_on_answer() || !self.said() {
             return false;
         }
         if now - self.opened_at < first {
@@ -693,6 +722,7 @@ impl OpenItem {
     /// offers to answer with as [`Self::offer`] says.
     pub fn mention_at(&self, full: bool) -> MentionedItem {
         let offer = self.offer(full);
+        let moves_to = move_card_of(&self.dedupe_key).map(|(channel, _)| channel);
         MentionedItem {
             item_id: self.id.to_string(),
             recommendation: offer.recommendation,
@@ -705,6 +735,8 @@ impl OpenItem {
                 .as_ref()
                 .map(|_| self.prefer_scope.clone().unwrap_or_else(|| "all".into())),
             parked: self.state == OpenState::Parked,
+            kind: moves_to.map(|_| MentionKind::Move),
+            channel: moves_to,
         }
     }
 }
@@ -735,6 +767,12 @@ pub struct MentionedItem {
     pub prefer_scope: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parked: bool,
+    /// What card it is drawn as, when not an ordinary one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MentionKind>,
+    /// The work channel a move card offers to move the person's words to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Uuid>,
 }
 
 /// Open items as the boss reads them ("what's open?"): grouped by kind,
@@ -1098,5 +1136,28 @@ mod tests {
         );
         let v = serde_json::to_value(i.mention()).unwrap();
         assert!(v.get("parked").is_none() && v.get("options").is_none());
+        assert!(v.get("kind").is_none() && v.get("channel").is_none());
+    }
+
+    #[test]
+    fn a_move_card_is_drawn_as_one_naming_its_channel() {
+        let channel = Uuid::new_v4();
+        let key = move_card_key(channel, "row-1");
+        assert_eq!(move_card_of(&key), Some((channel, "row-1")));
+        assert_eq!(move_card_of("ask:none:x"), None);
+        assert_eq!(move_card_of("channel-move:not-a-uuid:row-1"), None);
+        let i = OpenItem {
+            dedupe_key: key,
+            ..item(1, 1, None)
+        };
+        let v = serde_json::to_value(i.mention()).unwrap();
+        assert_eq!(v["kind"], "move");
+        assert_eq!(v["channel"], channel.to_string());
+        let back: MentionedItem = serde_json::from_value(v).unwrap();
+        assert_eq!(back, i.mention());
+        assert!(i.is_offer() && !i.waits_on_answer());
+        let (later, minute) = (Utc::now() + Duration::days(1), Duration::minutes(1));
+        assert!(!i.due(later, minute, minute), "an offer is never restated");
+        assert!(item(1, 1, None).waits_on_answer());
     }
 }

@@ -153,6 +153,31 @@ impl Conversation {
     pub fn holds(&self) -> Option<Uuid> {
         self.child.as_ref().map(|_| self.id)
     }
+
+    /// When it is archived, a child whose work is `item` done for `after`:
+    /// once that work closed, when it had a ticket, else `after` it was
+    /// done. Never unless it is done, nor while it waits with channels off.
+    pub fn archives_at(
+        &self,
+        item: Option<&WorkItem>,
+        after: chrono::Duration,
+    ) -> Option<DateTime<Utc>> {
+        let child = self
+            .child
+            .as_ref()
+            .filter(|c| c.state == ChannelState::Done)?;
+        let off = [&self.pause, &self.beneath]
+            .into_iter()
+            .flatten()
+            .any(|p| p.why == PauseWhy::Channels);
+        let closed = item
+            .filter(|i| i.ticket.is_some() && !i.state.is_open())
+            .map(|i| i.done_at.unwrap_or(i.updated_at));
+        let lapsed = child.done_at.map(|at| at + after);
+        (!off)
+            .then(|| closed.into_iter().chain(lapsed).min())
+            .flatten()
+    }
 }
 
 text_enum!(ChannelState {

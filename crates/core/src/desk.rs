@@ -807,12 +807,16 @@ pub struct DeskMark {
 }
 
 /// Where a row of a boss's main DM points: the work channel's
-/// conversation, and how many of its updates the row stands for, folded
-/// into it one after another.
+/// conversation, how many of its updates the row stands for, folded into
+/// it one after another, and the needs-you card the latest asked on, whose
+/// buttons it carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeskPointer {
     pub conversation: String,
     pub updates: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<Uuid>,
 }
 
 /// A notification an agent sent the person with `notify`: plain text, its
@@ -1152,6 +1156,9 @@ pub enum DeskSignal {
     /// One of the person's notifications was sent, held, opened, dismissed
     /// or seen: their Desks read its state again.
     Notices,
+    /// One of a boss's work channels or threads began a turn the person
+    /// didn't start there; its frame names the conversation.
+    Channels,
 }
 
 impl DeskSignal {
@@ -1162,6 +1169,7 @@ impl DeskSignal {
             Self::Usage => "usage_changed",
             Self::Read => "read_changed",
             Self::Notices => "notices_changed",
+            Self::Channels => "channels_changed",
         }
     }
 
@@ -1172,20 +1180,27 @@ impl DeskSignal {
             Self::Usage => "desk.usage",
             Self::Read => "desk.reads",
             Self::Notices => "desk.notices",
+            Self::Channels => "desk.channels",
         }
     }
 
     /// Whether it is about one person's own things, so only their links
     /// hear it.
     pub fn personal(self) -> bool {
-        matches!(self, Self::Read | Self::Notices)
+        matches!(self, Self::Read | Self::Notices | Self::Channels)
     }
 
     /// The signal a frame is, if it is one.
     pub fn of_frame(frame: &str) -> Option<Self> {
-        [Self::Floor, Self::Usage, Self::Read, Self::Notices]
-            .into_iter()
-            .find(|s| s.frame() == frame)
+        [
+            Self::Floor,
+            Self::Usage,
+            Self::Read,
+            Self::Notices,
+            Self::Channels,
+        ]
+        .into_iter()
+        .find(|s| s.frame() == frame)
     }
 }
 
@@ -1566,6 +1581,11 @@ mod tests {
             Some(DeskSignal::Notices)
         );
         assert!(DeskSignal::Notices.personal() && DeskSignal::Read.personal());
+        assert_eq!(
+            DeskSignal::of_frame("channels_changed"),
+            Some(DeskSignal::Channels)
+        );
+        assert!(DeskSignal::Channels.personal());
         assert!(!DeskSignal::Floor.personal() && !DeskSignal::Usage.personal());
     }
 
