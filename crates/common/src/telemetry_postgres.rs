@@ -552,6 +552,32 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn audit_of(
+        &self,
+        actor: &str,
+        action: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, AuditEntry)>> {
+        let (actor, action, limit) = (actor.to_string(), action.to_string(), limit as i64);
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let rows = conn
+                .query(
+                    "SELECT timestamp, actor, action, resource, detail, outcome, id
+                     FROM audit_log
+                     WHERE actor = $1 AND action = $2 AND ($3::BIGINT IS NULL OR id < $3)
+                     ORDER BY id DESC LIMIT $4",
+                    &[&actor, &action, &before, &limit],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.get::<_, i64>(6), row_to_audit(r)))
+                .collect())
+        })
+    }
+
     // ─── Cost records ───
 
     fn record_cost(&self, record: &CostRecord) -> Result<bool> {
@@ -4161,6 +4187,14 @@ pub(crate) mod tests {
             crate::telemetry::conformance::plan_readings_and_resumes_keep_the_newest(
                 store.as_ref(),
             );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parity_an_actors_action_is_paged_newest_first() {
+        with_embedded_pg(|store| async move {
+            crate::telemetry::conformance::an_actors_action_is_paged_newest_first(store.as_ref());
         })
         .await;
     }

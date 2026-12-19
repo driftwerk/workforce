@@ -259,7 +259,9 @@ async fn decide(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once() {
+async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once_and_a_never_list_ask_says_why(
+) {
+    use workforce_hub::approvals::store::Kept;
     use workforce_hub::approvals::{PendingApprovalStore, SqlitePendingApprovalStore};
     with_test_pool(PgFloorStore::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -283,33 +285,37 @@ async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once() {
             Some(Sources::new(installed, Arc::new(|| None))),
         )
         .await;
-        let request = Uuid::new_v4().to_string();
-        store
-            .insert_core(
-                &workforce_agent::runner::PendingApprovalCore {
-                    request_id: request.clone(),
-                    agent_id: "scout".into(),
-                    session_key: "scheduler:j1".into(),
-                    channel_id: String::new(),
-                    requester_user_id: alice.id.to_string(),
-                    tool_name: "slack.send".into(),
-                    tool_input: json!({"channel": "#ops", "text": "deploy done"}),
-                    reason: "Posts outside Desk".into(),
-                    allow_self_approval: true,
-                    approver_user_ids: vec![alice.id.to_string()],
-                    ttl: Duration::from_secs(3600),
-                    chat: false,
-                    origin: None,
-                    content_scope: None,
-                },
-                None,
-                None,
-                Utc::now() + chrono::Duration::hours(1),
-            )
-            .unwrap();
-        store
-            .add_target(&request, &alice.id.to_string(), "")
-            .unwrap();
+        let ask = |reason: &str| {
+            let request = Uuid::new_v4().to_string();
+            store
+                .insert_core(
+                    &workforce_agent::runner::PendingApprovalCore {
+                        request_id: request.clone(),
+                        agent_id: "scout".into(),
+                        session_key: "scheduler:j1".into(),
+                        channel_id: String::new(),
+                        requester_user_id: alice.id.to_string(),
+                        tool_name: "slack.send".into(),
+                        tool_input: json!({"channel": "#ops", "text": "deploy done"}),
+                        reason: reason.into(),
+                        allow_self_approval: true,
+                        approver_user_ids: vec![alice.id.to_string()],
+                        ttl: Duration::from_secs(3600),
+                        chat: false,
+                        origin: None,
+                        content_scope: None,
+                    },
+                    None,
+                    None,
+                    Utc::now() + chrono::Duration::hours(1),
+                )
+                .unwrap();
+            store
+                .add_target(&request, &alice.id.to_string(), "")
+                .unwrap();
+            request
+        };
+        let request = ask("Posts outside Desk");
         let path = day_path(Utc::now() - chrono::Duration::hours(1));
         let (status, floor) = get(addr, &path, Some(&token_for(&alice))).await;
         assert_eq!(status, 200);
@@ -322,6 +328,7 @@ async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once() {
         assert_eq!(needs[0]["place"], json!({"kind": "dm"}));
         assert_eq!(needs[0]["answer"], json!({"kind": "decide", "at": at}));
         assert_eq!(floor["counts"]["needsYou"], json!(1));
+        assert_eq!(needs[0]["why"], Value::Null, "a rule's route says no more");
 
         let (_, theirs) = get(addr, &path, Some(&token_for(&bob))).await;
         assert_eq!(theirs["needs"], json!([]), "nobody else's to decide");
@@ -336,6 +343,17 @@ async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once() {
         );
         let (_, after) = get(addr, &path, Some(&token_for(&alice))).await;
         assert_eq!(after["needs"], json!([]));
+
+        let never = "`slack.send` would send to slack #ops. Even acting on its own, it asks first: it sends to someone new";
+        let held = ask(never);
+        store.keep(&held, Kept::Reminded).unwrap();
+        let (_, floor) = get(addr, &path, Some(&token_for(&alice))).await;
+        let needs = floor["needs"].as_array().unwrap();
+        assert_eq!(needs.len(), 1, "{floor}");
+        assert_eq!(needs[0]["id"], json!(format!("routed:{held}")));
+        assert_eq!(needs[0]["why"], json!(never), "what its never list holds it for");
+        let (_, theirs) = get(addr, &path, Some(&token_for(&bob))).await;
+        assert_eq!(theirs["needs"], json!([]));
         assert_eq!(
             decide(
                 addr,
