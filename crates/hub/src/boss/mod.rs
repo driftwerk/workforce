@@ -47,6 +47,7 @@ use std::sync::Arc;
 
 pub use bus::BossBus;
 pub use store::BossStore;
+use uuid::Uuid;
 use workforce_core::scope::Scope;
 
 /// The conversation of `store`'s whose turn this is, by the turn's session.
@@ -110,4 +111,29 @@ impl BossKey {
             scope: scope.group().unwrap_or(Self::MAIN).into(),
         }
     }
+
+    /// The key of this main conversation's child for the work `item`, or
+    /// with none for the thread on `anchor`.
+    pub fn child(&self, item: Option<Uuid>, anchor: &str) -> Self {
+        let place = match item {
+            Some(item) => format!("{}{item}", Self::WORK),
+            None => format!("{}{anchor}", Self::THREAD),
+        };
+        Self {
+            scope: format!("{}{place}", self.scope),
+            ..self.clone()
+        }
+    }
+
+    /// The scope of its family's main conversation: its own, for a main one.
+    pub fn family(&self) -> &str {
+        [Self::WORK, Self::THREAD]
+            .iter()
+            .filter_map(|mark| self.scope.find(mark))
+            .min()
+            .map_or(&self.scope, |at| &self.scope[..at])
+    }
+
+    const WORK: &'static str = "/w:";
+    const THREAD: &'static str = "/t:";
 }

@@ -122,7 +122,15 @@ fn refused(input: &NotifyInput) -> Option<String> {
 /// sentence of what to do next.
 fn told(sent: &Sent) -> serde_json::Value {
     let (status, id, said) = match sent {
-        Sent::Delivered(id, _) => ("delivered", id, "Sent: it popped up for them now."),
+        Sent::Delivered(id, reached) if reached.desk => {
+            ("delivered", id, "Sent: it popped up for them now.")
+        }
+        Sent::Delivered(id, _) => (
+            "delivered",
+            id,
+            "Sent: they have no Desk conversation with you here, so it reached them another way \
+             (Slack or their voice device).",
+        ),
         Sent::Held(id, Held::Quiet) => (
             "held",
             id,

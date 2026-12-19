@@ -53,14 +53,18 @@ fn named_channel(job: &ScheduledJob) -> Option<&str> {
     }
 }
 
+/// `user_id`'s Slack id, when they have one linked.
+fn slack_user(service: &AgentService, user_id: &str) -> Option<String> {
+    Some(service.resolve_platform_user_id(user_id)).filter(|s| !s.is_empty())
+}
+
 /// Send `text` to `user_id`'s Slack DM with `service`'s agent.
 pub(crate) async fn slack_dm(
     service: &AgentService,
     user_id: &str,
     text: String,
 ) -> eyre::Result<()> {
-    let slack_uid = Some(service.resolve_platform_user_id(user_id))
-        .filter(|s| !s.is_empty())
+    let slack_uid = slack_user(service, user_id)
         .ok_or_else(|| eyre::eyre!("'{user_id}' has no linked Slack id"))?;
     let registry = service.surface_registry.read().await;
     let (surface, dm_channel) = registry
@@ -2032,7 +2036,7 @@ impl Scheduler {
     /// Slack link, so a DM cannot be opened and callers must fall back to the
     /// stored channel without a doomed Slack call.
     fn slack_user_for_dm(&self, user_id: &str) -> Option<String> {
-        Some(self.service().resolve_platform_user_id(user_id)).filter(|s| !s.is_empty())
+        slack_user(&self.service(), user_id)
     }
 
     /// Try to speak `text` on the job's voice target. `false` means nothing

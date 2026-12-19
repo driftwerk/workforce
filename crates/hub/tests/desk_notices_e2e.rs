@@ -108,7 +108,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
         .state
         .identity_store
         .as_ref()
-        .expect("the gateway's identities")
+        .unwrap()
         .create(&other)
         .unwrap();
     let (person, token, theirs) = (
@@ -130,7 +130,6 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
                 open: None,
                 importance: Importance::Important,
                 held: None,
-                exempt: false,
                 at: chrono::Utc::now(),
             },
             Limits {

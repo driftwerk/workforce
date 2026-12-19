@@ -283,6 +283,7 @@ pub mod secret_share;
 pub mod secret_tool;
 pub mod security;
 pub mod sentinel_asks;
+pub mod sentinel_switch;
 pub mod sentinel_tool;
 pub mod session_push;
 pub mod slack_blocks;

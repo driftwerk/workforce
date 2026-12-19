@@ -11,6 +11,7 @@
 
 pub mod decide;
 pub(crate) mod desk;
+pub(crate) mod remind;
 pub mod resume;
 pub mod router;
 pub mod slack;

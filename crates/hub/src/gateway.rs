@@ -529,6 +529,11 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/agents/{id}/stats", get(get_agent_stats))
         .route(
+            "/api/agents/{id}/sentinel-asks",
+            get(crate::api_handlers::sentinel_asks::get_sentinel_asks)
+                .put(crate::api_handlers::sentinel_asks::put_sentinel_asks),
+        )
+        .route(
             "/api/agents/{id}/slack",
             get(agent_slack_status).put(agent_slack_connect).delete(agent_slack_disconnect),
         )
@@ -3779,6 +3784,7 @@ async fn handle_ws(
                             };
                             match crate::prompt_answer::answer(
                                 nats.as_ref(),
+                                &registry,
                                 &service,
                                 &owner,
                                 ws_device_id.as_deref(),

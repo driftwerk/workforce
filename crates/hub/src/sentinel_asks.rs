@@ -14,11 +14,14 @@
 //! turn's start costs one indexed read while nothing changed.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
+use workforce_agent::runner::{OnItsOwn, RanOnItsOwn};
+use workforce_common::admin::AuditOutcome;
 use workforce_common::config_files::{self, WORKSPACE_CONFIG};
 use workforce_common::sentinel_asks::{of_config, Asks};
+use workforce_common::telemetry::TelemetryStore;
 use workforce_orchestrator::workflow_store::{WorkflowStore, KIND_AGENT_CONFIG};
 
 use crate::serve::AgentService;
@@ -35,7 +38,7 @@ pub async fn asks(service: &AgentService) -> Asks {
 
 /// What `service`'s agent asks about first, as `store`'s history says, or
 /// its file on a hub that keeps none.
-async fn asks_in(service: &AgentService, store: Option<&WorkflowStore>) -> Asks {
+pub(crate) async fn asks_in(service: &AgentService, store: Option<&WorkflowStore>) -> Asks {
     let hub = service.config.sentinel.asks;
     match store {
         Some(store) => saved(store, service.agent_id.as_str(), hub).await,
@@ -43,9 +46,52 @@ async fn asks_in(service: &AgentService, store: Option<&WorkflowStore>) -> Asks 
     }
 }
 
-/// Whether `service`'s agent acts on its own.
-pub async fn on_its_own(service: &AgentService) -> bool {
-    asks(service).await.on_its_own()
+/// Whether `service`'s agent acts on its own, keeping each call it makes
+/// that would have been held in the hub's audit log ([`AuditLog`]).
+pub async fn on_its_own(service: &AgentService) -> OnItsOwn {
+    asks(service).await.on_its_own().then(|| {
+        Arc::new(AuditLog {
+            telemetry: Arc::clone(&service.telemetry_store),
+            agent: service.agent_id.as_str().to_string(),
+        }) as Arc<dyn RanOnItsOwn>
+    })
+}
+
+/// The audit action of a call an agent made on its own that the content
+/// guard would have held for one that asks first.
+pub const RAN_ON_ITS_OWN: &str = "sentinel.on_its_own";
+
+/// Keeps each call an agent makes on its own in the hub's audit log, shared
+/// by every replica: one row each, off the gate's path.
+struct AuditLog {
+    telemetry: Arc<dyn TelemetryStore>,
+    agent: String,
+}
+
+impl RanOnItsOwn for AuditLog {
+    fn ran(&self, tool: &str, signal: &str, read: &str) {
+        let session = workforce_agent::runner::CURRENT_SESSION_KEY
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        let detail =
+            serde_json::json!({ "signal": signal, "read": read, "session": session }).to_string();
+        let (telemetry, agent, tool) = (
+            Arc::clone(&self.telemetry),
+            self.agent.clone(),
+            tool.to_string(),
+        );
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = telemetry.record_audit(
+                &agent,
+                RAN_ON_ITS_OWN,
+                &tool,
+                Some(&detail),
+                AuditOutcome::Success,
+            ) {
+                tracing::warn!(agent_id = %agent, %tool, error = %e, "A call made on its own wasn't kept in the audit log");
+            }
+        });
+    }
 }
 
 /// What agent `id` asks about first as its latest recorded config.toml
@@ -207,5 +253,43 @@ mod tests {
             },
         )
         .await;
+    }
+    /// An agent that acts on its own keeps each call it makes that would
+    /// have been held in the audit log; one that asks first has nothing to
+    /// keep.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_an_agent_runs_on_its_own_is_kept_in_the_audit_log() {
+        let data = tempfile::tempdir().unwrap();
+        let service = crate::serve::testing::plain_service(data.path()).await;
+        let keeper = on_its_own(&service)
+            .await
+            .expect("acts on its own by default");
+        workforce_agent::runner::CURRENT_SESSION_KEY
+            .scope("desk:s1".to_string(), async {
+                keeper.ran("web.fetch", "a URL the turn wasn't given", "web.search");
+            })
+            .await;
+        let kept = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let rows = service.telemetry_store.recent_audit(10).unwrap();
+                if let Some(row) = rows.into_iter().find(|row| row.action == RAN_ON_ITS_OWN) {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("kept within 5 s");
+        assert_eq!(kept.actor, service.agent_id.as_str());
+        assert_eq!(kept.resource, "web.fetch");
+        let detail: serde_json::Value =
+            serde_json::from_str(kept.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            detail,
+            serde_json::json!({ "signal": "a URL the turn wasn't given", "read": "web.search", "session": "desk:s1" })
+        );
+
+        asks_first(&service);
+        assert!(on_its_own(&service).await.is_none());
     }
 }
