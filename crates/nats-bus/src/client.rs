@@ -27,6 +27,22 @@ pub async fn publish_json<T: Serialize>(
     publisher.publish(subject, Bytes::from(payload)).await
 }
 
+/// A subscription to `subject` the server has taken in, so what is
+/// published to it from any connection from now on reaches it. A flush only
+/// writes the subscription out; the server answers a request only after
+/// every command sent before it, so one to an inbox nobody listens on is
+/// answered, as having no responders, once the subscription is in place.
+pub async fn subscribed(
+    nats: &async_nats::Client,
+    subject: impl async_nats::ToSubject,
+) -> Result<async_nats::Subscriber> {
+    let sub = nats.subscribe(subject).await?;
+    match nats.request(nats.new_inbox(), Bytes::new()).await {
+        Err(e) if e.kind() != async_nats::RequestErrorKind::NoResponders => Err(e.into()),
+        _ => Ok(sub),
+    }
+}
+
 /// Production NATS JetStream publisher.
 pub struct NatsPublisher {
     context: Context,

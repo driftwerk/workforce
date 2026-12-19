@@ -48,16 +48,22 @@ impl Pulse {
         sink: Option<mpsc::Sender<ProgressEvent>>,
     ) -> mpsc::Sender<ProgressEvent> {
         let (tap, mut events) = mpsc::channel(RELAYED);
-        let beat = Arc::clone(&self.beat);
+        let pulse = self.clone();
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
-                beat.lock().heard(&event);
+                pulse.heard(&event);
                 if let Some(sink) = &sink {
                     let _ = sink.send(event).await;
                 }
             }
         });
         tap
+    }
+
+    /// Hears `event`: the turn is heard now, and a tool it starts or ends
+    /// counted.
+    pub(crate) fn heard(&self, event: &ProgressEvent) {
+        self.beat.lock().heard(event);
     }
 
     /// A round begins: heard now, and running none of its tools, as any a
