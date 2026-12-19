@@ -88,6 +88,20 @@ async fn closed(d: &Desk, id: Uuid) {
     .await;
 }
 
+/// Every close kept for a turn's end taken, as the crew's own look takes
+/// them.
+async fn taken(d: &Desk) {
+    eventually("the kept closes to be taken", async || {
+        d.store()
+            .close_asked_all()
+            .await
+            .unwrap()
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+}
+
 fn is_open(d: &Desk, id: Uuid) -> bool {
     d.view(id).is_ok_and(|v| v.state != SessionState::Closed)
 }
@@ -407,15 +421,7 @@ async fn a_close_waiting_on_a_turn_is_taken_back_by_the_person_typing_into_it() 
             json!({"hook_event_name": "Stop", "last_assistant_message": "Checked."}),
         )
         .await;
-        eventually("the close to be dropped", async || {
-            b.d.store()
-                .close_asked_all()
-                .await
-                .unwrap()
-                .is_empty()
-                .then_some(())
-        })
-        .await;
+        taken(&b.d).await;
         assert!(is_open(&b.d, s.id));
     })
     .await;
@@ -432,11 +438,9 @@ async fn a_close_kept_for_a_boss_no_longer_served_still_closes_once_its_turn_end
             .close_asked_put(s.id, "gone", "The person asked.", chrono::Utc::now())
             .await
             .unwrap();
-        let kept = b.d.store().close_asked_all().await.unwrap().remove(0);
 
-        b.crew.close_when_turn_ended(kept).await;
         closed(&b.d, s.id).await;
-        assert!(b.d.store().close_asked_all().await.unwrap().is_empty());
+        taken(&b.d).await;
     })
     .await;
 }
@@ -454,10 +458,8 @@ async fn a_close_whose_turn_never_ended_within_a_day_lapses_and_the_session_stay
             .close_asked_put(s.id, "desk", "The person asked.", long_ago)
             .await
             .unwrap();
-        let kept = b.d.store().close_asked_all().await.unwrap().remove(0);
 
-        b.crew.close_when_turn_ended(kept).await;
-        assert!(b.d.store().close_asked_all().await.unwrap().is_empty());
+        taken(&b.d).await;
         assert_eq!(b.d.view(s.id).unwrap().state, SessionState::Working);
     })
     .await;

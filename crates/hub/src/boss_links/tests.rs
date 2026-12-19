@@ -4157,7 +4157,8 @@ mod uplink_tests {
 
     /// A group's conversation keeps what waits for it through a config
     /// caught half-written, its socket left open; only its config saying
-    /// classic hands it back.
+    /// classic hands it back, its thread paused with it, and both go on
+    /// once it converses again.
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn only_a_boss_switched_to_classic_hands_its_inbox_back() {
@@ -4192,14 +4193,29 @@ mod uplink_tests {
             "nothing closed"
         );
 
+        let main = bosses.store.find(&key).await.unwrap().unwrap();
+        let thread = bosses
+            .store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        let paused = async |id: Uuid| {
+            let c = bosses.store.conversation(id).await.unwrap().unwrap();
+            c.pause.map(|p| p.why)
+        };
+
         runs_as(&hub, "classic");
         ready().await;
         let (left, pause) = pending().await;
         assert_eq!(left, 0, "handed back");
-        assert_eq!(
-            pause.map(|p| p.why),
-            Some(crate::boss::store::PauseWhy::Config)
-        );
+        let config = Some(crate::boss::store::PauseWhy::Config);
+        assert_eq!(pause.map(|p| p.why), config);
+        assert_eq!(paused(thread.id).await, config, "its thread with it");
+
+        runs_as(&hub, "conversation");
+        ready().await;
+        assert_eq!(paused(main.id).await, None);
+        assert_eq!(paused(thread.id).await, None, "its thread goes on too");
     }
 
     /// A boss switched to classic since its engine connected closes the

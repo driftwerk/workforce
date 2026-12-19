@@ -73,8 +73,8 @@ impl RemoteHands {
             .ok_or_else(|| eyre!("the group's boss conversation {} is gone", c.id))
     }
 
-    /// Readies or hands back `c`, a group's boss conversation here, as its
-    /// boss's config says it runs now. Only that config hands it back:
+    /// Readies or hands back `c`, a group's main boss conversation here,
+    /// its children with it, as its boss's config says it runs now. Only that config hands it back:
     /// whatever else keeps its turns from running now (a link lapsed, the
     /// person's record unread) leaves what waits for it as it is.
     async fn ready_one(
@@ -95,9 +95,11 @@ impl RemoteHands {
         if c.imported_at.is_none() {
             store.mark_imported(c.id).await?;
         }
-        if config_paused {
-            store.resume(c.id, &[PauseWhy::Config]).await?;
-            self.bosses.bus.kick(c.id).await;
+        for c in std::iter::once(c.clone()).chain(store.children(c.id, false).await?) {
+            if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config) {
+                store.resume(c.id, &[PauseWhy::Config]).await?;
+                self.bosses.bus.kick(c.id).await;
+            }
         }
         Ok(())
     }
@@ -129,7 +131,10 @@ impl Hands for RemoteHands {
                     continue;
                 }
             };
-            for c in theirs.iter().filter(|c| !conversation::set_aside(c)) {
+            for c in theirs
+                .iter()
+                .filter(|c| c.child.is_none() && !conversation::set_aside(c))
+            {
                 let Some((state, service, _)) = self.boss(c) else {
                     continue;
                 };

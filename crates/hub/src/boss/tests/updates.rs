@@ -36,7 +36,8 @@ fn all_day(c: Cadence) -> Cadence {
     }
 }
 
-/// The boss's DM rows that say `text`.
+/// The boss's DM rows that say `text`, as the person reads them: never a
+/// round's input the hub wrote for the boss, which quotes what it gives.
 fn rows(hub: &Hub, text: &str) -> Vec<workforce_common::session::SessionMessage> {
     hub.overseer
         .sessions
@@ -45,7 +46,9 @@ fn rows(hub: &Hub, text: &str) -> Vec<workforce_common::session::SessionMessage>
         .map_or_else(Vec::new, |dm| {
             dm.messages
                 .into_iter()
-                .filter(|m| m.content.contains(text))
+                .filter(|m| {
+                    m.content.contains(text) && !crate::desk_surface::hub_note(m.content.trim())
+                })
                 .collect()
         })
 }

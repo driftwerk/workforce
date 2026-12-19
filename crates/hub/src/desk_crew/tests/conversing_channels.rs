@@ -635,11 +635,60 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
         let id = opened["conversation"].as_str().unwrap().to_string();
         let (status, read) = send("GET", list.clone(), &ann_jwt, None).await;
         assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(
+            read["conversations"].as_array().unwrap().len(),
+            1,
+            "a channel is no main of its own: {read}"
+        );
         let channels = read["conversations"][0]["channels"].as_array().unwrap();
         assert_eq!(channels.len(), 1, "{read}");
         assert_eq!(channels[0]["title"], "Billing export");
         assert_eq!(channels[0]["channel_state"], "open");
         assert_eq!(read["conversations"][0]["conversation"], json!(anns.id));
+        let (status, again) = send(
+            "POST",
+            list.clone(),
+            &ann_jwt,
+            Some(json!({ "title": "Invoice import" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "a channel beside main: {again}");
+        assert_ne!(again["conversation"], opened["conversation"]);
+        let (running, off): (Uuid, Uuid) = (
+            id.parse().unwrap(),
+            again["conversation"].as_str().unwrap().parse().unwrap(),
+        );
+        store
+            .pause(off, crate::boss::store::PauseWhy::Channels, None)
+            .await
+            .unwrap();
+        let seq = store
+            .record(&crate::boss::store::NewNotice {
+                conversation: running,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "dm:running".into(),
+                text: "Carry on with the export.".into(),
+                at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        store.give(running, &[seq], "turn-1").await.unwrap();
+        let banner = "/api/desk/boss/desk".to_string();
+        let (status, read) = send("GET", format!("{banner}/state"), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        let main = store.conversation(anns.id).await.unwrap().unwrap();
+        let shown = read["conversations"].as_array().unwrap();
+        assert_eq!(
+            shown.len(),
+            1,
+            "main alone, neither its channel off nor its running one: {read}"
+        );
+        assert_eq!(shown[0]["scope"], BossKey::MAIN);
+        assert_eq!(shown[0]["paused"], Value::Null, "main's own pause: none");
+        assert_eq!(shown[0]["failures"], main.failures);
 
         let (status, read) = send("GET", list.clone(), &bob_jwt, None).await;
         assert_eq!(status, StatusCode::OK, "{read}");
@@ -711,6 +760,36 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
                 .pause
                 .map(|p| p.why)
         };
+        assert_eq!(paused().await, Some(PauseWhy::Stop));
+        let (status, read) = send("GET", format!("{banner}/state"), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        let shown = read["conversations"].as_array().unwrap();
+        assert_eq!(shown.len(), 1, "main's banner alone: {read}");
+        assert_eq!(shown[0]["scope"], BossKey::MAIN);
+        assert_eq!(
+            shown[0]["paused"],
+            Value::Null,
+            "the channel's stop isn't main's"
+        );
+        let (status, read) = send("POST", format!("{banner}/resume"), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        let channel_scope = store
+            .conversation(channel)
+            .await
+            .unwrap()
+            .unwrap()
+            .key
+            .scope;
+        assert!(
+            read["resumed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "scope": channel_scope, "why": "stop" })),
+            "main's Resume lifts its channel's stop: {read}"
+        );
+        assert_eq!(paused().await, None);
+        let (status, _) = send("POST", format!("{list}/{id}/stop"), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(paused().await, Some(PauseWhy::Stop));
         let resume = |of: Uuid| send("POST", format!("{list}/{of}/resume"), &ann_jwt, None);
         let (status, read) = resume(anns.id).await;

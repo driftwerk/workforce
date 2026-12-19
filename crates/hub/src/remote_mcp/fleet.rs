@@ -259,11 +259,10 @@ impl NatsBus {
 #[async_trait]
 impl Bus for NatsBus {
     async fn hold(&self, subject: String) -> Option<Holding> {
-        let subscribed = tokio::time::timeout(HOLD_WAIT, async {
-            let sub = self.nats.subscribe(subject.clone()).await?;
-            self.nats.flush().await?;
-            Ok::<_, eyre::Report>(sub)
-        })
+        let subscribed = tokio::time::timeout(
+            HOLD_WAIT,
+            workforce_nats::client::subscribed(&self.nats, subject.clone()),
+        )
         .await;
         match subscribed {
             Ok(Ok(sub)) => {

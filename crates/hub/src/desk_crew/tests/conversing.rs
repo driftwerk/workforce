@@ -1453,6 +1453,42 @@ async fn an_answer_goes_to_no_conversation_when_two_people_have_one_with_the_bos
     .await;
 }
 
+/// A thread beside the person's conversation is no second conversation of
+/// theirs: an answer on Desk's buttons is still told to main.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_to_main_while_a_thread_runs_beside_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": "Ship the billing fix today?", "kind": "ask" }),
+            )
+            .await
+            .unwrap(),
+        );
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        b.store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            b.crew.answer_item(asked, "Yes, ship it").await.unwrap(),
+            "Answered."
+        );
+        let notices = b.notices().await;
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.dedupe.starts_with(&format!("item:{asked}:answered"))),
+            "{notices:?}"
+        );
+    })
+    .await;
+}
+
 /// The person's "go on" in their DM lifts the pause their limit put on the
 /// boss's conversation, once: the same message sent again lifts nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -1877,7 +1913,19 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
             run_id: None,
             ..watch.clone()
         };
-        for w in [&watch, &ended] {
+        let thread = store
+            .ensure_child(Uuid::new_v4(), &anns, None, "row-1")
+            .await
+            .unwrap();
+        let threads = Watch {
+            id: Uuid::new_v4(),
+            conversation: thread.id,
+            number: Some(14),
+            run_id: None,
+            note: "Tell the thread once it merges".into(),
+            ..watch.clone()
+        };
+        for w in [&watch, &ended, &threads] {
             assert!(matches!(
                 store.open_watch(w, 50).await.unwrap(),
                 Opened::New(_)
@@ -1921,12 +1969,16 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
                         "kind": "pr", "repo": "acme/web", "number": 12, "branch": null,
                         "untilMerged": true, "note": "Start the docs once it merges",
                         "dueAt": null, "expiresAt": watch.expires_at, "failures": 0
+                    }, {
+                        "kind": "pr", "repo": "acme/web", "number": 14, "branch": null,
+                        "untilMerged": true, "note": "Tell the thread once it merges",
+                        "dueAt": null, "expiresAt": watch.expires_at, "failures": 0
                     }]
                 }]),
-                "Ann's open work, its latest closed under an open goal, and her open watch: {read}"
+                "Ann's open work, its latest closed under an open goal, and her and her thread's open watches: {read}"
             );
             let said = read.to_string();
-            for id in [anns.id, bobs.id, goal.id, held.id, watch.id, ended.id] {
+            for id in [anns.id, bobs.id, goal.id, held.id, watch.id, ended.id, threads.id] {
                 assert!(!said.contains(&id.to_string()), "no id in {said}");
                 assert!(!said.contains(&id.simple().to_string()), "no id in {said}");
             }

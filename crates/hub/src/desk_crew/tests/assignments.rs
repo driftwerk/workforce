@@ -1003,8 +1003,10 @@ async fn what_a_dropped_send_left_reserved_is_settled_by_how_it_was_sent() {
         goes_in(&d, s.id).await;
         goes_in(&d, t.id).await;
         // Each send dropped before its end was kept, as a future dropped
-        // midway leaves it; one message never reached its line.
-        let db = raw.get().await.unwrap();
+        // midway leaves it; one message never reached its line. Made so at
+        // once, so the crew's look never reads it half made.
+        let mut client = raw.get().await.unwrap();
+        let db = client.transaction().await.unwrap();
         db.execute(
             "UPDATE boss_assignments SET state = 'sending', closed_at = NULL, closed_by = NULL, \
              closed_why = NULL, line_message = NULL, sent_at = now() - interval '10 minutes' \
@@ -1025,6 +1027,7 @@ async fn what_a_dropped_send_left_reserved_is_settled_by_how_it_was_sent() {
         )
         .await
         .unwrap();
+        db.commit().await.unwrap();
         let state = async |id| d.store().assignment(id).await.unwrap().unwrap();
         eventually("the dropped sends to be settled", async || {
             (state(lost.id).await.state != AssignmentState::Sending).then_some(())

@@ -92,12 +92,13 @@ impl HubHands {
         Ok(Some(c))
     }
 
-    /// Hands back every conversation of `person`'s its boss no longer runs:
-    /// it runs classic now, oversees another scope, or nothing. One a boss
-    /// here has with them for a Desk elsewhere isn't this Desk's to hand
-    /// back.
+    /// Hands back every main conversation of `person`'s its boss no longer
+    /// runs, its children with it: it runs classic now, oversees another
+    /// scope, or nothing. One a boss here has with them for a Desk
+    /// elsewhere isn't this Desk's to hand back.
     async fn hand_back_others(&self, crew: &CrewHub, person: &str) -> Result<()> {
-        for c in self.bosses.store.of_person(person).await? {
+        let theirs = self.bosses.store.of_person(person).await?;
+        for c in theirs.into_iter().filter(|c| c.child.is_none()) {
             if self.conversing(&c)
                 || crew
                     .service(&c.key.agent)
