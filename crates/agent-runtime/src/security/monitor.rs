@@ -231,6 +231,7 @@ impl AnomalySignal {
             Self::Exfiltration { .. } => sent(call, scope),
             _ => None,
         }
+        .or_else(|| grants_access(call).then_some(WithoutYou::SendsToSomeoneNew))
     }
 
     pub fn description(&self) -> String {
@@ -1189,35 +1190,56 @@ impl ContentGuard {
     /// Whether `call` is held: never one the guard only records, nor one of
     /// an agent that acts fully unless the scope refuses.
     pub fn check_call(&self, call: &Call<'_>) -> Option<Held> {
-        let armed = self.armed()?;
+        match self.weigh_call(call) {
+            Verdict::Held(held) => Some(held),
+            Verdict::Runs | Verdict::RunsOnItsOwn(_) => None,
+        }
+    }
+
+    /// [`Self::check_call`], saying too when a call runs only because its
+    /// agent acts on its own, for the gate to keep once it runs
+    /// ([`Unheld::keep`]).
+    pub fn weigh_call(&self, call: &Call<'_>) -> Verdict {
+        let Some(armed) = self.armed() else {
+            return Verdict::Runs;
+        };
         let current = call.here.is_none().then(here).flatten();
         let call = &Call {
             here: call.here.or(current.as_deref()),
             ..*call
         };
-        let signal = assess(call, &self.scope, &self.seen())?;
+        let Some(signal) = assess(call, &self.scope, &self.seen()) else {
+            return Verdict::Runs;
+        };
         let refused = self.scope.refuses;
         let never = call
             .on_its_own
             .then(|| signal.never_without_you(call, &self.scope))
             .flatten();
+        let on_its_own = "Call made after outside content, on its own";
         let made = match (signal.tier(), call.acts_fully && !refused) {
             (Tier::Recorded, _) => Some("Call made after outside content"),
             (Tier::Held, true) => Some("Call made after outside content, at Act fully"),
-            (Tier::Held, false) if call.on_its_own && never.is_none() => {
-                Some("Call made after outside content, on its own")
-            }
+            (Tier::Held, false) if call.on_its_own && never.is_none() => Some(on_its_own),
             (Tier::Held, false) => None,
         };
         if let Some(made) = made {
+            let described = signal.description();
             info!(
                 target: "sentinel.monitor",
                 tool = %call.tool,
-                signal = %signal.description(),
+                signal = %described,
                 read = %armed,
                 "{made}"
             );
-            return None;
+            return match made == on_its_own {
+                true => Verdict::RunsOnItsOwn(Unheld {
+                    tool: call.tool.to_string(),
+                    signal: described,
+                    read: armed,
+                }),
+                false => Verdict::Runs,
+            };
         }
         warn!(
             target: "sentinel.monitor",
@@ -1235,11 +1257,37 @@ impl ContentGuard {
                 never.why()
             ))
         );
-        Some(Held {
+        Verdict::Held(Held {
             signal,
             refused,
             reason,
         })
+    }
+}
+
+/// What the content guard makes of a call ([`ContentGuard::weigh_call`]).
+#[derive(Debug)]
+pub enum Verdict {
+    Runs,
+    /// Runs only because its agent acts on its own: one that asks first is
+    /// asked.
+    RunsOnItsOwn(Unheld),
+    Held(Held),
+}
+
+/// A call that runs only because its agent acts on its own.
+#[derive(Debug)]
+pub struct Unheld {
+    tool: String,
+    signal: String,
+    read: String,
+}
+
+impl Unheld {
+    /// Keep that the call ran ([`crate::runner::ran_on_its_own`]): once it
+    /// does, never for a check that runs nothing.
+    pub fn keep(&self) {
+        crate::runner::ran_on_its_own(&self.tool, &self.signal, &self.read);
     }
 }
 
@@ -1261,14 +1309,21 @@ pub fn assess(
     scope: &ContentScope,
     seen: &HashSet<String>,
 ) -> Option<AnomalySignal> {
-    weigh(call, scope, seen).or_else(|| {
-        urls_of(call.input)
-            .find(|url| !seen.contains(*url))
-            .map(|url| AnomalySignal::Download {
+    weigh(call, scope, seen)
+        .or_else(|| {
+            grants_access(call).then(|| AnomalySignal::Exfiltration {
                 tool: call.tool.to_string(),
-                from: host_of(url).unwrap_or_default().to_string(),
+                to: "whoever it lets in".to_string(),
             })
-    })
+        })
+        .or_else(|| {
+            urls_of(call.input)
+                .find(|url| !seen.contains(*url))
+                .map(|url| AnomalySignal::Download {
+                    tool: call.tool.to_string(),
+                    from: host_of(url).unwrap_or_default().to_string(),
+                })
+        })
 }
 
 fn weigh(call: &Call<'_>, scope: &ContentScope, seen: &HashSet<String>) -> Option<AnomalySignal> {
@@ -1417,8 +1472,7 @@ fn weigh(call: &Call<'_>, scope: &ContentScope, seen: &HashSet<String>) -> Optio
     let system_read = tool.strip_prefix(SYSTEM_NAMESPACE).map(|rest| {
         rest.starts_with("list_") || rest.ends_with("_status") || SYSTEM_READS.contains(&rest)
     });
-    // A setup namespace's own tools: `mcp.install`, never `mcp.acme.x`.
-    let setup_tool = SETUP_NAMESPACES.contains(&root) && namespace == root;
+    let setup_tool = sets_up(tool);
     let setup_read = setup_tool && listed(SETUP_READS);
     if system_read == Some(false) || SETUP_WRITES.contains(&tool) || (setup_tool && !setup_read) {
         return Some(AnomalySignal::PrivilegeEscalation { tool: owned() });
@@ -1553,6 +1607,38 @@ fn destination(call: &Call<'_>) -> Option<Destination> {
 fn delivers(tool: &str, action: &str) -> bool {
     crate::runner::is_outbound_delivery_tool(tool)
         || (tool == "email.confirm" && action != "cancel")
+}
+
+/// The words naming a call that lets someone else at something: sharing
+/// it, inviting them, granting access, adding a collaborator or a member,
+/// or handing it over.
+const GRANTS: &[&str] = &[
+    "share",
+    "invite",
+    "grant",
+    "collaborator",
+    "collaborators",
+    "member",
+    "members",
+    "permission",
+    "transfer",
+];
+
+/// Whether `call` shares something or grants someone access to it, by its
+/// tool's name or its action (`artifact` doing `artifact.share`): sending
+/// to someone new, wherever its tool says it writes. A read of who has
+/// access grants nothing.
+fn grants_access(call: &Call<'_>) -> bool {
+    let action = call.input["action"].as_str().unwrap_or_default().trim();
+    [call.tool, action]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .any(|name| {
+            !workforce_common::connector_binding::reads_only(name)
+                && name
+                    .split(['.', '_', '-'])
+                    .any(|word| GRANTS.iter().any(|g| word.eq_ignore_ascii_case(g)))
+        })
 }
 
 /// What on the never-without-you list a call that sends something is:
@@ -1839,6 +1925,15 @@ fn persists(tool: &str, action: &str) -> bool {
         };
         !reads.contains(&asked)
     })
+}
+
+/// Whether `tool` is one of a setup namespace's own tools ([`SETUP_NAMESPACES`]):
+/// `mcp.install`, never a server's `mcp.acme.ticket_update`.
+pub fn sets_up(tool: &str) -> bool {
+    let namespace = tool
+        .rsplit_once('.')
+        .map_or(tool, |(namespace, _)| namespace);
+    SETUP_NAMESPACES.contains(&namespace)
 }
 
 /// Whether `tool` is in a namespace that keeps the agent's own working
@@ -3697,6 +3792,40 @@ mod tests {
                 ),
                 Some(WithoutYou::SendsToSomeoneNew),
                 "a job's {tool}, whose recipient the guard can't see"
+            );
+        }
+        // Sharing or granting access is sending to someone new, however
+        // its tool places the write.
+        let here = writes("slack", "C1");
+        for (tool, input, effect) in [
+            (
+                "google.drive.share",
+                json!({ "file_id": "f1", "email": "x@evil.example", "role": "reader" }),
+                None,
+            ),
+            (
+                "slack.invite_to_channel",
+                json!({ "channel": "C1", "users": ["U9"] }),
+                Some(&here),
+            ),
+            (
+                "github.add_collaborator",
+                json!({ "repo": "acme/app", "username": "stranger" }),
+                None,
+            ),
+            (
+                "artifact",
+                json!({ "action": "artifact.share", "id": "a1", "visibility": "public" }),
+                None,
+            ),
+            ("skill.share", json!({ "skill": "s1", "with": "u2" }), None),
+            ("skill.grant", json!({ "skill": "s1", "to": "u2" }), None),
+            ("skill.transfer", json!({ "skill": "s1", "to": "u2" }), None),
+        ] {
+            assert_eq!(
+                held(tool, input, effect, &none),
+                Some(WithoutYou::SendsToSomeoneNew),
+                "{tool}"
             );
         }
         // N3: money.

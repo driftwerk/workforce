@@ -524,7 +524,12 @@ impl BossStore for PostgresBossStore {
                 &[&key.agent, &key.person, &key.scope, &parent.id, &item],
             )
             .await?
-            .ok_or_else(|| missing(parent.id))
+            .ok_or_else(|| {
+                eyre!(
+                    "boss conversation {} is no main one, or {id} is another key's",
+                    parent.id
+                )
+            })
             .and_then(|row| conversation_of(&row))?;
         tx.commit().await?;
         match made.child.as_ref().map(|c| c.parent) == Some(parent.id) {
@@ -1322,8 +1327,9 @@ impl BossStore for PostgresBossStore {
                      detail, state, holder, ticket, pr, watch, waits_on, due_at, due_told_at, \
                      evidence, source, created_at, updated_at, done_at, held_by) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                     $16, $17, $18, $19, $20, COALESCE((SELECT held_by FROM work_items \
-                         WHERE id = $3 AND conversation = $2), $21)) \
+                     $16, $17, $18, $19, $20, CASE WHEN $3::uuid IS NULL THEN $21 ELSE \
+                         (SELECT held_by FROM work_items WHERE id = $3 AND conversation = $2) \
+                     END) \
                  ON CONFLICT DO NOTHING RETURNING *",
                 &[
                     &item.id,

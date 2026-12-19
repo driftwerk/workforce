@@ -36,7 +36,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use workforce_agent::tools::registry::ToolRegistry;
-use workforce_agent::tools::{Tool, ToolResult};
+use workforce_agent::tools::{Requirement, Tool, ToolResult};
+use workforce_core::never::WithoutYou;
 
 /// The design's hold list, as tool names: refused in a boss conversation
 /// whatever [`KEPT`] says.
@@ -143,6 +144,12 @@ impl Tool for Held {
 
     fn approval_requirement(&self) -> Option<String> {
         Some(self.why.clone())
+    }
+
+    /// The group's work is other people's: it never leaves the conversation
+    /// without the person, however its agent acts.
+    fn approval_requirement_kind(&self, _input: &serde_json::Value) -> Requirement {
+        Requirement::Never(WithoutYou::OthersData)
     }
 
     /// The same words, kept first on the card whatever else asks.

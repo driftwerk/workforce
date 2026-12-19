@@ -113,6 +113,13 @@ paths = [
 ]
 pages = ["concepts/schedules.mdx"]
 
+[[watch]]
+paths = [
+  "crates/hub/src/notify_tool.rs",
+  "crates/hub/src/notices/**/*",
+]
+pages = ["concepts/notifications.mdx"]
+
 # ─── Adapters ────────────────────────────────────────────────────────
 
 [[watch]]

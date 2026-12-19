@@ -30,6 +30,7 @@ use workforce_policy::engine::PolicyEngine;
 
 use crate::memory_tool::MemoryTool;
 use crate::notes_tool::NotesTool;
+use crate::notify_tool::NotifyTool;
 use crate::reaction_tool::{ReactionRemoveTool, ReactionTool};
 use crate::reminder_tool::ReminderTool;
 use crate::scheduler::Scheduler;
@@ -3145,7 +3146,9 @@ async fn prepare_scheduler(
     scheduler: Option<&Arc<Scheduler>>,
 ) -> Result<()> {
     let Setup {
-        effective_memory, ..
+        effective_memory,
+        shared_config,
+        ..
     } = setup;
     let Toolbox { tools, .. } = toolbox;
     let Admin { is_admin, .. } = admin;
@@ -3162,6 +3165,9 @@ async fn prepare_scheduler(
             ReminderTool::new(Arc::clone(sched)).with_admin_policy(Arc::clone(is_admin)),
         ));
         info!("Scheduler and reminder tools registered");
+        if let Some(store) = crate::notices::install(shared_config).await {
+            tools.register(Arc::new(NotifyTool::new(Arc::clone(sched), store)));
+        }
 
         // Knowledge re-indexing is no longer an LLM agent turn — it runs as
         // a deterministic background pass (`MaintenanceRunner::run_pass`,

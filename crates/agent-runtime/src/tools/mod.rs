@@ -277,6 +277,14 @@ pub trait Tool: Send + Sync {
         self.approval_requirement()
     }
 
+    /// Whether [`Tool::approval_requirement_for`] holds THIS call for an
+    /// agent that acts on its own. A wrapper forwards it as it forwards the
+    /// requirement. Defaults to [`Requirement::Default`]: the tool's own
+    /// caution, which such an agent runs past.
+    fn approval_requirement_kind(&self, _input: &serde_json::Value) -> Requirement {
+        Requirement::Default
+    }
+
     /// What a prompt for a call of this tool always says, whoever asks: the
     /// gate puts it before the reason policy, the computer gate or any other
     /// gate gives, so no other wording replaces it. `None`, the default,
@@ -375,6 +383,18 @@ pub trait Tool: Send + Sync {
 
 #[doc(hidden)]
 pub use workforce_core::computer::Effect as CallEffect;
+
+/// What a tool's own approval requirement keeps, for an agent that acts on
+/// its own ([`Tool::approval_requirement_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requirement {
+    /// On the never-without-you list: asked for in every turn.
+    Never(workforce_core::never::WithoutYou),
+    /// Chosen by whoever installed the tool, as an admin's rule is: kept.
+    Chosen,
+    /// The tool's own caution: an agent that acts on its own runs past it.
+    Default,
+}
 
 /// The methods a tool wrapping another answers as the tool it wraps,
 /// saying what a call does: where it writes, whether what it returns is
@@ -519,6 +539,16 @@ impl ToolResult {
             loads: tools,
             ..self
         }
+    }
+
+    /// This result, saying what its call left staged or put live
+    /// ([`crate::follow_through::WorkMark`]).
+    pub fn marking(
+        mut self,
+        marks: impl IntoIterator<Item = crate::follow_through::WorkMark>,
+    ) -> Self {
+        crate::follow_through::mark(&mut self.output, marks);
+        self
     }
 }
 

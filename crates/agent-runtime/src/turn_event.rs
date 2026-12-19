@@ -286,7 +286,7 @@ fn content_preview(content: &[ContentBlock]) -> String {
 /// wrote from prose the system wrote.
 pub const RUNNER_NOTICE_PREFIX: &str = "[SYSTEM";
 
-fn is_notice_block(block: &ContentBlock) -> bool {
+pub(crate) fn is_notice_block(block: &ContentBlock) -> bool {
     matches!(block, ContentBlock::Text { text } if text.trim_start().starts_with(RUNNER_NOTICE_PREFIX))
 }
 

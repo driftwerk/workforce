@@ -157,7 +157,15 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
             .unwrap(),
         thread
     );
-    assert!(bosses.store.pending(main.id, 10).await.unwrap().is_empty());
+    assert!(
+        bosses.store.pending(main.id, 10).await.unwrap().is_empty(),
+        "main takes no turn for a thread the person opened"
+    );
+    assert_eq!(
+        bosses.store.pending(id, 10).await.unwrap().len(),
+        1,
+        "briefed once"
+    );
     let index = index(bosses.store.as_ref(), &main).await.unwrap().unwrap();
     assert!(index.contains("- a thread of your DM"), "{index}");
     assert_eq!(index(bosses.store.as_ref(), &thread).await.unwrap(), None);
