@@ -831,6 +831,18 @@ async fn what_a_channel_says_is_a_line_in_main_folded_and_as_the_settings_let_it
         .await
         .unwrap();
     assert_eq!(pointers().len(), 1, "main points to none of its own");
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    point(store, outbox, &thread, &again, &balanced, noon)
+        .await
+        .unwrap();
+    assert_eq!(
+        pointers().len(),
+        1,
+        "a thread, the person's own place, is pointed to by none"
+    );
 }
 
 #[tokio::test]
@@ -905,4 +917,23 @@ async fn the_persons_words_in_main_move_to_a_channel_with_the_answer_once() {
     assert!(moved(&bosses, &sessions, &channel, "row-gone")
         .await
         .is_err());
+
+    let closed = store
+        .set_channel_state(channel.id, ChannelState::Done)
+        .await
+        .unwrap()
+        .unwrap();
+    let later = SessionMessage::user("And for AT too.", None, None, None);
+    dm::keep_once(&sessions, main.id, &later).unwrap();
+    moved(&bosses, &sessions, &closed, &later.id).await.unwrap();
+    assert_eq!(
+        store
+            .conversation(channel.id)
+            .await
+            .unwrap()
+            .and_then(|c| c.child)
+            .map(|c| c.state),
+        Some(ChannelState::Open),
+        "moving words into a closed channel reopens it, as writing there would"
+    );
 }
