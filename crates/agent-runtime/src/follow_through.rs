@@ -416,8 +416,8 @@ mod tests {
     async fn a_carry_on_is_read_by_the_persons_messages_before_it() {
         let says = says(None);
         let earlier = [LlmMessage::user("build the audit skill")];
-        let mut turn = turn(&says, &earlier, &[text("[SYSTEM: carry on]")]).unwrap();
-        turn.next("working", &[call()], true).await;
+        let mut carried = turn(&says, &earlier, &[text("[SYSTEM: carry on]")]).unwrap();
+        carried.next("working", &[call()], true).await;
         assert_eq!(says.shown.lock().unwrap().0, ["build the audit skill"]);
         assert!(turn(&says, &[], &[text("[SYSTEM: carry on]")]).is_none());
     }

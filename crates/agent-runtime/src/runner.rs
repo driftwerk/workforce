@@ -18,7 +18,6 @@ use workforce_common::subscription::Served;
 use crate::compaction::CompactionEngine;
 use crate::compile_gate::{with_notice, GateTurn, Verdict};
 use crate::follow_through::{FollowTurn, Next};
-use crate::llm::anthropic::CACHE_BREAK_MARKER;
 use crate::llm::failover::classify_error;
 use crate::llm::prefix::PrefixFingerprint;
 use crate::llm::provider::{with_cached_prefix, with_tool_deferral, LlmProvider};
