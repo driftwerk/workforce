@@ -124,6 +124,7 @@ fn tell(to: Uuid) -> LineMessage {
             name: "acme-web".into(),
             engine: None,
             origin: None,
+            turn: None,
         },
         LineKind::Tell,
         "Rebase first.".into(),

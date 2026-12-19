@@ -650,6 +650,7 @@ mod tests {
             name: "auth-fix".into(),
             engine: None,
             origin: None,
+            turn: None,
         };
         let scout = Party::agent("scout", "Scout");
         let own = |p: &Party, kind, text: &str| Event::new(kind, p.clone(), Some(p.clone()), text);
@@ -668,6 +669,7 @@ mod tests {
             name: "Allan".into(),
             engine: None,
             origin: None,
+            turn: None,
         };
         let hand = own(
             &allan,

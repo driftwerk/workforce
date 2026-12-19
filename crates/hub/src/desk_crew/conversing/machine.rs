@@ -135,7 +135,7 @@ impl CrewHub {
             tracing::warn!(error = %e, "saving a machine call's card failed");
             "Not done: the card could not be saved; tell the person what you'd do.".to_string()
         })?;
-        let mut by = self.by_boss(&b.service, why);
+        let mut by = self.by_bound(b, why);
         by.suggestion_id = Some(card.id.clone());
         self.desk
             .note(by.event(Kind::Suggested, None, format!("suggested: {}", card.text)));

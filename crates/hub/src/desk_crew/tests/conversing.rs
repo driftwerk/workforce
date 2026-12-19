@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use chrono::Utc;
 use uuid::Uuid;
 
-use workforce_desk::crew::Suggestion;
+use workforce_desk::crew::{Suggestion, Turn};
 use workforce_desk::decision::DecisionKind;
 use workforce_desk::line::Delivery;
 use workforce_postgres::PostgresPool;
@@ -339,6 +339,78 @@ async fn at_act_each_switch_runs_what_it_allows_and_cards_the_rest_by_name() {
         let sent = on.send(s.id, "Run the tests.").await.unwrap();
         assert!(sent["said"].is_string(), "{sent}");
         assert_eq!(on.told(s.id).await.len(), 1);
+    })
+    .await;
+}
+
+/// DW-956: what a boss sends a session names the conversation it was sent
+/// from, so the session and the person can tell main, the one they read,
+/// from a channel or a thread beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_it_sends_names_the_conversation_it_was_sent_from() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let now = Utc::now();
+        let release = b
+            .store
+            .add_item(&crate::boss::store::WorkItem {
+                title: "Release 4.2".into(),
+                ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap();
+        let channel = b
+            .store
+            .ensure_child(Uuid::new_v4(), &main, Some(release.id), "row-release")
+            .await
+            .unwrap();
+        let thread = b
+            .store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-thread")
+            .await
+            .unwrap();
+        for (from, words, turn) in [
+            (main.id, "Run the tests.", Turn::Main),
+            (
+                channel.id,
+                "Tag the release.",
+                Turn::Channel {
+                    title: "Release 4.2".into(),
+                },
+            ),
+            (thread.id, "Rebase on main.", Turn::Thread),
+        ] {
+            let s = new_session(&b.d, dir.path(), "acme-web").await;
+            if from != main.id {
+                b.store
+                    .charge(&s.id.to_string(), from, main.id)
+                    .await
+                    .unwrap();
+            }
+            b.store.begin_turn(from).await.unwrap();
+            let t = b.overseer.tools.get("crew.send").unwrap();
+            let sent = workforce_agent::runner::CURRENT_SESSION_ID
+                .scope(
+                    from.to_string(),
+                    t.execute(json!({ "session_id": s.id, "message": words, "reason": "Its work says so." })),
+                )
+                .await
+                .unwrap();
+            assert!(sent.success, "{sent:?}");
+            let row = b
+                .d
+                .line_thread(s.id, None, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.text == words)
+                .unwrap();
+            assert_eq!(row.from.turn, Some(turn.clone()), "{row:?}");
+            let read = workforce_desk::line::render(&row, None);
+            assert!(read.contains(&turn.said()), "{read}");
+        }
     })
     .await;
 }

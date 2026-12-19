@@ -3351,6 +3351,7 @@ pub fn remote_party(system: System, target: &str) -> Party {
         name: system.title().to_string(),
         engine: None,
         origin: None,
+        turn: None,
     }
 }
 

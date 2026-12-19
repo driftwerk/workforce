@@ -133,6 +133,11 @@ impl BossTool {
                 // than what the boss decided on.
                 let since = self.store.now().await.map_err(unread)?;
                 let c = self.conversation().await?;
+                let b = b.in_turn(
+                    super::channels::turn_of(self.store.as_ref(), &c)
+                        .await
+                        .map_err(unread)?,
+                );
                 crew.act_conversing(self.store.as_ref(), &c, since, &b, tool, &input)
                     .await
             }

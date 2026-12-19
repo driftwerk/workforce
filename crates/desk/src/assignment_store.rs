@@ -925,6 +925,7 @@ mod tests {
                     name: "Second batch prep".into(),
                     engine: None,
                     origin: None,
+                    turn: None,
                 },
                 crate::line::LineKind::Tell,
                 "Dispatch release 4.".into(),

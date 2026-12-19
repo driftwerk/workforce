@@ -1198,6 +1198,7 @@ fn session_party(name: &str) -> workforce_desk::crew::Party {
         name: name.into(),
         engine: Some(Engine::Claude),
         origin: Some(workforce_desk::model::Origin::Desk),
+        turn: None,
     }
 }
 

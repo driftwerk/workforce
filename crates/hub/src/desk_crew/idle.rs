@@ -39,7 +39,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_desk::crew::{By, Event, Kind, Party};
+use workforce_desk::crew::{By, Event, Kind, Party, Turn};
 use workforce_desk::decision::{BossDecision, How, Need};
 use workforce_desk::model::{DeskEvent, SessionState, SessionView};
 use workforce_desk::update_cadence::Saying;
@@ -275,13 +275,14 @@ enum Judged {
 impl CrewHub {
     /// Whether `view`'s finished turns are its Act fully boss's to judge
     /// here, in place of a work turn: one it oversees or runs, that the
-    /// person didn't take back.
+    /// person didn't take back. A boss that runs as one conversation judges
+    /// them there, in the turn their notice wakes.
     pub(crate) fn judges_turn_ends_itself(&self, view: &SessionView) -> bool {
         if self.desk.charge_of(view.id).is_some_and(|c| !c.live()) {
             return false;
         }
         self.boss_over(view)
-            .is_some_and(|b| self.desk.boss_unbound(&b))
+            .is_some_and(|b| self.desk.boss_unbound(&b) && self.runs_classic(&b))
     }
 
     /// Whether `view`'s turn just ended plainly (nothing asked, nothing
@@ -452,18 +453,20 @@ impl CrewHub {
         );
         let mut failed = String::new();
         let mut said = None;
+        let mut spent = None;
         for _ in 0..2 {
             match tokio::time::timeout(WITHIN, self.decision_call(&service, SYSTEM, &prompt)).await
             {
-                Ok(Ok(text)) => match next(&text) {
+                Ok(Ok(called)) => match next(&called.text) {
                     Some(n) => {
                         said = Some(n);
+                        spent = called.spent;
                         break;
                     }
                     None => {
                         failed = format!(
                             "its answer was none of going on, done or a question for you (“{}”)",
-                            workforce_desk::crew::one_line(&text, 120)
+                            workforce_desk::crew::one_line(&called.text, 120)
                         )
                     }
                 },
@@ -543,8 +546,12 @@ impl CrewHub {
                 };
                 // As it says it: the fast call declares no job.
                 let order = super::assignments::Order::default();
-                match Box::pin(self.perform_judged(&action, By::manager(boss, &name, &why), &order))
-                    .await
+                match Box::pin(self.perform_judged(
+                    &action,
+                    By::manager(boss, &name, &why).in_turn(Turn::Call { spent }),
+                    &order,
+                ))
+                .await
                 {
                     Ok(done) => {
                         tracing::info!(session = %view.id, %boss, %done, "the boss told a finished session its next step");

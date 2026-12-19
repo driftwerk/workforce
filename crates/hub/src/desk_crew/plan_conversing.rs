@@ -15,7 +15,7 @@ use workforce_desk::PlanDetail;
 use super::conversing::in_its_words;
 use super::plan::{ended, moved_on, review_next, settled_unmet, stands, UNMET_SUMMARY};
 use super::tools::Bound;
-use super::{name_of, CrewHub};
+use super::CrewHub;
 use crate::boss::notices::conversation_of;
 use crate::boss::store::{Conversation, NewNotice, NoticeKind};
 
@@ -190,9 +190,8 @@ impl CrewHub {
                 return Err("Not finished: it still has tickets to settle. End it early only on the person's word, with crew.plan_update end.".into())
             }
         }
-        let by = By::manager(
-            b.service.agent_id.as_str(),
-            &name_of(&b.service),
+        let by = self.by_bound(
+            b,
             "Every ticket is settled, and nothing more is to be done for it.",
         );
         match self.close_plan(&p, Some(summary), &by).await {

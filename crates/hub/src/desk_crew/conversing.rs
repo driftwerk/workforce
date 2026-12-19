@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeliveryKind;
 use workforce_common::oversight::{Level, Runtime, Scope};
-use workforce_desk::crew::{By, RoundupNow};
+use workforce_desk::crew::{By, RoundupNow, Turn};
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
 use workforce_desk::line::{Delivery, LineMessage, Wait};
 use workforce_desk::model::Origin;
@@ -104,6 +104,7 @@ impl CrewHub {
             service,
             seen: self.desk.seen_by(scope),
             oversight,
+            turn: Turn::Main,
         })
     }
 
@@ -694,7 +695,7 @@ impl CrewHub {
             ),
             None => prepared.reason.clone(),
         };
-        let mut by = self.by_boss(&b.service, &reason);
+        let mut by = self.by_bound(b, &reason);
         by.preference = prepared.applied.as_ref().map(|a| a.id);
         by
     }

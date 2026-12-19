@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::oversight::{Act, Full, Level, Oversight, Scope, TakeOn};
 use workforce_desk::charge::Wheel;
-use workforce_desk::crew::{By, ItemKind, Party};
+use workforce_desk::crew::{By, ItemKind, Party, Turn};
 use workforce_desk::grant::{self, BossRef, Grant};
 use workforce_desk::grant_store::{Begun, CallRow};
 use workforce_desk::model::{Engine, NewSession};
@@ -1288,7 +1288,7 @@ impl CrewHub {
         // turn had read.
         let by = By {
             outside,
-            ..By::manager(boss, &boss_name(g), reason)
+            ..By::manager(boss, &boss_name(g), reason).in_turn(Turn::Elsewhere)
         };
         let left = Left {
             tool,

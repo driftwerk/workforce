@@ -1274,6 +1274,7 @@ mod tests {
             name: "web".into(),
             engine: None,
             origin: None,
+            turn: None,
         };
         let kat = Party::manager("desk", "Kat");
         let t0 = Utc::now() - chrono::Duration::minutes(10);
@@ -1335,6 +1336,7 @@ mod tests {
             name: "web".into(),
             engine: None,
             origin: None,
+            turn: None,
         };
         let to = |name: &str, text: &str| {
             LineMessage::new(
@@ -1366,6 +1368,7 @@ mod tests {
             name: "web".into(),
             engine: None,
             origin: None,
+            turn: None,
         };
         let boss = Party::manager("desk", "Desk");
         let t0 = Utc::now() - chrono::Duration::minutes(10);

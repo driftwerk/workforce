@@ -2450,6 +2450,7 @@ async fn a_row_that_moved_on_is_not_written_over_by_a_move_decided_from_an_older
             name: "scout".into(),
             engine: None,
             origin: None,
+            turn: None,
         };
         let ask = |to: Party| {
             LineMessage::new(sess(session), to, LineKind::Ask, "Which branch?".into(), 0)

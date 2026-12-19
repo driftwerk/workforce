@@ -43,7 +43,7 @@ use workforce_common::cost::{CostEntry, TokenCounts};
 use workforce_common::oversight::Level;
 use workforce_common::subscription::{Origin, Served};
 use workforce_desk::computer::boss::Class;
-use workforce_desk::crew::{By, Kind, Party};
+use workforce_desk::crew::{By, Kind, Party, Spend, Turn};
 use workforce_desk::decision::{BossDecision, How, Need};
 use workforce_desk::model::{DeskEvent, PendingApproval, SessionView};
 use workforce_desk::update_cadence::Saying;
@@ -1056,20 +1056,23 @@ impl CrewHub {
             }
         };
         let asking = super::relayed_decide::Asking::of(view, p, class);
+        // What a call of its own that decided it spent, when one did.
+        let mut called = None;
         // Asked at most twice.
         for prompt in std::iter::repeat_n(prompt.as_deref(), 2).flatten() {
             match tokio::time::timeout(WITHIN, self.decide_by(&decider, prompt, Some(&asking)))
                 .await
             {
-                Ok(Ok(text)) => match verdict(&text) {
+                Ok(Ok(c)) => match verdict(&c.text) {
                     Some(v) => {
                         decided = Some(v);
+                        called = Some(c.spent);
                         break;
                     }
                     None => {
                         failed = format!(
                             "its answer was none of allow, deny or ask (“{}”)",
-                            workforce_desk::crew::one_line(&text, 120)
+                            workforce_desk::crew::one_line(&c.text, 120)
                         )
                     }
                 },
@@ -1229,6 +1232,10 @@ impl CrewHub {
             }
         }
         let by = By::manager(boss, &name, &why);
+        let by = match called {
+            Some(spent) => by.in_turn(Turn::Call { spent }),
+            None => by,
+        };
         let deciding = self.deciding(boss);
         let performed = self.perform(&action, by.clone()).await;
         drop(deciding);
@@ -1391,13 +1398,14 @@ impl CrewHub {
         )
     }
 
-    /// One call to `service`'s own model for a decision: its text.
+    /// One call to `service`'s own model for a decision: its text, and
+    /// what it spent.
     pub(super) async fn decision_call(
         &self,
         service: &crate::serve::AgentService,
         system: &str,
         prompt: &str,
-    ) -> Result<String, String> {
+    ) -> Result<Called, String> {
         // The hub's own work for the person whose Desk this is: it may run
         // on their accounts when the install's login is at its limit.
         // It has no person in scope by design: a personal hub's Desk.
@@ -1605,7 +1613,7 @@ pub(crate) async fn decision_call(
     service: &crate::serve::AgentService,
     system: &str,
     prompt: &str,
-) -> Result<String, String> {
+) -> Result<Called, String> {
     let model = crate::turn_loop::heavy_model(service);
     let effort = judging_effort(service.resolved.snapshot().effort_level());
     let started = std::time::Instant::now();
@@ -1629,6 +1637,7 @@ pub(crate) async fn decision_call(
     );
     let response = response.map_err(|e| e.to_string())?;
     let model = response.model.clone();
+    let tokens = TokenCounts::from(&response.usage);
     // Charged to whom it runs as, when anyone: a remote boss's call, run as
     // its link's person, counts against their budget too.
     let identity = crate::user_config::current_billing_identity_id();
@@ -1640,18 +1649,39 @@ pub(crate) async fn decision_call(
         ..CostEntry::new(
             service.agent_id.as_str(),
             &model,
-            TokenCounts::from(&response.usage),
+            tokens,
             Origin::DeskReading,
         )
     });
-    Ok(response
-        .content
-        .iter()
-        .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect())
+    Ok(Called {
+        text: response
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect(),
+        spent: Some(Spend {
+            model,
+            tokens_in: tokens.input + tokens.cache_creation + tokens.cache_read,
+            tokens_out: tokens.output,
+        }),
+    })
+}
+
+/// What a decision call came back with: its model's text, and what it
+/// spent when it ran here (a boss on another hub's is that hub's to say).
+#[derive(Debug, Clone)]
+pub(crate) struct Called {
+    pub(crate) text: String,
+    pub(crate) spent: Option<Spend>,
+}
+
+impl From<String> for Called {
+    fn from(text: String) -> Self {
+        Self { text, spent: None }
+    }
 }
 
 /// Whether Desk saw all of what Codex's request `p` runs: its command, or

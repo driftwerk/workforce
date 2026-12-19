@@ -31,6 +31,81 @@ pub struct Party {
     pub engine: Option<Engine>,
     #[serde(default)]
     pub origin: Option<Origin>,
+    /// Which of a boss's turns acted, when one of its model's did: none
+    /// for Desk's own rules acting in its name, and for anyone else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Turn>,
+}
+
+/// Which of a boss's turns said or did something: so whoever reads it can
+/// tell the person's own conversation with it from a turn they never see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Turn {
+    /// Its main conversation with the person: the DM they read.
+    Main,
+    /// A work channel beside main, by its work's title.
+    Channel { title: String },
+    /// A thread of the person's DM with it.
+    Thread,
+    /// One of its classic turns: a check-in, or the person's chat with it.
+    Classic,
+    /// A call to its model of its own, outside any conversation: its answer
+    /// to a session's question, dialog or plan, or its judgment of a turn
+    /// or a request; with what it spent, when it ran here.
+    Call {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spent: Option<Spend>,
+    },
+    /// A turn of it on another hub, or at the person's home, that serves
+    /// this Desk's sessions from a grant.
+    Elsewhere,
+}
+
+impl Turn {
+    /// Where it was said, as a sender's label goes on after its name.
+    pub fn said(&self) -> String {
+        match self {
+            Self::Main => "in its conversation with the person".into(),
+            Self::Channel { title } => format!(
+                "in its work channel “{}”, beside its conversation with the person",
+                one_line(title, 80)
+            ),
+            Self::Thread => "in a thread of its conversation with the person".into(),
+            Self::Classic => "in one of its own turns".into(),
+            Self::Call { .. } => {
+                "in a call of its own outside its conversation with the person, which they see afterwards"
+                    .into()
+            }
+            Self::Elsewhere => "in its own turn on the hub it runs on".into(),
+        }
+    }
+
+    /// What it spent, when it was a call of the boss's own here.
+    pub fn spent(&self) -> Option<&Spend> {
+        match self {
+            Self::Call { spent } => spent.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// What one call to a boss's model spent: the model, and its tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spend {
+    pub model: String,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+}
+
+impl Spend {
+    /// In the person's words.
+    pub fn said(&self) -> String {
+        format!(
+            "a call of its own on {}: {} tokens in, {} out",
+            self.model, self.tokens_in, self.tokens_out
+        )
+    }
 }
 
 impl Party {
@@ -41,6 +116,7 @@ impl Party {
             name: "You".into(),
             engine: None,
             origin: None,
+            turn: None,
         }
     }
 
@@ -51,6 +127,7 @@ impl Party {
             name: name.into(),
             engine: None,
             origin: None,
+            turn: None,
         }
     }
 
@@ -69,6 +146,7 @@ impl Party {
             name: "Desk's breaker".into(),
             engine: None,
             origin: None,
+            turn: None,
         }
     }
 
@@ -81,6 +159,7 @@ impl Party {
             name: "Desk".into(),
             engine: None,
             origin: None,
+            turn: None,
         }
     }
 
@@ -91,6 +170,7 @@ impl Party {
             name: v.label().to_string(),
             engine: Some(v.engine),
             origin: Some(v.origin),
+            turn: None,
         }
     }
 }
@@ -359,6 +439,12 @@ impl By {
             preference: None,
             outside: None,
         }
+    }
+
+    /// The same, said or done in the boss's turn `turn`.
+    pub fn in_turn(mut self, turn: Turn) -> Self {
+        self.party.turn = Some(turn);
+        self
     }
 
     /// The event this actor's `kind` of action on `subject` makes.

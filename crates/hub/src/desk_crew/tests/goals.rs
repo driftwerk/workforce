@@ -1003,6 +1003,7 @@ async fn a_machines_session_gets_its_goal_on_the_plan_that_runs_it() {
                 name: "flaky-tests".into(),
                 engine: Some(workforce_desk::model::Engine::Claude),
                 origin: None,
+                turn: None,
             });
             d.store().put_ticket(&mut row).await.ok()
         })

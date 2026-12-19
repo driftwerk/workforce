@@ -1595,6 +1595,7 @@ impl Desk {
             name: started.name.clone(),
             engine: None,
             origin: None,
+            turn: None,
         };
         let mut at = now();
         loop {
