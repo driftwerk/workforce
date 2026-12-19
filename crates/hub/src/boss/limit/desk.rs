@@ -86,8 +86,15 @@ impl Hub for DeskHub {
                 continue;
             };
             let key = BossKey::of(service.agent_id.as_str(), person, &o.scope);
-            match self.store.find(&key).await {
-                Ok(c) => found.extend(c),
+            let family = async {
+                let Some(main) = self.store.find(&key).await? else {
+                    return Ok(Vec::new());
+                };
+                let children = self.store.children(main.id, false).await?;
+                eyre::Ok(std::iter::once(main).chain(children).collect::<Vec<_>>())
+            };
+            match family.await {
+                Ok(family) => found.extend(family),
                 Err(e) => {
                     tracing::warn!(agent = %service.agent_id, error = %format!("{e:#}"), "a boss's conversation wasn't read for its limits")
                 }

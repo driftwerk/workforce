@@ -312,7 +312,7 @@ pub(crate) async fn notice(
     crate::desk_surface::deliver(
         service,
         &c.key.person,
-        &super::person::told_target(word.thread.clone()),
+        &super::person::told_in(c, word.thread.clone()),
         crate::desk_surface::Delivery::text(DeliveryKind::Notice, &word.text).stamped(stamp),
     )
     .await

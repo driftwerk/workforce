@@ -213,7 +213,7 @@ pub(crate) async fn react(
     let (session, new) = keep_once_where(sessions, c, via, &reaction)?;
     super::work::asks::answered(
         store,
-        c.id,
+        c,
         dedupe,
         &format!("Reacted {emoji}: it needed no answer."),
     )

@@ -734,7 +734,7 @@ async fn start(
     }
     let item = match input["item_id"].as_str() {
         Some(said) => Some(super::work::resolved(
-            &store.items(c.id, false).await.map_err(internal)?,
+            &store.items(c.root(), false).await.map_err(internal)?,
             said.trim(),
         )?),
         None => None,

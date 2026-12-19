@@ -605,19 +605,37 @@ impl BossStore for MemoryBossStore {
             return Ok(0);
         }
         let mut rows = self.rows.lock();
-        let theirs: Vec<Uuid> = rows
+        let theirs: Vec<Conversation> = rows
             .conversations
             .values()
             .filter(|c| c.key.person == from)
+            .cloned()
+            .collect();
+        let taken: HashSet<Uuid> = theirs
+            .iter()
+            .filter(|c| {
+                c.child.is_none()
+                    && rows
+                        .of(&BossKey {
+                            person: to.into(),
+                            ..c.key.clone()
+                        })
+                        .is_some()
+            })
             .map(|c| c.id)
             .collect();
-        for id in &theirs {
-            let mut key = rows.conversations[id].key.clone();
+        for c in &theirs {
+            let mut key = c.key.clone();
             key.person = to.into();
-            if rows.of(&key).is_some() {
-                key.scope = reassigned_channel(&key.scope, tag);
+            if taken.contains(&c.root()) {
+                let family = c.key.family();
+                key.scope = format!(
+                    "{}{}",
+                    reassigned_channel(family, tag),
+                    &c.key.scope[family.len()..]
+                );
             }
-            rows.conversation(*id)?.key = key;
+            rows.conversation(c.id)?.key = key;
         }
         rows.stops.remove(from);
         rows.stop_kept(to);
@@ -1052,7 +1070,7 @@ impl BossStore for MemoryBossStore {
         let Some(kept) = rows
             .items
             .get_mut(&item.id)
-            .filter(|i| i.conversation == item.conversation)
+            .filter(|i| i.conversation == item.conversation && i.held_by == item.held_by)
         else {
             return Ok(None);
         };

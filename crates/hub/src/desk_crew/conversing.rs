@@ -464,6 +464,16 @@ impl CrewHub {
             self.record_refused(b, &w, &refused).await;
             return Err(refused.into());
         }
+        if let Some(session) = input["session_id"].as_str() {
+            match crate::boss::channels::session_held(store, c, session).await {
+                Ok(None) => {}
+                Ok(Some(why)) => return Err(why),
+                Err(e) => {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "who acts on a session couldn't be read");
+                    return Err("Not done: Desk couldn't read who acts on that session; try again in a moment.".into());
+                }
+            }
+        }
         let o = &b.oversight;
         let done = match verdict(allowed(level, &o.act, o.work.style, &w.acting), w.rules.as_ref()) {
             Allowed::Refuse(why) => Err(Refused::other(why.into_owned())),
@@ -596,6 +606,15 @@ impl CrewHub {
             } => {
                 let by = self.by_at_level(self.conversing_by(b, prepared), &b.oversight);
                 let done = Box::pin(self.perform_conversing(&prepared.action, by, order)).await?;
+                if let (Some(started), Some(bosses)) = (done.started, self.bosses()) {
+                    let charged = bosses
+                        .store
+                        .charge(&started.to_string(), c.id, c.root())
+                        .await;
+                    if let Err(e) = charged {
+                        tracing::warn!(conversation = %c.id, session = %started, error = %format!("{e:#}"), "the session a boss started wasn't charged to its conversation");
+                    }
+                }
                 Ok(match (&prepared.action, done.line) {
                     (
                         Action::Nudge {
@@ -890,7 +909,7 @@ impl CrewHub {
                 crate::desk_surface::deliver(
                     &b.service,
                     &c.key.person,
-                    &person::told_target(thread.clone()),
+                    &person::told_in(c, thread.clone()),
                     delivery,
                 )
                 .await
@@ -951,7 +970,7 @@ impl CrewHub {
                 crate::desk_surface::signal(
                     (&b.service).into(),
                     &c.key.person,
-                    &person::told_target(thread),
+                    &person::told_in(c, thread),
                     &delivered,
                     DeliveryKind::Update,
                 )
@@ -1021,13 +1040,15 @@ impl CrewHub {
     }
 
     /// Tells the conversation of the boss `agent`, when it runs as one, of
-    /// the person's doing elsewhere: which conversation was told. Only when
-    /// one person has a running conversation with it here: what they do on
-    /// Desk's buttons doesn't say whose it is, so with two it is told to
-    /// neither.
+    /// the person's doing elsewhere: which conversation was told, the one of
+    /// its family that asked `asked`, or acts on what it is `about`. Only
+    /// when one person has a running conversation with it here: what they
+    /// do on Desk's buttons doesn't say whose it is, so with two it is told
+    /// to neither.
     pub(crate) async fn notice_conversing(
         &self,
         agent: &str,
+        asked: Option<Uuid>,
         about: Option<String>,
         dedupe: String,
         text: String,
@@ -1038,10 +1059,24 @@ impl CrewHub {
             Untold::Unreached
         })?;
         match running.as_slice() {
-            [c] => match self.notice(c.id, about, dedupe, text).await {
-                true => Ok(c.id),
-                false => Err(Untold::Unreached),
-            },
+            [c] => {
+                let asked = asked.map(crate::boss::channels::ask_key);
+                let abouts: Vec<&str> = asked
+                    .iter()
+                    .map(String::as_str)
+                    .chain(about.as_deref())
+                    .collect();
+                let to = crate::boss::channels::acting_on(bosses.store.as_ref(), c.id, &abouts)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "who asked couldn't be read: main is told");
+                        c.id
+                    });
+                match self.notice(to, about, dedupe, text).await {
+                    true => Ok(to),
+                    false => Err(Untold::Unreached),
+                }
+            }
             [] => Err(Untold::Unreached),
             _ => Err(Untold::Whose),
         }
@@ -1133,6 +1168,24 @@ impl CrewHub {
             );
         }
         Ok(running)
+    }
+
+    /// Keeps that the conversation whose turn this is asked the person the
+    /// Desk item `item`, so their answer goes back to it.
+    pub(crate) async fn asked_in_turn(&self, item: Uuid) {
+        let Some(bosses) = self.state.boss.as_ref() else {
+            return;
+        };
+        let store = bosses.store.as_ref();
+        let kept = async {
+            match crate::boss::this_turns(store).await? {
+                Some(c) => crate::boss::channels::asked(store, &c, item).await,
+                None => Ok(()),
+            }
+        };
+        if let Err(e) = kept.await {
+            tracing::warn!(%item, error = %format!("{e:#}"), "who asked the person wasn't kept: their answer goes to main");
+        }
     }
 
     /// Records the person's doing elsewhere in `conversation`: whether it

@@ -385,7 +385,7 @@ async fn answering(
 async fn give_pending(bosses: &Bosses, c: &Conversation) {
     let store = bosses.store.as_ref();
     let pending = store.pending(c.id, 10).await.unwrap();
-    crate::boss::work::asks::track(store, &pending)
+    crate::boss::work::asks::track(store, c, &pending)
         .await
         .unwrap();
     let given: Vec<i64> = pending.iter().map(|n| n.seq).collect();

@@ -115,6 +115,9 @@ pub(crate) trait Hands: Send + Sync {
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;
+    /// Opens a channel beside `c`, a main conversation, for each piece of
+    /// its work a session took up that has none yet.
+    async fn spread(&self, c: &Conversation);
     /// Compacts `c`'s context ahead of its next turn, now that it is idle,
     /// when it has grown enough to: apart from its turns, which run
     /// meanwhile as ever.
@@ -437,11 +440,11 @@ impl Runner {
         let mark = self.hands.context(c).await?;
         let owed = c.reseed || self.hands.kept_context(c).await?.as_ref() != Some(&mark);
         let regiven = match owed {
-            true => Some(owed_again(store, c.id, self.hands.timezone()).await?),
+            true => Some(owed_again(store, c, self.hands.timezone()).await?),
             false => None,
         };
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
-        let batch = self.give(c.id, pending, &turn).await?;
+        let batch = self.give(c, pending, &turn).await?;
         if batch.is_empty() {
             return Ok(true);
         }
@@ -629,6 +632,9 @@ impl Runner {
     /// ([`work::asks::after_turn`]), and tells the person of each ask the
     /// boss stalled on, where they asked it.
     async fn carry_on(&self, c: &Conversation) {
+        if c.child.is_none() {
+            self.hands.spread(c).await;
+        }
         match work::asks::after_turn(self.bosses.store.as_ref(), c).await {
             Ok(stuck) => {
                 for ask in &stuck {
@@ -693,9 +699,10 @@ impl Runner {
     /// Gives as many of `pending` as one round holds to `give`, the
     /// person's words among them on the work list as asks first; those it
     /// gave, oldest first.
-    async fn give(&self, id: Uuid, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
+    async fn give(&self, c: &Conversation, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
+        let id = c.id;
         let batch = &pending[..next_batch(pending)];
-        work::asks::track(self.bosses.store.as_ref(), batch).await?;
+        work::asks::track(self.bosses.store.as_ref(), c, batch).await?;
         let seqs: Vec<i64> = batch.iter().map(|n| n.seq).collect();
         let given: HashSet<i64> = self
             .bosses
@@ -736,7 +743,7 @@ impl Runner {
         };
         let pending = store.pending(id, ROUND_NOTICES).await?;
         let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
-        let batch = self.give(id, &pending, &give).await?;
+        let batch = self.give(&c, &pending, &give).await?;
         if batch.is_empty() {
             return Ok(());
         }
@@ -753,16 +760,12 @@ impl Runner {
     }
 }
 
-/// What is owed again to a round of `conversation` when its context
-/// started over: the index of its work list and its open watches, their
-/// times read in `tz`.
-pub(crate) async fn owed_again(
-    store: &dyn BossStore,
-    conversation: Uuid,
-    tz: Tz,
-) -> Result<String> {
-    let items = store.items(conversation, false).await?;
-    let watches = store.watches(conversation).await?;
+/// What is owed again to a round of `c` when its context
+/// started over: the index of its family's work list and its open watches,
+/// their times read in `tz`.
+pub(crate) async fn owed_again(store: &dyn BossStore, c: &Conversation, tz: Tz) -> Result<String> {
+    let items = store.items(c.root(), false).await?;
+    let watches = store.watches(c.id).await?;
     let open = match watches.is_empty() {
         true => "No watch is open.".to_string(),
         false => watches

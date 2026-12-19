@@ -798,7 +798,7 @@ pub async fn tell_due(
 }
 
 /// Every item under `id`, at any depth.
-fn under(items: &[WorkItem], id: Uuid) -> Vec<&WorkItem> {
+pub(crate) fn under(items: &[WorkItem], id: Uuid) -> Vec<&WorkItem> {
     let mut found = Vec::new();
     let mut seen = HashSet::from([id]);
     let mut next = vec![id];
@@ -868,8 +868,19 @@ fn read_list(items: &[WorkItem], all: bool) -> String {
     }
 }
 
+/// The items of `c`'s family's list that `c` acts on, ordered as the list
+/// is.
+pub(crate) async fn held(store: &dyn BossStore, c: &Conversation) -> Result<Vec<WorkItem>> {
+    Ok(store
+        .items(c.root(), false)
+        .await?
+        .into_iter()
+        .filter(|i| i.held_by == c.holds())
+        .collect())
+}
+
 /// `item` whole, with everything under it, open and closed.
-fn read_whole(items: &[WorkItem], item: &WorkItem) -> String {
+pub(crate) fn read_whole(items: &[WorkItem], item: &WorkItem) -> String {
     let whole: Vec<WorkItem> = std::iter::once(item)
         .chain(under(items, item.id))
         .cloned()
@@ -1125,7 +1136,7 @@ impl WorkTool {
         let conversation = self.conversation().await?;
         let items = self
             .store
-            .items(conversation.id, false)
+            .items(conversation.root(), false)
             .await
             .map_err(unread)?;
         let now = self.store.now().await.map_err(unread)?;
@@ -1137,18 +1148,54 @@ impl WorkTool {
             .into_iter()
             .map(|w| w.id)
             .collect();
-        let change = change(conversation.id, &items, &watches, act, input, now)?;
+        let change = change(conversation.root(), &items, &watches, act, input, now)?;
+        let touched = change
+            .save
+            .iter()
+            .map(|i| i.id)
+            .chain(change.add.iter().filter_map(|i| i.parent));
+        for id in touched {
+            let Some(item) = items.iter().find(|i| i.id == id) else {
+                continue;
+            };
+            let held = super::channels::item_held(self.store.as_ref(), &conversation, item)
+                .await
+                .map_err(unread)?;
+            if let Some(why) = held {
+                return Err(why);
+            }
+        }
         for item in &change.add {
-            self.store.add_item(item).await.map_err(unkept)?;
+            let held = WorkItem {
+                held_by: conversation.holds(),
+                ..item.clone()
+            };
+            self.store.add_item(&held).await.map_err(unkept)?;
         }
         for item in &change.save {
-            self.store
-                .save_item(item)
-                .await
-                .map_err(unkept)?
-                .ok_or_else(|| format!("“{}” is no longer on your work list.", item.title))?;
+            if self.store.save_item(item).await.map_err(unkept)?.is_none() {
+                return Err(self.unsaved(&conversation, item).await);
+            }
         }
         Ok(change.said)
+    }
+
+    /// Why `item` wasn't saved for `c`: it is gone, or another conversation
+    /// of its family took it meanwhile.
+    async fn unsaved(&self, c: &Conversation, item: &WorkItem) -> String {
+        let Some(now) = self.store.item(item.id).await.ok().flatten() else {
+            return format!("“{}” is no longer on your work list.", item.title);
+        };
+        super::channels::item_held(self.store.as_ref(), c, &now)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                format!(
+                    "“{}” changed meanwhile: read it with crew.work list before you change it again.",
+                    item.title
+                )
+            })
     }
 }
 

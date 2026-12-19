@@ -139,6 +139,18 @@ impl Conversation {
     pub fn root(&self) -> Uuid {
         self.child.as_ref().map_or(self.id, |c| c.parent)
     }
+
+    /// The row of its main conversation's DM it is the thread of, when it
+    /// is a child: where Desk shows it.
+    pub fn anchor(&self) -> Option<&str> {
+        self.child.as_ref().map(|c| c.anchor.as_str())
+    }
+
+    /// The child acting on what it adds to its family's work: itself, when
+    /// it is one.
+    pub fn holds(&self) -> Option<Uuid> {
+        self.child.as_ref().map(|_| self.id)
+    }
 }
 
 text_enum!(ChannelState {
@@ -198,6 +210,7 @@ text_enum!(NoticeKind {
     CarryOn => "carry_on",
     Roundup => "roundup",
     Plan => "plan",
+    Channel => "channel",
 });
 
 impl NoticeKind {
@@ -223,7 +236,8 @@ impl NoticeKind {
             | Self::CarryOn
             | Self::Preference
             | Self::Roundup
-            | Self::Plan => Weight::Routine,
+            | Self::Plan
+            | Self::Channel => Weight::Routine,
         }
     }
 
@@ -766,7 +780,9 @@ pub trait BossStore: Send + Sync {
     /// An item under another is acted on by whoever acts on its parent;
     /// one under none by the child it says, or its conversation.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
-    /// Saves `item`'s changes; `None` when there is no such item.
+    /// Saves `item`'s changes while the conversation acting on it is still
+    /// the one it says; `None` when there is no such item, or another
+    /// conversation of its family took it meanwhile.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
     /// The conversation's items, ordered by position, then age.
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>>;

@@ -2,6 +2,8 @@
 
 pub mod bus;
 #[cfg(feature = "postgres")]
+pub(crate) mod channels;
+#[cfg(feature = "postgres")]
 pub(crate) mod closing;
 #[cfg(feature = "postgres")]
 pub(crate) mod conversation;
