@@ -2,11 +2,13 @@
 //! per thing shared, by `(person, source, agent, kind, ref)`, upserted as
 //! Desk sends it again, deleted when Desk forgets it, pruned by age and
 //! size. `source` is the minting device, so two Desks of one person never
-//! overwrite each other. Postgres with its own schema and migrations
-//! (`migrations_knows`), or in memory for tests and hubs without Postgres
-//! that only want the routes to answer.
+//! overwrite each other. A read takes only the newest copy of each kind
+//! and ref, whichever Desk sent it. Postgres with its own schema and
+//! migrations (`migrations_knows`), or in memory for tests and hubs without
+//! Postgres that only want the routes to answer.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -42,6 +44,17 @@ pub struct Owner {
     /// The minting device's id.
     pub source: String,
     pub agent: String,
+}
+
+impl Owner {
+    /// Who reads what this owner's Desk, or any other of the person's,
+    /// shared with the agent.
+    pub fn reader(&self) -> Reader {
+        Reader {
+            person: self.person,
+            agent: self.agent.clone(),
+        }
+    }
 }
 
 /// What a forget covers: the items named, every item of the sessions
@@ -216,7 +229,10 @@ pub trait KnowsStore: Send + Sync {
     async fn forget_person(&self, person: Uuid) -> Result<u64>;
     /// Whether `reader` holds anything.
     async fn holds(&self, reader: &Reader) -> Result<bool>;
-    /// What `reader` holds that `read` asks for.
+    /// Every source `reader` holds anything from, in order.
+    async fn sources(&self, reader: &Reader) -> Result<Vec<String>>;
+    /// What `reader` holds that `read` asks for: of each kind and ref, the
+    /// newest copy any of their Desks sent.
     async fn read(&self, reader: &Reader, read: &Read) -> Result<Vec<Item>>;
     /// What `reader` holds whose text matches `query`, best first.
     async fn search(&self, reader: &Reader, query: &str, read: &Read) -> Result<Vec<Item>>;
@@ -299,6 +315,28 @@ impl HandedRow {
 impl MemoryKnows {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Of each kind and ref `reader` holds, the newest copy: the latest
+    /// `at`, then the latest received, then the first source.
+    fn newest(&self, reader: &Reader) -> Vec<Item> {
+        let kept = self.0.lock();
+        let newest = kept.iter().filter(|((o, _, _), _)| reader.reads(o)).fold(
+            BTreeMap::new(),
+            |mut newest, ((o, kind, reference), (i, received))| {
+                let rank = (i.at, *received, Reverse(o.source.as_str()));
+                newest
+                    .entry((kind, reference))
+                    .and_modify(|n: &mut (&Item, _)| {
+                        if rank > n.1 {
+                            *n = (i, rank);
+                        }
+                    })
+                    .or_insert((i, rank));
+                newest
+            },
+        );
+        newest.into_values().map(|(i, _)| i.clone()).collect()
     }
 
     /// Every item kept for `owner`, for tests.
@@ -411,13 +449,23 @@ impl KnowsStore for MemoryKnows {
         Ok(self.0.lock().keys().any(|(o, _, _)| reader.reads(o)))
     }
 
-    async fn read(&self, reader: &Reader, read: &Read) -> Result<Vec<Item>> {
-        let mut out: Vec<Item> = self
+    async fn sources(&self, reader: &Reader) -> Result<Vec<String>> {
+        Ok(self
             .0
             .lock()
-            .iter()
-            .filter(|((o, _, _), (i, _))| reader.reads(o) && read.takes(i))
-            .map(|(_, (i, _))| i.clone())
+            .keys()
+            .filter(|(o, _, _)| reader.reads(o))
+            .map(|(o, _, _)| o.source.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect())
+    }
+
+    async fn read(&self, reader: &Reader, read: &Read) -> Result<Vec<Item>> {
+        let mut out: Vec<Item> = self
+            .newest(reader)
+            .into_iter()
+            .filter(|i| read.takes(i))
             .collect();
         out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.reference.cmp(&b.reference)));
         if !read.oldest_first {
@@ -458,8 +506,8 @@ impl KnowsStore for MemoryKnows {
 
     async fn span(&self, reader: &Reader, session: &str) -> Result<Span> {
         let mut span = Span::default();
-        for ((o, kind, _), (i, _)) in self.0.lock().iter() {
-            if reader.reads(o) && kind == TRANSCRIPT && i.session.as_deref() == Some(session) {
+        for i in self.newest(reader) {
+            if i.kind == TRANSCRIPT && i.session.as_deref() == Some(session) {
                 span.exchanges += 1;
                 span.first = Some(span.first.map_or(i.at, |f| f.min(i.at)));
                 span.last = Some(span.last.map_or(i.at, |l| l.max(i.at)));
@@ -544,10 +592,7 @@ impl KnowsStore for MemoryKnows {
         delivering: &[Uuid],
     ) -> Result<Vec<Handed>> {
         self.4.lock().insert(owner.clone(), now);
-        let reader = Reader {
-            person: owner.person,
-            agent: owner.agent.clone(),
-        };
+        let reader = owner.reader();
         let mut rows = self.3.lock();
         let mine = |r: &HandedRow| r.waiting() && r.handed.of(&reader);
         rows.iter_mut()
@@ -666,6 +711,13 @@ pub mod postgres {
     }
 
     const SEARCH_PATH: &str = "SET search_path TO desk_knows, public";
+
+    /// Whether row `i` is the newest copy of its kind and ref among its
+    /// person's Desks for its agent, as [`MemoryKnows`] ranks them.
+    const NEWEST: &str = "NOT EXISTS (SELECT 1 FROM items n \
+           WHERE n.person = i.person AND n.agent = i.agent AND n.kind = i.kind AND n.ref = i.ref \
+             AND (n.at, n.received_at, i.source COLLATE \"C\") \
+               > (i.at, i.received_at, n.source COLLATE \"C\"))";
 
     pub struct PostgresKnows {
         pool: PostgresPool,
@@ -855,6 +907,20 @@ pub mod postgres {
                 .is_some())
         }
 
+        async fn sources(&self, reader: &Reader) -> Result<Vec<String>> {
+            let client = self.pool.get().await?;
+            client
+                .query(
+                    "SELECT source FROM items WHERE person = $1 AND agent = $2 \
+                     GROUP BY source ORDER BY source COLLATE \"C\"",
+                    &[&reader.person, &reader.agent],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(r.try_get(0)?))
+                .collect()
+        }
+
         async fn read(&self, reader: &Reader, read: &Read) -> Result<Vec<Item>> {
             let client = self.pool.get().await?;
             let order = if read.oldest_first { "ASC" } else { "DESC" };
@@ -865,13 +931,13 @@ pub mod postgres {
             let rows = client
                 .query(
                     &format!(
-                        "SELECT kind, ref, session, group_name, at, body FROM items \
+                        "SELECT kind, ref, session, group_name, at, body FROM items i \
                          WHERE person = $1 AND agent = $2 \
                            AND ($3::text[] IS NULL OR kind = ANY($3)) \
                            AND ($4::text IS NULL OR session = $4) \
                            AND ($5::timestamptz IS NULL OR at >= $5) \
                            AND ($6::timestamptz IS NULL OR (at, ref) > ($6, $7::text)) \
-                           AND ($8::text IS NULL OR ref = $8) \
+                           AND ($8::text IS NULL OR ref = $8) AND {NEWEST} \
                          ORDER BY at {order}, ref {order} LIMIT $9"
                     ),
                     &[
@@ -894,15 +960,17 @@ pub mod postgres {
             let client = self.pool.get().await?;
             let rows = client
                 .query(
-                    "SELECT kind, ref, session, group_name, at, body FROM items, \
-                       websearch_to_tsquery('simple', $3) q \
-                     WHERE person = $1 AND agent = $2 AND tsv @@ q \
-                       AND ($4::text[] IS NULL OR kind = ANY($4)) \
-                       AND ($5::text IS NULL OR session = $5) \
-                       AND ($6::timestamptz IS NULL OR at >= $6) \
-                     ORDER BY (body->'flagged' IS NULL OR body->'flagged' = '[]'::jsonb) DESC, \
-                       ts_rank(tsv, q) / (1 + extract(epoch FROM (now() - at)) / 604800.0) DESC \
-                     LIMIT $7",
+                    &format!(
+                        "SELECT kind, ref, session, group_name, at, body FROM items i, \
+                           websearch_to_tsquery('simple', $3) q \
+                         WHERE person = $1 AND agent = $2 AND tsv @@ q \
+                           AND ($4::text[] IS NULL OR kind = ANY($4)) \
+                           AND ($5::text IS NULL OR session = $5) \
+                           AND ($6::timestamptz IS NULL OR at >= $6) AND {NEWEST} \
+                         ORDER BY (body->'flagged' IS NULL OR body->'flagged' = '[]'::jsonb) DESC, \
+                           ts_rank(tsv, q) / (1 + extract(epoch FROM (now() - at)) / 604800.0) DESC \
+                         LIMIT $7"
+                    ),
                     &[
                         &reader.person,
                         &reader.agent,
@@ -948,8 +1016,11 @@ pub mod postgres {
             let client = self.pool.get().await?;
             let r = client
                 .query_one(
-                    "SELECT count(*), min(at), max(at) FROM items \
-                     WHERE person = $1 AND agent = $2 AND kind = $3 AND session = $4",
+                    &format!(
+                        "SELECT count(*), min(at), max(at) FROM items i \
+                         WHERE person = $1 AND agent = $2 AND kind = $3 AND session = $4 \
+                           AND {NEWEST}"
+                    ),
                     &[&reader.person, &reader.agent, &TRANSCRIPT, &session],
                 )
                 .await?;
@@ -1230,6 +1301,17 @@ pub mod postgres {
                 super::super::tests::exercise(&store).await;
                 super::super::tests::exercise_reads(&store).await;
                 super::super::tests::exercise_handed(&store).await;
+            })
+            .await;
+        }
+
+        /// Two hubs over one Postgres read the same newest copies.
+        #[tokio::test]
+        async fn of_each_thing_the_newest_copy_any_desk_sent_is_read_on_every_replica() {
+            with_test_pool(PostgresKnows::build_pool, |pool| async move {
+                let one = PostgresKnows::with_pool(pool.clone()).await.unwrap();
+                let two = PostgresKnows::with_pool(pool).await.unwrap();
+                super::super::tests::exercise_sources(&one, &two).await;
             })
             .await;
         }
@@ -1753,6 +1835,94 @@ pub(crate) mod tests {
             store.handed_heard(&me, fresh.id, now).await.unwrap(),
             Heard::Unknown
         );
+    }
+
+    /// A person's Desk paired again as a new device: of each thing only the
+    /// newest copy is read and found, whichever Desk sent it (of two as new,
+    /// the first source's), and the old
+    /// device's copies go when it forgets them, whichever of `one` and `two`
+    /// (one store, or two hubs over one Postgres) is asked.
+    pub(crate) async fn exercise_sources(one: &dyn KnowsStore, two: &dyn KnowsStore) {
+        let now = Utc::now();
+        let weeks = chrono::Duration::weeks(3);
+        let old = Owner {
+            person: Uuid::from_u128(1),
+            source: "fea5".into(),
+            agent: "allan".into(),
+        };
+        let new = Owner {
+            source: "a1b2".into(),
+            ..old.clone()
+        };
+        let someone = Owner {
+            person: Uuid::from_u128(2),
+            ..old.clone()
+        };
+        let me = old.reader();
+        let mut stale = item(TRANSCRIPT, "x1", "s1", now - weeks);
+        stale.body = serde_json::json!({ "text": "the board as it was" });
+        one.push(
+            &old,
+            &[stale, item("account", "a1", "s1", now - weeks)],
+            now - weeks,
+        )
+        .await
+        .unwrap();
+        one.push(&someone, &[item("account", "a9", "s9", now)], now)
+            .await
+            .unwrap();
+        let mut fresh = item(TRANSCRIPT, "x1", "s1", now);
+        fresh.body = serde_json::json!({ "text": "the board as it is" });
+        two.push(&new, &[fresh], now).await.unwrap();
+        let day = now - chrono::Duration::days(1);
+        let mut tie = item("account", "a2", "s1", day);
+        one.push(&old, std::slice::from_ref(&tie), now)
+            .await
+            .unwrap();
+        tie.body = serde_json::json!({ "text": "the first source's" });
+        two.push(&new, &[tie], now).await.unwrap();
+        let all = Read {
+            limit: 10,
+            ..Read::default()
+        };
+        let read = one.read(&me, &all).await.unwrap();
+        let refs: Vec<&str> = read.iter().map(|i| i.reference.as_str()).collect();
+        assert_eq!(
+            refs,
+            ["x1", "a2", "a1"],
+            "one copy of each thing, newest first"
+        );
+        assert_eq!(read[0].body["text"], "the board as it is");
+        assert_eq!(read[1].body["text"], "the first source's");
+        let found = two.search(&me, "board", &all).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].body["text"], "the board as it is");
+        assert_eq!(two.span(&me, "s1").await.unwrap().exchanges, 1);
+        assert_eq!(two.sources(&me).await.unwrap(), ["a1b2", "fea5"]);
+
+        // Forgotten as the old device's: the new copy stays.
+        let account = Forget {
+            items: vec![
+                ("account".into(), "a1".into()),
+                ("account".into(), "a2".into()),
+            ],
+            kinds: vec![TRANSCRIPT.into()],
+            ..Forget::default()
+        };
+        assert_eq!(two.forget(&old, &account).await.unwrap(), 3);
+        let read = one.read(&me, &all).await.unwrap();
+        let texts: Vec<_> = read
+            .iter()
+            .filter_map(|i| i.body["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["the board as it is", "the first source's"]);
+        assert_eq!(one.sources(&me).await.unwrap(), ["a1b2"]);
+    }
+
+    #[tokio::test]
+    async fn of_each_thing_the_newest_copy_any_desk_sent_is_read_in_memory() {
+        let store = MemoryKnows::new();
+        exercise_sources(store.as_ref(), store.as_ref()).await;
     }
 
     #[tokio::test]
