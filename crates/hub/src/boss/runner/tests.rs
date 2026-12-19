@@ -551,6 +551,34 @@ pub(super) async fn what_never_reached_the_boss_is_given_again_unmarked(store: A
     );
 }
 
+/// A reply told while the person's later words waited in a follow-up the
+/// turn never took was no reply to them: the turn given them next owes one.
+pub(super) async fn a_reply_before_a_follow_up_was_taken_is_none_to_it(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::TookNothing]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, "dm:m1", "Draw me the board.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    person(store.as_ref(), &c, "dm:m2", "And the epics?").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.followed.lock().len(), 1);
+    work::asks::replied(store.as_ref(), &c, None).await.unwrap();
+    fake.open();
+    task.await.unwrap();
+    let replied = |dedupe: &'static str| {
+        let (store, id) = (Arc::clone(&store), work::asks::ask_id(c.id, dedupe));
+        async move { store.item(id).await.unwrap().unwrap().replied_at }
+    };
+    assert!(replied("dm:m1").await.is_some(), "heard, it was replied to");
+    assert_eq!(
+        replied("dm:m2").await,
+        None,
+        "never heard, never replied to"
+    );
+}
+
 pub(super) async fn each_round_shows_what_it_gives_before_the_boss_has_it(
     store: Arc<dyn BossStore>,
 ) {
@@ -1188,6 +1216,7 @@ contract!(
     two_replicas_run_one_turn_and_give_no_notice_twice,
     a_turn_lost_with_its_replica_is_given_again_said_so,
     what_never_reached_the_boss_is_given_again_unmarked,
+    a_reply_before_a_follow_up_was_taken_is_none_to_it,
     each_round_shows_what_it_gives_before_the_boss_has_it,
     stop_pauses_and_keeps_the_notices_until_the_person_speaks,
     the_list_is_given_again_after_a_compaction_only,

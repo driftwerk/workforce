@@ -106,7 +106,7 @@ async fn an_ask_is_one_item_posted_at_once_and_survives_a_rollover() {
         let r = call(&crew, super::super::items::ASK, again.clone()).await;
         assert!(r.output.to_string().contains("already asked"), "{}", r.output);
         assert!(
-            crate::boss::deliver::went_unsent(&r.output),
+            r.output.get("unsent").is_some(),
             "nothing new reached the person: {}",
             r.output
         );

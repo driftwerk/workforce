@@ -1587,6 +1587,15 @@ impl BossStore for PostgresBossStore {
         .map(drop)
     }
 
+    async fn unreplied(&self, ids: &[Uuid]) -> Result<()> {
+        self.changed(
+            "UPDATE work_items SET replied_at = NULL WHERE id = ANY($1)",
+            &[&ids],
+        )
+        .await
+        .map(drop)
+    }
+
     async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
         self.many(
             "SELECT w.* FROM work_items w JOIN conversations c ON c.id = w.conversation \

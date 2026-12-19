@@ -185,6 +185,17 @@ impl BossTurn {
         self.given(Some(external_id), given);
     }
 
+    /// The keys of the person's words given to the turn in the follow-up
+    /// known as `external_id`.
+    pub(crate) fn given_in(&self, external_id: &str) -> Vec<String> {
+        self.heard
+            .lock()
+            .iter()
+            .filter(|h| h.follow_up.as_deref() == Some(external_id))
+            .map(|h| h.dedupe.clone())
+            .collect()
+    }
+
     /// Notes the person's words in `given`, given to it in the follow-up
     /// `follow_up` names or at its start, where it answers them, and
     /// whether it carries a notice that matters.
@@ -553,13 +564,14 @@ pub(crate) mod tests {
 
     /// Words given in a follow-up are heard once the turn took them; the
     /// turn given to answer for one that left words unanswered owes them;
-    /// a reaction replies, and an ask the boss dropped owes nothing.
+    /// a reaction replies, and an ask closed or dropped owes nothing.
     #[tokio::test]
     async fn a_turn_owes_a_reply_to_the_words_it_heard_and_those_it_answers_for() {
         let given = [said_in("dm:m1"), said_in("thread:p-1:m2")];
         let (store, c) = asked(&given).await;
         let turn = BossTurn::new("c:1".into(), &given[..1]);
         turn.followed_up("given:c:1:1", &given[1..]);
+        assert_eq!(turn.given_in("given:c:1:1"), ["thread:p-1:m2"]);
         assert_eq!(
             turn.thread().as_deref(),
             Some("p-1"),
@@ -592,18 +604,23 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        store
-            .save_item(&WorkItem {
-                state: ItemState::Dropped,
-                ..ask
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            again.closing(store.as_ref(), &c, &result("", &[])).await,
-            Closing::Answered,
-            "dropped, it is owed nothing"
-        );
+        for (state, why) in [
+            (ItemState::Done, "closed before replies were kept"),
+            (ItemState::Dropped, "dropped"),
+        ] {
+            store
+                .save_item(&WorkItem {
+                    state,
+                    ..ask.clone()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                again.closing(store.as_ref(), &c, &result("", &[])).await,
+                Closing::Answered,
+                "{why}, it is owed nothing"
+            );
+        }
 
         let thanks = [said_in("dm:m3")];
         let (store, c) = asked(&thanks).await;

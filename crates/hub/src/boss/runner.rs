@@ -571,7 +571,10 @@ impl Runner {
                 Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
                     store.settle(c.id, id).await?
                 }
-                Ended::Kept { .. } | Ended::Unrun => store.withdraw(c.id, id).await?,
+                Ended::Kept { .. } | Ended::Unrun => {
+                    work::asks::untaken(store, c, &turn.given_in(&given_as(id))).await?;
+                    store.withdraw(c.id, id).await?
+                }
                 Ended::Stopped | Ended::Cut | Ended::Failed(_) => {
                     store.release(c.id, Some(id)).await?
                 }

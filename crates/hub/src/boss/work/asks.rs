@@ -128,10 +128,9 @@ pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since
      your answer with crew.tell_person first (done: true closes it as you tell them).";
 
 /// Whether the person still waits on a reply to `ask`, one of theirs: it is
-/// on the list and not dropped, and nothing the boss said since reached them
-/// where they asked it.
+/// open, and nothing the boss said since reached them where they asked it.
 pub fn unreplied(ask: &WorkItem) -> bool {
-    is_ask(ask) && ask.state != ItemState::Dropped && ask.replied_at.is_none()
+    is_ask(ask) && ask.state.is_open() && ask.replied_at.is_none()
 }
 
 /// Has the boss replied to the person on each open ask of their words to
@@ -147,6 +146,14 @@ pub async fn replied(store: &dyn BossStore, c: &Conversation, place: Option<&str
         .map(|i| i.id)
         .collect();
     store.replied(&asks, now).await
+}
+
+/// Forgets what the boss told the person on the asks of their words to `c`
+/// keyed `dedupes`, given to its turn in a follow-up the turn never took: it
+/// never heard them, so nothing it said replied to them.
+pub async fn untaken(store: &dyn BossStore, c: &Conversation, dedupes: &[String]) -> Result<()> {
+    let asks: Vec<Uuid> = dedupes.iter().map(|d| ask_id(c.id, d)).collect();
+    store.unreplied(&asks).await
 }
 
 /// Where the person's words `item` is the ask of were said, when they were

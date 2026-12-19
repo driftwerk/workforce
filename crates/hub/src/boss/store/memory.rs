@@ -1325,6 +1325,15 @@ impl BossStore for MemoryBossStore {
         Ok(())
     }
 
+    async fn unreplied(&self, ids: &[Uuid]) -> Result<()> {
+        let mut rows = self.rows.lock();
+        rows.items
+            .iter_mut()
+            .filter(|(id, _)| ids.contains(id))
+            .for_each(|(_, item)| item.replied_at = None);
+        Ok(())
+    }
+
     async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
         let now = Utc::now();
         let rows = self.rows.lock();

@@ -864,6 +864,8 @@ pub trait BossStore: Send + Sync {
     async fn uncarry(&self, id: Uuid) -> Result<()>;
     /// Has the boss replied to the person on the items `ids` at `at`.
     async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()>;
+    /// Has the boss not replied to the person on the items `ids`.
+    async fn unreplied(&self, ids: &[Uuid]) -> Result<()>;
     /// Up to `limit` items owed back to the boss by now, earliest first,
     /// of conversations not paused: one closed since is owed only to be let
     /// be.
