@@ -1355,6 +1355,38 @@ fn item_of(said: &Value) -> Uuid {
     id.parse().unwrap()
 }
 
+/// A card is the person's the boss works for here: theirs to settle, and
+/// no one's when it isn't here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_is_the_person_its_boss_works_for() {
+    use workforce_desk::crew::{Card, Crew as _};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "")).await;
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        b.overseer.sessions.save(&dm).unwrap();
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": "Ship it today?", "kind": "ask" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            b.crew.person_of(Card::Item(asked)).await.as_deref(),
+            Some(PERSON)
+        );
+        assert_eq!(b.crew.person_of(Card::Item(Uuid::new_v4())).await, None);
+        assert_eq!(b.crew.person_of(Card::Decision(Uuid::new_v4())).await, None);
+    })
+    .await;
+}
+
 /// What the boss asks the person at Act fully is asked, with no reason it
 /// can't decide; their answer, a drop or a Done comes back to it as a
 /// notice, never a turn of its own in the DM.

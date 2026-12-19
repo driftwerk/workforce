@@ -22,9 +22,9 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::api::Authorize;
+use crate::api::{Authorize, Signed};
 use crate::crew::{
-    By, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, RoundupNow, SuggestionState,
+    By, Card, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, RoundupNow, SuggestionState,
     UndoRefused,
 };
 use crate::preference::{plain_when, PrefScope, PrefState, Preference};
@@ -63,6 +63,36 @@ async fn guard(
         .authorize(h, token)
         .await
         .map_err(|status| error(status, "not allowed"))
+}
+
+/// What a card that isn't there, or isn't the caller's, is said to be.
+const GONE: &str = "That isn’t open any more.";
+const NO_DECISION: &str = "That decision isn’t there.";
+
+/// The card `id` names, as `card` reads it, when the caller may settle it:
+/// an administrator any, a person only their own. To anyone else it isn't
+/// there, as `gone` says.
+async fn own(
+    s: &CrewApi,
+    h: &HeaderMap,
+    token: Option<&str>,
+    (id, card): (&str, fn(uuid::Uuid) -> Card),
+    gone: &str,
+) -> Result<uuid::Uuid, Response> {
+    let signed = s
+        .auth
+        .authorize_own(h, token)
+        .await
+        .map_err(|status| error(status, "not allowed"))?;
+    let missing = || error(StatusCode::NOT_FOUND, gone);
+    let id = id.parse::<uuid::Uuid>().map_err(|_| missing())?;
+    match signed {
+        Signed::Admin(_) => Ok(id),
+        Signed::Person(person) => match s.crew.person_of(card(id)).await {
+            Some(of) if of == person => Ok(id),
+            _ => Err(missing()),
+        },
+    }
 }
 
 #[derive(Deserialize)]
@@ -242,15 +272,21 @@ async fn undo(
     Query(q): Query<TokenQuery>,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
-        return r;
-    }
-    let Ok(id) = id.parse::<uuid::Uuid>() else {
-        return error(StatusCode::NOT_FOUND, "That decision isn’t there.");
+    let id = match own(
+        &s,
+        &h,
+        q.token.as_deref(),
+        (&id, Card::Decision),
+        NO_DECISION,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(r) => return r,
     };
     match s.crew.undo_decision(id).await {
         Ok(done) => Json(json!({ "done": done })).into_response(),
-        Err(UndoRefused::NotFound) => error(StatusCode::NOT_FOUND, "That decision isn’t there."),
+        Err(UndoRefused::NotFound) => error(StatusCode::NOT_FOUND, NO_DECISION),
         Err(UndoRefused::Already) => {
             error(StatusCode::CONFLICT, "That decision was already undone.")
         }
@@ -270,7 +306,7 @@ struct ItemAnswer {
 fn item_result(r: Result<String, ItemRefused>) -> Response {
     match r {
         Ok(done) => Json(json!({ "done": done })).into_response(),
-        Err(ItemRefused::NotFound) => error(StatusCode::NOT_FOUND, "That isn’t open any more."),
+        Err(ItemRefused::NotFound) => error(StatusCode::NOT_FOUND, GONE),
         Err(ItemRefused::Closed) => error(StatusCode::CONFLICT, "That was already settled."),
         Err(ItemRefused::Cant(why)) => error(StatusCode::BAD_REQUEST, why),
     }
@@ -285,11 +321,9 @@ async fn item_answer(
     Path(id): Path<String>,
     Json(body): Json<ItemAnswer>,
 ) -> Response {
-    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
-        return r;
-    }
-    let Ok(id) = id.parse::<uuid::Uuid>() else {
-        return error(StatusCode::NOT_FOUND, "That isn’t open any more.");
+    let id = match own(&s, &h, q.token.as_deref(), (&id, Card::Item), GONE).await {
+        Ok(id) => id,
+        Err(r) => return r,
     };
     if body.answer.trim().is_empty() {
         return error(StatusCode::BAD_REQUEST, "Say your answer.");
@@ -311,7 +345,7 @@ async fn item_answer(
 /// What a refusal says to the person.
 fn refused_why(e: &ItemRefused) -> String {
     match e {
-        ItemRefused::NotFound => "That isn’t open any more.".into(),
+        ItemRefused::NotFound => GONE.into(),
         ItemRefused::Closed => "That was already settled.".into(),
         ItemRefused::Cant(why) => why.clone(),
     }
@@ -324,11 +358,9 @@ async fn item_drop(
     Query(q): Query<TokenQuery>,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
-        return r;
-    }
-    let Ok(id) = id.parse::<uuid::Uuid>() else {
-        return error(StatusCode::NOT_FOUND, "That isn’t open any more.");
+    let id = match own(&s, &h, q.token.as_deref(), (&id, Card::Item), GONE).await {
+        Ok(id) => id,
+        Err(r) => return r,
     };
     item_result(s.crew.drop_item(id).await)
 }
@@ -340,11 +372,9 @@ async fn item_done(
     Query(q): Query<TokenQuery>,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
-        return r;
-    }
-    let Ok(id) = id.parse::<uuid::Uuid>() else {
-        return error(StatusCode::NOT_FOUND, "That isn’t open any more.");
+    let id = match own(&s, &h, q.token.as_deref(), (&id, Card::Item), GONE).await {
+        Ok(id) => id,
+        Err(r) => return r,
     };
     item_result(s.crew.done_item(id).await)
 }
@@ -832,11 +862,9 @@ async fn item_always(
     Path(id): Path<String>,
     body: Option<Json<Always>>,
 ) -> Response {
-    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
-        return r;
-    }
-    let Ok(id) = id.parse::<uuid::Uuid>() else {
-        return error(StatusCode::NOT_FOUND, "That isn’t open any more.");
+    let id = match own(&s, &h, q.token.as_deref(), (&id, Card::Item), GONE).await {
+        Ok(id) => id,
+        Err(r) => return r,
     };
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let then = body
@@ -1038,6 +1066,12 @@ mod tests {
             (agent.is_none_or(|a| a == "desk"))
                 .then(|| json!({ "needs": 25, "yourself": 23, "since": since }))
         }
+        async fn person_of(&self, card: Card) -> Option<String> {
+            match card {
+                Card::Item(id) | Card::Decision(id) if id.as_u128() == 1 => Some("alice".into()),
+                _ => None,
+            }
+        }
         async fn answer_item(&self, id: uuid::Uuid, answer: &str) -> Result<String, ItemRefused> {
             match id.as_u128() {
                 1 | 5 => Ok(format!("Sent: {answer}")),
@@ -1175,6 +1209,98 @@ mod tests {
             assert_eq!(
                 call(&app, "POST", "/api/desk/items/nope/drop").await.0,
                 StatusCode::NOT_FOUND
+            );
+        })
+        .await;
+    }
+
+    /// Lets everyone in as the one it was made with.
+    struct Signer(Signed);
+
+    #[async_trait::async_trait]
+    impl Authorize for Signer {
+        async fn authorize(
+            &self,
+            _: &HeaderMap,
+            _: Option<&str>,
+        ) -> Result<Option<String>, StatusCode> {
+            match &self.0 {
+                Signed::Admin(person) => Ok(person.clone()),
+                Signed::Person(_) => Err(StatusCode::FORBIDDEN),
+            }
+        }
+
+        async fn authorize_own(
+            &self,
+            _: &HeaderMap,
+            _: Option<&str>,
+        ) -> Result<Signed, StatusCode> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_person_settles_their_own_cards_and_no_one_elses() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let as_ = |signed: Signed| {
+                crew_router(
+                    d.clone(),
+                    Arc::new(Signer(signed)),
+                    Arc::new(Hub::default()),
+                )
+            };
+            let alice = as_(Signed::Person("alice".into()));
+            let bob = as_(Signed::Person("bob".into()));
+            let admin = as_(Signed::Admin(Some("root".into())));
+            let card =
+                |route: &str| format!("/api/desk/items/{}/{route}", uuid::Uuid::from_u128(1));
+            let undo = format!("/api/desk/decisions/{}/undo", uuid::Uuid::from_u128(1));
+            let answer = json!({ "answer": "Wait for green" });
+
+            for app in [&alice, &admin] {
+                assert_eq!(
+                    call_json(app, &card("answer"), &answer).await.0,
+                    StatusCode::OK
+                );
+                for route in ["drop", "done", "always"] {
+                    assert_eq!(
+                        call(app, "POST", &card(route)).await.0,
+                        StatusCode::OK,
+                        "{route}"
+                    );
+                }
+                assert_eq!(call(app, "POST", &undo).await.0, StatusCode::OK);
+            }
+
+            let (status, said) = call_json(&bob, &card("answer"), &answer).await;
+            assert_eq!(
+                (status, said["error"].as_str()),
+                (StatusCode::NOT_FOUND, Some("That isn’t open any more.")),
+                "another person's card isn't there for them"
+            );
+            for route in ["drop", "done", "always"] {
+                assert_eq!(
+                    call(&bob, "POST", &card(route)).await.0,
+                    StatusCode::NOT_FOUND,
+                    "{route}"
+                );
+            }
+            let (status, said) = call(&bob, "POST", &undo).await;
+            assert_eq!(
+                (status, said["error"].as_str()),
+                (StatusCode::NOT_FOUND, Some("That decision isn’t there."))
+            );
+            let unknown = format!("/api/desk/items/{}/drop", uuid::Uuid::from_u128(9));
+            assert_eq!(
+                call(&alice, "POST", &unknown).await.0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                call(&alice, "GET", "/api/desk/overview").await.0,
+                StatusCode::FORBIDDEN,
+                "the rest of the crew's routes stay administrators'"
             );
         })
         .await;

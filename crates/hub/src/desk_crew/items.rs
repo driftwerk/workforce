@@ -34,7 +34,7 @@ use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
 use workforce_desk::crew::By;
-use workforce_desk::crew::{self, Extras, ItemRefused, MentionedApproval};
+use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
 use workforce_desk::open_item::{
@@ -344,6 +344,21 @@ fn due_minutes(v: &Value) -> Result<Option<i64>, String> {
 }
 
 impl CrewHub {
+    /// The person `card` is for: whom its boss works for here, as its
+    /// answers go to them. None when it, or its boss, isn't here.
+    pub(super) async fn person_of_card(&self, card: Card) -> Option<String> {
+        let store = self.desk.store();
+        let read = match card {
+            Card::Item(id) => store.open_item(id).await.map(|i| i.map(|i| i.boss)),
+            Card::Decision(id) => store.decision(id).await.map(|d| d.map(|d| d.boss)),
+        };
+        let boss = read
+            .inspect_err(|e| tracing::warn!(?card, error = %format!("{e:#}"), "whose card it is couldn't be read"))
+            .ok()??;
+        let (service, _) = self.overseer_named(&boss)?;
+        self.person(Some(&service))
+    }
+
     pub(super) fn item_err(e: eyre::Report) -> String {
         tracing::warn!(error = %format!("{e:#}"), "an open item couldn't be kept");
         "Desk couldn't keep that just now.".to_string()

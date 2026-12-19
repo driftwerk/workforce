@@ -30,6 +30,15 @@ use crate::service::{
 };
 use crate::speech::{Speak, SpeakError, Speech};
 
+/// Who [`Authorize::authorize_own`] let in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signed {
+    /// An administrator, or the hub's own token: the person named, if any.
+    Admin(Option<String>),
+    /// A person who isn't an administrator.
+    Person(String),
+}
+
 /// Decides whether a request may use the desk, and says who it is from: the
 /// person its token names, none for one that names no one. Implemented by
 /// the hub.
@@ -50,6 +59,20 @@ pub trait Authorize: Send + Sync {
         query_token: Option<&str>,
     ) -> Result<Option<String>, StatusCode> {
         self.authorize(headers, query_token).await
+    }
+
+    /// Who asks to settle one of their own cards (an ask, a decision): an
+    /// administrator, who may settle any, or a person signed in, who may
+    /// settle only theirs. Its default lets in whom `authorize` does, as
+    /// administrators.
+    async fn authorize_own(
+        &self,
+        headers: &HeaderMap,
+        query_token: Option<&str>,
+    ) -> Result<Signed, StatusCode> {
+        self.authorize(headers, query_token)
+            .await
+            .map(Signed::Admin)
     }
 
     /// Whether the request's bearer is the hub's own gateway token itself,

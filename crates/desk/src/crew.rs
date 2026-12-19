@@ -753,6 +753,13 @@ pub enum UndoRefused {
     Cant(String),
 }
 
+/// One of the person's cards: a boss's open item, or a decision it made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Card {
+    Item(uuid::Uuid),
+    Decision(uuid::Uuid),
+}
+
 /// Why an open item wasn't answered or dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemRefused {
@@ -952,6 +959,11 @@ pub trait Crew: Send + Sync {
         Err(UndoRefused::Cant(
             "There is no boss here to undo it.".into(),
         ))
+    }
+    /// The person `card` is for: whom its boss works for here. None when
+    /// it, or its boss, isn't here.
+    async fn person_of(&self, _card: Card) -> Option<String> {
+        None
     }
     /// Answers the boss's open item `id` with `answer`, as you: the item
     /// is closed here, in the same request, and the answer goes on to
