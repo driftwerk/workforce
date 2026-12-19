@@ -195,11 +195,12 @@ pub struct OnTheFloor {
     pub work: Vec<ShownItem>,
     /// The items past those.
     pub more_work: usize,
+    /// Its open watches and its channels'.
     pub watches: Vec<ShownWatch>,
 }
 
-/// The person's conversations with the boss `agent` its banner reads, of
-/// `scope` alone when it names one: none set aside.
+/// The person's main conversations with the boss `agent` its banner reads,
+/// of `scope` alone when it names one: none set aside.
 async fn theirs(
     bosses: &Bosses,
     person: &str,
@@ -213,6 +214,7 @@ async fn theirs(
         .into_iter()
         .filter(|c| {
             c.key.agent == agent
+                && c.child.is_none()
                 && !conversation::set_aside(c)
                 && scope.is_none_or(|s| c.key.scope == s)
         })
@@ -456,20 +458,19 @@ async fn work_shown(
     };
     let read = async {
         let mut conversations = Vec::new();
-        for c in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
+        for main in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
             let (work, more_work) =
-                work::shown(&bosses.store.items(c.id, false).await?, work::FLOOR_MAX);
+                work::shown(&bosses.store.items(main.id, false).await?, work::FLOOR_MAX);
+            let children = bosses.store.children(main.id, false).await?;
+            let mut watches = Vec::new();
+            for id in std::iter::once(main.id).chain(children.iter().map(|c| c.id)) {
+                watches.extend(bosses.store.watches(id).await?.iter().map(ShownWatch::from));
+            }
             conversations.push(OnTheFloor {
-                scope: c.key.scope.clone(),
+                scope: main.key.scope,
                 work,
                 more_work,
-                watches: bosses
-                    .store
-                    .watches(c.id)
-                    .await?
-                    .iter()
-                    .map(ShownWatch::from)
-                    .collect(),
+                watches,
             });
         }
         eyre::Ok(conversations)
@@ -489,14 +490,17 @@ async fn resume(
     };
     let lifted = async {
         let mut lifted = Vec::new();
-        for c in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
-            if let Some(p) = bosses
-                .store
-                .resume(c.id, &[PauseWhy::Stop, PauseWhy::Failing])
-                .await?
-            {
-                bosses.bus.kick(c.id).await;
-                lifted.push(json!({ "scope": c.key.scope, "why": p.why.as_str() }));
+        for main in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
+            let children = bosses.store.children(main.id, false).await?;
+            for c in std::iter::once(main).chain(children) {
+                if let Some(p) = bosses
+                    .store
+                    .resume(c.id, &[PauseWhy::Stop, PauseWhy::Failing])
+                    .await?
+                {
+                    bosses.bus.kick(c.id).await;
+                    lifted.push(json!({ "scope": c.key.scope, "why": p.why.as_str() }));
+                }
             }
         }
         eyre::Ok(lifted)

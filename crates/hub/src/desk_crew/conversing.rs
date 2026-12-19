@@ -1163,7 +1163,8 @@ impl CrewHub {
         }
     }
 
-    /// Every person's conversation with the boss `agent` that it runs now.
+    /// Every person's main conversation with the boss `agent` that it runs
+    /// now.
     async fn running_with(
         &self,
         bosses: &crate::boss::Bosses,
@@ -1179,6 +1180,7 @@ impl CrewHub {
                     .into_iter()
                     .filter(|c| {
                         c.key.agent == agent
+                            && c.child.is_none()
                             && crate::boss::conversation::running(self, c).is_some()
                     }),
             );
