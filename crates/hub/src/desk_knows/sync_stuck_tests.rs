@@ -53,6 +53,13 @@ async fn a_share_whose_token_ended_says_so_until_it_goes_and_one_with_no_link_as
                     .to_string(),
             )
             .unwrap();
+        vault
+            .set(
+                &link_key("elsewhere", "dee"),
+                &json!({ "url": url, "token": format!("wfk_{}", "b".repeat(40)), "person": person })
+                    .to_string(),
+            )
+            .unwrap();
         let state = Arc::new(GatewayState {
             vault: Some(Arc::new(vault)),
             ..Arc::try_unwrap(crate::remote_mcp::testing::fixture(false).state)
@@ -69,6 +76,10 @@ async fn a_share_whose_token_ended_says_so_until_it_goes_and_one_with_no_link_as
             .unwrap();
         store
             .knows_rule_put("elsewhere/bea", &everything, now)
+            .await
+            .unwrap();
+        store
+            .knows_rule_put("elsewhere/dee", &everything, now)
             .await
             .unwrap();
         store
@@ -99,6 +110,12 @@ async fn a_share_whose_token_ended_says_so_until_it_goes_and_one_with_no_link_as
             .unwrap()
             .expect("bea is never linked");
         assert!(unlinked.relink);
+        let astray = store
+            .knows_stuck("elsewhere/dee")
+            .await
+            .unwrap()
+            .expect("dee's link names another hub");
+        assert!(!astray.relink, "a fresh link can't mend a link at another address");
         assert_eq!(
             store.knows_stuck("elsewhere/cy").await.unwrap(),
             None,

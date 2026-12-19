@@ -167,18 +167,6 @@ fn origin(url: &str) -> Option<String> {
     Some(u.origin().ascii_serialization())
 }
 
-/// Why there is nowhere to send `agent`'s share: this hub's own agent
-/// doesn't take Desk work now, or one elsewhere has no link it can be sent
-/// with.
-fn unreached(agent: &str) -> Failed {
-    match agent.split_once('/') {
-        Some((workforce_desk::rooms::LOCAL_HUB, _)) => {
-            Failed::Refused("this agent doesn't take Desk work now".into())
-        }
-        _ => Failed::Unlinked("Desk has no link to this agent it can send with".into()),
-    }
-}
-
 /// Where an agent's copies go.
 enum Target {
     Local(Owner),
@@ -232,7 +220,7 @@ enum Went {
     Waiting,
 }
 
-/// The most of an agent's hub's words on a share that can't go kept.
+/// The most characters kept of why a share can't go.
 const WHY_CHARS: usize = 300;
 
 /// What was sent to one agent lately, for its limits.
@@ -776,6 +764,32 @@ impl KnowsSync {
         (taking_back || !link.revoking).then_some(Target::Remote(link))
     }
 
+    /// Why there is nowhere to send `agent`'s share ([`Self::target`] found
+    /// none). Only a link that is missing or isn't a Desk work token is
+    /// mended by a fresh one: one being unlinked, or naming another hub's
+    /// address, is the person's to settle.
+    fn unreached(&self, agent: &str) -> Failed {
+        let Some((hub, id)) = agent.split_once('/') else {
+            return Failed::Refused("that isn't an agent on a hub".into());
+        };
+        if hub == workforce_desk::rooms::LOCAL_HUB {
+            return match (self.person)() {
+                Some(_) => Failed::Refused("this agent doesn't take Desk work now".into()),
+                None => Failed::Retry("this Desk doesn't know whose it is yet".into()),
+            };
+        }
+        if self.state.vault.is_none() {
+            return Failed::Refused("this hub has no vault to keep links in".into());
+        }
+        match self.raw_link(hub, id) {
+            Some(link) if link.revoking => Failed::Refused("this agent is being unlinked".into()),
+            Some(link) if token_ok(&link.token) && !bound(hub, &link) => Failed::Refused(
+                "its link names another hub's address: unlink it and link it again".into(),
+            ),
+            _ => Failed::Unlinked("Desk has no link to this agent it can send with".into()),
+        }
+    }
+
     /// Sends `agent` what `rule` covers that it doesn't hold yet, a batch at
     /// a time, within its limits.
     async fn send(&self, agent: &str, rule: &workforce_desk::knows::Rule) -> Result<Went, Failed> {
@@ -810,7 +824,7 @@ impl KnowsSync {
         let target = match self.target(agent, false) {
             Some(target) => target,
             None if rule.shares_nothing() => return Ok(Went::Done),
-            None => return Err(unreached(agent)),
+            None => return Err(self.unreached(agent)),
         };
         let home = std::env::var("HOME").ok();
         let pending = self
