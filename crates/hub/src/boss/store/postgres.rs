@@ -18,6 +18,7 @@ use super::{
     PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally, Transcript,
     UpdateSettings, Watch, WatchKind, WorkItem,
 };
+use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -503,6 +504,8 @@ impl BossStore for PostgresBossStore {
                  channel_state) \
              SELECT $1, $2, $3, $4, $5, $6, $7, 'open' \
              WHERE EXISTS (SELECT 1 FROM conversations WHERE id = $5 AND parent IS NULL) \
+               AND (SELECT count(*) FROM conversations \
+                   WHERE parent = $5 AND channel_state = 'open') < $8 \
              ON CONFLICT DO NOTHING",
             &[
                 &id,
@@ -512,6 +515,7 @@ impl BossStore for PostgresBossStore {
                 &parent.id,
                 &item,
                 &anchor,
+                &i64::try_from(MAX_OPEN)?,
             ],
         )
         .await?;
@@ -526,7 +530,7 @@ impl BossStore for PostgresBossStore {
             .await?
             .ok_or_else(|| {
                 eyre!(
-                    "boss conversation {} is no main one, or {id} is another key's",
+                    "boss conversation {} is no main one or has {MAX_OPEN} children open, or {id} is another key's",
                     parent.id
                 )
             })
@@ -661,6 +665,15 @@ impl BossStore for PostgresBossStore {
         self.first(
             "SELECT * FROM charges WHERE session = $1",
             &[&session],
+            charge_of,
+        )
+        .await
+    }
+
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>> {
+        self.many(
+            "SELECT * FROM charges WHERE conversation = $1 ORDER BY since, session",
+            &[&conversation],
             charge_of,
         )
         .await
@@ -1064,9 +1077,10 @@ impl BossStore for PostgresBossStore {
             "SELECT * FROM conversations c WHERE c.paused_why IS NULL AND EXISTS (SELECT 1 \
                  FROM inbox i WHERE i.conversation = c.id \
                  AND CASE i.state WHEN 'pending' THEN i.recorded_at WHEN 'given' THEN i.given_at END \
-                     < now() - make_interval(secs => $1::double precision)) \
+                     < now() - make_interval(secs => $1::double precision) \
+                 AND NOT (i.state = 'pending' AND i.kind = 'channel' AND i.dedupe LIKE $2)) \
              ORDER BY c.created_at, c.id",
-            &[&age.as_secs_f64()],
+            &[&age.as_secs_f64(), &crate::boss::channels::unwoken()],
             conversation_of,
         )
         .await

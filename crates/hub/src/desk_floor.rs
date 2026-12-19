@@ -32,7 +32,7 @@ use workforce_desk::{Desk, DeskError};
 use workforce_identity::store::IdentityStore;
 
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
-use crate::approvals::PendingApproval;
+use crate::approvals::{PendingApproval, PendingApprovalStore};
 use crate::desk_crew::CHECK_IN;
 use crate::floor::Installed;
 use crate::gateway::{
@@ -313,9 +313,16 @@ pub(crate) async fn turns(
 }
 
 /// A routed approval waiting on its approver, as a need: the call it asks
-/// about (`detail`, as the approver's card shows it), where the run that
-/// asked was made, and the agent that asked (`name`).
-fn routed_need(row: &PendingApproval, detail: &str, place: Place, name: String) -> Need {
+/// about (`detail`, as the approver's card shows it), why it asks when
+/// that needs saying (`why`), where the run that asked was made, and the
+/// agent that asked (`name`).
+fn routed_need(
+    row: &PendingApproval,
+    detail: &str,
+    why: Option<String>,
+    place: Place,
+    name: String,
+) -> Need {
     Need {
         id: format!("routed:{}", row.request_id),
         kind: NeedKind::Approval,
@@ -326,7 +333,7 @@ fn routed_need(row: &PendingApproval, detail: &str, place: Place, name: String) 
             engine: None,
         },
         ask: crew::approval_summary(&row.tool_name, detail),
-        why: None,
+        why,
         options: None,
         chose: None,
         since: row.created_at,
@@ -377,9 +384,29 @@ fn routed_needs(
                     || workforce_desk::crew::shown_name(&row.agent_id, None, false),
                     |s| crate::desk_crew::name_of(s),
                 );
-            routed_need(row, &detail, place, name)
+            routed_need(
+                row,
+                &detail,
+                on_its_own_why(store.as_ref(), row),
+                place,
+                name,
+            )
         })
         .collect())
+}
+
+/// Why an agent that acts on its own still asks this: the reason of a
+/// request kept reminded or offered again, which every ask of a turn acting
+/// on its own is (what its never list or a person's rule holds the call
+/// for, or that nobody answered it in time); nothing for any other.
+fn on_its_own_why(store: &dyn PendingApprovalStore, row: &PendingApproval) -> Option<String> {
+    store
+        .kept(&row.request_id)
+        .inspect_err(|e| tracing::warn!(request = %row.request_id, error = %e, "Couldn't read how an ask is kept"))
+        .ok()
+        .flatten()
+        .map(|_| row.reason.trim().to_string())
+        .filter(|reason| !reason.is_empty())
 }
 
 /// A change made to `service`'s settings file outside the hub, as a need:

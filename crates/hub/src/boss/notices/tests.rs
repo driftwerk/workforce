@@ -1554,6 +1554,55 @@ async fn a_question_its_boss_leaves_unanswered_goes_to_the_person_once_across_re
     .await;
 }
 
+/// A session's question, told to the conversation beside main that is
+/// charged with the session, goes to the person past the bound as main's
+/// would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_a_child_leaves_unanswered_goes_to_the_person() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let main = store.conversation(conversation).await.unwrap().unwrap();
+        let child = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        store
+            .charge(&s.id.to_string(), child.id, main.id)
+            .await
+            .unwrap();
+        let question = "Which branch do I rebase on?";
+        let asked = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": BOSS, "text": question, "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: Uuid = serde_json::from_value(asked["id"].clone()).unwrap();
+        eventually("the ask told to the child", async || {
+            notices(&store, child.id)
+                .await
+                .into_iter()
+                .find(|n| n.kind == NoticeKind::Asked)
+        })
+        .await;
+        let replica = Arc::clone(crew.conversation_notices().unwrap());
+
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        replica.sweep().await;
+        assert_eq!(
+            d.store().line_message(ask).await.unwrap().unwrap().asked,
+            Some(Asked::Escalated)
+        );
+        assert_eq!(store.open_asks(child.id, 10).await.unwrap(), Vec::new());
+    })
+    .await;
+}
+
 /// What its boss answered before the bound never goes to the person: an
 /// ask on the line, or the question a turn ended on, once the boss's word
 /// went to it, whoever has its questions. While the person's prompt keeps

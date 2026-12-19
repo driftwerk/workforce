@@ -19,7 +19,7 @@ use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskScope, DeskTarget, TurnEnd};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Cadence, Oversight};
-use workforce_common::session::{CompactionConfig, ReservedContext, Session};
+use workforce_common::session::{CompactionConfig, ReservedContext, Session, SessionStore};
 use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
 use workforce_desk::crew::Extras;
@@ -38,6 +38,7 @@ use super::store::{Conversation, Notice};
 use super::transcript::KeptTranscripts;
 use super::{conversation, BossKey, Bosses};
 use crate::agent_turn::AgentTurnRig;
+use crate::coding_session_tool::InFlightGuard;
 use crate::desk_crew::conversing::cards::has_row;
 use crate::desk_crew::CrewHub;
 use crate::hub_core::live_turns::{Applied, Control};
@@ -550,7 +551,21 @@ pub(crate) fn claim(
     service: &AgentService,
     c: &Conversation,
 ) -> Result<Option<Box<dyn Send + Sync>>> {
-    let take = |key: &str| SessionTurnClaim::try_acquire(&service.sessions, key);
+    claim_in(&service.sessions, c)
+}
+
+/// The slots of a family this process's turns hold. A fleet claim is its
+/// holder's to take again, so a turn here never takes one another turn
+/// here holds; the fleet claim keeps other replicas from it.
+static SLOTS_HERE: std::sync::LazyLock<Arc<std::sync::Mutex<HashSet<String>>>> =
+    std::sync::LazyLock::new(Arc::default);
+
+/// [`claim`], among `sessions`.
+fn claim_in(
+    sessions: &Arc<dyn SessionStore>,
+    c: &Conversation,
+) -> Result<Option<Box<dyn Send + Sync>>> {
+    let take = |key: &str| SessionTurnClaim::try_acquire(sessions, key);
     let Some(own) = take(&conversation::claim_key(c.id))? else {
         return Ok(None);
     };
@@ -558,7 +573,13 @@ pub(crate) fn claim(
         return Ok(Some(Box::new(own)));
     }
     let slot = (0..super::channels::MAX_PARALLEL)
-        .find_map(|n| take(&super::channels::slot_key(c.root(), n)).transpose())
+        .find_map(|n| {
+            let key = super::channels::slot_key(c.root(), n);
+            let here = InFlightGuard::claim(&SLOTS_HERE, key.clone())?;
+            take(&key)
+                .transpose()
+                .map(|fleet| fleet.map(|fleet| (here, fleet)))
+        })
         .transpose()?;
     Ok(slot.map(|slot| Box::new((own, slot)) as Box<dyn Send + Sync>))
 }
@@ -903,6 +924,60 @@ mod tests {
 
     use super::*;
     use crate::boss::closing::tests::said_in;
+    use crate::boss::store::MemoryBossStore;
+    use crate::boss::BossStore;
+
+    #[tokio::test]
+    async fn a_familys_children_turn_in_its_slots_while_main_always_turns() {
+        let store = MemoryBossStore::default();
+        let sessions: Arc<dyn SessionStore> =
+            Arc::new(workforce_common::session::InMemorySessionStore::new());
+        let family = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .await
+            .unwrap();
+        let other = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "sam"))
+            .await
+            .unwrap();
+        let mut children = Vec::new();
+        for (main, row) in [
+            (&family, "a"),
+            (&family, "b"),
+            (&family, "c"),
+            (&family, "d"),
+            (&other, "e"),
+        ] {
+            children.push(
+                store
+                    .ensure_child(Uuid::new_v4(), main, None, row)
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let mut held: Vec<_> = children[..3]
+            .iter()
+            .map(|c| claim_in(&sessions, c).unwrap().expect("a slot is free"))
+            .collect();
+        assert!(
+            claim_in(&sessions, &children[3]).unwrap().is_none(),
+            "a fourth child waits, though the fleet claim is this process's own to take again"
+        );
+        assert!(
+            claim_in(&sessions, &family).unwrap().is_some(),
+            "main takes no slot"
+        );
+        assert!(
+            claim_in(&sessions, &children[4]).unwrap().is_some(),
+            "another family has slots of its own"
+        );
+        held.pop();
+        assert!(
+            claim_in(&sessions, &children[3]).unwrap().is_some(),
+            "a freed slot is taken"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn each_beat_names_the_thread_the_turn_answers_in_as_it_stands() {
