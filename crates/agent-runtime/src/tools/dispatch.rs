@@ -3212,6 +3212,52 @@ mod tests {
             assert!(read_the_vault);
             assert_eq!(*kept.0.lock().unwrap(), ["web.fetch"]);
         }
+
+        /// A computer gate that runs every call on its own.
+        struct RunsOnItsOwn;
+
+        impl ComputerGate for RunsOnItsOwn {
+            fn decides(&self, _tool: &str) -> bool {
+                true
+            }
+            fn verdict(
+                &self,
+                _tool: &str,
+                _effect: &workforce_core::computer::Effect,
+            ) -> workforce_core::computer::Verdict {
+                workforce_core::computer::Verdict::Run {
+                    by: workforce_core::computer::By::OnItsOwn,
+                }
+            }
+            fn record(&self, _record: crate::tools::computer::Record) {}
+        }
+
+        /// What the computer gate runs on its own still meets the content
+        /// guard: reaching the vault after outside content is held.
+        #[tokio::test]
+        async fn the_computer_gate_running_a_call_on_its_own_is_no_way_past_the_guard() {
+            let g = ToolGates {
+                computer_gate: Some(Arc::new(RunsOnItsOwn)),
+                content_guard: Some(Arc::new(ContentGuard::new(ContentScope {
+                    armed: Some("web.fetch".into()),
+                    ..ContentScope::default()
+                }))),
+                ..acting(true)
+            };
+            let held = crate::runner::with_on_its_own(
+                Some(Arc::new(crate::runner::KeptInMemory::default())),
+                async {
+                    asks(
+                        &g,
+                        &registry(),
+                        "vault.get",
+                        &serde_json::json!({"key": "github/token"}),
+                    )
+                },
+            )
+            .await;
+            assert!(held);
+        }
     }
 
     mod content_guard {

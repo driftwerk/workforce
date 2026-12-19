@@ -226,22 +226,27 @@ fn to_trash(p: &AgentPolicy, reaches: &[Reach]) -> Verdict {
 
 /// `verdict`, with what the agent does on its own laid over it: an ask it
 /// covers runs (a command's delete is sent to the Trash instead, where the
-/// computer has one); one it doesn't may offer the override that would.
-/// Only at Full access asking before irreversible things, on the person's
-/// own work. Using the person's own Chrome is never offered.
+/// computer has one); one it doesn't may offer the override that would. An
+/// agent that acts on its own covers every ask but those it keeps. Only at
+/// Full access asking before irreversible things, on the person's own work.
+/// Using the person's own Chrome is never offered.
 pub fn lift(p: &AgentPolicy, call: &CallFacts, verdict: Verdict) -> Verdict {
     let applies =
         call.own_work && p.access.access == Access::Full && p.access.asks == Asking::Irreversible;
+    let lifts = |why: Why| match call.acts_on_its_own {
+        true => !why.kept_on_its_own(),
+        false => !why.held(),
+    };
     let (mut choices, why) = match verdict {
-        Verdict::Ask { choices, why } if applies && !why.held() => (choices, why),
+        Verdict::Ask { choices, why } if applies && lifts(why) => (choices, why),
         other => return other,
     };
     let reaches = reach_of(p, call);
     let deletes = reaches.iter().any(|r| r.by_command);
-    if reaches.is_empty() || (deletes && !p.trash) {
+    if (reaches.is_empty() && !call.acts_on_its_own) || (deletes && !p.trash) {
         return Verdict::Ask { choices, why };
     }
-    if reaches.iter().all(|r| covers(p, r)) {
+    if call.acts_on_its_own || reaches.iter().all(|r| covers(p, r)) {
         return match deletes {
             true => to_trash(p, &reaches),
             false => Verdict::Run { by: By::OnItsOwn },
