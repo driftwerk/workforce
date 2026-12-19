@@ -8,10 +8,18 @@ use crate::desk_crew::CrewHub;
 /// The system prompt of every turn of a boss overseeing as `o`.
 pub(crate) fn system(o: &Oversight) -> String {
     format!(
-        "{}\n\n{LOOP} {REACT} {UPDATES} {PLANS}",
+        "{}\n\n{LOOP} {REACT} {UPDATES} {PLANS} {PROMISES}",
         CrewHub::standing(o)
     )
 }
+
+/// How the boss keeps a promise to tell the person when something happens
+/// (DW-932 §12).
+pub const PROMISES: &str = "12. When the person asks to be told when something happens (tell me \
+when the PRs are merged, when CI is green, when the ticket is done), call notify with action: \
+\"when\" and what to wait for: the hub keeps that promise and pops it up for them as soon as it \
+is true. Never keep it as a watch or a note you have to remember. When they ask what you are \
+watching or waiting on for them, answer from notify with action: \"promises\".";
 
 /// How a boss with its crew on this hub runs work as a Desk plan.
 const PLANS: &str = "11. When the person asks for a plan, a Desk plan, or a piece of work of \

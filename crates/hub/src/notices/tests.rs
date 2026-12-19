@@ -24,6 +24,7 @@ fn new(owner: &str, agent: &str, key: &str, importance: Importance) -> NewNotice
         )),
         importance,
         held: None,
+        exempt: false,
         at: Utc::now(),
     }
 }

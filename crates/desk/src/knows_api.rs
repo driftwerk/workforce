@@ -8,8 +8,8 @@
 //!
 //! - `GET /api/desk/knows`: every rule that has been set.
 //! - `GET /api/desk/knows/{hub}/{agent}`: one agent's rule (its own work
-//!   alone until one is set), what it holds outside it, and what was shared
-//!   with it today, by kind.
+//!   alone until one is set), what it holds outside it, what was shared
+//!   with it today, by kind, and why its share can't go now, if it can't.
 //! - `PUT /api/desk/knows/{hub}/{agent}` `{places, transcripts, digest}`:
 //!   keeps the rule, and answers what the agent holds that it no longer
 //!   covers. Nothing more of that is shared meanwhile.
@@ -122,7 +122,12 @@ async fn rule(
             .collect::<Vec<_>>(),
         Err(e) => return failed(DeskError::Internal(e)),
     };
-    Json(json!({ "rule": view, "heldOutside": outside, "sharedToday": today })).into_response()
+    let stuck = match s.desk.store().knows_stuck(&agent).await {
+        Ok(stuck) => stuck,
+        Err(e) => return failed(DeskError::Internal(e)),
+    };
+    Json(json!({ "rule": view, "heldOutside": outside, "sharedToday": today, "stuck": stuck }))
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -486,6 +491,17 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(body["rule"]["places"], json!([]));
             assert_eq!(body["rule"]["transcripts"], false);
+            assert_eq!(body["stuck"], Value::Null);
+            // A share that can't go says why, until it goes again.
+            d.knows_stick("driftwerk/allan", "token ended", true, Utc::now())
+                .await
+                .unwrap();
+            let (_, body) = send(&app, "GET", uri, None).await;
+            assert_eq!(body["stuck"]["why"], "token ended");
+            assert_eq!(body["stuck"]["relink"], true);
+            d.knows_unstick("driftwerk/allan").await.unwrap();
+            let (_, body) = send(&app, "GET", uri, None).await;
+            assert_eq!(body["stuck"], Value::Null);
             // Everything, with transcripts.
             let (status, body) = send(
                 &app,
