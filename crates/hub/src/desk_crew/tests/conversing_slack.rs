@@ -940,7 +940,7 @@ async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
 
         s.store.begin_turn(channel.id).await.unwrap();
         let tell = s.overseer.tools.get("crew.tell_person").unwrap();
-        let input = json!({ "text": "The export is done.", "kind": "finished" });
+        let input = json!({ "text": "The export is stuck.", "kind": "problem" });
         for _ in 0..2 {
             let r = workforce_agent::runner::CURRENT_SESSION_ID
                 .scope(channel.id.to_string(), tell.execute(input.clone()))
@@ -954,7 +954,7 @@ async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
             .into_iter()
             .filter(|(_, thread, text)| {
                 thread.as_deref() == Some(main_thread.as_str())
-                    && text.contains("The export is done.")
+                    && text.contains("The export is stuck.")
             })
             .collect();
         assert_eq!(
