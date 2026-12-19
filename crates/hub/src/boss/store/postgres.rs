@@ -666,6 +666,15 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>> {
+        self.many(
+            "SELECT * FROM charges WHERE conversation = $1 ORDER BY since, session",
+            &[&conversation],
+            charge_of,
+        )
+        .await
+    }
+
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
         self.first(
             "SELECT * FROM conversations WHERE id = $1",
@@ -1064,9 +1073,10 @@ impl BossStore for PostgresBossStore {
             "SELECT * FROM conversations c WHERE c.paused_why IS NULL AND EXISTS (SELECT 1 \
                  FROM inbox i WHERE i.conversation = c.id \
                  AND CASE i.state WHEN 'pending' THEN i.recorded_at WHEN 'given' THEN i.given_at END \
-                     < now() - make_interval(secs => $1::double precision)) \
+                     < now() - make_interval(secs => $1::double precision) \
+                 AND NOT (i.state = 'pending' AND i.kind = 'channel' AND i.dedupe LIKE $2)) \
              ORDER BY c.created_at, c.id",
-            &[&age.as_secs_f64()],
+            &[&age.as_secs_f64(), &crate::boss::channels::unwoken()],
             conversation_of,
         )
         .await

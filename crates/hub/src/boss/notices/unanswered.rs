@@ -59,11 +59,32 @@ enum Question {
 }
 
 /// Gives the person what sessions asked the boss `l` that it left
-/// unanswered past its bound.
+/// unanswered past its bound, in its main conversation or one beside it.
 pub(super) async fn pass_on(crew: &CrewHub, store: &dyn BossStore, l: &Listener) {
     if l.oversight.wake.waiting_after_minutes == 0 {
         return;
     }
+    passed_on(crew, store, l).await;
+    match store.children(l.conversation, false).await {
+        Ok(children) => {
+            for child in children {
+                let beside = Listener {
+                    conversation: child.id,
+                    ..l.clone()
+                };
+                passed_on(crew, store, &beside).await;
+            }
+        }
+        Err(e) => tracing::warn!(
+            conversation = %l.conversation,
+            error = format!("{e:#}"),
+            "the conversations beside a boss's main one couldn't be read: their questions wait"
+        ),
+    }
+}
+
+/// [`pass_on`] in `l`'s conversation.
+async fn passed_on(crew: &CrewHub, store: &dyn BossStore, l: &Listener) {
     let looked = async {
         let asks = store.open_asks(l.conversation, ASKS_PER_SWEEP).await?;
         let now = store.now().await?;
