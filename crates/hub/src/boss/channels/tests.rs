@@ -885,3 +885,71 @@ async fn work_main_handed_elsewhere_while_channels_were_off_stays_there() {
         "it goes on, without that work"
     );
 }
+
+/// Two replicas open the same work's channel at once, each with its own
+/// sessions store over one database: one thread session, one channel in it,
+/// one anchor row and one word to main.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_open_one_channel_in_one_thread_session() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let (a, b) = (
+                PostgresSessionStore::with_pool(pool.clone(), "desk")
+                    .await
+                    .expect("store"),
+                PostgresSessionStore::with_pool(pool, "desk")
+                    .await
+                    .expect("the migration is idempotent"),
+            );
+            let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+            let main = main_of(&bosses, a.as_ref()).await;
+            let now = Utc::now();
+            let goal = bosses
+                .store
+                .add_item(&WorkItem {
+                    title: "Billing export".into(),
+                    ..work::blank(Uuid::new_v4(), main.id, now, now)
+                })
+                .await
+                .unwrap();
+            let opening = |sessions: Arc<PostgresSessionStore>| {
+                let (bosses, main, goal) = (bosses.clone(), main.clone(), goal.clone());
+                tokio::spawn(async move {
+                    open(&bosses, sessions.as_ref(), &main, &goal)
+                        .await
+                        .unwrap()
+                })
+            };
+            let (one, two) = tokio::join!(opening(Arc::clone(&a)), opening(Arc::clone(&b)));
+            let (one, two) = (one.unwrap(), two.unwrap());
+            assert_eq!(one.id, two.id, "one channel");
+            let child = one.child.clone().unwrap();
+            let thread = a
+                .find(&dm_thread_channel(&child.anchor), "kingsley")
+                .unwrap()
+                .expect("its thread session");
+            assert_eq!(thread.id, one.id.to_string(), "the channel is its session");
+            let anchors = a
+                .get(&main.id.to_string())
+                .unwrap()
+                .unwrap()
+                .messages
+                .iter()
+                .filter(|m| m.id == child.anchor)
+                .count();
+            assert_eq!(anchors, 1);
+            let opened = bosses
+                .store
+                .pending(main.id, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|n| event_of(&n.notice.dedupe) == Some(Event::Opened))
+                .count();
+            assert_eq!(opened, 1, "main hears of it once");
+        },
+    )
+    .await;
+}
