@@ -978,12 +978,14 @@ impl CrewHub {
             return not_its;
         }
         // A mode that doesn't ask is an unbound overseer's alone, but for
-        // auto from one that acts on its own: not even suggested, as Desk
-        // refuses it from anyone else. A boss served from a grant is
+        // auto from one at Act that acts on its own: not even suggested, as
+        // Desk refuses it from anyone else. A boss served from a grant is
         // neither.
         if let Action::SetMode { mode, .. } = action {
-            let alone =
-                *mode == Mode::Auto && !served && boss.is_some_and(|b| self.acts_on_its_own_now(b));
+            let alone = *mode == Mode::Auto
+                && !served
+                && matches!(o.level, Level::Act | Level::Full)
+                && boss.is_some_and(|b| self.acts_on_its_own_now(b));
             if !mode.asks() && !alone {
                 return Gate::Refuse;
             }

@@ -490,12 +490,13 @@ async fn unbound_puts_a_session_in_auto_and_back_and_says_so() {
 }
 
 /// Below unbound a mode is the person's to change, but at Act with
-/// `set_mode` on, to one that still asks: never auto or bypass.
+/// `set_mode` on, to one that still asks, or to auto while the boss acts on
+/// its own: never bypass, and never auto once it asks first.
 #[tokio::test(flavor = "multi_thread")]
 async fn below_unbound_only_the_act_switch_changes_a_mode_and_only_to_one_that_asks() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (_, crew, d, llm) = overseeing(
+        let (overseer, crew, d, llm) = overseeing(
             dir.path(),
             pool,
             "ok",
@@ -511,25 +512,49 @@ async fn below_unbound_only_the_act_switch_changes_a_mode_and_only_to_one_that_a
             mode,
         };
         use workforce_desk::mode::Mode;
-        // A mode that asks is suggested; one that doesn't isn't even that,
-        // as Desk would refuse it from the person's yes.
+        // Acting on its own (the hub's default), auto is as a mode that
+        // asks; bypass isn't even suggested, as Desk would refuse it from
+        // the person's yes.
+        let alone = |mode: Mode| mode.asks() || mode == Mode::Auto;
         for mode in Mode::ALL {
             let gate = crew.gate(&set(mode), &o);
-            match mode.asks() {
+            match alone(mode) {
                 true => assert!(matches!(gate, Gate::Suggest(_)), "{mode:?}"),
                 false => assert_eq!(gate, Gate::Refuse, "{mode:?}"),
             }
         }
         o.act.set_mode = true;
-        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan] {
+        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Auto] {
             assert_eq!(crew.gate(&set(mode), &o), Gate::Run, "{mode:?}");
         }
-        for mode in [Mode::Auto, Mode::BypassPermissions] {
-            assert_eq!(crew.gate(&set(mode), &o), Gate::Refuse, "{mode:?}");
-        }
+        assert_eq!(crew.gate(&set(Mode::BypassPermissions), &o), Gate::Refuse);
+        let at_act = o.clone();
         o.level = workforce_common::oversight::Level::Suggest;
         assert!(matches!(crew.gate(&set(Mode::Plan), &o), Gate::Suggest(_)));
         assert_eq!(crew.gate(&set(Mode::Auto), &o), Gate::Refuse);
+
+        // Asking first, saved through its settings: auto is refused too.
+        let current = std::fs::read_to_string(
+            overseer
+                .workspace
+                .join(workforce_common::config_files::WORKSPACE_CONFIG),
+        )
+        .unwrap();
+        let store = crate::serve::shared_workflow_store(&overseer.config).await;
+        crate::agent_config_write::save(
+            &overseer,
+            overseer.agent_id.as_str(),
+            store.as_deref(),
+            &asking_first(&current),
+            workforce_orchestrator::workflow_store::EditContext::new("sentinel", None),
+            |now| now == Some(current.as_str()),
+        )
+        .await
+        .unwrap();
+        for mode in [Mode::Auto, Mode::BypassPermissions] {
+            assert_eq!(crew.gate(&set(mode), &at_act), Gate::Refuse, "{mode:?}");
+        }
+        assert_eq!(crew.gate(&set(Mode::Plan), &at_act), Gate::Run);
     })
     .await;
 }
@@ -761,7 +786,7 @@ async fn saving_asks_first_takes_a_boss_on_its_owns_session_out_of_auto() {
         let store = crate::serve::shared_workflow_store(&overseer.config).await;
         crate::agent_config_write::save(
             &overseer,
-            "desk",
+            overseer.agent_id.as_str(),
             store.as_deref(),
             &current.replace("asks = \"dangerous\"", "asks = \"risky\""),
             workforce_orchestrator::workflow_store::EditContext::new("sentinel", None),
