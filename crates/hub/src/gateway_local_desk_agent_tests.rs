@@ -17,9 +17,9 @@ use crate::serve::{AgentService, Compose as _};
 
 const DESK: &str = "desk";
 
-/// The per-agent routes Desk calls by its paired device, each gated on the
-/// caller reaching the agent.
-const GATED: [&str; 14] = [
+/// The gateway's per-agent routes Desk calls by its paired device, each
+/// gated on the caller reaching the agent.
+const GATED: [&str; 13] = [
     "/api/agents/desk",
     "/api/agents/desk/reminders",
     "/api/agents/desk/sentinel-asks",
@@ -33,7 +33,6 @@ const GATED: [&str; 14] = [
     "/api/agents/desk/memory/stats",
     "/api/agents/desk/memory/summary",
     "/api/agents/desk/slack",
-    "/api/desk/agents/desk/documents",
 ];
 
 /// A Desk hub: its local agent with no owner, the computer's owner (a
