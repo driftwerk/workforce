@@ -5,6 +5,7 @@
 use workforce_desk::open_item::{NewItem, OpenKind};
 
 use super::*;
+use crate::boss::conversation;
 use crate::boss::store::{ItemKind, PauseWhy};
 
 /// The person's conversation with the boss over `scope`.
@@ -154,6 +155,42 @@ async fn a_boss_that_leaves_its_scope_and_comes_back_has_a_conversation_and_dm_e
             "set aside, it stays so"
         );
         assert_eq!(pauses(main.id).await, Some(PauseWhy::Config));
+    })
+    .await;
+}
+
+/// A boss that leaves its scope sets main aside with its threads beside
+/// it: each thread moves with main once, never set aside on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_that_leaves_its_scope_sets_main_aside_with_its_threads_once() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let main = hub.conversation().await;
+        let thread = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+
+        hub.d
+            .change_layout(|l| l.create("acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        write_config(&hub.overseer, &conversing("group = \"acme\"\n"));
+        hub.ready().await;
+
+        let left = store.conversation(main.id).await.unwrap().unwrap();
+        assert!(conversation::set_aside(&left), "{}", left.key.scope);
+        let moved = store.conversation(thread.id).await.unwrap().unwrap();
+        assert_eq!(moved.key, left.key.child(None, "row-1"));
+        assert_eq!(
+            moved.key.scope.matches(conversation::SET_ASIDE).count(),
+            1,
+            "{}",
+            moved.key.scope
+        );
+        assert_eq!(moved.pause.map(|p| p.why), Some(PauseWhy::Config));
     })
     .await;
 }

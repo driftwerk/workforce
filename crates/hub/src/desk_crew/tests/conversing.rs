@@ -1453,6 +1453,42 @@ async fn an_answer_goes_to_no_conversation_when_two_people_have_one_with_the_bos
     .await;
 }
 
+/// A thread beside the person's conversation is no second conversation of
+/// theirs: an answer on Desk's buttons is still told to main.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_to_main_while_a_thread_runs_beside_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": "Ship the billing fix today?", "kind": "ask" }),
+            )
+            .await
+            .unwrap(),
+        );
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        b.store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            b.crew.answer_item(asked, "Yes, ship it").await.unwrap(),
+            "Answered."
+        );
+        let notices = b.notices().await;
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.dedupe.starts_with(&format!("item:{asked}:answered"))),
+            "{notices:?}"
+        );
+    })
+    .await;
+}
+
 /// The person's "go on" in their DM lifts the pause their limit put on the
 /// boss's conversation, once: the same message sent again lifts nothing.
 #[tokio::test(flavor = "multi_thread")]
