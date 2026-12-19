@@ -92,6 +92,7 @@ impl HubHands {
         };
         conversation::readied(crew, &self.bosses, &c).await?;
         crew.move_held_cards(&self.bosses, &c).await;
+        self.switched(&c).await;
         Ok(Some(c))
     }
 
@@ -114,6 +115,30 @@ impl HubHands {
             conversation::switched_off(&self.bosses, &c, left).await?;
         }
         Ok(())
+    }
+
+    /// Brings the channels of `c`, a main conversation, to what its
+    /// person's `channels` setting and their Desk say
+    /// ([`super::channels::kept`], [`super::channels::switched`]): its
+    /// boss's service and whether they are on, while it oversees.
+    async fn switched(&self, c: &Conversation) -> Option<(Arc<AgentService>, bool)> {
+        let (_, service, o) = self.boss(c)?;
+        let setting = super::updates::of(self.bosses.store.as_ref(), c, o.updates.cadence)
+            .await
+            .channels;
+        let on = match super::channels::kept(service.sessions.as_ref(), c, setting) {
+            Ok(on) => on,
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether the person's Desk shows work channels couldn't be read: they are left as they are");
+                return None;
+            }
+        };
+        if let Err(e) =
+            super::channels::switched(&self.bosses, service.sessions.as_ref(), c, on).await
+        {
+            tracing::warn!(conversation = %c.id, on, error = %format!("{e:#}"), "a boss's channels couldn't be switched as its person's setting says");
+        }
+        Some((service, on))
     }
 
     /// `c`'s boss and how it oversees, while it does.
@@ -280,11 +305,11 @@ impl Hands for HubHands {
             .is_some_and(|crew| conversation::running(&crew, c).is_some())
     }
 
-    fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {
+    fn claim(&self, c: &Conversation, slots: u32) -> Result<Option<Box<dyn Send + Sync>>> {
         let (_, service, _) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
-        claim(&service, c)
+        claim(&service, c, slots)
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {
@@ -525,9 +550,12 @@ impl Hands for HubHands {
     }
 
     async fn spread(&self, c: &Conversation) {
-        let Some((_, service, _)) = self.boss(c).filter(|_| super::channels::WORK_CHANNELS) else {
+        let Some((service, on)) = self.switched(c).await else {
             return;
         };
+        if !on {
+            return;
+        }
         if let Err(e) = super::channels::spread(&self.bosses, service.sessions.as_ref(), c).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels of a boss's work couldn't be opened");
         }
@@ -545,13 +573,14 @@ impl Hands for HubHands {
 }
 
 /// The claim on `c`'s turns, among `service`'s sessions, and for a child
-/// one of its family's slots too; `None` while another holds it, or every
+/// one of its family's `slots` too; `None` while another holds it, or every
 /// slot is taken.
 pub(crate) fn claim(
     service: &AgentService,
     c: &Conversation,
+    slots: u32,
 ) -> Result<Option<Box<dyn Send + Sync>>> {
-    claim_in(&service.sessions, c)
+    claim_in(&service.sessions, c, slots)
 }
 
 /// The slots of a family this process's turns hold. A fleet claim is its
@@ -564,6 +593,7 @@ static SLOTS_HERE: std::sync::LazyLock<Arc<std::sync::Mutex<HashSet<String>>>> =
 fn claim_in(
     sessions: &Arc<dyn SessionStore>,
     c: &Conversation,
+    slots: u32,
 ) -> Result<Option<Box<dyn Send + Sync>>> {
     let take = |key: &str| SessionTurnClaim::try_acquire(sessions, key);
     let Some(own) = take(&conversation::claim_key(c.id))? else {
@@ -572,7 +602,7 @@ fn claim_in(
     if c.child.is_none() {
         return Ok(Some(Box::new(own)));
     }
-    let slot = (0..super::channels::MAX_PARALLEL)
+    let slot = (0..slots)
         .find_map(|n| {
             let key = super::channels::slot_key(c.root(), n);
             let here = InFlightGuard::claim(&SLOTS_HERE, key.clone())?;
@@ -958,23 +988,23 @@ mod tests {
 
         let mut held: Vec<_> = children[..3]
             .iter()
-            .map(|c| claim_in(&sessions, c).unwrap().expect("a slot is free"))
+            .map(|c| claim_in(&sessions, c, 3).unwrap().expect("a slot is free"))
             .collect();
         assert!(
-            claim_in(&sessions, &children[3]).unwrap().is_none(),
+            claim_in(&sessions, &children[3], 3).unwrap().is_none(),
             "a fourth child waits, though the fleet claim is this process's own to take again"
         );
         assert!(
-            claim_in(&sessions, &family).unwrap().is_some(),
+            claim_in(&sessions, &family, 3).unwrap().is_some(),
             "main takes no slot"
         );
         assert!(
-            claim_in(&sessions, &children[4]).unwrap().is_some(),
+            claim_in(&sessions, &children[4], 3).unwrap().is_some(),
             "another family has slots of its own"
         );
         held.pop();
         assert!(
-            claim_in(&sessions, &children[3]).unwrap().is_some(),
+            claim_in(&sessions, &children[3], 3).unwrap().is_some(),
             "a freed slot is taken"
         );
     }

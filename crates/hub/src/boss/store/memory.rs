@@ -28,6 +28,75 @@ pub struct MemoryBossStore {
     failing: std::sync::atomic::AtomicUsize,
 }
 
+impl MemoryBossStore {
+    /// Hands `item` to `to` as [`BossStore::hand`] does, while `from`
+    /// acts on it when given.
+    fn handed(&self, item: Uuid, from: Option<Option<Uuid>>, to: Uuid) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let Some((root, held_by)) = rows.items.get(&item).map(|i| (i.conversation, i.held_by))
+        else {
+            return Ok(false);
+        };
+        if from.is_some_and(|from| from != held_by) {
+            return Ok(false);
+        }
+        let taker = rows.conversations.get(&to).is_some_and(|c| {
+            c.id == root
+                || c.child
+                    .as_ref()
+                    .is_some_and(|c| c.parent == root && c.state == ChannelState::Open)
+        });
+        if !taker {
+            return Ok(false);
+        }
+        let mut under = vec![item];
+        let mut at = 0;
+        while let Some(parent) = under.get(at).copied() {
+            under.extend(
+                rows.items
+                    .values()
+                    .filter(|i| i.conversation == root && i.parent == Some(parent))
+                    .map(|i| i.id),
+            );
+            at += 1;
+        }
+        let sessions: Vec<String> = under
+            .iter()
+            .filter_map(|i| match rows.items[i].holder {
+                Holder::Session(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        for i in under {
+            if let Some(i) = rows.items.get_mut(&i) {
+                i.held_by = (to != root).then_some(to);
+            }
+        }
+        let now = Utc::now();
+        for session in sessions {
+            match rows.charges.get_mut(&session) {
+                Some(charge) if charge.root != root => {}
+                Some(charge) => {
+                    charge.conversation = to;
+                    charge.since = now;
+                }
+                None => {
+                    rows.charges.insert(
+                        session.clone(),
+                        Charge {
+                            session,
+                            conversation: to,
+                            root,
+                            since: now,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 impl MemoryBossStore {
     /// Owes `conversation` `what`, as a migration owes those made before
@@ -392,64 +461,11 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {
-        let mut rows = self.rows.lock();
-        let Some(root) = rows.items.get(&item).map(|i| i.conversation) else {
-            return Ok(false);
-        };
-        let taker = rows.conversations.get(&to).is_some_and(|c| {
-            c.id == root
-                || c.child
-                    .as_ref()
-                    .is_some_and(|c| c.parent == root && c.state == ChannelState::Open)
-        });
-        if !taker {
-            return Ok(false);
-        }
-        let mut under = vec![item];
-        let mut at = 0;
-        while let Some(parent) = under.get(at).copied() {
-            under.extend(
-                rows.items
-                    .values()
-                    .filter(|i| i.conversation == root && i.parent == Some(parent))
-                    .map(|i| i.id),
-            );
-            at += 1;
-        }
-        let sessions: Vec<String> = under
-            .iter()
-            .filter_map(|i| match rows.items[i].holder {
-                Holder::Session(s) => Some(s.to_string()),
-                _ => None,
-            })
-            .collect();
-        for i in under {
-            if let Some(i) = rows.items.get_mut(&i) {
-                i.held_by = (to != root).then_some(to);
-            }
-        }
-        let now = Utc::now();
-        for session in sessions {
-            match rows.charges.get_mut(&session) {
-                Some(charge) if charge.root != root => {}
-                Some(charge) => {
-                    charge.conversation = to;
-                    charge.since = now;
-                }
-                None => {
-                    rows.charges.insert(
-                        session.clone(),
-                        Charge {
-                            session,
-                            conversation: to,
-                            root,
-                            since: now,
-                        },
-                    );
-                }
-            }
-        }
-        Ok(true)
+        self.handed(item, None, to)
+    }
+
+    async fn hand_from(&self, item: Uuid, from: Option<Uuid>, to: Uuid) -> Result<bool> {
+        self.handed(item, Some(from), to)
     }
 
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge> {

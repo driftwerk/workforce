@@ -231,6 +231,10 @@ pub struct WsQuery {
     /// that falls behind is sent `resync` and its running turn's snapshot,
     /// and kept open rather than closed.
     pub resync: Option<u8>,
+    /// `1`, with `desk`, on a person's DM, declares a Desk that shows a
+    /// boss's work channels: from then on its boss opens them for the
+    /// person's work, as their `channels` setting says.
+    pub channels: Option<u8>,
     /// The media types a `/ws` client shows, comma-separated
     /// (`image/*,application/pdf,video/*`, or `*/*`): the files agents
     /// deliver that it is sent. Images alone, inline, when omitted. See
@@ -1598,8 +1602,13 @@ async fn ws_handler(
     let declared = query.desk == Some(1)
         && (workforce_common::channels::is_desk_conversation(&anchor_channel)
             || workforce_common::channels::is_desk_boss_channel(&anchor_channel));
-    let card = declared && query.card == Some(1);
-    let resync = declared && query.resync == Some(1);
+    let shown = DeskShows {
+        card: declared && query.card == Some(1),
+        resync: declared && query.resync == Some(1),
+        channels: declared
+            && query.channels == Some(1)
+            && anchor_channel == workforce_common::channels::DESK_CHANNEL,
+    };
     let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
     let token = ws_token(&headers, query.token.as_deref());
     let (caller, slot) = match crate::socket_limits::admit(&state, "/ws", origin, &token).await {
@@ -1640,8 +1649,7 @@ async fn ws_handler(
                 rich,
                 accept,
                 declared,
-                card,
-                resync,
+                shown,
                 agent_id,
                 caller,
             )
@@ -1826,6 +1834,8 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain(deliveries.then_some(DESK_SEARCH))
         .chain(deliveries.then_some(DESK_DM_THREADS))
         .chain(deliveries.then_some(DESK_THREAD_STARTS))
+        // A boss's channels are threads of its DM, kept where they are.
+        .chain(deliveries.then_some(crate::boss::channels::FEATURE))
         .chain(deliveries.then_some(DESK_DELIVERIES))
         .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Notices.feature()))
         .chain(signals)
@@ -1841,6 +1851,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
 const DM_ALONE: &[&str] = &[
     DESK_SEARCH,
     DESK_DM_THREADS,
+    crate::boss::channels::FEATURE,
     DESK_THREAD_STARTS,
     DESK_DELETE,
     DESK_EDIT,
@@ -2607,6 +2618,16 @@ mod resync_tests {
     }
 }
 
+/// What a declared Desk connection says it shows, each with `desk`: a live
+/// turn's card, a catch-up in place (`resync`) and, on a person's DM, a
+/// boss's work channels.
+#[derive(Clone, Copy)]
+struct DeskShows {
+    card: bool,
+    resync: bool,
+    channels: bool,
+}
+
 /// Handle an authenticated WebSocket connection.
 async fn handle_ws(
     socket: WebSocket,
@@ -2615,11 +2636,15 @@ async fn handle_ws(
     rich: workforce_common::rich::RichFeatures,
     accept: workforce_gateway_client::protocol::MediaAccept,
     declared: bool,
-    card: bool,
-    resync: bool,
+    shown: DeskShows,
     agent_id: Option<String>,
     caller: WsCaller,
 ) {
+    let DeskShows {
+        card,
+        resync,
+        channels: shows_channels,
+    } = shown;
     let WsCaller {
         device_id,
         scopes: device_scopes,
@@ -2665,6 +2690,16 @@ async fn handle_ws(
     });
     if let Some(ref sid) = initial_session_id {
         *conn_session.lock().await = Some(sid.clone());
+    }
+    if let (true, Some(sid), Some(service), Some(_)) = (
+        shows_channels,
+        initial_session_id.as_deref(),
+        state.registry.get(resolved_id),
+        identity_id.as_deref(),
+    ) {
+        if let Err(e) = crate::boss::channels::shows(service.sessions.as_ref(), sid) {
+            tracing::warn!(session = sid, error = %format!("{e:#}"), "that the person's Desk shows work channels wasn't kept: their boss opens none yet");
+        }
     }
     let anchored_session_id = initial_session_id.clone();
 
@@ -16707,6 +16742,7 @@ mod session_visibility_tests {
             desk: None,
             card: None,
             resync: None,
+            channels: None,
             accept: None,
         });
         chat_handler(

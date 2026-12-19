@@ -2884,6 +2884,61 @@ mod postgres {
             .all(|[x, y]| usize::from(x.is_some()) + usize::from(y.is_some()) == 1)
     }
 
+    /// Channels switched off and on again on two replicas at once: each
+    /// channel's work comes back to main by one of them, and each channel's
+    /// pause is lifted by one, which alone tells it so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_switch_each_channel_once() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let mut channels = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                let work = a
+                    .add_item(&item(main.id, &format!("work {round}"), round as i32))
+                    .await
+                    .unwrap();
+                let child = a
+                    .ensure_child(
+                        Uuid::new_v4(),
+                        &main,
+                        Some(work.id),
+                        &format!("row-{round}"),
+                    )
+                    .await
+                    .unwrap();
+                assert!(a.hand(work.id, child.id).await.unwrap());
+                a.pause(child.id, PauseWhy::Channels, None).await.unwrap();
+                channels.push((work.id, child.id));
+            }
+            let channels = Arc::new(channels);
+            let back = raced(&a, &b, {
+                let channels = Arc::clone(&channels);
+                move |store, round| {
+                    let (work, child) = channels[round];
+                    async move {
+                        store
+                            .hand_from(work, Some(child), main.id)
+                            .await
+                            .unwrap()
+                            .then_some(())
+                    }
+                }
+            })
+            .await;
+            assert!(once_each(&back), "each comes back to main once");
+            let lifted = raced(&a, &b, {
+                let channels = Arc::clone(&channels);
+                move |store, round| {
+                    let (_, child) = channels[round];
+                    async move { store.resume(child, &[PauseWhy::Channels]).await.unwrap() }
+                }
+            })
+            .await;
+            assert!(once_each(&lifted), "each is told it is back once");
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn two_replicas_open_a_conversations_thread_once() {
         on_postgres(|a, b, _, _| async move {
