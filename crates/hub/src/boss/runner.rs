@@ -822,7 +822,9 @@ pub(crate) async fn promised(
     c: &Conversation,
     tz: Tz,
 ) -> Option<String> {
-    let made_in = c.anchor().map(|_| super::person::told_in(c, None).place);
+    let made_in = c
+        .anchor()
+        .map(|thread| super::person::told_target(Some(thread.to_string())).place);
     let lines = open_lines(store?, &c.key.agent, &c.key.person, made_in.as_ref(), tz)
         .await
         .inspect_err(|e| tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's open promises couldn't be read"))

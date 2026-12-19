@@ -118,8 +118,8 @@ async fn taker(tx: &tokio_postgres::Transaction<'_>, owner: &str, agent_id: &str
 }
 
 /// How many notifications, and of them important ones, `agent_id` sent
-/// `owner` in the hour to `at`: those the ledger counts, and every promise it
-/// made them.
+/// `owner` in the hour to `at`: every promise it made them, and those the
+/// ledger counts but a promise's ending, which its making counted.
 async fn sent(
     tx: &tokio_postgres::Transaction<'_>,
     owner: &str,
@@ -132,6 +132,8 @@ async fn sent(
                SELECT importance FROM notices \
                  WHERE owner = $1 AND agent_id = $2 AND created_at > $3 \
                    AND (held IS NULL OR held = 'quiet') \
+                   AND NOT EXISTS (SELECT 1 FROM promises p \
+                     WHERE p.owner = $1 AND p.agent_id = $2 AND p.notice_id = notices.id) \
                UNION ALL \
                SELECT importance FROM promises \
                  WHERE owner = $1 AND agent_id = $2 AND created_at > $3 \

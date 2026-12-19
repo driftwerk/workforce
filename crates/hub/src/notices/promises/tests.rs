@@ -12,6 +12,7 @@ use workforce_core::desk::Importance;
 use super::poll::{GithubRead, JobSeen, Poller, Readers, Unread};
 use super::*;
 use crate::agent_registry::AgentRegistry;
+use crate::boss::BossStore as _;
 use crate::notices::{Filter, Held, Limits, MemoryNotices, NewNotice, NoticePrefs};
 use crate::serve::testing::plain_service;
 use crate::serve::AgentService;
@@ -300,29 +301,46 @@ async fn making_a_promise_counts_toward_the_hourly_limit_and_its_ending_passes_i
             exempt,
             at: Utc::now(),
         };
-        let held = |admitted| match admitted {
-            crate::notices::Admitted::Taken(n) => n.held,
+        let taken = |admitted| match admitted {
+            crate::notices::Admitted::Taken(n) => n,
             other => panic!("not taken: {other:?}"),
         };
         assert_eq!(
-            held(
+            taken(
                 store
                     .admit(&notice("key:after", false), limits)
                     .await
                     .unwrap()
-            ),
+            )
+            .held,
             Some(Held::Limited),
             "the promises made spent the hour"
         );
+        let ending = taken(
+            store
+                .admit(&notice(&format!("key:{}", key(first.id)), true), limits)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(ending.held, None, "a promise's own ending still pops up");
+        store
+            .end_promise(first.id, PromiseState::Told, "shipped", Some(ending.id), Utc::now())
+            .await
+            .unwrap();
+        let roomier = Limits {
+            per_hour: 3,
+            ..limits
+        };
         assert_eq!(
-            held(
+            taken(
                 store
-                    .admit(&notice(&format!("key:{}", key(first.id)), true), limits)
+                    .admit(&notice("key:once", false), roomier)
                     .await
                     .unwrap()
-            ),
+            )
+            .held,
             None,
-            "a promise's own ending still pops up"
+            "a promise and its ending count once"
         );
     })
     .await;
@@ -891,34 +909,54 @@ async fn a_promise_that_reaches_them_nowhere_waits_to_be_told_again() {
 }
 
 #[tokio::test]
-async fn a_promise_whose_agent_is_gone_tells_them_once_after_a_few_passes() {
+async fn a_promise_whose_agent_is_gone_pops_up_once_through_another_agent_after_a_few_passes() {
     each_store(|store| async move {
         let hub = Hub::on(store).await;
         let p = hub.promise_as(new("gone", "Merged", prs(&[412]))).await;
-        for _ in 0..5 {
+        let unreached = hub
+            .promise_as(NewPromise {
+                owner: "bob".into(),
+                ..new("gone", "Theirs", prs(&[9]))
+            })
+            .await;
+        let bobs = || async {
+            hub.store
+                .promise("bob", unreached.id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        for pass in 0..6 {
+            hub.store
+                .again(unreached.id, bobs().await.failures, Utc::now())
+                .await
+                .unwrap();
             hub.pass_on(p.id).await;
-            assert!(hub.now(p.id).await.waiting());
+            assert_eq!(hub.now(p.id).await.waiting(), pass < 5);
         }
-        hub.pass_on(p.id).await;
         let ended = hub.now(p.id).await;
+        let why = agent_gone("gone");
         assert_eq!(
             (ended.state, ended.outcome.as_deref()),
-            (PromiseState::Failed, Some(AGENT_GONE))
+            (PromiseState::Failed, Some(why.as_str()))
         );
         hub.poller.pass().await.unwrap();
-        let [told] = hub
-            .store
-            .list(
-                OWNER,
-                &Filter {
-                    limit: 10,
-                    ..Filter::default()
-                },
-            )
-            .await
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let ledger = |owner: &'static str| {
+            let store = Arc::clone(&hub.store);
+            async move {
+                store
+                    .list(
+                        owner,
+                        &Filter {
+                            limit: 10,
+                            ..Filter::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let [told] = ledger(OWNER).await.try_into().unwrap();
         assert_eq!(Some(told.id), ended.notice_id);
         assert_eq!(
             (
@@ -926,14 +964,20 @@ async fn a_promise_whose_agent_is_gone_tells_them_once_after_a_few_passes() {
                 told.title.as_str(),
                 told.body.as_str()
             ),
-            ("gone", "I couldn't tell you: Merged", AGENT_GONE)
+            ("gone", "I couldn't tell you: Merged", why.as_str())
         );
         assert_eq!((told.importance, told.held), (Importance::Important, None));
-        assert!(told.unseen(), "it waits for them in History");
-        assert!(
-            hub.told().is_empty(),
-            "no agent's conversation to pop up in"
+        let [popped] = hub.told().try_into().unwrap();
+        assert_eq!(
+            (popped.id, popped.title.as_str()),
+            (told.id, told.title.as_str()),
+            "it pops up in their DM with an agent still here"
         );
+        let unreached = bobs().await;
+        assert_eq!(unreached.state, PromiseState::Failed);
+        let [kept] = ledger("bob").await.try_into().unwrap();
+        assert_eq!(Some(kept.id), unreached.notice_id);
+        assert!(kept.unseen(), "with no DM anywhere it waits in History");
     })
     .await;
 }
@@ -987,6 +1031,56 @@ async fn the_boss_sees_its_open_promises_a_line_each_main_all_and_a_child_its_ow
     ))
     .await
     .is_empty());
+    let main = crate::boss::store::MemoryBossStore::default()
+        .ensure(Uuid::new_v4(), &crate::boss::BossKey::main(&agent, OWNER))
+        .await
+        .unwrap();
+    let child = |anchor: &str| crate::boss::store::Conversation {
+        child: Some(crate::boss::store::Child {
+            parent: main.id,
+            item: None,
+            anchor: anchor.into(),
+            state: crate::boss::store::ChannelState::Open,
+            done_at: None,
+            archived_at: None,
+        }),
+        ..main.clone()
+    };
+    let given = |c: crate::boss::store::Conversation| {
+        let store = Arc::clone(&hub.store);
+        async move { crate::boss::runner::promised(Some(store.as_ref()), &c, chrono_tz::UTC).await }
+    };
+    let to_main = given(main.clone()).await.unwrap();
+    assert!(
+        to_main.contains(&in_main.id.to_string()) && to_main.contains(&in_child.id.to_string()),
+        "{to_main}"
+    );
+    let to_child = given(child("row-7")).await.unwrap();
+    assert!(
+        to_child.contains(&in_child.id.to_string()) && !to_child.contains(&in_main.id.to_string()),
+        "{to_child}"
+    );
+    assert_eq!(given(child("row-8")).await, None, "nothing waits: nothing said");
+    assert_eq!(
+        crate::boss::runner::promised(None, &main, chrono_tz::UTC).await,
+        None,
+        "a hub that keeps no notifications"
+    );
+}
+
+#[tokio::test]
+async fn the_boss_is_told_when_older_promises_wait_beyond_those_it_sees() {
+    let hub = Hub::memory().await;
+    let agent = hub.service.agent_id.as_str().to_string();
+    for n in 0..=MAX_WAITING {
+        let older = new(&agent, &format!("Merged {n}"), prs(&[u64::try_from(n).unwrap()]));
+        made(hub.store.make(&older, MAX_WAITING + 1, ROOMY).await.unwrap());
+    }
+    let lines = open_lines(hub.store.as_ref(), &agent, OWNER, None, chrono_tz::UTC)
+        .await
+        .unwrap();
+    assert_eq!(lines.len(), MAX_WAITING + 1);
+    assert_eq!(lines.last().map(String::as_str), Some(OLDER_WAIT));
 }
 
 #[cfg(feature = "postgres")]

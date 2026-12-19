@@ -5,14 +5,17 @@
 //! one or have no Desk. Nothing is held in a process: a replica that dies
 //! after saving loses nothing, and one that runs it twice notifies once.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use eyre::Result;
+use futures::StreamExt;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskNotification, DeskPlace, DeskTarget, DESK_CHANNEL};
 use workforce_core::desk::{Importance, NoticeOpen};
 
-use super::{held_by, key_of, Admitted, Held, NewNotice, NoticePrefs, NoticeStore};
+use super::{held_by, key_of, Admitted, Held, NewNotice, Notice, NoticePrefs, NoticeStore};
 use crate::desk_surface::Delivery;
 use crate::serve::AgentService;
 use crate::voice_announce::VoiceAnnouncer;
@@ -71,7 +74,7 @@ pub(crate) struct Reach<'a> {
 /// Takes `sending` from `agent_id` to `owner` into the ledger at `at`, held
 /// as their settings for it say, their quiet hours read in `tz` when those
 /// name no time zone: what the ledger made of it, and those settings.
-pub(crate) async fn admitted(
+async fn admitted(
     store: &dyn NoticeStore,
     owner: &str,
     agent_id: &str,
@@ -129,13 +132,7 @@ pub(crate) async fn send(
     let sent = match taken.held {
         Some(held) => Sent::Held(taken.id, held),
         None => {
-            let shown = DeskNotification {
-                id: taken.id,
-                title: taken.title,
-                body: taken.body,
-                open: taken.open,
-                importance: taken.importance,
-            };
+            let shown = shown(*taken);
             let reached = deliver(store, &reach, owner, &shown, &prefs).await;
             if !reached.anywhere() {
                 store.withdraw(owner, taken.id).await?;
@@ -149,6 +146,62 @@ pub(crate) async fn send(
     };
     super::changed(owner).await;
     Ok(sent)
+}
+
+/// Tells `owner` `sending` from `agent_id`, an agent gone from the hub, at
+/// `at`: taken into their ledger, then delivered through the first of
+/// `carriers` they have a Desk DM with. Kept even when it reaches them
+/// nowhere, so it waits for them in History: the notification in the ledger.
+pub(crate) async fn send_agentless(
+    store: &dyn NoticeStore,
+    carriers: &[Arc<AgentService>],
+    owner: &str,
+    agent_id: &str,
+    tz: Tz,
+    sending: Sending,
+    at: DateTime<Utc>,
+) -> Result<Uuid> {
+    let (admitted, prefs) = admitted(store, owner, agent_id, tz, sending, at).await?;
+    let taken = match admitted {
+        Admitted::Duplicate(id) => return Ok(id),
+        Admitted::Taken(taken) => taken,
+    };
+    let id = taken.id;
+    if taken.held.is_none() {
+        let shown = shown(*taken);
+        let reached = futures::stream::iter(
+            carriers
+                .iter()
+                .filter(|service| desk_target(service, owner).is_some()),
+        )
+        .then(|service| {
+            let reach = Reach {
+                service,
+                voice: None,
+            };
+            let shown = &shown;
+            let prefs = &prefs;
+            async move { deliver(store, &reach, owner, shown, prefs).await }
+        })
+        .any(|reached| std::future::ready(reached.anywhere()))
+        .await;
+        if !reached {
+            tracing::warn!(target: "notices", notice = %id, "a notification from a removed agent reached its person nowhere; it waits in their History");
+        }
+    }
+    super::changed(owner).await;
+    Ok(id)
+}
+
+/// `taken`, as a Desk shows it.
+fn shown(taken: Notice) -> DeskNotification {
+    DeskNotification {
+        id: taken.id,
+        title: taken.title,
+        body: taken.body,
+        open: taken.open,
+        importance: taken.importance,
+    }
 }
 
 /// Delivers `shown` to `owner` everywhere `prefs` and the turn say.

@@ -547,7 +547,7 @@ impl Poller {
 
     /// `p`, whose agent isn't on this hub: looked at again, a few times, as
     /// one replica may not have loaded it yet, then ended, its person told
-    /// once that it was, in their ledger.
+    /// once that it was through another agent, the hub's default first.
     async fn agentless(&self, p: &Promise, now: DateTime<Utc>) -> Result<()> {
         match p.failures + 1 >= MAX_FAILED_READS {
             true => {
@@ -555,7 +555,13 @@ impl Poller {
                     .agents
                     .host()
                     .map_or(chrono_tz::UTC, |host| host.config.user_timezone());
-                finish_agentless(self.store.as_ref(), p, tz, now)
+                let default = self.agents.default_id();
+                let mut carriers = self.agents.all_services();
+                carriers.sort_by_cached_key(|service| {
+                    let id = service.agent_id.as_str();
+                    (id != default, id.to_string())
+                });
+                finish_agentless(self.store.as_ref(), &carriers, p, tz, now)
                     .await
                     .map(drop)
             }

@@ -20,8 +20,8 @@ use workforce_agent::runner::with_desk;
 use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
 use workforce_core::desk::{Importance, NoticeOpen};
 
-use super::send::{admitted, send, Reach, Sending, Sent};
-use super::{changed, Admitted, NoticeStore, TITLE_MAX};
+use super::send::{send, send_agentless, Reach, Sending, Sent};
+use super::{changed, NoticeStore, TITLE_MAX};
 use crate::hosts::SchedulerHost;
 
 /// How long a promise waits when the agent doesn't say, and at most, in
@@ -511,36 +511,34 @@ pub(crate) async fn finish(
     Ok(Finished { sent, ended })
 }
 
-/// Ends `p`, whose agent is gone from the hub, as one that can't come true:
-/// with no agent to reach its person through, it is told in their ledger,
-/// which every one of their Desks lists, before it ends, so it too is never
-/// ended untold. Quiet hours are read in `tz` when its person's settings
-/// name no time zone.
+/// Ends `p`, whose agent is gone from the hub, as one that can't come true,
+/// told first through the first of `carriers` its person has a Desk DM
+/// with, else only in their ledger, so it too is never ended untold. Quiet
+/// hours are read in `tz` when its person's settings name no time zone.
 pub(crate) async fn finish_agentless(
     store: &dyn NoticeStore,
+    carriers: &[std::sync::Arc<crate::serve::AgentService>],
     p: &Promise,
     tz: chrono_tz::Tz,
     at: DateTime<Utc>,
 ) -> Result<Option<Promise>> {
-    let ending = Ending::Failed(AGENT_GONE.into());
+    let ending = Ending::Failed(agent_gone(&p.agent_id));
     let told = match ending.notice(p) {
-        Some(sending) => Some(
-            match admitted(store, &p.owner, &p.agent_id, tz, sending, at)
-                .await?
-                .0
-            {
-                Admitted::Taken(notice) => notice.id,
-                Admitted::Duplicate(id) => id,
-            },
-        ),
+        Some(sending) => {
+            Some(send_agentless(store, carriers, &p.owner, &p.agent_id, tz, sending, at).await?)
+        }
         None => None,
     };
     ended(store, None, p, &ending, told, at).await
 }
 
-/// Why a promise whose agent was removed ends.
-pub(crate) const AGENT_GONE: &str =
-    "The agent that promised it was removed from this hub, so nothing watches for it any more.";
+/// Why a promise whose agent `agent_id` was removed ends.
+pub(crate) fn agent_gone(agent_id: &str) -> String {
+    format!(
+        "{agent_id}, the agent that promised it, was removed from this hub, so nothing watches \
+         for it any more."
+    )
+}
 
 /// Ends `p` as `ending` says at `at`, told by notification `told`, and
 /// settles it: it as it ended, or `None` when something else ended it first.
@@ -581,10 +579,13 @@ pub(crate) async fn open_lines(
     tz: chrono_tz::Tz,
 ) -> Result<Vec<String>> {
     let at = |t: DateTime<Utc>| t.with_timezone(&tz).format("%a %d %b %H:%M").to_string();
-    Ok(store
-        .promises(owner, Some(agent_id), MAX_WAITING)
-        .await?
+    let read = store
+        .promises(owner, Some(agent_id), MAX_WAITING + 1)
+        .await?;
+    let more = read.iter().filter(|p| p.waiting()).count() > MAX_WAITING;
+    Ok(read
         .iter()
+        .take(MAX_WAITING)
         .filter(|p| p.waiting())
         .filter(|p| made_in.is_none_or(|place| p.target.as_ref().map(|t| &t.place) == Some(place)))
         .map(|p| {
@@ -597,8 +598,13 @@ pub(crate) async fn open_lines(
                 at(p.expires_at)
             )
         })
+        .chain(more.then(|| OLDER_WAIT.to_string()))
         .collect())
 }
+
+/// What ends the boss's list of open promises when more wait than it shows,
+/// made before at most [`MAX_WAITING`] could.
+const OLDER_WAIT: &str = "- older ones wait too: action promises lists them";
 
 /// How long promise `p` may still be told after it expired, when it can't
 /// reach the person anywhere: past it, it ends untold.

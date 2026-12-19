@@ -27,14 +27,14 @@ struct Kept {
 
 impl Kept {
     /// How many notifications, and of them important ones, `agent_id` sent
-    /// `owner` in the hour to `at`: those the ledger counts, and every
-    /// promise it made them.
+    /// `owner` in the hour to `at`: every promise it made them, and those
+    /// the ledger counts but a promise's ending, which its making counted.
     fn sent(&self, owner: &str, agent_id: &str, at: DateTime<Utc>) -> (u64, u64) {
         let since = at - LIMIT_WINDOW;
         let notices = self
             .notices
             .iter()
-            .filter(|n| n.counted())
+            .filter(|n| n.counted() && !self.promises.iter().any(|p| p.notice_id == Some(n.id)))
             .map(|n| (&n.owner, &n.agent_id, n.created_at, n.importance));
         let promises = self
             .promises
