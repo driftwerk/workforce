@@ -173,6 +173,7 @@ impl SqliteStore {
             CREATE INDEX IF NOT EXISTS idx_tasks_team ON tasks(team_id);
             CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);
             CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor);
+            CREATE INDEX IF NOT EXISTS idx_audit_actor_action ON audit_log(actor, action, id);
             CREATE INDEX IF NOT EXISTS idx_cost_timestamp ON cost_records(timestamp);
             CREATE INDEX IF NOT EXISTS idx_cost_agent ON cost_records(agent_id);
 
@@ -698,6 +699,33 @@ impl SqliteStore {
         )?;
         let rows = stmt
             .query_map(params![pattern, limit as i64], row_to_audit)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// `actor`'s entries of `action`, newest first, each with its id: at
+    /// most `limit` of them, older than the entry `before` when given.
+    pub fn audit_of(
+        &self,
+        actor: &str,
+        action: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, AuditEntry)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        let mut stmt = conn.prepare(
+            "SELECT timestamp, actor, action, resource, detail, outcome, id
+             FROM audit_log
+             WHERE actor = ?1 AND action = ?2 AND (?3 IS NULL OR id < ?3)
+             ORDER BY id DESC LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![actor, action, before, limit as i64], |row| {
+                Ok((row.get(6)?, row_to_audit(row)?))
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -5497,6 +5525,13 @@ mod tests {
     #[test]
     fn plan_readings_and_resumes_keep_the_newest() {
         crate::telemetry::conformance::plan_readings_and_resumes_keep_the_newest(
+            &SqliteStore::in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn an_actors_action_is_paged_newest_first() {
+        crate::telemetry::conformance::an_actors_action_is_paged_newest_first(
             &SqliteStore::in_memory().unwrap(),
         );
     }

@@ -928,8 +928,13 @@ impl CrewHub {
             Some(_) => "Told the person, in their thread.",
             None => "Told the person.",
         };
-        if matches!(kind, Some(EventKind::Problem | EventKind::Finished)) {
-            let key = format!("{}:{kind:?}", c.latest_turn());
+        let weighty = match kind {
+            Some(EventKind::Problem) => Some("problem"),
+            Some(EventKind::Finished) => Some("finished"),
+            _ => None,
+        };
+        if let Some(of) = weighty {
+            let key = format!("{}:{of}", c.latest_turn());
             if let Err(e) = crate::boss::channels::tell_main(
                 bosses,
                 c,

@@ -209,6 +209,7 @@ impl BossNotices for DeskNotices {
 }
 
 /// A conversation boss and its conversation with the person.
+#[derive(Clone)]
 struct Listener {
     agent: String,
     oversight: Oversight,

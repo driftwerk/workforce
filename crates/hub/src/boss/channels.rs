@@ -11,6 +11,7 @@ use workforce_common::oversight::Oversight;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 use workforce_core::text_enum;
 
+use super::notices::quoted_own;
 use super::store::{
     BossStore, ChannelState, Child, Conversation, Holder, NewNotice, NoticeKind, WorkItem,
 };
@@ -30,8 +31,8 @@ pub(crate) fn ask_key(item: Uuid) -> String {
 }
 
 /// Keeps that `c` asked the person `question`, the Desk item `item`, when
-/// it is a child, and tells main: an answer to one of main's needs nothing
-/// kept.
+/// it is a child, and tells main when it is a channel: an answer to one of
+/// main's needs nothing kept.
 pub(crate) async fn asked(
     bosses: &Bosses,
     c: &Conversation,
@@ -40,14 +41,16 @@ pub(crate) async fn asked(
 ) -> Result<()> {
     if c.child.is_some() {
         bosses.store.charge(&ask_key(item), c.id, c.root()).await?;
-        tell_main(bosses, c, Event::Needs, &item.to_string(), question).await?;
+        if let Err(e) = tell_main(bosses, c, Event::Needs, &item.to_string(), question).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main wasn't told what its channel asked the person");
+        }
     }
     Ok(())
 }
 
 /// The conversation of `main`'s family that acts on the first of `abouts`
 /// one of it acts on: a session or ask charged to it, or a work item it
-/// holds. `main` when none is.
+/// holds, while it is open. `main` when none is.
 pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
     for &about in abouts {
         let acting = match about.split_once(':') {
@@ -66,10 +69,22 @@ pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]
             _ => None,
         };
         if let Some(acting) = acting {
-            return Ok(acting);
+            if open_child(store, main, acting).await? {
+                return Ok(acting);
+            }
         }
     }
     Ok(main)
+}
+
+/// Whether `id` is a child of `main`'s that is open: one done or archived
+/// has its notices go to main.
+async fn open_child(store: &dyn BossStore, main: Uuid, id: Uuid) -> Result<bool> {
+    Ok(store
+        .conversation(id)
+        .await?
+        .and_then(|c| c.child)
+        .is_some_and(|c| c.parent == main && c.state == ChannelState::Open))
 }
 
 /// The conversation of `main`'s family `key` is charged to.
@@ -134,7 +149,7 @@ pub(crate) async fn open(
         said(sessions, main.id, None, SeedScope::Main)?,
     ];
     begun(bosses, &child, brief).await?;
-    tell_main(bosses, &child, Event::Opened, "", "").await?;
+    tell_main(bosses, &child, Event::Opened, &item.id.to_string(), "").await?;
     Ok(child)
 }
 
@@ -238,11 +253,13 @@ text_enum!(Event {
     Says => "tell_main",
 });
 
-/// What a child tells main of itself: that it opened for a piece of work,
-/// asked the person something only they can decide, told them of a problem
-/// or of work finished, closed its work, keeps failing, or says something
-/// with `crew.channel tell`. Only what main must act on wakes it; the rest
-/// waits for its next round, beside the Channels block ([`index`]).
+/// What a channel tells main of itself: that it opened for a piece of
+/// work, asked the person something only they can decide, told them of a
+/// problem or of work finished, closed its work, keeps failing, or says
+/// something with `crew.channel tell`. What main must act on wakes it at
+/// once and matters in its turn; an opening is routine, given it in its next
+/// turn, which the sweep starts if nothing sooner does. The Channels block
+/// ([`index`]) lists every child each round.
 impl Event {
     /// What main is told of it, the channel being `name`, with what of
     /// `text` it shows: all it told main, else the first line.
@@ -261,7 +278,7 @@ impl Event {
             Self::Says => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
-        let quoted = crate::boss::notices::quoted_own(&shown, name);
+        let quoted = quoted_own(&shown, name);
         format!("{name}, beside you, {says}: {quoted}")
     }
 
@@ -286,8 +303,8 @@ pub(crate) fn weight(dedupe: &str) -> Weight {
 }
 
 /// Tells `child`'s main `event`, once for `key`, with what of `text` it
-/// shows; main is woken for it when it is important, and else reads it in
-/// its next round.
+/// shows, when `child` is a channel, woken for it when it is important. A
+/// thread, the person's own place, tells main nothing.
 pub(crate) async fn tell_main(
     bosses: &Bosses,
     child: &Conversation,
@@ -295,11 +312,11 @@ pub(crate) async fn tell_main(
     key: &str,
     text: &str,
 ) -> Result<()> {
-    if child.child.is_none() {
+    if child.child.as_ref().is_none_or(|c| c.item.is_none()) {
         return Ok(());
     }
     let store = bosses.store.as_ref();
-    let name = name_of(store, child.id).await?;
+    let name = named(store, child).await?;
     let notice = NewNotice {
         conversation: child.root(),
         kind: NoticeKind::Channel,
@@ -315,8 +332,9 @@ pub(crate) async fn tell_main(
     Ok(())
 }
 
-/// Marks done each open channel of `c`'s whose work is closed: `c`'s own
-/// when it is one, main told; else each of `c`'s, closed by main itself.
+/// Marks done each open channel of `c`'s whose work is closed, its work
+/// and sessions handed back to main: `c`'s own when it is one, main told;
+/// else each of `c`'s, closed by main itself.
 pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
     let store = bosses.store.as_ref();
     let family = match c.child {
@@ -335,6 +353,7 @@ pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
         let Some(closed) = store.item(*item).await?.filter(|i| !i.state.is_open()) else {
             continue;
         };
+        store.hand(*item, child.root()).await?;
         store
             .set_channel_state(child.id, ChannelState::Done)
             .await?;
@@ -385,7 +404,7 @@ pub(crate) async fn listed(
         };
         lines.push(format!(
             "- {} (channel {}{work}): {stands}",
-            name_of(store, c.id).await?,
+            named(store, c).await?,
             c.id
         ));
     }
@@ -400,11 +419,18 @@ pub(crate) async fn listed(
 /// How a boss names the conversation `id` of its family: main, a channel
 /// by its work's title, or a thread.
 pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
-    let item = match store.conversation(id).await?.and_then(|c| c.child) {
-        None => return Ok("main".into()),
-        Some(child) => child.item,
+    match store.conversation(id).await? {
+        Some(c) => named(store, &c).await,
+        None => Ok("main".into()),
+    }
+}
+
+/// [`name_of`] the conversation `c`.
+async fn named(store: &dyn BossStore, c: &Conversation) -> Result<String> {
+    let Some(child) = &c.child else {
+        return Ok("main".into());
     };
-    Ok(match item {
+    Ok(match child.item {
         Some(item) => store
             .item(item)
             .await?
