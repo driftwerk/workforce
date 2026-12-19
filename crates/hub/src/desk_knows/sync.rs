@@ -167,6 +167,18 @@ fn origin(url: &str) -> Option<String> {
     Some(u.origin().ascii_serialization())
 }
 
+/// Why there is nowhere to send `agent`'s share: this hub's own agent
+/// doesn't take Desk work now, or one elsewhere has no link it can be sent
+/// with.
+fn unreached(agent: &str) -> Failed {
+    match agent.split_once('/') {
+        Some((workforce_desk::rooms::LOCAL_HUB, _)) => {
+            Failed::Refused("this agent doesn't take Desk work now".into())
+        }
+        _ => Failed::Unlinked("Desk has no link to this agent it can send with".into()),
+    }
+}
+
 /// Where an agent's copies go.
 enum Target {
     Local(Owner),
@@ -187,9 +199,12 @@ enum Handled {
 pub(crate) enum Failed {
     /// Try again after the back-off.
     Retry(String),
-    /// Refused as it stands (sharing off there, the agent declines, the
-    /// token gone): try again only after the longest back-off.
+    /// Refused as it stands (sharing off there, the agent declines): try
+    /// again only after the longest back-off.
     Refused(String),
+    /// No link, or its token ended there: only a fresh link from the
+    /// person's own Desk lets it go again. Tried after the longest back-off.
+    Unlinked(String),
     /// What was sent was refused as it is (400, 413): sent again it would
     /// be again.
     Rejected(String),
@@ -198,10 +213,27 @@ pub(crate) enum Failed {
 impl Failed {
     fn words(&self) -> &str {
         match self {
-            Self::Retry(w) | Self::Refused(w) | Self::Rejected(w) => w,
+            Self::Retry(w) | Self::Refused(w) | Self::Unlinked(w) | Self::Rejected(w) => w,
         }
     }
+
+    /// Whether it is tried again only after the longest back-off.
+    fn refused(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Unlinked(_))
+    }
 }
+
+/// What became of an agent's share in a pass that didn't fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Went {
+    /// Everything due went, or nothing was due.
+    Done,
+    /// Not tried: its back-off, or the minute's limit, holds.
+    Waiting,
+}
+
+/// The most of an agent's hub's words on a share that can't go kept.
+const WHY_CHARS: usize = 300;
 
 /// What was sent to one agent lately, for its limits.
 #[derive(Default)]
@@ -366,9 +398,8 @@ impl KnowsSync {
             }
         };
         for kept in &rules {
-            if let Err(e) = self.send(&kept.agent, &kept.rule).await {
-                tracing::debug!(agent = %kept.agent, error = %e.words(), "an agent's share is waiting");
-            }
+            let went = self.send(&kept.agent, &kept.rule).await;
+            self.kept_went(&kept.agent, went).await;
         }
         // A machine's Desk has no boss of the person's: it takes nothing.
         if self.desk.on_machine() {
@@ -378,6 +409,36 @@ impl KnowsSync {
             self.handing(&kept.agent, self.take(&kept.agent)).await;
         }
         self.says().await;
+    }
+
+    /// Keeps whether `agent`'s share can go, for "What they see": each
+    /// change is warned of once, on whichever hub passes first.
+    async fn kept_went(&self, agent: &str, went: Result<Went, Failed>) {
+        match went {
+            Ok(Went::Waiting) => {}
+            Ok(Went::Done) => match self.desk.knows_unstick(agent).await {
+                Ok(true) => tracing::info!(agent = %agent, "an agent's share goes again"),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(agent = %agent, error = %e, "that an agent's share goes again wasn't kept");
+                }
+            },
+            Err(failed) => {
+                let why: String = failed.words().chars().take(WHY_CHARS).collect();
+                let relink = matches!(failed, Failed::Unlinked(_));
+                match self.desk.knows_stick(agent, &why, relink, Utc::now()).await {
+                    Ok(true) => {
+                        tracing::warn!(agent = %agent, why = %why, relink, "an agent's share can't go");
+                    }
+                    Ok(false) => {
+                        tracing::debug!(agent = %agent, why = %why, "an agent's share is still waiting");
+                    }
+                    Err(e) => {
+                        tracing::warn!(agent = %agent, why = %why, error = %e, "an agent's share can't go, and that wasn't kept");
+                    }
+                }
+            }
+        }
     }
 
     /// Whether `what` was done for `agent`, unless its handing waits out a
@@ -407,7 +468,7 @@ impl KnowsSync {
                     .lock()
                     .entry(agent.to_string())
                     .or_default()
-                    .failed(now, matches!(e, Failed::Refused(_)));
+                    .failed(now, e.refused());
                 Handled::Failed
             }
         }
@@ -717,10 +778,10 @@ impl KnowsSync {
 
     /// Sends `agent` what `rule` covers that it doesn't hold yet, a batch at
     /// a time, within its limits.
-    async fn send(&self, agent: &str, rule: &workforce_desk::knows::Rule) -> Result<(), Failed> {
+    async fn send(&self, agent: &str, rule: &workforce_desk::knows::Rule) -> Result<Went, Failed> {
         let now = Instant::now();
         if self.spent.lock().get(agent).is_some_and(|s| s.waiting(now)) {
-            return Ok(());
+            return Ok(Went::Waiting);
         }
         // The day's bytes are Postgres's, not this run's: a restart gives
         // no agent a fresh day.
@@ -737,11 +798,19 @@ impl KnowsSync {
                 usize::try_from(day_bytes).unwrap_or(usize::MAX),
             )
         };
-        if items == 0 || bytes == 0 {
-            return Ok(());
+        if bytes == 0 {
+            return Err(Failed::Retry(format!(
+                "today's limit of {} MB is reached",
+                self.limits.send_mb_per_day
+            )));
         }
-        let Some(target) = self.target(agent, false) else {
-            return Ok(());
+        if items == 0 {
+            return Ok(Went::Waiting);
+        }
+        let target = match self.target(agent, false) {
+            Some(target) => target,
+            None if rule.shares_nothing() => return Ok(Went::Done),
+            None => return Err(unreached(agent)),
         };
         let home = std::env::var("HOME").ok();
         let pending = self
@@ -766,7 +835,7 @@ impl KnowsSync {
         let told =
             digest.is_none() || self.spent.lock().get(agent).and_then(|s| s.digest) == digest;
         if pending.is_empty() && told {
-            return Ok(());
+            return Ok(Went::Done);
         }
         let mut size: usize = pending.iter().map(Outgoing::bytes).sum();
         let mut landed = self.push(&target, &pending, digest).await;
@@ -828,7 +897,7 @@ impl KnowsSync {
                     if count > 0 {
                         s.sent.push_back((now, count, size));
                     }
-                    s.failed(now, matches!(e, Failed::Refused(_)))
+                    s.failed(now, e.refused())
                 }
             }
         }
@@ -856,7 +925,7 @@ impl KnowsSync {
         }
         landed?;
         tracing::info!(target: "sentinel.audit", agent = %agent, items = count, bytes = size, "Desk shared work with an agent");
-        Ok(())
+        Ok(Went::Done)
     }
 
     async fn push(
@@ -956,10 +1025,9 @@ impl KnowsSync {
             StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
         ) {
             Err((Some(status), Failed::Rejected(words)))
-        } else if matches!(
-            status,
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-        ) {
+        } else if status == StatusCode::UNAUTHORIZED {
+            Err((Some(status), Failed::Unlinked(words)))
+        } else if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
             Err((Some(status), Failed::Refused(words)))
         } else {
             Err((Some(status), Failed::Retry(words)))
@@ -1395,6 +1463,10 @@ pub fn install(
     let routes = router(Arc::clone(&sync));
     (sync, routes)
 }
+
+#[cfg(test)]
+#[path = "sync_stuck_tests.rs"]
+mod stuck_tests;
 
 #[cfg(test)]
 mod tests {
