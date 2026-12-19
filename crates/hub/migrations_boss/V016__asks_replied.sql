@@ -9,5 +9,5 @@ WHERE w.replied_at IS NULL AND w.source LIKE 'asked:%' AND w.state NOT IN ('done
 AND NOT EXISTS (
     SELECT 1 FROM inbox n JOIN conversations k ON k.id = n.conversation
     WHERE (k.id = w.conversation OR k.parent = w.conversation)
-    AND n.kind = 'person' AND n.dedupe = substr(w.source, 7) AND n.state <> 'done'
+    AND n.kind = 'person' AND w.source = 'asked:' || n.dedupe AND n.state <> 'done'
 );
