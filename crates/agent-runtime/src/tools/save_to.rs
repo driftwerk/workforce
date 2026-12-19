@@ -462,6 +462,10 @@ impl<T: Tool> Tool for SavesOutput<T> {
         self.inner.approval_requirement_for(input)
     }
 
+    fn approval_requirement_kind(&self, input: &Value) -> crate::tools::Requirement {
+        self.inner.approval_requirement_kind(input)
+    }
+
     fn approval_notice(&self) -> Option<String> {
         self.inner.approval_notice()
     }

@@ -3821,6 +3821,7 @@ rules:
                 interactive: false,
                 self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
                 compile_gate: None,
+                follow_through: None,
             };
 
             let runner =
@@ -5002,7 +5003,22 @@ rules:
                             Arc::clone(&pending_store),
                             default_ttl,
                         );
-                        router = router.with_team_store(id_store.clone().as_team_store());
+                        router = router
+                            .with_team_store(id_store.clone().as_team_store())
+                            .with_ask_ttl(std::time::Duration::from_secs(
+                                wf_config.sentinel.ask_ttl_minutes.saturating_mul(60),
+                            ))
+                            .with_owners({
+                                let registry = Arc::downgrade(&registry);
+                                Arc::new(move |agent: &str| {
+                                    match registry.upgrade()?.get(agent)?.effective_owner() {
+                                        (owner, workforce_common::settings::OwnerType::User) => {
+                                            owner
+                                        }
+                                        (_, workforce_common::settings::OwnerType::Team) => None,
+                                    }
+                                })
+                            });
                         let router: Arc<dyn workforce_agent::runner::ApprovalRouter> =
                             Arc::new(router);
                         for service in registry.all_services() {
@@ -5251,6 +5267,7 @@ rules:
             let external_skills =
                 workforce_hub::external_skills::ExternalSkills::shared(&skills_dir);
             let pictures = workforce_hub::pictures::open(&wf_config).await;
+            let notices = workforce_hub::notices::install(&wf_config).await;
             let boss = workforce_hub::boss::store::open(&wf_config)
                 .await
                 .inspect_err(|e| {
@@ -5367,6 +5384,7 @@ rules:
                         artifacts: gateway_state.artifact_store.clone(),
                         pictures,
                         desk_activity: workforce_hub::desk_browser::lifecycle_activity(&wf_config),
+                        notices,
                         external_skills: Arc::clone(&gateway_state.external_skills),
                         data_dir: std::path::PathBuf::from(&wf_config.hub.data_dir),
                         runs: workforce_hub::identity_lifecycle::Runs::until(

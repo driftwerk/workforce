@@ -541,6 +541,13 @@ impl Tool for SessionsOnly {
         self.inner.approval_requirement_for(input)
     }
 
+    fn approval_requirement_kind(
+        &self,
+        input: &serde_json::Value,
+    ) -> workforce_agent::tools::Requirement {
+        self.inner.approval_requirement_kind(input)
+    }
+
     fn approval_notice(&self) -> Option<String> {
         self.inner.approval_notice()
     }

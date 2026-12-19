@@ -928,6 +928,13 @@ pub(crate) mod tests {
             );
             for held in ["http.request", "messaging.send", "web.fetch"] {
                 assert!(asks(held), "{held}");
+                assert!(
+                    turn.registry.get(held).is_some_and(|t| matches!(
+                        t.approval_requirement_kind(&serde_json::json!({})),
+                        workforce_agent::tools::Requirement::Never(_)
+                    )),
+                    "{held} is held from an agent that acts on its own too"
+                );
             }
             assert!(
                 !turn.registry.has("crew.overview"),

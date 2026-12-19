@@ -1144,7 +1144,14 @@ pub(crate) async fn overseeing_conversing(
     oversight: &str,
     store: Arc<dyn crate::boss::BossStore>,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
-    overseeing_conversing_on(dir, desk(pool, dir).await, oversight, store).await
+    overseeing_conversing_on(
+        dir,
+        desk(pool, dir).await,
+        oversight,
+        store,
+        CancellationToken::new(),
+    )
+    .await
 }
 
 /// [`overseeing_conversing`] over the desk `d`.
@@ -1153,6 +1160,7 @@ pub(crate) async fn overseeing_conversing_on(
     d: Desk,
     oversight: &str,
     store: Arc<dyn crate::boss::BossStore>,
+    stop: CancellationToken,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let (overseer, llm) = agent(dir, "desk", "ok").await;
     write_config(&overseer, oversight);
@@ -1160,7 +1168,7 @@ pub(crate) async fn overseeing_conversing_on(
         std::slice::from_ref(&overseer),
         Some(crate::boss::Bosses::local(store)),
     );
-    let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+    let crew = CrewHub::start(state, d.clone(), FAST, stop);
     crew.tooled(&overseer).await;
     (overseer, crew, d, llm)
 }
@@ -1970,8 +1978,8 @@ impl workforce_agent::tools::Tool for Deletes {
 
 /// A turn the crew runs in an agent's DM answers to that DM, though no one
 /// typed it: messaging goes to Desk by default, a post anywhere else waits
-/// on the person (and so is refused, as no one is there to answer), and the
-/// prompt is read at paired trust.
+/// on the person of an agent that asks first (and so is refused, as no one
+/// is there to answer), and the prompt is read at paired trust.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crew_turn_answers_to_its_dm_and_does_not_post_elsewhere_unasked() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -1988,6 +1996,7 @@ async fn a_crew_turn_answers_to_its_dm_and_does_not_post_elsewhere_unasked() {
             ],
         )
         .await;
+        crate::sentinel_asks::asks_first(&scout);
         let seen = Arc::new(parking_lot::Mutex::new(None));
         let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         scout.tools.register(Arc::new(Where(Arc::clone(&seen))));

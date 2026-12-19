@@ -528,6 +528,7 @@ fn delivered(kind: DeliveryKind) -> &'static str {
         DeliveryKind::Update => "sent an update",
         DeliveryKind::Away => "caught you up",
         DeliveryKind::Monitor => "told you what a monitor saw",
+        DeliveryKind::Notification => "notified you",
         DeliveryKind::Notice | DeliveryKind::Other => "sent a note",
     }
 }
@@ -639,7 +640,7 @@ fn delivery_name(kind: Option<DeliveryKind>) -> Result<Option<String>> {
 /// answers is yours when nobody handed it on (hop 0). A copy posted from a
 /// thread is none of these.
 pub(crate) const FOR_YOU: &str = "(author = 'desk' OR (author <> 'you' AND copy_of IS NULL AND ( \
-     COALESCE(delivery IN ('reminder', 'job', 'workflow', 'check_in', 'approval', 'file', 'resumed'), false) \
+     COALESCE(delivery IN ('reminder', 'job', 'workflow', 'check_in', 'approval', 'file', 'resumed', 'notification'), false) \
      OR (delivery IS NULL AND CASE \
        WHEN in_reply_to IS NOT NULL THEN EXISTS (SELECT 1 FROM room_messages q \
          WHERE q.id = room_messages.in_reply_to AND q.author = 'you') \

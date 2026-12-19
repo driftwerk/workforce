@@ -3787,6 +3787,31 @@ pub struct ToolsConfig {
     pub compile_gate: CompileGateConfig,
     #[serde(default)]
     pub refactor: RefactorConfig,
+    #[serde(default)]
+    pub follow_through: FollowThroughConfig,
+}
+
+/// `[tools.follow_through]`: an answer that reports what was asked as not yet
+/// done (built but not installed, saved but not scheduled), naming no
+/// blocker only a person can clear, goes back to the agent for one more
+/// round to carry it through or name that blocker. On by default;
+/// `enabled = false` turns it off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowThroughConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The model the check runs on; `None` is the agent's light model.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+impl Default for FollowThroughConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: None,
+        }
+    }
 }
 
 /// `[embeddings]`: the model memories and queries are embedded with.
@@ -9865,6 +9890,7 @@ impl RemoteMcpConfig {
         "playbook",
         "scheduler",
         "reminder",
+        "notify",
         "wasm_skill.*",
         "vault.*",
         "secret.list",
@@ -16196,6 +16222,18 @@ region = "eu-west-2"
 
         let off: ToolsConfig = toml::from_str("[refactor]\nmode = \"off\"\n").unwrap();
         assert_eq!(off.refactor.for_agent(agent.refactor()), None);
+    }
+
+    #[test]
+    fn follow_through_is_on_unless_the_install_turns_it_off() {
+        assert!(WorkforceConfig::default().tools.follow_through.enabled);
+        let unset: ToolsConfig = toml::from_str("").unwrap();
+        assert_eq!(unset.follow_through, FollowThroughConfig::default());
+        let off: ToolsConfig = toml::from_str("[follow_through]\nenabled = false\n").unwrap();
+        assert!(!off.follow_through.enabled);
+        let tuned: ToolsConfig = toml::from_str("[follow_through]\nmodel = \"cheap\"\n").unwrap();
+        assert!(tuned.follow_through.enabled);
+        assert_eq!(tuned.follow_through.model.as_deref(), Some("cheap"));
     }
 
     #[test]

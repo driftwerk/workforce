@@ -465,7 +465,7 @@ impl Limits {
             let crossed = crossing(c.id, held, now, tz);
             if self.store.record(&crossed).await?.is_some() {
                 let watches = self.store.watches(c.id).await?.len();
-                let items = self.store.items(c.root(), true).await?;
+                let items = super::work::held(self.store.as_ref(), c).await?;
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
                 let what = held.until.timestamp().to_string();
                 self.ask_go_on(c, card_key(c.id, &what), text.clone()).await;

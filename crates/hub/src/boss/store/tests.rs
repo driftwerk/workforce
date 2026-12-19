@@ -2349,6 +2349,7 @@ pub(super) async fn charges(store: &dyn BossStore) {
         })
         .await
         .unwrap();
+    let other_goal = store.add_item(&item(main.id, "Invoices", 3)).await.unwrap();
     let channel = store
         .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-1")
         .await
@@ -2429,6 +2430,18 @@ pub(super) async fn charges(store: &dyn BossStore) {
         .await
         .unwrap();
     assert_eq!(ask.held_by, Some(channel.id), "added where it is acted on");
+    let under_main = store
+        .add_item(&WorkItem {
+            parent: Some(other_goal.id),
+            held_by: Some(channel.id),
+            ..item(main.id, "Under main's", 4)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        under_main.held_by, None,
+        "work under another is acted on where its parent is"
+    );
 
     let due_at = Utc::now() - chrono::Duration::minutes(1);
     let due = store

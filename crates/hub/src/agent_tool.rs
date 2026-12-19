@@ -16,9 +16,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tracing::info;
 
-use workforce_agent::tools::{Tool, ToolResult};
+use workforce_agent::tools::{Requirement, Tool, ToolResult};
 use workforce_common::locking::LockManager;
 use workforce_common::settings::{AgentConfig, WorkforceConfig};
+use workforce_core::never::WithoutYou;
 
 use crate::hosts::NotServing;
 
@@ -766,6 +767,10 @@ impl Tool for AgentRenameTool {
              approves it"
                 .to_string(),
         )
+    }
+
+    fn approval_requirement_kind(&self, _input: &serde_json::Value) -> Requirement {
+        Requirement::Never(WithoutYou::OwnSecurity)
     }
 
     fn approval_summary(&self, input: &serde_json::Value) -> Option<String> {
