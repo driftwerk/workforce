@@ -772,7 +772,7 @@ impl TurnChain {
 
     async fn run_routes(&self, service: &AgentService, turn: TurnRun<'_>) -> Result<ChainOutcome> {
         if self.runner_only() {
-            let interactive = turn.config.interactive;
+            let interactive = turn.config.at_cap.is_interactive();
             let cancelled = turn.cancel.clone();
             let progress = turn.progress.clone();
             let runner = crate::turn_loop::runner_on(
@@ -821,7 +821,7 @@ impl TurnChain {
             oversight,
             continuity,
         } = turn;
-        let interactive = config.interactive;
+        let interactive = config.at_cap.is_interactive();
         let cancel = cancel.unwrap_or_default();
         let seeds =
             crate::turn_loop::runner_on(service, Arc::clone(&service.llm), config.clone(), &tools)

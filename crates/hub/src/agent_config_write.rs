@@ -131,6 +131,11 @@ async fn save_over(
             crate::desk_crew::keep_closed(service).await;
         }
         crate::desk_crew::config_saved(service);
+        let asks =
+            |b: &str| workforce_common::sentinel_asks::of_config(b, service.config.sentinel.asks);
+        if asks(was.as_deref().unwrap_or_default()) != asks(body) {
+            crate::desk_crew::asks_changed(service);
+        }
     }
     #[cfg(not(feature = "postgres"))]
     let _ = was;

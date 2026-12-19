@@ -1,5 +1,6 @@
 pub mod artifacts;
 pub mod attachments;
+pub mod carry_on;
 pub mod chat;
 pub mod compaction;
 pub mod compile_gate;

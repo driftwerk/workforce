@@ -415,6 +415,19 @@ pub(crate) fn own_config(workspace: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Reaches Postgres from synchronous code on the hub's multi-thread
+/// runtime, or says why it can't.
+pub(crate) fn block_on<T>(
+    fut: impl std::future::Future<Output = eyre::Result<T>>,
+) -> eyre::Result<T> {
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| eyre::eyre!("no runtime to reach the store"))?;
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        eyre::bail!("the store is reached from the hub's multi-thread runtime only");
+    }
+    tokio::task::block_in_place(|| handle.block_on(fut))
+}
+
 impl HubComputerGate {
     pub fn for_agent(
         computer: Computer,
@@ -478,19 +491,6 @@ impl HubComputerGate {
             own_work: on_its_own_turn(),
             acts_on_its_own: workforce_agent::runner::acting_on_its_own(),
         }
-    }
-
-    /// Reaches Postgres from the synchronous gate, or says why it can't.
-    fn block_on<T>(
-        &self,
-        fut: impl std::future::Future<Output = eyre::Result<T>>,
-    ) -> eyre::Result<T> {
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| eyre::eyre!("no runtime to reach Desk's store"))?;
-        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-            eyre::bail!("Desk's store is reached from the hub's multi-thread runtime only");
-        }
-        tokio::task::block_in_place(|| handle.block_on(fut))
     }
 
     /// The answers and facts the card for `effect` shows, given its verdict.
@@ -872,15 +872,14 @@ impl ComputerGate for HubComputerGate {
             if !on_its_own_turn() {
                 eyre::bail!("only the person whose Desk this is lets an agent work on its own");
             }
-            return self
-                .block_on(self.computer.store().set_on_its_own(
-                    &self.policy.hub,
-                    &self.policy.agent,
-                    kind,
-                    scope,
-                    Some(workforce_core::computer::Level::Anywhere),
-                ))
-                .map(|_| ());
+            return block_on(self.computer.store().set_on_its_own(
+                &self.policy.hub,
+                &self.policy.agent,
+                kind,
+                scope,
+                Some(workforce_core::computer::Level::Anywhere),
+            ))
+            .map(|_| ());
         }
         // The folder kept is the one the card showed, never found again.
         let shown_folder = match &decision.verdict {
@@ -962,7 +961,7 @@ impl ComputerGate for HubComputerGate {
                 run: None,
                 run_name: None,
             };
-            self.block_on(self.computer.store().add_grant(&grant))?;
+            block_on(self.computer.store().add_grant(&grant))?;
         }
         // Allowing the Chrome to open a site allows that site too: one
         // question, not two, for the first page.
@@ -981,7 +980,7 @@ impl ComputerGate for HubComputerGate {
                     run: None,
                     run_name: None,
                 };
-                self.block_on(self.computer.store().add_grant(&grant))?;
+                block_on(self.computer.store().add_grant(&grant))?;
             }
         }
         Ok(())

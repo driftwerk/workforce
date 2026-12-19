@@ -22,6 +22,7 @@ use workforce_common::session::{estimate_tokens, Session, SessionAttachment, Tur
 use workforce_common::subscription::{is_automated_source, Origin};
 use workforce_common::text::truncate_with_ellipsis;
 
+pub(crate) mod carry_on;
 pub(crate) mod citations;
 pub(crate) mod extraction;
 pub(crate) mod grounding;
@@ -55,8 +56,8 @@ pub(crate) use recall::{
 pub(crate) use records::carry_turn;
 pub(crate) use records::{
     add_redacted_assistant_message, begin_turn_record, observe_replay_prefix,
-    observe_system_prefix, origin_default_max_rounds, record_task_telemetry_from_result,
-    resolve_max_rounds, settle_served, with_cancel_opt,
+    observe_system_prefix, record_task_telemetry_from_result, settle_served, with_cancel_opt,
+    RoundCap,
 };
 pub(crate) use worker::{
     curation_tool_patterns, worker_reads, CURATOR_EVICTION_INTERVAL, WORKER_MAX_ROUNDS,
@@ -2848,30 +2849,25 @@ async fn light_check(
     }
 }
 
-/// The follow-through check `[tools.follow_through]` gives a turn `user`
-/// takes on `message` in `session`: only one a person asked for
-/// ([`crate::desk_floor::asked_by_person`]), never a heartbeat, schedule,
-/// check-in or resumed turn, nor a boss conversation's, whose answers report
-/// on work others are still doing. `None` when it is off.
+/// The follow-through check `[tools.follow_through]` gives a turn on a
+/// person's `request` ([`carry_on::request`]): one they asked, or a pass or
+/// resume carrying it on; never a heartbeat, schedule, check-in nor a boss
+/// conversation's, whose answers report on work others are still doing.
+/// `None` when it is off.
 pub(crate) fn follow_through(
     service: &AgentService,
     user: &str,
-    message: &str,
-    desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    request: Option<&carry_on::Carrying>,
     session: &Session,
 ) -> Option<Arc<dyn workforce_agent::follow_through::FollowThrough>> {
     let config = &service.config.tools.follow_through;
-    let asked = crate::desk_floor::asked_by_person(desk, user, message)
-        && !session.is_boss_conversation()
-        && !session.claims_desk_boss();
-    (config.enabled && asked).then(|| {
-        let origin = Origin::of_session_turn(user, session, session.is_voice_turn());
+    (config.enabled && request.is_some()).then(|| {
         Arc::new(LeftUndone {
             llm: Arc::clone(&service.llm),
             costs: Arc::clone(&service.cost_tracker),
             agent: service.agent_id.as_str().to_string(),
             model: config.model.clone().or_else(|| light_model(service)),
-            origin,
+            origin: Origin::of_session_turn(user, session, session.is_voice_turn()),
         }) as Arc<dyn workforce_agent::follow_through::FollowThrough>
     })
 }
@@ -2891,12 +2887,12 @@ struct LeftUndone {
 
 #[async_trait::async_trait]
 impl workforce_agent::follow_through::FollowThrough for LeftUndone {
-    async fn left_undone(
+    async fn judge(
         &self,
         request: &[String],
         answer: &str,
         staged: &[String],
-    ) -> Option<String> {
+    ) -> Option<workforce_agent::follow_through::Judged> {
         let reply = light_check(
             self.llm.as_ref(),
             &self.costs,
@@ -2912,7 +2908,7 @@ impl workforce_agent::follow_through::FollowThrough for LeftUndone {
             },
         )
         .await?;
-        crate::commitments::parse_left_undone(&reply)
+        crate::commitments::parse_judged(&reply)
     }
 }
 
@@ -3896,6 +3892,25 @@ pub(crate) async fn process_admitted(
     let archive_base = session.messages.len();
 
     session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
+    let request = carry_on::taken(
+        service,
+        &session.id,
+        message,
+        carry_on::request(&session, None, user, message, chrono::Utc::now()),
+    )?;
+    let record = request.as_ref().map(|_| {
+        carry_on::Record::begin(
+            &service.sessions,
+            &session,
+            &TurnPrincipal::run_as(Some(principal.to_string())),
+        )
+    });
+    let at_cap = carry_on::at_cap(
+        &service.config.tools.follow_through,
+        request.as_ref(),
+        user,
+        chrono::Utc::now(),
+    );
 
     stamp_tool_whitelist(&mut session);
     let turn_tools = crate::turn_loop::tools::turn_tools_in(
@@ -3961,11 +3976,13 @@ pub(crate) async fn process_admitted(
                 .read()
                 .unwrap_or(service.effective_llm.max_tokens),
         ),
-        max_rounds: resolve_max_rounds(
+        max_rounds: RoundCap::of(
             max_rounds_override,
             *service.active_max_rounds.read(),
-            origin_default_max_rounds(user, &service.effective_llm),
-        ),
+            records::Asker::of(user, request.as_ref()),
+            &service.effective_llm,
+        )
+        .logged(service.agent_id.as_str()),
         team_id: None,
         role: None,
         compaction: model_aware_config.clone(),
@@ -3992,10 +4009,10 @@ pub(crate) async fn process_admitted(
         journal: Some(turn_journal.clone()),
         collect,
         seeds: None,
-        interactive: !is_automated_source(user),
+        at_cap: at_cap.clone(),
         self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
         compile_gate: service.compile_gate(),
-        follow_through: follow_through(service, user, message, None, &session),
+        follow_through: follow_through(service, user, request.as_ref(), &session),
     };
 
     let runner = runner_on(
@@ -4286,6 +4303,15 @@ pub(crate) async fn process_admitted(
         tracing::info!(target: "claim_grounding", agent = %service.agent_id, "skipped: spoken turn — review footers are never spoken");
     }
 
+    let carried = carry_on::settle(
+        &mut session,
+        request.clone(),
+        &at_cap,
+        message,
+        false,
+        record.as_ref().map_or("", carry_on::Record::token),
+        &mut result,
+    );
     let telemetry_provider = settle_served(&mut session, &result, route, reserved, None);
 
     // Record cost in the cost tracker — use the actual model from the run
@@ -4334,6 +4360,18 @@ pub(crate) async fn process_admitted(
     extraction::note_personal_read(&service.sessions, &mut session, &result.tool_invocations);
     let answered = save_turn(&service.sessions, &mut session, archive_base..)?;
     turn_journal.clear();
+    if let (Some(record), carry_on::Settled::CarriesOn) = (record, carried) {
+        record.keep();
+    }
+    carry_on::follow(
+        service,
+        &session,
+        request.as_ref(),
+        carried,
+        message,
+        &result.response,
+        TurnPrincipal::run_as(Some(principal.to_string())),
+    );
 
     for msg in &answered {
         if let Err(e) = service.sessions.append_to_archive(&session.id, msg) {
@@ -4586,7 +4624,7 @@ pub(crate) async fn run_isolated(
         journal: None,
         collect: Vec::new(),
         seeds: None,
-        interactive: false,
+        at_cap: workforce_agent::carry_on::AtCap::Summarise,
         self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
         // A worker's and a curator's tools only read.
         compile_gate: matches!(profile, AgentProfile::Full)
@@ -5499,6 +5537,13 @@ pub(crate) async fn stream_admitted(
     }
     // The message this turn answers, for the resume sweep.
     let turn_message_id = session.messages.get(archive_base).map(|m| m.id.clone());
+    let request = carry_on::taken(
+        service,
+        &session.id,
+        message,
+        carry_on::request(&session, desk, user, message, chrono::Utc::now()),
+    )?;
+    carry_on::begun(&mut session, request.as_ref());
 
     turn_claim.unless_cancelled(&cancel_token).await?;
     // A message starting the thread on itself is the thread's parent: kept
@@ -5582,11 +5627,13 @@ pub(crate) async fn stream_admitted(
                 .read()
                 .unwrap_or(service.effective_llm.max_tokens),
         ),
-        max_rounds: resolve_max_rounds(
+        max_rounds: RoundCap::of(
             step_max_rounds,
             *service.active_max_rounds.read(),
-            origin_default_max_rounds(user, &service.effective_llm),
-        ),
+            records::Asker::of(user, request.as_ref()),
+            &service.effective_llm,
+        )
+        .logged(service.agent_id.as_str()),
         team_id: None,
         role: None,
         compaction: model_aware_config.clone(),
@@ -5613,11 +5660,17 @@ pub(crate) async fn stream_admitted(
         journal: Some(turn_journal.clone()),
         collect,
         seeds: None,
-        interactive: !is_automated_source(user),
+        at_cap: carry_on::at_cap(
+            &service.config.tools.follow_through,
+            request.as_ref(),
+            user,
+            chrono::Utc::now(),
+        ),
         self_serve,
         compile_gate: service.compile_gate(),
-        follow_through: follow_through(service, user, message, desk, &session),
+        follow_through: follow_through(service, user, request.as_ref(), &session),
     };
+    let at_cap_for_task = config.at_cap.clone();
 
     let runner = runner_on(
         service,
@@ -5736,14 +5789,15 @@ pub(crate) async fn stream_admitted(
     // Only an explicit billing lane is carried: without one, spend falls
     // back to the principal scoped below.
     let billing_identity_for_task = crate::user_config::explicit_billing_identity();
+    let turn_principal_for_task = TurnPrincipal {
+        run_as: Some(principal.to_string()),
+        bill_to: billing_identity_for_task.clone(),
+    };
     let turn_token = begin_turn_record(
         &service.sessions,
         &session.id,
         turn_message_id.as_deref(),
-        &TurnPrincipal {
-            run_as: Some(principal.to_string()),
-            bill_to: billing_identity_for_task.clone(),
-        },
+        &turn_principal_for_task,
     );
     let turn_token_for_task = turn_token.clone();
 
@@ -5848,6 +5902,7 @@ pub(crate) async fn stream_admitted(
     let asked_for_task = asked;
     let heard_for_task = heard;
     let kh_question = message.to_string();
+    let request_for_task = request;
     let session_key_for_task = channel.to_string();
     let session_key_for_next = channel.to_string();
     let session_id_for_task = current_session_id.clone();
@@ -6210,6 +6265,15 @@ pub(crate) async fn stream_admitted(
                         }
                     }
                 }
+                let carried = carry_on::settle(
+                    &mut session,
+                    request_for_task.clone(),
+                    &at_cap_for_task,
+                    &kh_question,
+                    !next_up.is_empty(),
+                    &turn_token_for_task,
+                    &mut result,
+                );
                 let telemetry_provider = settle_served(&mut session, &result, route, reserved, desk_for_task.as_ref())
                     .map_or(telemetry_provider, str::to_string);
                 records::keep_heard(&mut session, next_up.clone(), heard_trust, heard_in.as_ref());
@@ -6225,8 +6289,21 @@ pub(crate) async fn stream_admitted(
                 // After the transcript, never before: a crash in between
                 // leaves a record whose answer is already saved, which the
                 // sweep skips — the reverse order would lose the answer
-                // and the means to recover it in one step.
-                end_turn_record(&sessions, &session.id, &turn_token_for_task);
+                // and the means to recover it in one step. A request that
+                // carries on keeps it open: the next pass's own replaces it,
+                // and a restart before then finds the pass still due.
+                if carried == carry_on::Settled::Over {
+                    end_turn_record(&sessions, &session.id, &turn_token_for_task);
+                }
+                carry_on::follow(
+                    &me,
+                    &session,
+                    request_for_task.as_ref(),
+                    carried,
+                    &kh_question,
+                    &result.response,
+                    turn_principal_for_task,
+                );
 
                 // Everything after the question, which went before the run.
                 for msg in &answered {

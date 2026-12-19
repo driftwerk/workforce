@@ -11,7 +11,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use workforce_postgres::test_support::with_test_pool;
 
-use super::tests::{logs, options, Logged};
+use super::tests::{logs, options, Judge, Logged};
 use super::{Desk, DeskError, Floor};
 use crate::codex::tests::{next_sent, say};
 use crate::crew::By;
@@ -567,6 +567,74 @@ async fn an_agents_codex_sessions_run_as_fast_as_the_agent() {
             &crate::crew::Party::manager("boss-2", "Other")
         ));
         assert!(!d.fast_for(Engine::Codex, &crate::crew::Party::you()));
+    })
+    .await;
+}
+
+/// A Codex session a boss that acts on its own runs is left to Approve for
+/// me while it does, at Act or above, and goes back to its boss's asking
+/// the moment that boss asks first again; it is never put in auto, and its
+/// record keeps only what the person chose.
+#[tokio::test]
+async fn a_boss_that_acts_on_its_own_leaves_its_codex_session_to_approve_for_me() {
+    with_test_pool(build_pool, |pool| async move {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let d = Desk::start(
+            DeskStore::from_pool(pool),
+            options(dir.path()).with_program(Engine::Codex, fake_codex(dir.path())),
+            Default::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let judge = Arc::new(Judge::default());
+        d.judge_full_with(judge.clone());
+        let boss = crate::crew::Party::manager("boss-1", "Boss");
+        let server = serve(dir.path());
+        let by = crate::crew::By::manager("boss-1", "Boss", "Routine.");
+        let s = d
+            .create_for(codex_session(dir.path(), false), &boss, by.clone())
+            .await
+            .unwrap();
+        let _ws = server.await.unwrap();
+        let asking = d.codex_permissions(s.id, None, false);
+        let approving = Some(crate::mode::Mode::Default.codex_permissions(false, true));
+        assert_ne!(asking, approving);
+
+        judge.alone.store(true, Ordering::SeqCst);
+        assert_eq!(d.codex_permissions(s.id, None, false), approving);
+        assert!(!d.acts_on_its_own("hub-b/boss-1"), "never one served");
+        assert!(!s.approve_for_me && !d.record(s.id).unwrap().approve_for_me);
+        // Auto is Claude Code's alone: on Codex it would open the network.
+        assert!(matches!(
+            d.set_mode(s.id, crate::mode::Mode::Auto, by.clone()).await,
+            Err(DeskError::Invalid(_))
+        ));
+        // A boss that only suggests leaves what it asks to the person, as
+        // an uncharged session's are.
+        let at = |level: &str| {
+            d.set_bosses(vec![super::Boss {
+                agent: "boss-1".into(),
+                name: "Boss".into(),
+                scope: crate::scope::Scope::Ungrouped,
+                level: level.into(),
+                takes_questions: true,
+            }])
+        };
+        at("suggest");
+        assert_eq!(d.codex_permissions(s.id, None, false), None);
+        at("act");
+        assert_eq!(d.codex_permissions(s.id, None, false), approving);
+
+        judge.alone.store(false, Ordering::SeqCst);
+        assert_eq!(d.codex_permissions(s.id, None, false), asking);
+        assert_eq!(
+            d.codex_permissions(uuid::Uuid::new_v4(), None, true),
+            approving,
+            "the person's own Approve for me"
+        );
     })
     .await;
 }

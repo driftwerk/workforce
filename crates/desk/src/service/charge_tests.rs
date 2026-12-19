@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 
-use super::super::tests::{desk, desk_on, new_session, options, went_in};
+use super::super::tests::{desk, desk_on, new_session, options, went_in, Judge};
 use super::*;
 use crate::computer::boss::PushKind;
 use crate::line::{Delivery, Send, Target, Wait, When};
@@ -2465,21 +2465,6 @@ fn a_long_answer_is_read_as_it_is_printed() {
     );
 }
 
-/// The hub's judge, whose own bosses are unbound while it says so.
-struct Judge(std::sync::atomic::AtomicBool);
-
-impl charge::FullJudge for Judge {
-    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
-        None
-    }
-    fn holds(&self, _: &str, _: Uuid) -> bool {
-        false
-    }
-    fn unbound_now(&self, _: &str) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
 /// A session its unbound boss kept in auto mode starts in it only while
 /// the hub's judge says that boss is unbound now: lowered since the hub
 /// last said, it starts in its own mode.
@@ -2501,7 +2486,10 @@ async fn a_kept_auto_mode_starts_only_while_its_boss_is_unbound_now() {
                 ..Default::default()
             },
         )]));
-        let judge = Arc::new(Judge(std::sync::atomic::AtomicBool::new(true)));
+        let judge = Arc::new(Judge {
+            unbound: true.into(),
+            ..Default::default()
+        });
         d.judge_full_with(judge.clone());
         let by = By::manager("sarah", "Sarah", "Routine.");
         d.set_mode(s.id, crate::mode::Mode::Auto, by).await.unwrap();
@@ -2510,9 +2498,72 @@ async fn a_kept_auto_mode_starts_only_while_its_boss_is_unbound_now() {
             Some(crate::mode::Mode::Auto)
         );
 
-        judge.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        judge
+            .unbound
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(d.boss_unbound(&sarah().id), "as the hub last said");
         assert_eq!(d.mode_to_start(s.id).await.mode(), None);
+    })
+    .await;
+}
+
+/// A Claude Code session a boss that acts on its own starts opens in auto,
+/// kept while it runs it and acts on its own, and dropped at once when it
+/// asks first again; bypass stays an unbound boss's, and the person's own
+/// session and the mode they chose in it are left as they are.
+#[tokio::test]
+async fn a_boss_that_acts_on_its_own_keeps_claude_code_in_auto_while_it_does() {
+    with_test_pool(build_pool, |pool| async move {
+        use crate::mode::Mode;
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let judge = Arc::new(Judge {
+            alone: true.into(),
+            ..Default::default()
+        });
+        d.judge_full_with(judge.clone());
+        let by = || By::manager("sarah", "Sarah", "Routine.");
+        let s = d
+            .create_for(start_in(dir.path(), None), &sarah(), by())
+            .await
+            .unwrap();
+        assert_eq!(d.mode_to_start(s.id).await.mode(), Some(Mode::Auto));
+        let own = d.create(start_in(dir.path(), None), None).await.unwrap();
+        assert_eq!(d.mode_to_start(own.id).await.mode(), None);
+        d.0.state.lock().modes_seen.insert(own.id, Mode::Auto);
+
+        idle(&d, s.id).await;
+        assert!(matches!(
+            d.set_mode(s.id, Mode::BypassPermissions, by()).await,
+            Err(DeskError::Invalid(_))
+        ));
+        d.0.state
+            .lock()
+            .modes_seen
+            .insert(s.id, Mode::BypassPermissions);
+        assert_eq!(d.carried_mode(s.id, Some(&by())), None);
+        d.0.state.lock().modes_seen.insert(s.id, Mode::Auto);
+        assert_eq!(d.carried_mode(s.id, Some(&by())), Some(Mode::Auto));
+
+        judge.alone.store(false, Ordering::SeqCst);
+        d.asks_changed();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while d.kept_mode(s.id).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("its auto is dropped as soon as it asks first");
+        assert_eq!(d.mode_to_start(s.id).await.mode(), None);
+        assert_eq!(d.carried_mode(s.id, Some(&by())), None);
+        assert_eq!(d.mode_seen(own.id), Some(Mode::Auto), "the person's own");
+
+        let asks = d
+            .create_for(start_in(dir.path(), None), &sarah(), by())
+            .await
+            .unwrap();
+        assert_eq!(d.mode_to_start(asks.id).await.mode(), None);
     })
     .await;
 }
