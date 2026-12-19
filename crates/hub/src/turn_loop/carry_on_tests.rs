@@ -343,7 +343,13 @@ fn a_request_is_kept_in_the_session_so_another_replica_takes_its_pass_once() {
     assert!(pass_due(&elsewhere));
     let held = request_of(&elsewhere, "u1", RESUME_PROMPT).unwrap();
     assert_eq!((held.passes, held.since), (1, since));
-    assert_eq!(held.at_cap(&config(), Utc::now()), carry(1));
+    assert_eq!(
+        held.at_cap(&config(), Utc::now()),
+        AtCap::CarryOn(Pass {
+            last: held.did.clone(),
+            ..pass(1)
+        })
+    );
     assert_eq!(
         held.at_cap(&config(), since + chrono::Duration::minutes(60)),
         AtCap::Report(Blocked::new(
