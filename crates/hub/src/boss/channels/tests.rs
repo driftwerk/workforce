@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::{InMemorySessionStore, SessionMessage};
+use workforce_common::session::{InMemorySessionStore, SessionMessage, BOSS_KEY};
 
 use super::*;
 use crate::boss::store::{
@@ -187,6 +187,12 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
     assert_eq!(thread.child.as_ref().and_then(|c| c.item), None);
     assert_eq!(thread.root(), main.id);
     assert_eq!(thread.holds(), Some(id));
+    let kept = sessions.get(&id.to_string()).unwrap().unwrap();
+    assert!(
+        kept.is_boss_conversation(),
+        "its session is its boss conversation, so its turns are rounds"
+    );
+    assert_eq!(kept.metadata[BOSS_KEY]["scope"], thread.key.scope);
     assert_eq!(
         super::thread(&bosses, &sessions, &main, id, "row-1")
             .await
@@ -1190,6 +1196,10 @@ async fn two_replicas_open_one_channel_in_one_thread_session() {
                 .unwrap()
                 .expect("its thread session");
             assert_eq!(thread.id, one.id.to_string(), "the channel is its session");
+            for replica in [&a, &b] {
+                let kept = replica.get(&thread.id).unwrap().unwrap();
+                assert!(kept.is_boss_conversation(), "marked on every replica");
+            }
             let anchors = a
                 .get(&main.id.to_string())
                 .unwrap()
