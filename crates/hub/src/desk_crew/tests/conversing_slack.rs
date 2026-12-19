@@ -937,6 +937,35 @@ async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
                 .any(|n| n.notice.text.contains("Semicolons for DE.")),
             "{given:?}"
         );
+
+        s.store.begin_turn(channel.id).await.unwrap();
+        let tell = s.overseer.tools.get("crew.tell_person").unwrap();
+        let input = json!({ "text": "The export is done.", "kind": "finished" });
+        for _ in 0..2 {
+            let r = workforce_agent::runner::CURRENT_SESSION_ID
+                .scope(channel.id.to_string(), tell.execute(input.clone()))
+                .await
+                .unwrap();
+            assert!(r.success, "{:?}", r.error);
+        }
+        let in_main: Vec<_> = s
+            .slack
+            .sent()
+            .into_iter()
+            .filter(|(_, thread, text)| {
+                thread.as_deref() == Some(main_thread.as_str())
+                    && text.contains("The export is done.")
+            })
+            .collect();
+        assert_eq!(
+            in_main.len(),
+            1,
+            "main's thread has its line once: {in_main:?}"
+        );
+        assert!(
+            in_main[0].2.starts_with("#Billing export · "),
+            "{in_main:?}"
+        );
     })
     .await;
 }

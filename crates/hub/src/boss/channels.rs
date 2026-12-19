@@ -54,6 +54,16 @@ pub(crate) fn kept(sessions: &dyn SessionStore, c: &Conversation, on: bool) -> R
 pub(crate) const UNSHOWN: &str =
     "The person's Desk doesn't show work channels yet: this work stays with you in main.";
 
+/// How long a done child with no ticket closed stays in its family's list
+/// before it is archived (DW-927 §12).
+const ARCHIVE_AFTER: chrono::Duration = chrono::Duration::days(7);
+
+/// Archives every family's done children whose time is up, as any replica's
+/// sweep finds them: how many.
+pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
+    store.archive_due(store.now().await? - ARCHIVE_AFTER).await
+}
+
 /// How many children a family keeps open at once.
 pub(crate) const MAX_OPEN: usize = 30;
 

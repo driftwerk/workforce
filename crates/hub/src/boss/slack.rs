@@ -304,6 +304,7 @@ async fn open(
         .await
         .ok_or(NO_WORKSPACE)?;
     drop(registry);
+    let first_line = first_line(service, store, c).await.map_err(unread)?;
     let Some(claimed_at) = store
         .claim_slack_thread(c.id, &workspace, &dm, now - CLAIM_LAPSES)
         .await
@@ -318,7 +319,7 @@ async fn open(
         ts: None,
         claimed_at,
     };
-    let first = OutboundMessage::text(&claim.channel, first_line(service, store, c).await);
+    let first = OutboundMessage::text(&claim.channel, first_line);
     // A first message Slack refused is let go at once; one it was too slow
     // to answer may have gone, so its claim is left to lapse rather than
     // another sent straight after it.
@@ -344,14 +345,18 @@ async fn open(
 
 /// The thread's first message: what it is. A channel's names its work and
 /// ticket.
-async fn first_line(service: &AgentService, store: &dyn BossStore, c: &Conversation) -> String {
+async fn first_line(
+    service: &AgentService,
+    store: &dyn BossStore,
+    c: &Conversation,
+) -> eyre::Result<String> {
     let plain = crate::boss_links::slack::slack_plain;
     let name = plain(&crate::desk_crew::name_of(service));
     let item = match c.child.as_ref().and_then(|c| c.item) {
-        Some(item) => store.item(item).await.ok().flatten(),
+        Some(item) => store.item(item).await?,
         None => None,
     };
-    match (&c.child, item) {
+    Ok(match (&c.child, item) {
         (None, _) => format!(
             "*{name} · Desk*\nThis thread is our Desk conversation: what you write here reaches me as it does in Desk, and what I tell you there I post here too."
         ),
@@ -365,7 +370,7 @@ async fn first_line(service: &AgentService, store: &dyn BossStore, c: &Conversat
         (Some(_), None) => format!(
             "*{name} · a thread of our Desk conversation*\nWhat you write here reaches me in that thread, and what I tell you there I post here too."
         ),
-    }
+    })
 }
 
 /// `t`'s session key, as Slack's dispatch keys a DM thread.

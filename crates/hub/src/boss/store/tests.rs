@@ -2413,6 +2413,104 @@ async fn held_by(store: &dyn BossStore, item: Uuid) -> Option<Uuid> {
     store.item(item).await.unwrap().unwrap().held_by
 }
 
+pub(super) async fn archiving(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let ticketed = store
+        .add_item(&WorkItem {
+            ticket: Some("DW-1".into()),
+            ..item(main.id, "Billing export", 0)
+        })
+        .await
+        .unwrap();
+    let plain = store.add_item(&item(main.id, "Invoices", 1)).await.unwrap();
+    let off = store.add_item(&item(main.id, "Refunds", 2)).await.unwrap();
+    let child = |item: Option<Uuid>, anchor: &'static str| {
+        let main = main.clone();
+        async move {
+            let c = store
+                .ensure_child(Uuid::new_v4(), &main, item, anchor)
+                .await
+                .unwrap();
+            store
+                .set_channel_state(c.id, ChannelState::Done)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let billing = child(Some(ticketed.id), "row-1").await;
+    let invoices = child(Some(plain.id), "row-2").await;
+    let thread = child(None, "row-3").await;
+    let refunds = child(Some(off.id), "row-4").await;
+    store
+        .pause(refunds.id, PauseWhy::Channels, None)
+        .await
+        .unwrap();
+    let state = |id: Uuid| async move {
+        store
+            .conversation(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .child
+            .unwrap()
+    };
+    let week_ago = store.now().await.unwrap() - chrono::Duration::days(7);
+
+    store.archive_due(week_ago).await.unwrap();
+    for c in [&billing, &invoices, &thread, &refunds] {
+        assert_eq!(
+            state(c.id).await.state,
+            ChannelState::Done,
+            "none is due yet"
+        );
+    }
+
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..ticketed.clone()
+        })
+        .await
+        .unwrap();
+    store.archive_due(week_ago).await.unwrap();
+    store.archive_due(week_ago).await.unwrap();
+    let archived = state(billing.id).await;
+    assert_eq!(archived.state, ChannelState::Archived, "its ticket closed");
+    assert!(archived.archived_at.is_some());
+    assert_eq!(state(invoices.id).await.state, ChannelState::Done);
+
+    let later = store.now().await.unwrap() + minutes(1);
+    store.archive_due(later).await.unwrap();
+    assert_eq!(state(invoices.id).await.state, ChannelState::Archived);
+    assert_eq!(state(thread.id).await.state, ChannelState::Archived);
+    assert_eq!(
+        state(refunds.id).await.state,
+        ChannelState::Done,
+        "a child paused while channels are off keeps its place"
+    );
+
+    let was = state(refunds.id).await.done_at.unwrap();
+    store.done_again(refunds.id).await.unwrap();
+    store.done_again(invoices.id).await.unwrap();
+    assert!(state(refunds.id).await.done_at.unwrap() >= was);
+    assert_eq!(
+        state(invoices.id).await.state,
+        ChannelState::Archived,
+        "an archived child stays so"
+    );
+    store
+        .resume(refunds.id, &[PauseWhy::Channels])
+        .await
+        .unwrap();
+    store.archive_due(week_ago).await.unwrap();
+    assert_eq!(
+        state(refunds.id).await.state,
+        ChannelState::Done,
+        "its clock starts again"
+    );
+}
+
 pub(super) async fn charges(store: &dyn BossStore) {
     let person = unique("kingsley");
     let main = conversation(store, &person, "main").await;
@@ -2667,6 +2765,7 @@ mod memory {
         families,
         promotions,
         open_cap,
+        archiving,
         charges
     );
 
@@ -2777,6 +2876,7 @@ mod postgres {
         families,
         promotions,
         open_cap,
+        archiving,
         charges
     );
 

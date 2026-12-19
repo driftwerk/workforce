@@ -77,7 +77,8 @@ async fn off(bosses: &Bosses, child: &Conversation) -> Result<()> {
 }
 
 /// Lifts `child`'s pause for channels off: its work back first while main
-/// still acts on it and it is open, then what main said meanwhile told it.
+/// still acts on it and it is open, its archive clock started again when it
+/// is done, then what main said meanwhile told it.
 async fn back(bosses: &Bosses, sessions: &dyn SessionStore, child: &Conversation) -> Result<()> {
     let store = bosses.store.as_ref();
     let Some(kid) = child.child.as_ref().filter(|_| {
@@ -95,6 +96,9 @@ async fn back(bosses: &Bosses, sessions: &dyn SessionStore, child: &Conversation
     let open = kid.state == ChannelState::Open && item.as_ref().is_some_and(|i| i.state.is_open());
     if let Some(item) = item.as_ref().filter(|_| open) {
         store.hand_from(item.id, None, child.id).await?;
+    }
+    if kid.state == ChannelState::Done {
+        store.done_again(child.id).await?;
     }
     let Some(lifted) = store.resume(child.id, &[PauseWhy::Channels]).await? else {
         return Ok(());
