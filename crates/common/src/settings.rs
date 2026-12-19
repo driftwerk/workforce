@@ -8547,9 +8547,7 @@ impl AgentWorkspaceConfig {
                     .unwrap_or_else(|| base.default_model.clone()),
                 max_tokens: ws.max_tokens.unwrap_or(base.max_tokens),
                 max_rounds: ws.max_rounds.unwrap_or(base.max_rounds),
-                interactive_max_rounds: ws
-                    .interactive_max_rounds
-                    .or(base.interactive_max_rounds),
+                interactive_max_rounds: ws.interactive_max_rounds.or(base.interactive_max_rounds),
                 failover: ws.failover.clone().unwrap_or_else(|| base.failover.clone()),
                 aliases: ws.aliases.clone().unwrap_or_else(|| base.aliases.clone()),
                 retry: ws.retry.clone().or_else(|| base.retry.clone()),
@@ -16259,13 +16257,19 @@ region = "eu-west-2"
         assert!(tuned.follow_through.enabled);
         assert_eq!(tuned.follow_through.model.as_deref(), Some("cheap"));
         assert_eq!(
-            (unset.follow_through.carry_ons, unset.follow_through.carry_on_minutes),
+            (
+                unset.follow_through.carry_ons,
+                unset.follow_through.carry_on_minutes
+            ),
             (6, 60)
         );
         let bounded: ToolsConfig =
             toml::from_str("[follow_through]\ncarry_ons = 2\ncarry_on_minutes = 15\n").unwrap();
         assert_eq!(
-            (bounded.follow_through.carry_ons, bounded.follow_through.carry_on_minutes),
+            (
+                bounded.follow_through.carry_ons,
+                bounded.follow_through.carry_on_minutes
+            ),
             (2, 15)
         );
     }

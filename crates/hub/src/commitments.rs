@@ -282,7 +282,10 @@ mod tests {
         );
         assert_eq!(
             parse_judged("{\"blocked\": \"no GitHub token\", \"need\": \"a repo token\"}"),
-            Some(Judged::Blocked(Blocked::new("no GitHub token", "a repo token")))
+            Some(Judged::Blocked(Blocked::new(
+                "no GitHub token",
+                "a repo token"
+            )))
         );
         assert_eq!(
             parse_judged("{\"blocked\": \"no token\", \"left_undone\": \"publish\"}"),
@@ -293,7 +296,10 @@ mod tests {
         );
         assert_eq!(parse_judged("{\"done\": true}"), Some(Judged::Done));
         assert_eq!(parse_judged("{\"left_undone\": null}"), Some(Judged::Done));
-        assert_eq!(parse_judged("{\"left_undone\": \"  \"}"), Some(Judged::Done));
+        assert_eq!(
+            parse_judged("{\"left_undone\": \"  \"}"),
+            Some(Judged::Done)
+        );
         assert_eq!(parse_judged("it is done"), None);
         let long = format!("{{\"left_undone\": \"{}\"}}", "y".repeat(900));
         let Some(Judged::Undone(left)) = parse_judged(&long) else {

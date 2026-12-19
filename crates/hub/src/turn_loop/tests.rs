@@ -4,16 +4,15 @@ use crate::serve::*;
 use crate::turn_loop::prompt::{
     format_named_secret_block, VoiceSurface, DICTATED_TURN_NOTE, FOOTER_TOTAL_MAX_BYTES,
 };
+use crate::turn_loop::records::{RoundCap, RoundCapSource};
 use crate::turn_loop::{
     add_redacted_assistant_message, apply_recall_recency_boost, classify_context_type,
     code_context_eligible, dedupe_recall_keep_best, digest_turn_admits, footer_segments,
     format_pinned_memories, format_thread_history, fuse_recall_query, observe_replay_prefix,
-    observe_system_prefix, plan_turn_extraction,
-    post_answer_reviews_eligible, recall_injection_suppressed,
-    run_as_principal, settle_served, should_inject_session_intro, voice_mode_directive,
-    without_request_unless, GroundingOutcome,
+    observe_system_prefix, plan_turn_extraction, post_answer_reviews_eligible,
+    recall_injection_suppressed, run_as_principal, settle_served, should_inject_session_intro,
+    voice_mode_directive, without_request_unless, GroundingOutcome,
 };
-use crate::turn_loop::records::{RoundCap, RoundCapSource};
 use chrono::{TimeZone, Utc};
 use std::collections::HashMap;
 use workforce_agent::llm::types::LlmMessage;

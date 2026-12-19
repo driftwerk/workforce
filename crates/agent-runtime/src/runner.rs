@@ -4511,7 +4511,11 @@ impl AgentRunner {
                             text
                         };
                         return Ok(RunResult {
-                            response: with_notice(self.config.at_cap.ending(&text), notice.as_deref()).0,
+                            response: with_notice(
+                                self.config.at_cap.ending(&text),
+                                notice.as_deref(),
+                            )
+                            .0,
                             total_usage,
                             rounds,
                             tool_invocations,
@@ -10268,7 +10272,10 @@ mod tests {
         }
     }
 
-    fn final_round_runner(at_cap: crate::carry_on::AtCap, final_round_has_text: bool) -> AgentRunner {
+    fn final_round_runner(
+        at_cap: crate::carry_on::AtCap,
+        final_round_has_text: bool,
+    ) -> AgentRunner {
         let config = RunnerConfig {
             agent_id: workforce_core::types::AgentId::new("test"),
             model: Some("mock".to_string()),
@@ -18505,11 +18512,13 @@ issue?"#;
                 .unwrap();
 
             assert_eq!(result.response, "live: runs at 08:00 and 16:00");
-            assert!(script
-                .prompt_text(2)
-                .contains("the skill is not installed"));
+            assert!(script.prompt_text(2).contains("the skill is not installed"));
             assert!(script.prompt_text(4).contains("the schedule is not saved"));
-            assert_eq!(check.shown.lock().unwrap().len(), 3, "asked of every answer");
+            assert_eq!(
+                check.shown.lock().unwrap().len(),
+                3,
+                "asked of every answer"
+            );
         }
 
         #[tokio::test]
@@ -18638,10 +18647,16 @@ issue?"#;
                 Step::Answer("live"),
             ]);
             let check = check();
-            let result = on(&script, &check, Arc::new(Named("edit")), 10, AtCap::Summarise)
-                .run("build it and schedule it")
-                .await
-                .unwrap();
+            let result = on(
+                &script,
+                &check,
+                Arc::new(Named("edit")),
+                10,
+                AtCap::Summarise,
+            )
+            .run("build it and schedule it")
+            .await
+            .unwrap();
 
             assert_eq!(result.response, "live");
             assert_eq!(check.shown.lock().unwrap().len(), 2);
@@ -18678,7 +18693,9 @@ issue?"#;
                 );
                 let result = if streaming {
                     let (tx, _rx) = mpsc::channel(1024);
-                    runner.run_with_progress("build it and schedule it", tx).await
+                    runner
+                        .run_with_progress("build it and schedule it", tx)
+                        .await
                 } else {
                     runner.run("build it and schedule it").await
                 }
@@ -18686,9 +18703,9 @@ issue?"#;
 
                 assert!(result.budget_capped);
                 assert_eq!(result.tool_invocations.len(), 3, "every round acted");
-                assert!(result
-                    .response
-                    .starts_with("_Still working on this: carrying straight on by myself (pass 3 of up to 7)._"));
+                assert!(result.response.starts_with(
+                    "_Still working on this: carrying straight on by myself (pass 3 of up to 7)._"
+                ));
                 assert!(result.response.ends_with("next I build c"));
                 for call in 0..3 {
                     let seen = script.prompt_text(call);

@@ -170,12 +170,7 @@ impl RoundCap {
     /// override, the runtime override, then the agent's configured rounds: a
     /// person's turn takes `interactive_max_rounds` only where it is set, so
     /// an agent's `max_rounds` reaches its people as well as its jobs.
-    pub(crate) fn of(
-        call: Option<u32>,
-        runtime: Option<u32>,
-        user: &str,
-        llm: &LlmConfig,
-    ) -> Self {
+    pub(crate) fn of(call: Option<u32>, runtime: Option<u32>, user: &str, llm: &LlmConfig) -> Self {
         let configured = || match llm
             .interactive_max_rounds
             .filter(|_| !is_automated_source(user))

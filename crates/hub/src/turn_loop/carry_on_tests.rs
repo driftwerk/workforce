@@ -46,7 +46,7 @@ fn a_persons_message_starts_a_request_and_nothing_else_does() {
         );
     }
     let mut boss = session.clone();
-    boss.metadata = serde_json::json!({ BOSS_KEY: {} });
+    boss.metadata = serde_json::json!({ (BOSS_KEY): {} });
     assert_eq!(request_of(&boss, "u1", "build it"), None);
 }
 

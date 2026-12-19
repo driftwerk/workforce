@@ -13044,8 +13044,10 @@ mod resume_tests {
     #[test]
     fn a_pass_whose_working_note_followed_its_question_is_run_again() {
         let mut session = session_with(&["user", "assistant"]);
-        let mut carrying =
-            crate::turn_loop::carry_on::Carrying::asked(Some(&session.messages[0].id), Utc::now());
+        let mut carrying = crate::turn_loop::carry_on::Carrying::asked(
+            Some(session.messages[0].id.as_str()),
+            Utc::now(),
+        );
         carrying.kept(&mut session);
         assert!(matches!(
             resume_verdict(&session, &turn_for(&session, 0)),
