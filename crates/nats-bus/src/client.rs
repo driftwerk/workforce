@@ -33,12 +33,17 @@ pub async fn publish_json<T: Serialize>(
 /// every command sent before it, so one to an inbox nobody listens on is
 /// answered, as having no responders, once the subscription is in place.
 /// That is one round trip to the server the client is connected to; a
-/// cluster's other servers hear of the subscription a moment later.
+/// cluster's other servers hear of the subscription a moment later. A
+/// server without headers can't say no responders, so there it is a flush.
 pub async fn subscribed(
     nats: &async_nats::Client,
     subject: impl async_nats::ToSubject,
 ) -> Result<async_nats::Subscriber> {
     let sub = nats.subscribe(subject).await?;
+    if !nats.server_info().headers {
+        nats.flush().await?;
+        return Ok(sub);
+    }
     match nats.request(nats.new_inbox(), Bytes::new()).await {
         Err(e) if e.kind() != async_nats::RequestErrorKind::NoResponders => Err(e.into()),
         _ => Ok(sub),
