@@ -308,7 +308,7 @@ pub(crate) async fn tell_main(
     key: &str,
     text: &str,
 ) -> Result<()> {
-    if !child.child.as_ref().is_some_and(|c| c.item.is_some()) {
+    if child.child.as_ref().is_none_or(|c| c.item.is_none()) {
         return Ok(());
     }
     let store = bosses.store.as_ref();
