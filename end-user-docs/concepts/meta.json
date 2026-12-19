@@ -5,6 +5,7 @@
     "playbooks",
     "monitors",
     "schedules",
+    "notifications",
     "pipelines",
     "store",
     "agents",
