@@ -612,7 +612,8 @@ async fn a_boss_that_acts_on_its_own_leaves_its_codex_session_to_approve_for_me(
             d.set_mode(s.id, crate::mode::Mode::Auto, by.clone()).await,
             Err(DeskError::Invalid(_))
         ));
-        // A boss that only suggests leaves what it asks to the person.
+        // A boss that only suggests leaves what it asks to the person, as
+        // an uncharged session's are.
         let at = |level: &str| {
             d.set_bosses(vec![super::Boss {
                 agent: "boss-1".into(),
@@ -623,7 +624,7 @@ async fn a_boss_that_acts_on_its_own_leaves_its_codex_session_to_approve_for_me(
             }])
         };
         at("suggest");
-        assert_eq!(d.codex_permissions(s.id, None, false), asking);
+        assert_eq!(d.codex_permissions(s.id, None, false), None);
         at("act");
         assert_eq!(d.codex_permissions(s.id, None, false), approving);
 
