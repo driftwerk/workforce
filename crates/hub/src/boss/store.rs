@@ -633,6 +633,10 @@ pub trait BossStore: Send + Sync {
     /// `parent`'s children, oldest first: those archived too when
     /// `archived`.
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
+    /// Makes the open thread `thread` the channel for `item`, an open piece
+    /// of work at the top of its main's list that has no channel yet: the
+    /// thread as it is now, or `None` when it can't be.
+    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>>;
     /// Moves the child `id` to `state`, from when it is done or archived
     /// first: the child as it is now, or `None` when there is no such child.
     async fn set_channel_state(
@@ -650,6 +654,8 @@ pub trait BossStore: Send + Sync {
     async fn charge(&self, session: &str, conversation: Uuid, root: Uuid) -> Result<Charge>;
     /// The charge on `session`, if any.
     async fn charged_to(&self, session: &str) -> Result<Option<Charge>>;
+    /// The charges on `conversation`, oldest first.
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>>;
     /// `person`'s main conversations; their children are each one's
     /// [`children`](Self::children).
     async fn of_person(&self, person: &str) -> Result<Vec<Conversation>>;
@@ -723,7 +729,8 @@ pub trait BossStore: Send + Sync {
     async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool>;
     /// Unpaused conversations with a notice pending, or given to a turn, for
     /// longer than `age`: one a kick missed, or whose turn was lost with its
-    /// replica.
+    /// replica. A routine channel notice pending wakes none: it waits for
+    /// its conversation's next turn.
     async fn waiting(&self, age: Duration) -> Result<Vec<Conversation>>;
     /// Up to `limit` of its `asked` notices the hub hasn't looked past yet,
     /// oldest first.

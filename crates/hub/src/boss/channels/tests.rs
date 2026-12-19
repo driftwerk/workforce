@@ -105,13 +105,38 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         Weight::Routine,
         "its opening is routine"
     );
-    let index = index(store, &main).await.unwrap().unwrap();
+    let block = index(store, &main, |_| async { true })
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        index.contains(&format!(
-            "- #Billing export (conversation {}): 1 new for it",
-            channel.id
+        block.contains(&format!(
+            "- #Billing export (channel {}, item {}): 1 new for it",
+            channel.id,
+            work::handle(goal.id)
         )),
-        "{index}"
+        "{block}"
+    );
+
+    let (ask, answered) = (Uuid::new_v4(), Uuid::new_v4());
+    for item in [ask, answered] {
+        asked(&bosses, &channel, item, "Ship it?").await.unwrap();
+    }
+    let open = format!("item:{ask}");
+    let block = index(store, &main, |about| {
+        let open = about == open;
+        async move { open }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        block.contains(&format!(
+            "(channel {}, item {}): waiting on the person; 1 ask of the person open",
+            channel.id,
+            work::handle(goal.id)
+        )),
+        "only the asks still open count: {block}"
     );
 }
 
@@ -174,9 +199,17 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
         1,
         "briefed once"
     );
-    let listed = index(bosses.store.as_ref(), &main).await.unwrap().unwrap();
+    let listed = index(bosses.store.as_ref(), &main, |_| async { true })
+        .await
+        .unwrap()
+        .unwrap();
     assert!(listed.contains("- a thread of your DM"), "{listed}");
-    assert_eq!(index(bosses.store.as_ref(), &thread).await.unwrap(), None);
+    assert_eq!(
+        index(bosses.store.as_ref(), &thread, |_| async { true })
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -224,6 +257,31 @@ async fn each_piece_of_work_a_session_took_up_gets_one_channel_of_its_own() {
         Some(goal.id)
     );
     assert_eq!(store.item(idle.id).await.unwrap().unwrap().held_by, None);
+
+    store.hand(goal.id, main.id).await.unwrap();
+    spread(&bosses, &sessions, &main).await.unwrap();
+    assert_eq!(
+        store.item(goal.id).await.unwrap().unwrap().held_by,
+        None,
+        "work main took back stays with it"
+    );
+
+    store
+        .set_channel_state(children[0].id, ChannelState::Done)
+        .await
+        .unwrap();
+    let goal = store.item(goal.id).await.unwrap().unwrap();
+    let reopened = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    assert_eq!(reopened.id, children[0].id);
+    assert_eq!(
+        reopened.child.map(|c| c.state),
+        Some(ChannelState::Open),
+        "opening a closed channel's work again reopens it"
+    );
+    assert_eq!(
+        store.item(goal.id).await.unwrap().unwrap().held_by,
+        Some(reopened.id)
+    );
 }
 
 #[tokio::test]
@@ -269,11 +327,14 @@ async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
     assert_eq!(item_held(store, &main, &docs).await.unwrap(), None);
     assert_eq!(
         item_held(store, &thread, &billing).await.unwrap(),
-        Some("Not changed: #Billing export acts on “Billing export”; tell it there.".into())
+        Some(format!(
+            "Not changed: #Billing export acts on “Billing export”; {ASK_THERE}"
+        )),
+        "a thread tells main nothing, so isn't sent to"
     );
     assert_eq!(
         item_held(store, &channel, &docs).await.unwrap(),
-        Some("Not changed: main acts on “Docs”; tell it there.".into())
+        Some(format!("Not changed: main acts on “Docs”; {ASK_MAIN}"))
     );
 
     let session = session.to_string();
@@ -281,13 +342,15 @@ async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
     assert_eq!(session_held(store, &main, &session).await.unwrap(), None);
     assert_eq!(
         session_held(store, &thread, &session).await.unwrap(),
-        Some("Not done: #Billing export acts on that session; tell it there.".into())
+        Some(format!(
+            "Not done: #Billing export acts on that session; {ASK_THERE}"
+        ))
     );
     assert_eq!(
         session_held(store, &channel, &Uuid::new_v4().to_string())
             .await
             .unwrap(),
-        Some("Not done: main acts on that session; tell it there.".into()),
+        Some(format!("Not done: main acts on that session; {ASK_MAIN}")),
         "a session with no charge is main's"
     );
     assert_eq!(

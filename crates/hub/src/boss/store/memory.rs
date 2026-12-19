@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use parking_lot::Mutex;
 use uuid::Uuid;
+use workforce_common::channels::desk::Weight;
 use workforce_common::session::reassigned_channel;
 
 use super::{
@@ -307,6 +308,36 @@ impl BossStore for MemoryBossStore {
         }))
     }
 
+    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>> {
+        let mut rows = self.rows.lock();
+        let Some(parent) = rows
+            .conversations
+            .get(&thread)
+            .and_then(|c| c.child.as_ref())
+            .filter(|c| c.item.is_none() && c.state == ChannelState::Open)
+            .map(|c| c.parent)
+        else {
+            return Ok(None);
+        };
+        let top = rows
+            .items
+            .get(&item)
+            .is_some_and(|i| i.conversation == parent && i.parent.is_none() && i.state.is_open());
+        let taken = rows.conversations.values().any(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|c| c.parent == parent && c.item == Some(item))
+        });
+        if !top || taken {
+            return Ok(None);
+        }
+        let c = rows.conversation(thread)?;
+        if let Some(child) = c.child.as_mut() {
+            child.item = Some(item);
+        }
+        Ok(Some(c.clone()))
+    }
+
     async fn set_channel_state(
         &self,
         id: Uuid,
@@ -414,6 +445,19 @@ impl BossStore for MemoryBossStore {
 
     async fn charged_to(&self, session: &str) -> Result<Option<Charge>> {
         Ok(self.rows.lock().charges.get(session).cloned())
+    }
+
+    async fn charges_of(&self, conversation: Uuid) -> Result<Vec<Charge>> {
+        let mut charges: Vec<Charge> = self
+            .rows
+            .lock()
+            .charges
+            .values()
+            .filter(|c| c.conversation == conversation)
+            .cloned()
+            .collect();
+        charges.sort_by(|a, b| (a.since, &a.session).cmp(&(b.since, &b.session)));
+        Ok(charges)
     }
 
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>> {
@@ -801,7 +845,12 @@ impl BossStore for MemoryBossStore {
                 && rows.inbox.values().any(|n| {
                     n.notice.conversation == c.id
                         && match n.state {
-                            NoticeState::Pending => n.recorded_at < before,
+                            NoticeState::Pending => {
+                                n.recorded_at < before
+                                    && !(n.notice.kind == NoticeKind::Channel
+                                        && crate::boss::channels::weight(&n.notice.dedupe)
+                                            == Weight::Routine)
+                            }
                             NoticeState::Given => n.given_at.is_some_and(|at| at < before),
                             NoticeState::Done => false,
                         }

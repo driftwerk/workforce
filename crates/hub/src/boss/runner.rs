@@ -457,7 +457,10 @@ impl Runner {
             .await?;
             return Ok(false);
         }
-        let family = super::channels::index(store, c).await?;
+        let family = super::channels::index(store, c, |about| async move {
+            self.hands.still_needs(c, &about).await
+        })
+        .await?;
         let regiven = [owed_whole, family]
             .into_iter()
             .flatten()
