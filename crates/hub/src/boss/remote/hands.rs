@@ -149,8 +149,8 @@ impl Hands for RemoteHands {
             .is_some_and(|(state, service, _)| super::conversing(&state, &service, c))
     }
 
-    fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {
-        hands::claim(&self.session(c)?.0, c)
+    fn claim(&self, c: &Conversation, slots: u32) -> Result<Option<Box<dyn Send + Sync>>> {
+        hands::claim(&self.session(c)?.0, c, slots)
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {

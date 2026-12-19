@@ -148,7 +148,7 @@ impl Hands for Fake {
         true
     }
 
-    fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {
+    fn claim(&self, c: &Conversation, _: u32) -> Result<Option<Box<dyn Send + Sync>>> {
         Ok(self
             .fleet
             .lock()

@@ -166,6 +166,7 @@ mod tests {
                 desk: None,
                 card: None,
                 resync: None,
+                channels: None,
                 accept: None,
             })
         };
@@ -244,6 +245,7 @@ mod tests {
                 desk: None,
                 card: None,
                 resync: None,
+                channels: None,
                 accept: None,
             })
         };
@@ -299,6 +301,7 @@ mod tests {
                 desk: None,
                 card: None,
                 resync: None,
+                channels: None,
                 accept: None,
             })
         };

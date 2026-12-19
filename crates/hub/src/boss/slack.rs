@@ -304,6 +304,7 @@ async fn open(
         .await
         .ok_or(NO_WORKSPACE)?;
     drop(registry);
+    let first_line = first_line(service, store, c).await.map_err(unread)?;
     let Some(claimed_at) = store
         .claim_slack_thread(c.id, &workspace, &dm, now - CLAIM_LAPSES)
         .await
@@ -318,7 +319,7 @@ async fn open(
         ts: None,
         claimed_at,
     };
-    let first = OutboundMessage::text(&claim.channel, first_line(service));
+    let first = OutboundMessage::text(&claim.channel, first_line);
     // A first message Slack refused is let go at once; one it was too slow
     // to answer may have gone, so its claim is left to lapse rather than
     // another sent straight after it.
@@ -342,12 +343,34 @@ async fn open(
     }))
 }
 
-/// The thread's first message: what it is.
-fn first_line(service: &AgentService) -> String {
-    let name = crate::boss_links::slack::slack_plain(&crate::desk_crew::name_of(service));
-    format!(
-        "*{name} · Desk*\nThis thread is our Desk conversation: what you write here reaches me as it does in Desk, and what I tell you there I post here too."
-    )
+/// The thread's first message: what it is. A channel's names its work and
+/// ticket.
+async fn first_line(
+    service: &AgentService,
+    store: &dyn BossStore,
+    c: &Conversation,
+) -> eyre::Result<String> {
+    let plain = crate::boss_links::slack::slack_plain;
+    let name = plain(&crate::desk_crew::name_of(service));
+    let item = match c.child.as_ref().and_then(|c| c.item) {
+        Some(item) => store.item(item).await?,
+        None => None,
+    };
+    Ok(match (&c.child, item) {
+        (None, _) => format!(
+            "*{name} · Desk*\nThis thread is our Desk conversation: what you write here reaches me as it does in Desk, and what I tell you there I post here too."
+        ),
+        (Some(_), Some(work)) => {
+            let ticket = work.ticket.map(|t| format!(" · {}", plain(&t))).unwrap_or_default();
+            format!(
+                "*{} · {name}*{ticket}\nThis thread is the channel for this work: what you write here reaches me there, and what I tell you there I post here too.",
+                plain(&work.title)
+            )
+        }
+        (Some(_), None) => format!(
+            "*{name} · a thread of our Desk conversation*\nWhat you write here reaches me in that thread, and what I tell you there I post here too."
+        ),
+    })
 }
 
 /// `t`'s session key, as Slack's dispatch keys a DM thread.

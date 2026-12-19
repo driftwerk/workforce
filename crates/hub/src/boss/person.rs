@@ -20,7 +20,7 @@ use workforce_common::session::{
 use workforce_common::trust::TrustLevel;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
 
-use super::store::{Conversation, NewNotice, NoticeKind};
+use super::store::{Conversation, NewNotice, NoticeKind, PauseWhy};
 use super::{conversation, notices, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
@@ -424,8 +424,16 @@ pub(crate) async fn take(
         _ => None,
     };
     let heard = notice(c.id, &words, on.as_deref());
-    let via = words.via;
+    let (via, text) = (words.via, words.text);
     let shown = super::dm::keep_once_where(sessions, c, via, &row(c.id, words))?.1;
+    if c.pause
+        .as_ref()
+        .is_some_and(|p| p.why == PauseWhy::Channels)
+    {
+        let event = super::channels::Event::Wrote;
+        super::channels::tell_main(bosses, c, event, &heard.dedupe, text).await?;
+        return Ok(shown);
+    }
     let noticed = bosses.store.record(&heard).await?.is_some();
     let new = noticed || shown;
     match new {

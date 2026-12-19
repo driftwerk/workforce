@@ -1188,18 +1188,15 @@ impl CrewHub {
 
     /// Keeps that the conversation whose turn this is asked the person
     /// `question`, the Desk item `item`, so their answer goes back to it;
-    /// a channel's main is told.
-    pub(crate) async fn asked_in_turn(&self, item: Uuid, question: &str) {
-        let Some(bosses) = self.state.boss.as_ref() else {
-            return;
-        };
+    /// a channel's main is told. That conversation, when one asked.
+    pub(crate) async fn asked_in_turn(&self, item: Uuid, question: &str) -> Option<Conversation> {
+        let bosses = self.state.boss.as_ref()?;
         let store = bosses.store.as_ref();
         let asking = match crate::boss::this_turns(store).await {
-            Ok(Some(c)) => c,
-            Ok(None) => return,
+            Ok(asking) => asking?,
             Err(e) => {
                 tracing::warn!(%item, error = %format!("{e:#}"), "who asked the person wasn't read: their answer goes to main");
-                return;
+                return None;
             }
         };
         if let Err(e) = crate::boss::channels::asked(store, &asking, item).await {
@@ -1213,6 +1210,7 @@ impl CrewHub {
             saying: Saying::NeedsYou,
         };
         self.told_main(&asking, &said).await;
+        Some(asking)
     }
 
     /// Tells the main of `c`, when it is a channel, what it just `said` to
@@ -1233,7 +1231,16 @@ impl CrewHub {
             };
             let cadence = crate::boss::updates::of(store, c, o.updates.cadence).await;
             let now = (chrono::Utc::now(), self.desk().timezone());
-            crate::boss::channels::point(store, (&service).into(), c, said, &cadence, now).await
+            let line =
+                crate::boss::channels::point(store, (&service).into(), c, said, &cadence, now)
+                    .await?;
+            let main = store.conversation(c.root()).await?;
+            if let Some((line, main)) = line.zip(main) {
+                if let Some(Err(why)) = slack::post(self, &main, slack::Post::Text(&line)).await {
+                    tracing::warn!(conversation = %main.id, why, "a channel's line in main didn't reach main's Slack thread");
+                }
+            }
+            eyre::Ok(())
         };
         if let Err(e) = told.await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main wasn't told what its channel said to the person");

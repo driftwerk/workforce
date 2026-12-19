@@ -126,6 +126,12 @@ impl SessionPush {
         Self { nats, broadcast_tx }
     }
 
+    /// This replica's gateway broadcast, where what a turn shows goes when
+    /// the hub has no bus.
+    pub(crate) fn broadcast(&self) -> &broadcast::Sender<BroadcastMessage> {
+        &self.broadcast_tx
+    }
+
     /// Push `text` to every connection watching `session_id`. Best effort:
     /// the answer is in the session already, and a client that misses the
     /// push reads it from there.

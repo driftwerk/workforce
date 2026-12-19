@@ -26,7 +26,7 @@ use crate::serve::AgentService;
 
 pub const NAME: &str = "crew.updates_cadence";
 
-pub const DESCRIPTION: &str = "Change how and when you tell the person what happened, when they say so in their own message to you (\"roundup every two hours\", \"nothing overnight\", \"only tell me when something's finished\"): a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (the boss itself stopping and coming back) (right_away, roundup, ask; needs_you ask is Off: what needs them waits on the Floor and is counted in the roundup), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you (whether what needs them still comes at once in quiet hours), decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) working_notes (off, important, all: which of your working notes they see), pointers (line, needs, off: what your main conversation shows of what your channels told or asked them) and move (propose, auto, never: what becomes of their words in main about one channel's work). roundup_now: true sends them their roundup now, or says nothing is new. With nothing to change it says the cadence as it is. It works only in a turn answering their own message; then tell them in one line what you changed.";
+pub const DESCRIPTION: &str = "Change how and when you tell the person what happened, when they say so in their own message to you (\"roundup every two hours\", \"nothing overnight\", \"only tell me when something's finished\"): a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (the boss itself stopping and coming back) (right_away, roundup, ask; needs_you ask is Off: what needs them waits on the Floor and is counted in the roundup), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you (whether what needs them still comes at once in quiet hours), decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) working_notes (off, important, all: which of your working notes they see), pointers (line, needs, off: what your main conversation shows of what your channels told or asked them) move (propose, auto, never: what becomes of their words in main about one channel's work), channels (on, off: whether the work you start sessions for gets a channel of its own) and max_parallel (1 to 8: how many channels work at once). roundup_now: true sends them their roundup now, or says nothing is new. With nothing to change it says the cadence as it is. It works only in a turn answering their own message; then tell them in one line what you changed.";
 
 pub fn schema() -> Value {
     let route = json!({ "type": "string", "enum": ["right_away", "roundup", "ask"] });
@@ -42,6 +42,8 @@ pub fn schema() -> Value {
         "working_notes": { "type": "string", "enum": ["off", "important", "all"] },
         "pointers": { "type": "string", "enum": ["line", "needs", "off"] },
         "move": { "type": "string", "enum": ["propose", "auto", "never"] },
+        "channels": { "type": "string", "enum": ["on", "off"] },
+        "max_parallel": { "type": "integer", "minimum": 1, "maximum": 8 },
         "roundup_now": { "type": "boolean", "description": "Send the person their roundup now; nothing else changes" }
     }})
 }
@@ -62,6 +64,10 @@ pub(crate) fn changes(input: &Value) -> Result<Vec<(&'static str, toml_edit::Val
         let value: toml_edit::Value = match v {
             Value::String(s) => s.trim().into(),
             Value::Bool(b) => (*b).into(),
+            Value::Number(n) => n
+                .as_i64()
+                .ok_or_else(|| format!("{key} must be a whole number."))?
+                .into(),
             Value::Array(items) => {
                 let mut a = toml_edit::Array::new();
                 for i in items {

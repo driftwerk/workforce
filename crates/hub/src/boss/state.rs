@@ -42,7 +42,7 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use workforce_common::oversight::{Oversight, Runtime};
+use workforce_common::oversight::{Cadence, Oversight, Runtime};
 
 use super::hands::HubHands;
 use super::remote::hands::RemoteHands;
@@ -138,6 +138,10 @@ fn said(c: &Conversation, t: Tally, at: impl Fn(DateTime<Utc>) -> String) -> Str
             "Paused: you stopped all of Desk's work. Let it go on again to bring me back.".into()
         }
         PauseWhy::Config => "Paused: this boss doesn't run as one conversation now.".into(),
+        PauseWhy::Channels => {
+            "Paused: work channels are off; main carries this work on until they are on again."
+                .into()
+        }
         PauseWhy::Plan => format!(
             "Paused: your plan's limit is reached; nobody is steering your sessions. {}.",
             back("Back")
@@ -245,7 +249,23 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Ro
             "/api/desk/boss/{agent}/updates",
             get(updates::read).put(updates::change),
         )
-        .route("/api/desk/boss/{agent}/updates/roundup", post(roundup_now));
+        .route("/api/desk/boss/{agent}/updates/roundup", post(roundup_now))
+        .route(
+            "/api/desk/conversations/{agent}/channels",
+            get(channels::list).post(channels::open),
+        )
+        .route(
+            "/api/desk/conversations/{agent}/channels/{conversation}/move",
+            post(channels::moved),
+        )
+        .route(
+            "/api/desk/conversations/{agent}/channels/{conversation}/state",
+            post(channels::stated),
+        )
+        .route(
+            "/api/desk/conversations/{agent}/channels/{conversation}/stop",
+            post(channels::stop),
+        );
     let routes = match crew {
         Some(_) => theirs.route("/api/desk/boss/stop", get(stop_of).put(stop)),
         None => theirs,
@@ -255,6 +275,15 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Ro
 
 fn refusal(status: StatusCode, error: &str) -> Response {
     (status, Json(json!({ "error": error }))).into_response()
+}
+
+/// A change refused, `said` in plain words.
+fn refused(said: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "refused", "said": said })),
+    )
+        .into_response()
 }
 
 fn failed(e: eyre::Report) -> Response {
@@ -309,6 +338,20 @@ enum Boss {
 }
 
 impl Boss {
+    fn service(&self) -> &Arc<AgentService> {
+        match self {
+            Self::Desks(service, _) | Self::Groups(service) => service,
+        }
+    }
+
+    /// Its update settings, before any of the person's own.
+    fn cadence(&self, state: &GatewayState) -> Cadence {
+        match self {
+            Self::Desks(_, o) => o.updates.cadence,
+            Self::Groups(service) => state.uplinks.oversight.of(service).updates.cadence,
+        }
+    }
+
     fn runtime(&self, state: &GatewayState) -> Runtime {
         match self {
             Self::Desks(_, o) => o.runtime,
@@ -548,6 +591,7 @@ async fn stop(
     }
 }
 
+mod channels;
 #[cfg(test)]
 mod tests;
 mod updates;

@@ -17,8 +17,7 @@ use workforce_common::subscription::Served;
 
 use crate::compaction::CompactionEngine;
 use crate::compile_gate::{with_notice, GateTurn, Verdict};
-use crate::follow_through::FollowTurn;
-use crate::llm::anthropic::CACHE_BREAK_MARKER;
+use crate::follow_through::{FollowTurn, Next, Room};
 use crate::llm::failover::classify_error;
 use crate::llm::prefix::PrefixFingerprint;
 use crate::llm::provider::{with_cached_prefix, with_tool_deferral, LlmProvider};
@@ -1371,10 +1370,10 @@ pub struct RunnerConfig {
     /// run takes as they are instead of making `preexecute` and `collect`
     /// itself.
     pub seeds: Option<Seeds>,
-    /// Whether this run answers a human waiting in a conversation (as opposed
-    /// to a scheduler/monitor/worker turn). Interactive wind-downs invite the
-    /// user to say "continue" — a follow-up resumes with full session context.
-    pub interactive: bool,
+    /// What the run does once its round budget is spent: an automated run
+    /// summarises, a conversation answers, and a person's request carries on
+    /// in a fresh pass or says what blocks it.
+    pub at_cap: crate::carry_on::AtCap,
     /// Whether the turn's surface can answer a self-serve approval prompt.
     pub self_serve: crate::tools::approval::SelfServe,
     /// Checks that code the turn edited builds before it answers; `None`
@@ -1429,7 +1428,7 @@ impl Default for RunnerConfig {
             journal: None,
             collect: Vec::new(),
             seeds: None,
-            interactive: false,
+            at_cap: crate::carry_on::AtCap::default(),
             self_serve: crate::tools::approval::SelfServe::Answerable,
             compile_gate: None,
             follow_through: None,
@@ -3084,9 +3083,6 @@ fn watchdog_should_compact(
     (predicted > limit).then_some(predicted)
 }
 
-/// The final-round wind-down injection. Interactive turns additionally have
-/// the agent hand the user a resume path — a follow-up "continue" message
-/// picks the work back up with full session context, no extra machinery.
 /// The final interactive round is an answer round: tool calls in it are not
 /// executed (the wind-down said so). When the model calls tools anyway, keep
 /// its text — often the answer with a reflexive extra lookup attached — and
@@ -3110,31 +3106,6 @@ fn strip_final_round_tool_calls(response: &LlmResponse) -> Option<LlmResponse> {
     })
 }
 
-fn wind_down_text(interactive: bool) -> String {
-    if interactive {
-        // The old text ended "This is your last chance to use tools" — on a
-        // model already tool-looping that reads as an invitation to one more
-        // call, which is unanswerable within budget: the runner then lands in
-        // the forced wrap-up instead of the answer the model plausibly had.
-        // The final interactive round is an ANSWER round; tool calls in it are
-        // not executed (see the answer-only enforcement in both loops).
-        "[SYSTEM] This is your final round. Answer the user's question NOW, \
-         directly and completely, from everything you have learned above. Do \
-         not call tools — tool calls in this round will not be executed. Note \
-         explicitly anything you could not verify. If work remains, end by \
-         telling the user: \"If you want me to keep going, say 'continue'.\""
-            .to_string()
-    } else {
-        "[SYSTEM] You have reached your final execution round. \
-         After this response, you will not be able to use any \
-         more tools. Please: (1) finish or abandon your current \
-         tool operations, (2) summarize what you accomplished and \
-         what remains, (3) save any important state or artifacts. \
-         This is your last chance to use tools."
-            .to_string()
-    }
-}
-
 /// The one notice a discarded text-form tool call earns.
 ///
 /// Marked `[SYSTEM]` like every other injected directive and explicit that the
@@ -3152,35 +3123,6 @@ fn text_tool_call_correction() -> LlmMessage {
                    answer without referring to this notice."
                 .to_string(),
         }],
-    }
-}
-
-/// The forced wrap-up prompt once the round budget is exhausted. For an
-/// interactive turn the reader asked a QUESTION — a "summary of what was
-/// accomplished" is not an answer to it, so the wrap-up demands the answer
-/// itself, honestly bounded by what was actually verified. Automated origins
-/// keep the resumable work summary. The banner joins as an uncached third
-/// segment so the stable prompt's cached segments are still read.
-fn round_cap_wrapup_prompt(system_prompt: &str, max_rounds: u32, interactive: bool) -> String {
-    if interactive {
-        format!(
-            "{system_prompt}{CACHE_BREAK_MARKER}[SYSTEM — ROUND LIMIT REACHED]\n\
-             You have used all {max_rounds} execution rounds and cannot use any more tools.\n\
-             Using everything you learned above, ANSWER THE USER'S QUESTION now, as \
-             completely as the evidence allows. State plainly anything you could not \
-             verify. If work remains, end by telling the user: \"If you want me to \
-             keep going, say 'continue'.\""
-        )
-    } else {
-        format!(
-            "{system_prompt}{CACHE_BREAK_MARKER}[SYSTEM — ROUND LIMIT REACHED]\n\
-             You have used all {max_rounds} execution rounds. You cannot use any more tools.\n\
-             Provide a concise summary of:\n\
-             1. What was accomplished\n\
-             2. What remains unfinished\n\
-             3. Any artifacts or state saved\n\
-             4. Exactly where you stopped so work can be resumed"
-        )
     }
 }
 
@@ -4471,6 +4413,7 @@ impl AgentRunner {
             // Proportional halfway warning (DW-419)
             let halfway = self.config.max_rounds / 2;
             if !halfway_warned
+                && !self.config.at_cap.carries_on()
                 && halfway > 0
                 && rounds >= halfway
                 && rounds < self.config.max_rounds
@@ -4524,11 +4467,9 @@ impl AgentRunner {
 
                 // Ask LLM for the wrap-up without tools so the user gets useful
                 // output — for an interactive turn, that wrap-up IS the answer.
-                let summary_prompt = round_cap_wrapup_prompt(
-                    &self.config.system_prompt,
-                    self.config.max_rounds,
-                    self.config.interactive,
-                );
+                let at_cap = self.config.at_cap.spent(&tool_invocations);
+                let summary_prompt =
+                    at_cap.wrapup_prompt(&self.config.system_prompt, self.config.max_rounds);
                 match self
                     .llm
                     .create_message(
@@ -4568,7 +4509,7 @@ impl AgentRunner {
                             text
                         };
                         return Ok(RunResult {
-                            response: with_notice(text, notice.as_deref()).0,
+                            response: with_notice(at_cap.ending(&text), notice.as_deref()).0,
                             total_usage,
                             rounds,
                             tool_invocations,
@@ -4601,8 +4542,9 @@ impl AgentRunner {
                         }
                         return Ok(RunResult {
                             response: with_notice(
-                                "Agent reached maximum number of tool execution rounds."
-                                    .to_string(),
+                                at_cap.ending(
+                                    "Agent reached maximum number of tool execution rounds.",
+                                ),
                                 notice.as_deref(),
                             )
                             .0,
@@ -4624,13 +4566,13 @@ impl AgentRunner {
             }
 
             // Inject wind-down warning on the final round so the agent can wrap up
-            if rounds == self.config.max_rounds {
-                messages.push(LlmMessage {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: wind_down_text(self.config.interactive),
-                    }],
-                });
+            if let Some(wind_down) = self
+                .config
+                .at_cap
+                .wind_down()
+                .filter(|_| rounds == self.config.max_rounds)
+            {
+                messages.push(LlmMessage::user(wind_down));
             }
 
             self.observe_prefix(
@@ -4711,7 +4653,7 @@ impl AgentRunner {
             // The final interactive round answers; nothing in it may execute
             // tools (budgets of 1 keep the old behavior — there was never a
             // round to research in).
-            let answer_only_round = self.config.interactive
+            let answer_only_round = self.config.at_cap.answers_last_round()
                 && self.config.max_rounds >= 2
                 && rounds == self.config.max_rounds;
             let response = (!stop_after_next_round && !answer_only_round)
@@ -4818,7 +4760,7 @@ impl AgentRunner {
                         continue;
                     }
                     Verdict::Finish(notice) => {
-                        if let Some(note) = self
+                        let text = match self
                             .follow_up(
                                 &mut follow_through,
                                 &text,
@@ -4828,13 +4770,17 @@ impl AgentRunner {
                             )
                             .await
                         {
-                            messages.push(LlmMessage {
-                                role: Role::Assistant,
-                                content: vec![ContentBlock::Text { text }],
-                            });
-                            messages.push(LlmMessage::user(note));
-                            continue;
-                        }
+                            Some(Next::CarryOn(note)) => {
+                                messages.push(LlmMessage {
+                                    role: Role::Assistant,
+                                    content: vec![ContentBlock::Text { text }],
+                                });
+                                messages.push(LlmMessage::user(note));
+                                continue;
+                            }
+                            Some(Next::Blocked(blocked)) => blocked.led(&text),
+                            None => text,
+                        };
                         (with_notice(text, notice.as_deref()).0, notice)
                     }
                     Verdict::Cancelled => (text, None),
@@ -5611,6 +5557,7 @@ impl AgentRunner {
             // Proportional halfway warning (DW-419)
             let halfway = self.config.max_rounds / 2;
             if !halfway_warned
+                && !self.config.at_cap.carries_on()
                 && halfway > 0
                 && rounds >= halfway
                 && rounds < self.config.max_rounds
@@ -5668,11 +5615,9 @@ impl AgentRunner {
 
                 // Ask LLM for the wrap-up without tools so the user gets useful
                 // output — for an interactive turn, that wrap-up IS the answer.
-                let summary_prompt = round_cap_wrapup_prompt(
-                    &self.config.system_prompt,
-                    self.config.max_rounds,
-                    self.config.interactive,
-                );
+                let at_cap = self.config.at_cap.spent(&tool_invocations);
+                let summary_prompt =
+                    at_cap.wrapup_prompt(&self.config.system_prompt, self.config.max_rounds);
                 let summary_text = match self
                     .llm
                     .create_message(
@@ -5704,7 +5649,7 @@ impl AgentRunner {
                         "Agent reached maximum number of tool execution rounds.".to_string()
                     }
                 };
-                let summary_text = with_notice(summary_text, notice.as_deref()).0;
+                let summary_text = with_notice(at_cap.ending(&summary_text), notice.as_deref()).0;
 
                 let _ = progress_tx
                     .send(ProgressEvent::Response {
@@ -5754,13 +5699,13 @@ impl AgentRunner {
             }
 
             // Inject wind-down warning on the final round so the agent can wrap up
-            if rounds == self.config.max_rounds {
-                messages.push(LlmMessage {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: wind_down_text(self.config.interactive),
-                    }],
-                });
+            if let Some(wind_down) = self
+                .config
+                .at_cap
+                .wind_down()
+                .filter(|_| rounds == self.config.max_rounds)
+            {
+                messages.push(LlmMessage::user(wind_down));
             }
 
             if let Some(ref token) = cancel_token {
@@ -5964,7 +5909,7 @@ impl AgentRunner {
             // approval) without burning a retry. Never after a stop request —
             // no new work once the user has asked to wrap up.
             // See the non-streaming twin: the final interactive round answers.
-            let answer_only_round = self.config.interactive
+            let answer_only_round = self.config.at_cap.answers_last_round()
                 && self.config.max_rounds >= 2
                 && rounds == self.config.max_rounds;
             let response = match (!stop_after_next_round && !answer_only_round)
@@ -6147,7 +6092,7 @@ impl AgentRunner {
                         break;
                     }
                     Verdict::Finish(notice) => {
-                        if let Some(note) = self
+                        let text = match self
                             .follow_up(
                                 &mut follow_through,
                                 &text,
@@ -6157,14 +6102,29 @@ impl AgentRunner {
                             )
                             .await
                         {
-                            let _ = progress_tx
-                                .send(ProgressEvent::StreamDiscard {
-                                    reason: StreamDiscardReason::Superseded,
-                                })
-                                .await;
-                            messages.push(LlmMessage::user(note));
-                            continue;
-                        }
+                            Some(Next::CarryOn(note)) => {
+                                let _ = progress_tx
+                                    .send(ProgressEvent::StreamDiscard {
+                                        reason: StreamDiscardReason::Superseded,
+                                    })
+                                    .await;
+                                messages.push(LlmMessage::user(note));
+                                continue;
+                            }
+                            Some(Next::Blocked(blocked)) => {
+                                let led = blocked.led(&text);
+                                if led != text {
+                                    let _ = progress_tx
+                                        .send(ProgressEvent::StreamDiscard {
+                                            reason: StreamDiscardReason::Retry,
+                                        })
+                                        .await;
+                                    stream_text_segment(&progress_tx, &led).await;
+                                }
+                                led
+                            }
+                            None => text,
+                        };
                         let (answer, added) = with_notice(text, notice.as_deref());
                         if let Some(added) = added {
                             stream_text_segment(&progress_tx, &added).await;
@@ -6939,9 +6899,9 @@ impl AgentRunner {
         Some(gate)
     }
 
-    /// The note to carry on with when the answer a turn would give in round
-    /// `rounds` leaves what was asked undone; `None` to answer. A turn asked
-    /// to stop, or with no round after this one, answers.
+    /// What a turn about to give `answer` in round `rounds` does first:
+    /// carry on when it leaves what was asked undone, or lead with what
+    /// blocks it; `None` to answer as it is. A turn asked to stop answers.
     async fn follow_up(
         &self,
         turn: &mut Option<FollowTurn>,
@@ -6949,15 +6909,42 @@ impl AgentRunner {
         calls: &[ToolInvocation],
         rounds: u32,
         stopping: bool,
-    ) -> Option<String> {
-        let room = !stopping && rounds + 1 < self.config.max_rounds;
-        let note = turn.as_mut()?.note(answer, calls, room).await?;
-        info!(
-            agent = %self.config.agent_id,
-            rounds,
-            "the answer leaves what was asked undone; carrying on"
-        );
-        Some(note)
+    ) -> Option<Next> {
+        if stopping {
+            return None;
+        }
+        let next = turn
+            .as_mut()?
+            .next(answer, calls, self.room(rounds))
+            .await?;
+        match &next {
+            Next::CarryOn(_) => info!(
+                agent = %self.config.agent_id,
+                rounds,
+                "the answer leaves what was asked undone; carrying on"
+            ),
+            Next::Blocked(blocked) => info!(
+                agent = %self.config.agent_id,
+                rounds,
+                blocker = %blocked.what,
+                "the answer stops at a blocker only the person can clear"
+            ),
+        }
+        Some(next)
+    }
+
+    /// Whether a round after `rounds` can still call tools: within the
+    /// budget, or past it for a run that carries on.
+    fn has_room(&self, rounds: u32) -> bool {
+        self.config.at_cap.carries_on() || rounds + 1 < self.config.max_rounds
+    }
+
+    /// The [`Room`] a turn answering in round `rounds` has.
+    fn room(&self, rounds: u32) -> Room<'_> {
+        match self.has_room(rounds) {
+            true => Room::Left,
+            false => Room::Spent(self.config.at_cap.blocker()),
+        }
     }
 
     /// What a turn about to answer in round `rounds` does about the code it
@@ -6983,13 +6970,8 @@ impl AgentRunner {
         let authorise = |tool: &str, input: &serde_json::Value| {
             would_execute(&gates, &self.policy, &self.tools, access, tool, input)
         };
-        gate.verdict(
-            &authorise,
-            rounds + 1 < self.config.max_rounds,
-            progress,
-            cancel,
-        )
-        .await
+        gate.verdict(&authorise, self.has_room(rounds), progress, cancel)
+            .await
     }
 
     /// One round's non-streaming LLM call, with the recurring message prefix
@@ -9619,7 +9601,7 @@ mod tests {
             journal: None,
             collect: Vec::new(),
             seeds: None,
-            interactive: false,
+            at_cap: crate::carry_on::AtCap::Summarise,
             self_serve: crate::tools::approval::SelfServe::Answerable,
             compile_gate: None,
             follow_through: None,
@@ -9669,7 +9651,7 @@ mod tests {
             journal: None,
             collect: Vec::new(),
             seeds: None,
-            interactive: false,
+            at_cap: crate::carry_on::AtCap::Summarise,
             self_serve: crate::tools::approval::SelfServe::Answerable,
             compile_gate: None,
             follow_through: None,
@@ -10290,12 +10272,15 @@ mod tests {
         }
     }
 
-    fn final_round_runner(interactive: bool, final_round_has_text: bool) -> AgentRunner {
+    fn final_round_runner(
+        at_cap: crate::carry_on::AtCap,
+        final_round_has_text: bool,
+    ) -> AgentRunner {
         let config = RunnerConfig {
             agent_id: workforce_core::types::AgentId::new("test"),
             model: Some("mock".to_string()),
             max_rounds: 2,
-            interactive,
+            at_cap,
             ..Default::default()
         };
         AgentRunner::new(
@@ -10322,7 +10307,7 @@ mod tests {
     /// and its tool calls are discarded, not executed.
     #[tokio::test]
     async fn final_interactive_round_takes_its_text_and_discards_tool_calls() {
-        let runner = final_round_runner(true, true);
+        let runner = final_round_runner(crate::carry_on::AtCap::Answer, true);
         let result = run_non_progress_in_scope(&runner, "where is it enforced?").await;
 
         assert_eq!(result.response, "the answer from evidence");
@@ -10340,7 +10325,7 @@ mod tests {
     /// question — rather than executing past the budget.
     #[tokio::test]
     async fn final_interactive_round_with_only_tool_calls_falls_to_the_wrapup_answer() {
-        let runner = final_round_runner(true, false);
+        let runner = final_round_runner(crate::carry_on::AtCap::Answer, false);
         let result = run_non_progress_in_scope(&runner, "where is it enforced?").await;
 
         assert_eq!(result.response, "wrap-up answer");
@@ -10356,7 +10341,7 @@ mod tests {
     /// a job's last round may legitimately be an action, so its tools execute.
     #[tokio::test]
     async fn automated_final_round_still_executes_its_tools() {
-        let runner = final_round_runner(false, true);
+        let runner = final_round_runner(crate::carry_on::AtCap::Summarise, true);
         let result = run_non_progress_in_scope(&runner, "do the job").await;
 
         assert_eq!(
@@ -11812,7 +11797,7 @@ mod tests {
             system_prompt: "You are a test agent.".to_string(),
             model: Some("mock".to_string()),
             max_rounds: 2,
-            interactive: true,
+            at_cap: crate::carry_on::AtCap::Answer,
             ..Default::default()
         };
         let runner = AgentRunner::new(
@@ -12058,18 +12043,6 @@ mod tests {
         assert_eq!(cached_prefix_for_round(1, 3), Some(3));
         assert_eq!(cached_prefix_for_round(2, 3), None);
         assert_eq!(cached_prefix_for_round(1, 0), None);
-    }
-
-    #[test]
-    fn round_cap_wrapup_keeps_the_banner_in_its_own_segment() {
-        let stable = format!("static{CACHE_BREAK_MARKER}semi");
-        for interactive in [true, false] {
-            let prompt = round_cap_wrapup_prompt(&stable, 5, interactive);
-            let segments = crate::llm::anthropic::cache_segments(&prompt);
-            assert_eq!(segments.len(), 3);
-            assert_eq!(&segments[..2], ["static", "semi"]);
-            assert!(segments[2].contains("ROUND LIMIT REACHED"));
-        }
     }
 
     /// A tool that does nothing, so a scripted `tool_use` round can complete.
@@ -14865,27 +14838,6 @@ mod tests {
     }
 
     #[test]
-    fn wind_down_text_offers_continue_only_interactively() {
-        let automated = wind_down_text(false);
-        let interactive = wind_down_text(true);
-        assert!(!automated.contains("continue"));
-        assert!(interactive.contains("If you want me to keep going, say 'continue'."));
-        // The two forks now diverge on purpose: the interactive wind-down
-        // demands the ANSWER and forbids tool calls (they are not executed on
-        // the final interactive round), while the automated one keeps "last
-        // chance to use tools" — a job's final round may legitimately act.
-        assert!(
-            interactive.contains("Do not call tools"),
-            "interactive wind-down must forbid tools: {interactive}"
-        );
-        assert!(
-            !interactive.contains("last chance to use tools"),
-            "the tool invitation caused guaranteed overshoot on capped turns"
-        );
-        assert!(automated.contains("last chance to use tools"));
-    }
-
-    #[test]
     fn compaction_floor_breaker_trips_only_when_overhead_fills_window() {
         let limit = 200_000;
         let fits = ReservedContext {
@@ -16299,7 +16251,7 @@ issue?"#;
             journal: None,
             collect: Vec::new(),
             seeds: None,
-            interactive: false,
+            at_cap: crate::carry_on::AtCap::Summarise,
             self_serve: crate::tools::approval::SelfServe::Answerable,
             compile_gate: None,
             follow_through: None,
@@ -18438,7 +18390,8 @@ issue?"#;
     mod follow_through {
         use super::compile_gate::{Named, Script, Step};
         use super::*;
-        use crate::follow_through::{FollowThrough, WorkMark};
+        use crate::carry_on::{AtCap, Blocked, Pass};
+        use crate::follow_through::{FollowThrough, Judged, WorkMark};
 
         /// An `edit` that leaves what it edits staged.
         struct Stages;
@@ -18463,43 +18416,66 @@ issue?"#;
             }
         }
 
-        /// Says the first answer it is shown leaves `left` undone.
-        struct FirstStopsShort {
-            left: &'static str,
+        /// Judges the answers it is shown as `judged` says, one by one, and
+        /// every later one done.
+        struct Judges {
+            judged: std::sync::Mutex<std::collections::VecDeque<Judged>>,
             shown: std::sync::Mutex<Vec<String>>,
         }
 
         #[async_trait]
-        impl FollowThrough for FirstStopsShort {
-            async fn left_undone(
+        impl FollowThrough for Judges {
+            async fn judge(
                 &self,
                 request: &[String],
                 answer: &str,
-                staged: &[String],
-            ) -> Option<String> {
+                _staged: &[String],
+            ) -> Option<Judged> {
                 assert_eq!(request.first().unwrap(), "build it and schedule it");
-                assert!(!staged.is_empty());
-                let mut shown = self.shown.lock().unwrap();
-                shown.push(answer.to_string());
-                (shown.len() == 1).then(|| self.left.to_string())
+                self.shown.lock().unwrap().push(answer.to_string());
+                Some(
+                    self.judged
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(Judged::Done),
+                )
             }
         }
 
-        fn runner(script: &Arc<Script>, check: &Arc<FirstStopsShort>) -> AgentRunner {
-            on(script, check, Arc::new(Stages))
+        fn judges(judged: Vec<Judged>) -> Arc<Judges> {
+            Arc::new(Judges {
+                judged: std::sync::Mutex::new(judged.into()),
+                shown: std::sync::Mutex::default(),
+            })
+        }
+
+        fn undone(left: &str) -> Judged {
+            Judged::Undone(left.to_string())
+        }
+
+        fn check() -> Arc<Judges> {
+            judges(vec![undone("the schedule is not saved")])
+        }
+
+        fn runner(script: &Arc<Script>, check: &Arc<Judges>) -> AgentRunner {
+            on(script, check, Arc::new(Stages), 10, AtCap::Summarise)
         }
 
         fn on(
             script: &Arc<Script>,
-            check: &Arc<FirstStopsShort>,
+            check: &Arc<Judges>,
             edit: Arc<dyn Tool>,
+            max_rounds: u32,
+            at_cap: AtCap,
         ) -> AgentRunner {
             let tools = Arc::new(ToolRegistry::new());
             tools.register(edit);
             let config = RunnerConfig {
                 agent_id: workforce_core::types::AgentId::new("test"),
                 model: Some("mock".to_string()),
-                max_rounds: 10,
+                max_rounds,
+                at_cap,
                 follow_through: Some(Arc::clone(check) as Arc<dyn FollowThrough>),
                 ..Default::default()
             };
@@ -18516,35 +18492,33 @@ issue?"#;
             )
         }
 
-        fn check() -> Arc<FirstStopsShort> {
-            Arc::new(FirstStopsShort {
-                left: "the schedule is not saved",
-                shown: std::sync::Mutex::default(),
-            })
-        }
-
         #[tokio::test]
-        async fn an_answer_that_stops_short_takes_one_more_round_to_carry_it_through() {
+        async fn an_answer_that_stops_short_goes_back_until_the_work_is_done() {
             let script = Script::new(vec![
                 Step::Edit("skill/src/lib.rs"),
                 Step::Answer("built and tested; not live yet"),
+                Step::Edit("skill/Cargo.toml"),
+                Step::Answer("installed; not scheduled yet"),
                 Step::Edit("workflow.toml"),
                 Step::Answer("live: runs at 08:00 and 16:00"),
             ]);
-            let check = check();
+            let check = judges(vec![
+                undone("the skill is not installed"),
+                undone("the schedule is not saved"),
+            ]);
             let result = runner(&script, &check)
                 .run("build it and schedule it")
                 .await
                 .unwrap();
 
             assert_eq!(result.response, "live: runs at 08:00 and 16:00");
-            let carried_on = script.prompt_text(2);
-            assert!(
-                carried_on.contains("the schedule is not saved"),
-                "{carried_on}"
+            assert!(script.prompt_text(2).contains("the skill is not installed"));
+            assert!(script.prompt_text(4).contains("the schedule is not saved"));
+            assert_eq!(
+                check.shown.lock().unwrap().len(),
+                3,
+                "asked of every answer"
             );
-            assert!(carried_on.contains("built and tested; not live yet"));
-            assert_eq!(check.shown.lock().unwrap().len(), 1, "asked once a turn");
         }
 
         #[tokio::test]
@@ -18552,6 +18526,7 @@ issue?"#;
             let script = Script::new(vec![
                 Step::Edit("skill/src/lib.rs"),
                 Step::Answer("not live yet"),
+                Step::Edit("workflow.toml"),
                 Step::Answer("live now"),
             ]);
             let (tx, mut rx) = mpsc::channel(1024);
@@ -18578,10 +18553,68 @@ issue?"#;
         }
 
         #[tokio::test]
+        async fn a_try_that_changes_nothing_says_plainly_it_is_stuck() {
+            let script = Script::new(vec![
+                Step::Edit("skill/src/lib.rs"),
+                Step::Answer("not live yet"),
+                Step::Answer("still not live"),
+            ]);
+            let check = judges(vec![undone("the skill is not installed"); 2]);
+            let result = runner(&script, &check)
+                .run("build it and schedule it")
+                .await
+                .unwrap();
+
+            assert!(
+                result
+                    .response
+                    .starts_with("Blocked: I'm stuck: the skill is not installed is still undone"),
+                "{}",
+                result.response
+            );
+            assert!(result.response.ends_with("still not live"));
+        }
+
+        #[tokio::test]
+        async fn a_blocker_leads_the_answer_and_the_stream_shows_it_led() {
+            let blocked = Blocked::new("the vault has no GitHub token", "a token with repo scope");
+            let script = Script::new(vec![
+                Step::Edit("skill/src/lib.rs"),
+                Step::Answer("built; publishing needs a token"),
+            ]);
+            let check = judges(vec![Judged::Blocked(blocked.clone())]);
+            let (tx, mut rx) = mpsc::channel(1024);
+            let result = runner(&script, &check)
+                .run_with_progress("build it and schedule it", tx)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                result.response,
+                blocked.led("built; publishing needs a token")
+            );
+            let mut retracted = false;
+            let mut shown = String::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    ProgressEvent::StreamDiscard { reason } => {
+                        retracted |= reason.retracts();
+                        shown.clear();
+                    }
+                    ProgressEvent::StreamDelta { text } => shown.push_str(&text),
+                    _ => {}
+                }
+            }
+            assert!(retracted, "the unled draft comes off screen");
+            assert_eq!(shown, result.response);
+        }
+
+        #[tokio::test]
         async fn a_go_ahead_after_the_request_is_held_to_that_request() {
             let script = Script::new(vec![
                 Step::Edit("skill/src/lib.rs"),
                 Step::Answer("prototype built; not live yet"),
+                Step::Edit("workflow.toml"),
                 Step::Answer("live: runs at 08:00 and 16:00"),
             ]);
             let check = check();
@@ -18602,23 +18635,31 @@ issue?"#;
                 .unwrap();
 
             assert_eq!(result.response, "live: runs at 08:00 and 16:00");
-            assert_eq!(check.shown.lock().unwrap().len(), 1);
+            assert_eq!(check.shown.lock().unwrap().len(), 2);
         }
 
         #[tokio::test]
-        async fn a_turn_whose_calls_left_nothing_staged_is_not_asked() {
+        async fn a_turn_whose_calls_left_nothing_staged_is_still_held_to_the_request() {
             let script = Script::new(vec![
                 Step::Edit("notes.md"),
                 Step::Answer("noted; not live yet"),
+                Step::Edit("workflow.toml"),
+                Step::Answer("live"),
             ]);
             let check = check();
-            let result = on(&script, &check, Arc::new(Named("edit")))
-                .run("build it and schedule it")
-                .await
-                .unwrap();
+            let result = on(
+                &script,
+                &check,
+                Arc::new(Named("edit")),
+                10,
+                AtCap::Summarise,
+            )
+            .run("build it and schedule it")
+            .await
+            .unwrap();
 
-            assert_eq!(result.response, "noted; not live yet");
-            assert!(check.shown.lock().unwrap().is_empty());
+            assert_eq!(result.response, "live");
+            assert_eq!(check.shown.lock().unwrap().len(), 2);
         }
 
         #[tokio::test]
@@ -18632,6 +18673,149 @@ issue?"#;
 
             assert_eq!(result.response, "here is the plan");
             assert!(check.shown.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_request_that_carries_on_works_to_its_cap_and_hands_over() {
+            for streaming in [false, true] {
+                let script = Script::new(vec![
+                    Step::Edit("a.rs"),
+                    Step::Edit("b.rs"),
+                    Step::Edit("c.rs"),
+                    Step::Answer("scaffolded a and b; next I build c"),
+                ]);
+                let runner = on(
+                    &script,
+                    &judges(Vec::new()),
+                    Arc::new(Stages),
+                    3,
+                    AtCap::CarryOn(Pass {
+                        taken: 1,
+                        most: 6,
+                        last: None,
+                    }),
+                );
+                let result = if streaming {
+                    let (tx, _rx) = mpsc::channel(1024);
+                    runner
+                        .run_with_progress("build it and schedule it", tx)
+                        .await
+                } else {
+                    runner.run("build it and schedule it").await
+                }
+                .unwrap();
+
+                assert!(result.budget_capped);
+                assert_eq!(result.tool_invocations.len(), 3, "every round acted");
+                assert!(result.response.starts_with(
+                    "_Still working on this: carrying straight on by myself (pass 3 of up to 7)._"
+                ));
+                assert!(result.response.ends_with("next I build c"));
+                for call in 0..3 {
+                    let seen = script.prompt_text(call);
+                    assert!(!seen.contains("final round"), "{seen}");
+                    assert!(!seen.contains("rounds. Shift"), "{seen}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_request_with_no_pass_left_answers_led_by_its_blocker() {
+            let blocked = Blocked::new("I have carried this on 6 times", "a go-ahead");
+            let script = Script::new(vec![
+                Step::Edit("a.rs"),
+                Step::Answer("a is built; b is left"),
+            ]);
+            let result = on(
+                &script,
+                &judges(vec![undone("b is left")]),
+                Arc::new(Stages),
+                2,
+                AtCap::Report(blocked.clone()),
+            )
+            .run("build it and schedule it")
+            .await
+            .unwrap();
+
+            assert_eq!(result.response, blocked.led("a is built; b is left"));
+            let last = script.prompt_text(1);
+            assert!(last.contains("This is your final round"), "{last}");
+            assert!(!last.contains("say 'continue'"), "{last}");
+        }
+
+        #[tokio::test]
+        async fn a_pass_that_repeats_the_last_reports_it_is_stuck_instead_of_handing_over() {
+            let script = || {
+                Script::new(vec![
+                    Step::Edit("a.rs"),
+                    Step::Answer("built a; next I install it"),
+                ])
+            };
+            let carrying = |last: Option<String>| {
+                AtCap::CarryOn(Pass {
+                    taken: 1,
+                    most: 6,
+                    last,
+                })
+            };
+            let first = on(
+                &script(),
+                &judges(Vec::new()),
+                Arc::new(Stages),
+                1,
+                carrying(None),
+            )
+            .run("build it and schedule it")
+            .await
+            .unwrap();
+            assert!(first.response.starts_with("_Still working on this"));
+
+            let last = crate::follow_through::did(&first.tool_invocations);
+            let repeated = on(
+                &script(),
+                &judges(Vec::new()),
+                Arc::new(Stages),
+                1,
+                carrying(last),
+            )
+            .run("build it and schedule it")
+            .await
+            .unwrap();
+            assert!(
+                repeated
+                    .response
+                    .starts_with("Blocked: I'm stuck: my last pass at this only repeated"),
+                "{}",
+                repeated.response
+            );
+            assert!(!repeated.response.contains("Still working"));
+        }
+
+        #[tokio::test]
+        async fn work_left_at_the_last_round_of_a_request_that_carries_on_is_carried_on() {
+            let script = Script::new(vec![
+                Step::Edit("a.rs"),
+                Step::Answer("a is built; not live yet"),
+                Step::Answer("handover: install a next"),
+            ]);
+            let result = on(
+                &script,
+                &check(),
+                Arc::new(Stages),
+                2,
+                AtCap::CarryOn(Pass {
+                    taken: 0,
+                    most: 6,
+                    last: None,
+                }),
+            )
+            .run("build it and schedule it")
+            .await
+            .unwrap();
+
+            assert!(result.budget_capped);
+            assert!(result.response.contains("pass 2 of up to 7"));
+            assert!(result.response.ends_with("handover: install a next"));
         }
     }
 }

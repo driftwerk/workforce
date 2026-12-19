@@ -10,13 +10,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use eyre::{eyre, Result};
-use futures::future::{BoxFuture, FutureExt};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_agent::runner::{InjectedMessage, ProgressEvent};
+use workforce_agent::runner::InjectedMessage;
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeskScope, DeskTarget, TurnEnd};
+use workforce_common::channels::desk::{DeskScope, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Cadence, Oversight};
 use workforce_common::session::{CompactionConfig, ReservedContext, Session, SessionStore};
@@ -43,7 +42,7 @@ use crate::desk_crew::conversing::cards::has_row;
 use crate::desk_crew::CrewHub;
 use crate::hub_core::live_turns::{Applied, Control};
 use crate::hub_core::subscriptions::CliKind;
-use crate::live_turns::{Ending, Unfreed};
+use crate::live_turns::{Ending, Shown, Unfreed};
 use crate::serve::AgentService;
 use crate::session_turn_claim::{held, SessionTurnClaim};
 use crate::turn_loop::Compactor;
@@ -59,9 +58,6 @@ const IDLE_SHARE: f32 = 0.6;
 
 /// The most decisions a roundup reads, the newest.
 const DECIDED_MOST: i64 = 200;
-
-/// How often a running turn says it still runs.
-const ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub(crate) struct HubHands {
     crew: Weak<CrewHub>,
@@ -92,6 +88,7 @@ impl HubHands {
         };
         conversation::readied(crew, &self.bosses, &c).await?;
         crew.move_held_cards(&self.bosses, &c).await;
+        self.switched(&c).await;
         Ok(Some(c))
     }
 
@@ -114,6 +111,30 @@ impl HubHands {
             conversation::switched_off(&self.bosses, &c, left).await?;
         }
         Ok(())
+    }
+
+    /// Brings the channels of `c`, a main conversation, to what its
+    /// person's `channels` setting and their Desk say
+    /// ([`super::channels::kept`], [`super::channels::switched`]): its
+    /// boss's service and whether they are on, while it oversees.
+    async fn switched(&self, c: &Conversation) -> Option<(Arc<AgentService>, bool)> {
+        let (_, service, o) = self.boss(c)?;
+        let setting = super::updates::of(self.bosses.store.as_ref(), c, o.updates.cadence)
+            .await
+            .channels;
+        let on = match super::channels::kept(service.sessions.as_ref(), c, setting) {
+            Ok(on) => on,
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether the person's Desk shows work channels couldn't be read: they are left as they are");
+                return None;
+            }
+        };
+        if let Err(e) =
+            super::channels::switched(&self.bosses, service.sessions.as_ref(), c, on).await
+        {
+            tracing::warn!(conversation = %c.id, on, error = %format!("{e:#}"), "a boss's channels couldn't be switched as its person's setting says");
+        }
+        Some((service, on))
     }
 
     /// `c`'s boss and how it oversees, while it does.
@@ -280,11 +301,11 @@ impl Hands for HubHands {
             .is_some_and(|crew| conversation::running(&crew, c).is_some())
     }
 
-    fn claim(&self, c: &Conversation) -> Result<Option<Box<dyn Send + Sync>>> {
+    fn claim(&self, c: &Conversation, slots: u32) -> Result<Option<Box<dyn Send + Sync>>> {
         let (_, service, _) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
-        claim(&service, c)
+        claim(&service, c, slots)
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {
@@ -525,9 +546,12 @@ impl Hands for HubHands {
     }
 
     async fn spread(&self, c: &Conversation) {
-        let Some((_, service, _)) = self.boss(c).filter(|_| super::channels::WORK_CHANNELS) else {
+        let Some((service, on)) = self.switched(c).await else {
             return;
         };
+        if !on {
+            return;
+        }
         if let Err(e) = super::channels::spread(&self.bosses, service.sessions.as_ref(), c).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels of a boss's work couldn't be opened");
         }
@@ -545,13 +569,14 @@ impl Hands for HubHands {
 }
 
 /// The claim on `c`'s turns, among `service`'s sessions, and for a child
-/// one of its family's slots too; `None` while another holds it, or every
+/// one of its family's `slots` too; `None` while another holds it, or every
 /// slot is taken.
 pub(crate) fn claim(
     service: &AgentService,
     c: &Conversation,
+    slots: u32,
 ) -> Result<Option<Box<dyn Send + Sync>>> {
-    claim_in(&service.sessions, c)
+    claim_in(&service.sessions, c, slots)
 }
 
 /// The slots of a family this process's turns hold. A fleet claim is its
@@ -564,6 +589,7 @@ static SLOTS_HERE: std::sync::LazyLock<Arc<std::sync::Mutex<HashSet<String>>>> =
 fn claim_in(
     sessions: &Arc<dyn SessionStore>,
     c: &Conversation,
+    slots: u32,
 ) -> Result<Option<Box<dyn Send + Sync>>> {
     let take = |key: &str| SessionTurnClaim::try_acquire(sessions, key);
     let Some(own) = take(&conversation::claim_key(c.id))? else {
@@ -572,7 +598,7 @@ fn claim_in(
     if c.child.is_none() {
         return Ok(Some(Box::new(own)));
     }
-    let slot = (0..super::channels::MAX_PARALLEL)
+    let slot = (0..slots)
         .find_map(|n| {
             let key = super::channels::slot_key(c.root(), n);
             let here = InFlightGuard::claim(&SLOTS_HERE, key.clone())?;
@@ -771,7 +797,10 @@ async fn attempt(
     let session_id = progress.session_id.clone();
     let shown = Shown::of(&seat.broadcast, service, &session_id);
     shown.say(&session_id, ChatProgress::Typing).await;
-    let alive = shown.alive(&session_id, Arc::clone(turn));
+    let alive = shown.alive(&session_id, {
+        let turn = Arc::clone(turn);
+        move || turn.thread()
+    });
     let forward = shown.forward(&session_id);
     let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
     alive.abort();
@@ -798,23 +827,13 @@ async fn attempt(
         Ending::Failed(e) => Ended::Failed(e.clone()),
     };
     drop(ours);
-    let end = ChatProgress::TurnEnd(TurnEnd {
-        turn_ref: None,
-        reply_id: match &ended {
-            Ended::Kept { reply, .. } => reply.as_ref().map(|reply| reply.id.clone()),
-            _ => None,
-        },
-        command: false,
-    });
-    // A turn that failed is said in words by the runner, once it keeps
-    // failing: its raw error is logged, never shown.
-    let closing = conducted
-        .closing(service)
-        .into_iter()
-        .filter(|p| !matches!(p, ChatProgress::Error { .. }));
-    for p in closing.chain([end]) {
-        shown.say(&session_id, p).await;
-    }
+    let reply_id = match &ended {
+        Ended::Kept { reply, .. } => reply.as_ref().map(|reply| reply.id.clone()),
+        _ => None,
+    };
+    shown
+        .close(&session_id, &conducted, service, reply_id)
+        .await;
     drop(live);
     Ok(ended)
 }
@@ -841,81 +860,6 @@ pub(crate) async fn tell(
         &[],
     )
     .await;
-}
-
-/// Where a boss's turn shows in its DM, from its start to its end, so Desk
-/// shows it working and offers Stop though the person never wrote: to the
-/// Desk connections of every replica by the hub's bus, where it has one,
-/// else to this one's.
-#[derive(Clone)]
-enum Shown {
-    Bus {
-        nats: async_nats::Client,
-        subject: String,
-    },
-    Here(tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>),
-}
-
-impl Shown {
-    fn of(
-        broadcast: &tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>,
-        service: &AgentService,
-        sid: &str,
-    ) -> Self {
-        match service.nats() {
-            Some(nats) => Self::Bus {
-                nats,
-                subject: workforce_nats::subjects::agent_progress(service.agent_id.as_str(), sid),
-            },
-            None => Self::Here(broadcast.clone()),
-        }
-    }
-
-    async fn say(&self, sid: &str, progress: ChatProgress) {
-        match self {
-            Self::Bus { nats, subject } => {
-                crate::chat_worker::publish_progress(nats, subject, progress).await
-            }
-            Self::Here(tx) => {
-                if let Some(message) = crate::gateway::chat_progress_to_broadcast(progress, sid) {
-                    let _ = tx.send(message);
-                }
-            }
-        }
-    }
-
-    /// Says every [`ALIVE`] that `turn`, begun now, still runs, and the
-    /// thread of the DM it answers the person in as it stands, until
-    /// dropped: Desk shows it working from that alone, between its answers
-    /// and through its longest calls, where it answers.
-    fn alive(&self, sid: &str, turn: Arc<BossTurn>) -> tokio_util::task::AbortOnDropHandle<()> {
-        let (shown, sid, since) = (self.clone(), sid.to_string(), chrono::Utc::now());
-        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut beat = tokio::time::interval(ALIVE);
-            beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                beat.tick().await;
-                let thread = turn.thread();
-                shown.say(&sid, ChatProgress::Alive { since, thread }).await;
-            }
-        }))
-    }
-
-    /// What passes the turn's progress on, as [`Self::say`] does.
-    fn forward(
-        &self,
-        sid: &str,
-    ) -> impl FnOnce(tokio::sync::mpsc::Receiver<ProgressEvent>) -> BoxFuture<'static, ()> {
-        let (shown, sid) = (self.clone(), sid.to_string());
-        move |rx| match shown {
-            Self::Bus { nats, subject } => {
-                crate::chat_worker::forward_progress(rx, nats, subject, true).boxed()
-            }
-            Self::Here(tx) => {
-                crate::gateway::forward_local_progress(rx, tx, sid, false, None, None).boxed()
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -958,23 +902,23 @@ mod tests {
 
         let mut held: Vec<_> = children[..3]
             .iter()
-            .map(|c| claim_in(&sessions, c).unwrap().expect("a slot is free"))
+            .map(|c| claim_in(&sessions, c, 3).unwrap().expect("a slot is free"))
             .collect();
         assert!(
-            claim_in(&sessions, &children[3]).unwrap().is_none(),
+            claim_in(&sessions, &children[3], 3).unwrap().is_none(),
             "a fourth child waits, though the fleet claim is this process's own to take again"
         );
         assert!(
-            claim_in(&sessions, &family).unwrap().is_some(),
+            claim_in(&sessions, &family, 3).unwrap().is_some(),
             "main takes no slot"
         );
         assert!(
-            claim_in(&sessions, &children[4]).unwrap().is_some(),
+            claim_in(&sessions, &children[4], 3).unwrap().is_some(),
             "another family has slots of its own"
         );
         held.pop();
         assert!(
-            claim_in(&sessions, &children[3]).unwrap().is_some(),
+            claim_in(&sessions, &children[3], 3).unwrap().is_some(),
             "a freed slot is taken"
         );
     }
@@ -983,7 +927,10 @@ mod tests {
     async fn each_beat_names_the_thread_the_turn_answers_in_as_it_stands() {
         let (tx, mut rx) = tokio::sync::broadcast::channel(8);
         let turn = BossTurn::new("c:1".into(), &[said_in("thread:p-1:m1")]);
-        let beats = Shown::Here(tx).alive("s1", Arc::clone(&turn));
+        let beats = Shown::Here(tx).alive("s1", {
+            let turn = Arc::clone(&turn);
+            move || turn.thread()
+        });
         let first = rx.recv().await.unwrap();
         assert_eq!(first.msg_type, crate::broadcast::TURN_ALIVE);
         assert_eq!(
